@@ -63,6 +63,7 @@ pub fn write_profile(w: *Writer, profile: *const Profile) Writer.Error!void {
     for (profile.reveal) |item| {
         try w.print("(allow {s}", .{if (item.write) "file-read* file-write*" else "file-read*"});
         try write_filter(w, "subpath", item.path);
+        if (item.write and is_own_tree(profile.own, item.path)) try write_siblings(w, item.path);
         try w.writeAll(")\n");
         // A writable reveal holds the process's own sockets (its temp folder).
         if (item.write) {
@@ -172,6 +173,13 @@ pub fn write_quoted(w: *Writer, text: []const u8) Writer.Error!void {
         try w.writeByte(c);
     }
     try w.writeByte('"');
+}
+
+fn is_own_tree(own: []const []const u8, path: []const u8) bool {
+    for (own) |tree| {
+        if (std.mem.eql(u8, tree, path)) return true;
+    }
+    return false;
 }
 
 /// The regex filter of a tree's `name.*` siblings (atomic writes beside an own file). A path
@@ -409,6 +417,22 @@ test "sandbox seatbelt: read roots, hidden sockets, socket prefixes and the own 
         "(allow file-read-metadata (literal \"/b\") (literal \"/\"))\n" ++
         "(deny network-outbound (regex #\"^/private/tmp/ymir-mcp-\"))\n" ++
         "(allow network-outbound (literal \"/private/tmp/ymir-mcp-1-aa/server.sock\"))\n", text);
+
+    // A writable reveal of an own tree restores its atomic `name.*` sibling rule after `hide`.
+    const own_rev: Profile = .{
+        .own = &.{"/h/.claude.json"},
+        .hide = &.{.{ .path = "/h", .tree = true }},
+        .reveal = &.{.{ .path = "/h/.claude.json", .write = true }},
+        .net = .{ .mode = .on },
+    };
+    const own_rev_text = try profile_text(&own_rev);
+    defer testing.allocator.free(own_rev_text);
+    try testing.expect(std.mem.find(
+        u8,
+        own_rev_text,
+        "(allow file-read* file-write* (subpath \"/h/.claude.json\")" ++
+            " (regex #\"^/h/\\.claude\\.json\\.[^/]*$\"))\n",
+    ) != null);
 
     // Read roots with nothing to read: only the root folder itself, no filterless allow.
     const empty: Profile = .{ .read_roots = &.{}, .writes_open = true, .net = .{ .mode = .on } };

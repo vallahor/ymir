@@ -72,8 +72,6 @@ pub fn wrap(
     argv: []const []const u8,
     relay_exe: []const u8,
 ) error{OutOfMemory}![]const []const u8 {
-    // A prefix denial holds only when the root is not bound: the other sockets are then absent.
-    if (profile.socket_prefixes_deny.len > 0) assert(profile.read_roots != null);
     var out: std.ArrayList([]const u8) = .empty;
     if (profile.read_roots) |roots| {
         // Reads only in the listed trees: they replace the root bind; the write roots, own
@@ -100,6 +98,17 @@ pub fn wrap(
         }
     }
     for (profile.hide) |item| try hide(arena, &out, probe, item.path);
+    // When root is bound read-only (`read_roots == null`), hide each denied socket prefix's parent
+    // folder with an empty tmpfs so host sockets matching the prefix are absent; `reveal` and
+    // `sockets_allow` below re-bind any allowed paths inside it.
+    if (profile.read_roots == null) {
+        for (profile.socket_prefixes_deny, 0..) |prefix, idx| {
+            const dir = prefix_parent(prefix);
+            if (hidden_in(profile.hide, dir)) continue;
+            if (prefix_parent_seen(profile.socket_prefixes_deny[0..idx], dir)) continue;
+            try hide(arena, &out, probe, dir);
+        }
+    }
     // After the hides: a bind inside a hidden folder's tmpfs shows the path again.
     for (profile.reveal) |item|
         try bind(arena, &out, probe, if (item.write) "--bind" else "--ro-bind", item.path);
@@ -138,6 +147,27 @@ fn bind(
 ) error{OutOfMemory}!void {
     if (probe.kind(path) == .missing) return;
     try out.appendSlice(arena, &.{ flag, path, path });
+}
+
+fn prefix_parent(prefix: []const u8) []const u8 {
+    const slash = std.mem.findScalarLast(u8, prefix, '/') orelse unreachable;
+    assert(slash > 0);
+    return prefix[0..slash];
+}
+
+fn hidden_in(hides: []const Profile.Hide, path: []const u8) bool {
+    for (hides) |item| {
+        if (item.tree and Profile.in_tree(path, item.path)) return true;
+        if (!item.tree and std.mem.eql(u8, path, item.path)) return true;
+    }
+    return false;
+}
+
+fn prefix_parent_seen(prior: []const []const u8, dir: []const u8) bool {
+    for (prior) |other| {
+        if (std.mem.eql(u8, prefix_parent(other), dir)) return true;
+    }
+    return false;
 }
 
 fn hide(
@@ -284,6 +314,32 @@ test "sandbox bwrap: read roots replace the root bind, reveals follow the hides"
     try testing.expectEqualStrings(BWRAP ++ " --ro-bind /usr /usr --dev /dev --proc /proc" ++
         " --bind /s/session /s/session --bind /h/.agy /h/.agy --tmpfs /s" ++
         " --bind /s/session /s/session --ro-bind /b/exe /b/exe --bind /tmp/m/own /tmp/m/own" ++
+        " --unshare-pid --die-with-parent -- /bin/true", joined);
+}
+
+test "sandbox bwrap: socket prefixes with open reads hide the parent folder before reveals" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var list: ListProbe = .{ .entries = &.{
+        "/tmp/",
+        "/tmp/priv-tmp/",
+        "/tmp/ymir-mcp-1/server.sock",
+        "/tmp/ymir-mcp-2/server.sock",
+    } };
+    const profile: Profile = .{
+        .write_roots = &.{"/tmp/priv-tmp"},
+        .reveal = &.{.{ .path = "/tmp/priv-tmp", .write = true }},
+        .socket_prefixes_deny = &.{ "/tmp/ymir-mcp-", "/tmp/other-" },
+        .sockets_allow = &.{"/tmp/ymir-mcp-1/server.sock"},
+        .net = .{ .mode = .on },
+    };
+    const argv = try wrap(arena, list.probe(), &profile, &.{"/bin/true"}, "");
+    const joined = try std.mem.join(arena, " ", argv);
+    try testing.expectEqualStrings(BWRAP ++ " --ro-bind / / --dev /dev --proc /proc" ++
+        " --bind /tmp/priv-tmp /tmp/priv-tmp --tmpfs /tmp" ++
+        " --bind /tmp/priv-tmp /tmp/priv-tmp" ++
+        " --bind /tmp/ymir-mcp-1/server.sock /tmp/ymir-mcp-1/server.sock" ++
         " --unshare-pid --die-with-parent -- /bin/true", joined);
 }
 

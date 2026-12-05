@@ -110,6 +110,7 @@ pub const List = struct {
 };
 
 pub const ParseError = error{ OutOfMemory, BadOutput };
+pub const ClaudeParseError = ParseError || error{NotLoggedIn};
 
 /// The key tag of a credential or a login id; "" for a route without one.
 pub fn key_tag_of(credential: []const u8) KeyTag {
@@ -245,8 +246,8 @@ pub const Parsed = struct {
 const ClaudeLineType = enum { control_response };
 const ClaudeSubtype = enum { success, @"error" };
 
-/// The members the parser reads. Every other member (the `account` object among them) is
-/// skipped by the JSON parser and never stored.
+/// The members the parser reads. Only `account.tokenSource` is checked for `"none"` to reject an
+/// unauthenticated default list; no account fields are ever stored or logged.
 const ClaudeLine = struct {
     type: []const u8 = "",
     response: ?ClaudeResponse = null,
@@ -258,10 +259,17 @@ const ClaudeResponse = struct {
     response: ?ClaudeInit = null,
 };
 
+const ClaudeAccount = struct {
+    tokenSource: ?[]const u8 = null,
+};
+
 const ClaudeInit = struct {
     claude_code_version: []const u8 = "",
+    account: ?ClaudeAccount = null,
     models: []const ClaudeRow = &.{},
 };
+
+const TOKEN_SOURCE_NONE = "none";
 
 const ClaudeRow = struct {
     value: ?[]const u8 = null,
@@ -275,12 +283,14 @@ const ClaudeRow = struct {
 
 /// The list of one line of Claude's stdout when it is the `control_response` to
 /// `request_id`; null for any other line. An error reply or a reply without `models` is
-/// `BadOutput`. A row without `value` or with a bad id is dropped, not the list.
+/// `BadOutput`. A reply whose `account.tokenSource` is `"none"` is `NotLoggedIn` so an
+/// unauthenticated default list never replaces the stored catalog. A row without `value` or with
+/// a bad id is dropped, not the list.
 pub fn parse_claude_line(
     arena: Allocator,
     line: []const u8,
     request_id: []const u8,
-) ParseError!?Parsed {
+) ClaudeParseError!?Parsed {
     if (line.len > BODY_BYTES_MAX) return error.BadOutput;
     const parsed = std.json.parseFromSliceLeaky(ClaudeLine, arena, line, .{
         .ignore_unknown_fields = true,
@@ -302,6 +312,11 @@ pub fn parse_claude_line(
         .@"error" => return error.BadOutput,
     }
     const init = response.response orelse return error.BadOutput;
+    if (init.account) |account| {
+        if (account.tokenSource) |source| {
+            if (std.mem.eql(u8, source, TOKEN_SOURCE_NONE)) return error.NotLoggedIn;
+        }
+    }
     return try claude_entries(arena, init);
 }
 
@@ -310,7 +325,7 @@ pub fn parse_claude_initialize(
     arena: Allocator,
     bytes: []const u8,
     request_id: []const u8,
-) ParseError!Parsed {
+) ClaudeParseError!Parsed {
     if (bytes.len > BODY_BYTES_MAX) return error.BadOutput;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |line| {
@@ -991,6 +1006,27 @@ test "model_catalog: an error reply or no reply is bad output" {
         "r1",
     ));
     try testing.expectError(error.BadOutput, parse_claude_initialize(arena, "not json\n", "r1"));
+}
+
+test "model_catalog: claude tokenSource none is NotLoggedIn" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const none_line =
+        "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\"," ++
+        "\"request_id\":\"r1\",\"response\":{\"claude_code_version\":\"2.1.336\"," ++
+        "\"account\":{\"tokenSource\":\"none\"}," ++
+        "\"models\":[{\"value\":\"fable\",\"displayName\":\"Fable\"}]}}}\n";
+    try testing.expectError(error.NotLoggedIn, parse_claude_initialize(arena, none_line, "r1"));
+
+    const oauth_line =
+        "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\"," ++
+        "\"request_id\":\"r1\",\"response\":{\"claude_code_version\":\"2.1.336\"," ++
+        "\"account\":{\"tokenSource\":\"oauth\"}," ++
+        "\"models\":[{\"value\":\"fable\",\"displayName\":\"Fable\"}]}}}\n";
+    const parsed = try parse_claude_initialize(arena, oauth_line, "r1");
+    try testing.expectEqual(@as(usize, 1), parsed.entries.len);
+    try testing.expectEqualStrings("fable", parsed.entries[0].id);
 }
 
 test "model_catalog: a failed refresh keeps the last list and its age" {
