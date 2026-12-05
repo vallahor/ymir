@@ -8,6 +8,8 @@ const kit = ymui.components;
 const frame_layout = @import("frame_layout.zig");
 const SourceTarget = @import("markdown.zig").SourceTarget;
 const MarkdownPreview = @import("MarkdownPreview.zig");
+const DiffView = @import("diff_view.zig").DiffView;
+const PathCache = @import("PathCache.zig");
 const Tree = @import("FileTree.zig");
 const palette = @import("palette.zig");
 const ymir_client = @import("ymir_client");
@@ -93,6 +95,7 @@ const Preview = union(enum) {
 };
 
 pub fn deinit(files: *Files, gpa: std.mem.Allocator) void {
+    files.markdown.deinit(gpa);
     files.lines.deinit(gpa);
     files.source.deinit(gpa);
     files.spans.deinit(gpa);
@@ -121,7 +124,7 @@ pub fn open(files: *Files, target: SourceTarget) bool {
     @memcpy(files.open_bytes[0..target.path.len], target.path);
     files.open_len = @intCast(target.path.len);
     files.preview = .loading;
-    files.markdown = .{ .mode = if (target.line == null) .rendered else .source };
+    files.markdown.reset(if (target.line == null) .rendered else .source);
     files.reveal_line = target.line;
     files.active_line = if (target.line) |line| line - 1 else null;
     files.pulse_pending = target.line != null;
@@ -205,6 +208,14 @@ pub fn receive_source(
     defer scratch.deinit();
     const decoded = try ymir_client.diff.decode_diff_spans(scratch.allocator(), spans, text.len);
     try files.spans.ensureTotalCapacity(gpa, decoded.len);
+    if (files.open_path()) |name| {
+        if (MarkdownPreview.supports(name) and text.len <= MarkdownPreview.BYTES_MAX) {
+            files.markdown.set_source(gpa, text, decoded) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            };
+        }
+    }
     errdefer comptime unreachable;
     files.spans.clearRetainingCapacity();
     files.spans.appendSliceAssumeCapacity(decoded);
@@ -250,14 +261,20 @@ pub fn receive(files: *Files, paths: []const []const u8) void {
     files.result = .{ .ready = @intCast(paths.len) };
 }
 
-pub fn draw(files: *Files, ctx: *ymui.Context, width: f32, options: Options) Error!void {
+pub fn draw(
+    files: *Files,
+    gpa: std.mem.Allocator,
+    ctx: *ymui.Context,
+    width: f32,
+    options: Options,
+) Error!void {
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     defer if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
     const pane = try ctx.make_id(@src(), .none);
     const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(pane).flex_col()
         .tag("files_view").size_full().px(.md).py(.sm).gap(.xs).overflow_hidden());
     defer column.end(ctx);
-    if (files.open_len != 0) return files.draw_preview(ctx, width, options.font);
+    if (files.open_len != 0) return files.draw_preview(gpa, ctx, width, options);
     switch (files.result) {
         .loading => _ = try ymui.label(ctx, @src(), "Loading paths…", .{}),
         .failed => |reason| {
@@ -281,6 +298,12 @@ pub const Options = struct {
     font: i32,
     focused: bool,
     composer: ymui.Id,
+    diff: ?*DiffView = null,
+    paths: ?*PathCache = null,
+    session: ?[]const u8 = null,
+    root: []const u8 = "",
+    wrap_lines: bool = false,
+    has_dialog: bool = false,
 };
 
 /// Human-readable byte size (`src/gui/app_files.odin:233`).
@@ -641,7 +664,14 @@ fn draw_menu(files: *Files, ctx: *ymui.Context, index: Path) Error!void {
     }
 }
 
-fn draw_preview(files: *Files, ctx: *ymui.Context, width: f32, font: i32) Error!void {
+fn draw_preview(
+    files: *Files,
+    gpa: std.mem.Allocator,
+    ctx: *ymui.Context,
+    width: f32,
+    options: Options,
+) Error!void {
+    const font = options.font;
     const name = files.open_bytes[0..files.open_len];
     if (ctx.metrics.unit == .pixel) {
         const head = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow).gap(.sm)
@@ -689,12 +719,27 @@ fn draw_preview(files: *Files, ctx: *ymui.Context, width: f32, font: i32) Error!
         .ready => |cut| {
             if (cut) _ = try ymui.label(ctx, @src(), "Showing the start of this file", .{});
             if (ctx.metrics.unit == .pixel and MarkdownPreview.supports(name) and
-                files.source.items.len <= MarkdownPreview.BYTES_MAX and
-                files.lines.items.len <= MarkdownPreview.LINES_MAX + 1)
+                files.source.items.len <= MarkdownPreview.BYTES_MAX)
             {
-                const padding: f32 = @floatFromInt(ctx.metrics.space(.sm));
+                const padding: f32 = @floatFromInt(ctx.metrics.space(.md));
                 const inner = @max(1, width - 2 * padding);
-                if (try files.markdown.draw(ctx, name, files.source.items, inner)) return;
+                if (try files.markdown.draw(
+                    gpa,
+                    ctx,
+                    name,
+                    files.source.items,
+                    files.spans.items,
+                    inner,
+                    .{
+                        .focused = options.focused,
+                        .diff = options.diff,
+                        .paths = options.paths,
+                        .session = options.session,
+                        .root = options.root,
+                        .wrap_lines = options.wrap_lines,
+                        .has_dialog = options.has_dialog,
+                    },
+                )) return;
             }
             try files.draw_lines(ctx, name, font);
         },
@@ -843,7 +888,7 @@ test "files view: a sideways wheel scrolls the code and the line numbers stay" {
     const Screen = struct {
         files: *Files,
         pub fn run(self: *@This(), c: *ymui.Context) Error!void {
-            try self.files.draw(c, 500, .{ .font = 0, .focused = true, .composer = .none });
+            try self.files.draw(gpa, c, 500, .{ .font = 0, .focused = true, .composer = .none });
         }
     };
     var screen: Screen = .{ .files = &files };
@@ -909,7 +954,7 @@ test "files view: pixel mode draws Refresh and Copy path icon buttons" {
     const Screen = struct {
         files: *Files,
         pub fn run(self: *@This(), c: *ymui.Context) Error!void {
-            try self.files.draw(c, 500, .{ .font = 0, .focused = true, .composer = .none });
+            try self.files.draw(gpa, c, 500, .{ .font = 0, .focused = true, .composer = .none });
         }
     };
     var screen: Screen = .{ .files = &files };
@@ -945,7 +990,7 @@ test "files view: gutter line numbers and active line use Targino LineNr and Cur
     const Screen = struct {
         files: *Files,
         pub fn run(self: *@This(), c: *ymui.Context) Error!void {
-            try self.files.draw(c, 500, .{ .font = 0, .focused = true, .composer = .none });
+            try self.files.draw(gpa, c, 500, .{ .font = 0, .focused = true, .composer = .none });
         }
     };
     var screen: Screen = .{ .files = &files };
@@ -996,7 +1041,7 @@ test "files view: drawn colours of lua and zig operators, keyword.operator and d
     const Screen = struct {
         files: *Files,
         pub fn run(self: *@This(), c: *ymui.Context) Error!void {
-            try self.files.draw(c, 500, .{ .font = 0, .focused = true, .composer = .none });
+            try self.files.draw(gpa, c, 500, .{ .font = 0, .focused = true, .composer = .none });
         }
     };
 
