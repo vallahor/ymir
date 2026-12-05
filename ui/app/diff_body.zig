@@ -86,12 +86,20 @@ const Hit = struct {
     skip_x: f32 = 0,
 };
 
+const SkipBand = struct {
+    y: f32,
+    height: f32,
+};
+
 pub const Body = struct {
     revealed_row: ?u32 = null,
     hits: [VISIBLE_MAX]Hit = undefined,
     count: u16 = 0,
     selection: ?sel.Selection = null,
     selection_card: ?ymui.metrics.Rect = null,
+    skip_bands: [VISIBLE_MAX]SkipBand = undefined,
+    skip_count: u16 = 0,
+    skips_full: bool = false,
     drag_mode: ymui.selection.DragMode = .char,
     press_pos: ymui.event.Point = .{ .x = 0, .y = 0 },
     drag_moved: bool = false,
@@ -153,6 +161,31 @@ pub const Body = struct {
             .{ .file = .{ .source = source, .lines = lines, .active = active_line } },
             g,
         );
+    }
+
+    pub fn clear_skips(body: *Body) void {
+        body.skip_count = 0;
+        body.skips_full = false;
+    }
+
+    /// Record a list-local vertical band of interactive chrome (file headers and their buttons)
+    /// whose presses must pass through to the header instead of starting a code selection.
+    pub fn add_skip_band(body: *Body, y: f32, height: f32) void {
+        if (height <= 0) return;
+        if (body.skip_count >= body.skip_bands.len) {
+            body.skips_full = true;
+            return;
+        }
+        body.skip_bands[body.skip_count] = .{ .y = y, .height = height };
+        body.skip_count += 1;
+    }
+
+    fn hits_skip(body: *const Body, ly: f32) bool {
+        if (body.skips_full) return true;
+        for (body.skip_bands[0..body.skip_count]) |band| {
+            if (ly >= band.y and ly < band.y + band.height) return true;
+        }
+        return false;
     }
 
     const MatchedHit = struct {
@@ -281,11 +314,12 @@ pub const Body = struct {
             const is_press = event.data == .mouse and event.data.mouse.action == .press;
             const is_release = event.data == .mouse and event.data.mouse.action == .release;
             if (is_press) {
+                const lx = position.x - target.box.x;
+                const ly = position.y - target.box.y;
                 if (body.selection_card) |card| {
-                    const lx = position.x - target.box.x;
-                    const ly = position.y - target.box.y;
                     if (card.contains(.{ .x = lx, .y = ly })) continue;
                 }
+                if (body.hits_skip(ly)) continue;
             }
             if (is_press) {
                 const matched = body.match_hit(target, src, g, position) orelse continue;
