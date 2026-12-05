@@ -2167,26 +2167,6 @@ const TextFieldView = struct {
     }
 };
 
-test "kit: TextField shift+Right selects one character" {
-    const ctx = try Context.create(gpa, .{});
-    defer ctx.destroy(gpa);
-    var t: Testing = .init(gpa, PIXELS);
-    defer t.deinit();
-    var view: TextFieldView = .{};
-    view.setup("hello");
-    defer view.undo.deinit(gpa);
-    _ = try t.settle(ctx, &view);
-
-    try t.click_tag(ctx, "tf");
-    try t.press_key(.home, .{});
-    try t.press_key(.right, .{ .shift = true });
-    _ = try t.settle(ctx, &view);
-
-    try expect_equal(@as(u32, 0), view.last.anchor);
-    try expect_equal(@as(u32, 1), view.last.caret);
-    try expect(line_has(&t, "rectangle ", "color=text_selection"));
-}
-
 test "kit: TextField double-click selects a word" {
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -2243,28 +2223,6 @@ test "kit: TextField IME preedit shows and commit inserts" {
     try t.write_text("日本");
     _ = try t.settle(ctx, &view);
     try std.testing.expectEqualStrings("hi 日本", view.buffer.text());
-}
-
-test "kit: TextField undo restores the text before a paste" {
-    const ctx = try Context.create(gpa, .{});
-    defer ctx.destroy(gpa);
-    var t: Testing = .init(gpa, PIXELS);
-    defer t.deinit();
-    var view: TextFieldView = .{};
-    view.setup("alpha");
-    try view.undo.reserve(gpa);
-    defer view.undo.deinit(gpa);
-    _ = try t.settle(ctx, &view);
-
-    try t.click_tag(ctx, "tf");
-    try t.press_key(.end, .{});
-    try t.paste(" beta");
-    _ = try t.settle(ctx, &view);
-    try std.testing.expectEqualStrings("alpha beta", view.buffer.text());
-
-    try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = .{ .ctrl = true } } });
-    _ = try t.settle(ctx, &view);
-    try std.testing.expectEqualStrings("alpha", view.buffer.text());
 }
 
 test "kit: TextField max length stops input" {

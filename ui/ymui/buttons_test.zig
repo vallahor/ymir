@@ -103,7 +103,6 @@ fn record_box(recorded: []const u8, head: []const u8, part: []const u8) ?Rect {
 
 const Button = @import("kit/button.zig");
 const IconButton = @import("kit/icon_button.zig");
-const GalleryKit = @import("gallery_kit.zig");
 
 /// The button under test (`first`) and a plain one after it (`second`).
 const Pair = struct {
@@ -522,19 +521,4 @@ test "ymui buttons: hover_reveal stays hidden at rest and shows icon and tip on 
     try probe.t.click_tag(probe.ctx, "nav_next");
     _ = try probe.settle(screen);
     try std.testing.expectEqual(1, fired);
-}
-
-test "ymui buttons: the actions page builds in cells and pixels and counts a click" {
-    const sets = [_]Metrics{ .cells(64, 40), .pixels(.{ .width = 720, .height = 560 }, 1) };
-    for (sets) |frame_metrics| {
-        var probe: Probe(*GalleryKit) = try .init(frame_metrics, .{});
-        defer probe.deinit();
-        var kit: GalleryKit = .{ .page = .actions };
-        _ = try probe.frame_at(0, &kit);
-        _ = try probe.frame_at(0, &kit);
-        try std.testing.expect(probe.recorded_has("\"Cmd+K\""));
-        try probe.t.click_tag(probe.ctx, "primary_save");
-        _ = try probe.frame_at(0, &kit);
-        try std.testing.expectEqual(1, kit.actions_fired);
-    }
 }

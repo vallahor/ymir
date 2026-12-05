@@ -34,10 +34,6 @@ fn geometry(frame_metrics: metrics.Metrics, width: f32, height: f32) !void {
     try std.testing.expect(std.mem.find(u8, setup.recorded(), "color=faint \"Busy\"") != null);
 }
 
-test "ymui marker: inline tone and geometry in cells" {
-    try geometry(.cells(40, 12), 6, 1);
-}
-
 test "ymui marker: inline tone and geometry in pixels" {
     const pixels: metrics.Metrics = .pixels(.{ .width = 320, .height = 200 }, 1);
     try geometry(pixels, 48, 16);

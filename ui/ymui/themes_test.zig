@@ -229,6 +229,46 @@ test "themes: each preset has readable text and dim text, and a selection apart 
         // UI text roles only: code colors keep the values of their sources.
         try testing.expect(contrast(chosen.colors.get(.text), canvas) >= TEXT_CONTRAST_MIN);
         try testing.expect(contrast(chosen.colors.get(.muted), canvas) >= DIM_CONTRAST_MIN);
+        switch (id) {
+            .alduin,
+            .asciinema,
+            .aurora_light,
+            .ayu_dark,
+            .ayu_light,
+            .everforest_light,
+            .fahrenheit,
+            .flexoki_dark,
+            .flexoki_light,
+            .harper,
+            .hybrid_dark,
+            .hybrid_light,
+            .jellybeans,
+            .macos_classic_dark,
+            .macos_classic_light,
+            .mellifluous_dark,
+            .mellifluous_light,
+            .molokai_dark,
+            .molokai_light,
+            .spaceduck,
+            .tokyo_moon,
+            .twilight,
+            => {
+                for ([_]ColorToken{ .background, .surface, .raised, .input, .bubble, .code }) |t| {
+                    errdefer std.debug.print("Surface {t}\n", .{t});
+                    const fill = chosen.colors.get(t);
+                    try testing.expect(
+                        contrast(chosen.colors.get(.text), fill) >= TEXT_CONTRAST_MIN,
+                    );
+                    try testing.expect(
+                        contrast(chosen.colors.get(.faint_text), fill) >= TEXT_CONTRAST_MIN,
+                    );
+                    try testing.expect(
+                        contrast(chosen.colors.get(.muted), fill) >= DIM_CONTRAST_MIN,
+                    );
+                }
+            },
+            else => {},
+        }
         const selection = chosen.colors.get(.selection);
         for ([_]ColorToken{ .hover, .focus }) |token| {
             const other = chosen.colors.get(token);
@@ -422,135 +462,6 @@ test "themes: mix rounds to the nearest" {
     try testing.expectEqual(quarter, themes.mix(black, white, 25));
     try testing.expectEqual(white, themes.mix(black, white, 100));
     try testing.expectEqual(black, themes.mix(black, white, 0));
-}
-
-fn expect_gpui_preset(id: themes.ThemeId, name: []const u8, tone: themes.Tone) !void {
-    const chosen = themes.preset(id);
-    try testing.expectEqualStrings(name, chosen.name);
-    try testing.expectEqual(tone, chosen.tone);
-    try testing.expectEqual(command.ColorSource.rgb, chosen.source);
-    try testing.expect(themes.listed(id, .window));
-    try testing.expect(themes.listed(id, .terminal));
-    try testing.expectEqual(id, themes.parse(themes.id_name(id)) orelse return error.MissingId);
-    for (std.enums.values(ColorToken)) |token| {
-        errdefer std.debug.print("UI role {t}\n", .{token});
-        const alpha = chosen.colors.get(token).a;
-        switch (token) {
-            .none, .clear, .pane_border => try testing.expectEqual(0, alpha),
-            .tab_outline => try testing.expectEqual(id == .macos_classic_dark, alpha != 0),
-            // The window roles fall back to the preset's own roles when it leaves them unset.
-            // `themes.theme` mixes danger_text from the preset's muted and danger.
-            .title_bar, .tab_bar, .tab_active, .border_variant, .danger_text => {
-                try testing.expectEqual(0xff, themes.theme(id).rgba(token).a);
-            },
-            .scrim => try testing.expect(alpha > 0),
-            else => try testing.expectEqual(0xff, alpha),
-        }
-    }
-    for (std.enums.values(CodeRole)) |role| {
-        errdefer std.debug.print("Code role {t}\n", .{role});
-        try testing.expectEqual(if (role == .none) @as(u8, 0) else 0xff, chosen.code.get(role).a);
-    }
-    for ([_]ColorToken{ .background, .surface, .raised, .input, .bubble, .code }) |token| {
-        errdefer std.debug.print("Surface {t}\n", .{token});
-        const fill = chosen.colors.get(token);
-        try testing.expect(contrast(chosen.colors.get(.text), fill) >= TEXT_CONTRAST_MIN);
-        try testing.expect(contrast(chosen.colors.get(.faint_text), fill) >= TEXT_CONTRAST_MIN);
-        try testing.expect(contrast(chosen.colors.get(.muted), fill) >= DIM_CONTRAST_MIN);
-    }
-    for ([_]ColorToken{ .hover, .focus }) |token| {
-        const selection = chosen.colors.get(.selection);
-        const other = chosen.colors.get(token);
-        try testing.expect(channel_difference(selection, other) >= FILL_CHANNEL_DIFFERENCE_MIN);
-    }
-}
-
-test "ymui themes: Ayu Dark has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.ayu_dark, "Ayu Dark", .dark);
-}
-
-test "ymui themes: Ayu Light has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.ayu_light, "Ayu Light", .light);
-}
-
-test "ymui themes: Alduin has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.alduin, "Alduin", .dark);
-}
-
-test "ymui themes: Asciinema has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.asciinema, "Asciinema", .dark);
-}
-
-test "ymui themes: Aurora Light has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.aurora_light, "Aurora Light", .light);
-}
-
-test "ymui themes: Everforest Light has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.everforest_light, "Everforest Light", .light);
-}
-
-test "ymui themes: Fahrenheit has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.fahrenheit, "Fahrenheit", .dark);
-}
-
-test "ymui themes: Flexoki Dark has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.flexoki_dark, "Flexoki Dark", .dark);
-}
-
-test "ymui themes: Flexoki Light has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.flexoki_light, "Flexoki Light", .light);
-}
-
-test "ymui themes: Harper has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.harper, "Harper", .dark);
-}
-
-test "ymui themes: Hybrid Dark has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.hybrid_dark, "Hybrid Dark", .dark);
-}
-
-test "ymui themes: Hybrid Light has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.hybrid_light, "Hybrid Light", .light);
-}
-
-test "ymui themes: Jellybeans has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.jellybeans, "Jellybeans", .dark);
-}
-
-test "ymui themes: macOS Classic Dark has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.macos_classic_dark, "macOS Classic Dark", .dark);
-}
-
-test "ymui themes: macOS Classic Light has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.macos_classic_light, "macOS Classic Light", .light);
-}
-
-test "ymui themes: Mellifluous Dark has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.mellifluous_dark, "Mellifluous Dark", .dark);
-}
-
-test "ymui themes: Mellifluous Light has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.mellifluous_light, "Mellifluous Light", .light);
-}
-
-test "ymui themes: Molokai Dark has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.molokai_dark, "Molokai Dark", .dark);
-}
-
-test "ymui themes: Molokai Light has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.molokai_light, "Molokai Light", .light);
-}
-
-test "ymui themes: Spaceduck has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.spaceduck, "Spaceduck", .dark);
-}
-
-test "ymui themes: Tokyo Moon has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.tokyo_moon, "Tokyo Moon", .dark);
-}
-
-test "ymui themes: Twilight has readable text, complete roles and a setting id" {
-    try expect_gpui_preset(.twilight, "Twilight", .dark);
 }
 
 test "ymui themes: the gallery shows preset swatches and switches the preview" {

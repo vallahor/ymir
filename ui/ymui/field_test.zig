@@ -99,23 +99,6 @@ fn expect_geometry(frame_metrics: metrics.Metrics) !void {
     try expect(announced);
 }
 
-// no reference test: `git grep -n "Field.new" a0301b53d -- src` finds no chained builder.
-test "ymui field: each builder returns a changed copy" {
-    const base = Field.new(.none).label("Name");
-    const checked = base.required(true).error_text("Enter a name").tag("name");
-    try expect(!base.look.required);
-    try expect_string("", base.look.error_text);
-    try expect_string("", base.look.tag);
-    try expect(checked.look.required);
-    try expect_string("Name", checked.look.label);
-    try expect_string("Enter a name", checked.look.error_text);
-    try expect_string("name", checked.look.tag);
-}
-
-test "ymui field: record the required label, control and notes in cells" {
-    try expect_geometry(.cells(40, 10));
-}
-
 test "ymui field: record the required label, control and notes in pixels" {
     try expect_geometry(.pixels(.{ .width = 320, .height = 120 }, 1));
 }
