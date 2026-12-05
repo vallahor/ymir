@@ -2,11 +2,12 @@
 # The Nets tab is gone from the + launcher.
 size 1400 900
 wait "worker: Build lane" 8000
-drag 260 300 560 300
+drag 260 300 620 300
 expect "0s · zig build"
 expect "Step 2: Remove the Nets tab · Net review at build · failed:"
 expect "Blocked · disk below 13 GiB"
 expect "Step 3: Verify gate · Net gate at verify · failed:"
+drag 620 300 260 300
 # Open the running worker tab and verify its bar and full detail line.
 click "=worker: Build lane"
 wait "Running zig build now." 5000
