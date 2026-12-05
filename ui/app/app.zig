@@ -7045,7 +7045,11 @@ pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
         .right => if (pane == .timeline) .right else null,
         .codepoint => switch (pane) {
             .sidebar => if (key.codepoint == 'n') .new_session else null,
-            .timeline => if (key.codepoint == 'c') .copy else null,
+            .timeline => switch (key.codepoint) {
+                'c' => .copy,
+                ' ' => .enter,
+                else => null,
+            },
             .composer, .diff_view => null,
         },
         else => null,
