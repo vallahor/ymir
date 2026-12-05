@@ -161,7 +161,7 @@ test "sidebar Copy ID: copy the second session without opening it" {
     try testing.expectEqualStrings(copy_sessions[0].id, screen.app.current().?);
     try testing.expectEqual(0, screen.app.selected);
     try testing.expectEqual(app_file.Intent.none, screen.app.take_intent());
-    try testing.expect(screen.ctx.find_tag("view_menu") == null);
+    try testing.expect(screen.ctx.find_tag("ctx_menu") == null);
     inline for (region_tags, regions) |tag, region| {
         try testing.expectEqual(region, try screen.box(tag));
     }
@@ -190,7 +190,7 @@ test "sidebar Copy ID: a replacement at the old index cannot take a pending menu
     try screen.t.click_tag(screen.ctx, "session_copy_id");
     try screen.app.set_sessions(&.{ copy_sessions[0], sessions[1] });
     try screen.settle();
-    try testing.expect(screen.ctx.find_tag("view_menu") == null);
+    try testing.expect(screen.ctx.find_tag("ctx_menu") == null);
     try testing.expectEqualStrings("keep", screen.t.clipboard_text());
     try testing.expectEqualStrings(copy_sessions[0].id, screen.app.current().?);
     try testing.expectEqual(app_file.Intent.none, screen.app.take_intent());
@@ -209,7 +209,7 @@ test "sidebar Copy ID: Escape and an outside press dismiss without copying" {
             try screen.t.press_key(.escape, .{});
         }
         try screen.settle();
-        try testing.expect(screen.ctx.find_tag("view_menu") == null);
+        try testing.expect(screen.ctx.find_tag("ctx_menu") == null);
         try testing.expectEqualStrings("keep", screen.t.clipboard_text());
         try testing.expectEqual(app_file.Intent.none, screen.app.take_intent());
         if (outside) try testing.expectEqual(.composer, screen.app.focus);

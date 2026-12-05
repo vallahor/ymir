@@ -71,6 +71,8 @@ pub const DrawOptions = struct {
     width: f32,
     /// The composer takes the keys.
     focused: bool,
+    /// A right-click menu outside the composer is open: the field leaves it the key focus.
+    menu_holds_focus: bool = false,
     /// The open session's timeline: its user messages are the history of Up and Down.
     timeline: *const Timeline,
     /// The height available to the editor, footer and notice.
@@ -700,6 +702,22 @@ pub const Composer = struct {
         return composer.append_line_ref(gpa, path, lines, reference.written(), comment, now_ms);
     }
 
+    /// Format the selected diff lines and comment as a standalone prompt without changing draft.
+    pub fn format_diff_prompt(
+        gpa: Allocator,
+        store: *const @import("diff_patch.zig").Store,
+        selection: @import("diff_selection.zig").Selection,
+        path: []const u8,
+        comment: []const u8,
+    ) (Allocator.Error || std.Io.Writer.Error)![]u8 {
+        const diff = @import("diff_selection.zig");
+        const lines = diff.line_range(selection, store);
+        var reference: std.Io.Writer.Allocating = .init(gpa);
+        defer reference.deinit();
+        try diff.reference(selection, store, path, lines, &reference.writer);
+        return format_line_ref_prompt(gpa, path, lines, reference.written(), comment);
+    }
+
     /// Attach picked lines of a plain file to the draft using the diff-ref chip format.
     pub fn append_file_lines(
         composer: *Composer,
@@ -719,6 +737,64 @@ pub const Composer = struct {
         return composer.append_line_ref(gpa, path, lines, reference.written(), comment, now_ms);
     }
 
+    /// Format picked file lines and comment as a standalone prompt without changing the draft.
+    pub fn format_file_prompt(
+        gpa: Allocator,
+        source: []const u8,
+        line_starts: []const u32,
+        selection: @import("diff_selection.zig").Selection,
+        path: []const u8,
+        comment: []const u8,
+    ) (Allocator.Error || std.Io.Writer.Error)![]u8 {
+        const diff = @import("diff_selection.zig");
+        const lines = diff.file_line_range(selection);
+        var reference: std.Io.Writer.Allocating = .init(gpa);
+        defer reference.deinit();
+        try diff.file_reference(selection, source, line_starts, path, lines, &reference.writer);
+        return format_line_ref_prompt(gpa, path, lines, reference.written(), comment);
+    }
+
+    fn format_line_label(
+        label_buffer: *[mention_file.LABEL_BYTES_MAX - 8]u8,
+        path: []const u8,
+        lines: @import("diff_selection.zig").LineRange,
+    ) []const u8 {
+        var line_buffer: [48]u8 = undefined;
+        const suffix = if (lines.old) " (old)" else "";
+        const numbers = if (lines.first == lines.last)
+            std.mem.print(&line_buffer, " L{d}{s}", .{ lines.first, suffix }) catch unreachable
+        else
+            std.mem.print(&line_buffer, " L{d}–{d}{s}", .{
+                lines.first, lines.last, suffix,
+            }) catch unreachable;
+        const base = markdown.clip_utf8(std.fs.path.basename(path), label_buffer.len - numbers.len);
+        return std.mem.print(label_buffer, "{s}{s}", .{ base, numbers }) catch unreachable;
+    }
+
+    fn format_line_ref_prompt(
+        gpa: Allocator,
+        path: []const u8,
+        lines: @import("diff_selection.zig").LineRange,
+        body: []const u8,
+        comment: []const u8,
+    ) Allocator.Error![]u8 {
+        var label_buffer: [mention_file.LABEL_BYTES_MAX - 8]u8 = undefined;
+        const label = format_line_label(&label_buffer, path, lines);
+        var tokens: mention_file.Tokens = .{};
+        defer tokens.deinit(gpa);
+        const chip = try tokens.add_diff(gpa, label, body, path, lines) orelse
+            return error.OutOfMemory;
+        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const raw = if (comment.len != 0)
+            try arena.print("{s} {s}", .{ chip, comment })
+        else
+            chip;
+        const expanded = try tokens.expand(arena, raw);
+        return gpa.dupe(u8, expanded);
+    }
+
     fn append_line_ref(
         composer: *Composer,
         gpa: Allocator,
@@ -729,16 +805,7 @@ pub const Composer = struct {
         now_ms: u64,
     ) Allocator.Error!bool {
         var label_buffer: [mention_file.LABEL_BYTES_MAX - 8]u8 = undefined;
-        var line_buffer: [48]u8 = undefined;
-        const suffix = if (lines.old) " (old)" else "";
-        const numbers = if (lines.first == lines.last)
-            std.mem.print(&line_buffer, " L{d}{s}", .{ lines.first, suffix }) catch unreachable
-        else
-            std.mem.print(&line_buffer, " L{d}–{d}{s}", .{
-                lines.first, lines.last, suffix,
-            }) catch unreachable;
-        const base = markdown.clip_utf8(std.fs.path.basename(path), label_buffer.len - numbers.len);
-        const label = std.mem.print(&label_buffer, "{s}{s}", .{ base, numbers }) catch unreachable;
+        const label = format_line_label(&label_buffer, path, lines);
         const draft = if (composer.history_cursor == null)
             composer.text()
         else
@@ -1775,7 +1842,8 @@ pub const Composer = struct {
                 .wrap_width(if (pixels) wrap_width(frame_metrics, options.width) else null)
                 .enter(.submit)
                 .history_keys(true)
-                .focus(if (composer.image_preview.menu != null or composer.attach_open)
+                .focus(if (composer.image_preview.menu != null or composer.attach_open or
+                    options.menu_holds_focus)
                     null
                 else
                     editing)

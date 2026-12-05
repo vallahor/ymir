@@ -10,7 +10,7 @@ const context = @import("../context.zig");
 const element_file = @import("../element.zig");
 const elements = @import("../elements.zig");
 const id_file = @import("../id.zig");
-const menu = @import("../menu.zig");
+const Menu = @import("menu.zig");
 const metrics = @import("../metrics.zig");
 const radio = @import("../radio.zig");
 const scroll = @import("../scroll.zig");
@@ -98,9 +98,9 @@ const Options = struct {
     /// When supplied, one entry per item. The label is still the accessible tab name.
     content: ?[]const Content = null,
     /// One item slice per tab; an empty slice gives that tab no menu.
-    menus: ?[]const []const menu.Item = null,
+    menus: ?[]const []const Menu.Item = null,
 
-    fn menu_at(options: Options, index: u32, count: u32) []const menu.Item {
+    fn menu_at(options: Options, index: u32, count: u32) []const Menu.Item {
         if (options.disabled or index >= count) return &.{};
         if (flag(options.disabled_items, index)) return &.{};
         const lists = options.menus orelse return &.{};
@@ -192,7 +192,7 @@ pub fn content(strip: Tabs, value: []const Content) Tabs {
 }
 
 /// One menu per item; an empty slice gives that tab no menu.
-pub fn menus(strip: Tabs, value: []const []const menu.Item) Tabs {
+pub fn menus(strip: Tabs, value: []const []const Menu.Item) Tabs {
     assert(value.len == strip.items.len);
     var next = strip;
     next.options.menus = value;
@@ -443,9 +443,8 @@ fn read_menu(
     const index = state.menu_tab orelse return null;
     const items = options.menu_at(index, count);
     var open = items.len > 0;
-    const response = try menu.menu(ctx, @src(), tab_id(id, index), &open, items, .{
-        .origin = origin,
-    });
+    const response = try Menu.new().origin(origin)
+        .show(ctx, @src(), tab_id(id, index), &open, items);
     if (!open) state.menu_tab = null;
     const item = response.picked orelse return null;
     return .{ .tab = index, .item = item };

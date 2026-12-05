@@ -633,7 +633,7 @@ const MarkdownFrame = struct {
     }
 
     pub fn run(f: *MarkdownFrame, ctx: *Context) !void {
-        if (f.select) try f.view.selection.input(
+        if (f.select and !f.view.ctx_menu.open) try f.view.selection.input(
             ctx,
             f.view.selection_sources(&f.timeline),
             f.view.last_list,
@@ -2286,6 +2286,54 @@ test "timeline selection: a raw input range may extend past the output" {
     try expect_tool_selection(&f, "second_line", 1, 10, false);
 }
 
+// no reference test: user report 2026-12-05 (a right-click menu stayed open after a click
+//   elsewhere); the selection takes the press before the menu reads it.
+test "timeline selection menu: Escape and a press on the text outside the card close it" {
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"first\\nsecond_line\"},\"output\":\"ok\"",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    f.select = true;
+    for ([_]bool{ false, true }) |outside| {
+        const drawn = try f.frame();
+        const box = try label_box(&drawn, "second_line");
+        const start: ymui.event.Point = .{ .x = box.x + 1, .y = box.center().y };
+        const end: ymui.event.Point = .{ .x = box.x + box.width - 1, .y = start.y };
+        try f.renderer.push(.{ .mouse = .{
+            .button = .left,
+            .action = .press,
+            .position = start,
+        } });
+        try f.renderer.push(.{ .motion = .{ .position = end, .button = .left } });
+        try f.renderer.push(.{ .mouse = .{
+            .button = .left,
+            .action = .release,
+            .position = end,
+        } });
+        _ = try f.frame();
+        try f.renderer.push(.{ .mouse = .{ .button = .right, .action = .press, .position = end } });
+        _ = try f.frame();
+        try testing.expect(f.view.ctx_menu.open);
+        try testing.expect(f.ctx.find_tag("ctx_menu") != null);
+        if (outside) {
+            // A press on the text left of the card, where the selection takes it first.
+            const card = f.ctx.box_of(f.ctx.find_tag("ctx_menu").?).?;
+            try testing.expect(start.x < card.x);
+            try click(&f, start);
+        } else {
+            try f.renderer.push(.{ .key = .{ .code = .escape } });
+            _ = try f.frame();
+        }
+        _ = try f.frame();
+        try testing.expect(!f.view.ctx_menu.open);
+        try testing.expect(f.ctx.find_tag("ctx_menu") == null);
+    }
+}
+
 fn expect_tool_selection(
     f: *MarkdownFrame,
     label: []const u8,
@@ -2308,9 +2356,15 @@ fn expect_tool_selection(
     try f.renderer.push(.{ .motion = .{ .position = end, .button = .left } });
     try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = end } });
     if (menu) {
+        // The left press of the drag clears the focus at the end of its frame when nothing
+        // takes it: the menu opens in a frame of its own, as a right-click after a drag does.
+        _ = try f.frame();
         try f.renderer.push(.{ .mouse = .{ .button = .right, .action = .press, .position = end } });
         _ = try f.frame();
         try testing.expect(f.view.ctx_menu.open);
+        // A pointer open lights no row: Down lights Copy, Enter picks it.
+        try f.renderer.push(.{ .key = .{ .code = .down } });
+        _ = try f.frame();
         try f.renderer.push(.{ .key = .{ .code = .enter } });
     } else {
         try f.renderer.push(.{ .key = .{
@@ -5512,4 +5566,261 @@ test "tool row: verb ink equals the theme tool token in two themes" {
         resolved[idx] = ink;
     }
     try testing.expect(!std.meta.eql(resolved[0], resolved[1]));
+}
+
+fn prefix_box(res: *const ymui.Frame, prefix: []const u8) !ymui.metrics.Rect {
+    for (res.commands) |cmd| {
+        if (cmd.kind == .text and
+            std.mem.startsWith(u8, res.bytes(cmd.kind.text.text), prefix))
+        {
+            return cmd.box;
+        }
+    }
+    return error.LabelNotShown;
+}
+
+test "timeline follow: scroll up, grow rows, scroll down pins bottom with no gap (pixels)" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.load(
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"running","last_seq":1},"items":[
+        \\  {"id":"u1","kind":"user_message","status":"completed",
+        \\   "data":{"text":"Investigate the bottom gap."}},
+        \\  {"id":"r1","kind":"reasoning","status":"completed",
+        \\   "data":{"text":"T1 a\n\nT1 b\n\nT1 c\n\nT1 d\n\nT1 e\n\nT1 f\n\nT1 g\n\nT1 h"}},
+        \\  {"id":"t1","kind":"tool_call","status":"completed",
+        \\   "data":{"tool":"read","args":{"path":"a.zig"},"output":"ok"}},
+        \\  {"id":"t2","kind":"tool_call","status":"completed",
+        \\   "data":{"tool":"read","args":{"path":"b.zig"},"output":"ok"}},
+        \\  {"id":"r2","kind":"reasoning","status":"completed",
+        \\   "data":{"text":"T2 a\n\nT2 b\n\nT2 c\n\nT2 d\n\nT2 e\n\nT2 f"}},
+        \\  {"id":"t3","kind":"tool_call","status":"completed",
+        \\   "data":{"tool":"read","args":{"path":"c.zig"},"output":"ok"}},
+        \\  {"id":"t4","kind":"tool_call","status":"completed",
+        \\   "data":{"tool":"read","args":{"path":"d.zig"},"output":"ok"}},
+        \\  {"id":"r3","kind":"reasoning","status":"completed",
+        \\   "data":{"text":"T3 a\n\nT3 b\n\nT3 c\n\nT3 d"}},
+        \\  {"id":"s1","kind":"tool_call","status":"running",
+        \\   "data":{"tool":"codemode","args":{"code":"a\nb\nc\nd\ne\nf"},"output":"l1\nl2\nl3"}}
+        \\]}
+    );
+    f.timeline.turn_status = .running;
+    f.renderer.frame_metrics =
+        ymui.Metrics.pixels(.{ .width = 1000, .height = 420 }, 1).with_density(2);
+    f.lines = 20;
+    f.view.set_open(1, true);
+    f.view.set_open(4, true);
+    f.view.set_open(7, true);
+    f.view.set_open(8, true);
+
+    const init_frame = try f.frame();
+    const list0 = f.ctx.box_of(f.ctx.find_tag("timeline").?).?;
+    const work0 = try prefix_box(&init_frame, "Working for");
+    const pinned_gap = (list0.y + list0.height) - (work0.y + work0.height);
+    const mid: ymui.event.Point = .{
+        .x = list0.x + list0.width / 2,
+        .y = list0.y + list0.height / 2,
+    };
+
+    // Scroll up away from the end.
+    try f.renderer.push(.{ .wheel = .{ .position = mid, .delta = .{ .x = 0, .y = -30 } } });
+    _ = try f.frame();
+    try testing.expect(f.view.away);
+
+    // Grow rows above and below while scrolled up.
+    const arena = f.arena.allocator();
+    try apply(&f.timeline, arena,
+        \\{"seq":2,"session":"s","type":"item.delta","data":{"item":"r1","field":"text",
+        \\ "offset":46,"text":"\n\nExtra 1\n\nExtra 2\n\nExtra 3\n\nExtra 4\n\nExtra 5"}}
+    );
+    try apply(&f.timeline, arena,
+        \\{"seq":3,"session":"s","type":"item.started","data":{"id":"n1","kind":"tool_call",
+        \\ "status":"completed","parent_id":"s1","data":{"tool":"read","args":{"path":"x.zig"},
+        \\ "output":"x"}}}
+    );
+    try apply(&f.timeline, arena,
+        \\{"seq":4,"session":"s","type":"item.delta","data":{"item":"s1","field":"output",
+        \\ "offset":8,"text":"\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12"}}
+    );
+    _ = try f.frame();
+    try testing.expect(f.view.away);
+
+    // Scroll back down to the end: the very wheel-down frame must pin flush with no blank band.
+    try f.renderer.push(.{ .wheel = .{ .position = mid, .delta = .{ .x = 0, .y = 200 } } });
+    const down_frame = try f.frame();
+    const list1 = f.ctx.box_of(f.ctx.find_tag("timeline").?).?;
+    const work1 = try prefix_box(&down_frame, "Working for");
+    const down_gap = (list1.y + list1.height) - (work1.y + work1.height);
+    const down_scroll = (f.ctx.scroll_viewport orelse return error.NoViewport).offset_y;
+    try testing.expectEqual(pinned_gap, down_gap);
+    try testing.expect(!f.view.away);
+    try testing.expect(prefix_box(&down_frame, "Scroll to end") == error.LabelNotShown);
+
+    // Settled next frame keeps the exact same scroll_y and gap (no jump backward).
+    const settle_frame = try f.frame();
+    const settle_scroll = (f.ctx.scroll_viewport orelse return error.NoViewport).offset_y;
+    const work2 = try prefix_box(&settle_frame, "Working for");
+    try testing.expectEqual(down_scroll, settle_scroll);
+    try testing.expectEqual(pinned_gap, (list1.y + list1.height) - (work2.y + work2.height));
+
+    // Bottom follow is restored: further streaming stays pinned at the bottom.
+    try apply(&f.timeline, arena,
+        \\{"seq":5,"session":"s","type":"item.delta","data":{"item":"s1","field":"output",
+        \\ "offset":38,"text":"\nl13\nl14\nl15"}}
+    );
+    const follow_frame = try f.frame();
+    const work3 = try prefix_box(&follow_frame, "Working for");
+    try testing.expectEqual(pinned_gap, (list1.y + list1.height) - (work3.y + work3.height));
+    try testing.expect(!f.view.away);
+
+    // Wheeling up 1 line from the pinned bottom actually moves content up (no dead tick).
+    const before_up = (f.ctx.scroll_viewport orelse return error.NoViewport).offset_y;
+    try f.renderer.push(.{ .wheel = .{ .position = mid, .delta = .{ .x = 0, .y = -1 } } });
+    _ = try f.frame();
+    const after_up = (f.ctx.scroll_viewport orelse return error.NoViewport).offset_y;
+    try testing.expect(after_up < before_up);
+}
+
+test "timeline follow: chevron click does not break follow and width shrink clamps end" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    var json: std.Io.Writer.Allocating = .init(f.arena.allocator());
+    const out = &json.writer;
+    try out.writeAll(
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"running","last_seq":1},"items":[
+        \\  {"id":"u1","kind":"user_message","status":"completed","data":{"text":"Start"}},
+        \\  {"id":"c1","kind":"command","status":"completed",
+        \\   "data":{"command":"echo hi","output":"a\nb\nc","exit":0}}
+    );
+    for (0..40) |i| {
+        try out.print(
+            \\,{{"id":"a{d}","kind":"agent_message","status":"completed",
+            \\ "data":{{"text":"Row {d} wraps over several lines when narrow and shrinks wide."}}}}
+        , .{ i, i });
+    }
+    try out.writeAll("]}");
+    try f.load(json.written());
+    f.timeline.turn_status = .running;
+    f.renderer.frame_metrics =
+        ymui.Metrics.pixels(.{ .width = 300, .height = 360 }, 1).with_density(2);
+    f.lines = 17;
+
+    const f0 = try f.frame();
+    const list0 = f.ctx.box_of(f.ctx.find_tag("timeline").?).?;
+    const work0 = try prefix_box(&f0, "Working for");
+    const pinned_gap = (list0.y + list0.height) - (work0.y + work0.height);
+    const mid: ymui.event.Point = .{
+        .x = list0.x + list0.width / 2,
+        .y = list0.y + list0.height / 2,
+    };
+
+    // Scroll to top, click the command row's chevron icon: must not set view.cursor.
+    try f.renderer.push(.{ .wheel = .{ .position = mid, .delta = .{ .x = 0, .y = -500 } } });
+    const top_frame = try f.frame();
+    try testing.expect(f.view.away);
+    const cmd_lbl = try prefix_box(&top_frame, "echo hi");
+    const chevron_pt: ymui.event.Point = .{
+        .x = list0.x + 8,
+        .y = cmd_lbl.y + cmd_lbl.height / 2,
+    };
+    try click(&f, chevron_pt);
+    try testing.expectEqual(@as(?u32, null), f.view.cursor);
+
+    // Widen while scrolled at the top so tail rows keep stale narrow widths until scroll-down.
+    f.renderer.frame_metrics =
+        ymui.Metrics.pixels(.{ .width = 1000, .height = 360 }, 1).with_density(2);
+    _ = try f.frame();
+    const list_w = f.ctx.box_of(f.ctx.find_tag("timeline").?).?;
+    const mid_w: ymui.event.Point = .{
+        .x = list_w.x + list_w.width / 2,
+        .y = list_w.y + list_w.height / 2,
+    };
+
+    // Wheel down to the end: stale tail rows shrink and must reclamp + pin with no blank band.
+    try f.renderer.push(.{ .wheel = .{ .position = mid_w, .delta = .{ .x = 0, .y = 500 } } });
+    const down_frame = try f.frame();
+    const work1 = try prefix_box(&down_frame, "Working for");
+    const gap1 = (list_w.y + list_w.height) - (work1.y + work1.height);
+    try testing.expectEqual(pinned_gap, gap1);
+    try testing.expect(!f.view.away);
+}
+
+test "timeline follow: scroll up, grow or shrink rows, scroll down reaches bottom (cells)" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    var json: std.Io.Writer.Allocating = .init(arena);
+    const out = &json.writer;
+    try out.writeAll(
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"running","last_seq":1},"items":[
+        \\  {"id":"u1","kind":"user_message","status":"completed","data":{"text":"prompt"}}
+    );
+    for (0..40) |i| {
+        try out.print(
+            \\,{{"id":"a{d}","kind":"agent_message","status":"completed",
+            \\ "data":{{"text":"Row {d} wraps over several lines when narrow and shrinks wide."}}}}
+        , .{ i, i });
+    }
+    try out.writeAll("]}");
+    const snap = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json.written(), .{
+        .ignore_unknown_fields = true,
+    });
+    try timeline.load(arena, snap);
+    timeline.turn_status = .running;
+
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(30, 12));
+    defer t.deinit();
+    const CellProbe = struct {
+        view: *timeline_view.View,
+        timeline: *const Timeline,
+        width: f32,
+        pub fn run(self: @This(), c: *Context) @import("app.zig").Error!void {
+            try timeline_view.draw(self.view, gpa, self.timeline, c, .{
+                .lines = 10,
+                .focused = true,
+                .open = true,
+                .width = self.width,
+            });
+        }
+    };
+    var probe: CellProbe = .{ .view = &view, .timeline = &timeline, .width = 24 };
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    try testing.expect(!view.away);
+
+    // Scroll to the top away from the end.
+    const box = ctx.box_of(ctx.find_tag("timeline").?).?;
+    const mid: ymui.event.Point = .{ .x = box.x + box.width / 2, .y = box.y + box.height / 2 };
+    try t.push(.{ .wheel = .{ .position = mid, .delta = .{ .x = 0, .y = -500 } } });
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    try testing.expect(view.away);
+
+    // Grow a row above and widen while scrolled at top so tail rows shrink on scroll-down.
+    try apply(&timeline, arena,
+        \\{"seq":2,"session":"s","type":"item.delta","data":{"item":"a0","field":"text",
+        \\ "offset":60,"text":"\nExtra line 1\nExtra line 2\nExtra line 3"}}
+    );
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    probe.width = 80;
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+
+    // Wheel back down to end: tail shrinks via lazy relayout and must reclamp to count - 10.
+    try t.push(.{ .wheel = .{ .position = mid, .delta = .{ .x = 0, .y = 500 } } });
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    try testing.expect(!view.away);
+    try testing.expectEqual(view.line_count() + 1 -| 10, view.last_first);
+
+    // Further streaming follows the end.
+    try apply(&timeline, arena,
+        \\{"seq":3,"session":"s","type":"item.delta","data":{"item":"a39","field":"text",
+        \\ "offset":61,"text":"\nTail 1\nTail 2"}}
+    );
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    try testing.expect(!view.away);
+    try testing.expectEqual(view.line_count() + 1 -| 10, view.last_first);
 }

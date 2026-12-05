@@ -11,7 +11,6 @@ const context = @import("context.zig");
 const element = @import("element.zig");
 const elements = @import("elements.zig");
 const id_file = @import("id.zig");
-const menu_file = @import("menu.zig");
 const progress = @import("progress.zig");
 const style_file = @import("style.zig");
 const styled_label = @import("styled_label.zig");
@@ -34,6 +33,8 @@ pub const TextField = @import("kit/text_field.zig");
 pub const Toggle = @import("kit/toggle.zig");
 pub const ListRow = @import("kit/list_row.zig");
 pub const Markdown = @import("kit/markdown.zig");
+pub const Menu = @import("kit/menu.zig");
+pub const ContextMenu = @import("kit/context_menu.zig");
 pub const NumberInput = @import("kit/number_input.zig");
 pub const OverlayBar = @import("kit/overlay_bar.zig");
 pub const Picker = @import("kit/picker.zig");
@@ -62,12 +63,6 @@ const StyledLabelSlot = struct {
 };
 const ListItemMenuSlot = struct {
     hint: []const u8,
-};
-const MenuSlot = struct {
-    open_ref: ViewIndex,
-    trigger: Element,
-    items: []const menu_file.Item,
-    options: menu_file.MenuOptions,
 };
 
 /// Queues the click, hover and key listeners of a widget that read its own input `hit`.
@@ -314,44 +309,5 @@ fn lower_list_item_menu(ctx: *Context, window: *Window, id: Id, node: Element) E
     });
     if (fired and meta.click != .none) {
         try window.queue(meta.click, .{ .click = .none });
-    }
-}
-
-/// Anchored action menu wrapping `ui/ymui/menu.zig`.
-pub const Menu = struct {
-    pub fn new(
-        name: []const u8,
-        open: *bool,
-        trigger_el: Element,
-        items: []const menu_file.Item,
-        options: menu_file.MenuOptions,
-    ) Element {
-        const window = elements.active_window();
-        const open_ref = window.add_ref(open) orelse return .none;
-        const index = window.alloc_slot(MenuSlot, .{
-            .open_ref = open_ref,
-            .trigger = trigger_el,
-            .items = items,
-            .options = options,
-        }) orelse return .none;
-        return elements.widget(.{ .lower = lower_menu, .data = index }).id(name);
-    }
-};
-
-fn lower_menu(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
-    const meta = window.meta_of(node);
-    const data = window.get_slot(MenuSlot, window.widget_of(node).data);
-    const open = window.ref_of(bool, data.open_ref);
-    const anchor = if (data.trigger != .none) try window.lower(data.trigger) else id;
-    var options = data.options;
-    options.key = .{ .number = @backingInt(id) };
-    if (meta.tag.len > 0) options.tag = meta.tag;
-    options.disabled = options.disabled or meta.disabled;
-    const res = try menu_file.menu(ctx, @src(), anchor, open, data.items, options);
-    if (res.picked) |picked_idx| {
-        if (meta.pick != .none) try window.queue(meta.pick, .{ .picked = picked_idx });
-    }
-    if (res.closed != null and meta.close != .none) {
-        try window.queue(meta.close, .{ .closed = null });
     }
 }

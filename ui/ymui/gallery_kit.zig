@@ -1260,8 +1260,9 @@ fn overlay_cards(kit: *GalleryKit, ctx: *Context) Error!void {
 }
 
 fn overlay_menus(kit: *GalleryKit, ctx: *Context) Error!void {
-    const menu = @import("menu.zig");
-    const items: []const menu.Item = &.{
+    const Menu = @import("kit/menu.zig");
+    const ContextMenu = @import("kit/context_menu.zig");
+    const items: []const Menu.Item = &.{
         .{ .label = "Copy", .shortcut = "Ctrl+C" },
         .{ .kind = .separator },
         .{ .label = "Keep open", .kind = .{ .checked = kit.overlay_checked } },
@@ -1272,13 +1273,13 @@ fn overlay_menus(kit: *GalleryKit, ctx: *Context) Error!void {
     };
     _ = try element.box_begin(ctx, @src(), .{ .gap = .lg, .align_y = .center });
     defer ctx.close();
-    const dropdown = try menu.dropdown_button(
+    const dropdown = try Menu.new().tag("overlay_dropdown").dropdown(
         ctx,
         @src(),
         "Actions",
         &kit.overlay_dropdown_open,
         items,
-        .{ .menu = .{ .tag = "overlay_dropdown" }, .trigger_tag = "overlay_dropdown_caret" },
+        .{ .trigger_tag = "overlay_dropdown_caret" },
     );
     if (dropdown.picked) |item| kit.overlay_pick(item);
     if (dropdown.fired) kit.overlay_notice("Primary action fired.", .info);
@@ -1287,9 +1288,8 @@ fn overlay_menus(kit: *GalleryKit, ctx: *Context) Error!void {
         .color = .accent,
         .wrap = .none,
     });
-    const result = try menu.context_menu(ctx, @src(), target, &kit.overlay_context_open, items, .{
-        .tag = "overlay_context",
-    });
+    const result = try ContextMenu.new().tag("overlay_context")
+        .show(ctx, @src(), target, &kit.overlay_context_open, items);
     if (result.picked) |item| kit.overlay_pick(item);
 }
 
@@ -1682,7 +1682,7 @@ fn content_addon_counter(ctx: *Context, state: InputGroup.AddonState) Error!bool
 }
 
 fn content_addon_menu(ctx: *Context, state: InputGroup.AddonState) Error!bool {
-    const menu = @import("menu.zig");
+    const Menu = @import("kit/menu.zig");
     const open = try ctx.state(bool, state.anchor, 0, false);
     if (try IconButton.button(ctx, @src(), .chevron_down, .{
         .tag = "content_addon_menu",
@@ -1693,10 +1693,11 @@ fn content_addon_menu(ctx: *Context, state: InputGroup.AddonState) Error!bool {
         .tab_index = state.tab_index,
     })) open.* = !open.*;
     if (state.disabled) open.* = false;
-    const result = try menu.menu(ctx, @src(), state.anchor, open, &.{.{
+    const result = try Menu.new().disabled(state.disabled).tab_index(state.tab_index)
+        .show(ctx, @src(), state.anchor, open, &.{.{
         .label = "Use sample ID",
         .tag = "content_addon_sample",
-    }}, .{ .disabled = state.disabled, .tab_index = state.tab_index });
+    }});
     return result.picked != null;
 }
 
@@ -1789,10 +1790,10 @@ fn structure_tabs_section(kit: *GalleryKit, ctx: *Context) Error!void {
         .{ .prefix = folder },                    .{}, .{ .suffix = changes },
         .{ .prefix = folder, .suffix = changes },
     };
-    const menu = @import("menu.zig");
-    const activity = [_]menu.Item{structure_pin_item(kit.structure_pinned[2])};
-    const draft = [_]menu.Item{structure_pin_item(kit.structure_pinned[3])};
-    const menus = [_][]const menu.Item{ &.{}, &.{}, &activity, &draft };
+    const Menu = @import("kit/menu.zig");
+    const activity = [_]Menu.Item{structure_pin_item(kit.structure_pinned[2])};
+    const draft = [_]Menu.Item{structure_pin_item(kit.structure_pinned[3])};
+    const menus = [_][]const Menu.Item{ &.{}, &.{}, &activity, &draft };
     const response = try Tabs.new(&kit.structure_tab, names[0..count])
         .tag("structure_tabs")
         .disabled_items((&[_]bool{ false, true, false, false })[0..count])
@@ -1833,7 +1834,7 @@ fn structure_tabs_section(kit: *GalleryKit, ctx: *Context) Error!void {
         .show(ctx, @src());
 }
 
-fn structure_pin_item(pinned: bool) @import("menu.zig").Item {
+fn structure_pin_item(pinned: bool) @import("kit/menu.zig").Item {
     return .{ .label = if (pinned) "Unpin tab" else "Pin tab" };
 }
 
@@ -2213,7 +2214,7 @@ fn shell_title(kit: *GalleryKit, ctx: *Context) Error!void {
 
 fn shell_sidebar(kit: *GalleryKit, ctx: *Context) Error!void {
     const side = @import("sidebar.zig");
-    const menu = @import("menu.zig");
+    const ContextMenu = @import("kit/context_menu.zig");
     const frame = try side.sidebar_begin(ctx, @src(), .{
         .tag = "shell_sidebar",
         .side = kit.shell_side,
@@ -2243,9 +2244,9 @@ fn shell_sidebar(kit: *GalleryKit, ctx: *Context) Error!void {
             .badge = "3",
             .active = kit.shell_nav == .tasks,
         });
-        const menu_result = try menu.context_menu(ctx, @src(), tasks.id, &kit.shell_menu, &.{
+        const menu_result = try ContextMenu.new().show(ctx, @src(), tasks.id, &kit.shell_menu, &.{
             .{ .label = "Show task details" },
-        }, .{});
+        });
         if (workspace.fired or tasks.fired or menu_result.picked != null) {
             kit.shell_nav = if (workspace.fired) .workspace else .tasks;
             if (menu_result.picked != null) kit.shell_details = true;
