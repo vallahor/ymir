@@ -1410,6 +1410,86 @@ test "workers tools: plan create tells what it did to the other open plans" {
         "one); show with no plan shows P3. Finish it or drop it (plan action=drop plan=2).", third.text);
 }
 
+test "workers tools: plan entry says what it saved and refuses with the reason" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    _ = try rig.go("return tools.plan{action='create', title='Ship', steps={'build'}}");
+    const long = try arena.alloc(u8, 70000);
+    @memset(long, 'x');
+    const saved = [_][2][]const u8{
+        .{
+            "{\"action\":\"entry\",\"step\":1,\"kind\":\"report\",\"text\":\"ran the checks\"}",
+            "P1.1 report saved",
+        },
+        .{
+            "{\"action\":\"entry\",\"step\":1,\"kind\":\"review\",\"verdict\":\"approve\"," ++
+                "\"text\":\"all checks passed\"}",
+            "P1.1 review saved as main (own review): no reviewer run (of=) recorded it.",
+        },
+        .{
+            "{\"action\":\"entry\",\"plan\":1,\"step\":1,\"kind\":\"task\",\"text\":\"the step is done\"}",
+            "P1.1 task saved\nAn entry records text; it does not close the step. Close it with " ++
+                "step_done{step=1}.",
+        },
+        .{
+            try std.fmt.allocPrint(
+                arena,
+                "{{\"action\":\"entry\",\"step\":1,\"kind\":\"fix\",\"text\":\"{s}\"}}",
+                .{long},
+            ),
+            "P1.1 fix saved (cut to 64 KiB)",
+        },
+    };
+    for (saved) |case| {
+        const result = try rig.coordinator.call(arena, .plan, case[0]);
+        try testing.expect(!result.failed);
+        try testing.expectEqualStrings(case[1], result.text);
+    }
+    // The entry that was too long keeps its start and ends with the cut marker.
+    var last = try rig.planner_db.prepare(
+        "SELECT length(CAST(body AS BLOB)), substr(body, -29) FROM entry ORDER BY id DESC LIMIT 1",
+    );
+    defer last.finalize();
+    try testing.expect(try last.step());
+    try testing.expectEqual(65536, last.column_int(0));
+    try testing.expectEqualStrings("x[cut: entry exceeded 64 KiB]", last.column_text(1));
+
+    const refused = [_][2][]const u8{
+        .{
+            "{\"action\":\"entry\",\"step\":1,\"text\":\"t\"}",
+            "plan: kind is task, report, review or fix.",
+        },
+        .{
+            "{\"action\":\"entry\",\"step\":1,\"kind\":\"report\",\"verdict\":\"approve\",\"text\":\"t\"}",
+            "plan: invalid entry kind or verdict",
+        },
+        .{
+            "{\"action\":\"entry\",\"step\":1,\"kind\":\"review\",\"text\":\"t\"}",
+            "plan: invalid entry kind or verdict",
+        },
+        .{
+            "{\"action\":\"entry\",\"step\":1,\"kind\":\"report\",\"text\":\" \\n\"}",
+            "plan: entry text is empty",
+        },
+        .{
+            "{\"action\":\"entry\",\"step\":7,\"kind\":\"report\",\"text\":\"t\"}",
+            "plan: P1 has no step 7: give plan=N and step=N. Open plans here: P1. me() shows " ++
+                "your plan and step; plan{action=\"list\"} lists this project's plans.",
+        },
+        .{
+            "{\"action\":\"entry\",\"plan\":1,\"step\":7,\"kind\":\"report\",\"text\":\"t\"}",
+            "plan: entry step does not exist",
+        },
+    };
+    for (refused) |case| {
+        const result = try rig.coordinator.call(arena, .plan, case[0]);
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings(case[1], result.text);
+    }
+}
+
 test "workers tools: plan create refusals name the limit and say that no plan was made" {
     var rig: Rig = undefined;
     try rig.init();

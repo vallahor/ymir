@@ -1785,24 +1785,10 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
         .entry => {
             const kind = args.kind orelse return coordinator.refuse(
                 arena,
-                "plan: entry needs kind and text",
+                "plan: kind is task, report, review or fix.",
                 .{},
             );
-            return switch (try planner.add_entry(
-                coordinator.planner_db,
-                id,
-                args.step,
-                kind,
-                args.verdict,
-                args.text,
-                coordinator.caller.id,
-                now,
-            )) {
-                .ok => |entry| .{ .text = try arena.print("P{d} step {d}: entry {d}", .{
-                    id, args.step, entry,
-                }) },
-                .refused => |why| coordinator.refuse(arena, "plan: entry refused: {t}", .{why}),
-            };
+            return coordinator.plan_entry(arena, id, args.step, kind, args.verdict, args.text, args.plan != 0);
         },
         .create, .step, .show => {},
         .decide => return coordinator.plan_decide(arena, id, args, now),
@@ -2263,25 +2249,49 @@ fn close(coordinator: *Coordinator, arena: Allocator, args: CloseArgs) CallError
 /// `plan`: the plan the caller named; 0: its own plan.
 const ReviewArgs = struct { verdict: []const u8, text: []const u8, step: u32 = 0, plan: i64 = 0 };
 
-/// A review entry on a step. A review by any run but a reviewer is stored as its own review.
+/// A review entry on a step of the caller's plan.
 fn review(coordinator: *Coordinator, arena: Allocator, args: ReviewArgs) CallError!Result {
     const verdict = std.meta.stringToEnum(planner.Verdict, args.verdict) orelse
         return coordinator.refuse(arena, "verdict is approve or changes", .{});
     if (verdict == .none) return coordinator.refuse(arena, "verdict is approve or changes", .{});
     const id = coordinator.caller.plan;
+    return coordinator.plan_entry(arena, id, args.step, .review, verdict, args.text, args.plan != 0);
+}
+
+/// An entry on step `n` of plan `id`: one short line says what was saved. A review by any run
+/// but a reviewer is stored as its own review. A text above the entry limit is cut, not
+/// refused. `plan_named`: the caller gave the plan's number, so a step that does not exist
+/// gets the short refusal.
+fn plan_entry(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    id: i64,
+    n: u32,
+    kind: planner.EntryKind,
+    verdict: planner.Verdict,
+    text: []const u8,
+    plan_named: bool,
+) CallError!Result {
+    if ((kind == .review) != (verdict != .none)) {
+        return coordinator.refuse(arena, "plan: invalid entry kind or verdict", .{});
+    }
+    if (std.mem.trim(u8, text, " \t\r\n").len == 0) {
+        return coordinator.refuse(arena, "plan: entry text is empty", .{});
+    }
     const who = if (coordinator.caller.role == .main) "main" else coordinator.caller.id;
-    const own_review = coordinator.caller.role != .reviewer;
+    const own_review = kind == .review and coordinator.caller.role != .reviewer;
     const author = if (own_review) try arena.print("{s} (own review)", .{who}) else who;
+    const body = try planner.entry_clip(arena, text);
     const added: planner.Result(i64) = if (id == 0)
         .{ .refused = .no_plan }
     else
         try planner.add_entry(
             coordinator.planner_db,
             id,
-            args.step,
-            .review,
+            n,
+            kind,
             verdict,
-            args.text,
+            body,
             author,
             coordinator.clock.wall_ms(),
         );
@@ -2289,10 +2299,10 @@ fn review(coordinator: *Coordinator, arena: Allocator, args: ReviewArgs) CallErr
         .ok => {},
         .refused => |why| switch (why) {
             .no_plan, .no_step => {
-                if (args.plan != 0) {
+                if (plan_named) {
                     return coordinator.refuse(arena, "plan: entry step does not exist", .{});
                 }
-                const no_step = try coordinator.entry_no_step_text(arena, id, args.step);
+                const no_step = try coordinator.entry_no_step_text(arena, id, n);
                 return coordinator.refuse(arena, "{s}", .{no_step});
             },
             .bad_text => return coordinator.refuse(arena, "plan: entry text is empty", .{}),
@@ -2300,13 +2310,14 @@ fn review(coordinator: *Coordinator, arena: Allocator, args: ReviewArgs) CallErr
         },
     }
     var out: std.Io.Writer.Allocating = .init(arena);
-    try out.writer.print("P{d}.{d} review saved", .{ id, args.step });
+    try out.writer.print("P{d}.{d} {t} saved", .{ id, n, kind });
+    if (body.len != text.len) try out.writer.writeAll(" (cut to 64 KiB)");
     if (own_review) {
         try out.writer.print(" as {s}: no reviewer run (of=) recorded it.", .{author});
     }
-    if (try coordinator.entry_claims_done(arena, id, args.step, who, args.text)) {
+    if (try coordinator.entry_claims_done(arena, id, n, who, text)) {
         try out.writer.print("\nAn entry records text; it does not close the step. Close it " ++
-            "with step_done{{step={d}}}.", .{args.step});
+            "with step_done{{step={d}}}.", .{n});
     }
     return .{ .text = out.written() };
 }

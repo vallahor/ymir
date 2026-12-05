@@ -27,6 +27,8 @@ const STEP_SKILL_BYTES_MAX: u32 = 64;
 pub const DECISION_WHAT_MAX: usize = 200;
 pub const DECISION_TEXT_MAX: usize = 500;
 pub const ENTRY_BYTES_MAX: usize = 65536;
+/// The end of an entry text that was above `ENTRY_BYTES_MAX`.
+pub const ENTRY_CUT = "[cut: entry exceeded 64 KiB]";
 
 /// Stored as its integer; the column CHECKs keep the range.
 pub const StepState = enum(u8) { todo, active, done, skipped, blocked };
@@ -882,6 +884,15 @@ pub fn drop(db: Db, id: i64) Error!Result(void) {
     try db.commit();
     committed = true;
     return .{ .ok = {} };
+}
+
+/// `body` when it fits an entry. A longer one keeps its start, cut at a UTF-8 boundary, and
+/// ends with `ENTRY_CUT`; the marker counts toward the limit.
+pub fn entry_clip(arena: std.mem.Allocator, body: []const u8) error{OutOfMemory}![]const u8 {
+    if (body.len <= ENTRY_BYTES_MAX) return body;
+    var end = ENTRY_BYTES_MAX - ENTRY_CUT.len;
+    while (end > 0 and body[end] & 0xc0 == 0x80) end -= 1;
+    return std.mem.concat(arena, u8, &.{ body[0..end], ENTRY_CUT });
 }
 
 /// Adds an entry to step `n`. A review carries a verdict; other kinds carry none.
