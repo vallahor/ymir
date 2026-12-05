@@ -548,7 +548,8 @@ pub fn stack_base_y(ctx: *const Context, toast_width: f32) f32 {
     const gap = ctx.metrics.gap(.md);
     const min_y = 8 * ctx.metrics.line;
     const base = ctx.metrics.size.height - margin;
-    const composer_id = ctx.find_tag("prompt_card") orelse return base;
+    const composer_id = ctx.find_tag("composer_area") orelse
+        ctx.find_tag("prompt_card") orelse return base;
     const c = ctx.box_of(composer_id) orelse return base;
     if (c.x + c.width > ctx.metrics.size.width - toast_width - margin and
         c.y < base and c.y - gap >= min_y)
