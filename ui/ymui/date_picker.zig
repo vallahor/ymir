@@ -6,7 +6,7 @@ const context = @import("context.zig");
 const element = @import("element.zig");
 const Button = @import("kit/button.zig");
 const time_field = @import("time_field.zig");
-const popover = @import("popover.zig");
+const popover = @import("kit/popover.zig");
 const metrics = @import("metrics.zig");
 const id_file = @import("id.zig");
 const Context = context.Context;
@@ -223,7 +223,7 @@ fn picker(
     result.opened = popup.opened;
     result.closed = popup.closed != null;
     if (popup.card != null) {
-        defer popover.Popover.end(ctx);
+        defer popup.end(ctx);
         if (layout.show) _ = try element.box_begin(ctx, @src(), .{
             .direction = if (layout.beside) .row else .column,
             .gap = .sm,
