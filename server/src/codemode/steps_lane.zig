@@ -7,12 +7,13 @@ const checks_config = @import("checks_config.zig");
 const check_config = @import("../checks/config.zig");
 const test_report = @import("test_report.zig");
 const risk_review = @import("../workers/risk_review.zig");
+const failure_lines = @import("../harness/failure_lines.zig");
 
 const SPACE = " \t\r\n\x0b\x0c";
 /// Most changed files collected for formatting checks.
 pub const CHANGED_FILES_MAX: usize = 512;
 /// Most failure lines extracted from a failed step's output.
-pub const FAILURE_LINES_MAX: usize = 40;
+pub const FAILURE_LINES_MAX: usize = failure_lines.FAILURE_LINES_MAX;
 
 pub const ChangedResult = union(enum) {
     files: []const []const u8,
@@ -328,22 +329,8 @@ fn less_str(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-/// Non-empty output lines from a failed step, capped at `FAILURE_LINES_MAX`.
-pub fn failure_lines_of_text(
-    arena: Allocator,
-    text: []const u8,
-) Allocator.Error![]const []const u8 {
-    var lines: std.ArrayList([]const u8) = .empty;
-    var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |raw| {
-        if (lines.items.len >= FAILURE_LINES_MAX) break;
-        const trimmed = std.mem.trim(u8, raw, "\r \t");
-        if (trimmed.len == 0) continue;
-        if (std.mem.eql(u8, trimmed, "[stderr]")) continue;
-        try lines.append(arena, trimmed);
-    }
-    return lines.items;
-}
+/// Failure lines from a failed step, capped at `FAILURE_LINES_MAX`.
+pub const failure_lines_of_text = failure_lines.failure_lines_of_text;
 
 /// Structured failure lines from a parsed test report, falling back to output lines if needed.
 pub fn failure_lines_of_report(

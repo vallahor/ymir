@@ -482,6 +482,7 @@ pub const SessionCatalog = struct {
     /// The codemode description of `options` in the agent's schemas from now on, with the LSP
     /// and tree-sitter lines of the file types `tooling_block` listed against the probe now.
     pub fn describe(session: *SessionCatalog, options: description.Options) Allocator.Error!void {
+        session.harness.prompt_variant = options.variant;
         var full = options;
         full.powershell = session.harness.powershell_version() != null;
         full.lsp = session.covers(.lsp);
@@ -3374,6 +3375,25 @@ test "prompt variant: guide_single_read keeps description and system prompt byte
     }} });
     const variant = try layers.prompt_variant(arena, &stack);
     try testing.expectEqual(.guide_single_read, variant);
+    try testing.expectEqualStrings(
+        prompt.head_of(.main, outcome_pieces.DEFAULT),
+        prompt.head_of_variant(.main, outcome_pieces.DEFAULT, variant),
+    );
+}
+
+test "prompt variant: shell_result keeps description and system prompt byte-identical" {
+    try expect_prompt_variant("\"shell_result\"", "", "");
+    const layers = @import("../settings/layers.zig");
+    var stack = layers.empty_stack();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    stack.set(.global, .{ .members = &.{.{
+        .key = "prompt_variant",
+        .value = "\"shell_result\"",
+    }} });
+    const variant = try layers.prompt_variant(arena, &stack);
+    try testing.expectEqual(.shell_result, variant);
     try testing.expectEqualStrings(
         prompt.head_of(.main, outcome_pieces.DEFAULT),
         prompt.head_of_variant(.main, outcome_pieces.DEFAULT, variant),

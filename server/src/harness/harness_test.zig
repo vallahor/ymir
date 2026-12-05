@@ -4411,3 +4411,241 @@ test "harness reference: bash commands use the warm shell" {
         try testing.expect(std.mem.startsWith(u8, result.text, prefix));
     }
 }
+
+fn write_fake_zig(fixture: *Fixture, script_body: []const u8) !void {
+    const io = testing.io;
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "root/zig", .data = script_body });
+    const f = try fixture.tmp.dir.openFile(io, "root/zig", .{});
+    defer f.close(io);
+    try f.setPermissions(io, .fromMode(0o755));
+}
+
+fn parse_log_path(text: []const u8) ?[]const u8 {
+    const marker = "; log ";
+    const start = (std.mem.find(u8, text, marker) orelse return null) + marker.len;
+    const rest = text[start..];
+    const end = std.mem.find(u8, rest, " (") orelse return null;
+    return rest[0..end];
+}
+
+test "bash: a failed build puts the first error lines and their notes before the tail" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.harness.prompt_variant = .shell_result;
+
+    try write_fake_zig(
+        &fixture,
+        "#!/bin/sh\n" ++
+            "cat <<'EOF' >&2\n" ++
+            "ui/ymui/kit/menu.zig:412:17: error: expected type 'u32', found 'usize'\n" ++
+            "    const x: u32 = len;\n" ++
+            "                   ^~~\n" ++
+            "ui/ymui/kit/menu.zig:412:17: note: unsigned 64-bit int cannot represent " ++
+            "all possible unsigned 32-bit values\n" ++
+            "ui/ymui/kit/menu.zig:455:9: error: unused local constant\n" ++
+            "FAIL kit: Menu type-ahead\n" ++
+            "Build Summary: 0/2 steps succeeded; 1 failed\n" ++
+            "tail-summary-noise-line\n" ++
+            "EOF\n" ++
+            "exit 1\n",
+    );
+    const res = fixture.bash(
+        \\{"command":"PATH=\"$PWD:$PATH\" zig build test"}
+    );
+    errdefer std.debug.print("got:\n{s}\n", .{res.text});
+    try testing.expect(res.failed);
+    try testing.expect(std.mem.startsWith(u8, res.text, "exit 1, "));
+    try testing.expect(std.mem.find(u8, res.text, "; 2 errors, 1 test failed; log ") != null);
+    const expected_body =
+        "ui/ymui/kit/menu.zig:412:17: error: expected type 'u32', found 'usize'\n" ++
+        "  note: unsigned 64-bit int cannot represent all possible unsigned 32-bit values\n" ++
+        "ui/ymui/kit/menu.zig:455:9: error: unused local constant\n" ++
+        "FAIL kit: Menu type-ahead\n";
+    try testing.expect(std.mem.endsWith(u8, res.text, expected_body));
+    try testing.expect(std.mem.find(u8, res.text, "tail-summary-noise-line") == null);
+    try testing.expect(std.mem.find(u8, res.text, "Build Summary:") == null);
+
+    // Finished background job also starts with the failure block.
+    const started = fixture.bash(
+        \\{"command":"PATH=\"$PWD:$PATH\" zig build test","background":true}
+    );
+    try testing.expect(!started.failed);
+    const sd = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        started.details_json,
+        .{},
+    );
+    defer sd.deinit();
+    const job_id = sd.value.object.get("job").?.string;
+    const wait_args = try fixture.arena_state.allocator().print(
+        "{{\"job\":\"{s}\",\"wait\":10}}",
+        .{job_id},
+    );
+    const ended = fixture.bash(wait_args);
+    errdefer std.debug.print("job got:\n{s}\n", .{ended.text});
+    try testing.expect(std.mem.startsWith(u8, ended.text, "exit 1, "));
+    try testing.expect(std.mem.find(u8, ended.text, "; 2 errors, 1 test failed; log ") != null);
+    try testing.expect(std.mem.endsWith(u8, ended.text, expected_body));
+    try testing.expect(std.mem.find(u8, ended.text, "tail-summary-noise-line") == null);
+}
+
+test "bash: a failed build keeps the whole output and names the log" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.harness.prompt_variant = .shell_result;
+
+    try write_fake_zig(
+        &fixture,
+        "#!/bin/sh\n" ++
+            "echo 'small-stdout-header'\n" ++
+            "echo 'src/a.zig:10:5: error: undeclared identifier' >&2\n" ++
+            "echo 'src/a.zig:10:5: note: declared nowhere' >&2\n" ++
+            "echo 'Build Summary: 0/1 steps succeeded; 1 failed' >&2\n" ++
+            "exit 1\n",
+    );
+    const res = fixture.bash(
+        \\{"command":"PATH=\"$PWD:$PATH\" zig build check"}
+    );
+    errdefer std.debug.print("got:\n{s}\n", .{res.text});
+    try testing.expect(res.failed);
+    const log_path = parse_log_path(res.text) orelse return error.MissingLogPath;
+    try testing.expect(log_path.len > 0);
+    const details = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        res.details_json,
+        .{},
+    );
+    defer details.deinit();
+    try testing.expectEqualStrings(log_path, details.value.object.get("spill").?.string);
+
+    const saved = try Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        log_path,
+        fixture.arena_state.allocator(),
+        .limited(64 * 1024),
+    );
+    try testing.expect(std.mem.find(u8, saved, "small-stdout-header") != null);
+    try testing.expect(
+        std.mem.find(u8, saved, "src/a.zig:10:5: error: undeclared identifier") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, saved, "Build Summary: 0/1 steps succeeded; 1 failed") != null,
+    );
+}
+
+test "bash: a passed command is unchanged" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    fixture.harness.prompt_variant = .reference;
+    const ref_res = fixture.bash(
+        \\{"command":"printf 'hello\\nworld\\n'"}
+    );
+    fixture.harness.prompt_variant = .shell_result;
+    const sr_res = fixture.bash(
+        \\{"command":"printf 'hello\\nworld\\n'"}
+    );
+    try testing.expect(!ref_res.failed);
+    try testing.expect(!sr_res.failed);
+    try testing.expectEqualStrings(ref_res.text, sr_res.text);
+    try testing.expect(std.mem.find(u8, sr_res.text, "; log ") == null);
+    try testing.expect(std.mem.find(u8, sr_res.text, "[filtered output:") == null);
+}
+
+test "bash: a build piped to grep gets the filtered line" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.harness.prompt_variant = .shell_result;
+
+    try write_fake_zig(
+        &fixture,
+        "#!/bin/sh\n" ++
+            "echo 'src/a.zig:10:5: error: boom' >&2\n" ++
+            "echo 'other-line' >&2\n" ++
+            "exit 1\n",
+    );
+    const want_note = "[filtered output: run the build without the pipe; " ++
+        "a failure shows its first errors and keeps the log]";
+
+    const piped_grep = fixture.bash(
+        \\{"command":"PATH=\"$PWD:$PATH\" zig build check 2>&1 | grep error"}
+    );
+    errdefer std.debug.print("grep got:\n{s}\n", .{piped_grep.text});
+    try testing.expect(std.mem.find(u8, piped_grep.text, "src/a.zig:10:5: error: boom") != null);
+    try testing.expect(std.mem.find(u8, piped_grep.text, want_note) != null);
+
+    const piped_tail = fixture.bash(
+        \\{"command":"PATH=\"$PWD:$PATH\" zig build check 2>&1 | tail -n 1"}
+    );
+    try testing.expect(std.mem.find(u8, piped_tail.text, "other-line") != null);
+    try testing.expect(std.mem.find(u8, piped_tail.text, want_note) != null);
+
+    const piped_head = fixture.bash(
+        \\{"command":"PATH=\"$PWD:$PATH\" zig build check 2>&1 | head -n 1"}
+    );
+    try testing.expect(std.mem.find(u8, piped_head.text, "src/a.zig:10:5: error: boom") != null);
+    try testing.expect(std.mem.find(u8, piped_head.text, want_note) != null);
+
+    // Non-heavy commands piped to grep do not get the filtered line.
+    const non_heavy = fixture.bash(
+        \\{"command":"printf 'alpha\\nbeta\\n' | grep alpha"}
+    );
+    try testing.expect(std.mem.find(u8, non_heavy.text, want_note) == null);
+
+    // Under reference, a piped build does not get the filtered line.
+    fixture.harness.prompt_variant = .reference;
+    const ref_piped = fixture.bash(
+        \\{"command":"PATH=\"$PWD:$PATH\" zig build check 2>&1 | grep error"}
+    );
+    try testing.expect(std.mem.find(u8, ref_piped.text, want_note) == null);
+}
+
+test "bash: the variant reference gives the old text" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try write_fake_zig(
+        &fixture,
+        "#!/bin/sh\n" ++
+            "cat <<'EOF' >&2\n" ++
+            "src/a.zig:10:5: error: expected 'u32'\n" ++
+            "src/a.zig:10:5: note: found 'usize'\n" ++
+            "Build Summary: 0/1 steps succeeded; 1 failed\n" ++
+            "EOF\n" ++
+            "exit 1\n",
+    );
+
+    // Default variant is reference.
+    try testing.expectEqual(.reference, fixture.harness.prompt_variant);
+    const ref_res = fixture.bash(
+        \\{"command":"PATH=\"$PWD:$PATH\" zig build check"}
+    );
+    errdefer std.debug.print("ref got:\n{s}\n", .{ref_res.text});
+    try testing.expect(ref_res.failed);
+    try testing.expect(!std.mem.startsWith(u8, ref_res.text, "exit 1, "));
+    try testing.expect(std.mem.find(u8, ref_res.text, "[exit 1 · ") != null);
+    try testing.expect(std.mem.find(u8, ref_res.text, "[errors: 2]") != null);
+    try testing.expect(std.mem.find(u8, ref_res.text, "Build Summary:") != null);
+    try testing.expect(std.mem.find(u8, ref_res.text, "; log ") == null);
+
+    // Under shell_result, the same command uses the new failure block.
+    fixture.harness.prompt_variant = .shell_result;
+    const sr_res = fixture.bash(
+        \\{"command":"PATH=\"$PWD:$PATH\" zig build check"}
+    );
+    try testing.expect(sr_res.failed);
+    try testing.expect(std.mem.startsWith(u8, sr_res.text, "exit 1, "));
+    try testing.expect(std.mem.find(u8, sr_res.text, "; 1 error; log ") != null);
+}

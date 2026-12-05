@@ -44,4 +44,5 @@ test {
     _ = @import("library_roots_test.zig");
     _ = @import("bash_known.zig");
     _ = @import("build_gate.zig");
+    _ = @import("failure_lines.zig");
 }
