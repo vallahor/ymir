@@ -58,6 +58,7 @@ pub const MACOS_CLASSIC_DARK: themes.Preset = .{
         .line_number_active = hex("#077cfd"),
         .line_active_bg = hex("#1d252f"),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .tool = hex("#7faef9"), // attribute sky blue
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
@@ -125,6 +126,7 @@ pub const MACOS_CLASSIC_LIGHT: themes.Preset = .{
         .line_number_active = hex("#0060de"),
         .line_active_bg = hex("#d7dfe9"),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .tool = hex("#6f42c1"), // type purple
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.

@@ -53,7 +53,7 @@ text 192,154.75 16x16 role=ui color=muted "‹" icon=chevron_left
 text 216,154.75 144x16 role=ui color=muted "Hide Work · 1 tool"
 text 759,154.75 16x16 role=ui color=muted "▾" icon=chevron_down
 text 192,178.25 16x16 role=ui color=muted "✎" icon=square_pen
-text 216,178.25 48x16 role=ui color=muted "Edited"
+text 216,178.25 48x16 role=ui color=tool "Edited"
 text 272,178.25 16x16 role=ui color=muted "▯" icon=file
 text 294,178.25 40x16 role=ui color=text "a.zig"
 rectangle 188,199 586x21.5 color=diff_remove radius=none
@@ -99,7 +99,7 @@ scissor_end 0,0 0x0
 text 702,446.25 28x14 role=small color=faint_text "Wrap"
 text 742,446.25 28x14 role=small color=faint_text "Copy"
 text 192,475.25 16x16 role=ui color=danger "✎" icon=square_pen
-text 216,475.25 112x16 role=ui color=muted "Failed to edit"
+text 216,475.25 112x16 role=ui color=tool "Failed to edit"
 text 336,475.25 16x16 role=ui color=muted "▯" icon=file
 text 358,475.25 40x16 role=ui color=text "b.zig"
 text 758,475.25 16x16 role=ui color=danger "×" icon=close

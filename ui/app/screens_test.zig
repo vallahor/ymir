@@ -1093,7 +1093,7 @@ test "timeline: only a visible running tool verb shimmers" {
     }
     try testing.expectEqual(1, overlays);
     try testing.expectEqual(1023, active.wake_at_ms.?);
-    try testing.expect(std.mem.find(u8, t.recorded(), "color=muted \"Ran\"") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "color=tool \"Ran\"") != null);
     ctx.reduce_motion = true;
     _ = try t.settle(ctx, &app);
     const still = try ymui.renderer.run_frame(ctx, &t, &app);
@@ -1101,7 +1101,7 @@ test "timeline: only a visible running tool verb shimmers" {
         if (item.kind == .custom) try testing.expect(item.kind.custom != .shimmer);
     }
     try testing.expectEqual(null, still.wake_at_ms);
-    try testing.expect(std.mem.find(u8, t.recorded(), "color=muted \"Reading\"") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "color=tool \"Reading\"") != null);
 }
 
 test "timeline: show work fold and script rows" {
