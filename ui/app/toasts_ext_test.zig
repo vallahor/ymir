@@ -181,6 +181,14 @@ test "toasts: stack_base_y lifts above overlapping composer and stays at margin 
     _ = try t.settle(ctx, &app);
     const clear = toasts_file.stack_base_y(ctx, 380);
     try testing.expectApproxEqAbs(default_base, clear, 0.5);
+
+    // With exited strip and right pane closed, toast lifts above ymir_exited so Restart works.
+    app.panels.hidden.set(.right, true);
+    app.agent_exited = true;
+    _ = try t.settle(ctx, &app);
+    const strip = ctx.box_of(ctx.find_tag("ymir_exited").?).?;
+    const above_strip = toasts_file.stack_base_y(ctx, 380);
+    try testing.expect(above_strip <= strip.y);
 }
 
 // reference: src/gui/app_toasts.odin:224

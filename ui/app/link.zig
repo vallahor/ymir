@@ -656,7 +656,7 @@ pub fn has_pending_work(app: *const App) bool {
 /// Does what the last frame asked. A failure is a notice; only a lost link is an error.
 pub fn perform(app: *App, client: *Client, arena: Allocator, project: Project) LinkError!void {
     const intent = app.take_intent();
-    if (app.open_details != null and intent != .open) {
+    if (app.open_details != null and intent != .open and intent != .restart_session) {
         if (finish_open(app, client, arena, intent)) |deferred| {
             if (deferred) return;
         } else |err| try report(app, client, "session details", err);
@@ -729,6 +729,12 @@ fn perform_intent(
                 if (app.workers.find(run.get())) |worker| app.open_worker(@backingInt(worker));
             }
             return; // Draw the snapshot before any auxiliary session RPC.
+        },
+        .restart_session => {
+            const current = app.current() orelse return;
+            const id = try arena.dupe(u8, current);
+            try open_sidebar(app, client, arena, id);
+            return;
         },
         .worker_read => {
             const tab = app.active_worker_tab() orelse return;
@@ -3083,6 +3089,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
             _ = try app.timeline.apply(scratch, event);
             return .applied;
         };
+        app.agent_exited = false;
         // A status line (an extension's notify, a refused settings file) shows above the
         // composer until the user dismisses it.
         if (status.status_line) |line| if (line.len > 0) {
@@ -3102,6 +3109,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     const was_compacting = app.timeline.running_compactions > 0;
     const draft_item = new_draft_item(app, event);
     const change = try app.timeline.apply(scratch, event);
+    if (change == .applied and event.type == .@"turn.started") app.agent_exited = false;
     const item_event = event.type == .@"item.started" or event.type == .@"item.completed";
     if (change == .applied and item_event) {
         if (event.item) |item| app.pending.delivered(item);
