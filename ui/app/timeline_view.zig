@@ -4096,13 +4096,33 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     const finding = view.find.shown;
     const goto_force = view.goto_pending != null;
-    // reference: src/gui/app_layout.odin:984-990 (a rail click puts its message at the top)
+    const measured_rows = !cells or view.rich_count > 0;
+    if (measured_rows) view.update_pixel_chat(ctx, options.spacing);
+    if (!cells) {
+        if (UserImages.of(options)) |images| {
+            try view.measure_user_images(gpa, ctx, timeline, images);
+        }
+    }
+    const last_first: u32 = if (measured_rows)
+        first_ending_at(view, ctx, count - 1, height)
+    else
+        count -| row_budget;
+    // reference: src/gui/app_rail.odin:200 (clamp target to max(content_h - view_h, 0)),
+    // src/gui/app_layout.odin:984-990, src/ui/widgets.odin:222-227 (stuck at scroll end)
+    var rail_tail = false;
     const rail_jump: ?u32 = if (view.rail_go) |rail_row| blk: {
         view.rail_go = null;
         if (rail_row + 1 < view.line_starts.items.len) {
-            view.away = true;
+            const target = @min(view.line_starts.items[rail_row], count - 1);
             view.cursor = null;
-            break :blk @min(view.line_starts.items[rail_row], count - 1);
+            if (target >= last_first) {
+                view.away = false;
+                view.follow_requested = true;
+                rail_tail = true;
+                break :blk null;
+            }
+            view.away = true;
+            break :blk target;
         }
         break :blk null;
     } else null;
@@ -4141,13 +4161,6 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         view.find.reveal(view, ctx, timeline)
     else
         null;
-    const measured_rows = !cells or view.rich_count > 0;
-    if (measured_rows) view.update_pixel_chat(ctx, options.spacing);
-    if (!cells) {
-        if (UserImages.of(options)) |images| {
-            try view.measure_user_images(gpa, ctx, timeline, images);
-        }
-    }
     // Put a find hit one-third down the viewport (`app_find.odin:298-309`) so context above it
     // shows.
     const find_top: ?u32 = if (find_target) |target_line|
@@ -4156,6 +4169,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         null;
     const reveal = if (unseen_jump) |u_line|
         u_line
+    else if (rail_tail)
+        count - 1
     else if (goto_force)
         view.reveal_goto(ctx, timeline)
     else if (goto_row_target != null)
@@ -4186,9 +4201,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .wheel_area = outer,
             .nudge = edge_rows(ctx, view.selection.edge),
             .measured = if (!measured_rows) null else .{
-                .last_first = first_ending_at(view, ctx, count - 1, height),
+                .last_first = last_first,
                 .reveal_first = if (unseen_jump) |u_line|
                     u_line
+                else if (rail_tail)
+                    last_first
                 else if (find_top) |top_line|
                     top_line
                 else if (resize_top) |r_line|
