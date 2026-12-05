@@ -25,6 +25,11 @@ const LineType = enum {
 
 const SystemSubtype = enum {
     init,
+    status,
+};
+
+const SystemStatus = enum {
+    requesting,
 };
 
 const StreamEventType = enum {
@@ -83,6 +88,10 @@ control_seq: u64 = 0,
 interrupt_pending: bool = false,
 message_open: bool = false,
 stream_stop_reason: wire.MessageStop = .stop,
+msg_usage: wire.UsageEvent = .{},
+msg_has_usage: bool = false,
+msg_ttft_ms: ?i64 = null,
+msg_model: []u8 = &.{},
 last_req_input: u64 = 0,
 last_req_cache_read: u64 = 0,
 last_req_cache_write: u64 = 0,
@@ -106,6 +115,7 @@ pub fn deinit(self: *StreamJsonAdapter) void {
     self.gpa.free(self.tool_name);
     if (self.session_id.len > 0) self.gpa.free(self.session_id);
     if (self.model.len > 0) self.gpa.free(self.model);
+    if (self.msg_model.len > 0) self.gpa.free(self.msg_model);
     free_string_map(self.gpa, &self.pending_asks);
     free_string_map(self.gpa, &self.pending_set_model);
     free_string_map(self.gpa, &self.open_tools);
@@ -332,6 +342,13 @@ fn decode_system(
                 },
             });
         },
+        .status => {
+            const st = std.meta.stringToEnum(SystemStatus, wire.json_str(root, "status")) orelse
+                return;
+            switch (st) {
+                .requesting => try events.append(arena, .request_start),
+            }
+        },
     }
 }
 
@@ -348,8 +365,15 @@ fn decode_stream_event(
         .message_start => {
             self.message_open = true;
             self.stream_stop_reason = .stop;
+            self.msg_usage = .{};
+            self.msg_has_usage = false;
+            self.msg_ttft_ms = wire.json_optional_i64(root, "ttft_ms");
             if (wire.json_field(ev, "message")) |msg| {
+                const mdl = wire.json_str(msg, "model");
+                if (mdl.len > 0) try set_owned(self.gpa, &self.msg_model, mdl);
                 if (wire.json_field(msg, "usage")) |u| {
+                    merge_usage(&self.msg_usage, parse_usage(u, 0));
+                    self.msg_has_usage = self.msg_usage.any_reported();
                     self.record_last_request_usage(u);
                 }
             }
@@ -381,15 +405,26 @@ fn decode_stream_event(
                 }
             }
             if (wire.json_field(ev, "usage")) |u| {
+                merge_usage(&self.msg_usage, parse_usage(u, 0));
+                if (self.msg_usage.any_reported()) self.msg_has_usage = true;
                 self.record_last_request_usage(u);
             }
         },
         .message_stop => {
             if (!self.message_open) return;
             self.message_open = false;
+            const mdl = if (self.msg_model.len > 0) self.msg_model else self.model;
             try events.append(arena, .{
-                .message_end = .{ .stop = self.stream_stop_reason },
+                .message_end = .{
+                    .stop = self.stream_stop_reason,
+                    .usage = if (self.msg_has_usage) self.msg_usage else null,
+                    .model = try arena.dupe(u8, mdl),
+                    .ttft_ms = self.msg_ttft_ms,
+                },
             });
+            self.msg_usage = .{};
+            self.msg_has_usage = false;
+            self.msg_ttft_ms = null;
         },
     }
 }
@@ -401,8 +436,14 @@ fn decode_assistant(
     events: *std.ArrayList(wire.Event),
 ) Allocator.Error!void {
     const msg = wire.json_field(root, "message") orelse return;
+    const mdl = wire.json_str(msg, "model");
+    if (mdl.len > 0) try set_owned(self.gpa, &self.msg_model, mdl);
     if (wire.json_field(msg, "usage")) |u| {
         const usage = parse_usage(u, 0);
+        if (self.message_open) {
+            merge_usage(&self.msg_usage, usage);
+            if (self.msg_usage.any_reported()) self.msg_has_usage = true;
+        }
         self.record_last_request_usage(u);
         try events.append(arena, .{ .usage = usage });
     }
@@ -634,6 +675,9 @@ fn decode_result(
     const was_interrupt = self.interrupt_pending;
     self.interrupt_pending = false;
     self.message_open = false;
+    self.msg_usage = .{};
+    self.msg_has_usage = false;
+    self.msg_ttft_ms = null;
     clear_string_map(self.gpa, &self.open_tools);
 
     if (was_interrupt and !is_success) {
@@ -672,15 +716,56 @@ fn record_last_request_usage(self: *StreamJsonAdapter, u: std.json.Value) void {
     }
 }
 
+fn merge_usage(dst: *wire.UsageEvent, src: wire.UsageEvent) void {
+    if (src.reported.input) {
+        dst.input = src.input;
+        dst.reported.input = true;
+    }
+    if (src.reported.output) {
+        dst.output = src.output;
+        dst.reported.output = true;
+    }
+    if (src.reported.cache_read) {
+        dst.cache_read = src.cache_read;
+        dst.reported.cache_read = true;
+    }
+    if (src.reported.cache_write) {
+        dst.cache_write = src.cache_write;
+        dst.cache_write_1h = src.cache_write_1h;
+        dst.reported.cache_write = true;
+    }
+    if (src.reported.thought) {
+        dst.thought = src.thought;
+        dst.reported.thought = true;
+    }
+    if (src.cost > 0) dst.cost = src.cost;
+}
+
 fn parse_usage(u: std.json.Value, cost: f64) wire.UsageEvent {
     const details = wire.json_field(u, "output_tokens_details");
+    const creation = wire.json_field(u, "cache_creation");
+    const inp = wire.json_optional_u64(u, "input_tokens");
+    const out = wire.json_optional_u64(u, "output_tokens");
+    const cr = wire.json_optional_u64(u, "cache_read_input_tokens");
+    const cw = wire.json_optional_u64(u, "cache_creation_input_tokens");
+    const cw_1h = wire.json_optional_u64(creation, "ephemeral_1h_input_tokens") orelse 0;
+    const th = wire.json_optional_u64(details, "thinking_tokens");
+    const cache_write = cw orelse 0;
     return .{
-        .input = wire.json_u64(u, "input_tokens"),
-        .output = wire.json_u64(u, "output_tokens"),
-        .cache_read = wire.json_u64(u, "cache_read_input_tokens"),
-        .cache_write = wire.json_u64(u, "cache_creation_input_tokens"),
-        .thought = wire.json_u64(details, "thinking_tokens"),
+        .input = inp orelse 0,
+        .output = out orelse 0,
+        .cache_read = cr orelse 0,
+        .cache_write = cache_write,
+        .cache_write_1h = @min(cache_write, cw_1h),
+        .thought = th orelse 0,
         .cost = cost,
+        .reported = .{
+            .input = inp != null,
+            .output = out != null,
+            .cache_read = cr != null,
+            .cache_write = cw != null,
+            .thought = th != null,
+        },
     };
 }
 

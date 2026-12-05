@@ -43,6 +43,7 @@ const settings_layers = @import("../settings/layers.zig");
 const notes_module = @import("../agent/notes.zig");
 const thinking_module = @import("../agent/thinking.zig");
 const transcript = @import("../agent/transcript.zig");
+const telemetry = @import("../telemetry.zig");
 const types = @import("../providers/types.zig");
 const agent_tools = @import("../agent/tools.zig");
 const codemode_module = @import("../codemode/codemode.zig");
@@ -341,6 +342,78 @@ const PendingApproval = struct {
     outcome: agent_module.ApprovalWait.Outcome = .deny,
 };
 
+const PendingToolCall = struct {
+    id: []u8,
+    name: []u8,
+    args_json: []u8,
+
+    fn deinit(self: *PendingToolCall, gpa: Allocator) void {
+        gpa.free(self.id);
+        gpa.free(self.name);
+        gpa.free(self.args_json);
+        self.* = undefined;
+    }
+};
+
+const PendingCall = struct {
+    active: bool = false,
+    start_wall_ms: i64 = 0,
+    start_ns: u64 = 0,
+    first_ns: ?u64 = null,
+    end_ns: ?u64 = null,
+    thinking: std.ArrayList(u8) = .empty,
+    text: std.ArrayList(u8) = .empty,
+    tool_calls: std.ArrayList(PendingToolCall) = .empty,
+    usage: ?wire.UsageEvent = null,
+    model: std.ArrayList(u8) = .empty,
+    stop: ?types.StopReason = null,
+    ttft_ms: ?i64 = null,
+
+    fn has_recordable_data(self: *const PendingCall) bool {
+        return self.thinking.items.len > 0 or self.text.items.len > 0 or
+            self.tool_calls.items.len > 0 or self.usage != null;
+    }
+
+    fn reset(self: *PendingCall, gpa: Allocator) void {
+        self.active = false;
+        self.start_wall_ms = 0;
+        self.start_ns = 0;
+        self.first_ns = null;
+        self.end_ns = null;
+        self.thinking.clearRetainingCapacity();
+        self.text.clearRetainingCapacity();
+        for (self.tool_calls.items) |*tc| tc.deinit(gpa);
+        self.tool_calls.clearRetainingCapacity();
+        self.usage = null;
+        self.model.clearRetainingCapacity();
+        self.stop = null;
+        self.ttft_ms = null;
+    }
+
+    fn deinit(self: *PendingCall, gpa: Allocator) void {
+        self.reset(gpa);
+        self.thinking.deinit(gpa);
+        self.text.deinit(gpa);
+        self.tool_calls.deinit(gpa);
+        self.model.deinit(gpa);
+        self.* = undefined;
+    }
+};
+
+const CodemodeMeta = struct {
+    details: []u8 = &.{},
+    ops: []types.NestedOp = &.{},
+    ops_dropped: u32 = 0,
+    script_calls: u32 = 0,
+    refused: bool = false,
+
+    fn deinit(self: *CodemodeMeta, gpa: Allocator) void {
+        if (self.details.len > 0) gpa.free(self.details);
+        if (self.ops.len > 0) gpa.free(self.ops);
+        self.* = undefined;
+    }
+};
+
 const ChildAction = union(enum) {
     start: struct {
         @"resume": []u8,
@@ -404,9 +477,11 @@ turn_terminal_emitted: bool = false,
 runner_message_open: bool = false,
 /// Number of MCP `codemode` tool calls actively executing on the MCP server thread.
 mcp_calls_in_flight: u32 = 0,
-/// A codemode call's result details (`run_codemode_cb`) by its product call id, until its tool
-/// end carries them as the item's `result`: the script's patches are in its `nestedCalls`.
-codemode_details: std.StringHashMapUnmanaged([]u8) = .empty,
+/// A codemode call's result metadata (`run_codemode_cb`) by its product call id, until its
+/// tool end carries `details` in the item's `result` and records `ops` in `agent_message`.
+codemode_details: std.StringHashMapUnmanaged(CodemodeMeta) = .empty,
+/// Current in-flight proxied model call buffered until its assistant row is written to session.db.
+pending_call: PendingCall = .{},
 prompt_seq: u64 = 0,
 next_approval_nonce: u64 = 1,
 pending_approval: ?PendingApproval = null,
@@ -663,6 +738,7 @@ pub fn deinit(self: *BackendDriver) void {
     self.catalog_warned.deinit(self.gpa);
     self.clear_codemode_details_locked();
     self.codemode_details.deinit(self.gpa);
+    self.pending_call.deinit(self.gpa);
     if (self.initialized) {
         self.fold_ctrl.deinit();
         self.session.deinit();
@@ -1297,12 +1373,29 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                 self.turn_usage_reported = false;
                 self.runner_message_open = false;
                 self.clear_codemode_details_locked();
+                self.pending_call.reset(self.gpa);
+                self.begin_pending_call_locked();
+            },
+            .request_start => {
+                if (!self.pending_call.has_recordable_data()) {
+                    self.begin_pending_call_locked();
+                }
             },
             .message_start => {
                 // Defer emitting `.message_start` to Runner until visible text arrives so
                 // thinking-only pre-tool turns do not create empty `agent_message` items.
             },
             .message_delta => |d| {
+                if (d.delta.len > 0) {
+                    if (!self.pending_call.active) self.begin_pending_call_locked();
+                    if (self.pending_call.first_ns == null) {
+                        self.pending_call.first_ns = self.clock.monotonic_ns();
+                    }
+                    switch (d.kind) {
+                        .text => try self.pending_call.text.appendSlice(self.gpa, d.delta),
+                        .thinking => try self.pending_call.thinking.appendSlice(self.gpa, d.delta),
+                    }
+                }
                 if (d.kind == .text and d.delta.len > 0) {
                     if (!self.runner_message_open) {
                         try self.push_simple_output_locked(.message_start);
@@ -1326,10 +1419,10 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                     else
                         "backend turn failed";
                     self.runner_message_open = false;
+                    self.pending_call.reset(self.gpa);
                     try self.push_failure_locked(msg);
                     emitted = true;
                 } else if (m.text.len > 0) {
-                    try self.record_assistant_log_locked(m.text);
                     if (!self.runner_message_open) {
                         try self.push_simple_output_locked(.message_start);
                     }
@@ -1348,7 +1441,42 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                     emitted = true;
                 }
             },
+            .model_call_end => |mc| {
+                if (!self.pending_call.active) self.begin_pending_call_locked();
+                self.pending_call.stop = map_message_stop(mc.stop);
+                if (mc.usage) |u| self.pending_call.usage = u;
+                if (mc.model.len > 0) {
+                    self.pending_call.model.clearRetainingCapacity();
+                    try self.pending_call.model.appendSlice(self.gpa, mc.model);
+                }
+                if (mc.ttft_ms) |ttft| self.pending_call.ttft_ms = ttft;
+                self.pending_call.end_ns = self.clock.monotonic_ns();
+                try self.flush_pending_call_locked();
+            },
+            .turn_usage => |u| {
+                if (self.pending_call.active and u.any_reported()) {
+                    self.pending_call.usage = u;
+                }
+            },
             .tool_execution_start => |t| {
+                if (!self.pending_call.active) self.begin_pending_call_locked();
+                const now_ns = self.clock.monotonic_ns();
+                if (self.pending_call.first_ns == null) self.pending_call.first_ns = now_ns;
+                if (self.desc.wire == .acp) self.pending_call.end_ns = now_ns;
+                self.pending_call.stop = .tool_use;
+                if (self.pending_call.tool_calls.items.len < agent_tools.CALLS_MAX) {
+                    const id_copy = try self.gpa.dupe(u8, t.call_id);
+                    errdefer self.gpa.free(id_copy);
+                    const name_copy = try self.gpa.dupe(u8, t.name);
+                    errdefer self.gpa.free(name_copy);
+                    const args_copy = try self.gpa.dupe(u8, t.args);
+                    errdefer self.gpa.free(args_copy);
+                    try self.pending_call.tool_calls.append(self.gpa, .{
+                        .id = id_copy,
+                        .name = name_copy,
+                        .args_json = args_copy,
+                    });
+                }
                 var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
                 errdefer arena_state.deinit();
                 const a = arena_state.allocator();
@@ -1366,15 +1494,33 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                 emitted = true;
             },
             .tool_execution_end => |t| {
+                // Flush the preceding assistant call (with its toolCall block) before writing
+                // the toolResult row so session.db keeps native assistant -> toolResult order.
+                if (self.pending_call.has_recordable_data()) {
+                    if (self.pending_call.stop == null) self.pending_call.stop = .tool_use;
+                    try self.flush_pending_call_locked();
+                }
+                var meta = self.take_codemode_meta_locked(t.call_id);
+                defer if (meta) |*m| m.deinit(self.gpa);
+                try self.record_tool_result_log_locked(
+                    t.call_id,
+                    t.name,
+                    t.text,
+                    t.is_error,
+                    if (meta) |*m| m else null,
+                );
+                // The next model call starts after this tool result returns to the backend.
+                self.begin_pending_call_locked();
+
                 var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
                 errdefer arena_state.deinit();
                 const a = arena_state.allocator();
                 const call_id = try a.dupe(u8, t.call_id);
                 const output_text = try a.dupe(u8, t.text);
-                const details = if (self.take_codemode_details_locked(t.call_id)) |kept| copy: {
-                    defer self.gpa.free(kept);
-                    break :copy try a.dupe(u8, kept);
-                } else "";
+                const details = if (meta) |m|
+                    if (m.details.len > 0) try a.dupe(u8, m.details) else ""
+                else
+                    "";
                 try self.outputs.append(self.gpa, .{
                     .arena = arena_state,
                     .output = .{ .tool_end = .{
@@ -1514,6 +1660,15 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
             },
             .agent_end => {},
             .agent_settled => |s| {
+                if (self.pending_call.has_recordable_data()) {
+                    if (self.pending_call.stop == null) {
+                        self.pending_call.stop = map_turn_stop(s.stop, s.aborted);
+                    }
+                    self.pending_call.end_ns = self.clock.monotonic_ns();
+                    try self.flush_pending_call_locked();
+                } else {
+                    self.pending_call.reset(self.gpa);
+                }
                 self.turn_active = false;
                 self.runner_message_open = false;
                 self.stats_snapshot.streaming = false;
@@ -1729,10 +1884,21 @@ fn run_codemode_cb(
         .approval = self.approval_wait(),
     }, abort);
     // The details carry the script's patches; the native agent masks them the same way.
-    if (res.details.len > 0) {
-        const arena = arena_state.allocator();
-        const masked = try secret_mask.mask_json(arena, res.details, tool.secrets);
-        try self.keep_codemode_details(parent_call_id, masked.text);
+    const arena = arena_state.allocator();
+    const masked_details = if (res.details.len > 0)
+        (try secret_mask.mask_json(arena, res.details, tool.secrets)).text
+    else
+        "";
+    if (masked_details.len > 0 or res.ops.len > 0 or res.ops_dropped > 0 or
+        res.nested.len > 0 or res.refused)
+    {
+        try self.keep_codemode_meta(parent_call_id, .{
+            .details = masked_details,
+            .ops = res.ops,
+            .ops_dropped = res.ops_dropped,
+            .script_calls = @intCast(@min(res.nested.len, std.math.maxInt(u32))),
+            .refused = res.refused,
+        });
     }
     return .{
         .text = try gpa.dupe(u8, res.text),
@@ -1740,28 +1906,52 @@ fn run_codemode_cb(
     };
 }
 
-/// Keeps `details` until the tool end of `call_id`; an empty call id has no tool end to match.
-fn keep_codemode_details(
+const CodemodeMetaInput = struct {
+    details: []const u8 = "",
+    ops: []const types.NestedOp = &.{},
+    ops_dropped: u32 = 0,
+    script_calls: u32 = 0,
+    refused: bool = false,
+};
+
+/// Keeps codemode result metadata until the tool end of `call_id`.
+fn keep_codemode_meta(
     self: *BackendDriver,
     call_id: []const u8,
-    details: []const u8,
+    input: CodemodeMetaInput,
 ) Allocator.Error!void {
-    assert(details.len > 0);
     if (call_id.len == 0) return;
     self.mu.lockUncancelable(self.io);
     defer self.mu.unlock(self.io);
-    if (self.take_codemode_details_locked(call_id)) |old| self.gpa.free(old);
-    // At the limit the tool end has no details: the item shows no patch, as before.
+    if (self.take_codemode_meta_locked(call_id)) |old_val| {
+        var old = old_val;
+        old.deinit(self.gpa);
+    }
+    // At the limit the tool end has no metadata: the item shows no patch, as before.
     if (self.codemode_details.count() >= CODEMODE_DETAILS_MAX) return;
     const key = try self.gpa.dupe(u8, call_id);
     errdefer self.gpa.free(key);
-    const value = try self.gpa.dupe(u8, details);
-    errdefer self.gpa.free(value);
-    try self.codemode_details.put(self.gpa, key, value);
+    const details: []u8 = if (input.details.len > 0)
+        try self.gpa.dupe(u8, input.details)
+    else
+        &.{};
+    errdefer if (details.len > 0) self.gpa.free(details);
+    const ops: []types.NestedOp = if (input.ops.len > 0)
+        try self.gpa.dupe(types.NestedOp, input.ops)
+    else
+        &.{};
+    errdefer if (ops.len > 0) self.gpa.free(ops);
+    try self.codemode_details.put(self.gpa, key, .{
+        .details = details,
+        .ops = ops,
+        .ops_dropped = input.ops_dropped,
+        .script_calls = input.script_calls,
+        .refused = input.refused,
+    });
 }
 
-/// The kept details of `call_id`, now owned by the caller; null: none.
-fn take_codemode_details_locked(self: *BackendDriver, call_id: []const u8) ?[]u8 {
+/// The kept metadata of `call_id`, now owned by the caller; null: none.
+fn take_codemode_meta_locked(self: *BackendDriver, call_id: []const u8) ?CodemodeMeta {
     const entry = self.codemode_details.fetchRemove(call_id) orelse return null;
     self.gpa.free(entry.key);
     return entry.value;
@@ -1771,7 +1961,7 @@ fn clear_codemode_details_locked(self: *BackendDriver) void {
     var entries = self.codemode_details.iterator();
     while (entries.next()) |entry| {
         self.gpa.free(entry.key_ptr.*);
-        self.gpa.free(entry.value_ptr.*);
+        entry.value_ptr.deinit(self.gpa);
     }
     self.codemode_details.clearRetainingCapacity();
 }
@@ -2478,22 +2668,182 @@ fn record_user_log_locked(self: *BackendDriver, input: protocol.Input) Allocator
     }
 }
 
-fn record_assistant_log_locked(self: *BackendDriver, text: []const u8) Allocator.Error!void {
+fn map_message_stop(stop: wire.MessageStop) types.StopReason {
+    return switch (stop) {
+        .tool_use => .tool_use,
+        .length => .length,
+        .stop, .other => .end_turn,
+    };
+}
+
+fn map_turn_stop(stop: wire.TurnStop, aborted: bool) types.StopReason {
+    if (aborted) return .cancelled;
+    return switch (stop) {
+        .length => .length,
+        .cancelled => .cancelled,
+        .end_turn, .@"error" => .end_turn,
+    };
+}
+
+fn begin_pending_call_locked(self: *BackendDriver) void {
+    self.pending_call.reset(self.gpa);
+    self.pending_call.active = true;
+    self.pending_call.start_wall_ms = self.clock.wall_ms();
+    self.pending_call.start_ns = self.clock.monotonic_ns();
+}
+
+fn qualified_call_model_locked(
+    self: *const BackendDriver,
+    arena: Allocator,
+    call_model: []const u8,
+) Allocator.Error![]const u8 {
+    const session_model = if (self.initialized) self.session.get_state().model else "";
+    const raw = if (call_model.len > 0)
+        call_model
+    else if (self.selected_model.items.len > 0)
+        self.selected_model.items
+    else if (self.stats_model_buf.items.len > 0)
+        self.stats_model_buf.items
+    else if (session_model.len > 0)
+        session_model
+    else
+        return self.desc.id;
+    if (std.mem.findScalar(u8, raw, '/') != null) return raw;
+    return std.fmt.allocPrint(arena, "{s}/{s}", .{ self.desc.id, raw });
+}
+
+fn build_request_time_locked(self: *const BackendDriver) types.RequestTime {
+    const start_wall = self.pending_call.start_wall_ms;
+    const start_ns = self.pending_call.start_ns;
+    const end_ns = self.pending_call.end_ns orelse self.clock.monotonic_ns();
+    const duration_ns = end_ns -| start_ns;
+    const end_ms = start_wall +| @as(i64, @intCast(duration_ns / std.time.ns_per_ms));
+    var first_ms: ?i64 = null;
+    if (self.pending_call.ttft_ms) |ttft| {
+        if (ttft >= 0) {
+            const candidate = start_wall +| ttft;
+            if (candidate <= end_ms) first_ms = candidate;
+        }
+    }
+    if (first_ms == null) {
+        if (self.pending_call.first_ns) |fns| {
+            const offset_ns = @min(fns -| start_ns, duration_ns);
+            first_ms = start_wall +| @as(i64, @intCast(offset_ns / std.time.ns_per_ms));
+        }
+    }
+    return .{
+        .request_start_ms = start_wall,
+        .request_end_ms = end_ms,
+        .first_token_ms = first_ms,
+    };
+}
+
+fn flush_pending_call_locked(self: *BackendDriver) Allocator.Error!void {
+    defer self.pending_call.reset(self.gpa);
+    if (!self.pending_call.has_recordable_data()) return;
     const append = self.log.append_fn orelse return;
-    if (text.len == 0) return;
+
     var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const blocks = [_]types.Block{.{ .text = text }};
-    const msg: types.Message = .{ .role = .assistant, .blocks = &blocks };
-    const at_ms = self.clock.wall_ms();
-    const rows = try transcript.rows_of(arena, msg, null, .{}, at_ms);
+
+    var blocks: std.ArrayList(types.Block) = .empty;
+    if (self.pending_call.thinking.items.len > 0) {
+        try blocks.append(arena, .{ .thinking = .{ .text = self.pending_call.thinking.items } });
+    }
+    if (self.pending_call.text.items.len > 0) {
+        try blocks.append(arena, .{ .text = self.pending_call.text.items });
+    }
+    for (self.pending_call.tool_calls.items) |tc| {
+        try blocks.append(arena, .{ .tool_call = .{
+            .id = tc.id,
+            .name = tc.name,
+            .args_json = tc.args_json,
+        } });
+    }
+
+    const req_time = self.build_request_time_locked();
+    const model = try self.qualified_call_model_locked(arena, self.pending_call.model.items);
+    const usage: types.Usage = if (self.pending_call.usage) |u| .{
+        .input = u.input,
+        .output = u.output,
+        .cache_read = u.cache_read,
+        .cache_write = u.cache_write,
+        .cache_write_1h = u.cache_write_1h,
+        .reported = .{
+            .input = u.reported.input,
+            .output = u.reported.output,
+            .cache_read = u.reported.cache_read,
+            .cache_write = u.reported.cache_write,
+        },
+    } else .{};
+    const thinking_tokens: ?u64 = if (self.pending_call.usage) |u|
+        if (u.reported.thought) u.thought else null
+    else
+        null;
+    const stop: types.StopReason = self.pending_call.stop orelse
+        if (self.pending_call.tool_calls.items.len > 0) .tool_use else .end_turn;
+
+    const msg: types.Message = .{ .role = .assistant, .blocks = blocks.items };
+    const at_ms = req_time.request_end_ms;
+    const rows = try transcript.rows_of(arena, msg, null, .{
+        .answer = .{
+            .model = model,
+            .usage = usage,
+            .cost = .{ .reported = 0 },
+            .stop = stop,
+            .request_time = req_time,
+            .thinking = thinking_tokens,
+            .null_unreported = true,
+        },
+    }, at_ms);
     const window: u64 = if (self.stats_snapshot.context_window > 0)
         @intCast(self.stats_snapshot.context_window)
     else
         0;
     for (rows) |row| {
         if (append(self.log.context, at_ms, row, window)) |n| {
+            if (n > self.last_seen_log_row) self.last_seen_log_row = n;
+        }
+    }
+    self.log.record_request(.answer, req_time);
+}
+
+fn record_tool_result_log_locked(
+    self: *BackendDriver,
+    call_id: []const u8,
+    tool_name: []const u8,
+    result_text: []const u8,
+    is_error: bool,
+    meta: ?*const CodemodeMeta,
+) Allocator.Error!void {
+    const append = self.log.append_fn orelse return;
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const parts = [_]types.ResultPart{.{ .text = result_text }};
+    const result_blocks = [_]types.Block{.{ .tool_result = .{
+        .call_id = call_id,
+        .parts = &parts,
+        .is_error = is_error,
+        .details = if (meta) |m| m.details else "",
+        .ops = if (meta) |m| m.ops else &.{},
+        .ops_dropped = if (meta) |m| m.ops_dropped else 0,
+        .script_calls = if (meta) |m| m.script_calls else 0,
+        .refused = if (meta) |m| m.refused else false,
+    } }};
+    const call_blocks = [_]types.Block{.{ .tool_call = .{
+        .id = call_id,
+        .name = tool_name,
+        .args_json = "{}",
+    } }};
+    const msg: types.Message = .{ .role = .user, .blocks = &result_blocks };
+    const calls: types.Message = .{ .role = .assistant, .blocks = &call_blocks };
+    const at_ms = self.clock.wall_ms();
+    const rows = try transcript.rows_of(arena, msg, calls, .{}, at_ms);
+    for (rows) |row| {
+        if (append(self.log.context, at_ms, row, 0)) |n| {
             if (n > self.last_seen_log_row) self.last_seen_log_row = n;
         }
     }

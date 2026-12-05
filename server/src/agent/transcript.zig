@@ -104,6 +104,11 @@ pub const AnswerUsage = struct {
     request_time: ?types.RequestTime = null,
     /// Why the request's cached prefix changed.
     cache_why: cache_watch.Why = .{},
+    /// Thinking/reasoning tokens when reported by the backend.
+    thinking: ?u64 = null,
+    /// When true, usage fields not reported by the backend are written as JSON `null` instead
+    /// of `0`. Native runs keep `false` so existing native rows stay byte-identical.
+    null_unreported: bool = false,
 };
 
 /// The rows of `message`, in `arena`. `calls`: the assistant message before it, whose calls
@@ -203,11 +208,21 @@ fn write_answer_usage(w: *Writer, answer: *const AnswerUsage) Writer.Error!void 
     try w.writeAll(",\"model\":");
     try codec.write_string(w, answer.model);
     const usage = answer.usage;
-    try w.print(
-        ",\"usage\":{{\"input\":{d},\"output\":{d},\"cacheRead\":{d},\"cacheWrite\":{d}",
-        .{ usage.input, usage.output, usage.cache_read, usage.cache_write },
-    );
+    const null_missing = answer.null_unreported;
+    try w.writeAll(",\"usage\":{\"input\":");
+    try write_usage_count(w, usage.input, usage.reported.input, null_missing);
+    try w.writeAll(",\"output\":");
+    try write_usage_count(w, usage.output, usage.reported.output, null_missing);
+    try w.writeAll(",\"cacheRead\":");
+    try write_usage_count(w, usage.cache_read, usage.reported.cache_read, null_missing);
+    try w.writeAll(",\"cacheWrite\":");
+    try write_usage_count(w, usage.cache_write, usage.reported.cache_write, null_missing);
     if (usage.cache_write_1h > 0) try w.print(",\"cacheWrite1h\":{d}", .{usage.cache_write_1h});
+    if (answer.thinking) |thought| {
+        try w.print(",\"thinking\":{d}", .{thought});
+    } else if (null_missing) {
+        try w.writeAll(",\"thinking\":null");
+    }
     // `cost.total` holds the reported amount. An estimate is separate from that amount.
     const reported = if (answer.cost == .reported) answer.cost.reported else 0;
     const estimated = if (answer.cost == .estimated) answer.cost.estimated else 0;
@@ -227,12 +242,29 @@ fn write_answer_usage(w: *Writer, answer: *const AnswerUsage) Writer.Error!void 
         try w.print(",\"request_start_ms\":{d},\"request_end_ms\":{d}", .{
             time.request_start_ms, time.request_end_ms,
         });
-        if (time.first_token_ms) |ms| try w.print(",\"first_token_ms\":{d}", .{ms});
+        if (time.first_token_ms) |ms| {
+            try w.print(",\"first_token_ms\":{d}", .{ms});
+        } else if (null_missing) {
+            try w.writeAll(",\"first_token_ms\":null");
+        }
     }
     const why = answer.cache_why;
     if (why.cause != .none) {
         try w.print(",\"cacheWhy\":\"{s}\"", .{why.cause.name()});
         if (why.bytes > 0) try w.print(",\"cacheWhyBytes\":{d}", .{why.bytes});
+    }
+}
+
+fn write_usage_count(
+    w: *Writer,
+    value: u64,
+    was_reported: bool,
+    null_missing: bool,
+) Writer.Error!void {
+    if (was_reported or !null_missing) {
+        try w.print("{d}", .{value});
+    } else {
+        try w.writeAll("null");
     }
 }
 
@@ -1380,4 +1412,56 @@ test "agent transcript: cross-provider resume drops foreign signed thinking and 
     try testing.expect(std.mem.find(u8, gem_to_anth, gemini_sig) == null);
     try testing.expect(std.mem.find(u8, gem_to_anth, "Gemini thought.") == null);
     try testing.expect(std.mem.find(u8, gem_to_anth, "Gemini reply.") != null);
+}
+
+test "agent transcript: null_unreported writes null for missing fields without altering native" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const msg: types.Message = .{ .role = .assistant, .blocks = &.{.{ .text = "hi" }} };
+
+    const req_time: types.RequestTime = .{
+        .request_start_ms = 100,
+        .request_end_ms = 200,
+        .first_token_ms = null,
+    };
+
+    // Native default keeps 0s and omits thinking / null first_token_ms.
+    const native_rows = try rows_of(arena, msg, null, .{
+        .answer = .{
+            .model = "openai-chatgpt/gpt-6.2-sol",
+            .usage = .{ .input = 10, .output = 4, .reported = .{ .input = true, .output = true } },
+            .cost = .{ .reported = 0 },
+            .stop = .end_turn,
+            .request_time = req_time,
+        },
+    }, 200);
+    const zero_cache = "\"cacheRead\":0,\"cacheWrite\":0";
+    try testing.expect(std.mem.find(u8, native_rows[0], zero_cache) != null);
+    try testing.expect(std.mem.find(u8, native_rows[0], "\"thinking\"") == null);
+    try testing.expect(std.mem.find(u8, native_rows[0], "\"first_token_ms\"") == null);
+
+    // Proxied mode writes null for unreported fields and preserves explicit reported 0.
+    const proxied_rows = try rows_of(arena, msg, null, .{
+        .answer = .{
+            .model = "antigravity/gemini-4-neon",
+            .usage = .{
+                .input = 10,
+                .output = 4,
+                .cache_read = 0,
+                .reported = .{ .input = true, .output = true, .cache_read = true },
+            },
+            .cost = .{ .reported = 0 },
+            .stop = .end_turn,
+            .request_time = req_time,
+            .thinking = null,
+            .null_unreported = true,
+        },
+    }, 200);
+    try testing.expect(std.mem.find(
+        u8,
+        proxied_rows[0],
+        "\"input\":10,\"output\":4,\"cacheRead\":0,\"cacheWrite\":null,\"thinking\":null",
+    ) != null);
+    try testing.expect(std.mem.find(u8, proxied_rows[0], "\"first_token_ms\":null") != null);
 }
