@@ -8481,7 +8481,7 @@ test "reference explore: a worker's start notice holds the start evidence only w
     }
 }
 
-test "start scout: the first notice of a start with no scout holds the definitions of the file its task names" {
+test "start scout: a start with no scout puts the file its task names in the first notice" {
     const testing = std.testing;
     const io = testing.io;
     const gpa = testing.allocator;

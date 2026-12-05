@@ -663,7 +663,7 @@ test "workers tools: start refuses invalid scout recipes before admission" {
     }
 }
 
-test "start scout: a task that names checkout files gets their recipe; scout_skip on it is refused" {
+test "start scout: a task that names checkout files gets their recipe; its scout_skip is refused" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
