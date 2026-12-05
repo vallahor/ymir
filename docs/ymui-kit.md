@@ -8,7 +8,7 @@ has one implementation and a bug has one place to fix. The element API under the
 
 - One file per component: `ui/ymui/kit/<name>.zig`. One re-export line in
   `ui/ymui/components.zig` (`pub const Gap = @import("kit/gap.zig");`). `ui/ymui/root.zig`
-  also exports `Badge`, `Button`, `Clipboard`, `IconButton`, `Spinner` and `Toggle` as
+  also exports `Badge`, `Button`, `Clipboard`, `IconButton`, `Spinner`, `Tag` and `Toggle` as
   `ymui.<Name>`.
 - An element component is a function that returns an `elements.Element`: a preset `div()`, or a
   `widget` with its own `lower`. Its chain is the `Element` chain, so layout, paint, `tag`,
@@ -47,10 +47,11 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 |---|---|---|---|
 | `Button` | kit/button.zig | ComponentsPage.zig:120 | 189 |
 | `IconButton` | kit/icon_button.zig | ComponentsPage.zig:214, 279, 281 | 44 |
-| `Spinner` | kit/spinner.zig | ComponentsPage.zig:271 | 0 |
-| `Badge` | kit/badge.zig | ComponentsPage.zig:268 | 12 |
-| `Toggle` | kit/toggle.zig | ComponentsPage.zig:272 | 30 |
-| `Clipboard` | kit/clipboard.zig | ComponentsPage.zig:274 | 0 |
+| `Spinner` | kit/spinner.zig | ComponentsPage.zig:325 | 3 |
+| `Badge` | kit/badge.zig | ComponentsPage.zig:321 | 1 |
+| `Tag` | kit/tag.zig | ComponentsPage.zig:323 | 2 |
+| `Toggle` | kit/toggle.zig | ComponentsPage.zig:326 | 30 |
+| `Clipboard` | kit/clipboard.zig | ComponentsPage.zig:328 | 17 |
 | `KeyHint` | kit/key_hint.zig | ComponentsPage.zig:227 | 1 |
 | `OptionRow` | kit/option_row.zig | ComponentsPage.zig:205 | 1 |
 | `ChoiceRow` | kit/choice_row.zig | ComponentsPage.zig section_kit | 4 |
@@ -168,10 +169,13 @@ if (try ymui.Toggle.draw(ctx, @src(), "", &on, .{
 
 ### Clipboard
 
-A copy button. A click, Enter or Space copies the value and shows the check for a while. The
-UI owns the feedback, not the caller.
+A copy button. A click, Enter or Space copies the value and shows the check or "Copied" for
+`Clipboard.FEEDBACK_MS` (1500 ms). The UI owns the feedback, not the caller, and tags every
+instance with `Clipboard.COMPONENT_TAG` (`"clipboard"`).
 
-- Chain: `Clipboard.new(value)`, `.tag`, `.tooltip`. Begin/end: `Clipboard.draw`.
+- Chain: `Clipboard.new(value)`, `Clipboard.action(value, label)`, `.tag`, `.tooltip`.
+- Begin/end: `Clipboard.draw` (`Look`: `.control`, `.action_text`, `.inline_text`, `.plain_icon`;
+  `Feedback`: `.replace`, `.beside_before`, `.beside_after`).
 
 ```zig
 // ui/ymui/ComponentsPage.zig:274
@@ -228,10 +232,27 @@ events, no tab stop.
 - Chain: `Badge.new(text, tone)`. Begin/end: `Badge.draw(ctx, @src(), text, Badge.Options)`.
 
 ```zig
-// ui/ymui/ComponentsPage.zig:268
+// ui/ymui/ComponentsPage.zig:321
 .child(Badge.new("Online", .success).tag("comp_kit_badge"))
 // ui/app/ask_card.zig:1617
 try ymui.Badge.draw(ctx, @src(), TEXT_RECOMMENDED, .{
+```
+
+### Tag
+
+A chip with a short label, optional tone, optional close button and optional click action. It
+replaces `badge.tag`.
+
+- Chain: `Tag.new(text, tone)` (closable), `Tag.closable(text, Tag.ElementOptions)`,
+  `Tag.chip(name, text)` (clickable chip without close button).
+- Begin/end: `Tag.draw(ctx, @src(), text, Tag.Options)` returns `Tag.Result` (`id`, `clicked`,
+  `removed`); `Tag.remove_id` gives the close button's focus target.
+
+```zig
+// ui/ymui/ComponentsPage.zig:323
+.child(Tag.new("Zig", .accent).tag("comp_kit_tag"))
+// ui/app/mention_chips.zig:483
+const res = try ymui.Tag.draw(ctx, src, label, .{
 ```
 
 ### KeyHint
@@ -749,6 +770,7 @@ These are gone. Use the kit component in the right column.
 | `buttons.zig` (`buttons.button`, `buttons.icon_only`) | `Button`, `IconButton` |
 | `IconAction` | `IconButton.action` (or `IconButton.Options{ .shape = .action }`) |
 | `badge.kbd`, `Kbd` | `KeyHint` |
+| `badge.tag` | `Tag` |
 | `progress.spinner` | `Spinner` |
 | `copy_button` | `Clipboard` |
 | `component.toggle` | `Toggle` |

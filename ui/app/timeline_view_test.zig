@@ -728,7 +728,7 @@ test "markdown: copy the fence source and show a timed check for that fence" {
     try testing.expect(std.mem.find(u8, copied, "\"Copied\"") != null);
     try testing.expect(std.mem.find(u8, copied, "\"after\"") != null);
     const deadline = f.ctx.wake_at_ms orelse return error.MissingCopyDeadline;
-    try testing.expectEqual(clicked_at + 1200, deadline);
+    try testing.expectEqual(clicked_at + ymui.Clipboard.FEEDBACK_MS, deadline);
     f.renderer.clock_ms = deadline;
     const expired = try f.record();
     try testing.expect(std.mem.find(u8, expired, "icon=check") == null);

@@ -92,20 +92,24 @@ pub fn draw(state: *PullRequests, ctx: *Ctx, width: f32) Error!Action {
 }
 
 fn loading(ctx: *Ctx) Error!Action {
-    return notice(ctx, .loader_circle, "Loading…", "", .none);
+    return notice(ctx, null, "Loading…", "", .none);
 }
 
 const NoticeAction = enum { none, retry, settings, retry_settings };
 fn notice(
     ctx: *Ctx,
-    icon: Icon,
+    icon: ?Icon,
     title: []const u8,
     body: []const u8,
     action: NoticeAction,
 ) Error!Action {
     var tree = elements.open(ctx);
+    const mark = if (icon) |glyph|
+        elements.text(glyph.glyph()).icon(glyph).text_color(.muted)
+    else
+        ymui.components.Spinner.new("pr_loading").tag("pr_loading");
     var column = div().at(@src()).flex_col().w(.grow).h(.grow).items_center().justify_center()
-        .p(.lg).gap(.sm).child(elements.text(icon.glyph()).icon(icon).text_color(.muted))
+        .p(.lg).gap(.sm).child(mark)
         .child(elements.text(title).tag("pr_notice").text_role(.bold));
     if (body.len > 0) column = column.child(elements.text(body).text_color(.muted));
     const box = try tree.begin_free(ctx, column);
@@ -147,11 +151,11 @@ fn toolbar(ctx: *Ctx, comptime src: std.lang.SourceLocation, height: f32) Error!
 }
 
 fn refresh(state: *PullRequests, ctx: *Ctx, request: gh.Request) Error!void {
-    if (try ymui.IconButton.button(ctx, @src(), if (state.busy()) .loader_circle else .refresh, .{
+    if (try ymui.IconButton.button(ctx, @src(), .refresh, .{
         .tag = "pr_refresh",
         .accessible_label = "Refresh",
         .tooltip_text = "Refresh",
-        .disabled = state.busy(),
+        .loading = state.busy(),
     })) {
         state.ask(request, ctx.now_ms, true);
         ctx.refresh(@src());
@@ -286,12 +290,20 @@ fn row_draw(ctx: *Ctx, id: ymui.Id, row: gh.Row, height: f32, ring: bool) Error!
     }
     if (row.commits.nodes.len > 0) {
         if (row.commits.nodes[0].commit.statusCheckRollup) |rollup| {
-            const check: Icon = switch (rollup.state) {
-                .SUCCESS => .circle_check,
-                .FAILURE, .ERROR => .circle_x,
-                .PENDING, .EXPECTED => .loader_circle,
-            };
-            _ = try ymui.label(ctx, @src(), check.glyph(), .{ .icon = check, .color = .muted });
+            switch (rollup.state) {
+                .SUCCESS => _ = try ymui.label(ctx, @src(), Icon.circle_check.glyph(), .{
+                    .icon = .circle_check,
+                    .color = .muted,
+                }),
+                .FAILURE, .ERROR => _ = try ymui.label(ctx, @src(), Icon.circle_x.glyph(), .{
+                    .icon = .circle_x,
+                    .color = .muted,
+                }),
+                .PENDING, .EXPECTED => try ymui.Spinner.draw(ctx, @src(), .{
+                    .size = .compact,
+                    .accessible_label = "Checks pending",
+                }),
+            }
         }
     }
     if (row.comments.totalCount > 0) {
@@ -414,13 +426,25 @@ fn summary(ctx: *Ctx, detail: gh.Detail) Error!void {
     for (0..detail.checks.len) |at| {
         const check = detail.checks.get(at);
         if (check.name.len == 0) continue;
-        const icon: Icon = switch (check.state) {
-            .pass => .circle_check,
-            .fail => .circle_x,
-            .pending => .loader_circle,
-            .skip => .circle,
-        };
-        _ = try ymui.label(ctx, @src(), check.name, .{ .icon = icon, .key = .{ .number = at } });
+        if (check.state == .pending) {
+            var row_tree = elements.open(ctx);
+            defer row_tree.close();
+            try row_tree.lower(ctx, div().at(@src()).key(at).items_center().gap(.xs)
+                .child(ymui.components.Spinner.new("pr_check_pending").control(.compact)
+                    .label("Check pending"))
+                .child(elements.text(check.name)));
+        } else {
+            const icon: Icon = switch (check.state) {
+                .pass => .circle_check,
+                .fail => .circle_x,
+                .skip => .circle,
+                .pending => unreachable,
+            };
+            _ = try ymui.label(ctx, @src(), check.name, .{
+                .icon = icon,
+                .key = .{ .number = at },
+            });
+        }
     }
     _ = try ymui.label(ctx, @src(), "Reviewers", .{ .role = .bold });
     for (detail.pull.requested_reviewers, 0..) |user, at| {
