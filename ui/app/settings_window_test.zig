@@ -843,15 +843,17 @@ test "settings window: gear needs a main session before it offers writable field
     try testing.expect(s.has("settings_window") and !s.has("palette_body"));
     try testing.expect(s.has("settings_session_note") and !s.has("settings_row"));
     try testing.expectEqual(.none, s.app.intent);
+    try s.click("settings_close");
+    try testing.expect(!s.has("settings_window"));
     try s.app.set_current("s_main");
     try s.app.workers.update(.{ .session = "s_worker", .state = "running" });
     s.app.workers.open(0);
     try s.settle();
     try testing.expect(s.app.active_worker_tab() != null);
     try s.click("side_settings");
-    try testing.expect(!s.has("settings_window") and !s.has("palette_body"));
-    // Check before take_intent: it suppresses worker writes and would mask a routing defect.
-    try testing.expectEqual(.none, s.app.intent);
+    try testing.expect(s.has("settings_window") and !s.has("palette_body"));
+    try testing.expect(!s.has("settings_session_note"));
+    try testing.expectEqual(.palette_load, s.app.intent);
 }
 
 test "settings window: slash focuses navigation search and does not edit the prompt" {
@@ -2374,4 +2376,91 @@ test "settings window: general controls appear above session note when no main s
     const start_box = s.ctx.box_of(s.ctx.find_tag("set_start_at").?).?;
     const note_box = s.ctx.box_of(s.ctx.find_tag("settings_session_note").?).?;
     try testing.expect(start_box.y < note_box.y);
+}
+
+fn expect_settings_modal_over_worker(s: *Screen) !void {
+    const id = s.ctx.find_tag("settings_window") orelse return error.TagNotFound;
+    var drawn_on_modal = false;
+    for (s.ctx.commands.items) |cmd| {
+        if (cmd.z != ymui.layer.Layer.modal.z() or cmd.data == .none) continue;
+        if (s.ctx.data.items[@backingInt(cmd.data)].id == id) {
+            drawn_on_modal = true;
+            break;
+        }
+    }
+    try testing.expect(drawn_on_modal);
+    const close_id = s.ctx.find_tag("settings_close") orelse return error.TagNotFound;
+    var close_target = s.ctx.target_of(close_id) orelse return error.TargetNotFound;
+    close_target.layer = .modal;
+    try testing.expectEqual(.yes, s.ctx.match_point(close_target.box.center(), close_target));
+    const bar_id = s.ctx.find_tag("worker_bar") orelse return error.TagNotFound;
+    const bar = s.ctx.target_of(bar_id) orelse return error.TargetNotFound;
+    try testing.expectEqual(.occluded, s.ctx.match_point(bar.box.center(), bar));
+    try testing.expect(s.has("settings_row") and !s.has("settings_session_note"));
+}
+
+test "settings window: worker tab opens Settings from gear, shortcut and palette" {
+    var s: Screen = undefined;
+    try s.workspace();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "s_main", .title = "Main", .status = .idle }});
+    try s.app.set_current("s_main");
+    try s.app.workers.update(.{ .session = "w_1", .state = "running", .name = "Worker" });
+    s.app.open_worker(0);
+    s.app.diff_pending = false;
+    try s.settle();
+    try testing.expectEqual(@as(?u32, 0), s.app.active_worker_tab());
+    try testing.expect(s.has("worker_bar"));
+    try testing.expectEqual(.worker_read, s.app.take_intent());
+
+    // 1. Gear button opens Settings on the modal layer and loads the schema.
+    try s.click("side_settings");
+    try testing.expect(s.has("settings_window"));
+    try testing.expectEqual(.palette_load, s.app.take_intent());
+    try s.app.palette.fill(gpa, .{}, .{}, &.{
+        .{ .key = "codemode_preferred", .type = .boolean, .scopes = &.{.project} },
+    });
+    try s.settle();
+    try expect_settings_modal_over_worker(&s);
+    try s.click("codemode_preferred");
+    const toggle = try s.take_write();
+    try testing.expectEqualStrings("codemode_preferred", toggle.key);
+    try testing.expect(toggle.value.bool);
+    try s.click("appearance");
+    try testing.expectEqual(.appearance, s.app.settings_window.schema_page);
+    try s.click("settings_close");
+    try testing.expect(!s.has("settings_window"));
+    try testing.expectEqual(@as(?u32, 0), s.app.active_worker_tab());
+    try testing.expect(s.has("worker_bar"));
+
+    // 2. Shortcut (Cmd+, / Ctrl+,) opens Settings, takes clicks, and closes back to worker tab.
+    const mac = @import("builtin").os.tag == .macos;
+    const command: ymui.event.Modifiers = if (mac) .{ .super = true } else .{ .ctrl = true };
+    const comma: ymui.event.Key = .{ .code = .codepoint, .codepoint = ',', .mods = command };
+    try s.renderer.push(.{ .key = comma });
+    try s.settle();
+    try testing.expectEqual(.appearance, s.app.settings_window.schema_page);
+    try s.click("general");
+    try expect_settings_modal_over_worker(&s);
+    try s.renderer.push(.{ .key = comma });
+    try s.settle();
+    try testing.expect(!s.has("settings_window"));
+    try testing.expectEqual(@as(?u32, 0), s.app.active_worker_tab());
+    try testing.expect(s.has("worker_bar"));
+
+    // 3. Command palette action opens Settings on the modal layer and closes back to worker tab.
+    const cmd_k: ymui.event.Key = .{ .code = .codepoint, .codepoint = 'k', .mods = command };
+    try s.renderer.push(.{ .key = cmd_k });
+    try s.settle();
+    try testing.expect(s.has("palette"));
+    try s.renderer.write_text("Settings");
+    try s.settle();
+    try s.press(.enter);
+    try expect_settings_modal_over_worker(&s);
+    try s.click("workers");
+    try testing.expectEqual(.workers, s.app.settings_window.schema_page);
+    try s.press(.escape);
+    try testing.expect(!s.has("settings_window"));
+    try testing.expectEqual(@as(?u32, 0), s.app.active_worker_tab());
+    try testing.expect(s.has("worker_bar"));
 }
