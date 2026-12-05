@@ -116,6 +116,8 @@ pub fn restore_with_images(
         .full => .full,
     };
     app.client_settings.rail_hidden = state.layout.rail_hidden;
+    app.client_settings.settings_w = state.layout.settings_w;
+    app.client_settings.settings_h = state.layout.settings_h;
     app.client_settings.ui_scale = state.settings.ui_scale;
     app.client_settings.images_folded = state.settings.images_folded;
     app.client_settings.wrap_lines = state.settings.wrap_lines;
@@ -331,6 +333,8 @@ pub fn capture(
         .full => .full,
     };
     next.layout.rail_hidden = app.client_settings.rail_hidden;
+    next.layout.settings_w = app.client_settings.settings_w;
+    next.layout.settings_h = app.client_settings.settings_h;
     next.settings.ui_scale = app.client_settings.ui_scale;
     next.settings.images_folded = app.client_settings.images_folded;
     next.settings.wrap_lines = app.client_settings.wrap_lines;
@@ -959,6 +963,8 @@ test "GUI state: client settings, triggers, hidden lists, and auto skills round-
         app.client_settings.ask = .off;
         app.client_settings.chat_width = .wide;
         app.client_settings.rail_hidden = true;
+        app.client_settings.settings_w = 1120;
+        app.client_settings.settings_h = 810;
         app.client_settings.ui_scale = 115;
         app.contrast = 120;
         app.client_settings.images_folded = true;
@@ -1010,6 +1016,8 @@ test "GUI state: client settings, triggers, hidden lists, and auto skills round-
     try std.testing.expectEqual(screens.state.AskMode.off, app.client_settings.ask);
     try std.testing.expectEqual(screens.state.ChatWidth.wide, app.client_settings.chat_width);
     try std.testing.expect(app.client_settings.rail_hidden);
+    try std.testing.expectEqual(@as(f32, 1120), app.client_settings.settings_w);
+    try std.testing.expectEqual(@as(f32, 810), app.client_settings.settings_h);
     try std.testing.expectEqual(@as(i32, 115), app.client_settings.ui_scale);
     try std.testing.expectEqual(@as(i32, 120), app.contrast);
     try std.testing.expect(app.client_settings.images_folded);

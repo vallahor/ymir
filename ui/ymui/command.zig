@@ -752,7 +752,15 @@ test "ymui shimmer: nine clipped draws keep one label origin and a bright core" 
 }
 
 pub const CaretShape = enum(u8) { bar, block, underline };
-pub const PointerShape = enum(u8) { default, text, hand, grab, resize_horizontal, resize_vertical };
+pub const PointerShape = enum(u8) {
+    default,
+    text,
+    hand,
+    grab,
+    resize_horizontal,
+    resize_vertical,
+    resize_nwse,
+};
 
 pub const Caret = struct {
     box: Rect,

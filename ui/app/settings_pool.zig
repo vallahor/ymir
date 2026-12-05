@@ -859,7 +859,7 @@ const PoolProbe = struct {
     pool: *Pool,
 
     pub fn run(probe: PoolProbe, ctx: *ymui.Context) Error!void {
-        _ = try PageColumn.new().max_width(controls.PAGE_WIDTH_MAX).begin(ctx, @src());
+        _ = try PageColumn.new().max_width(null).begin(ctx, @src());
         defer PageColumn.end(ctx);
         try draw(ctx, probe.pool);
     }
