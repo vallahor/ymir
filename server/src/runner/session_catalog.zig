@@ -4842,9 +4842,15 @@ test "spec tests: the log is 0600 in the spill folder; a new edit ends the run's
     project.tool.spec.join(testing.io);
     try testing.expect(project.tool.spec.running());
     try testing.expect(project.tool.spec.pid != first_pid);
-    // Signal 0 only checks that the group exists.
+    // Signal 0 only checks that the group exists. macOS answers EPERM while the killed
+    // members wait as zombies to be reaped: neither answer leaves a live member of ours.
     const probe: std.posix.SIG = @fromBackingInt(@intCast(0));
-    try testing.expectError(error.ProcessNotFound, std.posix.kill(-first_pid, probe));
+    if (std.posix.kill(-first_pid, probe)) |_| {
+        return error.GroupStillAlive;
+    } else |err| switch (err) {
+        error.ProcessNotFound, error.PermissionDenied => {},
+        else => return err,
+    }
 }
 
 test "spec tests: a direct bash call discards the speculative run; tests{} runs again" {
