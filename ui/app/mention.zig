@@ -20,6 +20,7 @@
 //! prose in one block.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ymui = @import("ymui");
 const palette_file = @import("palette.zig");
 const slash_menu_file = @import("slash_menu.zig");
@@ -1582,6 +1583,242 @@ pub const InlineChip = struct {
     kind: ChipKind,
 };
 
+pub const CachedInlineChip = struct {
+    range: Range,
+    kind: ChipKind,
+    /// True for trigger-prefixed mentions (`@path`, `@path:symbol@`, `@worker:…`), which an
+    /// open `@` popup at `range.start` suppresses. False for `‹agent:…›` worker references.
+    from_mention: bool,
+};
+
+/// Upper bound on cached inline chips per draft (64 KiB / 4-byte minimum chip).
+pub const INLINE_CHIPS_MAX: u32 = 16 * 1024;
+
+pub const InlineScanStats = struct {
+    calls: u64 = 0,
+    bytes_scanned: u64 = 0,
+};
+
+var test_inline_scan_stats: InlineScanStats = .{};
+
+pub fn reset_inline_scan_stats() void {
+    if (builtin.is_test) test_inline_scan_stats = .{};
+}
+
+pub fn inline_scan_stats() InlineScanStats {
+    return if (builtin.is_test) test_inline_scan_stats else .{};
+}
+
+fn classify_mention_chip(
+    text: []const u8,
+    m: Mention,
+    triggers: *const state.TriggerTable,
+    workers: *const WorkerRoster,
+) ?ChipKind {
+    const tok = text[m.start..m.end];
+    if (worker_chip_id(tok, triggers)) |id| {
+        return if (workers.find(id) != null) .worker else null;
+    }
+    if (symbol_chip_ref(tok, triggers) != null) return .symbol;
+    if (m.status == .plain and m.selectors_start == 0 and is_file_chip_path(m.path(text))) {
+        return .file;
+    }
+    return null;
+}
+
+fn match_worker_ref_at(text: []const u8, at: u32, workers: *const WorkerRoster) ?u32 {
+    if (!std.mem.startsWith(u8, text[at..], WORKER_REF_PREFIX)) return null;
+    const id_start = at + @as(u32, WORKER_REF_PREFIX.len);
+    const window_end = @min(
+        text.len,
+        @as(usize, id_start) + WORKER_ID_BYTES_MAX + WORKER_REF_SUFFIX.len,
+    );
+    const rel = std.mem.find(u8, text[id_start..window_end], WORKER_REF_SUFFIX) orelse return null;
+    const suffix_pos = @as(usize, id_start) + rel;
+    const end: u32 = @intCast(suffix_pos + WORKER_REF_SUFFIX.len);
+    const id = text[id_start..suffix_pos];
+    if (!is_worker_ref_id(id) or !worker_ref_boundary(text, at, end)) return null;
+    if (workers.find(id) == null) return null;
+    return end;
+}
+
+fn step_fence(text: []const u8, at: u32, fence: *u8, fence_width: *u32) ?u32 {
+    const len: u32 = @intCast(text.len);
+    const byte = text[at];
+    if (byte != '`' and !(byte == '~' and fence_line_start(text, at))) return null;
+    var end = at;
+    while (end < len and text[end] == byte) end += 1;
+    const width = end - at;
+    if (byte != '`' and width < FENCE_MIN) return null;
+    if (fence.* == 0) {
+        fence.* = byte;
+        fence_width.* = width;
+    } else if (fence.* == byte and (fence_width.* == width or
+        (fence_width.* >= FENCE_MIN and width >= fence_width.* and fence_line_start(text, at))))
+    {
+        fence.* = 0;
+        fence_width.* = 0;
+    }
+    return end;
+}
+
+/// Scans `text` once linearly and fills `out` with all candidate inline visual chips
+/// (sorted by start offset, non-overlapping). `active_popup_start` and `caret` filter at query
+/// time without invalidating the cached spans.
+pub fn scan_inline_chips(
+    gpa: Allocator,
+    out: *std.ArrayList(CachedInlineChip),
+    text: []const u8,
+    triggers: *const state.TriggerTable,
+    workers: *const WorkerRoster,
+) Allocator.Error!void {
+    out.clearRetainingCapacity();
+    const len: u32 = @intCast(text.len);
+    var fence: u8 = 0;
+    var fence_width: u32 = 0;
+    var at: u32 = 0;
+    if (builtin.is_test) test_inline_scan_stats.calls += 1;
+    defer if (builtin.is_test) {
+        test_inline_scan_stats.bytes_scanned += at;
+    };
+    for (0..text.len + 1) |_| {
+        if (at >= len) break;
+        if (step_fence(text, at, &fence, &fence_width)) |end| {
+            at = end;
+            continue;
+        }
+        if (fence == 0) {
+            if (match_worker_ref_at(text, at, workers)) |end| {
+                if (out.items.len < INLINE_CHIPS_MAX) {
+                    try out.append(gpa, .{
+                        .range = .{ .start = at, .end = end },
+                        .kind = .worker,
+                        .from_mention = false,
+                    });
+                }
+                at = end;
+                continue;
+            }
+            const boundary = at == 0 or is_space(code_point_before(text, at));
+            const cp = text_edit.code_point_at(text, at);
+            if (boundary and files_symbol(cp, triggers)) {
+                // `code_point_at` returns valid Unicode scalar values or U+FFFD, never > U+10FFFF.
+                const width = std.unicode.utf8CodepointSequenceLength(cp) catch unreachable;
+                const m = mention_at(text, at, width);
+                if (classify_mention_chip(text, m, triggers, workers)) |kind| {
+                    if (out.items.len < INLINE_CHIPS_MAX) {
+                        try out.append(gpa, .{
+                            .range = .{ .start = m.start, .end = m.end },
+                            .kind = kind,
+                            .from_mention = true,
+                        });
+                    }
+                }
+                assert(m.end > at);
+                at = m.end;
+                continue;
+            }
+        }
+        at = text_edit.next_boundary(text, at);
+    }
+}
+
+fn inline_chip_context_hash(
+    triggers: *const state.TriggerTable,
+    workers: *const WorkerRoster,
+) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    for (triggers.*) |trigger| {
+        const sym: u32 = trigger.symbol;
+        hasher.update(std.mem.asBytes(&sym));
+        const act: u8 = @backingInt(trigger.action);
+        hasher.update(&.{act});
+    }
+    hasher.update(&.{workers.count});
+    for (workers.slice()) |entry| {
+        const id = entry.id();
+        const id_len: u32 = @intCast(id.len);
+        hasher.update(std.mem.asBytes(&id_len));
+        hasher.update(id);
+    }
+    return hasher.final();
+}
+
+/// Cached sorted inline visual chips for a draft, keyed by `(text_len, text_hash, context_hash)`.
+/// Reuses its backing buffer across frames so steady-state redraws perform 0 allocations.
+pub const InlineChipCache = struct {
+    chips: std.ArrayList(CachedInlineChip) = .empty,
+    text_len: u32 = 0,
+    text_hash: u64 = 0,
+    context_hash: u64 = 0,
+    valid: bool = false,
+
+    pub fn deinit(cache: *InlineChipCache, gpa: Allocator) void {
+        cache.chips.deinit(gpa);
+        cache.* = undefined;
+    }
+
+    pub fn invalidate(cache: *InlineChipCache) void {
+        cache.valid = false;
+    }
+
+    pub fn sync(
+        cache: *InlineChipCache,
+        gpa: Allocator,
+        text: []const u8,
+        triggers: *const state.TriggerTable,
+        workers: *const WorkerRoster,
+    ) Allocator.Error!void {
+        const len: u32 = @intCast(text.len);
+        const txt_hash = std.hash.Wyhash.hash(0, text);
+        const ctx_hash = inline_chip_context_hash(triggers, workers);
+        if (cache.valid and cache.text_len == len and
+            cache.text_hash == txt_hash and cache.context_hash == ctx_hash)
+        {
+            return;
+        }
+        try scan_inline_chips(gpa, &cache.chips, text, triggers, workers);
+        cache.text_len = len;
+        cache.text_hash = txt_hash;
+        cache.context_hash = ctx_hash;
+        cache.valid = true;
+    }
+
+    /// Binary search for the first cached inline chip at or after `from`, skipping chips
+    /// actively edited by `caret` or suppressed by `active_popup_start`.
+    pub fn next_from(
+        cache: *const InlineChipCache,
+        from: u32,
+        active_popup_start: ?u32,
+        caret: ?u32,
+    ) ?InlineChip {
+        const items = cache.chips.items;
+        if (items.len == 0) return null;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid].range.start < from) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        for (items[lo..]) |chip| {
+            const popup_here = chip.from_mention and
+                (if (active_popup_start) |p| p == chip.range.start else false);
+            const editing = if (caret) |c|
+                c > chip.range.start and c < chip.range.end
+            else
+                false;
+            if (!popup_here and !editing) {
+                return .{ .range = chip.range, .kind = chip.kind };
+            }
+        }
+        return null;
+    }
+};
+
 /// The first inline visual chip (`@path`, `@path:symbol@`, `@worker:…`, or `‹agent:…›`)
 /// in `text` at or after `from`. Skips code spans/fences, actively edited mentions, and
 /// unknown worker IDs (reference: src/gui/app_worker_refs.odin:147-224).
@@ -1597,45 +1834,24 @@ pub fn next_inline_chip(
     var fence: u8 = 0;
     var fence_width: u32 = 0;
     var at: u32 = 0;
+    if (builtin.is_test) test_inline_scan_stats.calls += 1;
+    defer if (builtin.is_test) {
+        test_inline_scan_stats.bytes_scanned += at;
+    };
     for (0..text.len + 1) |_| {
         if (at >= len) break;
-        const byte = text[at];
-        if (byte == '`' or (byte == '~' and fence_line_start(text, at))) {
-            var end = at;
-            while (end < len and text[end] == byte) end += 1;
-            const width = end - at;
-            if (byte == '`' or width >= FENCE_MIN) {
-                if (fence == 0) {
-                    fence = byte;
-                    fence_width = width;
-                } else if (fence == byte and (fence_width == width or
-                    (fence_width >= FENCE_MIN and width >= fence_width and
-                        fence_line_start(text, at))))
-                {
-                    fence = 0;
-                    fence_width = 0;
+        if (step_fence(text, at, &fence, &fence_width)) |end| {
+            at = end;
+            continue;
+        }
+        if (fence == 0) {
+            if (match_worker_ref_at(text, at, workers)) |end| {
+                const editing = if (caret) |c| c > at and c < end else false;
+                if (at >= from and !editing) {
+                    return .{ .range = .{ .start = at, .end = end }, .kind = .worker };
                 }
                 at = end;
                 continue;
-            }
-        }
-        if (fence == 0) {
-            if (std.mem.startsWith(u8, text[at..], WORKER_REF_PREFIX)) {
-                const id_start = at + @as(u32, WORKER_REF_PREFIX.len);
-                if (std.mem.findPos(u8, text, id_start, WORKER_REF_SUFFIX)) |suffix_pos| {
-                    const end: u32 = @intCast(suffix_pos + WORKER_REF_SUFFIX.len);
-                    const id = text[id_start..suffix_pos];
-                    if (is_worker_ref_id(id) and worker_ref_boundary(text, at, end) and
-                        workers.find(id) != null)
-                    {
-                        const editing = if (caret) |c| c > at and c < end else false;
-                        if (at >= from and !editing) {
-                            return .{ .range = .{ .start = at, .end = end }, .kind = .worker };
-                        }
-                        at = end;
-                        continue;
-                    }
-                }
             }
             const boundary = at == 0 or is_space(code_point_before(text, at));
             const cp = text_edit.code_point_at(text, at);
@@ -1646,25 +1862,10 @@ pub fn next_inline_chip(
                     const popup_here = if (active_popup_start) |p| p == m.start else false;
                     const editing = if (caret) |c| c > m.start and c < m.end else false;
                     if (!popup_here and !editing) {
-                        const tok = text[m.start..m.end];
-                        if (worker_chip_id(tok, triggers)) |id| {
-                            if (workers.find(id) != null) {
-                                return .{
-                                    .range = .{ .start = m.start, .end = m.end },
-                                    .kind = .worker,
-                                };
-                            }
-                        } else if (symbol_chip_ref(tok, triggers) != null) {
+                        if (classify_mention_chip(text, m, triggers, workers)) |kind| {
                             return .{
                                 .range = .{ .start = m.start, .end = m.end },
-                                .kind = .symbol,
-                            };
-                        } else if (m.status == .plain and m.selectors_start == 0 and
-                            is_file_chip_path(m.path(text)))
-                        {
-                            return .{
-                                .range = .{ .start = m.start, .end = m.end },
-                                .kind = .file,
+                                .kind = kind,
                             };
                         }
                     }
@@ -2542,6 +2743,67 @@ test "mention: next_inline_chip classifies file, symbol, and worker chips and sk
         @as(?InlineChip, null),
         next_inline_chip(text, c4.range.end, &state.TRIGGERS_DEFAULT, &roster, null, null),
     );
+}
+
+test "mention: InlineChipCache matches next_inline_chip and rescans only on version changes" {
+    var roster: WorkerRoster = .{};
+    roster.add("yw_1111111111111111", "Worker Alpha", "worker", .bot);
+    const text =
+        "see @src/main.zig and `@src/ignored.zig` plus @ui/app/mention.zig:next@ " ++
+        "with @worker:yw_1111111111111111 and ‹agent:yw_1111111111111111› " ++
+        "and @worker:yw_missing";
+
+    var cache: InlineChipCache = .{};
+    defer cache.deinit(testing.allocator);
+
+    reset_inline_scan_stats();
+    try cache.sync(testing.allocator, text, &state.TRIGGERS_DEFAULT, &roster);
+    const first = inline_scan_stats();
+    try testing.expectEqual(@as(u64, 1), first.calls);
+    try testing.expectEqual(@as(u64, text.len), first.bytes_scanned);
+
+    // Same text, triggers and roster hits cache with 0 bytes scanned.
+    reset_inline_scan_stats();
+    try cache.sync(testing.allocator, text, &state.TRIGGERS_DEFAULT, &roster);
+    const second = inline_scan_stats();
+    try testing.expectEqual(@as(u64, 0), second.calls);
+    try testing.expectEqual(@as(u64, 0), second.bytes_scanned);
+
+    // Cached lookups match next_inline_chip across every byte offset, caret and popup start.
+    const carets = [_]?u32{ null, 0, 6, 48, 80, 115 };
+    const popups = [_]?u32{ null, 4, 46, 77 };
+    for (carets) |caret| {
+        for (popups) |popup| {
+            var from: u32 = 0;
+            while (from <= text.len) : (from += 1) {
+                const expected = next_inline_chip(
+                    text,
+                    from,
+                    &state.TRIGGERS_DEFAULT,
+                    &roster,
+                    popup,
+                    caret,
+                );
+                const actual = cache.next_from(from, popup, caret);
+                try testing.expectEqual(expected, actual);
+            }
+        }
+    }
+
+    // Worker roster change invalidates cache.
+    roster.clear();
+    reset_inline_scan_stats();
+    try cache.sync(testing.allocator, text, &state.TRIGGERS_DEFAULT, &roster);
+    try testing.expectEqual(@as(u64, 1), inline_scan_stats().calls);
+    try testing.expectEqual(@as(usize, 2), cache.chips.items.len);
+
+    // Trigger change invalidates cache.
+    var alt_triggers = state.TRIGGERS_DEFAULT;
+    alt_triggers[0].action = .off;
+    reset_inline_scan_stats();
+    try cache.sync(testing.allocator, text, &alt_triggers, &roster);
+    try testing.expectEqual(@as(u64, 1), inline_scan_stats().calls);
+    try testing.expectEqual(@as(usize, 0), cache.chips.items.len);
 }
 
 test "mention: Menu lists matching workers, skips them on path queries, and formats worker_edit" {

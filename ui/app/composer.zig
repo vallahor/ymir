@@ -255,6 +255,8 @@ pub const Composer = struct {
     mention_popup_start: ?u32 = null,
     /// Current session workers for drawing and resolving inline worker chips.
     workers: mention_file.WorkerRoster = .{},
+    /// Cached sorted inline visual chips for the current draft, triggers and worker roster.
+    inline_chips: mention_file.InlineChipCache = .{},
     /// Interactive file/symbol/worker chips drawn in the last frame.
     chip_targets: [INTERACTIVE_CHIPS_MAX]ChipTarget = undefined,
     chip_target_count: u8 = 0,
@@ -293,6 +295,7 @@ pub const Composer = struct {
         composer.undo.deinit(gpa);
         composer.tokens.deinit(gpa);
         composer.images.deinit(gpa);
+        composer.inline_chips.deinit(gpa);
         composer.* = undefined;
     }
 
@@ -817,15 +820,65 @@ pub const Composer = struct {
         return composer.tokens.expand(arena, composer.text());
     }
 
+    const ChipHookCtx = struct {
+        composer: *Composer,
+        gpa: Allocator,
+        failed: ?Allocator.Error = null,
+
+        fn draw(
+            context: *anyopaque,
+            ctx: *Context,
+            chip: []const u8,
+            id: ymui.Id,
+            start: u32,
+            kind: ymui.metrics.LabelType,
+        ) ymui.context.Error!bool {
+            const self: *ChipHookCtx = @ptrCast(@alignCast(context));
+            return self.composer.chip_draw(ctx, chip, id, start, kind);
+        }
+
+        fn find(
+            context: *anyopaque,
+            draft: []const u8,
+            from: u32,
+            caret: u32,
+        ) ?ymui.text_edit.Range {
+            const self: *const ChipHookCtx = @ptrCast(@alignCast(context));
+            return self.composer.visual_chip_find(draft, from, caret);
+        }
+
+        fn width(
+            context: *anyopaque,
+            ctx: *const Context,
+            role: ymui.metrics.TextRole,
+            token: []const u8,
+        ) f32 {
+            const self: *const ChipHookCtx = @ptrCast(@alignCast(context));
+            return self.composer.chip_width(ctx, role, token);
+        }
+
+        fn sync(context: *anyopaque, draft: []const u8) void {
+            const self: *ChipHookCtx = @ptrCast(@alignCast(context));
+            self.composer.inline_chips.sync(
+                self.gpa,
+                draft,
+                &self.composer.triggers,
+                &self.composer.workers,
+            ) catch |err| {
+                self.composer.inline_chips.invalidate();
+                self.failed = err;
+            };
+        }
+    };
+
     fn chip_draw(
-        context: *anyopaque,
+        composer: *Composer,
         ctx: *Context,
         chip: []const u8,
         id: ymui.Id,
         start: u32,
         kind: ymui.metrics.LabelType,
     ) ymui.context.Error!bool {
-        const composer: *Composer = @ptrCast(@alignCast(context));
         const image = if (std.mem.startsWith(u8, chip, mention_file.TOK_PAD) and
             std.mem.endsWith(u8, chip, mention_file.TOK_END))
             composer.images.image_id(chip)
@@ -862,12 +915,19 @@ pub const Composer = struct {
     }
 
     fn visual_chip_find(
-        context: *anyopaque,
+        composer: *const Composer,
         draft: []const u8,
         from: u32,
         caret: u32,
     ) ?ymui.text_edit.Range {
-        const composer: *const Composer = @ptrCast(@alignCast(context));
+        if (composer.inline_chips.valid and composer.inline_chips.text_len == draft.len) {
+            const found = composer.inline_chips.next_from(
+                from,
+                composer.mention_popup_start,
+                caret,
+            ) orelse return null;
+            return found.range;
+        }
         const found = mention_file.next_inline_chip(
             draft,
             from,
@@ -880,12 +940,11 @@ pub const Composer = struct {
     }
 
     fn chip_width(
-        context: *anyopaque,
+        composer: *const Composer,
         ctx: *const Context,
         role: ymui.metrics.TextRole,
         token: []const u8,
     ) f32 {
-        const composer: *const Composer = @ptrCast(@alignCast(context));
         if (std.mem.startsWith(u8, token, mention_file.TOK_PAD)) {
             return ctx.text_size(role, token).width;
         }
@@ -1703,6 +1762,7 @@ pub const Composer = struct {
             .ctx = ctx,
             .width = wrap_width(frame_metrics, options.width),
         };
+        var chip_hook_ctx: ChipHookCtx = .{ .composer = composer, .gpa = gpa };
         const input = try composer.field_menu.draw(
             ctx,
             @src(),
@@ -1726,10 +1786,11 @@ pub const Composer = struct {
                 .word_scope(mention_file.word_scope)
                 .chips(composer.chips())
                 .chip_hook(.{
-                    .context = composer,
-                    .draw = chip_draw,
-                    .find = if (pixels) visual_chip_find else null,
-                    .width = if (pixels) chip_width else null,
+                    .context = &chip_hook_ctx,
+                    .draw = ChipHookCtx.draw,
+                    .find = if (pixels) ChipHookCtx.find else null,
+                    .width = if (pixels) ChipHookCtx.width else null,
+                    .sync = if (pixels) ChipHookCtx.sync else null,
                 })
                 .drop_hook(if (options.allow_drop) .{
                     .target_id = card_id,
@@ -1747,6 +1808,7 @@ pub const Composer = struct {
         );
         composer.chip_target_count = composer.next_chip_target_count;
         if (paste_chip.failed) |err| return err;
+        if (chip_hook_ctx.failed) |err| return err;
         composer.len = buffer.len;
         const action = try footer.draw(
             ctx,
