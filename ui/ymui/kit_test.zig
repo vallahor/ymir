@@ -35,6 +35,7 @@ const ShimmerLabel = components.ShimmerLabel;
 const Markdown = components.Markdown;
 const Select = components.Select;
 const DialogHeader = components.DialogHeader;
+const Segmented = components.Segmented;
 const div = elements.div;
 
 const gpa = std.testing.allocator;
@@ -1417,4 +1418,136 @@ test "kit markdown document: caches layout across steady frames and toggles cust
     try t.click_tag(ctx, "diagram_mode");
     _ = try t.settle(ctx, &probe);
     try expect(ctx.find_tag("custom_diag") != null);
+}
+
+const SEGMENT_LABELS = [_][]const u8{ "Off", "Files", "Commands", "Bash" };
+const SEGMENT_OFF = [_]bool{ false, true, false, false };
+
+const SegmentedScreen = struct {
+    selected: u32 = 0,
+    disabled: bool = false,
+    changes: u32 = 0,
+
+    pub fn run(screen: *SegmentedScreen, ctx: *Context) Error!void {
+        if (try Segmented.new(&screen.selected, &SEGMENT_LABELS)
+            .tag("seg")
+            .accessible_label("Trigger action")
+            .disabled(screen.disabled)
+            .disabled_items(&SEGMENT_OFF)
+            .show(ctx, @src())) screen.changes += 1;
+    }
+};
+
+/// The semantic and the accessible name of the element with `tag` in the last frame.
+const SemanticName = struct { @import("command.zig").Semantic, []const u8 };
+
+fn semantic_of(ctx: *Context, tag: []const u8) !SemanticName {
+    const id = ctx.find_tag(tag) orelse return error.TagNotFound;
+    for (ctx.data.items) |data| {
+        if (data.id == id) return .{ data.semantic, ctx.event_text(data.label) };
+    }
+    return error.TagNotFound;
+}
+
+// no reference test: the reference (a0301b53d) is not in this checkout to search; the old
+// `component.segmented` moved the choice with Left and Right and clamped at the ends.
+test "kit: Segmented arrows move the choice, skip a disabled option and stop at the ends" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var screen: SegmentedScreen = .{};
+    _ = try t.settle(ctx, &screen);
+    // Each option has its own name; the frame has the name of the control.
+    const frame_semantic, const frame_name = try semantic_of(ctx, "seg");
+    try expect_equal(.segmented, frame_semantic);
+    try std.testing.expectEqualStrings("Trigger action", frame_name);
+    for (SEGMENT_LABELS, 0..) |label, index| {
+        var tag_bytes: [16]u8 = undefined;
+        const option_tag = try std.mem.print(&tag_bytes, "seg.{d}", .{index});
+        const semantic, const name = try semantic_of(ctx, option_tag);
+        try expect_equal(.choice, semantic);
+        try std.testing.expectEqualStrings(label, name);
+    }
+    // No focus: the arrows do nothing, and no ring shows.
+    try expect(!line_has(&t, "border ", "color=focus"));
+    try t.press_key(.right, .{});
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(@as(u32, 0), screen.selected);
+    // Tab gives the frame the focus and its ring.
+    try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(ctx.find_tag("seg").?, ctx.focus);
+    try expect(line_has(&t, "border ", "color=focus"));
+    // Right skips the disabled "Files" and stops at the last option.
+    try t.press_key(.right, .{});
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(@as(u32, 2), screen.selected);
+    try t.press_key(.right, .{});
+    try t.press_key(.right, .{});
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(@as(u32, 3), screen.selected);
+    // Left skips "Files" again and stops at the first option.
+    try t.press_key(.left, .{});
+    try t.press_key(.left, .{});
+    try t.press_key(.left, .{});
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(@as(u32, 0), screen.selected);
+    try expect_equal(@as(u32, 3), screen.changes);
+    // A click on the disabled option does not choose it; a click on an enabled one does.
+    try t.click_tag(ctx, "seg.1");
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(@as(u32, 0), screen.selected);
+    try t.click_tag(ctx, "seg.3");
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(@as(u32, 3), screen.selected);
+    try expect(line_has(&t, "color=faint", "\"Files\""));
+    // A disabled control takes no focus, no keys and no clicks.
+    screen.disabled = true;
+    _ = try t.settle(ctx, &screen);
+    try expect(ctx.focus != ctx.find_tag("seg").?);
+    try t.press_key(.left, .{});
+    try t.click_tag(ctx, "seg.0");
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(@as(u32, 3), screen.selected);
+}
+
+const SegmentedView = struct {
+    selected: u32 = 0,
+    picked: ?u32 = null,
+    pub const Cx = elements.Cx(@This());
+
+    pub fn render(view: *@This(), _: *Window, cx: *Cx) Element {
+        return div().flex_col().child(Segmented.new(&view.selected, &SEGMENT_LABELS)
+            .disabled_items(&SEGMENT_OFF).element()
+            .tag("seg").accessible_label("Mode").on_change(cx.listener(on_change)));
+    }
+
+    fn on_change(view: *@This(), cx: *Cx) void {
+        switch (cx.event()) {
+            .picked => |index| view.picked = index,
+            else => {},
+        }
+    }
+};
+
+// no reference test: the element form is new; it has no reference.
+test "kit: Segmented element picks an option and calls on_change with its index" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: SegmentedView = .{};
+    const root: elements.Root(SegmentedView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    _, const name = try semantic_of(ctx, "seg");
+    try std.testing.expectEqualStrings("Mode", name);
+    try t.click_tag(ctx, "seg.1");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 0), view.selected);
+    try expect_equal(@as(?u32, null), view.picked);
+    try t.click_tag(ctx, "seg.2");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 2), view.selected);
+    try expect_equal(@as(?u32, 2), view.picked);
 }

@@ -1585,10 +1585,10 @@ pub const Window = struct {
                 }
                 if (line.reset) return tools_choice(.{ .default = null });
                 var mode: u32 = @backingInt(tools.default);
-                if (!try ymui.segmented(ctx, @src(), &.{ "All tools", "Codemode only" }, &mode, .{
-                    .tag = "tools_mode",
-                    .accessible_label = "Tools",
-                })) break :blk null;
+                if (!try ymui.Segmented.new(&mode, &.{ "All tools", "Codemode only" })
+                    .tag("tools_mode")
+                    .accessible_label("Tools")
+                    .show(ctx, @src())) break :blk null;
                 break :blk tools_choice(.{ .default = @fromBackingInt(@as(u8, @intCast(mode))) });
             } else try window.value_control(ctx, palette, status, row),
             else => try window.value_control(ctx, palette, status, row),
@@ -1692,10 +1692,10 @@ pub const Window = struct {
         };
         var picked: u32 = if (own) |mode| 1 + @as(u32, @backingInt(mode)) else 0;
         const labels: []const []const u8 = &.{ inherited, "All", "Codemode" };
-        const changed = try ymui.segmented(ctx, @src(), labels, &picked, .{
-            .tag = "model_tools_mode",
-            .accessible_label = shown,
-        });
+        const changed = try ymui.Segmented.new(&picked, labels)
+            .tag("model_tools_mode")
+            .accessible_label(shown)
+            .show(ctx, @src());
         if (!line.reset and !changed) return null;
         const mode: ?model_tools.Mode = if (line.reset or picked == 0)
             null
@@ -1834,10 +1834,10 @@ pub const Window = struct {
         }
         if (values.len <= SEGMENTED_MAX and current != null) {
             var chosen = current.?;
-            if (!try ymui.segmented(ctx, @src(), labels, &chosen, .{
-                .tag = entry.key(),
-                .accessible_label = entry.key(),
-            })) return null;
+            if (!try ymui.Segmented.new(&chosen, labels)
+                .tag(entry.key())
+                .accessible_label(entry.key())
+                .show(ctx, @src())) return null;
             return .{ .chosen = .{ .setting = .{ .setting = known, .value = @intCast(chosen) } } };
         }
         var at: u32 = current orelse std.math.maxInt(u32);
