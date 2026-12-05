@@ -8386,6 +8386,297 @@ test "runner: x-ymir/files/find ranks the project's files for a query and checks
     defer testing.allocator.free(bad_query);
     try testing.expectEqual(@as(usize, 1), count(bad_query, "\"path\":\"query\""));
 }
+
+test "runner: x-ymir/files/find path query refuses denied base and macOS data alias" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    try home_tmp.dir.createDirPath(io, ".ssh");
+    try home_tmp.dir.writeFile(io, .{ .sub_path = ".ssh/id_rsa", .data = "key\n" });
+    try home_tmp.dir.createDirPath(io, "denied");
+    try home_tmp.dir.writeFile(io, .{ .sub_path = "denied/secret.txt", .data = "s\n" });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const home = try home_tmp.dir.realPathFileAlloc(io, ".", arena);
+    const denied_dir = try arena.print("{s}/denied", .{home});
+    const rules = try arena.print(
+        "{{\"rules\":[{{\"deny\":\"file.read {s}\"}},{{\"deny\":\"file.read {s}/**\"}}]}}",
+        .{ denied_dir, denied_dir },
+    );
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{rules},
+        .{ .project = fixture.root, .workspace = fixture.root, .home = home },
+    );
+    policy.mode = .auto;
+    var gate: PolicyGate = .init(
+        testing.allocator,
+        io,
+        policy,
+        .main,
+        fixture.clock.clock(),
+    );
+    defer gate.deinit();
+    gate.roots = .{ .project = fixture.root, .workspace = fixture.root, .home = home };
+    var options = fixture.options(fixture.root, null);
+    options.home = home;
+    options.policy = gate.policy_sink();
+    var runner = try Runner.open(testing.allocator, io, &fixture.out.writer, options);
+    defer runner.close();
+
+    // Floor-locked base (~/.ssh/) returns empty paths.
+    const ssh_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/files/find\"," ++
+        "\"params\":{\"session\":\"s_1\",\"query\":\"~/.ssh/\"}}";
+    const ssh = try send_find(fixture, &runner, ssh_req, "\"id\":1,", 1);
+    defer testing.allocator.free(ssh);
+    try testing.expectEqual(@as(usize, 1), count(ssh, "\"paths\":[]"));
+
+    // User-denied base returns empty paths for listing and recursive queries.
+    const deny_ls_req = try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/files/find\"," ++
+            "\"params\":{{\"session\":\"s_1\",\"query\":\"{s}/\"}}}}",
+        .{denied_dir},
+    );
+    const deny_ls = try send_find(fixture, &runner, deny_ls_req, "\"id\":2,", 1);
+    defer testing.allocator.free(deny_ls);
+    try testing.expectEqual(@as(usize, 1), count(deny_ls, "\"paths\":[]"));
+
+    const deny_rec_req = try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/files/find\"," ++
+            "\"params\":{{\"session\":\"s_1\",\"query\":\"{s}/sec\"}}}}",
+        .{denied_dir},
+    );
+    const deny_rec = try send_find(fixture, &runner, deny_rec_req, "\"id\":3,", 1);
+    defer testing.allocator.free(deny_rec);
+    try testing.expectEqual(@as(usize, 1), count(deny_rec, "\"paths\":[]"));
+
+    // macOS APFS Data volume alias for ~/.ssh/ also returns empty paths.
+    if (@import("builtin").os.tag == .macos) {
+        const alias_req = try arena.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/files/find\"," ++
+                "\"params\":{{\"session\":\"s_1\",\"query\":\"/System/Volumes/Data{s}/.ssh/\"}}}}",
+            .{home},
+        );
+        const alias_out = try send_find(fixture, &runner, alias_req, "\"id\":4,", 1);
+        defer testing.allocator.free(alias_out);
+        try testing.expectEqual(@as(usize, 1), count(alias_out, "\"paths\":[]"));
+    }
+}
+
+test "runner: x-ymir/files/find path query omits denied children and links" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    try home_tmp.dir.createDirPath(io, ".ssh");
+    try home_tmp.dir.writeFile(io, .{ .sub_path = ".ssh/id_rsa", .data = "k\n" });
+    try home_tmp.dir.createDirPath(io, ".aws");
+    try home_tmp.dir.createDirPath(io, ".gnupg");
+    try home_tmp.dir.writeFile(io, .{ .sub_path = ".netrc", .data = "n\n" });
+    try home_tmp.dir.writeFile(io, .{ .sub_path = ".visible_ok", .data = "ok\n" });
+    try home_tmp.dir.createDirPath(io, ".ymir");
+    try home_tmp.dir.writeFile(io, .{ .sub_path = ".ymir/credentials", .data = "c\n" });
+    try home_tmp.dir.writeFile(io, .{ .sub_path = ".ymir/env.local", .data = "e\n" });
+    try home_tmp.dir.writeFile(io, .{ .sub_path = ".ymir/settings.json", .data = "{}\n" });
+    try home_tmp.dir.writeFile(io, .{ .sub_path = ".ymir/rules", .data = "r\n" });
+    try home_tmp.dir.writeFile(io, .{ .sub_path = ".ymir/global.db", .data = "d\n" });
+    try home_tmp.dir.writeFile(io, .{ .sub_path = ".ymir/readme.txt", .data = "hi\n" });
+    try home_tmp.dir.createDirPath(io, "allowed/sub");
+    try home_tmp.dir.createDirPath(io, "allowed/blocked");
+    try home_tmp.dir.writeFile(io, .{ .sub_path = "allowed/ok.txt", .data = "ok\n" });
+    try home_tmp.dir.writeFile(io, .{ .sub_path = "allowed/secret.txt", .data = "s\n" });
+    try home_tmp.dir.writeFile(io, .{ .sub_path = "allowed/.env", .data = "e\n" });
+    try home_tmp.dir.writeFile(io, .{ .sub_path = "allowed/blocked/hidden.txt", .data = "h\n" });
+    try home_tmp.dir.writeFile(io, .{ .sub_path = "allowed/sub/good.txt", .data = "g\n" });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const home = try home_tmp.dir.realPathFileAlloc(io, ".", arena);
+    const allowed = try arena.print("{s}/allowed", .{home});
+    try home_tmp.dir.symLink(io, "../.ssh", "allowed/link_ssh", .{ .is_directory = true });
+    try home_tmp.dir.symLink(io, "ok.txt", "allowed/link_ok.txt", .{});
+    const rules = try arena.print(
+        "{{\"rules\":[{{\"deny\":\"file.read {s}/secret.txt\"}}," ++
+            "{{\"deny\":\"file.read {s}/blocked\"}}," ++
+            "{{\"deny\":\"file.read {s}/blocked/**\"}}]}}",
+        .{ allowed, allowed, allowed },
+    );
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{rules},
+        .{ .project = fixture.root, .workspace = fixture.root, .home = home },
+    );
+    policy.mode = .auto;
+    var gate: PolicyGate = .init(
+        testing.allocator,
+        io,
+        policy,
+        .main,
+        fixture.clock.clock(),
+    );
+    defer gate.deinit();
+    gate.roots = .{ .project = fixture.root, .workspace = fixture.root, .home = home };
+    var options = fixture.options(fixture.root, null);
+    options.home = home;
+    options.policy = gate.policy_sink();
+    var runner = try Runner.open(testing.allocator, io, &fixture.out.writer, options);
+    defer runner.close();
+
+    // ~/.ymir/ listing hides credentials, env*, settings*, rules and *.db.
+    const ymir_ls_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/files/find\"," ++
+        "\"params\":{\"session\":\"s_1\",\"query\":\"~/.ymir/\"}}";
+    const ymir_ls = try send_find(fixture, &runner, ymir_ls_req, "\"id\":1,", 1);
+    defer testing.allocator.free(ymir_ls);
+    try testing.expectEqual(@as(usize, 1), count(ymir_ls, "\"~/.ymir/readme.txt\""));
+    const ymir_hidden = [_][]const u8{
+        "credentials", "env.local", "settings.json", "rules", "global.db",
+    };
+    for (ymir_hidden) |name| {
+        try testing.expectEqual(@as(usize, 0), count(ymir_ls, name));
+    }
+
+    // ~/.ymir/cred recursive walk hides credentials.
+    const ymir_rec_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/files/find\"," ++
+        "\"params\":{\"session\":\"s_1\",\"query\":\"~/.ymir/cred\"}}";
+    const ymir_rec = try send_find(fixture, &runner, ymir_rec_req, "\"id\":2,", 1);
+    defer testing.allocator.free(ymir_rec);
+    try testing.expectEqual(@as(usize, 0), count(ymir_rec, "credentials"));
+
+    // ~/. listing hides .ssh, .aws, .gnupg and .netrc while keeping ordinary dotfiles.
+    const home_dot_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/files/find\"," ++
+        "\"params\":{\"session\":\"s_1\",\"query\":\"~/.\"}}";
+    const home_dot = try send_find(fixture, &runner, home_dot_req, "\"id\":3,", 1);
+    defer testing.allocator.free(home_dot);
+    try testing.expectEqual(@as(usize, 1), count(home_dot, "\"~/.visible_ok\""));
+    for ([_][]const u8{ ".ssh", ".aws", ".gnupg", ".netrc" }) |name| {
+        try testing.expectEqual(@as(usize, 0), count(home_dot, name));
+    }
+
+    // Listing under allowed folder hides user-denied entries, .env and links.
+    const allow_ls_req = try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/files/find\"," ++
+            "\"params\":{{\"session\":\"s_1\",\"query\":\"{s}/\"}}}}",
+        .{allowed},
+    );
+    const allow_ls = try send_find(fixture, &runner, allow_ls_req, "\"id\":4,", 1);
+    defer testing.allocator.free(allow_ls);
+    try testing.expectEqual(@as(usize, 1), count(allow_ls, "ok.txt"));
+    try testing.expectEqual(@as(usize, 1), count(allow_ls, "sub/"));
+    for ([_][]const u8{ "secret.txt", "blocked", "link_ssh", "link_ok.txt", ".env" }) |name| {
+        try testing.expectEqual(@as(usize, 0), count(allow_ls, name));
+    }
+
+    // Recursive query under allowed folder never enters denied subtree or returns links.
+    const allow_rec_req = try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"x-ymir/files/find\"," ++
+            "\"params\":{{\"session\":\"s_1\",\"query\":\"{s}/txt\"}}}}",
+        .{allowed},
+    );
+    const allow_rec = try send_find(fixture, &runner, allow_rec_req, "\"id\":5,", 1);
+    defer testing.allocator.free(allow_rec);
+    try testing.expectEqual(@as(usize, 1), count(allow_rec, "sub/good.txt"));
+    for ([_][]const u8{ "secret.txt", "hidden.txt", "blocked", "link_ok.txt" }) |name| {
+        try testing.expectEqual(@as(usize, 0), count(allow_rec, name));
+    }
+}
+
+test "runner: x-ymir/files/find path query resolves link base before policy check" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    try home_tmp.dir.createDirPath(io, ".ssh");
+    try home_tmp.dir.writeFile(io, .{ .sub_path = ".ssh/id_rsa", .data = "k\n" });
+    try home_tmp.dir.createDirPath(io, "denied");
+    try home_tmp.dir.writeFile(io, .{ .sub_path = "denied/secret.txt", .data = "s\n" });
+    try home_tmp.dir.createDirPath(io, "allowed");
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const home = try home_tmp.dir.realPathFileAlloc(io, ".", arena);
+    const ssh_dir = try arena.print("{s}/.ssh", .{home});
+    const denied_dir = try arena.print("{s}/denied", .{home});
+    const allowed = try arena.print("{s}/allowed", .{home});
+    try home_tmp.dir.symLink(io, ssh_dir, "allowed/ssh_link", .{ .is_directory = true });
+    try home_tmp.dir.symLink(io, denied_dir, "allowed/denied_link", .{ .is_directory = true });
+    try home_tmp.dir.symLink(
+        io,
+        "missing_target",
+        "allowed/broken_link",
+        .{ .is_directory = true },
+    );
+    const rules = try arena.print(
+        "{{\"rules\":[{{\"deny\":\"file.read {s}\"}},{{\"deny\":\"file.read {s}/**\"}}]}}",
+        .{ denied_dir, denied_dir },
+    );
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{rules},
+        .{ .project = fixture.root, .workspace = fixture.root, .home = home },
+    );
+    policy.mode = .auto;
+    var gate: PolicyGate = .init(
+        testing.allocator,
+        io,
+        policy,
+        .main,
+        fixture.clock.clock(),
+    );
+    defer gate.deinit();
+    gate.roots = .{ .project = fixture.root, .workspace = fixture.root, .home = home };
+    var options = fixture.options(fixture.root, null);
+    options.home = home;
+    options.policy = gate.policy_sink();
+    var runner = try Runner.open(testing.allocator, io, &fixture.out.writer, options);
+    defer runner.close();
+
+    // Symlink to ~/.ssh as base (listing and recursive) gives empty paths.
+    const ssh_ls_req = try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/files/find\"," ++
+            "\"params\":{{\"session\":\"s_1\",\"query\":\"{s}/ssh_link/\"}}}}",
+        .{allowed},
+    );
+    const ssh_ls = try send_find(fixture, &runner, ssh_ls_req, "\"id\":1,", 1);
+    defer testing.allocator.free(ssh_ls);
+    try testing.expectEqual(@as(usize, 1), count(ssh_ls, "\"paths\":[]"));
+
+    const ssh_rec_req = try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/files/find\"," ++
+            "\"params\":{{\"session\":\"s_1\",\"query\":\"{s}/ssh_link/id\"}}}}",
+        .{allowed},
+    );
+    const ssh_rec = try send_find(fixture, &runner, ssh_rec_req, "\"id\":2,", 1);
+    defer testing.allocator.free(ssh_rec);
+    try testing.expectEqual(@as(usize, 1), count(ssh_rec, "\"paths\":[]"));
+
+    // Symlink to user-denied folder as base gives empty paths.
+    const deny_req = try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/files/find\"," ++
+            "\"params\":{{\"session\":\"s_1\",\"query\":\"{s}/denied_link/\"}}}}",
+        .{allowed},
+    );
+    const deny_out = try send_find(fixture, &runner, deny_req, "\"id\":3,", 1);
+    defer testing.allocator.free(deny_out);
+    try testing.expectEqual(@as(usize, 1), count(deny_out, "\"paths\":[]"));
+
+    // Broken symlink as base gives empty paths without falling back to project files.
+    const broken_req = try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/files/find\"," ++
+            "\"params\":{{\"session\":\"s_1\",\"query\":\"{s}/broken_link/\"}}}}",
+        .{allowed},
+    );
+    const broken_out = try send_find(fixture, &runner, broken_req, "\"id\":4,", 1);
+    defer testing.allocator.free(broken_out);
+    try testing.expectEqual(@as(usize, 1), count(broken_out, "\"paths\":[]"));
+}
 // no reference test: git grep -n 'fs/exists' a0301b53d finds no method (user decision:
 // lessons decision/the-gui-asks-the-host-whether-paths-exist-through-one-read-o.md).
 test "runner: x-ymir/fs/exists: project files exist; denied, outside and folder paths do not" {

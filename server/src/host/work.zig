@@ -23,6 +23,7 @@ const sqlite = @import("../store/sqlite.zig");
 const schema = @import("../store/schema.zig");
 const oracle_seed = @import("../runner/oracle_seed.zig");
 const protocol = @import("../wire/protocol.zig");
+const codec = @import("../wire/codec.zig");
 const paths = host.paths;
 
 pub const SNAPSHOT_JOBS = 8;
@@ -222,6 +223,77 @@ fn change_runner(h: *Host, session: []const u8, failure: ?[]const u8, started: ?
         }
         job_cancel(h, job);
     }
+}
+
+const ItemsReply = struct {
+    items: []const codec.Raw = &.{},
+    next: ?[]const u8 = null,
+    pub const omit_empty = .{"items"};
+};
+
+/// `session/items` for a worker run folder: no runner owns a run folder, so the host reads
+/// the page from the run's read-only database using the same bounds and errors as a runner.
+pub fn serve_run_items(
+    h: *Host,
+    ref: Ref,
+    id: []const u8,
+    raw_params: []const u8,
+    project_index: u32,
+    run_id: []const u8,
+) void {
+    const arena = h.arena.allocator();
+    const params = codec.decode(protocol.ItemsParams, arena, raw_params, null) catch {
+        return host.reply_error(h, ref, id, .invalid_params, "invalid session/items params");
+    };
+    var before: ?i64 = null;
+    if (params.before) |text| {
+        const seq = std.fmt.parseInt(i64, text, 10) catch 0;
+        if (seq <= 0) {
+            const why = "before: a history_cursor or next value";
+            return host.reply_error(h, ref, id, .invalid_params, why);
+        }
+        before = seq;
+    }
+    const asked = params.limit orelse session_module.SNAPSHOT_ITEMS;
+    if (asked < 1 or asked > session_module.SNAPSHOT_ITEMS) {
+        return host.reply_error(h, ref, id, .invalid_params, "limit: 1 to 200");
+    }
+    const root = h.projects.items[project_index].root;
+    const db_path = session_module.run_db_path(arena, root, run_id) catch {
+        return host.reply_error(h, ref, id, .internal, "out of memory");
+    };
+    var refusal: store.Refusal = .{};
+    var db = store.open(.session, db_path, .read_only, &refusal) catch {
+        return host.reply_error(h, ref, id, .internal, "the session items did not read");
+    };
+    defer db.close();
+    const page = session_module.read_items(
+        arena,
+        db,
+        before,
+        @intCast(asked),
+        params.kinds,
+        h.highlighter,
+    ) catch {
+        return host.reply_error(h, ref, id, .internal, "the session items did not read");
+    } orelse {
+        return host.reply_error(h, ref, id, .internal, "an item does not fit in one message");
+    };
+    const items = arena.alloc(codec.Raw, page.items.len) catch {
+        return host.reply_error(h, ref, id, .internal, "out of memory");
+    };
+    for (page.items, items) |data, *out| out.* = .{ .json = data };
+    const next: ?[]const u8 = if (page.next > 0)
+        arena.print("{d}", .{page.next}) catch {
+            return host.reply_error(h, ref, id, .internal, "out of memory");
+        }
+    else
+        null;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    codec.encode(&out.writer, ItemsReply{ .items = items, .next = next }) catch {
+        return host.reply_error(h, ref, id, .internal, "out of memory");
+    };
+    host.reply_raw(h, ref, id, .result, out.written());
 }
 
 /// session/subscribe {session, after_seq?, snapshot?}: the reply comes from a pool read.

@@ -6034,3 +6034,98 @@ test "host workers: a list over the message limit keeps the link and answers wit
     try testing.expect(std.mem.startsWith(u8, next, "\"result\":"));
     comptime std.debug.assert(5000 * 1024 > frame.MESSAGE_BYTES_MAX);
 }
+
+test "host: session/items serves a worker run folder before a cursor" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_rel = try paths.join(gpa, .native, &.{ ".zig-cache/tmp", &tmp.sub_path });
+    defer gpa.free(root_rel);
+    const root = try paths.real_path(gpa, io, root_rel);
+    defer gpa.free(root);
+    const listen_dir = try paths.join(gpa, .native, &.{ root_rel, "l" });
+    defer gpa.free(listen_dir);
+
+    const run_id = "yw_run_items_1";
+    {
+        const db = try session_module.run_db_path(gpa, root, run_id);
+        defer gpa.free(db);
+        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(db).?);
+        var writer = try session_module.Writer.open(gpa, io, db, run_id, 1);
+        defer writer.close();
+        var item_buf: [32]u8 = undefined;
+        var data_buf: [64]u8 = undefined;
+        for (1..206) |i| {
+            const id = try std.mem.print(&item_buf, "i_{d}", .{i});
+            const data = try std.mem.print(&data_buf, "{{\"text\":\"Run Q {d}\"}}", .{i});
+            const item: protocol.Item = .{
+                .id = id,
+                .kind = .user_message,
+                .status = .completed,
+                .at = "2026-01-01T00:00:00Z",
+                .data = .{ .json = data },
+            };
+            const event: protocol.Event = .{
+                .session = run_id,
+                .seq = @intCast(i),
+                .at = "2026-01-01T00:00:00Z",
+                .type = .@"item.completed",
+                .item = id,
+                .data = .{ .json = "{}" },
+            };
+            _ = try writer.append(1, event, item);
+        }
+    }
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+    }
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
+    defer gpa.free(socket_path);
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++
+        "{\"protocol_version\":1}}\n");
+    _ = try client.expect("\"id\":1,");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/subscribe\"," ++
+        "\"params\":{\"session\":\"yw_run_items_1\",\"snapshot\":\"auto\"}}\n");
+    const sub = try client.expect("\"id\":2,");
+    try testing.expect(std.mem.find(u8, sub, "\"history_cursor\":\"6\"") != null);
+    try testing.expect(std.mem.find(u8, sub, "\"Run Q 205\"") != null);
+    try testing.expect(std.mem.find(u8, sub, "\"Run Q 5\"") == null);
+
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/items\"," ++
+        "\"params\":{\"session\":\"yw_run_items_1\",\"before\":\"6\"}}\n");
+    const page = try client.expect("\"id\":3,");
+    try testing.expect(std.mem.find(u8, page, "\"result\":") != null);
+    try testing.expect(std.mem.find(u8, page, "\"Run Q 1\"") != null);
+    try testing.expect(std.mem.find(u8, page, "\"Run Q 5\"") != null);
+    try testing.expect(std.mem.find(u8, page, "\"Run Q 6\"") == null);
+    try testing.expect(std.mem.find(u8, page, "\"next\"") == null);
+}

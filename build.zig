@@ -1719,6 +1719,22 @@ fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
             .imports = &.{.{ .name = "state_paths", .module = state_paths }},
         }));
         module.link_libc = true;
+        if (headless) {
+            const sqlite = b.createModule(.{
+                .root_source_file = b.path("shared/sqlite.zig"),
+                .target = b.graph.host,
+                .optimize = .Debug,
+                .link_libc = true,
+            });
+            sqlite.linkSystemLibrary("sqlite3", .{});
+            const state_db = b.createModule(.{
+                .root_source_file = b.path("shared/store.zig"),
+                .target = b.graph.host,
+                .optimize = .Debug,
+                .imports = &.{.{ .name = "sqlite", .module = sqlite }},
+            });
+            module.addImport("state_db", state_db);
+        }
     }
     // The smoke drives ymir-tui in a pseudo terminal with the clients' terminal model.
     if (smoke) {

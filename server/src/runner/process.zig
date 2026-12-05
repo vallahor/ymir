@@ -3209,6 +3209,7 @@ const PolicyFeed = struct {
     fn sink(feed: *PolicyFeed) agent_module.PolicySink {
         return .{
             .context = feed,
+            .gate = feed.gate,
             .swap_fn = swap,
             .roots_file_fn = allows_roots_file,
             .read_fn = allows_read,

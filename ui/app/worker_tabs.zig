@@ -544,20 +544,31 @@ pub const Range = struct { start: u32 = 0, count: u32 = 0 };
 /// counts these workers in one row, and the cleanup dialog lists the kept ones.
 pub const NeedYou = struct {
     id: RunId,
+    display: InlineText(DISPLAY_BYTES_MAX) = .{},
     name: InlineText(AGENT_BYTES_MAX) = .{},
     result: InlineText(RESULT_BYTES_MAX) = .{},
 
     fn from_wire(entry: wire.WorkerInfo) Error!NeedYou {
         var need_you: NeedYou = .{ .id = try RunId.from(entry.session) };
         need_you.name.set(entry.name);
-        need_you.result.set(entry.result);
+        const held_by = worker_activity.HeldBy.parse(entry.held_by);
+        const body = if (entry.@"error".len > 0)
+            entry.@"error"
+        else if (entry.result.len > 0)
+            entry.result
+        else if (held_by == .user)
+            entry.held_reason
+        else
+            "";
+        if (body.len > 0) need_you.result.set(body);
         return need_you;
     }
 
-    /// Its name, else its run id.
+    /// Its display title, else its name, else "Unnamed worker" (src/gui/app_sidebar_card.odin:22).
     pub fn label(need_you: *const NeedYou) []const u8 {
+        if (need_you.display.len > 0) return need_you.display.get();
         if (need_you.name.len > 0) return need_you.name.get();
-        return need_you.id.get();
+        return "Unnamed worker";
     }
 };
 
@@ -622,6 +633,45 @@ pub const Background = struct {
         const index = self.owner_index(owner) orelse return &.{};
         const kept = self.need_you_ranges[index];
         return self.need_you[kept.start..][0..kept.count];
+    }
+
+    pub fn set_need_you_name(self: *Background, id: []const u8, title: []const u8) void {
+        if (title.len == 0) return;
+        for (self.need_you[0..self.need_you_kept]) |*run| {
+            if (std.mem.eql(u8, run.id.get(), id)) run.name.set(title);
+        }
+    }
+
+    pub fn set_need_you_display(self: *Background, id: []const u8, value: wire.Value) void {
+        const title = display_text(value);
+        for (self.need_you[0..self.need_you_kept]) |*run| {
+            if (std.mem.eql(u8, run.id.get(), id)) run.display.set(title);
+        }
+    }
+
+    /// Removes a resolved cleanup run from all background owners and updates their need-you count.
+    pub fn remove_need_you(self: *Background, id: []const u8) void {
+        var idx: u32 = 0;
+        while (idx < self.need_you_kept) {
+            if (!std.mem.eql(u8, self.need_you[idx].id.get(), id)) {
+                idx += 1;
+                continue;
+            }
+            var j = idx;
+            while (j + 1 < self.need_you_kept) : (j += 1) {
+                self.need_you[j] = self.need_you[j + 1];
+            }
+            self.need_you_kept -= 1;
+            for (0..self.owner_count) |o| {
+                const r = &self.need_you_ranges[o];
+                if (idx >= r.start and idx < r.start + r.count) {
+                    r.count -= 1;
+                    self.counts[o].need_you -|= 1;
+                } else if (r.start > idx) {
+                    r.start -= 1;
+                }
+            }
+        }
     }
 
     /// The newest live workers take the slots left; the others count in `counts`.
@@ -796,6 +846,41 @@ pub const Tabs = struct {
         identity.description_len = @intCast(objective.len);
     }
 
+    pub fn find_need_you(self: *Tabs, id: []const u8) ?*NeedYou {
+        for (self.need_you[0..self.need_you_kept]) |*run| {
+            if (std.mem.eql(u8, run.id.get(), id)) return run;
+        }
+        return null;
+    }
+
+    pub fn set_need_you_name(self: *Tabs, id: []const u8, title: []const u8) void {
+        if (title.len == 0) return;
+        const run = self.find_need_you(id) orelse return;
+        run.name.set(title);
+    }
+
+    pub fn set_need_you_display(self: *Tabs, id: []const u8, value: wire.Value) void {
+        const run = self.find_need_you(id) orelse return;
+        run.display.set(display_text(value));
+    }
+
+    /// Removes a resolved cleanup run from `need_you` and decrements `counts.need_you`.
+    pub fn remove_need_you(self: *Tabs, id: []const u8) void {
+        var idx: u16 = 0;
+        while (idx < self.need_you_kept) {
+            if (!std.mem.eql(u8, self.need_you[idx].id.get(), id)) {
+                idx += 1;
+                continue;
+            }
+            var j = idx;
+            while (j + 1 < self.need_you_kept) : (j += 1) {
+                self.need_you[j] = self.need_you[j + 1];
+            }
+            self.need_you_kept -= 1;
+            self.counts.need_you -|= 1;
+        }
+    }
+
     /// The worker's display description; "" for none.
     pub fn description(self: *const Tabs, index: u32) []const u8 {
         std.debug.assert(index < self.count);
@@ -919,6 +1004,9 @@ pub const Tabs = struct {
         };
         const OpenSaved = struct { id: RunId, kind: Kind, active: bool };
 
+        var saved_need_you: [WORKERS_MAX]NeedYou = undefined;
+        const saved_need_you_count = self.need_you_kept;
+        for (0..saved_need_you_count) |i| saved_need_you[i] = self.need_you[i];
         var saved: [WORKERS_MAX]Saved = undefined;
         const saved_count = self.count;
         for (0..saved_count) |i| {
@@ -959,10 +1047,19 @@ pub const Tabs = struct {
             if (counts_as_need_you(entry)) {
                 self.counts.need_you += 1;
                 if (self.need_you_kept < WORKERS_MAX) {
-                    self.need_you[self.need_you_kept] = NeedYou.from_wire(entry) catch {
+                    var item = NeedYou.from_wire(entry) catch {
                         partial = true;
                         continue;
                     };
+                    for (saved_need_you[0..saved_need_you_count]) |*old| {
+                        if (!std.mem.eql(u8, old.id.get(), entry.session)) continue;
+                        if (item.display.len == 0 and old.display.len > 0) {
+                            item.display = old.display;
+                        }
+                        if (item.name.len == 0 and old.name.len > 0) item.name = old.name;
+                        break;
+                    }
+                    self.need_you[self.need_you_kept] = item;
                     self.need_you_kept += 1;
                 }
                 continue;
@@ -1607,6 +1704,16 @@ test "worker_tabs: a worker held by the user keeps its cleanup why as its result
         .held_reason = why,
     });
     try testing.expectEqualStrings("All tests pass", done.result.get());
+
+    const waiting = try NeedYou.from_wire(.{
+        .session = "yr_1",
+        .state = "done",
+        .needs_you = true,
+        .held_by = "user",
+        .held_reason = why,
+    });
+    try testing.expectEqualStrings(why, waiting.result.get());
+    try testing.expectEqualStrings("Unnamed worker", waiting.label());
 }
 
 test "worker_tabs: the context ring is the last model call, not the run's token sums" {

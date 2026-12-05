@@ -1135,6 +1135,16 @@ const Runner = struct {
                 rosters.append(summary.id, copy) catch |err| switch (err) {
                     error.InvalidWorker, error.TooManyWorkers => break,
                 };
+                for (copy) |w| {
+                    const ws = runner.find_worker_session(w.session) orelse continue;
+                    if (ws.title.len > 0) rosters.set_need_you_name(w.session, ws.title);
+                    for (ws.settings) |setting| {
+                        if (std.mem.eql(u8, setting.key, "x-ymir/state")) {
+                            rosters.set_need_you_display(w.session, setting.value);
+                            break;
+                        }
+                    }
+                }
                 break;
             }
         }
@@ -1153,14 +1163,25 @@ const Runner = struct {
                 runner.app.composer.set_notice(.info, "Worker list is partial", .{});
             }
             for (copy) |w| {
-                const worker = runner.app.workers.find(w.session) orelse continue;
-                if (runner.find_worker_session(w.session)) |ws| {
-                    runner.apply_worker_session_settings(worker, ws);
-                }
-                for (runner.worker_models.items) |ov| {
-                    if (std.mem.eql(u8, ov.session, w.session)) {
-                        const meta = &runner.app.workers.meta[@backingInt(worker)];
-                        if (ov.thinking) |t| meta.thinking.set(t);
+                if (runner.app.workers.find(w.session)) |worker| {
+                    if (runner.find_worker_session(w.session)) |ws| {
+                        runner.apply_worker_session_settings(worker, ws);
+                    }
+                    for (runner.worker_models.items) |ov| {
+                        if (std.mem.eql(u8, ov.session, w.session)) {
+                            const meta = &runner.app.workers.meta[@backingInt(worker)];
+                            if (ov.thinking) |t| meta.thinking.set(t);
+                        }
+                    }
+                } else if (runner.find_worker_session(w.session)) |ws| {
+                    if (ws.title.len > 0) {
+                        runner.app.workers.set_need_you_name(w.session, ws.title);
+                    }
+                    for (ws.settings) |setting| {
+                        if (std.mem.eql(u8, setting.key, "x-ymir/state")) {
+                            runner.app.workers.set_need_you_display(w.session, setting.value);
+                            break;
+                        }
                     }
                 }
             }
@@ -2137,11 +2158,11 @@ const Runner = struct {
             }
             if (follow_ups.items.len > 0) {
                 var cont = false;
-                app.composer.restore(&follow_ups, &cont);
+                app.composer.restore(runner.gpa, &follow_ups, &cont);
             }
             if (action.kind == .edit and edit_key != .none) {
                 try ymir_app.queue_link.prepare_edit(app, edit_body);
-                app.composer.begin_edit(.{ .steer = edit_key }, edit_body);
+                app.composer.begin_edit(runner.gpa, .{ .steer = edit_key }, edit_body);
                 app.focus = .composer;
             }
             q.reset();
@@ -2329,7 +2350,9 @@ const Runner = struct {
                 _ = app.plan.take_read();
                 try runner.apply_scripted_plan(arena);
             },
-            .find_files => {
+            .find_files => if (runner.files_host) |host| {
+                try link.find_files_for(app, host.client, arena, host.session);
+            } else {
                 app.mention.asked = true;
                 try app.mention.set_paths(runner.gpa, app.mention.query(), &.{});
             },

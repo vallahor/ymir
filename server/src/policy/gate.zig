@@ -170,7 +170,7 @@ fn grant_entry(context: ?*anyopaque, entry: []const u8) std.mem.Allocator.Error!
 
 /// The seam the runner gives each new set of settings in force to.
 pub fn policy_sink(gate: *PolicyGate) agent_module.PolicySink {
-    return .{ .context = gate, .swap_fn = swap_entry, .read_fn = read_entry };
+    return .{ .context = gate, .gate = gate, .swap_fn = swap_entry, .read_fn = read_entry };
 }
 
 fn read_entry(
