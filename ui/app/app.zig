@@ -3569,6 +3569,13 @@ pub const App = struct {
                 const until = ctx.now_ms +| toasts_file.ERROR_MS;
                 app.toasts.push(.info, cleanup_done.toast_text(), until);
             }
+            if (cleanup_done.ended_count > 0) {
+                for (0..cleanup_done.ended_count) |i| {
+                    const ended_id = cleanup_done.ended_at(@intCast(i));
+                    app.workers.remove_need_you(ended_id);
+                    app.side.background.remove_need_you(ended_id);
+                }
+            }
             if (app.current() != null and cleanup_done.ended_count > 0) {
                 const list = &app.views.items[0].dismissed;
                 if (list.reserve(app.gpa, cleanup_done.ended_count)) {

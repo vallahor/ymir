@@ -2750,8 +2750,28 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     };
     const id = app.current() orelse return .ignored;
     if (!std.mem.eql(u8, event.session, id)) {
-        const worker = app.workers.find(event.session) orelse
+        const worker = app.workers.find(event.session) orelse {
+            if (app.workers.find_need_you(event.session) != null) {
+                switch (event.type) {
+                    .@"session.updated" => {
+                        const data = decode(wire.SessionUpdatedData, scratch, event.data) orelse
+                            return .ignored;
+                        const title = data.title orelse return .ignored;
+                        if (title.len > 0) app.workers.set_need_you_name(event.session, title);
+                        return .applied;
+                    },
+                    .@"settings.updated" => {
+                        const data = decode(wire.SettingsUpdatedData, scratch, event.data) orelse
+                            return .ignored;
+                        if (!std.mem.eql(u8, data.key, "x-ymir/state")) return .ignored;
+                        app.workers.set_need_you_display(event.session, data.value);
+                        return .applied;
+                    },
+                    else => {},
+                }
+            }
             return apply_parked(app, scratch, event);
+        };
         const loaded = if (app.worker_loaded()) |shown|
             std.mem.eql(u8, shown, event.session)
         else
