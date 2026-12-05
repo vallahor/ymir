@@ -2978,6 +2978,12 @@ fn msg_net(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError
         "msg to a net needs place=: msg{{to=\"{s}\", place=\"P\", text=\"...\"}}",
         .{args.to},
     );
+    const summary = nets.store.get_run(coordinator.db, arena, id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return coordinator.refuse(arena, "msg failed: {t}", .{err}),
+    };
+    if (summary == null) return coordinator.refuse(arena, "msg: no net run {s}", .{id});
+    if (try coordinator.admit_peer_run(arena, args.to)) |denied| return denied;
     const put = coordinator.put_net_token(arena, id, args.place, args.text) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -3827,6 +3833,17 @@ pub fn query_place(coordinator: Coordinator) query_module.Place {
     };
 }
 
+/// Shared peer read decision for `run_id` (a worker run or `net_<id>`).
+pub fn peer_run_access(
+    coordinator: Coordinator,
+    arena: Allocator,
+    run_id: []const u8,
+) query_module.PeerError!query_module.PeerAccess {
+    const place = coordinator.query_place();
+    const own = try query_module.tree_id(place, run_id);
+    return query_module.check_peer_read(place, arena, run_id, own);
+}
+
 /// Refuses a cross-session read of `run_id` (a worker run or `net_<id>`) when the target session
 /// is locked by `cross_read`. Returns null when the caller may read it.
 pub fn admit_peer_run(
@@ -3834,17 +3851,7 @@ pub fn admit_peer_run(
     arena: Allocator,
     run_id: []const u8,
 ) Allocator.Error!?Result {
-    const place = coordinator.query_place();
-    const own = query_module.tree_id(place, run_id) catch |err| return .{
-        .text = try arena.print("worker failed: {t}", .{err}),
-        .failed = true,
-    };
-    const access = query_module.check_peer_read(
-        place,
-        arena,
-        run_id,
-        own,
-    ) catch |err| switch (err) {
+    const access = coordinator.peer_run_access(arena, run_id) catch |err| switch (err) {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
         error.Canceled => return .{ .text = "worker: Canceled", .failed = true },
         else => |e| return .{

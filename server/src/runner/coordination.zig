@@ -14172,3 +14172,151 @@ test "peer: S1 net run wait and worker refuse a locked session and allow an open
         std.mem.find(u8, unlocked_wait.text, "net nr_two (inbox) state=stopped") != null,
     );
 }
+
+test "peer: S1 msg to net run refuses a locked session without leaking state or inbox places" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.ymir/local/sessions/s_two");
+    try tmp.dir.createDirPath(io, "repo/.ymir/local/sessions/s_three");
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/local/sessions/s_two/settings.json",
+        .data = "{\"cross_read\":false}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/settings.json",
+        .data = "{}",
+    });
+
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const project_db = try std.fs.path.joinZ(arena, &.{ root, ".ymir", "local", "project.db" });
+    const planner_db = try std.fs.path.joinZ(arena, &.{ root, ".ymir", "local", "planner.db" });
+    const global_file = try std.fs.path.join(arena, &.{ base, "global", "settings.json" });
+
+    var time: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, time.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_one", .session = "s_one", .cwd = root },
+        .root = root,
+        .global_settings = global_file,
+    });
+    defer coordination.deinit();
+
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_two",
+        .parent = "sup:s_two",
+        .state = .done,
+    }, "s_two", "worker-of-locked-session");
+
+    const seed = struct {
+        fn start_net(
+            db: sqlite.Db,
+            alloc: Allocator,
+            run_id: []const u8,
+            owner: []const u8,
+            stop_it: bool,
+        ) !void {
+            const started = try nets.engine.start(
+                alloc,
+                alloc,
+                db,
+                run_id,
+                NET_INBOX_MD,
+                &.{},
+                owner,
+                100,
+            );
+            var run = switch (started) {
+                .run => |r| r,
+                else => return error.TestUnexpectedResult,
+            };
+            defer run.deinit(alloc);
+            if (stop_it) _ = try nets.engine.control(&run, alloc, db, .stop, owner, 200);
+        }
+    }.start_net;
+
+    try seed(coordination.db, arena, "nr_live_two", "sup:s_two", false);
+    try seed(coordination.db, arena, "nr_two", "sup:s_two", true);
+    try seed(coordination.db, arena, "nr_wtwo", "yw_two", false);
+    try seed(coordination.db, arena, "nr_three", "sup:s_three", false);
+    try seed(coordination.db, arena, "nr_one", "sup:s_one", false);
+
+    const lock_live = "worker: net_nr_live_two is locked by its session settings (cross_read); " ++
+        "another session cannot read it";
+    const lock_stopped = "worker: net_nr_two is locked by its session settings (cross_read); " ++
+        "another session cannot read it";
+    const lock_wtwo = "worker: net_nr_wtwo is locked by its session settings (cross_read); " ++
+        "another session cannot read it";
+
+    // Probing a bogus place on a live locked net must not leak its inbox places.
+    const probe_inbox = try coordination.msg(
+        arena,
+        "{\"to\":\"net_nr_live_two\",\"place\":\"bogus\",\"text\":\"probe\"}",
+    );
+    try testing.expect(probe_inbox.failed);
+    try testing.expectEqualStrings(lock_live, probe_inbox.text);
+    try testing.expect(std.mem.find(u8, probe_inbox.text, "inbox places") == null);
+
+    // Sending to a real inbox place on a live locked net must not put a token.
+    const send_locked = try coordination.msg(
+        arena,
+        "{\"to\":\"net_nr_live_two\",\"place\":\"job\",\"text\":\"inject\"}",
+    );
+    try testing.expect(send_locked.failed);
+    try testing.expectEqualStrings(lock_live, send_locked.text);
+
+    // Probing a stopped locked net must not leak its stopped state.
+    const probe_stopped = try coordination.msg(
+        arena,
+        "{\"to\":\"net_nr_two\",\"place\":\"job\",\"text\":\"probe\"}",
+    );
+    try testing.expect(probe_stopped.failed);
+    try testing.expectEqualStrings(lock_stopped, probe_stopped.text);
+    try testing.expect(std.mem.find(u8, probe_stopped.text, "is stopped") == null);
+
+    // Worker-owned net run of the locked session resolves to the same locked session.
+    const probe_worker = try coordination.msg(
+        arena,
+        "{\"to\":\"net_nr_wtwo\",\"place\":\"bogus\",\"text\":\"probe\"}",
+    );
+    try testing.expect(probe_worker.failed);
+    try testing.expectEqualStrings(lock_wtwo, probe_worker.text);
+
+    // Unknown net run keeps its existing refusal.
+    const missing = try coordination.msg(
+        arena,
+        "{\"to\":\"net_nr_none\",\"place\":\"job\",\"text\":\"hi\"}",
+    );
+    try testing.expect(missing.failed);
+    try testing.expectEqualStrings("msg: no net run nr_none", missing.text);
+
+    // Open peer session and own session net runs still accept messages.
+    const open_put = try coordination.msg(
+        arena,
+        "{\"to\":\"net_nr_three\",\"place\":\"job\",\"text\":\"ok\"}",
+    );
+    try testing.expect(!open_put.failed);
+
+    const own_put = try coordination.msg(
+        arena,
+        "{\"to\":\"net_nr_one\",\"place\":\"job\",\"text\":\"ok\"}",
+    );
+    try testing.expect(!own_put.failed);
+
+    // Unlocking s_two allows messaging nr_live_two.
+    try tmp.dir.deleteFile(io, "repo/.ymir/local/sessions/s_two/settings.json");
+    const unlocked_put = try coordination.msg(
+        arena,
+        "{\"to\":\"net_nr_live_two\",\"place\":\"job\",\"text\":\"ok\"}",
+    );
+    try testing.expect(!unlocked_put.failed);
+}

@@ -36,6 +36,7 @@ const FIELDS_SCAN_MAX: u32 = 64;
 const START_ROUNDS_MAX: u32 = 256;
 const DRIVE_ROUNDS_MAX: u32 = 64;
 const LIST_RUNS_MAX: u32 = 256;
+const LIST_SCAN_MAX: u32 = LIST_RUNS_MAX * 16;
 const RECEIPT_DIGEST_PREFIX: usize = 12;
 
 /// Fallback sequence when `io` is absent so generated run ids never collide in one process.
@@ -360,6 +361,7 @@ fn op_status(
     from_lua: bool,
 ) LuaFailure![]const Value {
     const db, const gpa = try require_store(ev, runtime, from_lua);
+    try admit_run(ev, runtime, db, run_id, from_lua);
     var run = try recover_run(ev, gpa, db, run_id, from_lua);
     defer run.deinit(gpa);
 
@@ -376,6 +378,7 @@ fn op_edit(
     from_lua: bool,
 ) LuaFailure![]const Value {
     const db, const gpa = try require_store(ev, runtime, from_lua);
+    try admit_run(ev, runtime, db, run_id, from_lua);
     var run = try recover_run(ev, gpa, db, run_id, from_lua);
     defer run.deinit(gpa);
 
@@ -437,6 +440,7 @@ fn op_control(
     from_lua: bool,
 ) LuaFailure![]const Value {
     const db, const gpa = try require_store(ev, runtime, from_lua);
+    try admit_run(ev, runtime, db, run_id, from_lua);
     var run = try recover_run(ev, gpa, db, run_id, from_lua);
     defer run.deinit(gpa);
 
@@ -478,6 +482,7 @@ fn op_step(
     from_lua: bool,
 ) LuaFailure![]const Value {
     const db, const gpa = try require_store(ev, runtime, from_lua);
+    try admit_run(ev, runtime, db, run_id, from_lua);
     var run = try recover_run(ev, gpa, db, run_id, from_lua);
     defer run.deinit(gpa);
 
@@ -663,6 +668,7 @@ fn op_drive(
     from_lua: bool,
 ) LuaFailure![]const Value {
     const db, const gpa = try require_store(ev, runtime, from_lua);
+    try admit_run(ev, runtime, db, run_id, from_lua);
     const claim = (claim_run(db, run_id, current_ms(runtime)) catch |err|
         return map_engine_error(ev, err, run_id, from_lua)) orelse
         return fail(ev, from_lua, try ev.arena.print(
@@ -762,20 +768,28 @@ fn op_list(
     net_store.ensure(db) catch |err| return fail_db(ev, from_lua, @errorName(err));
     var stmt = db.prepare(
         "SELECT id, name, owner, state, started, updated " ++
-            "FROM net_run ORDER BY started DESC, id ASC",
+            "FROM net_run ORDER BY started DESC, id ASC LIMIT ?1",
     ) catch |err| return fail_db(ev, from_lua, @errorName(err));
     defer stmt.finalize();
+    stmt.bind_int(1, LIST_SCAN_MAX) catch |err| return fail_db(ev, from_lua, @errorName(err));
 
     const runs_list = try new_table(ev);
     var summary: Writer.Allocating = .init(ev.arena);
     var count: i64 = 0;
-    while (count < LIST_RUNS_MAX) {
+    var scanned: u32 = 0;
+    var truncated = false;
+    while (scanned < LIST_SCAN_MAX) : (scanned += 1) {
         const has_row = stmt.step() catch |err| return fail_db(ev, from_lua, @errorName(err));
         if (!has_row) break;
-        count += 1;
         const id = stmt.column_text(0);
-        const name = stmt.column_text(1);
         const owner = stmt.column_text(2);
+        if (!try may_list_run(ev, runtime, id, owner, from_lua)) continue;
+        if (count == LIST_RUNS_MAX) {
+            truncated = true;
+            break;
+        }
+        count += 1;
+        const name = stmt.column_text(1);
         const state_text = stmt.column_text(3);
         const started = stmt.column_int(4);
         const updated = stmt.column_int(5);
@@ -798,10 +812,6 @@ fn op_list(
             owner,
         }) catch return error.OutOfMemory;
     }
-    const truncated = if (count == LIST_RUNS_MAX)
-        (stmt.step() catch |err| return fail_db(ev, from_lua, @errorName(err)))
-    else
-        false;
     if (truncated) {
         summary.writer.writeAll("\n... (truncated)") catch return error.OutOfMemory;
     }
@@ -1134,6 +1144,75 @@ fn recover_run(
         },
         else => return map_engine_error(ev, err, run_id, from_lua),
     };
+}
+
+fn run_owner(
+    db: store_module.Db,
+    arena: Allocator,
+    run_id: []const u8,
+) net_store.Error!?[]const u8 {
+    var table = try db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='net_run'",
+    );
+    defer table.finalize();
+    if (!try table.step()) return null;
+    var stmt = try db.prepare("SELECT owner FROM net_run WHERE id = ?1 LIMIT 1");
+    defer stmt.finalize();
+    try stmt.bind_text(1, run_id);
+    if (!try stmt.step()) return null;
+    return try arena.dupe(u8, stmt.column_text(0));
+}
+
+fn admit_run(
+    ev: *Eval,
+    runtime: Runtime,
+    db: store_module.Db,
+    run_id: []const u8,
+    from_lua: bool,
+) LuaFailure!void {
+    const owner = (run_owner(db, ev.arena, run_id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return fail_db(ev, from_lua, @errorName(err)),
+    }) orelse {
+        const msg = try ev.arena.print("net: unknown run \"{s}\"", .{run_id});
+        return fail(ev, from_lua, msg);
+    };
+    const address = try ev.arena.print("{s}{s}", .{ Coordinator.NET_PREFIX, run_id });
+    if (runtime.coordinator) |coordinator| {
+        if (try coordinator.admit_peer_run(ev.arena, address)) |denied| {
+            return fail(ev, from_lua, denied.text);
+        }
+        return;
+    }
+    const caller = if (runtime.owner.len > 0) runtime.owner else "codemode";
+    if (!std.mem.eql(u8, owner, caller)) {
+        const msg = try ev.arena.print(
+            "worker: {s} is locked by its session settings (cross_read); " ++
+                "another session cannot read it",
+            .{address},
+        );
+        return fail(ev, from_lua, msg);
+    }
+}
+
+fn may_list_run(
+    ev: *Eval,
+    runtime: Runtime,
+    run_id: []const u8,
+    owner: []const u8,
+    from_lua: bool,
+) LuaFailure!bool {
+    if (runtime.coordinator) |coordinator| {
+        const address = try ev.arena.print("{s}{s}", .{ Coordinator.NET_PREFIX, run_id });
+        const access = coordinator.peer_run_access(ev.arena, address) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+            error.Canceled => return fail(ev, from_lua, "worker: Canceled"),
+            else => |e| return fail_db(ev, from_lua, @errorName(e)),
+        };
+        return access != .locked;
+    }
+    const caller = if (runtime.owner.len > 0) runtime.owner else "codemode";
+    return std.mem.eql(u8, owner, caller);
 }
 
 fn run_exists(db: store_module.Db, run_id: []const u8) bool {
