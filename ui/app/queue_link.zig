@@ -32,12 +32,15 @@ fn refused(client: *const Client, err: client_file.client.Error) bool {
 }
 
 pub fn enqueue(app: *App, session: []const u8) Error!void {
+    try enqueue_text(app, session, app.composer.text());
+    app.composer.sent();
+}
+
+pub fn enqueue_text(app: *App, session: []const u8, body: []const u8) Error!void {
     const q = try app.queues.get(app.gpa, session);
     if (q.hold.kind == .draft_send) return error.CheckDelivery;
-    const body = app.composer.text();
     try q.reserve_prompt(app.gpa, body);
     _ = q.push(body);
-    app.composer.sent();
 }
 
 pub fn save(app: *App, client: *Client, arena: Allocator) Error!void {
@@ -167,6 +170,37 @@ pub fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode)
             }
         }
         app.composer.sent();
+    }
+}
+
+/// Submit a standalone prompt text without modifying the composer draft.
+pub fn submit_direct(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    body: []const u8,
+    mode: wire.TurnMode,
+) Error!void {
+    const q = try app.queues.get(app.gpa, app.current().?);
+    if (q.needs_snapshot) return error.CheckDelivery;
+    if (mode == .queue) try q.reserve_prompt(app.gpa, body);
+    try q.hold.begin(client.io, app.gpa, body.len);
+    const started = client.call(arena, .@"turn/start", .{
+        .session = app.current().?,
+        .input = .{ .text = body },
+        .mode = mode,
+        .client_request_id = &q.hold.request,
+    }) catch |err| {
+        if (refused(client, err)) return app.composer.refused(&client.last_error);
+        q.hold.kind = if (err == error.Timeout) .draft_send else .send;
+        q.hold.bytes.appendSliceAssumeCapacity(body);
+        return err;
+    };
+    if (mode == .queue and started.queued) {
+        _ = q.push(body);
+        const last = q.count - 1;
+        const session = app.current().?;
+        try take_raced_prompt(app, client, arena, session, &app.pending, q, last, started.item);
     }
 }
 

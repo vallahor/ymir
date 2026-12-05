@@ -288,7 +288,9 @@ test "diff selection: Prompt needs a comment and the opener's button is primary"
         try screen.settle();
         try testing.expect(!screen.app.diff.body.comment_open);
         try testing.expect(screen.app.diff.body.selection == null);
-        try testing.expectEqual(app_file.Intent{ .submit = .queue }, screen.app.take_intent());
+        try testing.expectEqual(app_file.Intent.send_prompt, screen.app.take_intent());
+        try testing.expect(std.mem.find(u8, screen.app.direct_prompt_text(), "why") != null);
+        try testing.expect(std.mem.find(u8, screen.app.direct_prompt_text(), "<diff-ref") != null);
     }
     {
         var screen: Screen = .{};
@@ -310,7 +312,9 @@ test "diff selection: Prompt needs a comment and the opener's button is primary"
         try screen.t.press_key(.enter, .{ .super = true });
         try screen.settle();
         try testing.expect(!screen.app.diff.body.comment_open);
-        try testing.expectEqual(app_file.Intent{ .submit = .queue }, screen.app.take_intent());
+        try testing.expectEqual(app_file.Intent.send_prompt, screen.app.take_intent());
+        try testing.expect(std.mem.find(u8, screen.app.direct_prompt_text(), "why") != null);
+        try testing.expect(std.mem.find(u8, screen.app.direct_prompt_text(), "<diff-ref") != null);
     }
 }
 
@@ -337,6 +341,122 @@ test "diff selection: Esc and Cancel close the box back to the selection" {
     try testing.expect(screen.app.diff.body.selection != null);
     try testing.expectEqual(null, screen.ctx.find_tag("diff_comment_box"));
     _ = try tag_box(&screen, "diff_selection_add");
+}
+
+test "diff selection: Prompt sends without altering draft and Add to prompt does not submit" {
+    // Prompt button sends and leaves an existing composer draft intact.
+    {
+        var screen: Screen = .{};
+        try open_box(&screen, 1, 1, "diff_selection_now");
+        defer screen.deinit();
+        screen.app.composer.set_text("keep my draft");
+        try screen.settle();
+        _ = screen.app.take_intent();
+        try screen.t.write_text("why this line");
+        try screen.settle();
+        try screen.t.click_tag(screen.ctx, "diff_comment_send");
+        try screen.settle();
+        try testing.expect(!screen.app.diff.body.comment_open);
+        try testing.expect(screen.app.diff.body.selection == null);
+        try testing.expectEqualStrings("keep my draft", screen.app.composer.text());
+        try testing.expectEqual(app_file.Intent.send_prompt, screen.app.take_intent());
+        const sent = screen.app.direct_prompt_text();
+        try testing.expect(std.mem.find(u8, sent, "why this line") != null);
+        try testing.expect(std.mem.find(u8, sent, "<diff-ref file=\"src/entry.zig\"") != null);
+        try testing.expect(std.mem.find(u8, sent, "keep my draft") == null);
+    }
+    // Cmd+Enter when Prompt opened the box sends even if a background intent is pending.
+    {
+        var screen: Screen = .{};
+        try open_box(&screen, 1, 1, "diff_selection_now");
+        defer screen.deinit();
+        screen.app.composer.set_text("keep my draft");
+        try screen.settle();
+        _ = screen.app.take_intent();
+        try screen.t.write_text("why this line");
+        try screen.settle();
+        screen.app.intent = .worker_poll;
+        try screen.t.press_key(.enter, .{ .super = true });
+        try screen.settle();
+        try testing.expect(!screen.app.diff.body.comment_open);
+        try testing.expectEqualStrings("keep my draft", screen.app.composer.text());
+        try testing.expectEqual(app_file.Intent.send_prompt, screen.app.take_intent());
+        const sent = screen.app.direct_prompt_text();
+        try testing.expect(std.mem.find(u8, sent, "why this line") != null);
+        try testing.expect(std.mem.find(u8, sent, "<diff-ref file=\"src/entry.zig\"") != null);
+    }
+    // Add to prompt adds to the composer and does not submit.
+    {
+        var screen: Screen = .{};
+        try open_box(&screen, 1, 1, "diff_selection_add");
+        defer screen.deinit();
+        screen.app.composer.set_text("keep my draft");
+        try screen.settle();
+        _ = screen.app.take_intent();
+        try screen.t.write_text("note");
+        try screen.settle();
+        try screen.t.click_tag(screen.ctx, "diff_comment_add");
+        try screen.settle();
+        try testing.expect(!screen.app.diff.body.comment_open);
+        try testing.expectEqual(.none, screen.app.take_intent());
+        try testing.expect(std.mem.startsWith(u8, screen.app.composer.text(), "keep my draft "));
+        try testing.expect(std.mem.find(u8, screen.app.composer.text(), "note") != null);
+    }
+}
+
+test "diff selection: comment box caret sits after abc on line 1 and wraps long lines" {
+    for ([_]f32{ 1100, 1600 }) |window_w| {
+        var screen: Screen = .{};
+        try screen.init(.pixels(.{ .width = window_w, .height = 800 }, 1));
+        defer screen.deinit();
+        const source = "@@ -1,3 +1,3 @@\n one\n-two\n+two\n three\n";
+        try screen.app.diff.load(&.{.{ .path = "src/entry.zig", .patch = source }}, "feat", "main");
+        try screen.settle();
+        const line = try line_box(&screen, 1);
+        try screen.t.click(.{ .x = line.x + 5, .y = line.center().y });
+        try screen.settle();
+        try screen.t.click_tag(screen.ctx, "diff_selection_now");
+        try screen.settle();
+        // Cmd+Enter with empty comment does not send and leaves caret ready on line 1.
+        try screen.t.press_key(.enter, .{ .super = true });
+        try screen.settle();
+        try screen.t.write_text("abc");
+        try screen.settle();
+        const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+        const input = try tag_box(&screen, "diff_comment");
+        const caret = frame.extras.caret orelse return error.MissingCaret;
+        var abc_box: ?ymui.metrics.Rect = null;
+        for (frame.commands) |cmd| {
+            if (cmd.kind != .text) continue;
+            const bytes = frame.text[cmd.kind.text.text.start..][0..cmd.kind.text.text.len];
+            if (std.mem.eql(u8, bytes, "abc")) {
+                abc_box = cmd.box;
+                break;
+            }
+        }
+        const drawn = abc_box orelse return error.MissingCommentText;
+        try expect_near(drawn.y, caret.box.y);
+        try expect_near(drawn.x + drawn.width, caret.box.x);
+        try testing.expect(caret.box.x < right(input));
+        // Trailing space advances caret on line 1.
+        try screen.t.write_text(" ");
+        try screen.settle();
+        const spaced = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+        const spaced_caret = spaced.extras.caret orelse return error.MissingCaret;
+        try expect_near(drawn.y, spaced_caret.box.y);
+        try testing.expect(spaced_caret.box.x > caret.box.x);
+        // Typing a long comment wraps inside the box instead of pushing the caret outside.
+        try screen.t.write_text(
+            "this is a much longer comment line that must wrap " ++
+                "onto line two inside the comment box",
+        );
+        try screen.settle();
+        const wrapped = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+        const wrapped_caret = wrapped.extras.caret orelse return error.MissingCaret;
+        try testing.expect(wrapped_caret.box.x >= input.x);
+        try testing.expect(wrapped_caret.box.x < right(input));
+        try testing.expect(wrapped_caret.box.y > drawn.y);
+    }
 }
 
 test "file preview: a path click requests the file and draws its received text" {
