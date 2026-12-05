@@ -629,18 +629,56 @@ fn format_file(
     const merged = try formatting.keep_blame(arena, current, if (base.code == 0) base.text else null, output.text) orelse
         return .{ .failed = .{ .text = "formatter diff limit passed" } };
     if (merged.lines == 0) return .{ .changed = 0 };
+    const write_target = @import("../platform/write_target.zig");
+    var bound_target: ?write_target.WriteTarget = null;
+    defer if (bound_target) |*t| t.deinit(check.io);
     if (check.gate.check_fn != null) {
         const args = try std.json.Stringify.valueAlloc(arena, .{ .path = file }, .{});
-        switch (check.gate.check(.{ .id = "check", .name = "edit", .args = args })) {
-            .allow => {},
+        var bound = check.gate.check_bound(arena, .{ .id = "check", .name = "edit", .args = args });
+        defer bound.deinit(check.io);
+        switch (bound.result) {
+            .allow => {
+                bound_target = bound.write_target orelse return .{
+                    .failed = .{ .text = "cannot bind write target to its parent folder" },
+                };
+                bound.write_target = null;
+            },
             .deny => |why| return .{ .failed = .{ .text = try arena.dupe(u8, why) } },
             .ask => return .{ .failed = .{ .text = "the format change requires approval" } },
         }
     }
     if (stop.load(.acquire)) return .{ .failed = .{ .text = INTERRUPTED, .outcome = .cancelled } };
-    if (remaining(check.io, began) == 0) return .{ .failed = .{ .text = TIMED_OUT, .outcome = .timeout } };
-    Io.Dir.cwd().writeFile(check.io, .{ .sub_path = file, .data = merged.text }) catch |err|
-        return .{ .failed = .{ .text = @errorName(err) } };
+    if (remaining(check.io, began) == 0) {
+        return .{ .failed = .{ .text = TIMED_OUT, .outcome = .timeout } };
+    }
+    if (bound_target == null) {
+        bound_target = write_target.open(arena, check.io, file) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SymLinkParent => return .{
+                .failed = .{ .text = "a parent folder is a symbolic link" },
+            },
+            error.UnresolvedLink => return .{
+                .failed = .{
+                    .text = "cannot resolve link target (link loop or too many links)",
+                },
+            },
+            error.CannotBind => return .{
+                .failed = .{ .text = "cannot bind write target to its parent folder" },
+            },
+            error.BadPathName => return .{ .failed = .{ .text = "invalid file path" } },
+            error.NameTooLong => return .{
+                .failed = .{ .text = "path is too long or too deep" },
+            },
+            else => return .{ .failed = .{ .text = @errorName(err) } },
+        };
+    }
+    bound_target.?.write_atomic(check.io, merged.text) catch |err| switch (err) {
+        error.SymLinkParent => return .{
+            .failed = .{ .text = "a parent folder is a symbolic link" },
+        },
+        error.NotRegularFile => return .{ .failed = .{ .text = "not a regular file" } },
+        else => return .{ .failed = .{ .text = @errorName(err) } },
+    };
     return .{ .changed = merged.lines };
 }
 

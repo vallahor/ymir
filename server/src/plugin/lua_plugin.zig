@@ -72,6 +72,7 @@ pub const Harness = struct {
     catalog: catalog_module.Catalog,
     gate: codemode.Gate,
     stop: *const std.atomic.Value(bool),
+    io: ?std.Io = null,
 };
 
 /// Parses the entry and refuses a removed global. On a refusal nothing stays to free, and
@@ -547,8 +548,12 @@ fn lua_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
         if (!std.mem.eql(u8, encoded, "[]")) args_json = try ev.arena.dupe(u8, encoded);
     }
     const result = try value.new_table(&ev.o, ev.arena, 0, .object);
-    const refused = try harness.gate.check(harness.gate.context, ev.arena, name, args_json, 0);
-    if (refused.len > 0) {
+    const checked = try harness.gate.check(harness.gate.context, ev.arena, name, args_json, 0);
+    defer if (checked.write_target) |t| if (harness.io) |io| {
+        var copy = t;
+        copy.deinit(io);
+    };
+    if (checked.refused.len > 0) {
         try value.raw_set_str(&ev.o, ev.arena, result, "ok", value.bool_value(false));
         try value.raw_set_str(&ev.o, ev.arena, result, "refused", value.bool_value(true));
         try value.raw_set_str(
@@ -556,14 +561,18 @@ fn lua_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
             ev.arena,
             result,
             "text",
-            try value.str_copy(&ev.o, ev.arena, refused),
+            try value.str_copy(&ev.o, ev.arena, checked.refused),
         );
         return lib.ret1(ev, value.table_value(result));
     }
-    const id = harness.catalog.start(
+    const id = harness.catalog.start_with(
         name,
         args_json,
-        false,
+        .{
+            .structured = false,
+            .write_target = checked.write_target,
+            .bound_mode = harness.gate.bound_mode,
+        },
         harness.stop,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -848,13 +857,13 @@ const FakeHarness = struct {
         name: []const u8,
         args_json: []const u8,
         _: u32,
-    ) Allocator.Error![]const u8 {
+    ) Allocator.Error!codemode.GateCheck {
         _ = arena;
         _ = name;
         _ = args_json;
         const fake: *FakeHarness = @ptrCast(@alignCast(context));
         fake.checked += 1;
-        return if (fake.refuse) "read a: denied by the policy" else "";
+        return .{ .refused = if (fake.refuse) "read a: denied by the policy" else "" };
     }
 
     fn list(context: *anyopaque) []const catalog_module.Tool {

@@ -1286,6 +1286,7 @@ pub fn run(
         .home = folders.home,
         .answer = workspace_trust,
     };
+    const prompt_variant = try settings_layers.prompt_variant(arena, &loaded.stack);
     var models: Models = .init(gpa, io, system_clock.clock(), &keys.env, wants_fake, .{
         .descriptor = undefined,
         .model = "",
@@ -1297,12 +1298,14 @@ pub fn run(
         .session = session_id,
         .stats_session_path = own_db,
         .skills = &skills,
-        .head = try prompt.shell_head(
+        .head = try prompt.shell_head_variant(
             arena,
             prompt_role,
             outcome,
+            prompt_variant,
             session_tools.harness.powershell_version(),
         ),
+        .prompt_variant = prompt_variant,
         .oracle = prompt_role == .oracle,
         .parts = .{
             .cwd = launch,
@@ -1365,6 +1368,7 @@ pub fn run(
     const context = try models.context_settings(arena, &loaded.stack);
     models.set_fold_at(context.at);
     models.set_fold_keep(context.keep);
+    models.set_fold_notice(context.notice);
     models.hooks = undo.hooks();
     models.registry = &plugin_host.registry;
     models.fold_plugins = plugins;
@@ -1676,10 +1680,9 @@ pub fn run(
         try models.set_tooling_block(try session_catalog.tooling_block(scratch.allocator(), root));
         models.set_tooling_source(session_catalog.tooling_source());
         // The codemode description of this agent's form (docs 03b section 1).
-        const variant = try settings_layers.prompt_variant(scratch.allocator(), &loaded.stack);
         try session_catalog.describe(.{
             .form = prompt_role.form(),
-            .variant = variant,
+            .variant = prompt_variant,
             .report = if (worker_run) |run_row| Status.report_expected(&run_row) else false,
             .preferred = try settings_layers.codemode_preferred(scratch.allocator(), &loaded.stack),
             .project_lines = if (loads.notes)
@@ -3356,6 +3359,7 @@ const PolicyFeed = struct {
         feed.models.set_thinking(thinking);
         feed.models.set_fold_at(context_settings.at);
         feed.models.set_fold_keep(context_settings.keep);
+        feed.models.set_fold_notice(context_settings.notice);
         feed.models.put_tools_settings(tools_settings);
         if (feed.grammars) |grammars| grammars.set_auto_download(auto_download);
         if (feed.catalog) |catalog| {
@@ -3767,6 +3771,11 @@ const Models = struct {
     fn set_fold_keep(models: *Models, keep: u64) void {
         models.base.fold_keep = keep;
         if (models.native_ready) models.native.set_fold_keep(keep);
+    }
+
+    fn set_fold_notice(models: *Models, notice: u64) void {
+        models.base.fold_notice = notice;
+        if (models.native_ready) models.native.set_fold_notice(notice);
     }
 
     /// The `thinking` setting in force from the next request.

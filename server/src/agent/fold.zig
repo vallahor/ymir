@@ -71,6 +71,34 @@ pub fn trigger(window: u64, at: u64) u64 {
     return if (limit == 0) at else @min(at, limit);
 }
 
+/// Token estimate for one tool_result block, matching `message_tokens`.
+pub fn result_block_tokens(text_len: usize, has_image: bool) u64 {
+    const size: u64 = @as(u64, text_len) + if (has_image) @as(u64, 6_000) else 0;
+    return @divFloor(size, 4) + 4;
+}
+
+/// Format the pre-fold notice when `tokens_now` passes `threshold - notice` (and has not yet
+/// passed `threshold`). Empty when off (`notice == 0`), when `threshold == 0`, or outside the
+/// notice window.
+pub fn notice_line(
+    arena: Allocator,
+    threshold: u64,
+    notice: u64,
+    tokens_now: i64,
+) Allocator.Error![]const u8 {
+    if (notice == 0 or threshold == 0 or tokens_now <= 0) return "";
+    const current: u64 = @intCast(tokens_now);
+    const notice_at = threshold -| notice;
+    if (current <= notice_at or current > threshold) return "";
+    const remaining = threshold - current;
+    const rounded = @max(@divFloor(remaining + 500, 1000), 1) * 1000;
+    return arena.print(
+        "[ymir] The context folds in about {d} tokens. " ++
+            "Write down now the paths, lines and decisions you still need.",
+        .{rounded},
+    );
+}
+
 const RATIO_ESTIMATE_MIN = 20_000;
 
 /// A measured prompt scales estimates only when the estimate is large enough.
@@ -1343,6 +1371,30 @@ test "fold digest writes scripts before resolved harness errors" {
             "- fixed: unknown field x",
         try codemode_digest(arena, span.messages.items, .{}),
     );
+}
+
+test "fold notice: formats remaining tokens rounded to thousands inside window" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    // Off when notice == 0 or threshold == 0.
+    try testing.expectEqualStrings("", try notice_line(arena, 180_000, 0, 170_000));
+    try testing.expectEqualStrings("", try notice_line(arena, 0, 20_000, 10_000));
+    // Below or at threshold - notice: silent.
+    try testing.expectEqualStrings("", try notice_line(arena, 180_000, 20_000, 160_000));
+    // Past threshold - notice: fires with N rounded to thousands.
+    try testing.expectEqualStrings(
+        "[ymir] The context folds in about 15000 tokens. " ++
+            "Write down now the paths, lines and decisions you still need.",
+        try notice_line(arena, 180_000, 20_000, 164_600),
+    );
+    try testing.expectEqualStrings(
+        "[ymir] The context folds in about 19000 tokens. " ++
+            "Write down now the paths, lines and decisions you still need.",
+        try notice_line(arena, 180_000, 20_000, 161_500),
+    );
+    // Past threshold itself: fold is already due before the next request, so silent.
+    try testing.expectEqualStrings("", try notice_line(arena, 180_000, 20_000, 180_001));
 }
 
 test {

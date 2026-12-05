@@ -85,6 +85,7 @@ pub const SessionStateView = struct {
 
 pub const SessionEvent = union(enum) {
     agent_start,
+    request_start,
     message_start: struct {
         role: MessageRole,
         text: []const u8 = "",
@@ -100,6 +101,15 @@ pub const SessionEvent = union(enum) {
         stop: wire.TurnStop = .end_turn,
         error_message: []const u8 = "",
     },
+    /// Per-call completion boundary from the wire (stream-json `message_stop` or ACP prompt split).
+    model_call_end: struct {
+        stop: wire.MessageStop,
+        model: []const u8 = "",
+        usage: ?wire.UsageEvent = null,
+        ttft_ms: ?i64 = null,
+    },
+    /// Raw usage report from the wire with exact per-field reported flags.
+    turn_usage: wire.UsageEvent,
     tool_execution_start: struct {
         call_id: []const u8,
         name: []const u8,
@@ -114,6 +124,7 @@ pub const SessionEvent = union(enum) {
     agent_end,
     agent_settled: struct {
         aborted: bool,
+        stop: wire.TurnStop = .end_turn,
     },
     compaction_start: struct {
         reason: CompactionReason,
@@ -1117,6 +1128,10 @@ fn handle_adapter_events(self: *Session, events: []const wire.Event) Allocator.E
                 }
             },
             .ready => |r| try self.on_ready(r),
+            .request_start => {
+                if (self.state == .folding) continue;
+                try self.push_event(.request_start);
+            },
             .text_delta => |delta| {
                 if (self.state == .folding) continue;
                 try self.ensure_assistant_message_open();
@@ -1140,6 +1155,14 @@ fn handle_adapter_events(self: *Session, events: []const wire.Event) Allocator.E
                     else => .end_turn,
                 };
                 try self.close_open_assistant_message(stop, "");
+                try self.push_event(.{
+                    .model_call_end = .{
+                        .stop = me.stop,
+                        .model = me.model,
+                        .usage = me.usage,
+                        .ttft_ms = me.ttft_ms,
+                    },
+                });
             },
             .tool_start => |ts| try self.on_tool_start(ts),
             .tool_end => |te| try self.on_tool_end(te),
@@ -1152,6 +1175,9 @@ fn handle_adapter_events(self: *Session, events: []const wire.Event) Allocator.E
                 self.stats.thought += u.thought;
                 self.stats.cost += u.cost;
                 try self.push_event(.{ .stats_updated = self.stats });
+                if (self.state != .folding) {
+                    try self.push_event(.{ .turn_usage = u });
+                }
             },
             .context => |ctx| {
                 self.stats.context_used = ctx.used;
@@ -1464,7 +1490,7 @@ fn on_turn_end(self: *Session, te: wire.TurnEndEvent) Allocator.Error!void {
         }
         try self.push_event(.agent_end);
         try self.push_event(.{
-            .agent_settled = .{ .aborted = (te.stop == .cancelled) },
+            .agent_settled = .{ .aborted = (te.stop == .cancelled), .stop = te.stop },
         });
         self.stop_child_now();
         self.start_attempts = 0;
@@ -1474,13 +1500,22 @@ fn on_turn_end(self: *Session, te: wire.TurnEndEvent) Allocator.Error!void {
 
     // Rule 2 (ACP): flush queued steers as ONE prompt without ending the active turn.
     if (steering_reprompt or flush_after_normal) {
+        try self.push_event(.{
+            .model_call_end = .{
+                .stop = switch (te.stop) {
+                    .length => .length,
+                    .end_turn => .stop,
+                    .cancelled, .@"error" => .other,
+                },
+            },
+        });
         try self.flush_acp_steers_as_one_prompt();
         return;
     }
 
     try self.push_event(.agent_end);
     try self.push_event(.{
-        .agent_settled = .{ .aborted = (te.stop == .cancelled) },
+        .agent_settled = .{ .aborted = (te.stop == .cancelled), .stop = te.stop },
     });
 
     if (te.stop == .cancelled or te.stop == .@"error") {
@@ -1781,6 +1816,7 @@ fn free_slice(gpa: Allocator, slot: *[]u8) void {
 fn clone_event(arena: Allocator, ev: SessionEvent) Allocator.Error!SessionEvent {
     return switch (ev) {
         .agent_start => .agent_start,
+        .request_start => .request_start,
         .message_start => |m| .{
             .message_start = .{
                 .role = m.role,
@@ -1802,6 +1838,15 @@ fn clone_event(arena: Allocator, ev: SessionEvent) Allocator.Error!SessionEvent 
                 .error_message = try arena.dupe(u8, m.error_message),
             },
         },
+        .model_call_end => |m| .{
+            .model_call_end = .{
+                .stop = m.stop,
+                .model = try arena.dupe(u8, m.model),
+                .usage = m.usage,
+                .ttft_ms = m.ttft_ms,
+            },
+        },
+        .turn_usage => |u| .{ .turn_usage = u },
         .tool_execution_start => |t| .{
             .tool_execution_start = .{
                 .call_id = try arena.dupe(u8, t.call_id),

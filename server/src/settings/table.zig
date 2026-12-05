@@ -137,7 +137,16 @@ pub const OFF_ON = [_][]const u8{ "off", "on" };
 pub const GRAMMAR_OFFER_VALUES = [_][]const u8{ "ask", "never" };
 /// The tags of `stream.Mode` (codemode/stream.zig; layers.zig checks that they agree).
 pub const CODEMODE_STREAM_VALUES = [_][]const u8{ "on", "reads", "off" };
-pub const PromptVariant = enum(u8) { reference, batch_reads, ready_edit, exact_anchor };
+pub const PromptVariant = enum(u8) {
+    reference,
+    batch_reads,
+    ready_edit,
+    exact_anchor,
+    scout_at_search,
+    shell_pairs,
+    check_in_edit_call,
+    guide_single_read,
+};
 const PROMPT_VARIANT_VALUES = values: {
     const variants = std.enums.values(PromptVariant);
     var names: [variants.len][]const u8 = undefined;

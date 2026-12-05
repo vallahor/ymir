@@ -249,6 +249,8 @@ fn run_prepared(
     defer if (scoped.library_handle) |handle| handle.close(scoped.io);
     scoped.stop = stop;
     scoped.file_lease = options.file_lease;
+    scoped.write_target = options.write_target;
+    scoped.bound_mode = options.bound_mode;
     defer switch (kind) {
         .write, .edit, .bash, .powershell => scoped.file_lease.clear(scoped.io),
         .read, .grep, .find, .ls => {},
@@ -472,7 +474,17 @@ fn guess_missing(
 ) std.mem.Allocator.Error!Guessed {
     if (path.len == 0) return .keep;
     const full = try files.resolve(arena, context, path);
-    if (Io.Dir.cwd().statFile(context.io, full, .{})) |_| return .keep else |_| {}
+    if (context.write_target) |target| {
+        if (target.missing_dirs.len == 0) {
+            const write_target = @import("../platform/write_target.zig");
+            const existing = write_target.stat_leaf_nofollow(
+                context.io,
+                target.base_dir,
+                target.leaf,
+            ) catch return .keep;
+            if (existing != null) return .keep;
+        }
+    } else if (Io.Dir.cwd().statFile(context.io, full, .{})) |_| return .keep else |_| {}
     const shown = files.display(context, full);
     return switch (try path_guess.guess(arena, context, path)) {
         .none => .keep,
@@ -634,6 +646,13 @@ fn start(
         harness.free_call(index);
         return error.OutOfMemory;
     };
+    if (call.options.write_target) |wt| {
+        call.options.write_target = wt.dupe_paths(call.arena.allocator()) catch {
+            call.arena.deinit();
+            harness.free_call(index);
+            return error.OutOfMemory;
+        };
+    }
     // With no free thread the Io runs the call here.
     call.future = harness.context.io.async(run_call, .{ harness, index });
     return @fromBackingInt(@intCast(index));

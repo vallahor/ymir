@@ -58,6 +58,10 @@ outcome: effort_escalate.Outcome = .none,
 pieces: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
 /// The tests{} and headless{} runs of the session: each run's key is new.
 runner_runs: u32 = 0,
+/// Experimental prompt variant `guide_single_read` turns this hint on; off by default.
+single_read_enabled: bool = false,
+/// The previous batch was a read-only call with one read op.
+prev_single_read: bool = false,
 
 pub const Kind = enum {
     /// A grep whose matches lie in at most 3 definitions of at most 2 files: read them by name.
@@ -72,6 +76,8 @@ pub const Kind = enum {
     /// A literal grep whose hits need reading and no read in the batch: one scout call with the
     /// bodies.
     search,
+    /// A read-only call with one read op directly after another read-only call with one read op.
+    single_read,
     /// A worker start with scout_skip while a session scout id covers its task: the clone.
     clone,
     /// A main session created a plan and started no worker: the starts of its ready steps.
@@ -122,6 +128,9 @@ pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
         "definition it is in, so there are no offsets to work out. It only reads. Limit: the " ++
         "result has a size budget; a long body is cut at a line, later bodies are left out, " ++
         "and the result says so.",
+    .single_read = "The last 2 calls each held one read. Next, one script: every read you " ++
+        "can name now, and the follow-up reads chosen in Lua from the first result " ++
+        "(for _,h in ipairs(r.items) do ... end).",
     .clone = "This start passes no code evidence, so the worker begins from the brief only. %s " ++
         "(%s) is already in this session: a clone hands it to the next worker without a " ++
         "rerun. Limit: a clone is the stored result; the worker sees which files changed " ++
@@ -209,7 +218,7 @@ fn set(guide: *Guide, slot: *[]u8, text: []const u8) error{OutOfMemory}!void {
 
 fn pick(guide: *Guide, kind: Kind) bool {
     const limit: u8 = switch (kind) {
-        .search, .clone, .tests => 1,
+        .search, .single_read, .clone, .tests => 1,
         else => GUIDE_HINT_MAX,
     };
     if (guide.fired.get(kind) >= limit) return false;
@@ -385,7 +394,13 @@ pub fn hint(
 ) error{OutOfMemory}![]const u8 {
     assert(calls.len <= CALLS_MAX);
     for (calls) |call| try guide.track(context, call);
-    if (guide.phase.batch_edit or guide.failed or explored) return "";
+    if (guide.phase.batch_edit or guide.failed or explored) {
+        guide.prev_single_read = false;
+        return "";
+    }
+    const single_read = is_single_read(calls);
+    const consecutive_single_read = guide.prev_single_read and single_read;
+    guide.prev_single_read = single_read;
 
     // Workers: one status call per id.
     var ids: [CALLS_MAX][]const u8 = undefined;
@@ -466,6 +481,9 @@ pub fn hint(
     if (delegate.len > 0 and guide.pick(.delegate)) return delegate;
     const search = try guide.hint_search(arena, context, calls, explored);
     if (search.len > 0 and guide.pick(.search)) return search;
+    if (consecutive_single_read and guide.single_read_enabled and guide.pick(.single_read)) {
+        return TEXT.get(.single_read);
+    }
     const body = try hint_body(arena, calls);
     if (body.len > 0 and guide.pick(.body)) return body;
     const tests = try guide.hint_tests(arena, context, calls);
@@ -1124,6 +1142,27 @@ const Tool = enum { read, write, edit, bash, grep, scout, lsp, worker, plan, cod
 /// The tool of a call; null for a tool that no hint reads.
 fn tool_of(call: Call) ?Tool {
     return std.meta.stringToEnum(Tool, call.name);
+}
+
+/// A read-only batch containing one read op (direct or inside one codemode script).
+fn is_single_read(calls: []const Call) bool {
+    var reads: usize = 0;
+    var scripts: usize = 0;
+    for (calls) |call| {
+        if (call.refused) continue;
+        if (tool_of(call)) |tool| switch (tool) {
+            .read => {
+                reads += 1;
+                if (reads > 1) return false;
+            },
+            .codemode => {
+                scripts += 1;
+                if (scripts > 1) return false;
+            },
+            else => return false,
+        } else return false;
+    }
+    return reads == 1;
 }
 
 /// The `action` arguments that the hints read.
@@ -3522,4 +3561,53 @@ test "guide: a passed check, then a tests{} report that failed: the latest verif
     rep.text = "{\"ok\":true}";
     line = try gc_batch(&guide, arena, context, &.{ GC_EDIT, check, cmd, run, rep });
     try testing.expect(guide.phase.phase == .checked or guide.phase.phase == .done);
+}
+
+test "guide single_read: off by default, fires once after two consecutive single reads" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const context: Context = .{ .io = testing.io };
+    const read_a: Call = .{ .name = "read", .args = "{\"path\":\"src/a.zig\"}", .text = "a" };
+    const read_b: Call = .{ .name = "read", .args = "{\"path\":\"src/b.zig\"}", .text = "b" };
+    const grep_c: Call = .{ .name = "grep", .args = "{\"pattern\":\"foo\"}", .text = "0 hits" };
+    const expected = PREFIX ++
+        "The last 2 calls each held one read. Next, one script: every read you can name now, " ++
+        "and the follow-up reads chosen in Lua from the first result " ++
+        "(for _,h in ipairs(r.items) do ... end).";
+
+    // Off by default: two single reads in a row do not trigger single_read.
+    {
+        var off: Guide = .init(testing.allocator);
+        defer off.deinit();
+        _ = try off.turn(arena, context, &.{script_of(&.{read_a})}, false);
+        const second = try off.turn(arena, context, &.{script_of(&.{read_b})}, false);
+        try testing.expect(std.mem.find(u8, second, "The last 2 calls") == null);
+    }
+
+    // Enabled: two single reads separated by a multi-read or mixed call do not fire;
+    // two consecutive single reads fire once with the exact PP4 text, then never again.
+    var on: Guide = .init(testing.allocator);
+    defer on.deinit();
+    on.single_read_enabled = true;
+    const first = try on.turn(arena, context, &.{script_of(&.{read_a})}, false);
+    try testing.expect(std.mem.find(u8, first, "The last 2 calls") == null);
+    // Multi-read batch breaks the streak.
+    const batched = try on.turn(arena, context, &.{script_of(&.{ read_a, read_b })}, false);
+    try testing.expect(std.mem.find(u8, batched, "The last 2 calls") == null);
+    // Single read after multi-read starts a new streak of 1.
+    const after_batch = try on.turn(arena, context, &.{script_of(&.{read_a})}, false);
+    try testing.expect(std.mem.find(u8, after_batch, "The last 2 calls") == null);
+    // Mixed read + grep breaks the streak.
+    const mixed = try on.turn(arena, context, &.{script_of(&.{ read_a, grep_c })}, false);
+    try testing.expect(std.mem.find(u8, mixed, "The last 2 calls") == null);
+    // Direct consecutive pair: read_a then read_b fires exact PP4 text.
+    _ = try on.turn(arena, context, &.{script_of(&.{read_a})}, false);
+    const fired = try on.turn(arena, context, &.{script_of(&.{read_b})}, false);
+    try testing.expectEqualStrings(expected, fired);
+    // Limit is 1 firing per session: a third and fourth consecutive single read do not fire.
+    const third = try on.turn(arena, context, &.{script_of(&.{read_a})}, false);
+    try testing.expect(std.mem.find(u8, third, "The last 2 calls") == null);
+    const fourth = try on.turn(arena, context, &.{script_of(&.{read_b})}, false);
+    try testing.expect(std.mem.find(u8, fourth, "The last 2 calls") == null);
 }

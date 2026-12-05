@@ -170,6 +170,8 @@ tools_mode: std.atomic.Value(tools_module.Mode),
 /// runner's thread; the next fold check reads it.
 fold_at: std.atomic.Value(u64),
 fold_keep: std.atomic.Value(u64),
+fold_notice: std.atomic.Value(u64),
+fold_noticed: bool = false,
 compact_requested: std.atomic.Value(bool) = .init(false),
 /// The tools mode of the last request's tool set (task thread): its answer's direct calls
 /// are refused in `codemode`.
@@ -467,6 +469,10 @@ pub const Config = struct {
     fold_at: u64 = 0,
     /// The `context` setting's keep budget in tokens; 0: the default.
     fold_keep: u64 = 0,
+    /// Tokens before the fold trigger at which one pre-fold notice is appended; 0: off.
+    fold_notice: u64 = 0,
+    /// Experimental prompt variant (`prompt_variant` setting); `.reference` keeps default text.
+    prompt_variant: @import("../settings/table.zig").PromptVariant = .reference,
     /// The outcome pieces on (`YMIR_OUTCOME`): the guide reads them.
     git_env: ?*const std.process.Environ.Map = null,
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
@@ -671,6 +677,7 @@ pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
         .tools_mode = .init(config.tools_mode),
         .fold_at = .init(config.fold_at),
         .fold_keep = .init(config.fold_keep),
+        .fold_notice = .init(config.fold_notice),
         .payload_arena = .init(gpa),
         .request_arena = .init(gpa),
         .rules = .init(gpa),
@@ -678,6 +685,7 @@ pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
     native.keepwarm.enabled = config.keepwarm and config.descriptor.flags.keepwarm;
     native.guide.pieces = config.outcome;
     native.guide.git_env = config.git_env;
+    native.guide.single_read_enabled = config.prompt_variant == .guide_single_read;
     native.totals.model = config.model;
     native.totals.provider = config.descriptor.id;
     native.totals.context_window = @intCast(config.window);
@@ -1123,6 +1131,11 @@ pub fn set_fold_at(native: *Native, at: u64) void {
 /// The `context` setting's keep budget in force from the next fold check (any thread).
 pub fn set_fold_keep(native: *Native, keep: u64) void {
     native.fold_keep.store(keep, .release);
+}
+
+/// The `context` setting's pre-fold notice margin in tokens (any thread); 0: off.
+pub fn set_fold_notice(native: *Native, notice: u64) void {
+    native.fold_notice.store(notice, .release);
 }
 
 /// The tools mode in force from the next request (any thread). A change sends a fresh
@@ -3079,6 +3092,7 @@ fn fold_run(
     native.rewrite = .fold;
     native.fold_bytes = note.len;
     native.clear_context_tokens();
+    native.fold_noticed = false;
     const tokens_after = fold.scale_tokens(
         fold.tokens(try native.context_view(arena, false)),
         ratio,
@@ -3322,7 +3336,11 @@ fn run_batch(native: *Native) TurnError!BatchEnd {
         }
         native.stream_shown = false;
         native.stream_answer_ms = null;
-        for (slots[0..count_calls]) |*slot| slot.arena.deinit();
+        for (slots[0..count_calls]) |*slot| {
+            if (slot.pending) |pending| native.gate.discard_bound(pending);
+            if (slot.call.write_target) |*target| target.deinit(native.io);
+            slot.arena.deinit();
+        }
     }
     for (last.blocks) |block| {
         if (block != .tool_call or count_calls == CALLS_MAX) continue;
@@ -3366,7 +3384,7 @@ fn run_batch(native: *Native) TurnError!BatchEnd {
         const pending = slot.pending orelse continue;
         slot.pending = null;
         const arena = slot.arena.allocator();
-        slot.allowed = try native.admit_result(slot, native.gate.settle(arena, pending));
+        slot.allowed = try native.admit_result(slot, native.gate.settle_bound(arena, pending));
     }
     // The tree before the batch: a change no edit explains shows after it.
     try native.guide.begin(native.io, native.config.parts.cwd);
@@ -3517,9 +3535,11 @@ fn prepare_finished_batch(
         .nested = slot.result.nested,
     };
     const worktree = if (native.manual_worktree_noted) false else try manual_worktree_in(arena, native.config.parts.cwd, slots);
+    const fold_notice = try native.fold_notice_line(arena, slots, texts);
     const guidance = try notes_module.join(arena, &.{
         if (worktree) MANUAL_WORKTREE_HINT else "",
         guide_line,
+        fold_notice,
     });
     const end_lines = try native.batch_lines(arena, note_calls[0..count_calls], guidance);
     // A result holds text in the form of a ymir notice: the notice heads of the batch's
@@ -3578,7 +3598,28 @@ fn prepare_finished_batch(
         break :changed false;
     };
     if (worktree) native.manual_worktree_noted = true;
+    if (fold_notice.len > 0) native.fold_noticed = true;
     return .{ .message = .{ .role = .user, .blocks = blocks }, .changed = changed };
+}
+
+fn fold_notice_line(
+    native: *Native,
+    arena: Allocator,
+    slots: []const Slot,
+    texts: []const []const u8,
+) Allocator.Error![]const u8 {
+    const notice = native.fold_notice.load(.acquire);
+    if (notice == 0 or native.fold_noticed) return "";
+    const threshold = fold.trigger(native.config.window, native.fold_at.load(.acquire));
+    if (threshold == 0) return "";
+    const current = try native.context_view(arena, false);
+    var batch_tokens: u64 = 0;
+    for (slots, texts) |slot, text| {
+        batch_tokens += fold.result_block_tokens(text.len, slot.image != null);
+    }
+    const estimate = fold.tokens(current) + @as(i64, @intCast(batch_tokens));
+    const tokens_now = fold.scale_tokens(estimate, native.context_ratio);
+    return fold.notice_line(arena, threshold, notice, tokens_now);
 }
 
 const MANUAL_WORKTREE_HINT = "[ymir worktree] For isolated implementation, prefer " ++
@@ -3716,7 +3757,10 @@ fn rewind_after(native: *Native) TurnError!void {
             }
             native.tools.folded();
             if (native.rewrite == .none) native.rewrite = .rewind;
-            if (dropped_count > 0) native.clear_context_tokens();
+            if (dropped_count > 0) {
+                native.clear_context_tokens();
+                native.fold_noticed = false;
+            }
             try native.append_reminder(
                 try rewind_module.note(arena, dropped_count, report, files, step),
             );
@@ -4002,13 +4046,13 @@ fn admit(native: *Native, slot: *Slot) TurnError!bool {
         slot.refused = true;
         return false;
     }
-    switch (native.gate.post(arena, .{
+    switch (native.gate.post_bound(arena, .{
         .id = slot.call.id,
         .name = slot.route_name orelse slot.call.name,
         .args = slot.call.args_json,
         .stop = &native.stop,
     })) {
-        .result => |result| return native.admit_result(slot, result),
+        .result => |bound| return native.admit_result(slot, bound),
         .pending => |pending| {
             slot.pending = pending;
             return false;
@@ -4018,10 +4062,17 @@ fn admit(native: *Native, slot: *Slot) TurnError!bool {
 
 /// The gate's answer for one call: an ask waits for the user. False: the call does not
 /// run and its result says why.
-fn admit_result(native: *Native, slot: *Slot, result: seam.GateResult) TurnError!bool {
+fn admit_result(native: *Native, slot: *Slot, bound: seam.BoundResult) TurnError!bool {
+    var owned = bound;
+    defer owned.deinit(native.io);
     const arena = slot.arena.allocator();
-    switch (result) {
-        .allow => return true,
+    switch (owned.result) {
+        .allow => {
+            slot.call.write_target = owned.write_target;
+            slot.call.bound_mode = if (native.gate.check_fn != null) .required else .optional;
+            owned.write_target = null;
+            return true;
+        },
         .deny => |why| {
             slot.result = .{ .text = try arena.dupe(u8, why), .is_error = true };
             slot.refused = true;
@@ -4032,7 +4083,12 @@ fn admit_result(native: *Native, slot: *Slot, result: seam.GateResult) TurnError
             // The gate's texts last only until its next check: keep the refusal.
             const refused = try arena.dupe(u8, approval.refused);
             // A stop during the wait refuses the call, as a deny: the user did not allow it.
-            if (try native.wait_approval(approval)) return true;
+            if (try native.wait_approval(approval)) {
+                slot.call.write_target = owned.write_target;
+                slot.call.bound_mode = if (native.gate.check_fn != null) .required else .optional;
+                owned.write_target = null;
+                return true;
+            }
             const text = try native.refusal_with_note(arena, refused);
             slot.result = .{ .text = text, .is_error = true };
             slot.refused = true;

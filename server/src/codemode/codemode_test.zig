@@ -1363,8 +1363,10 @@ fn gate_bash(
     name: []const u8,
     _: []const u8,
     _: u32,
-) std.mem.Allocator.Error![]const u8 {
-    return if (std.mem.eql(u8, name, "bash")) "refused by rule \"deny exec *\"" else "";
+) std.mem.Allocator.Error!codemode.GateCheck {
+    return .{
+        .refused = if (std.mem.eql(u8, name, "bash")) "refused by rule \"deny exec *\"" else "",
+    };
 }
 
 test "codemode: the pre-run check refuses before any call; the gate refuses one call" {
@@ -1444,8 +1446,13 @@ test "codemode: a refused nested test runner never reaches its handler" {
             name: []const u8,
             _: []const u8,
             _: u32,
-        ) std.mem.Allocator.Error![]const u8 {
-            return if (std.mem.eql(u8, name, "test_run")) "Blocked by the test probe." else "";
+        ) std.mem.Allocator.Error!codemode.GateCheck {
+            return .{
+                .refused = if (std.mem.eql(u8, name, "test_run"))
+                    "Blocked by the test probe."
+                else
+                    "",
+            };
         }
     };
     var r: Run = .init();
@@ -3769,10 +3776,10 @@ test "codemode: a stop during the gate's approval wait leaves the call unfinishe
             _: []const u8,
             _: []const u8,
             _: u32,
-        ) std.mem.Allocator.Error![]const u8 {
+        ) std.mem.Allocator.Error!codemode.GateCheck {
             const stopper: *@This() = @ptrCast(@alignCast(context));
             stopper.stop.store(true, .release);
-            return "interrupted";
+            return .{ .refused = "interrupted" };
         }
     };
     var r: Run = .init();
@@ -4048,11 +4055,11 @@ test "codemode: a denied write takes active snapshots before the gate but never 
             _: []const u8,
             args: []const u8,
             _: u32,
-        ) std.mem.Allocator.Error![]const u8 {
+        ) std.mem.Allocator.Error!codemode.GateCheck {
             const audit: *@This() = @ptrCast(@alignCast(context));
             audit.reads = audit.disk.snapshot_reads;
             audit.has_snapshot = std.mem.find(u8, args, "prior snapshot bytes") != null;
-            return "write refused";
+            return .{ .refused = "write refused" };
         }
     };
     const Case = struct { pieces: @import("../harness/outcome_pieces.zig").Pieces, reads: u32 };

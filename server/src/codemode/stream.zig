@@ -512,13 +512,15 @@ fn end_run(stream: *Stream, stop_run: bool) void {
     stream.changed.broadcast(io);
 }
 
+const StreamWriteTool = enum { write, edit };
+
 fn check_gate(
     context: *anyopaque,
     arena: Allocator,
     name: []const u8,
     args_json: []const u8,
     number: u32,
-) Allocator.Error![]const u8 {
+) Allocator.Error!codemode.GateCheck {
     const stream: *Stream = @ptrCast(@alignCast(context));
     const call: seam.ToolCall = .{
         .id = stream.config.call_id,
@@ -527,17 +529,41 @@ fn check_gate(
         .stop = &stream.stop,
         .number = number,
     };
-    if (stream.config.gate.allows_early(call)) return "";
+    const is_write = std.meta.stringToEnum(StreamWriteTool, name) != null;
+    if (stream.config.gate.allows_early(call)) {
+        if (!is_write) return .{};
+        var bound = stream.config.gate.check_bound(arena, call);
+        errdefer bound.deinit(stream.io);
+        switch (bound.result) {
+            .allow => {
+                const target = bound.write_target;
+                bound.write_target = null;
+                return .{ .write_target = target };
+            },
+            .deny => |why| {
+                bound.deinit(stream.io);
+                return .{ .refused = try arena.dupe(u8, why) };
+            },
+            .ask => bound.deinit(stream.io),
+        }
+    }
     // A check that can ask must not block or publish an approval during the answer.
     stream.mutex.lockUncancelable(stream.io);
     while (!stream.ended) stream.changed.waitUncancelable(stream.io, &stream.mutex);
     stream.mutex.unlock(stream.io);
-    if (stream.stop.load(.acquire)) return "interrupted";
+    if (stream.stop.load(.acquire)) return .{ .refused = "interrupted" };
     const waiter: ?seam.ApprovalWait = if (stream.config.approval != null)
         .{ .context = stream, .wait = approval_wait }
     else
         null;
-    return stream.config.gate.nested_refusal(arena, call, waiter, &stream.approval_denied);
+    const checked = try stream.config.gate.nested_check(
+        arena,
+        stream.io,
+        call,
+        waiter,
+        &stream.approval_denied,
+    );
+    return .{ .refused = checked.refused, .write_target = checked.write_target };
 }
 
 fn ended_gate(context: *anyopaque, name: []const u8, args_json: []const u8, text: []const u8) void {
@@ -578,7 +604,12 @@ fn run_main(stream: *Stream) void {
         .parent_call_id = stream.config.call_id,
         .io = stream.io,
         .prerun = stream.config.prerun,
-        .gate = .{ .context = stream, .check = check_gate, .ended = ended_gate },
+        .gate = .{
+            .context = stream,
+            .check = check_gate,
+            .ended = ended_gate,
+            .bound_mode = if (stream.config.gate.check_fn != null) .required else .optional,
+        },
         .coordination = stream.config.coordination,
         .net = stream.config.net,
         .standalone_claims = stream.config.standalone_claims,

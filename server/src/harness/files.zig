@@ -28,6 +28,8 @@ const fff = @import("../search/fff.zig");
 const rank = @import("../search/rank.zig");
 const confine = @import("../search/confine.zig");
 const platform_paths = @import("../platform/paths.zig");
+const write_target = @import("../platform/write_target.zig");
+const WriteTarget = write_target.WriteTarget;
 const LibraryRoots = @import("library_roots.zig");
 const Spill = @import("spill.zig").Spill;
 pub const Stop = @import("../search/stop.zig");
@@ -143,6 +145,10 @@ pub const Context = struct {
     /// The call's spill file (`Spill.path`); the hit list goes next to it
     /// (`<spill without .txt>-hits.txt`). "": none, grep keeps its list.
     spill_file: []const u8 = "",
+    /// Policy-checked write target borrowed for the call; null when called unbound.
+    write_target: ?WriteTarget = null,
+    /// When `.required`, a policy gate ran and native writes refuse if `write_target` is null.
+    bound_mode: write_target.BoundMode = .optional,
 };
 
 /// The arguments of one call: a JSON object.
@@ -471,7 +477,8 @@ fn page_failed(
 }
 
 pub const LoadError = Io.Dir.ReadFileAllocError || error{NotRegularFile};
-const StoreError = Io.Dir.CreateDirPathError || Io.Dir.WriteFileError;
+const StoreError = write_target.WriteError || write_target.UnboundError ||
+    write_target.OpenReadError;
 /// The failures of a file tool that the model reads as one line.
 pub const FileError = LoadError || StoreError || Io.Dir.OpenError || Io.Dir.StatFileError;
 
@@ -484,7 +491,20 @@ pub fn file_error(
         error.FileNotFound => fail(arena, "{s}: no such file", .{path}),
         error.IsDir => fail(arena, "{s} is a folder: use ls", .{path}),
         error.NotDir => fail(arena, "{s}: a part of the path is not a folder", .{path}),
+        error.SymLinkParent => fail(arena, "{s}: a parent folder is a symbolic link", .{path}),
         error.NotRegularFile => fail(arena, "{s} is not a regular file", .{path}),
+        error.UnresolvedLink => fail(
+            arena,
+            "{s}: cannot resolve link target (link loop or too many links)",
+            .{path},
+        ),
+        error.CannotBind => fail(
+            arena,
+            "{s}: cannot bind write target to its parent folder",
+            .{path},
+        ),
+        error.BadPathName => fail(arena, "{s}: invalid file path", .{path}),
+        error.NameTooLong => fail(arena, "{s}: path is too long or too deep", .{path}),
         error.AccessDenied, error.PermissionDenied => fail(
             arena,
             "{s}: permission denied",
@@ -592,7 +612,14 @@ pub fn load(
     full: []const u8,
     max: usize,
 ) LoadError![]u8 {
-    return load_stamped(arena, context, full, max, null);
+    // The shared reader allows `max + 1` bytes so that callers can see an oversized file;
+    // this entry gives `error.StreamTooLong` for any read past `max`.
+    const data = load_stamped(arena, context, full, max, null) catch |err| switch (err) {
+        error.FileTooBig => return error.StreamTooLong,
+        else => |rest| return rest,
+    };
+    if (data.len > max) return error.StreamTooLong;
+    return data;
 }
 
 const Stamp = @import("defs_cache.zig").Stamp;
@@ -794,9 +821,9 @@ fn confine_error(err: confine.OpenError) LoadError {
     };
 }
 
-const OPEN_EINTR_MAX: u8 = 8;
-
-/// Opens `full` without blocking on FIFOs or special devices and rejects non-regular files.
+/// Opens `full` and rejects folders, FIFOs and special devices. A native stat before the open
+/// keeps a FIFO from blocking the open; the open goes through `io`, so its admission applies.
+/// The native stats keep the file cost of a plain read at one `io` open.
 fn open_regular_file(io: Io, full: []const u8) LoadError!Io.File {
     assert(full.len > 0);
     if (builtin.os.tag == .windows) {
@@ -812,41 +839,32 @@ fn open_regular_file(io: Io, full: []const u8) LoadError!Io.File {
     }
     const c = std.c;
     const path_z = std.posix.toPosixPath(full) catch return error.NameTooLong;
-    const flags: c.O = .{ .CLOEXEC = true, .NONBLOCK = true };
-    var fd: c_int = -1;
-    for (0..OPEN_EINTR_MAX) |_| {
-        fd = c.open(&path_z, flags);
-        if (fd >= 0) break;
-        switch (c.errno(fd)) {
-            .INTR => continue,
-            .NOENT => return error.FileNotFound,
-            .ACCES, .PERM => return error.AccessDenied,
-            .ISDIR => return error.IsDir,
-            .NOTDIR => return error.NotDir,
-            .NAMETOOLONG => return error.NameTooLong,
-            .LOOP => return error.SymLinkLoop,
-            .NXIO, .OPNOTSUPP, .NODEV => return error.NotRegularFile,
-            .MFILE => return error.ProcessFdQuotaExceeded,
-            .NFILE => return error.SystemFdQuotaExceeded,
-            .NOMEM => return error.SystemResources,
-            else => return error.Unexpected,
-        }
-    }
-    if (fd < 0) return error.Unexpected;
-    const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    // A failed probe falls through: the open reports the error after its admission.
+    if (posix_path_mode(&path_z)) |mode| switch (mode & c.S.IFMT) {
+        c.S.IFREG, c.S.IFDIR => {},
+        else => return error.NotRegularFile,
+    };
+    const file = try Io.Dir.cwd().openFile(io, full, .{});
     errdefer file.close(io);
-    const mode = posix_fd_mode(fd) orelse return error.Unexpected;
+    const mode = posix_fd_mode(file.handle) orelse return error.Unexpected;
     switch (mode & c.S.IFMT) {
+        c.S.IFREG => return file,
         c.S.IFDIR => return error.IsDir,
-        c.S.IFREG => {
-            const status_flags = c.fcntl(fd, c.F.GETFL);
-            if (status_flags < 0) return error.Unexpected;
-            const nonblock: c_int = @bitCast(@as(u32, @bitCast(c.O{ .NONBLOCK = true })));
-            if (c.fcntl(fd, c.F.SETFL, status_flags & ~nonblock) < 0) return error.Unexpected;
-            return .{ .handle = fd, .flags = .{ .nonblocking = false } };
-        },
         else => return error.NotRegularFile,
     }
+}
+
+fn posix_path_mode(path: [*:0]const u8) ?u32 {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var status: linux.Statx = undefined;
+        const mask: linux.STATX = .{ .TYPE = true, .MODE = true };
+        if (std.c.statx(linux.AT.FDCWD, path, 0, mask, &status) != 0) return null;
+        return status.mode;
+    }
+    var status: std.c.Stat = undefined;
+    if (std.c.fstatat(std.c.AT.FDCWD, path, &status, 0) != 0) return null;
+    return @intCast(status.mode);
 }
 
 fn posix_fd_mode(fd: std.c.fd_t) ?u32 {
@@ -1253,10 +1271,27 @@ pub fn utf8_prefix(text: []const u8, max: usize) []const u8 {
 
 // write and edit -----------------------------------------------------------------------------
 
-fn store(context: *const Context, full: []const u8, data: []const u8) StoreError!void {
-    if (std.fs.path.dirname(full)) |parent| try Io.Dir.cwd().createDirPath(context.io, parent);
-    try Io.Dir.cwd().writeFile(context.io, .{ .sub_path = full, .data = data });
-}
+/// Resolves the active write target: borrows the policy-checked handle when present, or opens
+/// an unbound handle directly from `full`. Caller calls `deinit` to close only an owned handle.
+const ActiveTarget = struct {
+    target: WriteTarget,
+    owned: bool,
+
+    fn acquire(
+        arena: std.mem.Allocator,
+        context: *const Context,
+        full: []const u8,
+    ) write_target.UnboundError!ActiveTarget {
+        if (context.write_target) |bound| return .{ .target = bound, .owned = false };
+        if (context.bound_mode == .required) return error.CannotBind;
+        return .{ .target = try write_target.open(arena, context.io, full), .owned = true };
+    }
+
+    fn deinit(active: *ActiveTarget, io: Io) void {
+        if (active.owned) active.target.deinit(io);
+        active.* = undefined;
+    }
+};
 
 pub fn write(
     arena: std.mem.Allocator,
@@ -1272,13 +1307,61 @@ pub fn write(
         return fail(arena, "content is larger than {d} MiB", .{FILE_BYTES_MAX >> 20});
     const full = try resolve(arena, context, path);
     const shown_path = display(context, full);
-    const existed = if (Io.Dir.cwd().statFile(context.io, full, .{})) |_| true else |_| false;
-    // The old text for the patch; an unreadable old file shows as empty.
-    const old: []const u8 = if (structured and existed)
-        load(arena, context, full, FILE_BYTES_MAX) catch ""
-    else
-        "";
-    store(context, full, content) catch |err| return file_error(arena, shown_path, err);
+    var active = ActiveTarget.acquire(arena, context, full) catch |err|
+        return file_error(arena, shown_path, err);
+    defer active.deinit(context.io);
+    var parent = active.target.prepare_write(context.io) catch |err|
+        return file_error(arena, shown_path, err);
+    defer parent.deinit(context.io);
+    var existed = false;
+    var old: []const u8 = "";
+    if (structured) {
+        if (write_target.open_read_nofollow_in(
+            context.io,
+            parent.dir,
+            active.target.leaf,
+        )) |opened| {
+            defer opened.file.close(context.io);
+            existed = true;
+            // The old text for the patch; an unreadable old file shows as empty.
+            old = load_opened(
+                arena,
+                context,
+                full,
+                opened.file,
+                FILE_BYTES_MAX,
+                null,
+                opened.stat,
+            ) catch "";
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            error.SymLinkLeaf, error.IsDir, error.NotRegularFile => return file_error(
+                arena,
+                shown_path,
+                err,
+            ),
+            else => {
+                existed = (write_target.stat_leaf_nofollow(
+                    context.io,
+                    parent.dir,
+                    active.target.leaf,
+                ) catch |stat_err| return file_error(arena, shown_path, stat_err)) != null;
+            },
+        }
+    } else {
+        const before = write_target.stat_leaf_nofollow(
+            context.io,
+            parent.dir,
+            active.target.leaf,
+        ) catch |err| return file_error(arena, shown_path, err);
+        existed = before != null;
+    }
+    write_target.write_atomic_in(
+        context.io,
+        parent.dir,
+        active.target.leaf,
+        content,
+    ) catch |err| return file_error(arena, shown_path, err);
     const lines = std.mem.count(
         u8,
         content,
@@ -1389,6 +1472,7 @@ fn edit_with_form(
 fn edit_snapshot_matches(
     arena: std.mem.Allocator,
     context: *const Context,
+    target: *const WriteTarget,
     full: []const u8,
     original: []const u8,
     original_stamp: ?Stamp,
@@ -1396,8 +1480,18 @@ fn edit_snapshot_matches(
     const before = original_stamp orelse return false;
     var uncached = context.*;
     uncached.file_lease = .none;
+    const opened = target.open_read_nofollow(context.io) catch return false;
+    defer opened.file.close(context.io);
     var after: ?Stamp = null;
-    const current = load_stamped(arena, &uncached, full, original.len, &after) catch return false;
+    const current = load_opened(
+        arena,
+        &uncached,
+        full,
+        opened.file,
+        original.len,
+        &after,
+        opened.stat,
+    ) catch return false;
     defer arena.free(current);
     const stamp = after orelse return false;
     return std.meta.eql(before, stamp) and std.mem.eql(u8, original, current);
@@ -1438,14 +1532,33 @@ fn edit_batch(
     const staging = context.outcome.contains(.staged);
     const full = try resolve(arena, context, path);
     const shown_path = display(context, full);
+    var active = ActiveTarget.acquire(arena, context, full) catch |err| switch (err) {
+        error.SymLinkParent,
+        error.UnresolvedLink,
+        error.CannotBind,
+        error.BadPathName,
+        error.NameTooLong,
+        => return file_error(arena, shown_path, err),
+        else => return open_error(arena, context, "read", full, err),
+    };
+    defer active.deinit(context.io);
+    const opened = active.target.open_read_nofollow(context.io) catch |err| switch (err) {
+        error.SymLinkLeaf, error.NotRegularFile => return file_error(arena, shown_path, err),
+        else => return open_error(arena, context, "read", full, err),
+    };
     var original_stamp: ?Stamp = null;
-    const original: []const u8 = load_stamped(
-        arena,
-        context,
-        full,
-        FILE_BYTES_MAX,
-        &original_stamp,
-    ) catch |err| return open_error(arena, context, "read", full, err);
+    const original: []const u8 = blk: {
+        defer opened.file.close(context.io);
+        break :blk load_opened(
+            arena,
+            context,
+            full,
+            opened.file,
+            FILE_BYTES_MAX,
+            &original_stamp,
+            opened.stat,
+        ) catch |err| return open_error(arena, context, "read", full, err);
+    };
     if (original.len > FILE_BYTES_MAX) return file_error(arena, shown_path, error.FileTooBig);
     const single = replacements.items.len == 1;
     var content = original;
@@ -1491,7 +1604,14 @@ fn edit_batch(
             at = staged orelse {
                 const candidate = edit_match.exact_indent_span(original, replacement.old);
                 const exact_span = if (candidate != null and
-                    edit_snapshot_matches(arena, context, full, original, original_stamp))
+                    edit_snapshot_matches(
+                        arena,
+                        context,
+                        &active.target,
+                        full,
+                        original,
+                        original_stamp,
+                    ))
                     candidate
                 else
                     null;
@@ -1531,7 +1651,8 @@ fn edit_batch(
         "the edited {s} would be larger than {d} MiB",
         .{ shown_path, FILE_BYTES_MAX >> 20 },
     );
-    store(context, full, content) catch |err| return file_error(arena, shown_path, err);
+    active.target.write_atomic(context.io, content) catch |err|
+        return file_error(arena, shown_path, err);
     const count = replacements.items.len;
     var text: std.ArrayList(u8) = .empty;
     try text.print(arena, "Edited {s} ({d} {s})", .{ shown_path, count, if (count == 1)
@@ -5849,6 +5970,7 @@ test "harness files: an edit and a write keep the file mode and write through a 
     const linked = try fixture.call(edit, "{\"path\":\"conf.txt\",\"oldText\":\"x = 1\"," ++
         "\"newText\":\"x = 2\"}", false);
     try testing.expect(!linked.failed);
+    try testing.expectEqualStrings("Edited conf.txt (1 change)", linked.text);
     const link = try dir.statFile(io, "conf.txt", .{ .follow_symlinks = false });
     try testing.expectEqual(Io.File.Kind.sym_link, link.kind);
     var buffer: [16]u8 = undefined;
@@ -6151,13 +6273,21 @@ test "harness edit: exact indentation hint uses only a unique original disk span
 
     const arena = fixture.arena_state.allocator();
     const full = try resolve(arena, &fixture.context, "f.txt");
+    var target = try write_target.open(arena, testing.io, full);
+    defer target.deinit(testing.io);
     var stamp: ?Stamp = null;
     const snapshot = try load_stamped(arena, &fixture.context, full, FILE_BYTES_MAX, &stamp);
-    try testing.expect(edit_snapshot_matches(arena, &fixture.context, full, snapshot, stamp));
+    try testing.expect(
+        edit_snapshot_matches(arena, &fixture.context, &target, full, snapshot, stamp),
+    );
     try fixture.put("f.txt", " " ++ ambiguous[1..]);
-    try testing.expect(!edit_snapshot_matches(arena, &fixture.context, full, snapshot, stamp));
+    try testing.expect(
+        !edit_snapshot_matches(arena, &fixture.context, &target, full, snapshot, stamp),
+    );
     try fixture.tmp.dir.deleteFile(testing.io, "f.txt");
-    try testing.expect(!edit_snapshot_matches(arena, &fixture.context, full, snapshot, stamp));
+    try testing.expect(
+        !edit_snapshot_matches(arena, &fixture.context, &target, full, snapshot, stamp),
+    );
 }
 
 // reference: src/harness/edit_retry_test.odin:11
@@ -9532,6 +9662,169 @@ test "harness files: ranked_files handles ../ path queries folders-first without
     const deep = try ranked_files(arena, io, search, launch, "../files/tgt", 20);
     try testing.expectEqual(@as(usize, 1), deep.paths.len);
     try testing.expectEqualStrings("../files/deep/nested/target.txt", deep.paths[0]);
+}
+
+test "bound write: leaf symlink to denied file is refused and target stays unchanged" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const Policy = @import("../policy/layers.zig").Policy;
+    const Clock = @import("../clock.zig");
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.createDirPath(io, "denied");
+    try tmp.dir.writeFile(io, .{ .sub_path = "denied/secret.txt", .data = "keep\n" });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const work_root = try std.fs.path.join(arena, &.{ base, "work" });
+    const secret = try std.fs.path.join(arena, &.{ base, "denied/secret.txt" });
+    try tmp.dir.symLink(io, secret, "work/link.txt", .{});
+
+    var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = work_root });
+    policy.role = .worker;
+    var fake_clock: Clock.FakeClock = .{};
+    var gate = PolicyGate.init(testing.allocator, io, policy, .worker, fake_clock.clock());
+    defer gate.deinit();
+
+    // 1. Existing leaf symlink to denied file is refused by policy gate (no handle returned).
+    var denied_w = gate.agent_gate().check_bound(arena, .{
+        .id = "l1",
+        .name = "write",
+        .args = "{\"path\":\"link.txt\",\"content\":\"pwned\\n\"}",
+    });
+    defer denied_w.deinit(io);
+    try testing.expect(denied_w.result == .deny);
+    try testing.expect(denied_w.write_target == null);
+
+    var denied_e = gate.agent_gate().check_bound(arena, .{
+        .id = "l2",
+        .name = "edit",
+        .args = "{\"path\":\"link.txt\",\"oldText\":\"keep\",\"newText\":\"pwned\"}",
+    });
+    defer denied_e.deinit(io);
+    try testing.expect(denied_e.result == .deny);
+    try testing.expect(denied_e.write_target == null);
+
+    // 2. Leaf swapped for a symlink to denied file AFTER check is refused by bound write/edit.
+    var allowed = gate.agent_gate().check_bound(arena, .{
+        .id = "l3",
+        .name = "write",
+        .args = "{\"path\":\"swapped.txt\",\"content\":\"pwned\\n\"}",
+    });
+    defer allowed.deinit(io);
+    try testing.expect(allowed.result == .allow);
+    try testing.expect(allowed.write_target != null);
+    try tmp.dir.symLink(io, secret, "work/swapped.txt", .{});
+    const ctx: Context = .{
+        .io = io,
+        .root = work_root,
+        .home = base,
+        .write_target = allowed.write_target,
+        .bound_mode = .required,
+    };
+    const write_res = try write(
+        arena,
+        &ctx,
+        Args.parse(arena, "{\"path\":\"swapped.txt\",\"content\":\"pwned\\n\"}"),
+        false,
+    );
+    try testing.expect(write_res.failed);
+    const edit_res = try edit(
+        arena,
+        &ctx,
+        Args.parse(arena, "{\"path\":\"swapped.txt\",\"oldText\":\"keep\",\"newText\":\"pwned\"}"),
+        false,
+    );
+    try testing.expect(edit_res.failed);
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("keep\n", try tmp.dir.readFile(io, "denied/secret.txt", &buf));
+}
+
+test "bound write: parent folder swapped for link to denied folder after check" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "work/sub");
+    try tmp.dir.createDirPath(io, "denied");
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const work_root = try std.fs.path.join(arena, &.{ base, "work" });
+    const denied_dir = try std.fs.path.join(arena, &.{ base, "denied" });
+    const Policy = @import("../policy/layers.zig").Policy;
+    var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = work_root });
+    policy.role = .worker;
+    const Clock = @import("../clock.zig");
+    var fake_clock: Clock.FakeClock = .{};
+    var gate = PolicyGate.init(testing.allocator, io, policy, .worker, fake_clock.clock());
+    defer gate.deinit();
+    const args_json = "{\"path\":\"sub/out.txt\",\"content\":\"hello\\n\"}";
+    var bound = gate.agent_gate().check_bound(arena, .{
+        .id = "c1",
+        .name = "write",
+        .args = args_json,
+    });
+    defer bound.deinit(io);
+    try testing.expect(bound.result == .allow);
+    try testing.expect(bound.write_target != null);
+    // Swap the checked parent folder for a link to the denied folder after check.
+    try tmp.dir.rename("work/sub", tmp.dir, "work/sub_old", io);
+    try tmp.dir.symLink(io, denied_dir, "work/sub", .{ .is_directory = true });
+    const ctx: Context = .{
+        .io = io,
+        .root = work_root,
+        .home = base,
+        .write_target = bound.write_target,
+    };
+    const res = try write(arena, &ctx, Args.parse(arena, args_json), false);
+    try testing.expect(!res.failed);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "denied/out.txt", .{}));
+    var buf: [32]u8 = undefined;
+    const got = try tmp.dir.readFile(io, "work/sub_old/out.txt", &buf);
+    try testing.expectEqualStrings("hello\n", got);
+
+    // Edit through the bound handle after parent swap also reads old text and keeps mode 0o755.
+    try tmp.dir.setFilePermissions(io, "work/sub_old/out.txt", .fromMode(0o755), .{});
+    const edit_json = "{\"path\":\"sub/out.txt\",\"oldText\":\"hello\",\"newText\":\"edited\"}";
+    const edited = try edit(arena, &ctx, Args.parse(arena, edit_json), false);
+    try testing.expect(!edited.failed);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "denied/out.txt", .{}));
+    try testing.expectEqualStrings(
+        "edited\n",
+        try tmp.dir.readFile(io, "work/sub_old/out.txt", &buf),
+    );
+    const st = try tmp.dir.statFile(io, "work/sub_old/out.txt", .{});
+    try testing.expectEqual(@as(u32, 0o755), @as(u32, st.permissions.toMode() & 0o777));
+}
+
+test "pw3 bad path: over 128 parts or NUL refuses with path error, not is a folder" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const io = testing.io;
+
+    // 130 nested parts exceeds PARTS_MAX (128).
+    var deep: std.ArrayList(u8) = .empty;
+    for (0..130) |_| try deep.appendSlice(arena, "a/");
+    try deep.appendSlice(arena, "f.txt");
+    const args = try arena.print("{{\"path\":\"{s}\",\"content\":\"x\"}}", .{deep.items});
+    const res = try fixture.call(write, args, false);
+    try testing.expect(res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "is a folder") == null);
+    try testing.expect(std.mem.find(u8, res.text, "path is too long or too deep") != null);
+
+    // Direct write_target.open on NUL byte or over 128 parts returns BadPathName / NameTooLong.
+    const with_nul = try arena.print("{s}/bad\x00name.txt", .{fixture.context.root});
+    try testing.expectError(error.BadPathName, write_target.open(arena, io, with_nul));
+    const deep_abs = try std.fs.path.join(arena, &.{ fixture.context.root, deep.items });
+    try testing.expectError(error.NameTooLong, write_target.open(arena, io, deep_abs));
 }
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;

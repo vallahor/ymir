@@ -928,6 +928,10 @@ test "backend_integration: a codemode edit over MCP keeps the nested patch in it
     var clock_state: SystemClock = .{ .io = io };
     var fake_child = FakeChild.init(gpa);
     defer fake_child.deinit();
+    const sqlite = @import("../store/sqlite.zig");
+    var db = try sqlite.Db.open(":memory:", .read_write_create);
+    defer db.close();
+    var message_log: MessageLog = .{ .db = db };
     var driver = BackendDriver.init(gpa, io, clock_state.clock(), .{
         .product = .@"claude-code",
         .cwd = root,
@@ -935,6 +939,7 @@ test "backend_integration: a codemode edit over MCP keeps the nested patch in it
         .codemode_tool = &script,
     });
     defer driver.deinit();
+    driver.set_log(message_log.log());
     try driver.open();
     const sock_path = try driver.start_mcp_for_test();
 
@@ -1001,6 +1006,36 @@ test "backend_integration: a codemode edit over MCP keeps the nested patch in it
         \\"complete":true,"omitted":0}}
     ;
     try testing.expectEqualStrings(expected, details[start + field.len ..]);
+
+    // Session DB keeps the assistant toolCall script and the toolResult nested ops.
+    var rows = try db.prepare(
+        "SELECT json_extract(data, '$.role'), data FROM agent_message ORDER BY n",
+    );
+    defer rows.finalize();
+    const Role = enum { user, assistant, toolResult };
+    var saw_call = false;
+    var saw_ops = false;
+    while (try rows.step()) {
+        const role = std.meta.stringToEnum(Role, rows.column_text(0)) orelse continue;
+        const body = rows.column_text(1);
+        switch (role) {
+            .assistant => {
+                if (std.mem.find(u8, body, "tools.edit{path='owned.txt'") != null) {
+                    saw_call = true;
+                }
+            },
+            .toolResult => {
+                if (std.mem.find(u8, body, "\"ops\":[{\"tool\":\"edit\",\"outcome\":\"ok\"") !=
+                    null and std.mem.find(u8, body, "\"ops_dropped\":0") != null)
+                {
+                    saw_ops = true;
+                }
+            },
+            .user => {},
+        }
+    }
+    try testing.expect(saw_call);
+    try testing.expect(saw_ops);
 }
 
 // no reference test: grep for "worker steer" backend test in a0301b53d found none
@@ -2476,5 +2511,439 @@ test "backend_integration: no-usage prompts count 1 call on claude-code and afte
         try testing.expectEqual(@as(i64, 2), st.reported);
         try testing.expectEqual(@as(i64, 300), st.input);
         try testing.expectEqual(@as(i64, 50), st.output);
+    }
+}
+
+test "backend_integration: proxied per-call rows record usage, timing, calls and nulls" {
+    const sqlite = @import("../store/sqlite.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const Helper = struct {
+        fn advance(c: *FakeClock, ms: i64) void {
+            c.wall += ms;
+            c.monotonic += @as(u64, @intCast(ms)) * std.time.ns_per_ms;
+        }
+
+        fn drain(d: *BackendDriver) void {
+            var n: u32 = 0;
+            while (n < 128) : (n += 1) {
+                const ev = d.agent().next() orelse break;
+                if (ev == .pending) break;
+            }
+        }
+    };
+
+    const ParsedBlock = struct {
+        type: []const u8,
+        text: ?[]const u8 = null,
+        thinking: ?[]const u8 = null,
+        id: ?[]const u8 = null,
+        name: ?[]const u8 = null,
+        arguments: ?struct {
+            code: ?[]const u8 = null,
+        } = null,
+    };
+    const ParsedUsage = struct {
+        input: ?i64 = null,
+        output: ?i64 = null,
+        cacheRead: ?i64 = null,
+        cacheWrite: ?i64 = null,
+        thinking: ?i64 = null,
+        cost: ?struct { total: f64 } = null,
+        costAccounting: ?struct {
+            reported: f64,
+            estimated: f64,
+            known: u8,
+            estimates: u8,
+            unknown: u8,
+        } = null,
+    };
+    const ParsedRow = struct {
+        role: []const u8,
+        model: ?[]const u8 = null,
+        stopReason: ?[]const u8 = null,
+        toolCallId: ?[]const u8 = null,
+        toolName: ?[]const u8 = null,
+        isError: ?bool = null,
+        request_start_ms: ?i64 = null,
+        request_end_ms: ?i64 = null,
+        first_token_ms: ?i64 = null,
+        usage: ?ParsedUsage = null,
+        content: []const ParsedBlock = &.{},
+    };
+
+    // Part A: claude-code two-call turn (codemode tool call + final text reply).
+    {
+        var db = try sqlite.Db.open(":memory:", .read_write_create);
+        defer db.close();
+        var message_log: MessageLog = .{ .db = db };
+        var clock_state: FakeClock = .{ .wall = 1_800_000_000_000, .monotonic = 1_000_000 };
+        var fake_child = FakeChild.init(gpa);
+        defer fake_child.deinit();
+
+        var driver = BackendDriver.init(gpa, io, clock_state.clock(), .{
+            .product = .@"claude-code",
+            .cwd = "/tmp",
+            .test_child_ops = fake_child.ops(),
+        });
+        defer driver.deinit();
+        driver.set_log(message_log.log());
+        try driver.open();
+        try driver.feed_line(
+            "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cc-per-call\"," ++
+                "\"model\":\"claude-sonnet-5-5\",\"tools\":[\"mcp__ymir__codemode\"]," ++
+                "\"mcp_servers\":[{\"name\":\"ymir\",\"status\":\"connected\"}]}",
+        );
+
+        try driver.agent().prompt(.{ .text = "check file" });
+        Helper.advance(&clock_state, 10);
+        // Call 1: status requesting -> message_start (ttft_ms=120) -> thinking -> tool_use
+        // -> message_delta (final per-call usage incl thinking_tokens) -> message_stop.
+        try driver.feed_line(
+            "{\"type\":\"system\",\"subtype\":\"status\",\"status\":\"requesting\"," ++
+                "\"session_id\":\"cc-per-call\"}",
+        );
+        Helper.advance(&clock_state, 120);
+        try driver.feed_line(
+            "{\"type\":\"stream_event\",\"ttft_ms\":120,\"event\":{\"type\":\"message_start\"," ++
+                "\"message\":{\"model\":\"claude-sonnet-5-5\",\"role\":\"assistant\"," ++
+                "\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":20," ++
+                "\"cache_read_input_tokens\":400,\"cache_creation_input_tokens\":25}}}}",
+        );
+        try driver.feed_line(
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\"," ++
+                "\"index\":0,\"delta\":{\"type\":\"thinking_delta\"," ++
+                "\"thinking\":\"let me inspect\"}}}",
+        );
+        Helper.advance(&clock_state, 100);
+        try driver.feed_line(
+            "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-sonnet-5-5\"," ++
+                "\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\"," ++
+                "\"name\":\"mcp__ymir__codemode\",\"input\":{\"code\":" ++
+                "\"return tools.read{path='a.zig'}\"}}],\"usage\":{\"input_tokens\":10," ++
+                "\"output_tokens\":20,\"cache_read_input_tokens\":400," ++
+                "\"cache_creation_input_tokens\":25}}}",
+        );
+        Helper.advance(&clock_state, 80);
+        try driver.feed_line(
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_delta\"," ++
+                "\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"input_tokens\":10," ++
+                "\"output_tokens\":55,\"cache_read_input_tokens\":400," ++
+                "\"cache_creation_input_tokens\":25," ++
+                "\"output_tokens_details\":{\"thinking_tokens\":18}}}}",
+        );
+        try driver.feed_line("{\"type\":\"stream_event\",\"event\":{\"type\":\"message_stop\"}}");
+        Helper.drain(&driver);
+
+        // Tool execution takes 150 ms.
+        Helper.advance(&clock_state, 150);
+        try driver.feed_line(
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{" ++
+                "\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\"," ++
+                "\"content\":[{\"type\":\"text\",\"text\":\"file contents\"}]}]}}",
+        );
+        Helper.drain(&driver);
+
+        // Call 2: omits cache_creation_input_tokens and thinking_tokens -> must store null.
+        Helper.advance(&clock_state, 20);
+        try driver.feed_line(
+            "{\"type\":\"system\",\"subtype\":\"status\",\"status\":\"requesting\"," ++
+                "\"session_id\":\"cc-per-call\"}",
+        );
+        Helper.advance(&clock_state, 70);
+        try driver.feed_line(
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\"," ++
+                "\"message\":{\"model\":\"claude-sonnet-5-5\",\"role\":\"assistant\"," ++
+                "\"content\":[],\"usage\":{\"input_tokens\":12,\"output_tokens\":4," ++
+                "\"cache_read_input_tokens\":460}}}}",
+        );
+        try driver.feed_line(
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\"," ++
+                "\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"all good\"}}}",
+        );
+        Helper.advance(&clock_state, 50);
+        try driver.feed_line(
+            "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-sonnet-5-5\"," ++
+                "\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"all good\"}]," ++
+                "\"usage\":{\"input_tokens\":12,\"output_tokens\":8," ++
+                "\"cache_read_input_tokens\":460}}}",
+        );
+        try driver.feed_line(
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_delta\"," ++
+                "\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":12," ++
+                "\"output_tokens\":8,\"cache_read_input_tokens\":460}}}",
+        );
+        try driver.feed_line("{\"type\":\"stream_event\",\"event\":{\"type\":\"message_stop\"}}");
+        try driver.feed_line(
+            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false," ++
+                "\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":22," ++
+                "\"output_tokens\":63,\"cache_read_input_tokens\":860," ++
+                "\"cache_creation_input_tokens\":25}}",
+        );
+        Helper.drain(&driver);
+
+        var rows = try db.prepare("SELECT at, data FROM agent_message ORDER BY n");
+        defer rows.finalize();
+
+        // Row 1: user prompt.
+        try testing.expect(try rows.step());
+        {
+            const p = try std.json.parseFromSlice(ParsedRow, gpa, rows.column_text(1), .{
+                .ignore_unknown_fields = true,
+            });
+            defer p.deinit();
+            try testing.expectEqualStrings("user", p.value.role);
+        }
+
+        // Row 2: Call 1 assistant (thinking + codemode toolCall + per-call usage + timing).
+        try testing.expect(try rows.step());
+        var call1_end_ms: i64 = 0;
+        {
+            const p = try std.json.parseFromSlice(ParsedRow, gpa, rows.column_text(1), .{
+                .ignore_unknown_fields = true,
+            });
+            defer p.deinit();
+            try testing.expectEqualStrings("assistant", p.value.role);
+            const expected_model = "claude-code/claude-sonnet-5-5";
+            try testing.expectEqualStrings(expected_model, p.value.model orelse "");
+            try testing.expectEqualStrings("toolUse", p.value.stopReason orelse "");
+            try testing.expectEqual(@as(usize, 2), p.value.content.len);
+            try testing.expectEqualStrings("thinking", p.value.content[0].type);
+            try testing.expectEqualStrings("let me inspect", p.value.content[0].thinking orelse "");
+            try testing.expectEqualStrings("toolCall", p.value.content[1].type);
+            try testing.expectEqualStrings("toolu_1", p.value.content[1].id orelse "");
+            try testing.expectEqualStrings("codemode", p.value.content[1].name orelse "");
+            try testing.expectEqualStrings(
+                "return tools.read{path='a.zig'}",
+                p.value.content[1].arguments.?.code orelse "",
+            );
+            const u = p.value.usage orelse return error.MissingCallUsage;
+            try testing.expectEqual(@as(?i64, 10), u.input);
+            try testing.expectEqual(@as(?i64, 55), u.output);
+            try testing.expectEqual(@as(?i64, 400), u.cacheRead);
+            try testing.expectEqual(@as(?i64, 25), u.cacheWrite);
+            try testing.expectEqual(@as(?i64, 18), u.thinking);
+            const start = p.value.request_start_ms orelse return error.MissingRequestStart;
+            const first = p.value.first_token_ms orelse return error.MissingFirstToken;
+            const end = p.value.request_end_ms orelse return error.MissingRequestEnd;
+            try testing.expectEqual(@as(i64, 1_800_000_000_010), start);
+            try testing.expectEqual(@as(i64, 1_800_000_000_130), first);
+            try testing.expectEqual(@as(i64, 1_800_000_000_310), end);
+            call1_end_ms = end;
+        }
+
+        // Row 3: toolResult row with tool completion timestamp.
+        try testing.expect(try rows.step());
+        {
+            const at = rows.column_int(0);
+            try testing.expectEqual(call1_end_ms + 150, at);
+            const p = try std.json.parseFromSlice(ParsedRow, gpa, rows.column_text(1), .{
+                .ignore_unknown_fields = true,
+            });
+            defer p.deinit();
+            try testing.expectEqualStrings("toolResult", p.value.role);
+            try testing.expectEqualStrings("toolu_1", p.value.toolCallId orelse "");
+            try testing.expectEqualStrings("codemode", p.value.toolName orelse "");
+            try testing.expectEqual(@as(?bool, false), p.value.isError);
+            try testing.expectEqual(@as(usize, 1), p.value.content.len);
+            try testing.expectEqualStrings("file contents", p.value.content[0].text orelse "");
+        }
+
+        // Row 4: Call 2 assistant (unreported cacheWrite and thinking must be null, not 0).
+        try testing.expect(try rows.step());
+        {
+            const raw = rows.column_text(1);
+            const p = try std.json.parseFromSlice(ParsedRow, gpa, raw, .{
+                .ignore_unknown_fields = true,
+            });
+            defer p.deinit();
+            try testing.expectEqualStrings("assistant", p.value.role);
+            const expected_model = "claude-code/claude-sonnet-5-5";
+            try testing.expectEqualStrings(expected_model, p.value.model orelse "");
+            try testing.expectEqualStrings("stop", p.value.stopReason orelse "");
+            try testing.expectEqual(@as(usize, 1), p.value.content.len);
+            try testing.expectEqualStrings("all good", p.value.content[0].text orelse "");
+            const u = p.value.usage orelse return error.MissingCallUsage;
+            try testing.expectEqual(@as(?i64, 12), u.input);
+            try testing.expectEqual(@as(?i64, 8), u.output);
+            try testing.expectEqual(@as(?i64, 460), u.cacheRead);
+            try testing.expect(u.cacheWrite == null);
+            try testing.expect(u.thinking == null);
+            const start = p.value.request_start_ms orelse return error.MissingRequestStart;
+            const first = p.value.first_token_ms orelse return error.MissingFirstToken;
+            const end = p.value.request_end_ms orelse return error.MissingRequestEnd;
+            try testing.expect(start <= first and first <= end);
+            try testing.expectEqual(@as(i64, 70), first - start);
+            try testing.expectEqual(@as(i64, 120), end - start);
+        }
+        try testing.expect(!try rows.step());
+
+        // provider_request has 2 rows for the 2 model calls.
+        var reqs = try db.prepare(
+            "SELECT kind, request_start_ms, request_end_ms, first_token_ms " ++
+                "FROM provider_request ORDER BY n",
+        );
+        defer reqs.finalize();
+        try testing.expect(try reqs.step());
+        try testing.expectEqualStrings("answer", reqs.column_text(0));
+        try testing.expectEqual(@as(i64, 1_800_000_000_010), reqs.column_int(1));
+        try testing.expectEqual(@as(i64, 1_800_000_000_310), reqs.column_int(2));
+        try testing.expectEqual(@as(i64, 1_800_000_000_130), reqs.column_int(3));
+        try testing.expect(try reqs.step());
+        try testing.expectEqualStrings("answer", reqs.column_text(0));
+        try testing.expect(!try reqs.step());
+
+        // Saved usage restoration sums both calls and tolerates null fields.
+        const saved = try MessageLog.restore_usage(gpa, db);
+        try testing.expectEqual(@as(i64, 22), saved.input);
+        try testing.expectEqual(@as(i64, 63), saved.output);
+        try testing.expectEqual(@as(i64, 860), saved.cache_read);
+        try testing.expectEqual(@as(i64, 25), saved.cache_write);
+        try testing.expectEqual(@as(i64, 2), saved.cost.known);
+        try testing.expectEqual(@as(i64, 0), saved.cost.unknown);
+    }
+
+    // Part B: antigravity two-call turn (pre-tool call has null usage; final call has turn usage).
+    {
+        var db = try sqlite.Db.open(":memory:", .read_write_create);
+        defer db.close();
+        var message_log: MessageLog = .{ .db = db };
+        var clock_state: FakeClock = .{ .wall = 1_800_000_100_000, .monotonic = 5_000_000 };
+        var fake_child = FakeChild.init(gpa);
+        defer fake_child.deinit();
+
+        var driver = BackendDriver.init(gpa, io, clock_state.clock(), .{
+            .product = .antigravity,
+            .cwd = "/tmp",
+            .test_child_ops = fake_child.ops(),
+        });
+        defer driver.deinit();
+        driver.set_log(message_log.log());
+        try driver.open();
+        try driver.feed_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}");
+        try driver.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"agy-per-call\"," ++
+                "\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"gemini-4-neon\"}]}}",
+        );
+
+        const head = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+            "\"sessionId\":\"agy-per-call\",\"update\":{";
+        try driver.agent().prompt(.{ .text = "check agy" });
+        Helper.advance(&clock_state, 50);
+        try driver.feed_line(
+            head ++ "\"sessionUpdate\":\"agent_thought_chunk\"," ++
+                "\"content\":{\"type\":\"text\",\"text\":\"plan\"}}}}",
+        );
+        Helper.advance(&clock_state, 100);
+        try driver.feed_line(
+            head ++ "\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_agy_1\"," ++
+                "\"name\":\"mcp_ymir_codemode\",\"args\":{\"code\":\"return 42\"}," ++
+                "\"status\":\"in_progress\"}}}",
+        );
+        Helper.drain(&driver);
+
+        // Tool runs for 100 ms.
+        Helper.advance(&clock_state, 100);
+        try driver.feed_line(
+            head ++ "\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_agy_1\"," ++
+                "\"status\":\"completed\",\"rawOutput\":\"42\"}}}",
+        );
+        Helper.drain(&driver);
+
+        // Call 2 streams text and finishes with turn usage (omitting cachedWriteTokens -> null).
+        Helper.advance(&clock_state, 70);
+        try driver.feed_line(
+            head ++ "\"sessionUpdate\":\"agent_message_chunk\"," ++
+                "\"content\":{\"type\":\"text\",\"text\":\"answer 42\"}}}}",
+        );
+        Helper.advance(&clock_state, 80);
+        try driver.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"," ++
+                "\"usage\":{\"inputTokens\":800,\"outputTokens\":30," ++
+                "\"cachedReadTokens\":500,\"thoughtTokens\":12}}}",
+        );
+        Helper.drain(&driver);
+
+        var rows = try db.prepare("SELECT at, data FROM agent_message ORDER BY n");
+        defer rows.finalize();
+
+        // Row 1: user.
+        try testing.expect(try rows.step());
+        // Row 2: Call 1 assistant (ACP has no per-call usage -> all usage fields null).
+        try testing.expect(try rows.step());
+        {
+            const p = try std.json.parseFromSlice(ParsedRow, gpa, rows.column_text(1), .{
+                .ignore_unknown_fields = true,
+            });
+            defer p.deinit();
+            try testing.expectEqualStrings("assistant", p.value.role);
+            try testing.expectEqualStrings("antigravity/gemini-4-neon", p.value.model orelse "");
+            try testing.expectEqualStrings("toolUse", p.value.stopReason orelse "");
+            try testing.expectEqual(@as(usize, 2), p.value.content.len);
+            try testing.expectEqualStrings("thinking", p.value.content[0].type);
+            try testing.expectEqualStrings("plan", p.value.content[0].thinking orelse "");
+            try testing.expectEqualStrings("toolCall", p.value.content[1].type);
+            try testing.expectEqualStrings("call_agy_1", p.value.content[1].id orelse "");
+            try testing.expectEqualStrings("codemode", p.value.content[1].name orelse "");
+            try testing.expectEqualStrings(
+                "return 42",
+                p.value.content[1].arguments.?.code orelse "",
+            );
+            const u = p.value.usage orelse return error.MissingCallUsage;
+            try testing.expect(u.input == null);
+            try testing.expect(u.output == null);
+            try testing.expect(u.cacheRead == null);
+            try testing.expect(u.cacheWrite == null);
+            try testing.expect(u.thinking == null);
+            try testing.expectEqual(@as(?i64, 1_800_000_100_000), p.value.request_start_ms);
+            try testing.expectEqual(@as(?i64, 1_800_000_100_050), p.value.first_token_ms);
+            try testing.expectEqual(@as(?i64, 1_800_000_100_150), p.value.request_end_ms);
+        }
+
+        // Row 3: toolResult.
+        try testing.expect(try rows.step());
+        {
+            try testing.expectEqual(@as(i64, 1_800_000_100_250), rows.column_int(0));
+            const p = try std.json.parseFromSlice(ParsedRow, gpa, rows.column_text(1), .{
+                .ignore_unknown_fields = true,
+            });
+            defer p.deinit();
+            try testing.expectEqualStrings("toolResult", p.value.role);
+            try testing.expectEqualStrings("call_agy_1", p.value.toolCallId orelse "");
+            try testing.expectEqualStrings("codemode", p.value.toolName orelse "");
+            try testing.expectEqualStrings("42", p.value.content[0].text orelse "");
+        }
+
+        // Row 4: Call 2 assistant with turn usage (cacheWrite omitted -> null).
+        try testing.expect(try rows.step());
+        {
+            const p = try std.json.parseFromSlice(ParsedRow, gpa, rows.column_text(1), .{
+                .ignore_unknown_fields = true,
+            });
+            defer p.deinit();
+            try testing.expectEqualStrings("assistant", p.value.role);
+            try testing.expectEqualStrings("antigravity/gemini-4-neon", p.value.model orelse "");
+            try testing.expectEqualStrings("stop", p.value.stopReason orelse "");
+            try testing.expectEqualStrings("answer 42", p.value.content[0].text orelse "");
+            const u = p.value.usage orelse return error.MissingCallUsage;
+            try testing.expectEqual(@as(?i64, 800), u.input);
+            try testing.expectEqual(@as(?i64, 30), u.output);
+            try testing.expectEqual(@as(?i64, 500), u.cacheRead);
+            try testing.expect(u.cacheWrite == null);
+            try testing.expectEqual(@as(?i64, 12), u.thinking);
+            try testing.expectEqual(@as(?i64, 1_800_000_100_250), p.value.request_start_ms);
+            try testing.expectEqual(@as(?i64, 1_800_000_100_320), p.value.first_token_ms);
+            try testing.expectEqual(@as(?i64, 1_800_000_100_400), p.value.request_end_ms);
+        }
+        try testing.expect(!try rows.step());
+
+        const saved = try MessageLog.restore_usage(gpa, db);
+        try testing.expectEqual(@as(i64, 800), saved.input);
+        try testing.expectEqual(@as(i64, 30), saved.output);
+        try testing.expectEqual(@as(i64, 500), saved.cache_read);
+        try testing.expectEqual(@as(i64, 0), saved.cache_write);
+        try testing.expectEqual(@as(i64, 2), saved.cost.known);
+        try testing.expectEqual(@as(i64, 0), saved.cost.unknown);
     }
 }

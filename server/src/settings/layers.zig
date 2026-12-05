@@ -869,14 +869,17 @@ comptime {
         assert(std.meta.stringToEnum(OnOff, text) != null);
 }
 
-/// A fold trigger and keep budget in tokens. Zero leaves the less specific value in force.
+/// A fold trigger, keep budget and pre-fold notice in tokens. Zero leaves the less
+/// specific value in force.
 pub const ContextScope = struct {
     at: u64 = 0,
     keep: u64 = 0,
+    notice: u64 = 0,
 
     fn apply(scope: *ContextScope, next: ContextScope) void {
         if (next.at > 0) scope.at = next.at;
         if (next.keep > 0) scope.keep = next.keep;
+        if (next.notice > 0) scope.notice = next.notice;
     }
 };
 
@@ -934,6 +937,11 @@ pub fn context_keep(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocat
     return (try context_scope(gpa, stack, .{})).keep;
 }
 
+/// The pre-fold notice margin from the settings files alone.
+pub fn context_notice(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!u64 {
+    return (try context_scope(gpa, stack, .{})).notice;
+}
+
 const ContextSource = enum { file, role };
 
 fn context_object(
@@ -945,6 +953,7 @@ fn context_object(
     return .{
         .at = context_tokens(document, document.find(object, "at"), source),
         .keep = context_tokens(document, document.find(object, "keep"), source),
+        .notice = context_tokens(document, document.find(object, "notice"), source),
     };
 }
 
@@ -2425,4 +2434,41 @@ test "settings backends: validates path and max_children, merges layers, and ref
     try testing.expectEqual(@as(?u32, null), agy.max_children);
     try testing.expect(!table.layers_of("backends").contains(.session));
     try testing.expect(!table.layers_of("backends").contains(.project_shared));
+}
+
+test "settings layers: context.notice parses and merges across layers" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var stack = empty_stack();
+    // Absent by default: 0 (off).
+    try testing.expectEqual(@as(u64, 0), try context_notice(arena, &stack));
+    // Global sets at, keep and notice.
+    stack.set(.global, .{ .members = &.{.{
+        .key = "context",
+        .value = "{\"at\":180000,\"keep\":30000,\"notice\":20000}",
+    }} });
+    try testing.expectEqual(@as(u64, 20_000), try context_notice(arena, &stack));
+    // Project overrides at only; notice from global stays.
+    stack.set(.project, .{ .members = &.{.{
+        .key = "context",
+        .value = "{\"at\":250000}",
+    }} });
+    const merged = try context_scope(arena, &stack, .{});
+    try testing.expectEqual(@as(u64, 250_000), merged.at);
+    try testing.expectEqual(@as(u64, 30_000), merged.keep);
+    try testing.expectEqual(@as(u64, 20_000), merged.notice);
+    // Session overrides notice; 0 leaves less specific value in force.
+    stack.set(.session, .{ .members = &.{.{
+        .key = "context",
+        .value = "{\"notice\":15000}",
+    }} });
+    try testing.expectEqual(@as(u64, 15_000), try context_notice(arena, &stack));
+    // Role scope parses notice too.
+    const role = try context_role_scope(
+        arena,
+        "{\"settings\":{\"ctx\":{\"main\":{\"at\":200000,\"notice\":25000}}}}",
+        .main,
+    );
+    try testing.expectEqual(@as(u64, 25_000), role.notice);
 }

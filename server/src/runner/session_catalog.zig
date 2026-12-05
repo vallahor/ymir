@@ -3308,6 +3308,78 @@ test "prompt variant: exact_anchor changes only the oldText sentence" {
     );
 }
 
+test "prompt variant: scout_at_search changes only the search line" {
+    try expect_prompt_variant(
+        "\"scout_at_search\"",
+        "  Search: tools.grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}; " ++
+            "structured items have path,line,col,text,symbol,kind;",
+        "  Search (a count, a file list, or a pattern in a known file; a place not " ++
+            "known yet goes to scout): tools.grep{pattern=\"main\",path=\"src\"," ++
+            "glob=\"*.c\"}; structured items have path,line,col,text,symbol,kind;",
+    );
+}
+
+test "prompt variant: shell_pairs changes only the shell-to-codemode line" {
+    try expect_prompt_variant(
+        "\"shell_pairs\"",
+        "  cat/sed/head -> tools.read{path=\"src/a.c\",offset=10,limit=31}; " ++
+            "wc -l -> tools.read({path=\"src/a.c\",limit=1},{structured=true}).total",
+        "  cat/sed/head -> tools.read{path=\"src/a.c\",offset=10,limit=31}; " ++
+            "wc -l -> tools.read({path=\"src/a.c\",limit=1},{structured=true}).total; " ++
+            "grep/rg -> tools.grep or refs{name=\"X\",path=\"src\"}; " ++
+            "find/ls -> tools.find, tools.ls; git log/diff/show -> git{}",
+    );
+}
+
+test "prompt variant: check_in_edit_call changes only the system prompt edit-check line" {
+    try expect_prompt_variant("\"check_in_edit_call\"", "", "");
+    const layers = @import("../settings/layers.zig");
+    var stack = layers.empty_stack();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    stack.set(.global, .{ .members = &.{.{
+        .key = "prompt_variant",
+        .value = "\"check_in_edit_call\"",
+    }} });
+    const variant = try layers.prompt_variant(arena, &stack);
+    try testing.expectEqual(.check_in_edit_call, variant);
+    const base = prompt.head_of(.main, outcome_pieces.DEFAULT);
+    const old = "Check edited code before builds/tests.";
+    const new = "Check edited code in the call that edits it, before builds/tests.";
+    const offset = std.mem.find(u8, base, old) orelse return error.MissingReferenceText;
+    const expected = try arena.print("{s}{s}{s}", .{
+        base[0..offset], new, base[offset + old.len ..],
+    });
+    try testing.expectEqualStrings(
+        expected,
+        prompt.head_of_variant(.main, outcome_pieces.DEFAULT, variant),
+    );
+    try testing.expectEqualStrings(
+        base,
+        prompt.head_of_variant(.main, outcome_pieces.DEFAULT, .reference),
+    );
+}
+
+test "prompt variant: guide_single_read keeps description and system prompt byte-identical" {
+    try expect_prompt_variant("\"guide_single_read\"", "", "");
+    const layers = @import("../settings/layers.zig");
+    var stack = layers.empty_stack();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    stack.set(.global, .{ .members = &.{.{
+        .key = "prompt_variant",
+        .value = "\"guide_single_read\"",
+    }} });
+    const variant = try layers.prompt_variant(arena, &stack);
+    try testing.expectEqual(.guide_single_read, variant);
+    try testing.expectEqualStrings(
+        prompt.head_of(.main, outcome_pieces.DEFAULT),
+        prompt.head_of_variant(.main, outcome_pieces.DEFAULT, variant),
+    );
+}
+
 test "session catalog: the codemode description of the main form equals the testdata" {
     try expect_described(
         .{ .form = .main, .tree_sitter = true },
@@ -3710,8 +3782,8 @@ test "session catalog: a refused tools.bash shows the sandbox hint in codemode" 
             _: []const u8,
             _: []const u8,
             _: u32,
-        ) Allocator.Error![]const u8 {
-            return "";
+        ) Allocator.Error!codemode_module.GateCheck {
+            return .{};
         }
         fn ended(context: *anyopaque, name: []const u8, _: []const u8, text: []const u8) void {
             const seen: *@This() = @ptrCast(@alignCast(context));
@@ -4552,8 +4624,8 @@ test "test result reuse: a passed bash command still needs permission" {
             _: []const u8,
             _: []const u8,
             _: u32,
-        ) Allocator.Error![]const u8 {
-            return "test fixture denied bash";
+        ) Allocator.Error!codemode_module.GateCheck {
+            return .{ .refused = "test fixture denied bash" };
         }
     };
     const result = try codemode_module.run(
@@ -8489,4 +8561,68 @@ test "ledger tools: unanswered diagnostics do not give a clean check" {
         \\text('unanswered-not-clean')
     ;
     try reference_success(try project.run("unanswered-check", code, true), "unanswered-not-clean");
+}
+
+test "pw3 n1: native write and edit refuse when gate allowed without a handle" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "existing.txt", .data = "before\n" });
+
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var fake_clock: @import("../clock.zig").FakeClock = .{};
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = fake_clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .home = root,
+        .env = &.{},
+        .spill_dir = root,
+        .bash = "",
+    });
+    defer harness.deinit();
+    var view: HarnessView = try .init(gpa, harness.tool_catalog());
+    defer view.deinit(gpa);
+
+    const StubGate = struct {
+        fn check(_: ?*anyopaque, _: seam.ToolCall) seam.GateResult {
+            return .allow;
+        }
+    };
+    var tool: AgentTool = .{
+        .gpa = gpa,
+        .io = io,
+        .catalog = view.catalog(),
+        .gate = .{ .check_fn = StubGate.check },
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const tools_iface = tool.tools();
+
+    const w_res = tools_iface.run(arena, .{
+        .id = "c1",
+        .name = "codemode",
+        .args_json = "{\"code\":\"tools.write{path='blocked.txt',content='x'}\"}",
+    }, &stop);
+    try testing.expect(w_res.is_error);
+    try testing.expect(std.mem.find(u8, w_res.text, "cannot bind") != null);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "blocked.txt", .{}));
+
+    const e_res = tools_iface.run(arena, .{
+        .id = "c2",
+        .name = "codemode",
+        .args_json = "{\"code\":\"tools.edit{path='existing.txt',oldText='before',newText='after'}\"}",
+    }, &stop);
+    try testing.expect(e_res.is_error);
+    try testing.expect(std.mem.find(u8, e_res.text, "cannot bind") != null);
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("before\n", try tmp.dir.readFile(io, "existing.txt", &buf));
 }
