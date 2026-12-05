@@ -279,6 +279,33 @@ pub fn count_result(arena: std.mem.Allocator, result: wire.VcsDiffResult) change
             counts.test_deleted +|= file.del;
         }
     }
+    // Keep worker totals equal to Git's even when files + omitted exceed FILES_MAX.
+    if (files.files.len == diff_view.FILES_MAX and result.omitted.len > 0) {
+        for (result.omitted) |item| {
+            var seen = false;
+            for (files.files) |existing| {
+                if (std.mem.eql(u8, existing.path, item.path)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) continue;
+            const add: u32 = if (item.added > 0)
+                @intCast(@min(item.added, std.math.maxInt(u32)))
+            else
+                0;
+            const del: u32 = if (item.removed > 0)
+                @intCast(@min(item.removed, std.math.maxInt(u32)))
+            else
+                0;
+            counts.added +|= add;
+            counts.deleted +|= del;
+            if (item.is_test) {
+                counts.test_added +|= add;
+                counts.test_deleted +|= del;
+            }
+        }
+    }
     return counts;
 }
 
@@ -385,4 +412,58 @@ test "worker diff: hide-tests leaves the test files out of the shown count" {
     const no_tests = cache.shown("w", true) orelse return error.TestExpectedCounts;
     try testing.expectEqual(940, no_tests.added);
     try testing.expectEqual(30, no_tests.deleted);
+}
+
+test "worker diff: count_result sums omitted files and splits test counts" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const result: wire.VcsDiffResult = .{
+        .diff = "diff --git a/src/a.zig b/src/a.zig\n--- a/src/a.zig\n+++ b/src/a.zig\n" ++
+            "@@ -1,3 +1,4 @@\n-old1\n-old2\n-old3\n+n1\n+n2\n+n3\n+n4\n",
+        .files = &.{
+            .{ .path = "src/a.zig", .status = .modified, .added = 4, .deleted = 3 },
+        },
+        .omitted = &.{
+            .{ .path = "src/big.zig", .added = 1200, .removed = 400 },
+            .{ .path = "src/big_test.zig", .added = 50, .removed = 10, .is_test = true },
+            .{ .path = "assets/logo.png", .binary = true },
+        },
+        .truncated = true,
+    };
+    const counts = try count_result(arena.allocator(), result);
+    try testing.expectEqual(1254, counts.added);
+    try testing.expectEqual(413, counts.deleted);
+    try testing.expectEqual(50, counts.test_added);
+    try testing.expectEqual(10, counts.test_deleted);
+
+    var cache: WorkerDiff = .{};
+    const candidates = [_]Candidate{worker("w", .active)};
+    try testing.expectEqual(1, poll_once(&cache, &candidates, NOW_MS, .{ .counts = counts }));
+    const no_tests = cache.shown("w", true) orelse return error.TestExpectedCounts;
+    try testing.expectEqual(1204, no_tests.added);
+    try testing.expectEqual(403, no_tests.deleted);
+
+    // Past FILES_MAX, extra omitted files still contribute to git totals.
+    var many_files: [diff_view.FILES_MAX]wire.VcsDiffFile = undefined;
+    for (&many_files, 0..) |*entry, i| {
+        entry.* = .{
+            .path = try std.fmt.allocPrint(arena.allocator(), "f_{d}.zig", .{i}),
+            .status = .modified,
+            .added = 1,
+            .deleted = 0,
+        };
+    }
+    const over = try count_result(arena.allocator(), .{
+        .diff = "",
+        .files = &many_files,
+        .omitted = &.{
+            .{ .path = "extra_a.zig", .added = 100, .removed = 20 },
+            .{ .path = "extra_test.zig", .added = 7, .removed = 2, .is_test = true },
+        },
+        .truncated = true,
+    });
+    try testing.expectEqual(diff_view.FILES_MAX + 107, over.added);
+    try testing.expectEqual(22, over.deleted);
+    try testing.expectEqual(7, over.test_added);
+    try testing.expectEqual(2, over.test_deleted);
 }
