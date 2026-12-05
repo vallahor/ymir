@@ -238,7 +238,7 @@ _ = try SettingsRow.new("Display name")
     .control_width(width)
     .begin(ctx, @src());
 defer SettingsRow.end(ctx);
-_ = try Input.new(.none).value(&buffer)
+_ = try TextField.new(.none).value(&buffer)
     .label("Display name")
     .placeholder("Your name")
     .width(.{ .fixed = width })

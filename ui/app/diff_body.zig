@@ -401,15 +401,14 @@ pub const Body = struct {
     /// The comment, then the keys and Cancel, Prompt and Add to prompt: right to left, the
     /// primary at the edge (reference: src/gui/app_diff_sel.odin:258-297).
     fn draw_comment(body: *Body, ctx: *Context) Error!void {
-        var buffer: ymui.text_input.TextBuffer = .{
+        var buffer: ymui.Editor.TextBuffer = .{
             .bytes = &body.comment_bytes,
             .len = body.comment_len,
         };
-        _ = try ymui.Input.new(.none).value(&buffer)
+        _ = try ymui.Editor.new(.none).value(&buffer)
             .tag("diff_comment")
             .placeholder("Add a comment…")
             .placeholder_focused(true)
-            .multiline(true)
             .lines(2)
             .height(.grow)
             .focus(if (body.comment_focus) true else null)

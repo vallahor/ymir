@@ -197,7 +197,7 @@ fn draw_select(self: *FontSettings, ctx: *Context, which: Family, width: f32) Er
         .ui => &self.ui_filter_len,
         .code => &self.code_filter_len,
     };
-    var filter_buf: ymui.text_input.TextBuffer = .{
+    var filter_buf: ymui.TextField.TextBuffer = .{
         .bytes = filter_bytes,
         .len = filter_len.*,
     };

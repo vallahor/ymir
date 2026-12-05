@@ -1,7 +1,7 @@
 const std = @import("std");
 const context = @import("context.zig");
 const Metrics = @import("metrics.zig").Metrics;
-const text_input = @import("text_input.zig");
+const text_input = @import("kit/text_field.zig");
 const tags_input = @import("tags_input.zig");
 const Testing = @import("testing.zig").Testing;
 
