@@ -24,12 +24,31 @@ const store = @import("../store/store.zig");
 arena: std.heap.ArenaAllocator,
 manifest: manifest_module.Manifest,
 runtime: Runtime,
+/// Set when `load` created a private native snapshot; removed by `deinit`.
+snapshot: ?OwnedSnapshot = null,
 
 pub const MANIFEST_NAME = "plugin.json";
 /// The most bytes of one file of a package (a native library is the largest).
 pub const FILE_BYTES_MAX: u32 = 256 << 20;
 /// A fingerprint: the SHA-256 of the package content, in lower-case hex.
 pub const Fingerprint = [64]u8;
+/// The folder of the private copy of one loaded library, in the state folder: the prefix,
+/// then random letters.
+pub const SNAPSHOT_PREFIX = "plugin-load-";
+pub const SNAPSHOT_TAG_BYTES = 16;
+pub const SnapshotName = [SNAPSHOT_PREFIX.len + SNAPSHOT_TAG_BYTES]u8;
+
+const OwnedSnapshot = struct {
+    dir: []const u8,
+    name: SnapshotName,
+};
+
+/// Why a private native library snapshot cannot be written.
+pub const SnapshotError = error{
+    NativeSnapshotCreate,
+    NativeSnapshotMode,
+    NativeSnapshotWrite,
+};
 
 /// The content the user trusted: a trusted load reads only this id, runtime and these bytes.
 pub const Trust = struct {
@@ -76,9 +95,10 @@ pub const Runtime = union(manifest_module.Runtime) {
     native: NativePlugin,
 };
 
-/// Reads and loads the package in `dir`; `root` is its path (a native library opens by
-/// path). On a refusal nothing stays open, and `diagnostics` gets the detail (texts in
-/// `scratch` and `root`). The package must not move after a load.
+/// Reads and loads the package in `dir`; `root` is its path for diagnostics. For a native
+/// package, the entry is read once through `dir`, verified against `trust.fingerprint`, written
+/// to a private 0700 snapshot inside `snapshot_dir`, and loaded from that snapshot so only the
+/// verified bytes run. On a refusal nothing stays open, and `diagnostics` gets the detail.
 pub fn load(
     package: *Package,
     gpa: Allocator,
@@ -89,11 +109,13 @@ pub fn load(
     config: []const u8,
     harness: ?LuaPlugin.Harness,
     trust: Trust,
+    snapshot_dir: []const u8,
     diagnostics: ?*Diagnostics,
 ) (LoadError || Allocator.Error)!void {
     assert(trust.id.len > 0);
     package.arena = .init(gpa);
     errdefer package.arena.deinit();
+    package.snapshot = null;
     const read = switch (try admit(package.arena.allocator(), scratch, io, dir, root, .install)) {
         .admitted => |admitted| admitted,
         .refused => |why| return refuse(diagnostics, .{ .manifest = why }, error.ManifestRefused),
@@ -143,34 +165,54 @@ pub fn load(
             };
         },
         .native => {
-            const fingerprint = content_fingerprint(io, dir, read.text, manifest, null) orelse
+            const entry_bytes = try read_entry(scratch, io, dir, entry) orelse
                 return error.ContentChanged;
+            // The bytes that load are the exact bytes the trust check hashed.
+            const fingerprint = content_fingerprint(
+                io,
+                dir,
+                read.text,
+                manifest,
+                entry_bytes,
+            ) orelse return error.ContentChanged;
             if (!std.mem.eql(u8, &fingerprint, &trust.fingerprint)) {
                 return error.ContentChanged;
             }
-            const path = try std.fs.path.join(scratch, &.{ root, entry });
+            const owned_snapshot_dir = try package.arena.allocator().dupe(u8, snapshot_dir);
+            var snapshot: ?SnapshotName = null;
             package.runtime = .{ .native = undefined };
             var refused: NativePlugin.Diagnostics = .{};
-            package.runtime.native.load(
+            load_native_snapshot(
+                &package.runtime.native,
                 gpa,
                 scratch,
-                path,
+                io,
+                snapshot_dir,
+                root,
+                entry,
+                entry_bytes,
                 config,
+                &snapshot,
                 &refused,
-            ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => |refusal| return refuse(diagnostics, .{ .native = refused }, refusal),
+            ) catch |err| {
+                if (snapshot) |*name| remove_snapshot(io, snapshot_dir, name);
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => |refusal| refuse(diagnostics, .{ .native = refused }, refusal),
+                };
             };
+            package.snapshot = .{ .dir = owned_snapshot_dir, .name = snapshot.? };
         },
     }
     assert((package.runtime == .lua) == (manifest.runtime == .lua));
 }
 
-pub fn deinit(package: *Package) void {
+pub fn deinit(package: *Package, io: std.Io) void {
     switch (package.runtime) {
         .lua => |*lua| lua.deinit(),
         .native => |*native| native.deinit(),
     }
+    if (package.snapshot) |*snap| remove_snapshot(io, snap.dir, &snap.name);
     package.arena.deinit();
     package.* = undefined;
 }
@@ -184,7 +226,7 @@ pub fn as_plugin(package: *Package) Plugin {
 
 /// Why a package does not load.
 pub const LoadError = error{ ManifestRefused, EntryUnreadable, ContentChanged } ||
-    LuaPlugin.LoadError || NativePlugin.LoadError;
+    SnapshotError || LuaPlugin.LoadError || NativePlugin.LoadError;
 
 /// The detail of a refused package.
 pub const Diagnostics = struct {
@@ -210,6 +252,9 @@ pub fn describe(
             .{ d.root, d.entry },
         ),
         error.ContentChanged => "the package content changed after its trust check",
+        error.NativeSnapshotCreate => "cannot create private native snapshot",
+        error.NativeSnapshotMode => "cannot restrict native snapshot permissions",
+        error.NativeSnapshotWrite => "cannot write native snapshot",
         error.EntryTooLarge,
         error.EntryParse,
         error.RemovedGlobal,
@@ -227,6 +272,126 @@ pub fn describe(
 fn refuse(diagnostics: ?*Diagnostics, detail: Diagnostics, err: LoadError) LoadError {
     if (diagnostics) |out| out.* = detail;
     return err;
+}
+
+/// The bytes of the file `path` of the package in `dir`, or null when it does not read.
+pub fn read_entry(
+    scratch: Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+) Allocator.Error!?[]const u8 {
+    const file = open_file(io, dir, path) catch return null;
+    defer file.close(io);
+    var reader = file.reader(io, &.{});
+    return reader.interface.allocRemaining(scratch, .limited(FILE_BYTES_MAX)) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ReadFailed, error.StreamTooLong => return null,
+        };
+}
+
+/// Writes `bytes` as the file `name` in a new 0700 folder inside `state_path`, and returns
+/// that folder's name.
+pub fn write_snapshot(
+    io: std.Io,
+    state_path: []const u8,
+    name: []const u8,
+    bytes: []const u8,
+) SnapshotError!SnapshotName {
+    if (state_path.len == 0) return error.NativeSnapshotCreate;
+    const windows = builtin.os.tag == .windows;
+    var state = std.Io.Dir.cwd().openDir(io, state_path, .{}) catch
+        return error.NativeSnapshotCreate;
+    defer state.close(io);
+    var snapshot: SnapshotName = undefined;
+    @memcpy(snapshot[0..SNAPSHOT_PREFIX.len], SNAPSHOT_PREFIX);
+    const tag = snapshot[SNAPSHOT_PREFIX.len..];
+    io.random(tag);
+    for (tag) |*c| c.* = 'a' + c.* % 26;
+    const folder_mode: std.Io.File.Permissions = if (windows) .default_dir else .fromMode(0o700);
+    state.createDir(io, &snapshot, folder_mode) catch return error.NativeSnapshotCreate;
+    errdefer remove_snapshot(io, state_path, &snapshot);
+    var folder = open_folder(io, state, &snapshot, .{}) catch return error.NativeSnapshotCreate;
+    defer folder.close(io);
+    // The mode of a new folder passes through the umask: set it again, as a whole.
+    if (!windows) folder.setPermissions(io, .fromMode(0o700)) catch
+        return error.NativeSnapshotMode;
+    const file_mode: std.Io.File.Permissions = if (windows) .default_file else .fromMode(0o700);
+    folder.writeFile(io, .{
+        .sub_path = name,
+        .data = bytes,
+        .flags = .{ .exclusive = true, .permissions = file_mode },
+    }) catch return error.NativeSnapshotWrite;
+    return snapshot;
+}
+
+/// Removes the private copy folder `snapshot` from `state_path`.
+pub fn remove_snapshot(
+    io: std.Io,
+    state_path: []const u8,
+    snapshot: *const SnapshotName,
+) void {
+    if (state_path.len == 0) return;
+    var state = std.Io.Dir.cwd().openDir(io, state_path, .{}) catch |err| {
+        std.log.debug("plugins: the state folder does not open: {t}", .{err});
+        return;
+    };
+    defer state.close(io);
+    state.deleteTree(io, snapshot) catch |err| std.log.debug(
+        "plugins: the native snapshot {s} stays: {t}",
+        .{ snapshot, err },
+    );
+}
+
+/// Writes `bytes` to a private 0700 snapshot inside `state_path` and loads the native plugin
+/// from that snapshot so only the verified bytes run. Refusal diagnostics name `root/entry`,
+/// not the snapshot copy. On `OutOfMemory` or `LibraryOpen` the snapshot is removed; on later
+/// load failures `snapshot_out` keeps the folder name so the caller can pin or remove it.
+pub fn load_native_snapshot(
+    native: *NativePlugin,
+    gpa: Allocator,
+    scratch: Allocator,
+    io: std.Io,
+    state_path: []const u8,
+    root: []const u8,
+    entry: []const u8,
+    bytes: []const u8,
+    config: []const u8,
+    snapshot_out: *?SnapshotName,
+    diagnostics: ?*NativePlugin.Diagnostics,
+) (SnapshotError || NativePlugin.LoadError || Allocator.Error)!void {
+    snapshot_out.* = null;
+    if (state_path.len == 0) return error.NativeSnapshotCreate;
+    const base = std.fs.path.basename(entry);
+    const installed = try std.fs.path.join(scratch, &.{ root, entry });
+    const snapshot = try write_snapshot(io, state_path, base, bytes);
+    const path = std.fs.path.join(scratch, &.{ state_path, &snapshot, base }) catch |err| {
+        remove_snapshot(io, state_path, &snapshot);
+        return err;
+    };
+    var refused: NativePlugin.Diagnostics = .{};
+    native.load(gpa, scratch, path, config, &refused) catch |err| {
+        // A refusal names the package file, not its private copy.
+        if (refused.path.len > 0) refused.path = installed;
+        switch (err) {
+            error.OutOfMemory => {
+                remove_snapshot(io, state_path, &snapshot);
+                return error.OutOfMemory;
+            },
+            error.LibraryOpen => {
+                remove_snapshot(io, state_path, &snapshot);
+                if (diagnostics) |out| out.* = refused;
+                return error.LibraryOpen;
+            },
+            else => |failure| {
+                snapshot_out.* = snapshot;
+                if (diagnostics) |out| out.* = refused;
+                return failure;
+            },
+        }
+    };
+    snapshot_out.* = snapshot;
 }
 
 /// A part's name and length go before its bytes, so two packages hash the same only when
@@ -325,7 +490,7 @@ pub fn admit(
                 read.manifest,
                 null,
             ) orelse return .{ .refused = "the package content cannot be read" };
-            if (try check_trust(scratch, io, ctx, read.manifest.id, &fingerprint)) |why| {
+            if (try check_trust(scratch, ctx, read.manifest.id, &fingerprint)) |why| {
                 return .{ .refused = why };
             }
             return .{ .admitted = .{
@@ -343,26 +508,19 @@ pub fn admit(
 
 fn check_trust(
     scratch: Allocator,
-    io: std.Io,
     ctx: TrustContext,
     id: []const u8,
     fingerprint: *const Fingerprint,
 ) Allocator.Error!?[]const u8 {
     assert(id.len > 0);
     if (ctx.store_path.len == 0) return try not_trusted(scratch, id);
-    std.Io.Dir.cwd().access(io, ctx.store_path, .{}) catch |err| switch (err) {
+    var refusal: store.Refusal = .{};
+    var db = consent.open_read_only(ctx.store_path, &refusal) catch |err| switch (err) {
         error.FileNotFound => return try not_trusted(scratch, id),
         else => return try scratch.print(
             "the plugin consent store does not open: {s}",
             .{@errorName(err)},
         ),
-    };
-    var refusal: store.Refusal = .{};
-    var db = consent.open_store(ctx.store_path, &refusal) catch |err| {
-        return try scratch.print(
-            "the plugin consent store does not open: {s}",
-            .{@errorName(err)},
-        );
     };
     defer db.close();
     const effective = consent.effective(scratch, db, ctx.root, id) catch |err| switch (err) {
@@ -677,12 +835,13 @@ fn load_test(scratch: Allocator, dir: std.Io.Dir) !?[]const u8 {
         "{}",
         null,
         trust,
+        "",
         &refused,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |refusal| return try describe(scratch, refusal, refused),
     };
-    package.deinit();
+    package.deinit(testing.io);
     return null;
 }
 
@@ -715,9 +874,10 @@ test "plugin package: a Lua package registers its descriptors" {
         "{}",
         null,
         trust,
+        "",
         null,
     );
-    defer package.deinit();
+    defer package.deinit(testing.io);
     const parsed = try register(arena.allocator(), package.as_plugin());
     try testing.expectEqualStrings("greet", parsed.descriptors[0].tool.id);
 }
@@ -806,9 +966,10 @@ test "plugin package: a harness call during registration fails the registration"
         "{}",
         null,
         trust,
+        "",
         null,
     );
-    defer package.deinit();
+    defer package.deinit(testing.io);
     try testing.expect((try register(arena.allocator(), package.as_plugin())) == .refused);
 }
 
@@ -930,6 +1091,7 @@ test "plugin package: load refuses a mismatched trust fingerprint or id" {
         "{}",
         null,
         bad_print,
+        "",
         null,
     ));
     var bad_id = good;
@@ -943,6 +1105,7 @@ test "plugin package: load refuses a mismatched trust fingerprint or id" {
         "{}",
         null,
         bad_id,
+        "",
         null,
     ));
 }

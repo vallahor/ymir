@@ -184,6 +184,8 @@ pub fn sleep_ms(ms: u31) void {
 
 pub const OpenMode = enum {
     read_only,
+    /// As `read_only`, and a link at the file's own name is refused.
+    read_only_no_follow,
     read_write,
     read_write_create,
     /// As `read_write_create`, and a link at the file's own name is refused.
@@ -243,6 +245,7 @@ pub const Db = struct {
     pub fn open(path: [:0]const u8, mode: OpenMode) Error!Db {
         const flags: c_int = c.OPEN_FULLMUTEX | switch (mode) {
             .read_only => c.OPEN_READONLY,
+            .read_only_no_follow => c.OPEN_READONLY | c.OPEN_NOFOLLOW,
             .read_write => c.OPEN_READWRITE,
             .read_write_create => c.OPEN_READWRITE | c.OPEN_CREATE,
             .read_write_create_no_follow => c.OPEN_READWRITE | c.OPEN_CREATE | c.OPEN_NOFOLLOW,

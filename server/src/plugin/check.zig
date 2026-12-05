@@ -148,6 +148,7 @@ pub fn check(
         .admitted => |admitted| admitted,
         .refused => |why| return why,
     };
+    const snapshot_dir = std.fs.path.dirname(trust_context.store_path) orelse "";
     var package: Package = undefined;
     var load_refused: Package.Diagnostics = .{};
     package.load(
@@ -159,12 +160,13 @@ pub fn check(
         options.config,
         null,
         admitted.trust.?,
+        snapshot_dir,
         &load_refused,
     ) catch |load_error| switch (load_error) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |refusal| return try Package.describe(scratch, refusal, load_refused),
     };
-    defer package.deinit();
+    defer package.deinit(io);
     const manifest = package.manifest;
     try out.print("load: {s} {s} ({t})\n", .{ manifest.id, manifest.version, manifest.runtime });
     switch (package.runtime) {
@@ -353,6 +355,7 @@ const TestFixture = struct {
 };
 
 fn skip_on_windows() !void {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
 }
 
@@ -393,10 +396,12 @@ fn expect_refused(
     entry_name: []const u8,
     entry: []const u8,
     options: Options,
+    expected: []const u8,
 ) !void {
     const why = try check_trusted_test(id, manifest, entry_name, entry, options);
     defer if (why) |text| testing.allocator.free(text);
     try testing.expect(why != null);
+    try testing.expect(std.mem.find(u8, why.?, expected) != null);
 }
 
 fn hello_c_library() ![]u8 {
@@ -446,15 +451,31 @@ test "plugin check: a failed call fails the check" {
         "plugin.lua",
         LUA_TOOL,
         .{ .operation = "tool.wave" },
+        "call tool.wave failed: ",
     );
 }
 
 test "plugin check: a provider with a built-in id and no override is refused" {
-    try expect_refused("hello-lua", LUA_MANIFEST, "plugin.lua", LUA_BUILT_IN, .{});
+    try expect_refused(
+        "hello-lua",
+        LUA_MANIFEST,
+        "plugin.lua",
+        LUA_BUILT_IN,
+        .{},
+        "plugin hello-lua: the provider anthropic is built in; " ++
+            "set \"override\": true to replace it",
+    );
 }
 
 test "plugin check: a library that is no plugin is refused" {
-    try expect_refused("hello-c", HELLO_C_MANIFEST, "plugin.so", "not a library", .{});
+    try expect_refused(
+        "hello-c",
+        HELLO_C_MANIFEST,
+        "plugin.so",
+        "not a library",
+        .{},
+        ": the library does not load (",
+    );
 }
 
 test "plugin check: untrusted native package refuses before any code runs" {
@@ -713,4 +734,280 @@ test "plugin check: parse accepts --root and --state" {
     try testing.expectEqualStrings("/proj", parsed.root);
     try testing.expectEqualStrings("/state", parsed.state.?);
     try testing.expectEqualStrings("tool.greet", parsed.operation.?);
+}
+
+test "plugin check: a native entry replaced between admission and load does not run" {
+    // skip: requires POSIX file permissions (not supported on Windows).
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const trusted_lib = try hello_c_library();
+    defer testing.allocator.free(trusted_lib);
+    const evil_lib = try marker_library();
+    defer testing.allocator.free(evil_lib);
+    var f: TestFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.write_package(HELLO_C_MANIFEST, "plugin.so", trusted_lib);
+    try f.install_and_trust("hello-c", .project);
+
+    var pkg_dir = try f.tmp.dir.openDir(testing.io, "pkg", .{});
+    defer pkg_dir.close(testing.io);
+    const admitted = switch (try Package.admit(
+        f.arena(),
+        f.arena(),
+        testing.io,
+        pkg_dir,
+        f.pkg_path,
+        .{ .execute = f.trust_context() },
+    )) {
+        .admitted => |admitted| admitted,
+        .refused => return error.TestUnexpectedResult,
+    };
+
+    // Replace the package folder at `f.pkg_path` with the marker library after admission while
+    // `pkg_dir` still refers to the verified package folder.
+    try f.tmp.dir.rename("pkg", f.tmp.dir, "pkg_trusted", testing.io);
+    try f.tmp.dir.createDirPath(testing.io, "pkg");
+    try f.write_package(HELLO_C_MANIFEST, "plugin.so", evil_lib);
+
+    const state_dir = std.fs.path.dirname(f.store_path) orelse return error.TestUnexpectedResult;
+    const marker = try std.fs.path.join(f.arena(), &.{ f.base, "marker" });
+    const config = try f.arena().print("{{\"marker\":\"{s}\"}}", .{marker});
+    var snapshot_folder: []const u8 = "";
+    {
+        var package: Package = undefined;
+        var diag: Package.Diagnostics = .{};
+        try package.load(
+            testing.allocator,
+            f.arena(),
+            testing.io,
+            pkg_dir,
+            f.pkg_path,
+            config,
+            null,
+            admitted.trust.?,
+            state_dir,
+            &diag,
+        );
+        defer package.deinit(testing.io);
+        try testing.expectError(error.FileNotFound, f.tmp.dir.access(testing.io, "marker", .{}));
+        const outcome = try package.as_plugin().invoke(
+            f.arena(),
+            "tool.greet",
+            "{\"name\":\"Ada\"}",
+        );
+        try testing.expect(!outcome.is_error);
+        try testing.expectEqualStrings("{\"text\":\"hello, Ada\"}", outcome.text);
+        try testing.expect(package.snapshot != null);
+        snapshot_folder = try f.arena().print("state/{s}", .{&package.snapshot.?.name});
+        const snap_stat = try f.tmp.dir.statFile(
+            testing.io,
+            snapshot_folder,
+            .{ .follow_symlinks = false },
+        );
+        try testing.expectEqual(std.Io.File.Kind.directory, snap_stat.kind);
+        try testing.expectEqual(@as(u32, 0o700), snap_stat.permissions.toMode() & 0o777);
+    }
+    try testing.expectError(
+        error.FileNotFound,
+        f.tmp.dir.access(testing.io, snapshot_folder, .{}),
+    );
+
+    // In-place replacement of the entry after admission is refused before loading.
+    try f.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "pkg_trusted/plugin.so",
+        .data = evil_lib,
+    });
+    var replaced: Package = undefined;
+    try testing.expectError(error.ContentChanged, replaced.load(
+        testing.allocator,
+        f.arena(),
+        testing.io,
+        pkg_dir,
+        f.pkg_path,
+        config,
+        null,
+        admitted.trust.?,
+        state_dir,
+        null,
+    ));
+    try testing.expectError(error.FileNotFound, f.tmp.dir.access(testing.io, "marker", .{}));
+}
+
+test "plugin check: an existing 0-byte plugins.db stays 0 bytes with no table" {
+    // skip: requires POSIX file permissions (not supported on Windows).
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var f: TestFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.write_package(LUA_MANIFEST, "plugin.lua", LUA_TOOL);
+    const fd = std.c.open(
+        f.store_path,
+        .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true },
+        @as(std.c.mode_t, 0o600),
+    );
+    try testing.expect(fd >= 0);
+    _ = std.c.close(fd);
+    _ = std.c.chmod(f.store_path, 0o600);
+
+    var out: Writer.Allocating = .init(f.arena());
+    const why = try f.run_check(f.trust_context(), .{}, &out.writer);
+    try testing.expect(why != null);
+    try testing.expectEqualStrings("the plugin consent store cannot be read", why.?);
+    try testing.expectEqualStrings("", out.written());
+
+    const stat = try f.tmp.dir.statFile(
+        testing.io,
+        "state/plugins.db",
+        .{ .follow_symlinks = false },
+    );
+    try testing.expectEqual(@as(u64, 0), stat.size);
+    try testing.expectError(
+        error.FileNotFound,
+        f.tmp.dir.access(testing.io, "state/plugins.db-wal", .{}),
+    );
+    try testing.expectError(
+        error.FileNotFound,
+        f.tmp.dir.access(testing.io, "state/plugins.db-shm", .{}),
+    );
+}
+
+test "plugin check: a rollback-journal plugins.db keeps its journal mode" {
+    try skip_on_windows();
+    const sqlite = @import("../store/sqlite.zig");
+    var f: TestFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.write_package(LUA_MANIFEST, "plugin.lua", LUA_TOOL);
+    try f.install_and_trust("hello-lua", .project);
+
+    {
+        var db = try sqlite.Db.open(f.store_path, .read_write);
+        defer db.close();
+        try db.exec("PRAGMA journal_mode = DELETE");
+        var stmt = try db.prepare("PRAGMA journal_mode");
+        defer stmt.finalize();
+        try testing.expect(try stmt.step());
+        try testing.expectEqualStrings("delete", stmt.column_text(0));
+    }
+
+    var out: Writer.Allocating = .init(f.arena());
+    const why = try f.run_check(f.trust_context(), .{}, &out.writer);
+    try testing.expectEqual(@as(?[]const u8, null), why);
+
+    {
+        var db = try sqlite.Db.open(f.store_path, .read_only);
+        defer db.close();
+        var stmt = try db.prepare("PRAGMA journal_mode");
+        defer stmt.finalize();
+        try testing.expect(try stmt.step());
+        try testing.expectEqualStrings("delete", stmt.column_text(0));
+    }
+}
+
+test "plugin check: store refusals cover unsafe permissions and non-database files" {
+    // skip: requires POSIX file permissions (not supported on Windows).
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    {
+        var f: TestFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        try f.write_package(LUA_MANIFEST, "plugin.lua", LUA_TOOL);
+        try f.install_and_trust("hello-lua", .project);
+        try testing.expectEqual(@as(c_int, 0), std.c.chmod(f.store_path, 0o644));
+        var out: Writer.Allocating = .init(f.arena());
+        const why = try f.run_check(f.trust_context(), .{}, &out.writer);
+        try testing.expect(why != null);
+        try testing.expectEqualStrings("the plugin consent store does not open: Unsafe", why.?);
+        try testing.expectEqualStrings("", out.written());
+    }
+    {
+        var f: TestFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        try f.write_package(LUA_MANIFEST, "plugin.lua", LUA_TOOL);
+        const garbage = "not a sqlite database";
+        try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "state/plugins.db", .data = garbage });
+        try testing.expectEqual(@as(c_int, 0), std.c.chmod(f.store_path, 0o600));
+        var out: Writer.Allocating = .init(f.arena());
+        const why = try f.run_check(f.trust_context(), .{}, &out.writer);
+        try testing.expect(why != null);
+        try testing.expect(
+            std.mem.startsWith(u8, why.?, "the plugin consent store does not open: "),
+        );
+        try testing.expectEqualStrings("", out.written());
+        const after = try f.tmp.dir.readFileAlloc(
+            testing.io,
+            "state/plugins.db",
+            f.arena(),
+            .limited(1024),
+        );
+        try testing.expectEqualStrings(garbage, after);
+    }
+}
+
+test "plugin check: run wires --root and --state to consent lookup" {
+    // skip: requires POSIX consent store and process.Args layout (not supported on Windows).
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var f: TestFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.write_package(LUA_MANIFEST, "plugin.lua", LUA_TOOL);
+    try f.tmp.dir.createDirPath(testing.io, "other");
+    const state_dir = try std.fs.path.join(f.arena(), &.{ f.base, "state" });
+    const other_root = try std.fs.path.join(f.arena(), &.{ f.base, "other" });
+    var environ: std.process.Environ.Map = .init(testing.allocator);
+    defer environ.deinit();
+    try environ.put("HOME", f.base);
+    const run_init: std.process.Init = .{
+        .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty },
+        .arena = &f.arena_state,
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .environ_map = &environ,
+        .preopens = .empty,
+    };
+
+    // Untrusted: exit 1 and refusal names the plugin.
+    var out1: Writer.Allocating = .init(f.arena());
+    var err1: Writer.Allocating = .init(f.arena());
+    const exit1 = try run(
+        run_init,
+        &.{ f.pkg_path, "--root", f.base, "--state", state_dir },
+        &out1.writer,
+        &err1.writer,
+    );
+    try testing.expectEqual(@as(u8, 1), exit1);
+    try testing.expectEqualStrings(
+        "plugin-check: refused: plugin hello-lua is not trusted for the current package content\n",
+        err1.written(),
+    );
+    try testing.expectEqualStrings("", out1.written());
+
+    // After trusting for f.base in state_dir, --root f.base passes and --root other fails.
+    try f.install_and_trust("hello-lua", .project);
+    var out2: Writer.Allocating = .init(f.arena());
+    var err2: Writer.Allocating = .init(f.arena());
+    const exit2 = try run(
+        run_init,
+        &.{ f.pkg_path, "--root", f.base, "--state", state_dir },
+        &out2.writer,
+        &err2.writer,
+    );
+    try testing.expectEqual(@as(u8, 0), exit2);
+    try testing.expectEqualStrings("", err2.written());
+    try testing.expect(std.mem.endsWith(u8, out2.written(), "ok\n"));
+
+    var out3: Writer.Allocating = .init(f.arena());
+    var err3: Writer.Allocating = .init(f.arena());
+    const exit3 = try run(
+        run_init,
+        &.{ f.pkg_path, "--root", other_root, "--state", state_dir },
+        &out3.writer,
+        &err3.writer,
+    );
+    try testing.expectEqual(@as(u8, 1), exit3);
+    try testing.expectEqualStrings(
+        "plugin-check: refused: plugin hello-lua is not trusted for the current package content\n",
+        err3.written(),
+    );
 }

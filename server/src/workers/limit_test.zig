@@ -96,7 +96,7 @@ const Rig = struct {
 
     fn deinit(rig: *Rig) void {
         for (rig.packages[0..rig.count], rig.tmps[0..rig.count]) |*package, *tmp| {
-            package.deinit();
+            package.deinit(testing.io);
             tmp.cleanup();
         }
         rig.seen.deinit(testing.allocator);
@@ -153,6 +153,7 @@ const Rig = struct {
             "{}",
             null,
             trust,
+            "",
             &refused,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,

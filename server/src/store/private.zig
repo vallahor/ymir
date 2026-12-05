@@ -32,6 +32,8 @@ pub const OpenError = store.OpenError || error{
     Unsafe,
 };
 
+pub const OpenReadOnlyError = OpenError || error{FileNotFound};
+
 /// Opens a consent store after the owner checks; a missing file is made private first.
 pub fn open_consent(
     consent: Consent,
@@ -42,23 +44,24 @@ pub fn open_consent(
     return store.open(consent.kind(), path, .read_write, refusal);
 }
 
+/// Opens an existing consent store read-only after the owner checks, without creating or
+/// writing the file or changing its journal mode. Returns `error.FileNotFound` when the store
+/// or its folder does not exist, and `error.Unsafe` when either has an unsafe type, owner or
+/// permissions.
+pub fn open_consent_read_only(
+    consent: Consent,
+    path: [:0]const u8,
+    refusal: *store.Refusal,
+) OpenReadOnlyError!sqlite.Db {
+    try check_existing_or_missing(path);
+    return store.open(consent.kind(), path, .read_only, refusal);
+}
+
 /// Checks `path` and its folder, and makes `path` private (mode 0600, or the user's DACL entry
 /// only) when it is missing.
 pub fn ensure_private(path: [:0]const u8) error{Unsafe}!void {
-    return check_private(path, .create);
-}
-
-const Check = enum { create, existing };
-
-/// Check a consent file without creating it.
-pub fn check_existing(path: [:0]const u8) error{Unsafe}!void {
-    return check_private(path, .existing);
-}
-
-fn check_private(path: [:0]const u8, mode: Check) error{Unsafe}!void {
     const folder = std.fs.path.dirname(path) orelse ".";
     if (IS_WINDOWS) {
-        if (mode == .existing) return error.Unsafe;
         return private_windows.check_or_create(folder, path) catch error.Unsafe;
     }
     const c = std.c;
@@ -77,7 +80,6 @@ fn check_private(path: [:0]const u8, mode: Check) error{Unsafe}!void {
         if (file.mode & c.S.IFMT != c.S.IFREG or file.uid != uid or
             file.mode & 0o077 != 0) return error.Unsafe;
     } else {
-        if (mode == .existing) return error.Unsafe;
         const fd = c.open(
             path,
             .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
@@ -86,6 +88,31 @@ fn check_private(path: [:0]const u8, mode: Check) error{Unsafe}!void {
         if (fd < 0) return error.Unsafe;
         _ = c.close(fd);
     }
+}
+
+/// Check a consent file without creating it.
+pub fn check_existing(path: [:0]const u8) error{Unsafe}!void {
+    check_existing_or_missing(path) catch return error.Unsafe;
+}
+
+fn check_existing_or_missing(path: [:0]const u8) error{ FileNotFound, Unsafe }!void {
+    const folder = std.fs.path.dirname(path) orelse ".";
+    if (IS_WINDOWS) return error.Unsafe;
+    const c = std.c;
+    const uid = c.getuid();
+    var folder_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const folder_z = std.mem.printSentinel(
+        &folder_buffer,
+        "{s}",
+        .{folder},
+        0,
+    ) catch return error.Unsafe;
+    const parent = try stat_of(folder_z);
+    if (parent.mode & c.S.IFMT != c.S.IFDIR or parent.uid != uid or
+        parent.mode & 0o022 != 0) return error.Unsafe;
+    const file = try stat_of(path);
+    if (file.mode & c.S.IFMT != c.S.IFREG or file.uid != uid or
+        file.mode & 0o077 != 0) return error.Unsafe;
 }
 
 /// True when `path` is a folder, not a link, of this user and closed to group and others. POSIX
@@ -139,18 +166,24 @@ pub fn safe_consent_file(path: [:0]const u8) bool {
 
 const Meta = struct { mode: u32, uid: u32, links: u64 };
 
-fn meta_of(path: [*:0]const u8) ?Meta {
+fn stat_of(path: [*:0]const u8) error{ FileNotFound, Unsafe }!Meta {
     const c = std.c;
     if (IS_LINUX) {
         const linux = std.os.linux;
         var status: linux.Statx = undefined;
         const mask: linux.STATX = .{ .TYPE = true, .MODE = true, .UID = true, .NLINK = true };
-        if (c.statx(c.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW, mask, &status) != 0) return null;
+        const rc = c.statx(c.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW, mask, &status);
+        if (rc != 0) return if (c.errno(rc) == .NOENT) error.FileNotFound else error.Unsafe;
         return .{ .mode = status.mode, .uid = status.uid, .links = status.nlink };
     }
     var status: c.Stat = undefined;
-    if (c.fstatat(c.AT.FDCWD, path, &status, c.AT.SYMLINK_NOFOLLOW) != 0) return null;
+    const rc = c.fstatat(c.AT.FDCWD, path, &status, c.AT.SYMLINK_NOFOLLOW);
+    if (rc != 0) return if (c.errno(rc) == .NOENT) error.FileNotFound else error.Unsafe;
     return .{ .mode = @intCast(status.mode), .uid = status.uid, .links = status.nlink };
+}
+
+fn meta_of(path: [*:0]const u8) ?Meta {
+    return stat_of(path) catch null;
 }
 
 const testing = std.testing;

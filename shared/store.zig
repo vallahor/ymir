@@ -76,11 +76,17 @@ pub fn open(kind: Kind, path: [:0]const u8, mode: Mode, refusal: *Refusal) OpenE
     const s = schema.of(kind);
     refusal.* = .{ .known = s.version };
     // A consent store is never written through a link at its name.
-    const write_mode: sqlite.OpenMode = switch (kind) {
-        .trust, .mcp, .plugins => .read_write_create_no_follow,
-        .project, .session, .run_session, .planner, .host, .ymir => .read_write_create,
+    const open_mode: sqlite.OpenMode = switch (kind) {
+        .trust, .mcp, .plugins => if (mode == .read_only)
+            .read_only_no_follow
+        else
+            .read_write_create_no_follow,
+        .project, .session, .run_session, .planner, .host, .ymir => if (mode == .read_only)
+            .read_only
+        else
+            .read_write_create,
     };
-    var db = try Db.open(path, if (mode == .read_only) .read_only else write_mode);
+    var db = try Db.open(path, open_mode);
     errdefer db.close();
     try db.busy_timeout(if (mode == .read_only) READ_ONLY_BUSY_TIMEOUT_MS else BUSY_TIMEOUT_MS);
 
