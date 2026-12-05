@@ -270,3 +270,134 @@ test "cleanup dialog: modal draws single worker, confirm, selection, and size" {
     try testing.expect(screen.cleanup.open);
     try testing.expect(!screen.cleanup.confirm);
 }
+
+// Per-worker rows in the cleanup dialog: each waiting worker has Keep files / Retry cleanup /
+// Discard changes…, while Keep all / Retry all stay for the group.
+test "cleanup dialog: per-worker rows draw actions and keep group actions" {
+    const gpa = testing.allocator;
+    const Screen = struct {
+        cleanup: CleanupDialog = .{},
+
+        pub fn run(self: *@This(), ctx: *Context) ymui.context.Error!void {
+            try self.cleanup.draw(ctx);
+        }
+    };
+    var screen: Screen = .{};
+    const workers = [_]CleanupDialog.WorkerInput{
+        .{
+            .id = "yr_3",
+            .label = "worker: Drop the cache",
+            .result = "- /wt/yr-3 (branch b3) has uncommitted changes",
+            .project_dir = "/p",
+            .needs_you = true,
+        },
+        .{
+            .id = "yr_1",
+            .label = "worker: Tune the parser",
+            .result = "- /wt/yr-1 (branch b1) has uncommitted changes\n" ++
+                "- and a second line of why",
+            .project_dir = "/p",
+            .needs_you = true,
+        },
+    };
+    screen.cleanup.open_project(&workers, "/p");
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
+    defer t.deinit();
+
+    _ = try t.settle(ctx, &screen);
+    const frame = t.recorded();
+    try testing.expect(std.mem.indexOf(u8, frame, "worker: Drop the cache") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "worker: Tune the parser") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "and a second line of why") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "Keep files") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "Retry cleanup") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "Discard changes…") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "Keep all") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "Retry all") != null);
+
+    // Clicking Keep files on row 1 sends keep for yr_1 only.
+    try t.click_tag(ctx, "wcu_keep_1");
+    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    const keep_req = screen.cleanup.take_request() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(CleanupDialog.Action.keep, keep_req.action);
+    try testing.expectEqual(@as(u32, 1), keep_req.count);
+    try testing.expectEqualStrings("yr_1", keep_req.id_at(0));
+
+    // Reset busy state and click Retry cleanup on row 0 -> sends retry for yr_3 only.
+    screen.cleanup.apply_result(keep_req.generation, &.{"yr_1"}, "");
+    _ = screen.cleanup.tick();
+    screen.cleanup.open_project(&workers, "/p");
+    _ = try t.settle(ctx, &screen);
+    try t.click_tag(ctx, "wcu_retry_0");
+    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    const retry_req = screen.cleanup.take_request() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(CleanupDialog.Action.retry, retry_req.action);
+    try testing.expectEqual(@as(u32, 1), retry_req.count);
+    try testing.expectEqualStrings("yr_3", retry_req.id_at(0));
+}
+
+// Per-worker Discard asks "Discard its changes?" and confirms discard for that worker only.
+test "cleanup dialog: per-worker discard confirms and targets that worker only" {
+    const gpa = testing.allocator;
+    const Screen = struct {
+        cleanup: CleanupDialog = .{},
+
+        pub fn run(self: *@This(), ctx: *Context) ymui.context.Error!void {
+            try self.cleanup.draw(ctx);
+        }
+    };
+    var screen: Screen = .{};
+    const workers = [_]CleanupDialog.WorkerInput{
+        .{
+            .id = "yr_3",
+            .label = "worker: Drop the cache",
+            .result = "- /wt/yr-3 has uncommitted changes",
+            .project_dir = "/p",
+            .needs_you = true,
+        },
+        .{
+            .id = "yr_1",
+            .label = "worker: Tune the parser",
+            .result = "- /wt/yr-1 has uncommitted changes",
+            .project_dir = "/p",
+            .needs_you = true,
+        },
+    };
+    screen.cleanup.open_project(&workers, "/p");
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
+    defer t.deinit();
+
+    _ = try t.settle(ctx, &screen);
+    try t.click_tag(ctx, "wcu_discard_1");
+    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    try testing.expect(screen.cleanup.confirm);
+    const plan_req = screen.cleanup.take_request() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(CleanupDialog.Action.plan, plan_req.action);
+    try testing.expectEqual(@as(u32, 1), plan_req.count);
+    try testing.expectEqualStrings("yr_1", plan_req.id_at(0));
+
+    screen.cleanup.apply_plan(
+        plan_req.generation,
+        &.{.{ .path = "/wt/yr-1", .branch = "b1" }},
+        &.{},
+        "",
+    );
+    _ = try t.settle(ctx, &screen);
+    const confirm_frame = t.recorded();
+    try testing.expect(std.mem.indexOf(u8, confirm_frame, "Discard its changes?") != null);
+    try testing.expect(std.mem.indexOf(u8, confirm_frame, "worker: Tune the parser") != null);
+    try testing.expect(std.mem.indexOf(u8, confirm_frame, "worker: Drop the cache") == null);
+
+    try t.click_tag(ctx, "wcu_discard_btn");
+    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    const discard_req = screen.cleanup.take_request() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(CleanupDialog.Action.discard, discard_req.action);
+    try testing.expectEqual(@as(u32, 1), discard_req.count);
+    try testing.expectEqualStrings("yr_1", discard_req.id_at(0));
+}

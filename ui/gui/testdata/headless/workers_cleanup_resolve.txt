@@ -19,18 +19,17 @@ expect-not "Description:"
 expect-not "No description available."
 expect-not "and a second line of why"
 dump "Its cleanup waits for you:"
-wait "worker: Tune the parse" 5000
-click "worker: Tune the parse"
+click "3 need you"
 wait "Keep files"
-move "worker: Tune the parse"
+expect "worker: Tune the parser"
+move "3 need you"
 expect-not "Description:"
 expect-not "Click to keep, retry or discard its files"
 expect "and a second line of why"
 # The modal close affordance is the same cancellation as Escape.
 click 1250 300
 wait-gone "Keep files"
-wait "worker: Tune the parse" 5000
-click "worker: Tune the parse"
+click "3 need you"
 wait "Keep files"
 expect "Retry cleanup"
 expect "Discard changes…"
@@ -38,10 +37,10 @@ expect "and a second line of why"
 key esc
 wait-gone "Keep files"
 # Discard: a confirmation lists what goes (its worktree and branch); Cancel and Esc go back, the row stays
-wait "worker: Drop the cache" 5000
-click "worker: Drop the cache"
+click "3 need you"
 wait "Keep files"
-click "Discard changes…"
+expect "worker: Drop the cache"
+click "Discard changes…" #1
 wait "Discard its changes?"
 wait-gone "Reading what it would remove…"
 # The path and conjunction wrap independently from the branch at this modal width.
@@ -56,7 +55,7 @@ expect "- worktree /"
 click "=Cancel"
 wait-gone "Discard its changes?"
 expect "Keep files"
-click "Discard changes…"
+click "Discard changes…" #1
 wait "b3"
 expect "branch"
 expect "launch-yr3"
@@ -64,26 +63,34 @@ expect "and"
 key esc
 wait-gone "Discard its changes?"
 expect "Keep files"
+expect "Drop the cache"
 key esc
 wait-gone "Keep files"
-expect "Drop the cache"
+expect "3 need you"
 # …and Discard removes them: the row goes
-wait "worker: Drop the cache" 5000
-click "worker: Drop the cache"
-click "Discard changes…"
+click "3 need you"
+wait "Keep files"
+click "Discard changes…" #1
 wait "b3"
 expect "branch"
 expect "launch-yr3"
 expect "and"
 click "=Discard"
 wait "Discarded"
-wait-gone "Drop the cache" 8000
-wait "worker: Tune the parse" 5000
-click "worker: Tune the parse"
+wait "2 need you" 8000
+click "2 need you"
 wait "Keep files"
-click "Keep files"
-wait-gone "Tune the par" 8000
+expect-not "Drop the cache"
+expect "worker: Tune the parser"
+click "Keep files" #2
+wait-gone "Keep files" 8000
+wait "1 need you" 8000
+click "1 need you"
+wait "Keep files"
+expect-not "Tune the par"
 expect "Fuzz the lexer"
+key esc
+wait-gone "Keep files"
 # the project header: one confirmation for every run of the project that waits
 rclick 70 88
 wait "Clean up 1 worker…"
@@ -92,6 +99,6 @@ wait "Keep all"
 expect "Retry all"
 expect "/nowhere/yr-2 has uncommitted changes"
 click "Keep all"
-wait-gone "Fuzz the lexer" 8000
+wait-gone "1 need you" 8000
 drag 480 300 260 300
 quit

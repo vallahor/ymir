@@ -1846,12 +1846,29 @@ pub fn sidebar_post(app: *App, ctx: *Context) Error!void {
     try draw_target_menu(app, ctx);
     try draw_ctx_menu(app, ctx);
     if (!app.side.hover_card.active or app.side.ctx_menu.open) return;
+    if (app.cleanup.open or app.quit_dialog.open or
+        app.end_session.open or app.layout_dialog.open) return;
     if (app.side.drag.dragging or ctx.pointer_down) return;
     const hc = app.side.hover_card;
     switch (hc.kind) {
         .worker => try draw_worker_card(app, ctx, hc.row, hc.owner, hc.worker_index),
         .oracle => try draw_oracle_card(app, ctx, hc.row, hc.owner),
+        .need_you => try draw_need_you_card(app, ctx, hc.row, hc.owner),
     }
+}
+
+fn draw_need_you_card(app: *const App, ctx: *Context, row: Rect, owner: u32) Error!void {
+    if (owner >= app.sessions.items.len) return;
+    var waiting_buf: [CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput = undefined;
+    const waiting = cleanup_waiting_owner(app, owner, &waiting_buf);
+    const total = @max(app.worker_counts(owner).need_you, @as(u32, @intCast(waiting.len)));
+    if (total == 0) return;
+    var items: [CleanupDialog.RUNS_MAX]sidebar_card.NeedYouItem = undefined;
+    for (waiting, 0..) |w, idx| {
+        items[idx] = .{ .title = w.label, .why = w.result };
+    }
+    const unit = ctx.metrics.line / 20;
+    try sidebar_card.draw_need_you(ctx, row, items[0..waiting.len], total, 8 * unit, 10 * unit);
 }
 
 /// Build and draw a hover card for a valid worker (worker_card, src/gui/app_sidebar.odin:1257).
@@ -2170,7 +2187,7 @@ fn draw_line(
         .session => |session| try draw_session(app, ctx, sizes, session, item.card, frame),
         .child => |child| try draw_child(app, ctx, sizes, frame.width, child, item.card),
         .btw => |btw| try draw_btw(app, ctx, sizes, btw, item.card),
-        .rest => |rest| try draw_rest(app, ctx, sizes, rest, item.card, at),
+        .rest => |rest| try draw_rest(app, ctx, sizes, rest, item.card, at, frame),
         .more => |more| try draw_more(app, ctx, sizes, more, item.card, at),
         .gap => {
             var tree = elements.open(ctx);
@@ -3572,6 +3589,65 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
 /// The workers of project `project` whose cleanup waits for the user, over the sessions the
 /// sidebar lists: the open one's roster and the others' (wcu_waiting_in,
 /// src/gui/app_cleanup.odin:140). It may repeat a run; `CleanupDialog.waiting_in` drops repeats.
+fn append_owner_waiting(
+    app: *const App,
+    owner: u32,
+    out: *[CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput,
+    count: *usize,
+) void {
+    const current = app.is_current(owner);
+    const range = app.worker_rows(owner);
+    for (range.start..range.start + range.count) |row| {
+        if (count.* == out.len) return;
+        const index: u32 = @intCast(row);
+        if (current) {
+            const meta = &app.workers.meta[index];
+            if (!meta.needs_you) continue;
+            out[count.*] = .{
+                .id = app.workers.session_id(index),
+                .label = app.worker_label(index),
+                .result = meta.result.get(),
+                .needs_you = true,
+            };
+        } else {
+            const background = &app.side.background;
+            if (!background.meta[index].needs_you) continue;
+            out[count.*] = .{
+                .id = background.ids[index].get(),
+                .label = background.meta[index].name.get(),
+                .needs_you = true,
+            };
+        }
+        count.* += 1;
+    }
+    // The workers that take no row: the open owner's roster and the others' rosters keep
+    // them apart.
+    const need_you = if (current)
+        app.workers.need_you[0..app.workers.need_you_kept]
+    else
+        app.side.background.need_you_of(app.session_id(owner));
+    for (need_you) |*run| {
+        if (count.* == out.len) return;
+        out[count.*] = .{
+            .id = run.id.get(),
+            .label = run.label(),
+            .result = run.result.get(),
+            .needs_you = true,
+        };
+        count.* += 1;
+    }
+}
+
+fn cleanup_waiting_owner(
+    app: *const App,
+    owner: u32,
+    out: *[CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput,
+) []const CleanupDialog.WorkerInput {
+    var count: usize = 0;
+    if (owner < app.sessions.items.len) append_owner_waiting(app, owner, out, &count);
+    return out[0..count];
+}
+
 fn cleanup_waiting_in(
     app: *const App,
     project: u8,
@@ -3580,48 +3656,8 @@ fn cleanup_waiting_in(
     var count: usize = 0;
     for (app.sessions.items, 0..) |entry, session_index| {
         if (entry.project != project) continue;
-        const owner: u32 = @intCast(session_index);
-        const current = app.is_current(owner);
-        const range = app.worker_rows(owner);
-        for (range.start..range.start + range.count) |row| {
-            if (count == out.len) return out[0..count];
-            const index: u32 = @intCast(row);
-            if (current) {
-                const meta = &app.workers.meta[index];
-                if (!meta.needs_you) continue;
-                out[count] = .{
-                    .id = app.workers.session_id(index),
-                    .label = app.worker_label(index),
-                    .result = meta.result.get(),
-                    .needs_you = true,
-                };
-            } else {
-                const background = &app.side.background;
-                if (!background.meta[index].needs_you) continue;
-                out[count] = .{
-                    .id = background.ids[index].get(),
-                    .label = background.meta[index].name.get(),
-                    .needs_you = true,
-                };
-            }
-            count += 1;
-        }
-        // The workers that take no row: the open owner's roster and the others' rosters keep
-        // them apart.
-        const need_you = if (current)
-            app.workers.need_you[0..app.workers.need_you_kept]
-        else
-            app.side.background.need_you_of(app.session_id(owner));
-        for (need_you) |*run| {
-            if (count == out.len) return out[0..count];
-            out[count] = .{
-                .id = run.id.get(),
-                .label = run.label(),
-                .result = run.result.get(),
-                .needs_you = true,
-            };
-            count += 1;
-        }
+        append_owner_waiting(app, @intCast(session_index), out, &count);
+        if (count == out.len) return out[0..count];
     }
     return out[0..count];
 }
@@ -3713,7 +3749,7 @@ pub fn draw_session_menu_card(
     }
 }
 
-/// An owner's worker count row: "+N more" (plain) or "N need you" (opens project cleanup).
+/// An owner's worker count row: "+N more" (plain) or "N need you" (hover card + cleanup modal).
 fn draw_rest(
     app: *App,
     ctx: *Context,
@@ -3721,6 +3757,7 @@ fn draw_rest(
     rest: WorkerRest,
     card: bool,
     at: usize,
+    frame: Frame,
 ) Error!void {
     var line: PlainLine = .{
         .sizes = sizes,
@@ -3733,14 +3770,30 @@ fn draw_rest(
     const tag = std.mem.print(&tag_buf, "worker_need_you_{d}", .{rest.owner}) catch unreachable;
     if (ctx.find_tag(tag)) |id| {
         if (ctx.target_of(id)) |target| {
-            if (ctx.hovered(target)) ctx.extras.pointer = .hand;
+            if (ctx.hovered(target)) {
+                if (!app.cleanup.open) ctx.extras.pointer = .hand;
+                if (!ctx.pointer_down and !app.side.drag.dragging and !app.cleanup.open) {
+                    if (ctx.box_of(id)) |box| {
+                        app.side.hover_card = .{
+                            .active = true,
+                            .kind = .need_you,
+                            .row = .{
+                                .x = 0,
+                                .y = box.y,
+                                .width = frame.width,
+                                .height = box.height,
+                            },
+                            .owner = rest.owner,
+                        };
+                    }
+                }
+            }
         }
     }
     if (line.picked != .need_you) return;
     assert(rest.owner < app.sessions.items.len);
-    const project = app.sessions.items[rest.owner].project;
     var waiting_buf: [CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput = undefined;
-    app.cleanup.open_project(cleanup_waiting_in(app, project, &waiting_buf), "");
+    app.cleanup.open_need_you(cleanup_waiting_owner(app, rest.owner, &waiting_buf), "");
     ctx.refresh(@src());
 }
 
