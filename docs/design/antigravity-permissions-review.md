@@ -119,8 +119,11 @@ codemode. Done:
   `model_proxy_profile` (`child.zig`) whatever `sandbox_enabled` says. Writes: the session
   folder (`--gemini-dir`) and the agy trees only. Reads (user decision #9770, 2026-12-05: agy
   is only a proxy and gets no more than ymir's own runs): only `Profile.SYSTEM_READS` (system
-  programs, libraries, configuration, devices), the session folder, the agy trees and the two
-  binaries it runs (`Profile.read_roots`). Hidden (no read, no write, no socket connect): the
+  programs, libraries, configuration, devices), the session folder, the agy trees, the two
+  binaries it runs and, on macOS, the login keychain file (`Profile.read_roots`, reveals). agy
+  opens `~/Library/Keychains/login.keychain-db` in its own process for its Google sign-in;
+  without it, `session/new` answers "Authentication required". securityd still decides which
+  item it gets. Hidden (no read, no write, no socket connect): the
   project folder, its git top and main checkout, also when they hold HOME, ymir's state folder,
   and the floor's `@ymir_state` and `@secrets` paths of HOME (`policy/layers.zig`
   `floor_paths`). The ssh agent socket is denied, and `SSH_AUTH_SOCK` is dropped from agy's
@@ -162,7 +165,9 @@ folder of the project and a HOME file are refused, also for a session started in
 tree opens), `a model proxy connects to its own MCP socket only` (sockets in the hidden state and
 project and another session's MCP socket are refused; the own socket connects), and `a model
 proxy profile path past the ancestor limit is refused`. Their red runs are in
-`.ymir/local/runs/yw_6ec0dd9bd009df7c/red-*.log` of the lane worktree.
+`.ymir/local/runs/yw_6ec0dd9bd009df7c/red-*.log` of the lane worktree. agy 1.5.24 answers
+`initialize`, `session/new` and a prompt under the profile that the code writes
+(`agy-profile-d1.sb`, `agy-smoke-d1.jsonl` in the same folder).
 
 Open:
 

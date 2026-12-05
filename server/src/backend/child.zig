@@ -382,14 +382,20 @@ pub const ProxyHidden = struct {
 
 pub const ProxyProfileError = Allocator.Error || error{PathTooDeep};
 
+/// macOS: the user's login keychain file, below the home folder. A program that keeps its
+/// sign-in in the Keychain opens this file in its own process (agy 1.5.24 answers
+/// "Authentication required" without it); securityd still decides which item it gets.
+const LOGIN_KEYCHAIN: ?[]const u8 = if (IS_MACOS) "Library/Keychains/login.keychain-db" else null;
+
 /// Builds the `model_proxy` sandbox profile. A model proxy is only a proxy (user decision
 /// #9770): it gets no more than ymir's own runs. Reads: only the system trees
-/// (`Profile.SYSTEM_READS`), the session folder, `sandbox_trees` and the binaries it runs.
+/// (`Profile.SYSTEM_READS`), the session folder, `sandbox_trees`, the binaries it runs and,
+/// on macOS, the login keychain file.
 /// Writes: only the session folder and `sandbox_trees`. Hidden (no read, write or socket
 /// connect): the project with its git top and main checkout, also when it holds `home`,
 /// ymir's state and the floor's `@ymir_state` and `@secrets` paths of `home`. After the hides,
-/// the session folder and `sandbox_trees` (read and write) and the binaries (read) are
-/// revealed again. The network stays open, but for the ssh agent socket and the MCP sockets of
+/// the session folder and `sandbox_trees` (read and write), the binaries and the login
+/// keychain file (read) are revealed again. The network stays open, but for the ssh agent socket and the MCP sockets of
 /// other sessions. A path too deep for the profile gives `error.PathTooDeep`.
 pub fn model_proxy_profile(
     arena: Allocator,
@@ -458,6 +464,12 @@ pub fn model_proxy_profile(
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {},
+        }
+    }
+    if (LOGIN_KEYCHAIN) |relative| {
+        if (std.fs.path.isAbsolute(home)) {
+            const keychain = try std.fs.path.join(arena, &.{ home, relative });
+            try reveal.append(arena, .{ .path = keychain, .write = false });
         }
     }
     profile.reveal = reveal.items;
@@ -2210,12 +2222,19 @@ test "backend_child: model_proxy profile hides the project and ymir state, opens
     try std.testing.expect(hidden_by(profile.hide, state));
     try std.testing.expect(hidden_by(profile.hide, ssh));
     // The fixture lies in this checkout, so its git top (which holds the home) is hidden too;
-    // the own tree opens again after the hides.
-    try std.testing.expectEqual(@as(usize, 2), profile.reveal.len);
+    // the own tree opens again after the hides. macOS: the login keychain file is read only.
+    const reveals: usize = if (IS_MACOS) 3 else 2;
+    try std.testing.expectEqual(reveals, profile.reveal.len);
     try std.testing.expectEqualStrings(session, profile.reveal[0].path);
     try std.testing.expect(profile.reveal[0].write);
     try std.testing.expectEqualStrings(own_tree, profile.reveal[1].path);
     try std.testing.expect(profile.reveal[1].write);
+    if (IS_MACOS) {
+        const keychain =
+            try std.fs.path.join(arena, &.{ home, "Library", "Keychains", "login.keychain-db" });
+        try std.testing.expectEqualStrings(keychain, profile.reveal[2].path);
+        try std.testing.expect(!profile.reveal[2].write);
+    }
     try std.testing.expectEqual(@as(usize, 1), profile.sockets_deny.len);
     try std.testing.expectEqualStrings(agent, profile.sockets_deny[0]);
     // Reads: only the system trees besides the session, the own trees and the reveals.

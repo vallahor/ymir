@@ -340,7 +340,8 @@ test "claude settings: sandbox text: the child's whole profile is the reference 
     const profile = try claude_settings.sandbox_profile(arena, base, own);
     var text: std.Io.Writer.Allocating = .init(arena);
     try seatbelt.write_profile(&text.writer, &profile);
-    // The text that the reference's sandbox_sbpl gives for the same trees and secrets.
+    // The text that the reference's sandbox_sbpl gives for the same trees and secrets, plus the
+    // socket connect denial of the hidden tree (seatbelt checks a connect as network-outbound).
     try testing.expectEqualStrings("(version 1)\n(allow default)\n(deny file-write*)\n" ++
         "(allow file-write* (subpath \"/dev\") (subpath \"/p\")" ++
         " (subpath \"/h/.claude\") (regex #\"^/h/\\.claude\\.[^/]*$\")" ++
@@ -350,7 +351,8 @@ test "claude settings: sandbox text: the child's whole profile is the reference 
         " (subpath \"/h/.local/state/claude\")" ++
         " (regex #\"^/h/\\.local/state/claude\\.[^/]*$\")" ++
         " (subpath \"/h/.cache/claude\") (regex #\"^/h/\\.cache/claude\\.[^/]*$\"))\n" ++
-        "(deny file-read* file-write* (subpath \"/h/.ssh\"))\n", text.written());
+        "(deny file-read* file-write* (subpath \"/h/.ssh\"))\n" ++
+        "(deny network-outbound (subpath \"/h/.ssh\"))\n", text.written());
 }
 
 test "claude settings: sandbox profile: the network is on and Claude's own trees are writable" {
