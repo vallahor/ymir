@@ -199,6 +199,7 @@ pub const LimitEvent = struct {
 pub const AuthRequiredEvent = struct {
     url: []const u8 = "",
     hint: []const u8 = "",
+    waiting: bool = false,
 };
 
 pub const ErrorEvent = struct {

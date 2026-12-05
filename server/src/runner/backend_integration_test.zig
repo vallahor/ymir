@@ -2961,3 +2961,241 @@ test "backend_integration: proxied per-call rows record usage, timing, calls and
         try testing.expectEqual(@as(i64, 0), saved.cost.unknown);
     }
 }
+
+test "backend driver: the sign-in link is a notice and the turn waits; a timeout fails with the hint" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fake_clock: FakeClock = .{ .monotonic = 1_000, .wall = 1_800_000_000_000 };
+
+    var fake_child = FakeChild.init(gpa);
+    defer fake_child.deinit();
+
+    var driver = BackendDriver.init(gpa, io, fake_clock.clock(), .{
+        .product = .antigravity,
+        .cwd = "/tmp",
+        .test_child_ops = fake_child.ops(),
+    });
+    defer driver.deinit();
+
+    try driver.open();
+    try driver.agent().prompt(.{ .text = "hello" });
+
+    // Initialize advertises oauth-personal, then session/new fails with -32000.
+    try driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1," ++
+            "\"authMethods\":[{\"id\":\"oauth-personal\"," ++
+            "\"name\":\"Log in with Google\"}]}}",
+    );
+    try driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":2," ++
+            "\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}",
+    );
+
+    // Child must have received authenticate, not failed yet.
+    try testing.expectEqual(@as(usize, 3), fake_child.written.items.len);
+    try testing.expect(
+        std.mem.indexOf(u8, fake_child.written.items[2], "\"method\":\"authenticate\"") != null,
+    );
+
+    // Stderr sign-in URL becomes a notice while the turn keeps waiting.
+    const url = "https://accounts.google.com/o/oauth2/auth?x=1";
+    try driver.feed_stderr_line(
+        "info: Open the following link to authenticate the ACP server: " ++ url ++ "\n",
+    );
+
+    const first = driver.agent().next() orelse return error.ExpectedNote;
+    switch (first) {
+        .note => |note| {
+            try testing.expectEqualStrings(
+                "Antigravity: sign in with Google in the browser: " ++ url,
+                note.text,
+            );
+        },
+        else => return error.ExpectedNote,
+    }
+
+    // Turn stays pending up to just before the 5-minute limit.
+    const wait_ms = backend.wire_acp.AUTH_WAIT_MS;
+    try testing.expectEqual(@as(u64, 5 * 60_000), wait_ms);
+    try testing.expectEqual(agent_module.Output.pending, driver.agent().next().?);
+    fake_clock.advance_ns((wait_ms - 1) * std.time.ns_per_ms);
+    try testing.expectEqual(agent_module.Output.pending, driver.agent().next().?);
+
+    // At the 5-minute limit, the turn fails with the exact design hint and stops the child.
+    fake_clock.advance_ns(1 * std.time.ns_per_ms);
+    const timed_out = driver.agent().next() orelse return error.ExpectedFailure;
+    switch (timed_out) {
+        .failure => |f| {
+            try testing.expectEqualStrings(
+                "Antigravity: the sign-in was not finished in the browser; " ++
+                    "run `agy` once and sign in with Google",
+                f.text,
+            );
+        },
+        else => return error.ExpectedFailure,
+    }
+    try testing.expect(fake_child.stop_count >= 1);
+    try testing.expect(driver.agent().next() == null);
+}
+
+test "backend driver: sign-in completes after notice and no-link refusal keeps hint" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fake_clock: FakeClock = .{ .monotonic = 1_000, .wall = 1_800_000_000_000 };
+
+    // Part 1: sign-in finishes in browser before deadline; turn completes without timeout.
+    {
+        var fake_child = FakeChild.init(gpa);
+        defer fake_child.deinit();
+
+        var driver = BackendDriver.init(gpa, io, fake_clock.clock(), .{
+            .product = .antigravity,
+            .cwd = "/tmp",
+            .test_child_ops = fake_child.ops(),
+        });
+        defer driver.deinit();
+
+        try driver.open();
+        try driver.agent().prompt(.{ .text = "hello" });
+
+        try driver.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1," ++
+                "\"authMethods\":[{\"id\":\"oauth-personal\"}]}}",
+        );
+        try driver.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":2," ++
+                "\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}",
+        );
+        const url = "https://accounts.google.com/o/oauth2/auth?ok=1";
+        try driver.feed_stderr_line(
+            "Open the following link to authenticate the ACP server: " ++ url ++ "\n",
+        );
+
+        const note_ev = driver.agent().next() orelse return error.ExpectedNote;
+        switch (note_ev) {
+            .note => |n| try testing.expectEqualStrings(
+                "Antigravity: sign in with Google in the browser: " ++ url,
+                n.text,
+            ),
+            else => return error.ExpectedNote,
+        }
+        try testing.expectEqual(agent_module.Output.pending, driver.agent().next().?);
+
+        // User completes browser sign-in: authenticate (id 3) succeeds -> session/new (id 4).
+        try driver.feed_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}");
+        try testing.expectEqual(@as(usize, 4), fake_child.written.items.len);
+        try testing.expect(
+            std.mem.indexOf(u8, fake_child.written.items[3], "\"method\":\"session/new\"") != null,
+        );
+
+        try driver.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"sessionId\":\"sess-ok\"," ++
+                "\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"gemini-4-neon\"," ++
+                "\"options\":[{\"value\":\"gemini-4-neon\",\"name\":\"Neon\"}]}]}}",
+        );
+        // Held prompt was sent as id 5.
+        try testing.expectEqual(@as(usize, 5), fake_child.written.items.len);
+        try testing.expect(
+            std.mem.indexOf(u8, fake_child.written.items[4], "\"method\":\"session/prompt\"") !=
+                null,
+        );
+
+        // Advancing past AUTH_WAIT_MS after ready must not fail the turn.
+        fake_clock.advance_ns((backend.wire_acp.AUTH_WAIT_MS + 1_000) * std.time.ns_per_ms);
+        try driver.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+                "\"sessionId\":\"sess-ok\",\"update\":{" ++
+                "\"sessionUpdate\":\"agent_message_chunk\"," ++
+                "\"content\":{\"type\":\"text\",\"text\":\"signed in\"}}}}",
+        );
+        try driver.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"stopReason\":\"end_turn\"}}",
+        );
+
+        var saw_text = false;
+        var saw_done = false;
+        while (driver.agent().next()) |ev| {
+            switch (ev) {
+                .delta => |d| if (std.mem.eql(u8, d, "signed in")) {
+                    saw_text = true;
+                },
+                .done => saw_done = true,
+                .failure => return error.UnexpectedFailure,
+                .pending => break,
+                else => {},
+            }
+        }
+        try testing.expect(saw_text);
+        try testing.expect(saw_done);
+        try testing.expect(driver.agent().next() == null);
+    }
+
+    // Part 2: no authMethods -> immediate no-link failure keeps the exact existing text.
+    {
+        var fake_child = FakeChild.init(gpa);
+        defer fake_child.deinit();
+
+        var driver = BackendDriver.init(gpa, io, fake_clock.clock(), .{
+            .product = .antigravity,
+            .cwd = "/tmp",
+            .test_child_ops = fake_child.ops(),
+        });
+        defer driver.deinit();
+
+        try driver.open();
+        try driver.agent().prompt(.{ .text = "hello" });
+        try driver.feed_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}");
+        try driver.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":2," ++
+                "\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}",
+        );
+
+        const fail_ev = driver.agent().next() orelse return error.ExpectedFailure;
+        switch (fail_ev) {
+            .failure => |f| try testing.expectEqualStrings(
+                "Antigravity: run `agy` once and sign in with Google",
+                f.text,
+            ),
+            else => return error.ExpectedFailure,
+        }
+        try testing.expect(driver.agent().next() == null);
+    }
+
+    // Part 3: authenticate refusal after notice fails with the unchanged hint text.
+    {
+        var fake_child = FakeChild.init(gpa);
+        defer fake_child.deinit();
+
+        var driver = BackendDriver.init(gpa, io, fake_clock.clock(), .{
+            .product = .antigravity,
+            .cwd = "/tmp",
+            .test_child_ops = fake_child.ops(),
+        });
+        defer driver.deinit();
+
+        try driver.open();
+        try driver.agent().prompt(.{ .text = "hello" });
+        try driver.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1," ++
+                "\"authMethods\":[{\"id\":\"oauth-personal\"}]}}",
+        );
+        try driver.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":2," ++
+                "\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}",
+        );
+        try driver.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":3," ++
+                "\"error\":{\"code\":-32603,\"message\":\"cancelled\"}}",
+        );
+
+        const fail_ev = driver.agent().next() orelse return error.ExpectedFailure;
+        switch (fail_ev) {
+            .failure => |f| try testing.expectEqualStrings(
+                "Antigravity: run `agy` once and sign in with Google",
+                f.text,
+            ),
+            else => return error.ExpectedFailure,
+        }
+        try testing.expect(driver.agent().next() == null);
+    }
+}
