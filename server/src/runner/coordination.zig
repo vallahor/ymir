@@ -5003,7 +5003,7 @@ test "runner coordination: a net run starts under the caller, shows status and c
 test "runner coordination: wait on a net run gives its end, a timeout or no run" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
-    const text = try coordination_script_text(testing.allocator, memory.allocator(), NET_INBOX_TEXT ++
+    const script = NET_INBOX_TEXT ++
         \\local r = start{net = net, tokens = {job = {"first"}}}
         \\local first = wait{ids = {r.run}, seconds = 0}[r.run]
         \\worker{id = r.run, cancel = true}
@@ -5013,7 +5013,8 @@ test "runner coordination: wait on a net run gives its end, a timeout or no run"
         \\  select(2, pcall(wait, {ids = {"net_nr_none"}}))}
         \\local text = table.concat(out, "\n--\n")
         \\return (text:gsub(r.run:sub(5), "RUN"):gsub("digest=%x+", "digest=D"))
-    );
+    ;
+    const text = try coordination_script_text(testing.allocator, memory.allocator(), script);
     try testing.expectEqualStrings(
         "net_RUN\n--\ntimeout\n--\ntimeout\n--\nrunning\n--\n" ++
             "net RUN (inbox) state=running digest=D places={job=1, done=0} open=0" ++
