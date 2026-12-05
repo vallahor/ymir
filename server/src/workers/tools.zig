@@ -1395,12 +1395,27 @@ fn start_with_options(
     const route = coordinator.workers_thinking.load(.acquire);
     const thinking = explicit orelse if (route == .unset) null else @as(Thinking, @fromBackingInt(@backingInt(route)));
     const inherited = if (coordinator.skills) |skills| try skills.inherited(arena) else "";
+    const step_plan = if (args.step != 0) coordinator.caller.plan else 0;
+    const task = if (args.of.len != 0) reviewed: {
+        const target = try db_module.run_get(coordinator.db, arena, args.of);
+        break :reviewed try coordinator.reviewer_task(
+            arena,
+            args.task,
+            if (target) |of| of.plan else 0,
+            if (target) |of| of.step else 0,
+            step_plan,
+            args.step,
+        );
+    } else if (args.step != 0)
+        try coordinator.step_task(arena, args.task, id, step_plan, args.step)
+    else
+        args.task;
     const run: Run = .{
         .id = id,
         .parent = coordinator.caller.id,
         .name = name,
         .cwd = coordinator.caller.cwd,
-        .task = args.task,
+        .task = task,
         .lessons = args.lessons,
         .scout_seed = scout.text,
         .model = try coordinator.control.start_model(arena, args.model),
@@ -1421,7 +1436,7 @@ fn start_with_options(
         .agent = if (args.of.len != 0) .reviewer else .worker,
         .role = declared.role,
         .specialty = declared.specialty,
-        .plan = if (args.step != 0) coordinator.caller.plan else 0,
+        .plan = step_plan,
         .step = args.step,
         .created_ms = coordinator.clock.wall_ms(),
     };
@@ -1438,6 +1453,88 @@ fn start_with_options(
         );
     }
     return started_result(arena, id, run.agent, run.worktree, run.cwd, args);
+}
+
+/// The task of a worker started for step `n` of plan `plan_id`: its own task, the done contract,
+/// the outline of its step with the linked steps, and the step's criteria and notes. The task
+/// as given when there is no such plan or step.
+fn step_task(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    task: []const u8,
+    id: []const u8,
+    plan_id: i64,
+    n: u32,
+) CallError![]const u8 {
+    const current = (try planner.load(coordinator.planner_db, arena, plan_id)) orelse return task;
+    if (n < 1 or n > current.steps.len) return task;
+    // The start gives the step to this run: the outline shows it as the worker finds it.
+    const step = &current.steps[n - 1];
+    step.state = .active;
+    step.who = id;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const done_rule = if (step.criteria.len > 0)
+        " (its criteria: after another agent checked them)"
+    else
+        " when your work and its checks pass (no criteria: no other agent's check is needed)";
+    out.writer.print("{s}\n\nYou work on step {d} of plan P{d}. End your work with " ++
+        "done{{status, summary, checks}} in codemode (status=\"blocked\" with the reason when " ++
+        "you cannot go on); the plan's owner closes the step with close{{step={d}}}{s}. Your " ++
+        "final answer becomes the step's report: say what you did, the files and the gate " ++
+        "there. Ask the worker of a step yours uses with msg{{to=...}}; plan{{plan={d}}} shows " ++
+        "the plan.\n", .{ task, n, plan_id, n, done_rule, plan_id }) catch
+        return error.OutOfMemory;
+    planner.write_outline_of(&out.writer, current, n) catch return error.OutOfMemory;
+    out.writer.writeByte('\n') catch return error.OutOfMemory;
+    planner.write_step_delivery(&out.writer, step.*) catch return error.OutOfMemory;
+    return out.written();
+}
+
+/// The task of a reviewer: its own task, the criteria and notes of the step it reviews (the
+/// target's step while that plan is open, else the step it reviews for) and the review call
+/// with the step its verdict goes to (`for_plan`/`for_step` when the caller gave a step, else
+/// the target's). The task as given when the review has no plan step.
+fn reviewer_task(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    task: []const u8,
+    target_plan: i64,
+    target_step: u32,
+    for_plan: i64,
+    for_step: u32,
+) CallError![]const u8 {
+    const verdict_plan = if (for_step >= 1) for_plan else target_plan;
+    const verdict_step = if (for_step >= 1) for_step else target_step;
+    if (verdict_plan == 0 or verdict_step < 1) return task;
+    var shown_plan = target_plan;
+    const shown = shown: {
+        if (try planner.load(coordinator.planner_db, arena, target_plan)) |of| {
+            if (of.state == .open and target_step >= 1 and target_step <= of.steps.len)
+                break :shown of.steps[target_step - 1];
+        }
+        shown_plan = verdict_plan;
+        const current = (try planner.load(coordinator.planner_db, arena, verdict_plan)) orelse
+            return task;
+        if (verdict_step > current.steps.len) return task;
+        break :shown current.steps[verdict_step - 1];
+    };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    out.writer.print("{s}\n\nReview P{d} step {d}", .{ task, shown_plan, shown.n }) catch
+        return error.OutOfMemory;
+    if (shown_plan != verdict_plan or shown.n != verdict_step) {
+        out.writer.print(" for P{d} step {d}", .{ verdict_plan, verdict_step }) catch
+            return error.OutOfMemory;
+    }
+    out.writer.writeAll(":\n") catch return error.OutOfMemory;
+    planner.write_step_delivery(&out.writer, shown) catch return error.OutOfMemory;
+    out.writer.print("\nRecord your verdict in codemode: review{{plan={d},step={d}," ++
+        "verdict=\"approve\",text=\"all checks passed\"}} — or verdict=\"changes\" with what " ++
+        "failed. If the step has acceptance criteria, also write checks={{{{n,pass,note}}}} " ++
+        "with tools.plan{{action=\"step\",plan={d},step={d},checks=...}}. An approve does not " ++
+        "close the step: its owner closes it.", .{
+        verdict_plan, verdict_step, verdict_plan, verdict_step,
+    }) catch return error.OutOfMemory;
+    return out.written();
 }
 
 /// The result of a start of run `id`; a repeat of a request id gives it again from the row.

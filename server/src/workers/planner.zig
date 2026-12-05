@@ -65,6 +65,8 @@ pub const Step = struct {
     title: []const u8,
     state: StepState,
     who: []const u8,
+    /// What the step is for, as its plan gave it.
+    summary: []const u8,
     brief: []const u8,
     notes: []const u8,
     /// The skill names, one per line.
@@ -249,8 +251,8 @@ pub fn load(db: Db, arena: std.mem.Allocator, id: i64) Error!?Plan {
     var steps: std.ArrayList(Step) = .empty;
     {
         var statement = try db.prepare(
-            "SELECT n, title, state, who, brief, notes, skills FROM step WHERE plan = ?1 " ++
-                "ORDER BY n LIMIT ?2",
+            "SELECT n, title, state, who, brief, notes, skills, summary FROM step " ++
+                "WHERE plan = ?1 ORDER BY n LIMIT ?2",
         );
         defer statement.finalize();
         try statement.bind_int(1, id);
@@ -264,6 +266,7 @@ pub fn load(db: Db, arena: std.mem.Allocator, id: i64) Error!?Plan {
                     statement.column_int(2),
                 ) orelse return error.Mismatch,
                 .who = try arena.dupe(u8, statement.column_text(3)),
+                .summary = try arena.dupe(u8, statement.column_text(7)),
                 .brief = try arena.dupe(u8, statement.column_text(4)),
                 .notes = try arena.dupe(u8, statement.column_text(5)),
                 .skills = try arena.dupe(u8, statement.column_text(6)),
@@ -530,6 +533,23 @@ pub fn clip_brief(arena: std.mem.Allocator, brief: []const u8) error{OutOfMemory
 
 /// The plan as a short outline, one line per step: what plan show and create give.
 pub fn write_outline(out: *std.Io.Writer, plan: Plan) std.Io.Writer.Error!void {
+    return write_outline_of(out, plan, 0);
+}
+
+/// True when step `a` needs or uses step `b`, or `b` needs or uses `a`.
+fn linked(plan: Plan, a: u32, b: u32) bool {
+    if (a < 1 or b < 1 or a > plan.steps.len or b > plan.steps.len) return false;
+    const first = plan.steps[a - 1];
+    const second = plan.steps[b - 1];
+    return std.mem.findScalar(u32, first.needs, b) != null or
+        std.mem.findScalar(u32, first.uses, b) != null or
+        std.mem.findScalar(u32, second.needs, a) != null or
+        std.mem.findScalar(u32, second.uses, a) != null;
+}
+
+/// The outline with the line of step `only` and of each step linked to it; `only` 0 gives every
+/// step. A step's worker reads its own part: the rest of the list stays behind plan show.
+pub fn write_outline_of(out: *std.Io.Writer, plan: Plan, only: u32) std.Io.Writer.Error!void {
     var done: u32 = 0;
     for (plan.steps) |step| done += @intFromBool(ended(step.state));
     try out.print("P{d} ", .{plan.id});
@@ -537,6 +557,7 @@ pub fn write_outline(out: *std.Io.Writer, plan: Plan) std.Io.Writer.Error!void {
     try out.print(" ({t}, {d}/{d} done)", .{ plan.state, done, plan.steps.len });
     if (plan.summary.len > 0) try out.print("\n  {s}", .{plan.summary});
     for (plan.steps) |step| {
+        if (only > 0 and step.n != only and !linked(plan, only, step.n)) continue;
         const mark: u8 = switch (step.state) {
             .todo => ' ',
             .active => '>',
@@ -570,6 +591,23 @@ pub fn write_outline(out: *std.Io.Writer, plan: Plan) std.Io.Writer.Error!void {
             try out.print(" · {d}/{d} criteria passed", .{ passed, step.criteria.len });
         }
     }
+}
+
+/// The step's summary, criteria with their state, and notes: what its worker and a reviewer of
+/// it get in their task.
+pub fn write_step_delivery(out: *std.Io.Writer, step: Step) std.Io.Writer.Error!void {
+    try out.print(
+        "Step {d}: {s}\nSummary: {s}\nAcceptance checks:\n",
+        .{ step.n, step.title, step.summary },
+    );
+    if (step.criteria.len == 0) try out.writeAll("No acceptance criteria.\n");
+    for (step.criteria, 1..) |criterion, k| {
+        const status = if (criterion.pass) |pass| (if (pass) "passed" else "failed") else "unchecked";
+        try out.print("{d}. {s} ({s}", .{ k, criterion.text, status });
+        if (criterion.note.len > 0) try out.print(": {s}", .{criterion.note});
+        try out.writeAll(")\n");
+    }
+    try out.print("Notes:\n{s}", .{if (step.notes.len > 0) step.notes else "No notes yet."});
 }
 
 /// "\nDecisions:\n" and one line per decision of plan `id`, oldest first; nothing with none.

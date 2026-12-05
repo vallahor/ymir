@@ -1455,6 +1455,69 @@ test "workers tools: plan, close and review keep the acceptance gate" {
         "open plan. me() shows your plan and step; plan{action=\"list\"} lists this " ++
         "project's plans.") != null);
 }
+test "workers tools: step packet gives a step worker the done contract, the outline and the criteria" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    _ = try rig.go("return tools.plan{action=\"create\", title=\"Ship\", steps={" ++
+        "{title=\"build\", summary=\"the binary\", accept={\"tests pass\"}}, " ++
+        "{title=\"docs\", needs={1}}, {title=\"other\"}}}");
+    const started = try rig.go("return start{task='Build it.', step=1, scout_skip='no files'}.text");
+    try testing.expect(!started.failed);
+    const run = rig.scheduler.actor.get(0);
+    const want = try std.fmt.allocPrint(testing.allocator, "Build it.\n\nYou work on step 1 of " ++
+        "plan P1. End your work with done{{status, summary, checks}} in codemode " ++
+        "(status=\"blocked\" with the reason when you cannot go on); the plan's owner closes " ++
+        "the step with close{{step=1}} (its criteria: after another agent checked them). Your " ++
+        "final answer becomes the step's report: say what you did, the files and the gate " ++
+        "there. Ask the worker of a step yours uses with msg{{to=...}}; plan{{plan=1}} shows " ++
+        "the plan.\n" ++
+        // Step 3 has no link to step 1: it stays behind plan show.
+        "P1 \"Ship\" (open, 0/3 done)\n  [>] 1 build · {s} · 0/1 criteria passed\n" ++
+        "  [ ] 2 docs · needs 1\n" ++
+        "Step 1: build\nSummary: the binary\nAcceptance checks:\n1. tests pass (unchecked)\n" ++
+        "Notes:\nNo notes yet.", .{run.id});
+    defer testing.allocator.free(want);
+    try testing.expectEqualStrings(want, run.task);
+}
+
+test "workers tools: step packet of a step with no criteria names the owner's close rule" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    _ = try rig.go("return tools.plan{action=\"create\", title=\"Ship\", " ++
+        "steps={{title=\"build\"}}}");
+    const started = try rig.go("return start{task='Build it.', step=1, scout_skip='no files'}.text");
+    try testing.expect(!started.failed);
+    const task = rig.scheduler.actor.get(0).task;
+    try testing.expect(std.mem.find(u8, task, "the plan's owner closes the step with " ++
+        "close{step=1} when your work and its checks pass (no criteria: no other agent's " ++
+        "check is needed). Your final answer") != null);
+    try testing.expect(std.mem.endsWith(u8, task, "Step 1: build\nSummary: \n" ++
+        "Acceptance checks:\nNo acceptance criteria.\nNotes:\nNo notes yet."));
+}
+
+test "workers tools: reviewer packet gives the step's criteria and the review call" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    _ = try rig.go("return tools.plan{action=\"create\", title=\"Ship\", steps={" ++
+        "{title=\"build\", summary=\"the binary\", accept={\"tests pass\"}}}}");
+    const started = try rig.go("return start{task='Build it.', step=1, scout_skip='no files'}.text");
+    try testing.expect(!started.failed);
+    const code = try std.fmt.allocPrint(testing.allocator, "return start{{task='Review it.', " ++
+        "of='{s}', name='rev', scout_skip='no files'}}.text", .{rig.scheduler.actor.get(0).id});
+    defer testing.allocator.free(code);
+    const reviewer = try rig.go(code);
+    try testing.expect(!reviewer.failed);
+    try testing.expectEqualStrings("Review it.\n\nReview P1 step 1:\nStep 1: build\n" ++
+        "Summary: the binary\nAcceptance checks:\n1. tests pass (unchecked)\nNotes:\n" ++
+        "No notes yet.\nRecord your verdict in codemode: review{plan=1,step=1," ++
+        "verdict=\"approve\",text=\"all checks passed\"} — or verdict=\"changes\" with what " ++
+        "failed. If the step has acceptance criteria, also write checks={{n,pass,note}} with " ++
+        "tools.plan{action=\"step\",plan=1,step=1,checks=...}. An approve does not close the " ++
+        "step: its owner closes it.", rig.scheduler.actor.get(1).task);
+}
 
 test "workers tools: plan payload refusals come before the planner" {
     var rig: Rig = undefined;
