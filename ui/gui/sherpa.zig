@@ -55,7 +55,7 @@ pub fn decode(
     const arena = memory.allocator();
     const parts = [_][]const u8{ home, ".ymir", "lib", "sherpa-onnx-2.0.1" };
     const library_dir = try std.fs.path.join(arena, &parts);
-    const dll = if (builtin.os.tag == .windows) blk: {
+    const dll: ?*c.SDL_SharedObject = if (builtin.os.tag == .windows) blk: {
         const runtime = try std.fs.path.joinZ(arena, &.{ library_dir, "onnxruntime.dll" });
         break :blk c.SDL_LoadObject(runtime) orelse return error.MissingEngine;
     } else null;
