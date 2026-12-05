@@ -19,9 +19,22 @@ const ymir_client = @import("ymir_client");
 const CodeSpan = ymir_client.timeline.CodeSpan;
 const HighlightSpan = ymir_client.wire.HighlightSpan;
 const TREE_ROW_HEIGHT: f32 = 26;
+const MenuAction = enum { copy, reveal, add };
+const REVEAL = @import("builtin").os.tag == .macos;
+const MENU_ACTIONS: []const MenuAction =
+    if (REVEAL) &.{ .copy, .reveal, .add } else &.{ .copy, .add };
+const MENU_ITEMS: []const ymui.Menu.Item = if (REVEAL) &.{
+    .{ .label = "Copy relative path", .tag = "file_copy" },
+    .{ .label = "Reveal in Finder", .tag = "file_reveal" },
+    .{ .label = "Add to prompt", .tag = "file_add_to_prompt" },
+} else &.{
+    .{ .label = "Copy relative path", .tag = "file_copy" },
+    .{ .label = "Add to prompt", .tag = "file_add_to_prompt" },
+};
 
 result: Result = .loading,
 menu: ?Path = null,
+/// The row of `menu` in the last frame: the anchor of the menu.
 menu_id: ymui.Id = .none,
 mention: ?Path = null,
 reveal: ?Path = null,
@@ -170,28 +183,26 @@ pub fn copy_selection(files: *const Files, ctx: *ymui.Context) Error!void {
     try selection.copy_lines(files.source.items, files.lines.items, ctx);
 }
 
-pub fn dismiss_menu(files: *Files, ctx: *ymui.Context) void {
-    if (files.menu == null) return;
-    for (ctx.frame_events()) |*event| {
-        if (event.handled) continue;
-        switch (event.data) {
-            .key => |key| {
-                if (key.action != .press or key.code != .escape) continue;
-                if (!key.mods.is_none()) continue;
-                ctx.handle(event, @src());
-            },
-            .mouse => |mouse| {
-                if (mouse.action != .press) continue;
-                if (ctx.box_of(files.menu_id)) |box| {
-                    if (box.contains(mouse.position)) continue;
-                }
-            },
-            else => continue,
-        }
-        files.menu = null;
-        ctx.refresh(@src());
-        return;
+/// The menu of the row that a right press opened, anchored below that row. It runs before the
+/// rows take their input, so that a press outside the menu closes it first. A row that the
+/// last frame did not draw closes its menu.
+pub fn draw_menu(files: *Files, ctx: *ymui.Context) Error!void {
+    const anchor = files.menu_id;
+    files.menu_id = .none;
+    if (anchor == .none) files.menu = null;
+    const index = files.menu;
+    var shown = index != null;
+    const result = try ymui.Menu.new().tag("files_menu")
+        .show(ctx, @src(), anchor, &shown, MENU_ITEMS);
+    if (!shown) files.menu = null;
+    const picked = result.picked orelse return;
+    const path_index = index orelse return;
+    switch (MENU_ACTIONS[picked]) {
+        .copy => try ctx.copy(files.path(path_index)),
+        .reveal => files.reveal = path_index,
+        .add => files.mention = path_index,
     }
+    ctx.refresh(@src());
 }
 
 pub fn take_mention(files: *Files) ?[]const u8 {
@@ -665,7 +676,7 @@ fn draw_path(
         files.path_pointer(ctx, target, index, options.composer)
     else
         false;
-    if (files.menu == index) try files.draw_menu(ctx, index);
+    if (files.menu == index) files.menu_id = row;
     return clicked or hit.fired();
 }
 
@@ -690,6 +701,7 @@ fn path_pointer(
                 .right => {
                     if (mouse.action != .press or ctx.capture != .none) continue;
                     files.menu = index;
+                    ctx.refresh(@src());
                 },
                 .left => switch (mouse.action) {
                     .press => {
@@ -728,35 +740,6 @@ fn path_pointer(
 fn moved(drag: Drag, ctx: *const ymui.Context, point: ymui.event.Point) bool {
     const distance = @max(@abs(point.x - drag.origin.x), @abs(point.y - drag.origin.y));
     return distance > ctx.metrics.line / 5;
-}
-
-fn draw_menu(files: *Files, ctx: *ymui.Context, index: Path) Error!void {
-    files.menu_id = try ymui.Overlay.new()
-        .placement(.below)
-        .trap(true)
-        .card(.{
-            .direction = .column,
-            .padding = .menu_hover_inset,
-            .gap = .menu_row_gap,
-            .fill = .surface,
-            .border = .thin,
-            .radius = .round,
-        })
-        .begin(ctx, @src());
-    defer ymui.Overlay.end(ctx);
-    const copy = try ymui.list_item(ctx, @src(), "Copy relative path", .{ .tag = "file_copy" });
-    const reveal = if (@import("builtin").os.tag == .macos)
-        try ymui.list_item(ctx, @src(), "Reveal in Finder", .{ .tag = "file_reveal" })
-    else
-        false;
-    const add = try ymui.list_item(ctx, @src(), "Add to prompt", .{ .tag = "file_add_to_prompt" });
-    if (copy) try ctx.copy(files.path(index));
-    if (reveal) files.reveal = index;
-    if (add) files.mention = index;
-    if (copy or reveal or add) {
-        files.menu = null;
-        ctx.refresh(@src());
-    }
 }
 
 fn draw_preview(
@@ -1262,5 +1245,51 @@ test "files view: empty and loading states show action or spinner, never both" {
         try t.click_tag(ctx, "files_clear_filter");
         _ = try t.settle(ctx, &screen);
         try testing.expectEqual(0, files.filter.len);
+    }
+}
+
+test "files view menu: Escape and a click outside close it" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 480, .height = 480 }, 1));
+    defer t.deinit();
+
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    files.receive(&.{ "main.zig", "other.zig" });
+
+    const Screen = struct {
+        files: *Files,
+        pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+            try self.files.draw_menu(c);
+            try self.files.draw(gpa, c, 480, .{
+                .font = 0,
+                .focused = true,
+                .composer = .none,
+            });
+        }
+    };
+    var screen: Screen = .{ .files = &files };
+    _ = try t.settle(ctx, &screen);
+
+    for ([_]bool{ false, true }) |outside| {
+        const row = try ymui.testing.Testing.center_of(ctx, "files_path");
+        try t.push(.{ .mouse = .{ .button = .right, .action = .press, .position = row } });
+        _ = try t.settle(ctx, &screen);
+        try testing.expect(files.menu != null);
+        try testing.expect(ctx.find_tag("files_menu") != null);
+
+        if (outside) {
+            const card = ctx.box_of(ctx.find_tag("files_menu").?).?;
+            const point: ymui.event.Point = .{ .x = card.x + card.width + 40, .y = card.y };
+            try t.click(point);
+        } else {
+            try t.press_key(.escape, .{});
+        }
+        _ = try t.settle(ctx, &screen);
+        try testing.expect(files.menu == null);
+        try testing.expect(ctx.find_tag("files_menu") == null);
     }
 }

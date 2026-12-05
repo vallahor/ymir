@@ -3240,7 +3240,7 @@ pub const App = struct {
             app.show_terminal(ctx, .new);
         }
         app.take_launcher_request(ctx);
-        app.files.dismiss_menu(ctx);
+        try app.files.draw_menu(ctx);
         if (frame_metrics.unit == .pixel) try app.sweep_workers(ctx);
         app.follow_worker_run(ctx);
         const worker_view = app.active_worker_tab() != null;
@@ -5697,6 +5697,7 @@ pub const App = struct {
                     (popup == .card and !app.card.armed and !app.card.ask.active() and
                         card_row != null and
                         app.timeline.row(card_row.?).detail.request.kind == .confirm)),
+            .menu_holds_focus = app.context_menu_open(),
             .timeline = &app.timeline,
             .height = center.prompt_height,
             .visible_lines = center.visible_lines,
@@ -5907,6 +5908,14 @@ pub const App = struct {
     fn menu_shown(app: *const App) bool {
         if (app.focus != .composer or app.current() == null) return false;
         return app.menu.visible(&app.palette, &app.status);
+    }
+
+    /// A right-click menu of the sidebar, the timeline, the files pane or a worker tab is open:
+    /// it holds the key focus, so the composer does not take it back each frame.
+    fn context_menu_open(app: *const App) bool {
+        return app.side.ctx_menu.open or app.side.target_menu.open or app.view.ctx_menu.open or
+            app.worker_view.ctx_menu.open or app.files.menu != null or
+            app.diff.launcher == .worker;
     }
 
     /// The `/` menu's keys, before the composer's.
