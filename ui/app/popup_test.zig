@@ -2518,6 +2518,82 @@ test "usage chip: the window's label, bar and percent; nothing without windows" 
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"97%\"") != null);
 }
 
+test "usage chip: refused once then ok, 429 hold, and slow read keep windows visible" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    const usage = &screen.app.status.usage;
+    const Clock = @import("ProviderUsage.zig").Clock;
+    var clock: Clock = .{ .elapsed_ms = 0, .unix_ms = 1_795_435_213_000 };
+    var request: ymir_client.provider_usage.Request = .{};
+
+    const refused =
+        \\{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"no such session",
+        \\"data":{"kind":"not_found"}}}
+    ;
+    const first_ok =
+        \\{"jsonrpc":"2.0","id":3,"result":{"value":{"version":1,"state":"fresh",
+        \\"provider":"claude-subscription","updated_at_ms":1795435200000,"windows":[
+        \\{"kind":"quota","label":"5h","used_fraction":0.25},
+        \\{"kind":"quota","label":"wk","used_fraction":0.60}]}}}
+    ;
+    const hold_429 =
+        \\{"jsonrpc":"2.0","id":4,"result":{"value":{"version":1,"state":"stale",
+        \\"provider":"claude-subscription","updated_at_ms":1795435200000,"retry_in_ms":60000,
+        \\"windows":[{"kind":"quota","label":"5h","used_fraction":0.25},
+        \\{"kind":"quota","label":"wk","used_fraction":0.60}]}}}
+    ;
+    const slow_ok =
+        \\{"jsonrpc":"2.0","id":5,"result":{"value":{"version":1,"state":"fresh",
+        \\"provider":"claude-subscription","updated_at_ms":1795435300000,"windows":[
+        \\{"kind":"quota","label":"5h","used_fraction":0.30},
+        \\{"kind":"quota","label":"wk","used_fraction":0.65}]}}}
+    ;
+
+    usage.connected(true);
+    try testing.expect(usage.advance(&request, clock, true).start);
+    request.begin(2);
+    usage.sent(clock);
+    clock.elapsed_ms = 100;
+    try testing.expect(request.receive(2, screen.arena.allocator(), refused));
+    _ = usage.advance(&request, clock, true);
+    try testing.expect(usage.enabled);
+
+    clock.elapsed_ms = 1_100;
+    try testing.expect(usage.advance(&request, clock, true).start);
+    request.begin(3);
+    usage.sent(clock);
+    try testing.expect(request.receive(3, screen.arena.allocator(), first_ok));
+    _ = usage.advance(&request, clock, true);
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"5h\"") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"25%\"") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"wk\"") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"60%\"") != null);
+
+    clock.elapsed_ms += 30_000;
+    try testing.expect(usage.advance(&request, clock, true).start);
+    request.begin(4);
+    usage.sent(clock);
+    try testing.expect(request.receive(4, screen.arena.allocator(), hold_429));
+    _ = usage.advance(&request, clock, true);
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"25%\"") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"60%\"") != null);
+
+    clock.elapsed_ms += 60_000;
+    try testing.expect(usage.advance(&request, clock, true).start);
+    request.begin(5);
+    usage.sent(clock);
+    clock.elapsed_ms += 4_500;
+    try testing.expect(!usage.advance(&request, clock, true).start);
+    try testing.expect(request.receive(5, screen.arena.allocator(), slow_ok));
+    _ = usage.advance(&request, clock, true);
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"30%\"") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"65%\"") != null);
+}
+
 // reference: src/gui/app_usage.odin:413-516 (draw_usage_popup: 280 px wide, 6 px above the
 // chip, its x clamped into the status row; head "%s usage" and "updated %s ago"; per window its
 // name, "%.0f%% used", the bar, the pace and "resets in %s"); strings: src/i18n/i18n.odin:1220,
