@@ -7,6 +7,7 @@ const posix = std.posix;
 const c = std.c;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const log = std.log.scoped(.pty);
 
 pub const supported = builtin.os.tag != .windows;
 const vt = if (supported) @import("ghostty-vt") else struct {};
@@ -20,6 +21,11 @@ pub const SEND_BYTES_MAX: usize = 64 << 10;
 const WAIT_ROUNDS_MAX: u32 = 10_000_000;
 /// The longest poll of one round: a screen check follows each.
 const POLL_MS_MAX: u32 = 50;
+/// The most time `kill` waits to reap a killed child, and the step between polls.
+const KILL_WAIT_MS: u32 = 5_000;
+const KILL_POLL_MS: u32 = 5;
+/// The most time `send` waits while the terminal's input queue is full.
+const SEND_TIMEOUT_MS: u32 = 5_000;
 /// The bytes of one read, and the reads of one pump; more output waits for the next pump.
 const READ_BYTES_MAX = 16 << 10;
 const READS_MAX = 64;
@@ -56,6 +62,8 @@ pub const Wait = enum { done, timeout, ended };
 
 /// Whether a wait wants the text on the screen or gone from it.
 pub const Presence = enum { shown, gone };
+
+const ReapResult = enum { reaped, timeout };
 
 pub const Process = if (supported) PosixProcess else struct {};
 
@@ -108,7 +116,12 @@ const PosixProcess = struct {
         @memcpy(p.path_buffer[0..name.len], name);
         p.path_buffer[name.len] = 0;
         p.path_len = @intCast(name.len);
-        const slave = c.open(p.path(), .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true });
+        const slave = c.open(p.path(), .{
+            .ACCMODE = .RDWR,
+            .NOCTTY = true,
+            .CLOEXEC = true,
+            .NONBLOCK = true,
+        });
         if (slave < 0) return error.NoPseudoTerminal;
         errdefer _ = c.close(slave);
         const window: posix.winsize = .{
@@ -150,27 +163,43 @@ const PosixProcess = struct {
         return p.path_buffer[0..p.path_len :0];
     }
 
+    fn close_fds(p: *PosixProcess) void {
+        if (p.master >= 0) {
+            _ = c.close(p.master);
+            p.master = -1;
+        }
+        if (p.slave >= 0) {
+            _ = c.close(p.slave);
+            p.slave = -1;
+        }
+    }
+
     /// Kills the program's group if it still runs, reaps it, and frees the terminal.
     pub fn deinit(p: *PosixProcess, gpa: Allocator) void {
         p.kill();
+        p.close_fds();
         p.stream.deinit();
         p.terminal.deinit(gpa);
-        _ = c.close(p.master);
-        _ = c.close(p.slave);
         p.* = undefined;
     }
 
-    /// Kills the program with its process group (its session) and waits for its end.
+    /// Kills the program with its process group (its session), closes the terminal descriptors
+    /// so an exiting child cannot stall in tty drain, and waits up to `KILL_WAIT_MS` to reap it.
     pub fn kill(p: *PosixProcess) void {
         if (p.end != null) return;
         _ = c.kill(-p.pid, .KILL);
         _ = c.kill(p.pid, .KILL);
-        var status: c_int = 0;
-        // A killed child ends; an interrupted wait is tried again a bounded number of times.
-        for (0..1000) |_| {
-            const rc = c.waitpid(p.pid, &status, 0);
-            if (rc == p.pid) break;
-            if (posix.errno(rc) != .INTR) break;
+        // Close the PTY before waiting: on macOS a killed session leader with unread output
+        // blocks in kernel exit1()/ttywait until the master closes or drains.
+        p.close_fds();
+        // Signal the group again in case setsid() ran between the first kills and close_fds().
+        // The child is still unreaped, so its pid cannot be reused yet.
+        _ = c.kill(-p.pid, .KILL);
+        if (wait_reap(p.pid, KILL_WAIT_MS) == .timeout) {
+            log.warn(
+                "pty child pid={d} did not exit within {d}ms after SIGKILL",
+                .{ p.pid, KILL_WAIT_MS },
+            );
         }
         p.end = .{ .signaled = @intCast(@backingInt(posix.SIG.KILL)) };
     }
@@ -183,9 +212,14 @@ const PosixProcess = struct {
 
     pub fn poll_output(p: *PosixProcess, wait_ms: u32) bool {
         const ended = p.end != null;
+        if (p.master < 0) {
+            p.reap();
+            return ended != (p.end != null);
+        }
         var changed = false;
+        const clamped: u32 = @min(wait_ms, POLL_MS_MAX);
         var poll_fd = [1]c.pollfd{.{ .fd = p.master, .events = c.POLL.IN, .revents = 0 }};
-        _ = c.poll(&poll_fd, 1, @intCast(@min(wait_ms, POLL_MS_MAX)));
+        const ready = c.poll(&poll_fd, 1, @intCast(clamped));
         var chunk: [READ_BYTES_MAX]u8 = undefined;
         for (0..READS_MAX) |_| {
             const count = c.read(p.master, &chunk, chunk.len);
@@ -194,6 +228,10 @@ const PosixProcess = struct {
             p.feed(chunk[0..@intCast(count)]);
         }
         p.reap();
+        if (!changed and ready > 0 and clamped > 0 and p.end == null) {
+            sleep_ms(@min(clamped, KILL_POLL_MS));
+            p.reap();
+        }
         return changed or (ended != (p.end != null));
     }
 
@@ -205,6 +243,7 @@ const PosixProcess = struct {
         p.terminal.resize(gpa, .{ .cols = columns, .rows = rows }) catch {
             return error.TerminalModel;
         };
+        if (p.slave < 0) return error.TerminalSize;
         const size: posix.winsize = .{ .row = rows, .col = columns, .xpixel = 0, .ypixel = 0 };
         if (c.ioctl(p.slave, @bitCast(SET_WINDOW_SIZE), &size) != 0) return error.TerminalSize;
     }
@@ -212,7 +251,7 @@ const PosixProcess = struct {
     /// Writes available bytes without waiting. The caller keeps the unwritten part.
     pub fn write_some(p: *PosixProcess, bytes: []const u8) error{SendFailed}!usize {
         assert(bytes.len <= SEND_BYTES_MAX);
-        if (p.end != null) return error.SendFailed;
+        if (p.end != null or p.master < 0) return error.SendFailed;
         const count = c.write(p.master, bytes.ptr, bytes.len);
         if (count >= 0) return @intCast(count);
         return switch (posix.errno(count)) {
@@ -280,17 +319,27 @@ const PosixProcess = struct {
     /// Writes `bytes` to the program as typed keys. The output is read while the terminal's
     /// buffer is full, so a program that writes while the keys come does not stall.
     pub fn send(p: *PosixProcess, bytes: []const u8) error{SendFailed}!void {
+        return p.send_within(bytes, SEND_TIMEOUT_MS);
+    }
+
+    fn send_within(p: *PosixProcess, bytes: []const u8, timeout_ms: u32) error{SendFailed}!void {
         assert(bytes.len <= SEND_BYTES_MAX);
+        const started = monotonic_ms();
         var sent: usize = 0;
         for (0..WAIT_ROUNDS_MAX) |_| {
             if (sent == bytes.len) return;
+            if (p.end != null or p.master < 0) return error.SendFailed;
             const count = c.write(p.master, bytes[sent..].ptr, bytes.len - sent);
             if (count > 0) {
                 sent += @intCast(count);
-            } else {
-                if (posix.errno(count) != .AGAIN) return error.SendFailed;
-                p.pump(5);
+                continue;
             }
+            const err = posix.errno(count);
+            if (err != .AGAIN and err != .INTR) return error.SendFailed;
+            const elapsed = monotonic_ms() -| started;
+            if (elapsed >= timeout_ms) return error.SendFailed;
+            const step: u32 = @intCast(@min(timeout_ms -| elapsed, KILL_POLL_MS));
+            p.pump(step);
         }
         return error.SendFailed;
     }
@@ -347,11 +396,18 @@ const PosixProcess = struct {
     pub fn leftover(p: *PosixProcess) ?[]const u8 {
         // macOS revokes the descriptors of a terminal when its session leader ends: a new
         // descriptor reads the termios.
-        const fd = c.open(p.path(), .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true });
+        const fd = c.open(p.path(), .{
+            .ACCMODE = .RDWR,
+            .NOCTTY = true,
+            .CLOEXEC = true,
+            .NONBLOCK = true,
+        });
         defer if (fd >= 0) {
             _ = c.close(fd);
         };
-        const after = posix.tcgetattr(if (fd >= 0) fd else p.slave) catch {
+        const target = if (fd >= 0) fd else p.slave;
+        if (target < 0) return "the termios cannot be read";
+        const after = posix.tcgetattr(target) catch {
             return "the termios cannot be read";
         };
         if (!std.meta.eql(p.before.iflag, after.iflag)) return "the termios input flags changed";
@@ -374,6 +430,40 @@ const PosixProcess = struct {
         return null;
     }
 };
+
+fn wait_reap(pid: posix.pid_t, timeout_ms: u32) ReapResult {
+    const started = monotonic_ms();
+    const rounds_max = @divTrunc(timeout_ms, KILL_POLL_MS) + 64;
+    for (0..rounds_max) |_| {
+        var status: c_int = 0;
+        const rc = c.waitpid(pid, &status, c.W.NOHANG);
+        if (rc == pid) return .reaped;
+        if (rc < 0 and posix.errno(rc) != .INTR) return .reaped;
+        const elapsed = monotonic_ms() -| started;
+        if (elapsed >= timeout_ms) return .timeout;
+        const left: u32 = @intCast(@min(timeout_ms -| elapsed, KILL_POLL_MS));
+        sleep_ms(left);
+    }
+    return .timeout;
+}
+
+fn monotonic_ms() u64 {
+    var ts: c.timespec = undefined;
+    if (c.clock_gettime(c.CLOCK.MONOTONIC, &ts) != 0) return 0;
+    if (ts.sec < 0 or ts.nsec < 0) return 0;
+    const sec: u64 = @intCast(ts.sec);
+    const nsec: u64 = @intCast(ts.nsec);
+    return sec * std.time.ms_per_s + @divTrunc(nsec, std.time.ns_per_ms);
+}
+
+fn sleep_ms(ms: u32) void {
+    if (ms == 0) return;
+    const req: c.timespec = .{
+        .sec = @intCast(@divTrunc(ms, std.time.ms_per_s)),
+        .nsec = @intCast((ms % std.time.ms_per_s) * std.time.ns_per_ms),
+    };
+    _ = c.nanosleep(&req, null);
+}
 
 fn elapsed_of(io: Io, started: Io.Timestamp) u32 {
     const ns = started.untilNow(io, .awake).toNanoseconds();
@@ -435,4 +525,137 @@ fn exec_in_child(
     _ = c.sigprocmask(c.SIG.SETMASK, &empty, null);
     _ = c.execve(argv[0].?, argv, envp);
     c._exit(EXIT_START_FAILED);
+}
+
+const testing = std.testing;
+
+fn drain_after_deadline(
+    fd: posix.fd_t,
+    done: *std.atomic.Value(bool),
+    hung: *std.atomic.Value(bool),
+    limit_ms: u32,
+) void {
+    const step_ms: u32 = 10;
+    const steps: u32 = @divTrunc(limit_ms, step_ms) + 1;
+    for (0..steps) |_| {
+        if (done.load(.acquire)) return;
+        sleep_ms(step_ms);
+    }
+    if (done.load(.acquire)) return;
+    hung.store(true, .release);
+    var buf: [4096]u8 = undefined;
+    for (0..500) |_| {
+        if (done.load(.acquire)) return;
+        const n = c.read(fd, &buf, buf.len);
+        if (n <= 0) sleep_ms(KILL_POLL_MS);
+    }
+}
+
+test "pty: deinit kills and reaps a child with unread output before the deadline" {
+    // skip: PTY tests require a POSIX OS.
+    if (!supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    for (0..8) |_| {
+        _ = arena.reset(.retain_capacity);
+        var process: Process = undefined;
+        try process.start(gpa, testing.io, arena.allocator(), .{
+            .argv = &.{ "/bin/sh", "-c", "yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" },
+            .env = &.{"PATH=/usr/bin:/bin"},
+            .columns = 80,
+            .rows = 24,
+        });
+        const master_fd = process.master;
+        const pid = process.pid;
+        try testing.io.sleep(.fromMilliseconds(40), .awake);
+
+        var done: std.atomic.Value(bool) = .init(false);
+        var hung: std.atomic.Value(bool) = .init(false);
+        const watchdog = try std.Thread.spawn(
+            .{},
+            drain_after_deadline,
+            .{ master_fd, &done, &hung, 1500 },
+        );
+        process.deinit(gpa);
+        done.store(true, .release);
+        watchdog.join();
+
+        try testing.expect(!hung.load(.acquire));
+        var status: c_int = 0;
+        const rc = c.waitpid(pid, &status, c.W.NOHANG);
+        try testing.expectEqual(posix.E.CHILD, posix.errno(rc));
+    }
+}
+
+test "pty: send fails within the deadline when a live child stalls on input" {
+    // skip: PTY tests require a POSIX OS.
+    if (!supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var process: Process = undefined;
+    try process.start(gpa, testing.io, arena.allocator(), .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 10" },
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .columns = 80,
+        .rows = 24,
+    });
+    defer process.deinit(gpa);
+
+    var payload: [SEND_BYTES_MAX]u8 = @splat('\n');
+    const slave_fd = process.slave;
+    var done: std.atomic.Value(bool) = .init(false);
+    var hung: std.atomic.Value(bool) = .init(false);
+    const watchdog = try std.Thread.spawn(
+        .{},
+        drain_after_deadline,
+        .{ slave_fd, &done, &hung, 1000 },
+    );
+    const result = process.send_within(&payload, 150);
+    done.store(true, .release);
+    watchdog.join();
+
+    try testing.expect(!hung.load(.acquire));
+    try testing.expectError(error.SendFailed, result);
+}
+
+test "pty: send fails at once after the child has exited" {
+    // skip: PTY tests require a POSIX OS.
+    if (!supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var process: Process = undefined;
+    try process.start(gpa, testing.io, arena.allocator(), .{
+        .argv = &.{ "/bin/sh", "-c", "exit 0" },
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .columns = 80,
+        .rows = 24,
+    });
+    defer process.deinit(gpa);
+    try testing.expect(process.wait_end(testing.io, 5_000) != null);
+    try testing.expectError(error.SendFailed, process.send("x"));
+}
+
+test "pty: wait_reap returns timeout on a live child and reaped after SIGKILL" {
+    // skip: PTY tests require a POSIX OS.
+    if (!supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var process: Process = undefined;
+    try process.start(gpa, testing.io, arena.allocator(), .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 10" },
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .columns = 80,
+        .rows = 24,
+    });
+    defer process.deinit(gpa);
+    try testing.expectEqual(ReapResult.timeout, wait_reap(process.pid, 50));
+    _ = c.kill(-process.pid, .KILL);
+    _ = c.kill(process.pid, .KILL);
+    process.close_fds();
+    try testing.expectEqual(ReapResult.reaped, wait_reap(process.pid, KILL_WAIT_MS));
+    process.end = .{ .signaled = @intCast(@backingInt(posix.SIG.KILL)) };
 }

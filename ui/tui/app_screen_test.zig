@@ -110,11 +110,9 @@ const Tui = struct {
     }
 
     /// Ends a program the test left running.
-    fn stop(tui: *Tui) void {
+    fn stop(tui: *Tui, pty: *Pty) void {
         if (tui.ended) return;
-        _ = c.kill(tui.pid, .KILL);
-        var status: c_int = 0;
-        _ = c.waitpid(tui.pid, &status, 0);
+        pty.kill_and_reap(tui.pid);
         tui.ended = true;
     }
 };
@@ -405,7 +403,7 @@ fn drive(columns: u16, rows: u16, exercise: Exercise, hangup: Hangup) !void {
     var stream = screen.terminal.vtStream();
     defer stream.deinit();
     var tui = try Tui.start(&pty, root, project, state_dir, hangup);
-    defer tui.stop();
+    defer tui.stop(&pty);
     try readable(listener.socket.handle);
     const peer = try listener.accept(io);
     defer peer.close(io);

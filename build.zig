@@ -301,6 +301,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(server_tests).step);
     const safe_root_tests = b.addTest(.{ .root_module = safe_root, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(safe_root_tests).step);
+    const pty_tests = b.addTest(.{ .root_module = pty, .filters = test_filters });
+    test_step.dependOn(&b.addRunArtifact(pty_tests).step);
 
     // The pattern step-limit case takes over four billion steps. Optimize this server
     // so the case can reach the limit before the timeout, with safety checks still on.

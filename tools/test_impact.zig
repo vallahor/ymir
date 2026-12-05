@@ -80,8 +80,8 @@ fn revision(b: *std.Build, ref: []const u8) []const u8 {
 fn binary_root(path: []const u8) Root {
     const exact = std.StaticStringMap(Root).initComptime(.{
         .{ "server/src/root.zig", .server }, .{ "server/tests/gui_state.zig", .gui },
-        .{ "shared/io_threaded.zig", .gui }, .{ "shared/safe_root.zig", .tools },
-        .{ "shared/Version.zig", .tools },
+        .{ "shared/io_threaded.zig", .gui }, .{ "shared/pty.zig", .server },
+        .{ "shared/safe_root.zig", .tools }, .{ "shared/Version.zig", .tools },
     });
     if (exact.get(path)) |root| return root;
     for ([_]struct { []const u8, Root }{
