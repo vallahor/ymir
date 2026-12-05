@@ -15,5 +15,5 @@ agent {"type":"tool_execution_start","toolCallId":"q1","toolName":"ask_user","ar
 agent {"type":"extension_ui_request","id":"d1","method":"select","options":[],"title":"ymir.ask_user {\"questions\":[{\"header\":\"One\",\"question\":\"First question?\",\"options\":[{\"label\":\"A\",\"description\":\"the first\"},{\"label\":\"B\"},{\"label\":\"C\"},{\"label\":\"D\"},{\"label\":\"E\"}]},{\"header\":\"Two\",\"question\":\"Second?\",\"options\":[{\"label\":\"X\"},{\"label\":\"Y\"}]}]}"}
 wait "First question?"
 wait 300
-expect-gap "Send now" "0/200k" 40
+expect-gap "Send now" "$0.00" 40
 quit

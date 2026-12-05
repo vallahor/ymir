@@ -1339,6 +1339,14 @@ pub const App = struct {
         return app.text(app.sessions.items[index].id);
     }
 
+    /// The first session id belonging to project group `project`, or null when that group is empty.
+    pub fn project_session_id(app: *const App, project: u8) ?[]const u8 {
+        for (app.sessions.items) |entry| {
+            if (entry.project == project) return app.text(entry.id);
+        }
+        return null;
+    }
+
     pub fn session_title(app: *const App, index: u32) []const u8 {
         return app.text(app.sessions.items[index].title);
     }

@@ -2,6 +2,8 @@
 # The real agents on the app folder's ymir-server (tools/headless_check.sh: YMIR_HEADLESS_REAL=1, model fake/m on
 # tools/fake_provider with the ARGS of the "# real" line; YMIR_HEADLESS_APP picks the app folder).
 # Prompt to completion: the turn runs on the server's runner and its answer is drawn.
+wait "=Start chat"
+click "=Start chat"
 wait "Send a prompt to start"
 type "reply with PONG"
 key enter

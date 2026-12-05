@@ -7,7 +7,6 @@ audit_usage_weekly_only: 2026-12-04 product-defect: audit: F3b (ui-audit-1204.md
 a11y_keys_commits: 2026-11-22 product-defect: right pane: no git branches view: does not draw "=main" (line 4)
 a11y_keys_menus: 2026-12-03 script-timing: workers fixture runs; fails at line 9: still drawn after 5000 ms
 a11y_keys_tips: 2026-11-22 product-defect: sidebar: the session … menu: does not draw "<Ellipsis>" (line 10)
-ask_queue_gap: 2026-11-22 product-defect: does not draw "queued while it works" (line 11)
 authorized_continuation: 2026-11-22 product-defect: the Working-for status: does not draw "Working for" (line 4)
 bash_progress: 2026-12-03 product-defect: the running bash row does not draw the tool_execution_status line: does not draw "=Checks 1/3 · agent" (line 10)
 bash_progress_nested: 2026-11-22 product-defect: does not draw "2 retained calls" (line 10)
