@@ -98,9 +98,31 @@ pub const Dialog = struct {
         return .{ .width = frame.width - 2 * gap, .height = frame.height - 2 * gap };
     }
 
+    /// `inset_size`, capped to `cap` when non-null.
+    pub fn inset_size_capped(
+        m: *const metrics.Metrics,
+        token: metrics.Space,
+        cap: ?metrics.Size,
+    ) metrics.Size {
+        var size = inset_size(m, token);
+        if (cap) |limit| {
+            size.width = @min(size.width, limit.width);
+            size.height = @min(size.height, limit.height);
+        }
+        return size;
+    }
+
     pub fn inset(dialog: Dialog, value: metrics.Space) Dialog {
         var next = dialog;
         next.options.inset = value;
+        return next;
+    }
+
+    /// Cap an inset modal to at most `value` in layout units.
+    pub fn max_size(dialog: Dialog, value: metrics.Size) Dialog {
+        assert(value.width > 0 and value.height > 0);
+        var next = dialog;
+        next.options.max_size = value;
         return next;
     }
 
@@ -236,6 +258,7 @@ const Options = struct {
     /// Null: 360 pixels at scale 1, or 36 cells. The width is capped to the frame.
     width: ?f32 = null,
     inset: ?metrics.Space = null,
+    max_size: ?metrics.Size = null,
     padding: metrics.Space = .md,
     /// Null saves the element that has focus when the dialog opens.
     opener: ?Id = null,
@@ -362,7 +385,7 @@ fn modal_begin(
         .clip_y = true,
     };
     if (options.inset) |token| {
-        const size = Dialog.inset_size(&ctx.metrics, token);
+        const size = Dialog.inset_size_capped(&ctx.metrics, token, options.max_size);
         card_options.width = .{ .fixed = size.width };
         card_options.height = .{ .fixed = size.height };
         card_options.clip_x = false;

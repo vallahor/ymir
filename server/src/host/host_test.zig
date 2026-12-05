@@ -80,8 +80,6 @@ const StubStarter = struct {
     /// The session of the last start; read after `starts` changes.
     session: [32]u8 = undefined,
     session_len: usize = 0,
-    /// The backend of the last start; read after `starts` changes.
-    backend: ?host.Backend = null,
     /// Whether the last start carried an invocation trust grant.
     granted: std.atomic.Value(bool) = .init(false),
 
@@ -120,7 +118,6 @@ const StubStarter = struct {
         const length = @min(request.session.len, self.session.len);
         @memcpy(self.session[0..length], request.session[0..length]);
         self.session_len = length;
-        self.backend = request.backend;
         self.granted.store(request.invocation_root != null, .release);
         self.runner_fd.store(pair[1], .release);
         _ = self.starts.fetchAdd(1, .acq_rel);
@@ -5110,8 +5107,7 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
     try testing.expectEqual(@as(u8, 0), code);
 }
 
-// no reference test: Zig host JSON-RPC session/create backend forwarding (claude-code ref: src/agent/claude_test.odin:13)
-test "host: session/create accepts antigravity and claude-code backends and passes --backend" {
+test "host: session/create always starts on ymir and ignores driver and backend" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -5131,6 +5127,11 @@ test "host: session/create accepts antigravity and claude-code backends and pass
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     const root = try paths.real_path(arena, io, base);
     const listen_dir = try paths.join(arena, .native, &.{ root, "l" });
+    const settings_path = try paths.join(arena, .native, &.{ root, "global_settings.json" });
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = settings_path,
+        .data = "{\"driver\":\"claude-code\"}",
+    });
     var resolved = try project.resolve(gpa, io, root, true);
     defer resolved.deinit(gpa);
 
@@ -5140,6 +5141,7 @@ test "host: session/create accepts antigravity and claude-code backends and pass
     var code: u8 = 99;
     const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
         .listen_dir = listen_dir,
+        .settings_file = settings_path,
         .projects = &.{.{ .id = &resolved.id, .root = root }},
         .starter = stub.starter(),
         .clock = system_clock.clock(),
@@ -5173,30 +5175,30 @@ test "host: session/create accepts antigravity and claude-code backends and pass
 
     const cases = [_]struct {
         req_id: u32,
-        name: []const u8,
-        expected: host.Backend,
+        params_extra: []const u8,
         start_count: u32,
     }{
-        .{ .req_id = 2, .name = "antigravity", .expected = .antigravity, .start_count = 1 },
-        .{ .req_id = 3, .name = "claude-code", .expected = .@"claude-code", .start_count = 2 },
+        .{ .req_id = 2, .params_extra = "", .start_count = 1 },
+        .{ .req_id = 3, .params_extra = ",\"backend\":\"antigravity\"", .start_count = 2 },
+        .{ .req_id = 4, .params_extra = ",\"backend\":\"claude-code\"", .start_count = 3 },
     };
 
-    var runner_fds: [cases.len]c.fd_t = .{ -1, -1 };
+    var runner_fds: [cases.len]c.fd_t = .{ -1, -1, -1 };
     defer for (runner_fds) |fd| {
         if (fd >= 0) host.fd_module.close(fd);
     };
 
     for (cases, 0..) |case, idx| {
         const params = try arena.print(
-            "{{\"project\":\"{s}\",\"backend\":\"{s}\"}}",
-            .{ &resolved.id, case.name },
+            "{{\"project\":\"{s}\"{s}}}",
+            .{ &resolved.id, case.params_extra },
         );
         const created = try send_request(&client, &line, case.req_id, "session/create", params);
-        const id_start = (std.mem.find(u8, created, id_key) orelse return error.NoSession) + id_key.len;
+        const id_start = (std.mem.find(u8, created, id_key) orelse return error.NoSession) +
+            id_key.len;
         const session = try arena.dupe(u8, created[id_start..][0..18]);
         try testing.expect(starts_reach(&stub, case.start_count));
         runner_fds[idx] = stub.runner_fd.load(.acquire);
-        try testing.expectEqual(@as(?host.Backend, case.expected), stub.backend);
 
         var refusal: store.Refusal = undefined;
         var db = try store.open(.project, db_path_z, .read_only, &refusal);
@@ -5205,22 +5207,7 @@ test "host: session/create accepts antigravity and claude-code backends and pass
         defer statement.finalize();
         try statement.bind_text(1, session);
         try testing.expect(try statement.step());
-        try testing.expectEqualStrings(case.name, statement.column_text(0));
-    }
-
-    // Negative cases: client cannot ask for fake or unknown backends.
-    for ([_][]const u8{ "fake", "bogus" }, 4..) |bad, req_id| {
-        const params = try arena.print(
-            "{{\"project\":\"{s}\",\"backend\":\"{s}\"}}",
-            .{ &resolved.id, bad },
-        );
-        const reply = try send_request(&client, &line, @intCast(req_id), "session/create", params);
-        try testing.expect(std.mem.find(u8, reply, "\"error\"") != null);
-        try testing.expect(std.mem.find(
-            u8,
-            reply,
-            "backend: ymir, claude-code or antigravity",
-        ) != null);
+        try testing.expectEqualStrings("ymir", statement.column_text(0));
     }
 
     host.request_stop();
@@ -5228,7 +5215,7 @@ test "host: session/create accepts antigravity and claude-code backends and pass
     joined = true;
     try testing.expectEqual(@as(u8, 0), code);
 
-    // Verify ProcessStarter passes --backend <name> for antigravity and claude-code, and omits it for ymir.
+    // ProcessStarter never passes --backend to a new session runner.
     const probe = try paths.join(arena, .native, &.{ root, "record_argv.sh" });
     const argv_file = try paths.join(arena, .native, &.{ root, "argv.txt" });
     try std.Io.Dir.cwd().writeFile(io, .{
@@ -5243,36 +5230,23 @@ test "host: session/create accepts antigravity and claude-code backends and pass
         .log_dir = "",
     };
     const starter_iface = process_starter.starter();
-
-    const argv_cases = [_]struct {
-        backend: ?host.Backend,
-        expect_flag: ?[]const u8,
-    }{
-        .{ .backend = .antigravity, .expect_flag = "--backend\nantigravity\n" },
-        .{ .backend = .@"claude-code", .expect_flag = "--backend\nclaude-code\n" },
-        .{ .backend = .ymir, .expect_flag = null },
+    std.Io.Dir.cwd().deleteFile(io, argv_file) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
     };
-    for (argv_cases) |argv_case| {
-        std.Io.Dir.cwd().deleteFile(io, argv_file) catch {};
-        const started = starter_iface.vtable.start(starter_iface.context, .{
-            .gpa = gpa,
-            .root = root,
-            .session = "s_probe",
-            .backend = argv_case.backend,
-            .cwd = "",
-        }) orelse return error.ProcessStartFailed;
-        host.fd_module.close(started.fd);
-        if (started.pid) |pid| {
-            var status_word: c_int = 0;
-            _ = c.waitpid(pid, &status_word, 0);
-        }
-        const recorded = try std.Io.Dir.cwd().readFileAlloc(io, argv_file, arena, .limited(4096));
-        if (argv_case.expect_flag) |needle| {
-            try testing.expect(std.mem.find(u8, recorded, needle) != null);
-        } else {
-            try testing.expect(std.mem.find(u8, recorded, "--backend") == null);
-        }
+    const started = starter_iface.vtable.start(starter_iface.context, .{
+        .gpa = gpa,
+        .root = root,
+        .session = "s_probe",
+        .cwd = "",
+    }) orelse return error.ProcessStartFailed;
+    host.fd_module.close(started.fd);
+    if (started.pid) |pid| {
+        var status_word: c_int = 0;
+        _ = c.waitpid(pid, &status_word, 0);
     }
+    const recorded = try std.Io.Dir.cwd().readFileAlloc(io, argv_file, arena, .limited(4096));
+    try testing.expect(std.mem.find(u8, recorded, "--backend") == null);
 }
 
 // no reference test: git grep -n 'runs' a0301b53d -- src/gui/app_workers.odin (the reference GUI

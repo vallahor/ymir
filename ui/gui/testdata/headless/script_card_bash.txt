@@ -1,0 +1,25 @@
+# A codemode script card of a two-line bash command: the server's display shows each statement
+# on its own line, both lines of the command and the closing brace; Copy keeps the script.
+include lib/start_turn.txt
+density 1
+size 1400 1200
+call start_turn "show the bash script"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"lua1","name":"codemode","arguments":{"code":"local r=tools.bash{command=[=[zig build check -Dgui\necho EXIT $?]=]};text(r)"}}],"timestamp":1761700001000}}
+agent {"type":"tool_execution_start","toolCallId":"lua1","toolName":"codemode","args":{"code":"local r=tools.bash{command=[=[zig build check -Dgui\necho EXIT $?]=]};text(r)"}}
+agent {"type":"tool_execution_update","toolCallId":"lua1","toolName":"codemode","x-ymir/lua_display":{"version":1,"source":"local r=tools.bash{command=[=[zig build check -Dgui\necho EXIT $?]=]};text(r)","text":"local r = tools.bash {\n  command = [=[zig build check -Dgui\necho EXIT $?]=]\n}\ntext(r)","map":[[8,0,1],[2,7,1],[11,8,1],[2,18,1],[3,19,0],[7,20,1],[2,26,1],[41,27,1],[10,67,1]],"colors":[[0,5,1],[8,9,18],[15,16,21],[16,20,5],[21,22,4],[25,32,16],[33,34,18],[35,75,8],[76,77,4],[78,82,5],[82,83,14],[84,85,14]]}}
+agent {"type":"tool_execution_end","toolCallId":"lua1","toolName":"codemode","result":{"content":[{"type":"text","text":"done"}]},"isError":false}
+call end_turn
+click "1 tool"
+click "local r" x=400
+wait "=text"
+expect "=tools"
+expect "=echo EXIT $?]=]"
+expect "=}"
+move "=text"
+click "<Copy>"
+expect-clip "=local r=tools.bash{command=[=[zig build check -Dgui\necho EXIT $?]=]};text(r)"
+shot build/headless-shots/script_card_bash_s1.png 260 0 900 600
+density 2
+wait "=text"
+shot build/headless-shots/script_card_bash_s2.png 520 0 1800 1200

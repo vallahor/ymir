@@ -222,6 +222,85 @@ pub fn table_cells(bytes: []const u8) TableCells {
     return cells;
 }
 
+/// The source of the table whose header line starts at `start`: from the header to the end of
+/// its last row, with the rule line. Empty when no table starts there.
+pub fn table_source(source: []const u8, start: u32) []const u8 {
+    assert(start <= source.len);
+    var lines: Lines = .init(source[start..], true);
+    const head = lines.next() orelse return "";
+    if (head.kind != .table_head) return "";
+    // The rule line goes with the header: the header ends after it.
+    var end = std.mem.trimEnd(u8, source[start..][0..lines.position], "\r\n").len;
+    while (lines.next()) |line| {
+        if (line.kind != .table_body) break;
+        end = line.start + line.len;
+    }
+    return source[start..][0..end];
+}
+
+/// The table of `source` (its header first) as CSV (RFC 4180): one record per row with CRLF
+/// between the records, the cells as drawn without their inline marks. A field with a comma,
+/// a quote, CR or LF is in quotes, with each quote doubled. The rule line is not a record.
+pub fn write_table_csv(source: []const u8, out: *std.Io.Writer) std.Io.Writer.Error!void {
+    var lines: Lines = .init(source, true);
+    var records: u32 = 0;
+    while (lines.next()) |line| {
+        if (line.kind != .table_head and line.kind != .table_body) break;
+        if (records > 0) try out.writeAll("\r\n");
+        records += 1;
+        const cells = table_cells(lines.bytes(line));
+        for (cells.values[0..cells.count], 0..) |cell, index| {
+            if (index > 0) try out.writeByte(',');
+            try write_csv_field(cell, out);
+        }
+    }
+}
+
+fn write_csv_field(cell: []const u8, out: *std.Io.Writer) std.Io.Writer.Error!void {
+    var quoted = false;
+    var scan: Inline = .init(cell);
+    while (scan.next()) |span| {
+        if (std.mem.findAny(u8, cell[span.start..][0..span.len], ",\"\r\n") != null) quoted = true;
+    }
+    if (quoted) try out.writeByte('"');
+    var parts: Inline = .init(cell);
+    while (parts.next()) |span| {
+        const text = cell[span.start..][0..span.len];
+        if (!quoted) {
+            try out.writeAll(text);
+            continue;
+        }
+        for (text) |byte| {
+            if (byte == '"') try out.writeByte('"');
+            try out.writeByte(byte);
+        }
+    }
+    if (quoted) try out.writeByte('"');
+}
+
+test "markdown: a table as CSV quotes a comma, doubles a quote and drops the inline marks" {
+    var buffer: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    try write_table_csv(
+        "| a | b, c |\n|---|---|\n| say \"hi\" | `x.zig` and **bold** |\nafter",
+        &out,
+    );
+    try std.testing.expectEqualStrings(
+        "a,\"b, c\"\r\n\"say \"\"hi\"\"\",x.zig and bold",
+        out.buffered(),
+    );
+}
+
+test "markdown: the table source runs from its header to its last row, with the rule" {
+    const text = "intro\n| a | b |\n|---|---|\n| c | d |\r\n| e | f |\nafter";
+    try std.testing.expectEqualStrings(
+        "| a | b |\n|---|---|\n| c | d |\r\n| e | f |",
+        table_source(text, 6),
+    );
+    try std.testing.expectEqualStrings("| a |\n|---|", table_source("| a |\n|---|\n", 0));
+    try std.testing.expectEqualStrings("", table_source(text, 0));
+}
+
 /// An absolute ASCII web URL. Refuse ambiguous authorities and characters that a browser
 /// would fix up. Never truncate a target to fit the platform request.
 pub const WebUrl = struct {

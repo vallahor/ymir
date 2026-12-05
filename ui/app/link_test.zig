@@ -949,6 +949,87 @@ test "worker tabs: the bar changes ends without changing content and Back restor
     try testing.expect(ctx.find_tag("prompt") != null);
 }
 
+test "worker bar: Back to main keeps padding, pane inset, and stays whole when narrow" {
+    const long_title = "Long worker title that overflows a narrow pane";
+    for ([_]f32{ 1, 2 }) |scale| {
+        const cases = [_]struct { width: f32, narrow: bool }{
+            .{ .width = 1400, .narrow = false },
+            .{ .width = 280 + 80 * scale, .narrow = true },
+        };
+        for (cases) |c| {
+            var app: App = .init(testing.allocator);
+            defer app.deinit();
+            try app.set_current("root");
+            try app.workers.update(.{
+                .session = "worker_1",
+                .name = long_title,
+                .state = "running",
+                .activity = "thinking",
+            });
+            app.open_worker(0);
+            const ctx = try Context.create(testing.allocator, .{});
+            defer ctx.destroy(testing.allocator);
+            var t: Testing = .init(
+                testing.allocator,
+                .pixels(.{ .width = c.width, .height = 900 }, scale),
+            );
+            defer t.deinit();
+            _ = try t.settle(ctx, &app);
+
+            const card = ctx.box_of(ctx.find_tag("center_card").?).?;
+            const back = ctx.box_of(ctx.find_tag("worker_bar_back").?).?;
+            const title = ctx.box_of(ctx.find_tag("worker_bar_title").?).?;
+            const planner = ctx.box_of(ctx.find_tag("worker_planner").?).?;
+
+            var label_box: ?ymui.metrics.Rect = null;
+            for (ctx.commands.items) |cmd| {
+                if (cmd.z != 0) continue;
+                switch (cmd.kind) {
+                    .text => |txt| {
+                        if (std.mem.eql(u8, ctx.event_text(txt.text), "Back to main")) {
+                            label_box = cmd.box;
+                        }
+                    },
+                    else => {},
+                }
+            }
+            const ink = label_box orelse return error.MissingBackLabel;
+            const pad = ctx.metrics.gap(.lg);
+            const pane_inset = ctx.metrics.gap(.toolbar_pad) + ctx.metrics.gap(.sm);
+
+            // Label ink keeps the kit button padding token on both sides.
+            try testing.expect(ink.x - back.x >= pad - 0.01);
+            try testing.expect((back.x + back.width) - (ink.x + ink.width) >= pad - 0.01);
+            try testing.expect(back.width >= ink.width + 2 * pad - 0.01);
+            // The whole button box stays inside the pane minus the inset.
+            try testing.expect(back.x + back.width <= card.x + card.width - pane_inset + 0.01);
+            if (c.narrow) {
+                // Narrow pane keeps the button whole and clips the title first.
+                try testing.expect(title.x >= planner.x + planner.width - 0.01);
+                try testing.expect(title.x + title.width <= back.x + 0.01);
+                try testing.expect(title.width < t.measure_text(.ui, long_title).width);
+                var clipped_title = false;
+                for (ctx.commands.items) |cmd| {
+                    if (cmd.z != 0) continue;
+                    switch (cmd.kind) {
+                        .text => |txt| {
+                            const bytes = ctx.event_text(txt.text);
+                            if (title.contains(cmd.box.center()) and
+                                std.mem.endsWith(u8, bytes, "…") and
+                                bytes.len < long_title.len)
+                            {
+                                clipped_title = true;
+                            }
+                        },
+                        else => {},
+                    }
+                }
+                try testing.expect(clipped_title);
+            }
+        }
+    }
+}
+
 // reference: src/gui/app_worker_activity_test.odin:224-265 (draw_worker_status_row: usage
 // left in the order ctx, tokens, cost with its hover; the phase centered; the model right with
 // its hover) and src/gui/app_center.odin:124-126 (the row where the composer would be).
@@ -2220,8 +2301,7 @@ test "link: end_session trash calls x-ymir/session/trash and undo calls untrash"
     try testing.expect(std.mem.find(u8, r5, "\"method\":\"project/sessions\"") != null);
 }
 
-// no reference test: Zig GUI link session/create sends backend for claude-code / antigravity
-test "link: session/create sends backend for antigravity driver" {
+test "link: session/create never sends backend for antigravity model or driver" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
@@ -2253,6 +2333,7 @@ test "link: session/create sends backend for antigravity driver" {
     var app: App = .init(gpa);
     defer app.deinit();
     app.status.set_setting(.{ .key = "driver", .value = .{ .string = "antigravity" } });
+    app.status.set_setting(.{ .key = "model", .value = .{ .string = "antigravity/default" } });
     app.intent = .create;
 
     try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
@@ -2261,7 +2342,7 @@ test "link: session/create sends backend for antigravity driver" {
     var reader = peer.reader(testing.io, &rbuf);
     const r1 = try reader.interface.takeDelimiterExclusive('\n');
     try testing.expect(std.mem.find(u8, r1, "\"method\":\"session/create\"") != null);
-    try testing.expect(std.mem.find(u8, r1, "\"backend\":\"antigravity\"") != null);
+    try testing.expect(std.mem.find(u8, r1, "\"backend\"") == null);
 }
 
 // no reference test: git grep -n -i retry a0301b53d -- src/gui (no failed-turn retry; user 12-02)

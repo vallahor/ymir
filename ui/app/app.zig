@@ -3057,7 +3057,8 @@ pub const App = struct {
             ctx.focus = .none;
         }
         const margin = settings_file.modal_inset(frame_metrics);
-        const settings_modal = ymui.components.Dialog.new().inset(margin).padding(.none)
+        const settings_modal = ymui.components.Dialog.new().inset(margin)
+            .max_size(frame_metrics.modal_max).padding(.none)
             .tag("settings_window").close_on_escape(false);
         const settings = try settings_modal.begin(ctx, @src(), &app.settings_window.shown);
         if (settings.card != null) {
@@ -3802,10 +3803,20 @@ pub const App = struct {
 
     fn draw_worker_bar(app: *App, ctx: *Context, tab: u32, width: f32) Error!void {
         const bar_id = try ctx.make_id(@src(), .none);
+        const outer_pad = ctx.metrics.gap(.toolbar_pad);
+        const frame_pad = 2 * ctx.metrics.gap(.xs);
+        const card_w = if (ctx.find_tag("center_card")) |cid|
+            if (ctx.box_of(cid)) |c| c.width else 0
+        else
+            0;
+        const bar_w = if (card_w > 0 and card_w <= width and width - card_w <= frame_pad + 1)
+            card_w
+        else
+            width;
         var tree = elements.open(ctx);
         defer tree.close();
         var column = try tree.begin(ctx, div().with_id(bar_id).tag("worker_bar").flex_col()
-            .w(.grow).p(.toolbar_pad));
+            .w(.grow).max_w(bar_w).p(.toolbar_pad));
         defer column.end(ctx);
         // The timeline above or below takes the bar's height of the last layout.
         // A bar new in this frame has a zero box: the null height lays the frame out again.
@@ -3831,21 +3842,31 @@ pub const App = struct {
             const has_dialog = card_file.open_request(&app.timeline) != null;
             if (has_dialog) app.card.blur(ctx);
             const title = app.worker_tab_label(tab);
-            const inset: f32 = @floatFromInt(ctx.metrics.space(.sm));
-            const back_w = @min(ctx.text_size(.ui, back).width + 2 * inset, width * 0.24);
+            const pixel = ctx.metrics.unit == .pixel;
+            const inset = ctx.metrics.gap(.sm);
+            const wide_pad = if (pixel) ctx.metrics.gap(.lg) else ctx.metrics.gap(.xs);
+            const back_w = ctx.text_size(.ui, back).width + 2 * wide_pad;
+            const ans_border: f32 = @floatFromInt(ctx.metrics.border(
+                ctx.options.theme.style_of(.tinted).border,
+            ));
+            const ans_pad = if (pixel) inset + ans_border else ctx.metrics.gap(.xs);
             const ans_w = if (has_dialog)
-                @min(ctx.text_size(.ui, answer_label).width + 2 * inset, width * 0.18) + inset
+                ctx.text_size(.ui, answer_label).width + 2 * ans_pad + inset
             else
                 0;
             // reference: src/gui/app_dialogs.odin:251-253 (the worker bar's button reads "planner")
             const planner_label = "planner";
-            const planner_w = @min(
-                ctx.text_size(.ui, planner_label).width + 2 * inset,
-                width * 0.25,
-            );
-            const reserve = @max(planner_w, back_w + ans_w);
+            const planner_w = ctx.text_size(.ui, planner_label).width + 2 * wide_pad;
+            const actions_w = back_w + ans_w;
+            const inner_w = @max(0, bar_w - 2 * outer_pad - 2 * inset);
+            const title_w = ctx.text_size(.ui, title).width;
+            const balanced = @max(planner_w, actions_w);
+            const max_left = @max(planner_w, inner_w - actions_w - title_w - 2 * inset);
+            const left_w = @min(balanced, max_left);
+            const title_slot_w = @max(0, inner_w - left_w - actions_w);
+            const title_room = @max(0, title_slot_w - 2 * inset);
             {
-                const planner_row = try bar.begin(ctx, div().at(@src()).w(.{ .fixed = reserve })
+                const planner_row = try bar.begin(ctx, div().at(@src()).w(.fit).min_w(left_w)
                     .justify_start().items_center());
                 defer planner_row.end(ctx);
                 const has_plan = app.workers.plan_lengths[worker_idx] > 0;
@@ -3870,10 +3891,19 @@ pub const App = struct {
                 @src(),
                 .{ .number = app.workers.view_keys[worker_idx] },
             );
+            var title_buf: [TITLE_BYTES_MAX]u8 = undefined;
+            const fitted_title = worker_activity.worker_chrome_fit(
+                ctx,
+                title,
+                .ui,
+                title_room,
+                &title_buf,
+            );
             const title_row = try bar.begin(
                 ctx,
-                div().with_id(owner).tag("worker_bar_title").w(.grow)
-                    .gap(.sm).justify_center().items_center().child(kit.Label.new(title)),
+                div().with_id(owner).tag("worker_bar_title").w(.grow).px(.sm)
+                    .overflow_x_hidden().gap(.sm).justify_center().items_center()
+                    .child(kit.Label.new(fitted_title).whitespace_nowrap()),
             );
             var act_buf: [worker_activity.STATUS_BYTES_MAX]u8 = undefined;
             if (now.live and snap.state == .running and meta.tool_since_ms > 0 and
@@ -3890,8 +3920,8 @@ pub const App = struct {
             else
                 worker_activity.worker_footer_activity(snap, &act_buf);
             if (live_act.len > 0) {
-                const title_w = ctx.text_size(.ui, title).width;
-                const act_room = @max(0, width - 2 * reserve - title_w - 2 * inset);
+                const fitted_w = ctx.text_size(.ui, fitted_title).width;
+                const act_room = @max(0, title_room - fitted_w - inset);
                 const act_width = @min(ctx.text_size(.small, live_act).width, act_room);
                 try worker_activity.worker_center_label(
                     ctx,
@@ -3915,7 +3945,7 @@ pub const App = struct {
 
             var actions = try bar.begin(
                 ctx,
-                div().at(@src()).w(.{ .fixed = reserve }).justify_end().gap(.sm),
+                div().at(@src()).w(.fit).justify_end().gap(.sm),
             );
             defer actions.end(ctx);
             if (has_dialog) {
@@ -3934,11 +3964,20 @@ pub const App = struct {
         }
         // The plan step and the net that drive the worker, under the bar.
         if (now.detail.len > 0) {
+            var detail_buf: [worker_activity.NOW_BYTES_MAX]u8 = undefined;
+            const detail_room = @max(0, bar_w - 2 * outer_pad);
+            const fitted_detail = worker_activity.worker_chrome_fit(
+                ctx,
+                now.detail,
+                .small,
+                detail_room,
+                &detail_buf,
+            );
             const detail_color: ymui.command.ColorToken = if (now.net_failed) .danger else .muted;
             try column.lower(
                 ctx,
                 div().at(@src()).tag("worker_bar_detail").w(.grow).pt(.xs)
-                    .justify_center().overflow_x_hidden().child(elements.text(now.detail)
+                    .justify_center().overflow_x_hidden().child(elements.text(fitted_detail)
                     .text_role(.small).text_color(detail_color).whitespace_nowrap()),
             );
         }

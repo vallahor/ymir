@@ -109,8 +109,8 @@ const model_catalog = @import("../catalog/model_catalog.zig");
 const backend_descriptor = @import("../backend/descriptor.zig");
 const backend_products = @import("../backend/products.zig");
 
-pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend ymir|claude-code|" ++
-    "antigravity|fake] [--cwd DIR] [--state DIR]\n";
+pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend ymir|fake]" ++
+    " [--cwd DIR] [--state DIR]\n";
 pub const WORKER_USAGE =
     "usage: ymir-server --run --worker --session RUN --cwd DIR --session-db FILE [--model M]\n";
 /// The worker runner's project state folder (`<root>/.ymir/local`), set by the host.
@@ -204,7 +204,10 @@ fn parse_args(args: []const []const u8) ?Args {
             .@"--root" => parsed.root = value,
             .@"--session" => parsed.session = value,
             .@"--backend" => parsed.backend = if (claude_module.backend_of(value)) |backend|
-                .{ .selected = backend }
+                switch (backend) {
+                    .ymir, .fake => .{ .selected = backend },
+                    .@"claude-code", .antigravity => .invalid,
+                }
             else |_|
                 .invalid,
             .@"--cwd" => parsed.cwd = value,
@@ -6024,6 +6027,10 @@ test "runner process: arguments" {
     try testing.expectEqual(Backend.fake, selected.backend.selected);
     const default = parse_args(&(common ++ [_][]const u8{ backend_flag, &.{} })).?;
     try testing.expectEqual(Backend.ymir, default.backend.selected);
+    const claude_arg = parse_args(&(common ++ [_][]const u8{ backend_flag, "claude-code" })).?;
+    try testing.expect(claude_arg.backend == .invalid);
+    const agy_arg = parse_args(&(common ++ [_][]const u8{ backend_flag, "antigravity" })).?;
+    try testing.expect(agy_arg.backend == .invalid);
     try testing.expect(parse_args(&.{ "--root", "/r" }) == null);
     try testing.expect(parse_args(&.{ "--root", "/r", "--session" }) == null);
     try testing.expect(parse_args(&.{ "--root", "/r", "--session", "s", "--what", "x" }) == null);

@@ -1224,30 +1224,43 @@ fn patch_pieces(arena: Allocator, patch: []const u8) Allocator.Error![]const Pie
     return out.items;
 }
 
-/// The source lines inside `@@` hunks of one `diff --git` file patch, skipping file headers.
-fn git_patch_pieces(arena: Allocator, patch: []const u8) Allocator.Error![]const Piece {
-    var out: std.ArrayList(Piece) = .empty;
-    var position: usize = 0;
-    var in_hunk = false;
-    while (position < patch.len) {
-        const end = std.mem.findScalarPos(u8, patch, position, '\n') orelse patch.len;
-        defer position = end + 1;
-        const line = std.mem.trimEnd(u8, patch[position..end], "\r");
-        if (line.len == 0) continue;
-        if (std.mem.startsWith(u8, line, "@@ ")) {
-            in_hunk = true;
-            continue;
+/// The source lines of one side of one hunk: context and removed lines are the old file,
+/// context and added lines the new file.
+const HunkSides = struct {
+    old: std.ArrayList(Piece) = .empty,
+    new: std.ArrayList(Piece) = .empty,
+};
+
+/// The spans of one hunk of `patch`, appended to `out` in byte order. Each side is read
+/// apart, as its own file reads: a removed line never opens a comment or a string for the
+/// context after it. The old side gives the spans of the removed lines only.
+fn hunk_spans(
+    highlighter: *Highlighter,
+    arena: Allocator,
+    grammar: Grammar,
+    patch: []const u8,
+    sides: *const HunkSides,
+    budget: *Budget,
+    out: *std.ArrayList(Span),
+) Allocator.Error!void {
+    if (sides.new.items.len == 0 and sides.old.items.len == 0) return;
+    const new = try highlighter.piece_spans(arena, grammar, patch, sides.new.items, budget);
+    const old = try highlighter.piece_spans(arena, grammar, patch, sides.old.items, budget);
+    var new_at: usize = 0;
+    var piece_at: usize = 0;
+    for (old) |span| {
+        const pieces = sides.old.items;
+        while (piece_at + 1 < pieces.len and pieces[piece_at + 1].start <= span.start) {
+            piece_at += 1;
         }
-        if (!in_hunk) continue;
-        switch (line[0]) {
-            ' ', '-', '+' => try out.append(arena, .{
-                .start = @intCast(position + 1),
-                .len = @intCast(line.len - 1),
-            }),
-            else => {},
+        assert(pieces[piece_at].start >= 1);
+        if (patch[pieces[piece_at].start - 1] != '-') continue;
+        while (new_at < new.len and new[new_at].start < span.start) : (new_at += 1) {
+            try out.append(arena, new[new_at]);
         }
+        try out.append(arena, span);
     }
-    return out.items;
+    try out.appendSlice(arena, new[new_at..]);
 }
 
 /// Attaches per-file tree-sitter highlight spans to parsed `vcs/diff` file entries.
@@ -1299,11 +1312,38 @@ fn diff_file_spans(
     file_patch: []const u8,
 ) Allocator.Error![]const protocol.HighlightSpan {
     const grammar = highlighter.grammar_of_path(path) orelse return &.{};
-    const pieces = try git_patch_pieces(arena, file_patch);
-    if (pieces.len == 0) return &.{};
     var budget: Budget = .{};
-    const found = try highlighter.piece_spans(arena, grammar, file_patch, pieces, &budget);
-    return wire_spans(arena, found);
+    var found: std.ArrayList(Span) = .empty;
+    var sides: HunkSides = .{};
+    var position: usize = 0;
+    var in_hunk = false;
+    while (position < file_patch.len) {
+        const end = std.mem.findScalarPos(u8, file_patch, position, '\n') orelse file_patch.len;
+        defer position = end + 1;
+        const line = std.mem.trimEnd(u8, file_patch[position..end], "\r");
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "@@ ")) {
+            // A new hunk follows a gap of unknown lines: both sides start again.
+            try hunk_spans(highlighter, arena, grammar, file_patch, &sides, &budget, &found);
+            sides.old.clearRetainingCapacity();
+            sides.new.clearRetainingCapacity();
+            in_hunk = true;
+            continue;
+        }
+        if (!in_hunk) continue;
+        const piece: Piece = .{ .start = @intCast(position + 1), .len = @intCast(line.len - 1) };
+        switch (line[0]) {
+            ' ' => {
+                try sides.old.append(arena, piece);
+                try sides.new.append(arena, piece);
+            },
+            '-' => try sides.old.append(arena, piece),
+            '+' => try sides.new.append(arena, piece),
+            else => {},
+        }
+    }
+    try hunk_spans(highlighter, arena, grammar, file_patch, &sides, &budget, &found);
+    return wire_spans(arena, found.items);
 }
 
 /// Fills missing display metadata on historical items without replacing stored spans.

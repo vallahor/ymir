@@ -138,12 +138,11 @@ pub fn live_runner(h: *Host, ref: Ref) ?*Runner {
 }
 
 /// The runner of `session` in project `index`: the live one, else a new one. Null: it did not
-/// start. `backend` and `cwd`: a new session's.
+/// start. `cwd`: a new session's working folder.
 pub fn runner_for(
     h: *Host,
     index: u32,
     session: []const u8,
-    backend: ?host.Backend,
     cwd: []const u8,
     after: AfterLaunch,
 ) ?u32 {
@@ -156,7 +155,7 @@ pub fn runner_for(
         folder,
         wanted,
     ) else null;
-    return start_session(h, index, session, backend, cwd, grant, after);
+    return start_session(h, index, session, cwd, grant, after);
 }
 
 pub fn matching_root(
@@ -243,7 +242,6 @@ pub fn start_session(
     h: *Host,
     index: u32,
     session: []const u8,
-    backend: ?host.Backend,
     cwd: []const u8,
     grant: ?[]const u8,
     after: AfterLaunch,
@@ -258,7 +256,7 @@ pub fn start_session(
         h.gpa.free(session_copy);
         return null;
     };
-    const job = make_launch(h, index, session, backend, cwd, grant, after) catch {
+    const job = make_launch(h, index, session, cwd, grant, after) catch {
         var unused = reader;
         unused.deinit(h.gpa);
         h.gpa.free(session_copy);
@@ -297,7 +295,6 @@ fn make_launch(
     h: *Host,
     index: u32,
     session: []const u8,
-    backend: ?host.Backend,
     cwd: []const u8,
     grant: ?[]const u8,
     after: AfterLaunch,
@@ -310,7 +307,6 @@ fn make_launch(
         .gpa = gpa,
         .root = try arena.dupe(u8, h.projects.items[index].root),
         .session = try arena.dupe(u8, session),
-        .backend = backend,
         .cwd = try arena.dupe(u8, cwd),
         .invocation_root = if (grant) |root| try arena.dupe(u8, root) else null,
     };
@@ -391,7 +387,6 @@ fn finish_launch(h: *Host, slot: u32) void {
         .create => |create| if (!h.stopping) host.finish_create(
             h,
             create,
-            job.request.backend,
             if (started) slot else null,
         ),
         .fork => |fork| work.fork_launched(h, fork, if (started) slot else null),
@@ -1700,15 +1695,6 @@ pub const ProcessStarter = struct {
             argv_buffer[argc] = arg;
             argc += 1;
         }
-        // ymir is the runner's own default backend.
-        if (request.backend) |backend| switch (backend) {
-            .ymir => {},
-            .fake, .@"claude-code", .antigravity => {
-                argv_buffer[argc] = "--backend";
-                argv_buffer[argc + 1] = @tagName(backend);
-                argc += 2;
-            },
-        };
         if (request.cwd.len > 0) {
             argv_buffer[argc] = "--cwd";
             argv_buffer[argc + 1] = request.cwd;

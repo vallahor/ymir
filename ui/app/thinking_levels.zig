@@ -88,12 +88,9 @@ pub const Source = enum(u8) {
     }
 };
 
-pub const Driver = enum(u8) { ymir, claude, antigravity };
-
 /// Levels offered by a model (`provider/model_id`), adaptive first.
 /// reference: src/gui/app_thinking_levels.odin:29 (session_levels)
-pub fn session_levels(model: []const u8, driver: Driver) LevelSet {
-    _ = driver;
+pub fn session_levels(model: []const u8) LevelSet {
     if (model.len == 0) return .empty;
     const provider, const model_id = std.mem.cutScalar(u8, model, '/') orelse return .empty;
     return switch (PROVIDERS.get(provider) orelse return .initOne(.adaptive)) {
@@ -109,8 +106,8 @@ pub fn session_levels(model: []const u8, driver: Driver) LevelSet {
 }
 
 /// Cycles to the next supported thinking level for `model` (wrapping around).
-pub fn cycle_level(model: []const u8, driver: Driver, current: Level) Level {
-    const allowed = session_levels(model, driver);
+pub fn cycle_level(model: []const u8, current: Level) Level {
+    const allowed = session_levels(model);
     if (allowed.count() <= 1) return current;
     const all = comptime std.enums.values(Level);
     var found = false;
@@ -127,7 +124,6 @@ pub fn cycle_level(model: []const u8, driver: Driver, current: Level) Level {
 pub const MenuTarget = struct {
     session_model: []const u8 = "",
     session_thinking: []const u8 = "",
-    driver: Driver = .ymir,
     worker_target: []const u8 = "",
     worker_model: []const u8 = "",
     worker_level: []const u8 = "",
@@ -158,7 +154,7 @@ pub fn model_menu_levels(target: MenuTarget) MenuLevels {
     var out: MenuLevels = .{};
     if (target.worker_target.len > 0) {
         if (target.worker_model.len == 0) return out;
-        const set = session_levels(target.worker_model, .ymir);
+        const set = session_levels(target.worker_model);
         for (std.enums.values(Level)) |lvl| {
             if (set.contains(lvl)) out.append(lvl.name());
         }
@@ -169,7 +165,7 @@ pub fn model_menu_levels(target: MenuTarget) MenuLevels {
         return out;
     }
     if (target.session_model.len == 0) return out;
-    const set = session_levels(target.session_model, target.driver);
+    const set = session_levels(target.session_model);
     out.current = if (target.session_thinking.len > 0) target.session_thinking else "adaptive";
     var has_current = false;
     for (std.enums.values(Level)) |lvl| {
@@ -195,9 +191,7 @@ pub fn chip_label(
     buffer: *[64]u8,
     value: []const u8,
     source: Source,
-    driver: Driver,
 ) []const u8 {
-    _ = driver;
     if (value.len == 0) return "";
     if (std.mem.eql(u8, value, "adaptive") and source == .default) return "";
     if (source == .session or source == .default) return value;
@@ -461,18 +455,17 @@ const testing = std.testing;
 
 // reference: src/gui/app_thinking_levels.odin:29
 test "thinking levels: session_levels, cycle_level, and model_menu_levels cover targets" {
-    const claude46 = session_levels("anthropic/claude-opus-4-6", .ymir);
+    const claude46 = session_levels("anthropic/claude-opus-4-6");
     try testing.expect(claude46.contains(.adaptive));
     try testing.expect(claude46.contains(.high));
     try testing.expect(!claude46.contains(.xhigh));
-    try testing.expectEqual(Level.off, cycle_level("anthropic/claude-opus-4-6", .ymir, .adaptive));
-    try testing.expectEqual(Level.adaptive, cycle_level("anthropic/claude-opus-4-6", .ymir, .high));
+    try testing.expectEqual(Level.off, cycle_level("anthropic/claude-opus-4-6", .adaptive));
+    try testing.expectEqual(Level.adaptive, cycle_level("anthropic/claude-opus-4-6", .high));
 
     // External backends (Claude Code and Antigravity) offer selectable effort levels.
     const claude_menu = model_menu_levels(.{
         .session_model = "claude-code/opus",
         .session_thinking = "high",
-        .driver = .claude,
     });
     try testing.expect(!claude_menu.read_only);
     try testing.expectEqualStrings("high", claude_menu.current);
@@ -482,7 +475,6 @@ test "thinking levels: session_levels, cycle_level, and model_menu_levels cover 
     const saved = model_menu_levels(.{
         .session_model = "zai/glm-4",
         .session_thinking = "xhigh",
-        .driver = .ymir,
     });
     try testing.expect(!saved.read_only);
     try testing.expectEqual(@as(usize, 3), saved.slice().len);
@@ -530,24 +522,21 @@ test "thinking levels: select list, general default, project cache, and badges" 
     try testing.expectEqualStrings("high", pv.value());
 
     var buf: [64]u8 = undefined;
-    try testing.expectEqualStrings("", chip_label(&buf, "adaptive", .default, .ymir));
-    try testing.expectEqualStrings("high · Project", chip_label(&buf, "high", .project, .ymir));
+    try testing.expectEqualStrings("", chip_label(&buf, "adaptive", .default));
+    try testing.expectEqualStrings("high · Project", chip_label(&buf, "high", .project));
     try testing.expectEqualStrings("Thinking · Project", band_label(&buf, .project, false));
 }
 
-// no reference test: Zig GUI thinking levels for antigravity backend driver and provider
-test "thinking levels: antigravity provider and driver offer effort levels" {
+test "thinking levels: antigravity provider offers effort levels" {
     const expected = LevelSet.initMany(&.{ .adaptive, .low, .medium, .high, .xhigh });
-    try testing.expectEqual(expected, session_levels("antigravity/gemini-4-neon", .ymir));
-    try testing.expectEqual(expected, session_levels("antigravity/gemini-4-neon", .antigravity));
+    try testing.expectEqual(expected, session_levels("antigravity/gemini-4-neon"));
     const menu = model_menu_levels(.{
         .session_model = "antigravity/gemini-4-neon",
         .session_thinking = "medium",
-        .driver = .antigravity,
     });
     try testing.expect(!menu.read_only);
     try testing.expectEqualStrings("medium", menu.current);
     try testing.expectEqual(@as(usize, 5), menu.slice().len);
     var buf: [64]u8 = undefined;
-    try testing.expectEqualStrings("high", chip_label(&buf, "high", .session, .antigravity));
+    try testing.expectEqualStrings("high", chip_label(&buf, "high", .session));
 }

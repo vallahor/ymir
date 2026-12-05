@@ -118,46 +118,49 @@ test "lua display: node layout of the real Lua grammar" {
     const pairs = [_][2][]const u8{
         .{
             "local states, tracking, attempts = {}, {}, {};gate{};text(r);",
-            "local states, tracking, attempts = {}, {}, {}\ngate{}\ntext(r)",
+            "local states, tracking, attempts = {}, {}, {}\ngate {}\ntext(r)",
         },
         .{
             "f({}, {}, {});local ok=a or(r.exit==0) and(not(r.failed));text(ok)",
-            "f({}, {}, {})\nlocal ok=a or(r.exit==0) and(not(r.failed))\ntext(ok)",
+            "f({}, {}, {})\nlocal ok = a or (r.exit == 0) and (not (r.failed))\ntext(ok)",
         },
         .{ "do text(r); end;", "do\n  text(r)\nend" },
         .{ "return {};", "return {}" },
         .{ "local function f() return 1; end", "local function f()\n  return 1\nend" },
         .{ "local function f() return; end", "local function f()\n  return\nend" },
-        .{ "local x=f;(g)()", "local x=f;\n(g)()" },
-        .{ "f();-- boundary\n(g)()", "f();-- boundary\n(g)()" },
+        .{ "local x=f;(g)()", "local x = f;\n(g)()" },
+        .{ "f();-- boundary\n(g)()", "f();\n-- boundary\n(g)()" },
         .{ "f();;(g)()", "f()\n;\n(g)()" },
         .{
             "local s=\"end; or(x) {}\";-- keep ;\ntext(s);",
-            "local s=\"end; or(x) {}\";-- keep ;\ntext(s);",
+            "local s = \"end; or(x) {}\"\n-- keep ;\ntext(s)",
         },
         // A unary operator holds its operand; - - stays apart (-- opens a comment); not is a
         // word.
         .{
             "for i=math.max(1,#rows-7),#rows do local r=rows[#rows]; f(-x,- -y,~m,not ok) end",
-            "for i=math.max(1,#rows-7),#rows do\n  local r=rows[#rows]\n" ++
-                "  f(-x,- -y,~m,not ok)\nend",
+            "for i = math.max(1, #rows - 7), #rows do\n  local r = rows[#rows]\n" ++
+                "  f(-x, - -y, ~m, not ok)\nend",
         },
     };
-    const lines = [_][]const u8{
+    const calls = [_][]const u8{
         "text(tools.read{path='a;b'})",
         "text(tools.read{path=[=[x;y]=]})",
         "text(tools.bash{command='rg -n \"a|b\" ui/app/{X,Y}.zig | head -50'})",
-        "local function f()",
-        "  text('nested')",
-        "end",
     };
-    const sample = lines[0] ++ ";" ++ lines[1] ++ ";" ++ lines[2] ++ " " ++
-        lines[3] ++ " text('nested') end";
+    const sample = calls[0] ++ ";" ++ calls[1] ++ ";" ++ calls[2] ++
+        " local function f() text('nested') end";
     const tree_sample = lua_display.parse(parser, sample) orelse return error.NoTree;
     defer ts.ts_tree_delete(tree_sample);
     var shown = (try format_tree(gpa, tree_sample, sample, &.{})) orelse return error.NoDisplay;
     defer shown.deinit(gpa);
-    try testing.expectEqualStrings(try std.mem.join(arena, "\n", &lines), shown.text);
+    try testing.expectEqualStrings(
+        "text(tools.read {\n  path = 'a;b'\n})\n" ++
+            "text(tools.read {\n  path = [=[x;y]=]\n})\n" ++
+            "text(tools.bash {\n  command = 'rg -n \"a|b\" ui/app/{X,Y}.zig | head -50'\n})\n" ++
+            "local function f()\n  text('nested')\nend",
+        shown.text,
+    );
     for (pairs) |pair| {
         const tree = lua_display.parse(parser, pair[0]) orelse return error.NoTree;
         defer ts.ts_tree_delete(tree);
@@ -249,4 +252,54 @@ test "lua display: node layout of the real Lua grammar" {
     const oversize = try arena.alloc(u8, lua_display.BYTES_MAX + 1);
     @memset(oversize, 'x');
     try testing.expect(try format_tree(gpa, null, oversize, &.{}) == null);
+}
+
+/// The display text of `src`; error when the layout gives none.
+fn display_of(gpa: Allocator, parser: *ts.Parser, src: []const u8) !lua_display.Display {
+    const tree = lua_display.parse(parser, src) orelse return error.NoTree;
+    defer ts.ts_tree_delete(tree);
+    return (try format_tree(gpa, tree, src, &.{})) orelse error.NoDisplay;
+}
+
+// reference: src/lua_display/lua_display.odin:42 (emit: one statement per line, a space
+// between tokens, two spaces of indent per block, table fields one per line)
+test "lua display: the script card layout of the reference printer" {
+    const gpa = testing.allocator;
+    const parser = try new_parser();
+    defer ts.ts_parser_delete(parser);
+    // A one-line script of several statements: one statement per line.
+    {
+        var shown = try display_of(gpa, parser, "a=1;b=2;text(a,b)");
+        defer shown.deinit(gpa);
+        try testing.expectEqualStrings("a = 1\nb = 2\ntext(a, b)", shown.text);
+    }
+    // Nested blocks indent by two spaces per level.
+    {
+        var shown = try display_of(gpa, parser, "if a then for i=1,2 do f(i) end end");
+        defer shown.deinit(gpa);
+        try testing.expectEqualStrings(
+            "if a then\n  for i = 1, 2 do\n    f(i)\n  end\nend",
+            shown.text,
+        );
+    }
+    // A long bracket string with line ends keeps all its lines, byte for byte.
+    {
+        const src = "local s=[=[one\ntwo\n  three]=];text(s)";
+        var shown = try display_of(gpa, parser, src);
+        defer shown.deinit(gpa);
+        try testing.expectEqualStrings("local s = [=[one\ntwo\n  three]=]\ntext(s)", shown.text);
+        try testing.expectEqual(src.len, shown.positions[shown.positions.len - 1]);
+    }
+    // A two-line bash command: both lines and the closing brace show; each shown byte of
+    // the command maps to its own source byte.
+    {
+        const src = "tools.bash{command=[=[a\nb]=]}";
+        var shown = try display_of(gpa, parser, src);
+        defer shown.deinit(gpa);
+        try testing.expectEqualStrings("tools.bash {\n  command = [=[a\nb]=]\n}", shown.text);
+        const at = std.mem.find(u8, shown.text, "[=[a\nb]=]") orelse return error.NoString;
+        const from = std.mem.find(u8, src, "[=[a\nb]=]") orelse return error.NoString;
+        for (0..9) |i| try testing.expectEqual(from + i + 1, shown.positions[at + i + 1]);
+        try testing.expectEqual(src.len, shown.positions[shown.positions.len - 1]);
+    }
 }

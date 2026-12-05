@@ -456,6 +456,7 @@ fn worktree_add(job: *Job) std.process.RunError!bool {
 }
 
 fn job_ready(job: *Job) void {
+    local_ignore(job);
     include_copy(job);
     job.outcome = .{ .ready = .{
         .path = job.path,
@@ -463,6 +464,29 @@ fn job_ready(job: *Job) void {
         .base = job.head,
         .notice = job.notice,
     } };
+}
+
+/// Writes the tree's `.ymir/local/.gitignore`. The run's logs, spill files and scratch go
+/// in that folder, and the project's own ignore file for it is untracked, so the tree does
+/// not have it: without this file the tree's diff and status list them as changes. A
+/// failure is logged and the run starts anyway.
+fn local_ignore(job: *Job) void {
+    var fixed: std.heap.FixedBufferAllocator = .init(job.memory);
+    const folder = std.fs.path.join(fixed.allocator(), &.{ job.path, ".ymir", "local" }) catch
+        return;
+    const cwd = Io.Dir.cwd();
+    cwd.createDirPath(job.io, folder) catch |err| {
+        std.log.info("workers prep: {s}: {t}", .{ folder, err });
+        return;
+    };
+    var dir = cwd.openDir(job.io, folder, .{}) catch |err| {
+        std.log.info("workers prep: {s}: {t}", .{ folder, err });
+        return;
+    };
+    defer dir.close(job.io);
+    dir.writeFile(job.io, .{ .sub_path = ".gitignore", .data = "*\n" }) catch |err| {
+        std.log.info("workers prep: {s}/.gitignore: {t}", .{ folder, err });
+    };
 }
 
 /// The branch name of the root's HEAD ("HEAD" when it is detached): the base that status
@@ -1320,6 +1344,15 @@ test "workers prep: git worktree add runs off the request path, then the run tak
     try testing.expectEqualStrings("ymir/yw_a", run.wt_branch);
     try testing.expect(std.mem.endsWith(u8, run.wt_path, ".ymir/local/worktrees/yw_a"));
     _ = try Io.Dir.cwd().statFile(io, run.wt_path, .{});
+    // The tree's own state folder is ignored: its logs and spill files are no change.
+    var ignore_buffer: [16]u8 = undefined;
+    const ignore_path = try std.fs.path.join(
+        testing.allocator,
+        &.{ run.wt_path, ".ymir", "local", ".gitignore" },
+    );
+    defer testing.allocator.free(ignore_path);
+    const ignore = try Io.Dir.cwd().readFile(io, ignore_path, &ignore_buffer);
+    try testing.expectEqualStrings("*\n", ignore);
 
     // A branch name that git does not take: git refuses, no leftover explains it, and the
     // run fails with the cause `start`.

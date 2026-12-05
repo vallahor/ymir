@@ -35,7 +35,7 @@
     .{ .path = "app/status_cost_test.zig", .count = 4 },
     .{ .path = "app/status_more.zig", .count = 6 },
     .{ .path = "app/timeline_rail.zig", .count = 13 },
-    .{ .path = "app/timeline_view.zig", .count = 16 },
+    .{ .path = "app/timeline_view.zig", .count = 18 },
     .{ .path = "app/toasts.zig", .count = 2 },
     .{ .path = "app/usage_view.zig", .count = 4 },
 }

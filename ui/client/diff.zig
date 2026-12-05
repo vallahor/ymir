@@ -28,6 +28,9 @@ pub const DiffFiles = struct {
 
 pub const Error = std.mem.Allocator.Error || error{ BadPatch, TooManyFiles };
 
+/// The bytes of a stray leading line that the log shows.
+const LEADING_LINE_SHOWN_MAX = 120;
+
 /// The path of a `diff --git a/X b/Y` header when both sides name the same file. The server
 /// runs Git with rename detection (-M), so the sides differ for a rename or a copy: then null,
 /// and the `rename to`, `copy to` or `+++` line names the file. Split at the midpoint: either
@@ -109,8 +112,9 @@ fn keep(
     return true;
 }
 
-/// The file sections of a Git patch. A section whose file has no path is left out, and a
-/// patch over wire.MESSAGE_BYTES_MAX keeps the whole files that fit: both mark `truncated`.
+/// The file sections of a Git patch. A section whose file has no path is left out, text
+/// before the first file header is left out, and a patch over wire.MESSAGE_BYTES_MAX keeps
+/// the whole files that fit: each marks `truncated`. One bad line never fails the whole diff.
 pub fn files(arena: std.mem.Allocator, whole: []const u8, limit: usize) Error!DiffFiles {
     const over = whole.len > wire.MESSAGE_BYTES_MAX;
     const patch = if (over) cut_patch(whole, wire.MESSAGE_BYTES_MAX) else whole;
@@ -141,8 +145,11 @@ pub fn files(arena: std.mem.Allocator, whole: []const u8, limit: usize) Error!Di
                     else => {},
                 }
             }
-        } else {
-            return error.BadPatch;
+        } else if (line.len > 0 and !truncated) {
+            truncated = true;
+            std.log.info("vcs/diff: text before the first file header was left out: {s}", .{
+                line[0..@min(line.len, LEADING_LINE_SHOWN_MAX)],
+            });
         }
         offset = end + 1;
     }
@@ -602,7 +609,19 @@ test "vcs/diff: split file sections including metadata and count only hunk lines
     try std.testing.expectEqual(1, found[0].add);
     try std.testing.expectEqual(1, found[0].del);
     try std.testing.expectError(error.TooManyFiles, files(state.allocator(), one ++ two, 1));
-    try std.testing.expectError(error.BadPatch, files(state.allocator(), "text\n" ++ two, 1));
+}
+
+test "vcs/diff: text before the first file header is left out and marks the diff truncated" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const two = "diff --git a/x b/x\ndeleted file mode 100644\n";
+    const found = try files(state.allocator(), "warning: text\n\n" ++ two, 1);
+    try std.testing.expect(found.truncated);
+    try std.testing.expectEqual(1, found.files.len);
+    try std.testing.expectEqualStrings("x", found.files[0].path);
+    try std.testing.expectEqualStrings(two, found.files[0].patch);
+    const whole = try files(state.allocator(), two, 1);
+    try std.testing.expect(!whole.truncated);
 }
 
 // no reference test: git grep -n recorded_files a0301b53d -- 'src/*_test.odin'
