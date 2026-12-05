@@ -149,13 +149,18 @@ pub const WheelRouter = struct {
 
 const WheelTarget = struct { id: ymui.Id, kind: enum { table, chart } };
 
+pub const DrawResult = struct {
+    card: ymui.Id,
+    wheel: ?WheelTarget = null,
+};
+
 /// Always reserve the same outer height, including on the first frame before canvas layout.
 pub fn draw(
     ctx: *Context,
     src: std.lang.SourceLocation,
     parsed: *const rich_block.Result,
     options: Options,
-) ymui.context.Error!?WheelTarget {
+) ymui.context.Error!DrawResult {
     const card = try ctx.make_id(src, options.key);
     var tree = elements.open(ctx);
     defer tree.close();
@@ -170,7 +175,7 @@ pub fn draw(
                 .chart => .chart,
                 .plot => .plot,
                 .table => .table,
-                .failed => return null,
+                .failed => return .{ .card = card },
             };
             options.export_request.?.* = .{
                 .info = info,
@@ -206,7 +211,7 @@ pub fn draw(
     if (caption.len > 0) {
         _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
     }
-    return wheel;
+    return .{ .card = card, .wheel = wheel };
 }
 
 fn toolbar(

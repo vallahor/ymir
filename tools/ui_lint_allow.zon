@@ -16,7 +16,7 @@
     .{ .path = "app/diff_find.zig", .count = 2, .raw_scale = 3 },
     .{ .path = "app/diff_view.zig", .count = 11 },
     .{ .path = "app/files_view.zig", .count = 6 },
-    .{ .path = "app/frame_layout.zig", .count = 8, .raw_scale = 5 },
+    .{ .path = "app/frame_layout.zig", .count = 8, .raw_scale = 3 },
     .{ .path = "app/grammar_card.zig", .count = 1 },
     .{ .path = "app/image_pipeline_test.zig", .count = 2 },
     .{ .path = "app/palette.zig", .count = 9, .raw_scale = 19, .raw_fixed = 2 },
