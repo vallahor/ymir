@@ -28,6 +28,7 @@ const Options = struct {
     tag: []const u8 = "",
     content_tag: []const u8 = "",
     max_width: ?f32 = SettingsRow.PAGE_WIDTH_MAX,
+    align_x: element.Align = .center,
     reveal: ?Id = null,
     scrolls: bool = true,
 };
@@ -71,6 +72,13 @@ pub fn max_width(column: PageColumn, value: ?f32) PageColumn {
 pub fn reveal(column: PageColumn, value: ?Id) PageColumn {
     var next = column;
     next.options.reveal = value;
+    return next;
+}
+
+/// Horizontal alignment of the column when the viewport is wider than `max_width`.
+pub fn align_x(column: PageColumn, value: element.Align) PageColumn {
+    var next = column;
+    next.options.align_x = value;
     return next;
 }
 
@@ -124,7 +132,7 @@ pub fn begin(column: PageColumn, ctx: *Context, src: Source) Error!Id {
         .direction = .column,
         .width = .grow,
         .height = if (options.scrolls) .grow else .fit,
-        .align_x = .center,
+        .align_x = options.align_x,
         // No clip on x: Clay would size the grow column to the unwrapped text.
         .clip_y = options.scrolls,
     }, .{ .left = margin, .right = margin, .offset_y = -state.offset });

@@ -18,6 +18,8 @@ const Allocator = std.mem.Allocator;
 
 pub const FULL_DELAY_MAX_S: i32 = state.FULL_ACCESS_HIGHLIGHT_MAX;
 pub const UPDATE_URL_BYTES_MAX: usize = 256;
+pub const SETTINGS_WIDTH_DEFAULT: f32 = 960;
+pub const SETTINGS_HEIGHT_DEFAULT: f32 = 720;
 
 /// Hard-lock descriptions (reference: src/i18n/i18n.odin:1899).
 pub const HARD_LOCKS = [_][]const u8{
@@ -63,6 +65,8 @@ pub const ClientSettings = struct {
     ask: state.AskMode = .on,
     chat_width: state.ChatWidth = .comfortable,
     rail_hidden: bool = false,
+    settings_w: f32 = SETTINGS_WIDTH_DEFAULT,
+    settings_h: f32 = SETTINGS_HEIGHT_DEFAULT,
     ui_scale: i32 = 100,
     images_folded: bool = false,
     wrap_lines: bool = false,

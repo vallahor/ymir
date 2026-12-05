@@ -103,6 +103,7 @@ initialized: bool = false,
 selected_item: u32 = 0,
 virtual_selection: list_file.Selection = .{ .cursor = 1 },
 dialog_open: bool = false,
+dialog_size: @import("metrics.zig").Size = .{ .width = 480, .height = 320 },
 popover_open: bool = false,
 menu_open: bool = false,
 last_menu_pick: ?u32 = null,
@@ -127,7 +128,8 @@ pub fn draw(page: *Page, ctx: *Context) Error!void {
     page.ensure_init();
     try elements.mount(ctx, Page, page, Page.render);
     try page.draw_edit_menu(ctx);
-    const dialog = components.Dialog.new().title("Dialog").inset(.xxl);
+    const dialog = components.Dialog.new().title("Dialog").inset(.xxl)
+        .resizable(&page.dialog_size);
     if ((try dialog.begin(ctx, @src(), &page.dialog_open)).card != null) dialog.end(ctx);
 }
 

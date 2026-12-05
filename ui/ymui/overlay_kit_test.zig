@@ -60,6 +60,11 @@ test "overlay kit: Dialog, sheet and AlertDialog chains set their options" {
     try expect(modal.side_sheet == null);
     try expect(base.options.close_on_escape);
     try expect(base.options.width == null);
+    var size: @import("metrics.zig").Size = .{ .width = 640, .height = 480 };
+    const sized = modal.min_size(.{ .width = 320, .height = 240 }).resizable(&size);
+    try equal(320, sized.options.min_size.?.width);
+    try equal(240, sized.options.min_size.?.height);
+    try expect(sized.resize_size == &size);
     const sheet = modal.sheet(.{ .edge = .left });
     try equal(.left, sheet.side_sheet.?.edge);
     try equal(0.4, sheet.side_sheet.?.size.percent);
