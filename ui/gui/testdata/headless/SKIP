@@ -78,7 +78,6 @@ sidebar_hide: 2026-11-22 product-defect: sidebar: the session context menu: does
 skills: 2026-11-22 product-defect: sidebar: the session … menu: does not draw "<Ellipsis>" (line 7)
 skills_auto: 2026-11-22 product-defect: the session … menu: does not draw "<Ellipsis>" (line 6)
 spend_alert: 2026-11-22 real-resource: needs host state: usage
-steer_images_stop: 2026-11-22 product-defect: the Working-for status: does not draw "Working for" (line 5)
 storage_worktrees: 2026-12-03 script-timing: Settings → Storage stays at "Looking for worktrees…" for 5 s: does not draw "launch-done" (line 9)
 surfaces: 2026-12-03 product-defect: Cmd+Shift+E and the launcher's Files do not open Files: the panel draws the tabs "Views" and "Terminal" with "No active terminal" (line 11)
 tabs_follow: 2026-11-22 real-resource: center tabs: the reference runner's tabs-native command (line 9)
