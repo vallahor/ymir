@@ -2840,6 +2840,110 @@ pub fn net_start(
     };
 }
 
+/// The project folder of net strategies under the caller's working folder: `NAME.md` is the
+/// strategy NAME (docs/workers.md, "Strategies").
+pub const NET_STRATEGY_FOLDER = ".ymir/nets";
+/// The folder entries that the list of known strategies reads at most.
+const NET_STRATEGY_ENTRIES_MAX = 1024;
+/// The names that the refusal of an unknown strategy lists at most.
+const NET_STRATEGIES_LISTED_MAX = 32;
+const NET_STRATEGIES_NONE = "none; a project strategy is " ++ NET_STRATEGY_FOLDER ++ "/NAME.md";
+const NET_STRATEGY_NAME = "start: net_strategy is a name of a-z, 0-9, _ and -, at most 64 " ++
+    "bytes: start{net_strategy=\"lane\"}";
+
+/// start{net_strategy=NAME, tokens?}: the net text of strategy NAME, started as start{net}.
+/// A name resolves in the project folder (NET_STRATEGY_FOLDER); no session, plugin or baked
+/// strategy exists yet.
+pub fn net_strategy_start(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    name: std.json.Value,
+    tokens: std.json.Value,
+) Allocator.Error!Result {
+    const given = switch (name) {
+        .string => |text| text,
+        else => return .{ .text = NET_STRATEGY_NAME, .failed = true },
+    };
+    if (!nets.markdown.net_name_ok(given)) return .{ .text = NET_STRATEGY_NAME, .failed = true };
+    // Without the file system no project folder reads: no name is known.
+    const io = coordinator.io orelse return .{
+        .text = try arena.print("start: no net strategy \"{s}\"; known: {s}", .{
+            given,
+            NET_STRATEGIES_NONE,
+        }),
+        .failed = true,
+    };
+    const file = try std.fs.path.join(arena, &.{
+        coordinator.caller.cwd,
+        NET_STRATEGY_FOLDER,
+        try arena.print("{s}.md", .{given}),
+    });
+    const text = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        file,
+        arena,
+        .limited(nets.markdown.FILE_BYTES_MAX),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => return .{
+            .text = try arena.print("start: no net strategy \"{s}\"; known: {s}", .{
+                given,
+                try coordinator.net_strategy_names(arena, io),
+            }),
+            .failed = true,
+        },
+        else => return .{
+            .text = try arena.print("start: the net strategy \"{s}\" does not read: {t}", .{
+                given,
+                err,
+            }),
+            .failed = true,
+        },
+    };
+    return coordinator.net_start(arena, text, tokens);
+}
+
+/// The known strategy names, sorted and joined; a note on the folder when there is none.
+fn net_strategy_names(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    io: std.Io,
+) Allocator.Error![]const u8 {
+    const none = NET_STRATEGIES_NONE;
+    const folder = try std.fs.path.join(arena, &.{ coordinator.caller.cwd, NET_STRATEGY_FOLDER });
+    var dir = std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch return none;
+    defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var iterator = dir.iterate();
+    for (0..NET_STRATEGY_ENTRIES_MAX) |_| {
+        const entry = (iterator.next(io) catch break) orelse break;
+        switch (entry.kind) {
+            .file, .sym_link => {},
+            else => continue,
+        }
+        if (!std.mem.endsWith(u8, entry.name, ".md")) continue;
+        const stem = entry.name[0 .. entry.name.len - ".md".len];
+        if (!nets.markdown.net_name_ok(stem)) continue;
+        try names.append(arena, try arena.dupe(u8, stem));
+    }
+    if (names.items.len == 0) return none;
+    std.mem.sort([]const u8, names.items, {}, name_less);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const listed = @min(names.items.len, NET_STRATEGIES_LISTED_MAX);
+    for (names.items[0..listed], 0..) |stem, index| {
+        if (index > 0) out.writer.writeAll(", ") catch return error.OutOfMemory;
+        out.writer.writeAll(stem) catch return error.OutOfMemory;
+    }
+    if (names.items.len > listed) out.writer.print(", and {d} more", .{
+        names.items.len - listed,
+    }) catch return error.OutOfMemory;
+    return out.written();
+}
+
+fn name_less(_: void, left: []const u8, right: []const u8) bool {
+    return std.mem.order(u8, left, right) == .lt;
+}
+
 /// A net run id: "nr_" and the 16 hex digits of a new worker id, so that its address
 /// "net_nr_..." routes a msg to the net (NET_RUN_PREFIX).
 fn new_net_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
@@ -2879,6 +2983,18 @@ fn net_start_tokens(
         }
     }
     return list.items;
+}
+
+/// The state of net run `address` ("net_<run>"); null: no such run. wait{} reads it each slice.
+pub fn net_state(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    address: []const u8,
+) nets.store.Error!?nets.store.RunState {
+    assert(std.mem.startsWith(u8, address, NET_PREFIX));
+    const summary = try nets.store.get_run(coordinator.db, arena, address[NET_PREFIX.len..]) orelse
+        return null;
+    return summary.state;
 }
 
 /// worker{id="net_<run>", cancel?}: the status of a net run (places, open ops, last error),

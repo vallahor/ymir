@@ -80,18 +80,24 @@ pub fn unknown(
     return out.items;
 }
 
-/// The net form of start (start{net=<markdown>, tokens?}) takes only net and tokens; null: no
-/// problem. The static check and the run give the same text.
-pub fn net_problem(arena: Allocator, keys: []const []const u8) Allocator.Error!?[]const u8 {
-    const NetField = enum { net, tokens };
+/// The net forms of start: start{net=<markdown>, tokens?} and start{net_strategy=NAME, tokens?}.
+pub const NetForm = enum { net, net_strategy };
+
+/// A net form of start takes only its own field and tokens; null: no problem. The static check
+/// and the run give the same text.
+pub fn net_problem(
+    arena: Allocator,
+    form: NetForm,
+    keys: []const []const u8,
+) Allocator.Error!?[]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (keys) |key| {
-        if (std.meta.stringToEnum(NetField, key) != null) continue;
+        if (std.mem.eql(u8, key, "tokens") or std.mem.eql(u8, key, @tagName(form))) continue;
         const separator = if (out.items.len == 0) "" else "; ";
         try out.print(arena, "{s}unknown field {s}", .{ separator, key });
     }
     if (out.items.len == 0) return null;
-    return try arena.print("start: {s}; fields: net, tokens", .{out.items});
+    return try arena.print("start: {s}; fields: {t}, tokens", .{ out.items, form });
 }
 
 fn less_than(_: void, left: []const u8, right: []const u8) bool {

@@ -487,7 +487,7 @@ const Run = struct {
                 const data = try decode(wire.WorkerUpdatedData, arena, event.data) orelse
                     return null;
                 const live = std.meta.stringToEnum(LiveState, data.state) != null;
-                try state.set_worker(data.session, live);
+                _ = try state.set_worker(data.session, live);
             },
             else => {},
         }
@@ -495,25 +495,31 @@ const Run = struct {
     }
 
     /// A `workers/list` of the session: the worker tree's totals (they replace the last ones)
-    /// and the state of each run.
+    /// and the state of each run. The list holds the whole tree: a worker it leaves out ended
+    /// (its row went away), so it no longer counts as live.
     fn take_workers(state: *Run, listed: wire.WorkersListResult) error{TooManyWorkers}!void {
         state.worker_cost = 0;
         state.worker_tokens = 0;
+        var seen: std.bit_set.Static(WORKERS_MAX) = .empty;
         for (listed.workers) |info| {
             if (info.usage) |usage| {
                 state.worker_cost += usage.cost;
                 state.worker_tokens += usage.input + usage.output;
             }
             const live = std.meta.stringToEnum(LiveState, info.state) != null;
-            try state.set_worker(info.session, live);
+            seen.set(try state.set_worker(info.session, live));
+        }
+        for (state.workers[0..state.worker_count], 0..) |*worker, index| {
+            if (!seen.isSet(index)) worker.live = false;
         }
     }
 
-    fn set_worker(state: *Run, id: []const u8, live: bool) error{TooManyWorkers}!void {
-        for (state.workers[0..state.worker_count]) |*worker| {
+    /// Records the state of worker `id` and returns its index in `workers`.
+    fn set_worker(state: *Run, id: []const u8, live: bool) error{TooManyWorkers}!u32 {
+        for (state.workers[0..state.worker_count], 0..) |*worker, index| {
             if (std.mem.eql(u8, worker.id(), id)) {
                 worker.live = live;
-                return;
+                return @intCast(index);
             }
         }
         if (state.worker_count == WORKERS_MAX) return error.TooManyWorkers;
@@ -523,6 +529,7 @@ const Run = struct {
         @memcpy(worker.id_buffer[0..length], id[0..length]);
         worker.id_len = @intCast(length);
         state.worker_count += 1;
+        return state.worker_count - 1;
     }
 };
 
@@ -1101,6 +1108,23 @@ test "oneshot: the cost is the session's own plus the worker tree of workers/lis
         \\--
         \\
     );
+}
+
+test "oneshot: a worker that a later workers/list leaves out is ended" {
+    var state: Run = .{ .gpa = testing.allocator, .session = "s1", .max_cost = null };
+    defer state.deinit();
+    try state.take_workers(.{ .workers = &.{
+        .{ .session = "yw_1", .state = "running" },
+        .{ .session = "yw_2", .state = "sleeping" },
+    } });
+    try testing.expectEqual(@as(u32, 2), state.live_workers());
+    try state.take_workers(.{ .workers = &.{.{ .session = "yw_1", .state = "running" }} });
+    try testing.expectEqual(@as(u32, 1), state.live_workers());
+    try testing.expectEqual(@as(u32, 2), state.worker_count);
+    try testing.expectEqualStrings("yw_2", state.workers[1].id());
+    try testing.expect(!state.workers[1].live);
+    try state.take_workers(.{ .workers = &.{} });
+    try testing.expectEqual(@as(u32, 0), state.live_workers());
 }
 
 test "oneshot: each workers/list replaces the worker totals and sets the worker states" {

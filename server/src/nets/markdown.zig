@@ -832,6 +832,11 @@ fn expected_part(next: u8) Part {
     return @fromBackingInt(next);
 }
 
+/// A net name: a-z first, then a-z, 0-9, _ and -, at most NET_NAME_BYTES_MAX bytes.
+pub fn net_name_ok(name: []const u8) bool {
+    return name_ok(name, NET_NAME_BYTES_MAX, true);
+}
+
 fn name_ok(name: []const u8, bytes_max: u32, dash: bool) bool {
     if (name.len == 0 or name.len > bytes_max) return false;
     if (name[0] < 'a' or name[0] > 'z') return false;
