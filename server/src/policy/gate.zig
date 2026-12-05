@@ -650,6 +650,7 @@ const Up = struct {
     /// Bound write target held open while waiting for the parent's approval answer.
     write_target: ?WriteTarget = null,
     needs_write_target: bool = false,
+    resolved_path: []const u8 = "",
 };
 
 const Decided = union(enum) {
@@ -664,6 +665,7 @@ const Asked = struct {
     begun: approval.Begin,
     write_target: ?WriteTarget = null,
     needs_write_target: bool = false,
+    resolved_path: []const u8 = "",
 };
 
 const MISSING_HANDLE_DENY = "Blocked by a hard lock: cannot bind write target to its parent folder";
@@ -725,7 +727,11 @@ fn decide_inner(
                             }
                             return .{ .result = done };
                         }
-                        return .{ .result = done, .write_target = bound.write_target };
+                        return .{
+                            .result = done,
+                            .write_target = bound.write_target,
+                            .resolved_path = bound.resolved_path,
+                        };
                     },
                 }
             },
@@ -873,6 +879,7 @@ fn post_inner(
                         return .{ .result = .{
                             .result = done,
                             .write_target = bound.write_target,
+                            .resolved_path = bound.resolved_path,
                         } };
                     },
                 }
@@ -893,6 +900,17 @@ const NativeWriteTool = enum { write, edit };
 
 fn is_native_write(name: []const u8) bool {
     return std.meta.stringToEnum(NativeWriteTool, name) != null;
+}
+
+fn dupe_read_target(
+    target_arena: ?std.mem.Allocator,
+    outcome: *const check_module.Outcome,
+) std.mem.Allocator.Error![]const u8 {
+    const ta = target_arena orelse return "";
+    if (outcome.actions.len == 1 and outcome.actions[0].kind == .file_read) {
+        return ta.dupe(u8, outcome.actions[0].target);
+    }
+    return "";
 }
 
 fn decide_locked(
@@ -948,12 +966,17 @@ fn decide_locked(
         if (keep_handle and outcome.write_target == null) {
             return .{ .result = .{ .result = .{ .deny = MISSING_HANDLE_DENY } } };
         }
+        const resolved_path = try dupe_read_target(target_arena, &outcome);
         const bound = if (outcome.write_target) |t|
             try t.dupe_paths(target_arena.?)
         else
             null;
         target_handed_off = true;
-        return .{ .result = .{ .result = .allow, .write_target = bound } };
+        return .{ .result = .{
+            .result = .allow,
+            .write_target = bound,
+            .resolved_path = resolved_path,
+        } };
     }
     if (outcome.verdict.layer == .inline_code) {
         // Its own text names what to use instead: no guide line, the same for the user.
@@ -978,6 +1001,7 @@ fn decide_locked(
             gate.policy.unattended,
         );
         up.needs_write_target = keep_handle;
+        up.resolved_path = try dupe_read_target(target_arena, &outcome);
         if (outcome.write_target) |t| {
             up.write_target = try t.dupe_paths(target_arena.?);
             target_handed_off = true;
@@ -1013,20 +1037,25 @@ fn decide_locked(
             "The {s} policy asks: {s}",
             .{ action.layer_name(outcome.verdict.layer), outcome.verdict.rule },
         );
+    const resolved_path = try dupe_read_target(target_arena, &outcome);
     const bound = if (outcome.write_target) |t|
         try t.dupe_paths(target_arena.?)
     else
         null;
     target_handed_off = true;
-    return .{ .result = .{ .result = .{ .ask = .{
-        .call_id = tool_call.id,
-        .tool = tool_call.name,
-        .what = try what_of(arena, tool_call.args),
-        .policy = policy_line,
-        .audit_id = audit_id,
-        .asked = asked.items,
-        .refused = try check_module.ask_denied_text(arena, gate.policy.mode, outcome.verdict),
-    } }, .write_target = bound } };
+    return .{ .result = .{
+        .result = .{ .ask = .{
+            .call_id = tool_call.id,
+            .tool = tool_call.name,
+            .what = try what_of(arena, tool_call.args),
+            .policy = policy_line,
+            .audit_id = audit_id,
+            .asked = asked.items,
+            .refused = try check_module.ask_denied_text(arena, gate.policy.mode, outcome.verdict),
+        } },
+        .write_target = bound,
+        .resolved_path = resolved_path,
+    } };
 }
 
 /// H20: in ask mode, a bash call that only the mode asks runs without the card when it really
@@ -1159,6 +1188,7 @@ fn ask_post(gate: *PolicyGate, scratch: std.mem.Allocator, up: Up) std.mem.Alloc
         .begun = undefined,
         .write_target = write_target,
         .needs_write_target = up.needs_write_target,
+        .resolved_path = up.resolved_path,
     };
     const nonce = approval.nonce_new(gate.io, &asked.nonce);
     // The body carries the asker's deadline: the holder's queue ends the ask there too.
@@ -1230,7 +1260,11 @@ fn ask_settle_bound(
         const target = asked.write_target;
         asked.write_target = null;
         target_handed_off = true;
-        return .{ .result = .allow, .write_target = target };
+        return .{
+            .result = .allow,
+            .write_target = target,
+            .resolved_path = asked.resolved_path,
+        };
     }
     gate.mutex.lockUncancelable(gate.io);
     defer gate.mutex.unlock(gate.io);

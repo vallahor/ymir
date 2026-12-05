@@ -5320,6 +5320,75 @@ test "disk and remove: link/.. uses the gate lexical path" {
     try tmp.dir.access(io, "wt/.zig-cache/c.bin", .{});
 }
 
+test "disk and remove: trailing-space symlink component is resolved once by the gate" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const dirs = try init_git_worktree_fixture(io, arena, &tmp);
+
+    // Blocked dir with .zig-cache; symlink `ok ` (trailing space) -> `blocked`.
+    try tmp.dir.createDirPath(io, "repo/blocked/.zig-cache");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/blocked/.zig-cache/a.bin", .data = "secret" });
+    try tmp.dir.symLink(io, "blocked", "repo/ok ", .{ .is_directory = true });
+
+    // Listed worktree whose real name ends in a space, with a symlink `wt_ok ` -> `../wt `.
+    const wt_space_arg = "../wt ";
+    const add_wt = try std.process.run(arena, io, .{
+        .argv = &.{ "git", "-C", dirs.repo, "worktree", "add", "-b", "wt-space", wt_space_arg },
+    });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, add_wt.term);
+    try tmp.dir.createDirPath(io, "wt /.zig-cache");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wt /.zig-cache/c.bin", .data = "keep" });
+    const wt_space_real = try tmp.dir.realPathFileAlloc(io, "wt ", arena);
+    try tmp.dir.symLink(io, wt_space_real, "repo/wt_ok ", .{ .is_directory = true });
+
+    const wt_deny = try arena.print("file.read {s}/**", .{wt_space_real});
+    const policy_json = try arena.print(
+        "{{\"mode\":\"auto\",\"rules\":[{{\"deny\":\"file.read blocked/**\"}},{{\"deny\":{f}}}]}}",
+        .{std.json.fmt(wt_deny, .{})},
+    );
+
+    var clock = SystemClock.init(io);
+    var gate: PolicyGate = .init(gpa, io, try TestPolicy.load(gpa, &.{
+        null, null, null, policy_json,
+    }, .{ .workspace = dirs.repo, .project = dirs.repo }), .main, clock.clock());
+    defer gate.deinit();
+    gate.guide_on = false;
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, dirs.repo, &clock, &gate);
+    defer harness.deinit();
+    defer session.deinit();
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    // disk{dir="ok /x/.."} resolves lexically to <repo>/ok  (trailing space); the gate must not
+    // run tool_path a second time (which would trim the trailing space to <repo>/ok and allow it).
+    const r_disk = try run_session_cm(arena, tools, &stop,
+        \\local ok, err = pcall(disk, {dir = "ok /x/.."})
+        \\assert(not ok, "expected blocked trailing-space symlink refusal")
+        \\return tostring(err)
+    );
+    try testing.expect(!r_disk.is_error);
+    try testing.expect(std.mem.find(u8, r_disk.text, "deny file.read blocked/**") != null);
+
+    // remove{dir="wt_ok /x/.."} must also check the gate once on the raw dir so the trailing space
+    // of the worktree real path is not trimmed away by a second tool_path pass.
+    const r_rem = try run_session_cm(arena, tools, &stop,
+        \\local ok, err = pcall(remove, {dir = "wt_ok /x/..", caches = {"zig-cache"}})
+        \\assert(not ok, "expected blocked trailing-space worktree refusal")
+        \\return tostring(err)
+    );
+    try testing.expect(!r_rem.is_error);
+    try testing.expect(std.mem.find(u8, r_rem.text, wt_deny) != null);
+    try tmp.dir.access(io, "wt /.zig-cache/c.bin", .{});
+}
+
 test "remove: only the cache names, under the project or a listed worktree" {
     const gpa = testing.allocator;
     const io = testing.io;

@@ -7080,17 +7080,16 @@ fn lua_disk(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     if (dir_str.len == 0 and c.context.root.len == 0) {
         return c.fail("disk: workspace root is unavailable");
     }
-    // Build one lexical path with the gate's function so the gate check, statfs and cache walk
-    // all operate on the exact same path (no OS symlink-parent divergence on `link/..`).
+    // Pass the raw dir to the gate once and use the exact path the gate evaluated (no second
+    // tool_path trim, and no OS symlink-parent divergence on `link/..`).
     const raw_dir = if (dir_str.len > 0) dir_str else ".";
-    const resolved = try platform_paths.tool_path(
-        ev.arena,
-        c.context.root,
-        c.context.home_env,
-        raw_dir,
-    );
-    const gate_args = try ev.arena.print("{{\"path\":{f}}}", .{std.json.fmt(resolved, .{})});
-    if (try codemode.gate_check(ev, "ls", gate_args)) |why| return eval.throw(ev, why);
+    const gate_args = try ev.arena.print("{{\"path\":{f}}}", .{std.json.fmt(raw_dir, .{})});
+    const checked = try codemode.gate_check_path(ev, "ls", gate_args);
+    if (checked.refused) |why| return eval.throw(ev, why);
+    const resolved = if (checked.resolved_path.len > 0)
+        checked.resolved_path
+    else
+        try platform_paths.tool_path(ev.arena, c.context.root, c.context.home_env, raw_dir);
     const free = build_gate.free_bytes(resolved) orelse
         return c.failf("disk: cannot stat {s}", .{if (dir_str.len > 0) dir_str else resolved});
     const build_floor = build_gate.FLOOR_BYTES_DEFAULT;
@@ -7233,6 +7232,13 @@ fn lua_remove(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     if (c.context.root.len == 0) return c.fail("remove: workspace root is unavailable");
     const io = c.context.io orelse return c.fail("remove: filesystem access is unavailable");
 
+    // Read-scope admission on the raw dir once before inspecting or walking targets, using the
+    // exact path the gate evaluated so tool_path is never applied twice.
+    const raw_dir = if (dir_str.len > 0) dir_str else ".";
+    const ls_args = try ev.arena.print("{{\"path\":{f}}}", .{std.json.fmt(raw_dir, .{})});
+    const checked = try codemode.gate_check_path(ev, "ls", ls_args);
+    if (checked.refused) |why| return eval.throw(ev, why);
+
     // 1. Validate dir against project root or git worktree list (by real path).
     const root_real = std.Io.Dir.cwd().realPathFileAlloc(io, c.context.root, ev.arena) catch |err|
         switch (err) {
@@ -7241,12 +7247,10 @@ fn lua_remove(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
         };
     const dir_display = if (dir_str.len > 0) dir_str else root_real;
     const dir_real = if (dir_str.len == 0) root_real else blk: {
-        const candidate = try platform_paths.tool_path(
-            ev.arena,
-            c.context.root,
-            c.context.home_env,
-            dir_str,
-        );
+        const candidate = if (checked.resolved_path.len > 0)
+            checked.resolved_path
+        else
+            try platform_paths.tool_path(ev.arena, c.context.root, c.context.home_env, dir_str);
         const real = std.Io.Dir.cwd().realPathFileAlloc(io, candidate, ev.arena) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -7274,10 +7278,6 @@ fn lua_remove(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
         }
         break :blk real;
     };
-
-    // Read-scope admission on dir before inspecting or walking targets.
-    const ls_args = try ev.arena.print("{{\"path\":{f}}}", .{std.json.fmt(dir_real, .{})});
-    if (try codemode.gate_check(ev, "ls", ls_args)) |why| return eval.throw(ev, why);
 
     // 2. lstat each target: a symlink or non-folder is refused, never followed.
     var existing: [3]RemoveTarget = undefined;

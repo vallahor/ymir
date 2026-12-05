@@ -576,6 +576,8 @@ pub const GateResult = union(enum) {
 pub const BoundResult = struct {
     result: GateResult,
     write_target: ?WriteTarget = null,
+    /// The gate's single resolved target path for single-path file reads (empty otherwise).
+    resolved_path: []const u8 = "",
 
     pub fn deinit(bound: *BoundResult, io: std.Io) void {
         if (bound.write_target) |*target| target.deinit(io);
@@ -587,6 +589,8 @@ pub const BoundResult = struct {
 pub const NestedCheck = struct {
     refused: []const u8 = "",
     write_target: ?WriteTarget = null,
+    /// The gate's single resolved target path for single-path file reads (empty otherwise).
+    resolved_path: []const u8 = "",
 };
 
 /// A call's answer in a batch: the gate's answer, or a worker's ask that is posted and that
@@ -705,7 +709,11 @@ pub const Gate = struct {
             .allow => {
                 const target = bound.write_target;
                 bound.write_target = null;
-                return .{ .refused = "", .write_target = target };
+                return .{
+                    .refused = "",
+                    .write_target = target,
+                    .resolved_path = bound.resolved_path,
+                };
             },
             .deny => |text| {
                 bound.deinit(io);
@@ -729,7 +737,11 @@ pub const Gate = struct {
                     .allow => blk: {
                         const target = bound.write_target;
                         bound.write_target = null;
-                        break :blk .{ .refused = "", .write_target = target };
+                        break :blk .{
+                            .refused = "",
+                            .write_target = target,
+                            .resolved_path = bound.resolved_path,
+                        };
                     },
                     .deny => blk: {
                         bound.deinit(io);

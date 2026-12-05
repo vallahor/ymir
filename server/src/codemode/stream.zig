@@ -512,7 +512,7 @@ fn end_run(stream: *Stream, stop_run: bool) void {
     stream.changed.broadcast(io);
 }
 
-const StreamWriteTool = enum { write, edit };
+const StreamBoundTool = enum { write, edit, ls };
 
 fn check_gate(
     context: *anyopaque,
@@ -529,16 +529,16 @@ fn check_gate(
         .stop = &stream.stop,
         .number = number,
     };
-    const is_write = std.meta.stringToEnum(StreamWriteTool, name) != null;
+    const is_bound = std.meta.stringToEnum(StreamBoundTool, name) != null;
     if (stream.config.gate.allows_early(call)) {
-        if (!is_write) return .{};
+        if (!is_bound) return .{};
         var bound = stream.config.gate.check_bound(arena, call);
         errdefer bound.deinit(stream.io);
         switch (bound.result) {
             .allow => {
                 const target = bound.write_target;
                 bound.write_target = null;
-                return .{ .write_target = target };
+                return .{ .write_target = target, .resolved_path = bound.resolved_path };
             },
             .deny => |why| {
                 bound.deinit(stream.io);
@@ -563,7 +563,11 @@ fn check_gate(
         waiter,
         &stream.approval_denied,
     );
-    return .{ .refused = checked.refused, .write_target = checked.write_target };
+    return .{
+        .refused = checked.refused,
+        .write_target = checked.write_target,
+        .resolved_path = checked.resolved_path,
+    };
 }
 
 fn ended_gate(context: *anyopaque, name: []const u8, args_json: []const u8, text: []const u8) void {

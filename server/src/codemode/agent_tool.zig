@@ -882,7 +882,11 @@ pub const NestedPolicy = struct {
                 policy.approval,
                 &policy.approval_denied,
             );
-            return .{ .refused = checked.refused, .write_target = checked.write_target };
+            return .{
+                .refused = checked.refused,
+                .write_target = checked.write_target,
+                .resolved_path = checked.resolved_path,
+            };
         }
         return .{ .refused = try policy.gate.nested_refusal(
             arena,
