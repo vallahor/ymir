@@ -33,6 +33,7 @@ const Badge = components.Badge;
 const Clipboard = components.Clipboard;
 const DiffStat = components.DiffStat;
 const ListRow = components.ListRow;
+const Markdown = components.Markdown;
 const Picker = components.Picker;
 const Spinner = components.Spinner;
 const Toggle = components.Toggle;
@@ -79,6 +80,16 @@ const VIRTUAL_ROWS = [_]list_file.Row{
     .{ .label = "ui/ymui/components.zig", .tag = "comp_vr_1" },
     .{ .label = "ui/app/diff_view.zig", .tag = "comp_vr_2" },
 };
+
+const MARKDOWN_SAMPLE =
+    "## Shared Markdown\n" ++
+    "Use **bold**, `code`, and [docs](https://ziglang.org).\n" ++
+    "- [x] One parser\n" ++
+    "- [ ] Document mode\n" ++
+    "> Quoted note\n" ++
+    "---\n" ++
+    "```zig\nconst ok = true;\n```\n" ++
+    "| Key | Value |\n| --- | --- |\n| mode | chat |";
 
 clicks: u32 = 0,
 input_storage: [64]u8 = undefined,
@@ -128,7 +139,14 @@ pub fn render(page: *Page, window: *Window, cx: *Cx) Element {
         .child(section_inputs(page, cx))
         .child(section_lists(page, cx))
         .child(section_kit(window))
-        .child(section_kit_status(page));
+        .child(section_kit_status(page))
+        .child(section_markdown());
+}
+
+fn section_markdown() Element {
+    return div().flex_col().w_full().gap(.sm).p(.md).bg(.surface).rounded(.card).border_1()
+        .child(Label.h3("Markdown"))
+        .child(Markdown.new(MARKDOWN_SAMPLE).tag("comp_kit_markdown"));
 }
 
 fn section_buttons(page: *Page, cx: *Cx) Element {
