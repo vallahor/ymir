@@ -2137,11 +2137,11 @@ const Runner = struct {
             }
             if (follow_ups.items.len > 0) {
                 var cont = false;
-                app.composer.restore(&follow_ups, &cont);
+                app.composer.restore(runner.gpa, &follow_ups, &cont);
             }
             if (action.kind == .edit and edit_key != .none) {
                 try ymir_app.queue_link.prepare_edit(app, edit_body);
-                app.composer.begin_edit(.{ .steer = edit_key }, edit_body);
+                app.composer.begin_edit(runner.gpa, .{ .steer = edit_key }, edit_body);
                 app.focus = .composer;
             }
             q.reset();
@@ -2329,7 +2329,9 @@ const Runner = struct {
                 _ = app.plan.take_read();
                 try runner.apply_scripted_plan(arena);
             },
-            .find_files => {
+            .find_files => if (runner.files_host) |host| {
+                try link.find_files_for(app, host.client, arena, host.session);
+            } else {
                 app.mention.asked = true;
                 try app.mention.set_paths(runner.gpa, app.mention.query(), &.{});
             },

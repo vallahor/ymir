@@ -228,7 +228,7 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
                 ) catch null) orelse body;
                 const key = local.push_pulled(restored);
                 if (a.kind == .edit) {
-                    app.composer.begin_edit(.{ .steer = key }, restored);
+                    app.composer.begin_edit(app.gpa, .{ .steer = key }, restored);
                     app.focus = .composer;
                 }
             }
@@ -269,7 +269,7 @@ pub fn edit_local(app: *App, q: *queue.Queue, index: u32) Error!void {
     if (app.composer.editing != .none) return error.FinishEdit;
     const body = q.text(index);
     try prepare_edit(app, body);
-    app.composer.begin_edit(.{ .queue = q.keys[index] }, body);
+    app.composer.begin_edit(app.gpa, .{ .queue = q.keys[index] }, body);
     app.focus = .composer;
     q.all = true;
 }
@@ -296,7 +296,7 @@ fn reserve_recovery(app: *App, remote_bytes: usize) Error!*queue.Queue {
 fn recover_local(app: *App, q: *queue.Queue) void {
     for (0..q.count) |i| append_recovered(q, q.text(@intCast(i)));
     q.reset();
-    app.composer.restore(&q.recovered, &q.continuation);
+    app.composer.restore(app.gpa, &q.recovered, &q.continuation);
 }
 
 pub fn clear(app: *App, client: *Client, arena: Allocator) Error!void {

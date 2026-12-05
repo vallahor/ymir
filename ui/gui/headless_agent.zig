@@ -117,6 +117,8 @@ pub const Message = struct {
     /// The image parts as the wire `images` array (empty: none), as the host's user item
     /// carries them.
     images: Span = .empty,
+    /// `ymirMentionOriginalBytes`: trusted byte length of the user's original prompt.
+    mention_original_bytes: ?u64 = null,
 };
 
 pub const Tool = struct {
@@ -550,6 +552,10 @@ const Decoder = struct {
             .display = if (object.get("display")) |shown| shown != .bool or shown.bool else true,
             .notice = bool_of(object.get("ymirNotice")),
             .images = try decoder.content_images(content),
+            .mention_original_bytes = if (object.get("ymirMentionOriginalBytes")) |v|
+                if (v == .integer and v.integer >= 0) @as(u64, @intCast(v.integer)) else null
+            else
+                null,
         };
     }
 
@@ -939,6 +945,9 @@ pub const Translator = struct {
                     item.notice,
                 });
                 if (item.images.len > 0) try w.print(",\"images\":{s}", .{list.text(item.images)});
+                if (item.mention_original_bytes) |orig| {
+                    try w.print(",\"x-ymir/mention-original-bytes\":{d}", .{orig});
+                }
                 try w.writeByte('}');
                 try line.end_item();
             },
@@ -1451,4 +1460,22 @@ test "headless agent: an unknown type, role or method is an error at the edge" {
         \\{"type":"message_end","message":{"role":"assistant","content":[{"type":"audio"}]}}
     ));
     try std.testing.expectEqual(0, list.len());
+}
+
+test "headless agent: ymirMentionOriginalBytes translates to x-ymir/mention-original-bytes" {
+    const gpa = std.testing.allocator;
+    var list: EventList = .{};
+    defer list.deinit(gpa);
+    const line = "{\"type\":\"message_start\",\"message\":{\"role\":\"user\",\"content\":" ++
+        "[{\"type\":\"text\",\"text\":\"Trusted @a.zig:f@ tail\"}]," ++
+        "\"ymirMentionOriginalBytes\":22}}";
+    _ = try decode_line(&list, gpa, line);
+    var translator: Translator = .{};
+    defer translator.deinit(gpa);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try translator.translate(gpa, &list, 0, "s_1", &out.writer);
+    try std.testing.expect(
+        std.mem.find(u8, out.written(), "\"x-ymir/mention-original-bytes\":22") != null,
+    );
 }

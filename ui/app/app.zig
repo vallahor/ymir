@@ -1308,9 +1308,19 @@ pub const App = struct {
     /// reference: src/gui/app_queue.odin:937 (refresh_title)
     pub fn window_title(app: *const App, buffer: *[WINDOW_TITLE_BYTES_MAX]u8) []const u8 {
         const project = app.project_name();
+        const sidebar_mod = @import("sidebar.zig");
+        var clean_buf: [sidebar_mod.TEXT_BYTES_MAX]u8 = undefined;
         var title: []const u8 = "";
         if (app.current()) |id| {
-            if (app.find_session(id)) |index| title = app.session_title(index);
+            if (app.find_session(id)) |index| {
+                const raw = app.session_title(index);
+                if (raw.len > 0) {
+                    title = sidebar_mod.title_prose(raw, &clean_buf);
+                } else {
+                    const prompt = app.first_user_prompt();
+                    if (prompt.len > 0) title = sidebar_mod.new_title(prompt, &clean_buf);
+                }
+            }
         }
         return if (title.len == 0)
             std.mem.print(buffer, "ymir — {s}", .{project}) catch unreachable
@@ -2027,7 +2037,7 @@ pub const App = struct {
                 slot.watching = false;
                 app.set_shell_item(slot.shell[0..slot.shell_len]);
                 std.mem.swap(queue_file.Queue, &slot.pending, &app.pending);
-                app.composer.restore(&slot.queue.recovered, &slot.queue.continuation);
+                app.composer.restore(app.gpa, &slot.queue.recovered, &slot.queue.continuation);
             }
             app.clear_session_view();
             app.load_session_panel_keep(id);
@@ -2360,7 +2370,9 @@ pub const App = struct {
     }
 
     fn keep_crumb_title(app: *App, value: []const u8) void {
-        const prefix = markdown.clip_utf8(value, TITLE_BYTES_MAX);
+        var clean_buf: [sidebar.TEXT_BYTES_MAX]u8 = undefined;
+        const prose = sidebar.title_prose(value, &clean_buf);
+        const prefix = markdown.clip_utf8(prose, TITLE_BYTES_MAX);
         const trimmed = std.mem.trim(u8, prefix, " \t\r\n");
         const end = std.mem.findAny(u8, trimmed, "\r\n") orelse trimmed.len;
         const line = std.mem.trimEnd(u8, trimmed[0..end], " \t");
@@ -5225,7 +5237,7 @@ pub const App = struct {
                             if (same_draft) {
                                 q.hold.bytes.clearRetainingCapacity();
                             } else {
-                                app.composer.restore(&q.hold.bytes, &q.hold.continuing);
+                                app.composer.restore(app.gpa, &q.hold.bytes, &q.hold.continuing);
                             }
                             if (q.hold.bytes.items.len == 0) q.hold.kind = .none;
                         }
@@ -5239,7 +5251,7 @@ pub const App = struct {
                     "queue_restore",
                 )) {
                     if (app.composer.editing == .none) {
-                        app.composer.restore(&q.recovered, &q.continuation);
+                        app.composer.restore(app.gpa, &q.recovered, &q.continuation);
                     }
                     ctx.refresh(@src());
                 }
@@ -5303,6 +5315,12 @@ pub const App = struct {
                 }
             }
         }
+        app.composer.triggers = app.client_settings.triggers;
+        app.composer.mention_popup_start = if (app.mention.visible() or
+            (app.mention.active and !app.mention.dismissed))
+            app.mention.start
+        else
+            null;
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .allow_drop = popup == .none and !app.attach_blocked(),
             .can_find_files = app.current() != null,

@@ -2144,7 +2144,7 @@ pub const Palette = struct {
                 _ = try ymui.label(ctx, @src(), tail, .{ .color = color, .wrap = .none });
             } else {
                 const style: MatchStyle = if (command) .center else .line;
-                try draw_match(ctx, row.label, palette.filter(), color, .ui, style);
+                try draw_match(ctx, row.label, palette.filter(), 0, color, .ui, style);
                 _ = try ymui.label(ctx, @src(), row.detail, .{ .color = .muted, .wrap = .none });
             }
             row_box.end(ctx);
@@ -2254,7 +2254,19 @@ pub fn draw_matched(
     color: ymui.command.ColorToken,
     role: ymui.metrics.TextRole,
 ) Error!void {
-    try draw_match(ctx, label, typed_filter, color, role, .line);
+    try draw_match(ctx, label, typed_filter, 0, color, role, .line);
+}
+
+/// Like `draw_matched`, keeping the first `skip` bytes unhighlighted in one run.
+pub fn draw_matched_skip(
+    ctx: *Context,
+    label: []const u8,
+    typed_filter: []const u8,
+    skip: usize,
+    color: ymui.command.ColorToken,
+    role: ymui.metrics.TextRole,
+) Error!void {
+    try draw_match(ctx, label, typed_filter, @min(skip, label.len), color, role, .line);
 }
 
 const MatchStyle = enum { line, center };
@@ -2317,6 +2329,7 @@ const CommandRow = struct {
 const MatchText = struct {
     label: []const u8,
     typed_filter: []const u8,
+    skip: usize = 0,
     color: ColorToken,
     role: ymui.metrics.TextRole = .ui,
     style: MatchStyle = .center,
@@ -2335,8 +2348,9 @@ const MatchText = struct {
 
 /// The label with the characters that the filter matched in the accent color.
 fn match_text(match: MatchText) Element {
+    const skip = @min(match.skip, match.label.len);
     var runs_buffer: [FILTER_BYTES_MAX]Span = undefined;
-    const found = fuzzy_match(match.label, match.typed_filter, &runs_buffer);
+    const found = fuzzy_match(match.label[skip..], match.typed_filter, &runs_buffer);
     const runs = if (found) |matched| matched.runs else &.{};
     if (runs.len == 0) return match.segment(match.label);
     const line = elements.active_window().context().metrics.line;
@@ -2345,11 +2359,13 @@ fn match_text(match: MatchText) Element {
     else
         div().h(.{ .fixed = line });
     var at: u32 = 0;
+    const shift: u32 = @intCast(skip);
     for (runs) |run| {
-        if (run.start > at) _ = row.child(match.segment(match.label[at..run.start]));
-        const bytes = match.label[run.start..][0..run.len];
+        const run_start = run.start + shift;
+        if (run_start > at) _ = row.child(match.segment(match.label[at..run_start]));
+        const bytes = match.label[run_start..][0..run.len];
         _ = row.child(match.segment(bytes).tag("palette_match").text_color(.accent));
-        at = run.start + run.len;
+        at = run_start + run.len;
     }
     if (at < match.label.len) _ = row.child(match.segment(match.label[at..]));
     return row;
@@ -2371,6 +2387,7 @@ fn draw_match(
     ctx: *Context,
     label: []const u8,
     typed_filter: []const u8,
+    skip: usize,
     color: ColorToken,
     role: ymui.metrics.TextRole,
     style: MatchStyle,
@@ -2378,6 +2395,7 @@ fn draw_match(
     var match: MatchText = .{
         .label = label,
         .typed_filter = typed_filter,
+        .skip = skip,
         .color = color,
         .role = role,
         .style = style,
@@ -2754,8 +2772,29 @@ pub fn fuzzy_match(label: []const u8, needle: []const u8, runs: *[FILTER_BYTES_M
         else if (word_start(label, start)) .word_start else .substring;
         return .{ .kind = kind, .runs = runs[0..1] };
     }
+    // For paths, prefer matching inside the basename when the whole needle fits there
+    // (reference: src/trigger/mention.odin match, testdata/headless/mention_paths.txt:11-12).
+    var start_at: usize = 0;
+    if (std.mem.findScalarLast(u8, label, '/')) |slash| {
+        const base_start = slash + 1;
+        var probe: usize = base_start;
+        var check = needle;
+        var fits = true;
+        for (0..FILTER_BYTES_MAX) |_| {
+            if (check.len == 0) break;
+            const seq = std.unicode.utf8ByteSequenceLength(check[0]) catch 1;
+            const piece = check[0..@min(seq, check.len)];
+            const hit = find_folded(label, piece, probe) orelse {
+                fits = false;
+                break;
+            };
+            probe = hit + piece.len;
+            check = check[piece.len..];
+        }
+        if (fits and check.len == 0) start_at = base_start;
+    }
     var count: usize = 0;
-    var at: usize = 0;
+    var at: usize = start_at;
     var rest = needle;
     for (0..FILTER_BYTES_MAX) |_| {
         if (rest.len == 0) break;

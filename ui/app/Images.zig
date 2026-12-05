@@ -310,8 +310,11 @@ pub const ChipLook = struct {
     ink: ymui.command.ColorToken,
     tag: []const u8 = "chip",
     remove: ?ymui.Id = null,
-    /// The icon in the chip's left room: an image, or the type of a diff's file.
-    file_icon: ymui.command.FileIcon = .image,
+    /// The glyph icon when `file_icon` is null (e.g. `.message_square` for quotes, `.file` for
+    /// pasted text; reference: src/gui/app_tokens.odin:350-355).
+    icon: ymui.command.Icon = .file,
+    /// The file-type badge in the chip's left room; null draws `icon`.
+    file_icon: ?ymui.command.FileIcon = .image,
 };
 
 pub const SentMarker = struct {
@@ -396,8 +399,8 @@ pub fn draw_chip(
     });
     const lead_box = try tree.begin(ctx, div().at(@src()).w(.{ .fixed = lead })
         .h(.{ .fixed = height }).items_center().child(div().w(.{ .fixed = 5 * scale })));
-    if (look.remove == null) _ = try ymui.label(ctx, @src(), ymui.command.Icon.file.glyph(), .{
-        .icon = .file,
+    if (look.remove == null) _ = try ymui.label(ctx, @src(), look.icon.glyph(), .{
+        .icon = look.icon,
         .file_icon = look.file_icon,
         .color = .accent,
         .wrap = .none,

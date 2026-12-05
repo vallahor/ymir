@@ -1903,6 +1903,29 @@ test "user bubble: a context block shows as chips, never as text" {
     try testing.expect(std.mem.find(u8, try broken.record(), "Attached context") != null);
 }
 
+test "user bubble: quote chip draws message_square and file @path draws language icon" {
+    var f = try user_images_frame(CONTEXT_SENT, 0);
+    defer f.deinit();
+    _ = try f.frame();
+    var saw_quote_icon = false;
+    for (f.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        const data = f.ctx.data.items[@backingInt(cmd.data)];
+        if (data.icon == .message_square and data.file_icon == null) saw_quote_icon = true;
+    }
+    try testing.expect(saw_quote_icon);
+    var fp = try user_images_frame("check @ui/app/timeline_view_test.zig now", 0);
+    defer fp.deinit();
+    _ = try fp.frame();
+    var saw_zig = false;
+    for (fp.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        const data = fp.ctx.data.items[@backingInt(cmd.data)];
+        if (data.file_icon == .zig) saw_zig = true;
+    }
+    try testing.expect(saw_zig);
+}
+
 // no reference test: `git grep -n ref_tip a0301b53d -- '*_test.odin'` finds none; the card of
 // src/gui/app_diff_sel.odin:22-55 (path, then the rows tinted like the diff).
 test "user bubble: the diff chip under the pointer shows its lines in a card" {
