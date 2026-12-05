@@ -7803,8 +7803,7 @@ fn draw_line(
                 if (has_counts) {
                     // reference: src/gui/app_tools.odin:483-491 (the counts and their tip)
                     const gap = if (ctx.metrics.unit == .pixel) 6 * rich_scale(ctx) else 1;
-                    // The tool line's gap stays between the two counts.
-                    const counts_id = try tree.lower_id(ctx, div().tag("tool_counts").gap(.sm)
+                    const counts_id = try tree.lower_id(ctx, div().tag("tool_counts")
                         .child(kit.DiffStat.new(changed.add, changed.del, gap)));
                     try ymui.Tooltip.new(counts_id).text(TOOL_COUNT_TIP).side(.above).show(ctx);
                 }
@@ -7812,6 +7811,9 @@ fn draw_line(
                     const open = view.open.isSet(row.index);
                     const chevron = kit.Chevron.new(open).text_color(.muted);
                     try tree.lower(ctx, chevron.icon_size(.normal));
+                } else if (ctx.metrics.unit == .pixel and has_counts) {
+                    const slot = kit.Chevron.icon_of(false).side(&ctx.metrics);
+                    try tree.lower(ctx, kit.Gap.w(slot));
                 }
             } else {
                 try tree.lower(ctx, elements.text(clip(row.title)).font_bold().whitespace_nowrap());
@@ -8486,7 +8488,11 @@ fn draw_card(
                     .text_color(if (node.is_dir) .text else .muted).whitespace_nowrap())
                 .child(div().w(.grow).h(.grow))
                 .child(kit.DiffStat.new(node.add, node.del, if (pixels) 6 * scale else 1))
-                .child(kit.Gap.w(if (pixels) 16 * scale else 1)));
+                .child(kit.Gap.w(if (pixels)
+                @max(0, ctx.metrics.gap(.sm) + kit.Chevron.icon_of(false).side(&ctx.metrics) -
+                    @as(f32, @floatFromInt(ctx.metrics.border(.thin))))
+            else
+                1)));
         }
         if (hit.fired()) {
             if (node.is_dir) {
