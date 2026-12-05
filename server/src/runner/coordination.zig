@@ -1778,9 +1778,12 @@ fn worker_start_type_error(arena: Allocator, object: *const std.json.ObjectMap) 
 const StepIn = struct {
     title: []const u8 = "",
     summary: []const u8 = "",
+    who: []const u8 = "",
+    design: bool = false,
     accept: ?std.json.Value =
         null,
     needs: []const u32 = &.{},
+    uses: []const u32 = &.{},
     task: ?[]const u8 = null,
     name: []const u8 = "",
     model: []const u8 = "",
@@ -1793,8 +1796,11 @@ const StepOut =
     struct {
         title: []const u8,
         summary: []const u8,
+        who: []const u8,
+        design: bool,
         accept: []const []const u8,
         needs: []const u32,
+        uses: []const u32,
         task: ?[]const u8,
         name: []const u8,
         model: []const u8,
@@ -1871,6 +1877,7 @@ fn plan(
             .array => |array| array.items,
             else => no_steps,
         } else no_steps;
+        var step_count = step_list.len;
         for (step_list, 1..) |input, number| {
             if (input == .object and input.object.get("title") == null) return .{
                 .text = try arena.print("plan.steps[{d}].title is required. {s}", .{
@@ -1880,6 +1887,10 @@ fn plan(
                 .failed = true,
             };
             if (input != .object) continue;
+            // A design step counts as a step of the plan.
+            if (input.object.get("design")) |design| {
+                step_count += @intFromBool(design == .bool and design.bool);
+            }
             const skills = input.object.get("skills") orelse continue;
             if (skills != .array) return refused(
                 arena,
@@ -1901,11 +1912,11 @@ fn plan(
             .text = "plan create needs at least one step (steps={\"...\"} or {{title=\"...\"}}).",
             .failed = true,
         };
-        if (step_list.len > planner.PLAN_STEPS_MAX) return .{ .text = try arena.print(
+        if (step_count > planner.PLAN_STEPS_MAX) return .{ .text = try arena.print(
             "plan create: {d} steps (design steps count), the most a plan has is {d}: a " ++
                 "plan is one delivery. Split the work into plans of at most {d} steps, or " ++
                 "merge steps. No plan was made and none was replaced.",
-            .{ step_list.len, planner.PLAN_STEPS_MAX, planner.PLAN_STEPS_MAX },
+            .{ step_count, planner.PLAN_STEPS_MAX, planner.PLAN_STEPS_MAX },
         ), .failed = true };
         if (coordination.coordinator.caller.role == .reviewer) {
             return .{ .text = REVIEWER_STARTS, .failed = true };
@@ -1917,8 +1928,11 @@ fn plan(
             out.* = .{
                 .title = in.title,
                 .summary = in.summary,
+                .who = in.who,
+                .design = in.design,
                 .accept = &.{},
                 .needs = in.needs,
+                .uses = in.uses,
                 .task = in.task,
                 .name = in.name,
                 .model = in.model,
@@ -2069,9 +2083,6 @@ fn plan_create(
     const title = args.get("title").?.string;
     const summary = if (args.get("summary")) |val| val.string else "";
     const list = args.get("steps").?.array.items;
-    if (list.len == 0 or list.len > planner.PLAN_STEPS_MAX) {
-        return .{ .text = "plan refused: too_many_steps", .failed = true };
-    }
     const steps = try arena.alloc(StepIn, list.len);
     for (list, steps, 1..) |val, *step, number| {
         step.* = (parse_plan_step(arena, val) catch |err|
@@ -5176,6 +5187,29 @@ fn expect_coordination_refusal(
     try testing.expectEqualStrings(expected, result.text);
 }
 
+test "runner coordination: plan create keeps design, uses and who of a step" {
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var clock: clock_module.FakeClock = .{ .wall = 61_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .root = "/p",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
+    });
+    defer coordination.deinit();
+    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[{\"title\":\"a\"," ++
+        "\"design\":true,\"who\":\"main\"},{\"title\":\"b\",\"uses\":[1]}]}");
+    try testing.expect(!created.failed);
+    try testing.expectEqualStrings("P1 \"t\" (open, 0/3 done)\n" ++
+        "  [>] 1 Design: a · main · 0/4 criteria passed\n" ++
+        "  [ ] 2 a · main · needs 1\n" ++
+        "  [ ] 3 b · uses 2 (ask main)", created.text);
+}
+
 test "runner coordination: reference plan_create takes a string step" {
     try expect_coordination_refusal(.main,
         \\return select(2, pcall(plan_create, {title = "parity", steps = {"one"}}))
@@ -7902,6 +7936,20 @@ test "runner coordination: plan create, the family and worker give the reference
         try testing.expect(result.failed);
         try testing.expectEqualStrings(case.text, result.text);
     }
+    // A design step counts: eight steps and one design step are nine.
+    const designed = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[{\"title\":\"1\"," ++
+        "\"design\":true},\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\"]}");
+    try testing.expect(designed.failed);
+    try testing.expectEqualStrings(creates[creates.len - 1].text, designed.text);
+    // plan_create{} gives the same texts as plan{}.
+    const empty_list = "{\"title\":\"t\",\"steps\":[]}";
+    const empty = try coordination.plan_action(arena, .plan_create, empty_list);
+    try testing.expect(empty.failed);
+    try testing.expectEqualStrings(no_steps, empty.text);
+    const nine = try coordination.plan_action(arena, .plan_create, "{\"title\":\"t\",\"steps\":" ++
+        "[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\"]}");
+    try testing.expect(nine.failed);
+    try testing.expectEqualStrings(creates[creates.len - 1].text, nine.text);
     // A start without a run or an error omits the key.
     const starts = try with_text(arena, .{ .text = "x" }, .{ .plan = .{
         .plan = 1,

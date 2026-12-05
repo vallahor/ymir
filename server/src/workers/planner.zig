@@ -27,6 +27,8 @@ const STEP_SKILL_BYTES_MAX: u32 = 64;
 pub const DECISION_WHAT_MAX: usize = 200;
 pub const DECISION_TEXT_MAX: usize = 500;
 pub const ENTRY_BYTES_MAX: usize = 65536;
+/// The end of an entry text that was above `ENTRY_BYTES_MAX`.
+pub const ENTRY_CUT = "[cut: entry exceeded 64 KiB]";
 
 /// Stored as its integer; the column CHECKs keep the range.
 pub const StepState = enum(u8) { todo, active, done, skipped, blocked };
@@ -49,9 +51,20 @@ pub const StepIn = struct {
     accept: []const []const u8 = &.{},
     /// Steps (1-based) this one needs ended first.
     needs: []const u32 = &.{},
+    /// Steps (1-based) whose work this one builds on.
+    uses: []const u32 = &.{},
     /// The skill names its owner works with, one per line.
     skills: []const u8 = "",
+    /// A design step comes before this step, and this step needs it.
+    design: bool = false,
 };
+
+/// The steps a plan of `steps` gets: each design step counts.
+pub fn expanded_count(steps: []const StepIn) usize {
+    var count = steps.len;
+    for (steps) |step| count += @intFromBool(step.design);
+    return count;
+}
 
 pub const Criterion = struct {
     text: []const u8,
@@ -65,6 +78,8 @@ pub const Step = struct {
     title: []const u8,
     state: StepState,
     who: []const u8,
+    /// What the step is for, as its plan gave it.
+    summary: []const u8,
     brief: []const u8,
     notes: []const u8,
     /// The skill names, one per line.
@@ -117,6 +132,29 @@ pub fn Result(comptime T: type) type {
     return union(enum) { ok: T, refused: Refusal };
 }
 
+/// True for an open plan with work started: an entry, a step a worker has, or a step changed
+/// since create. `plan` names the row of the plan table.
+const WORK_SQL =
+    \\(EXISTS(SELECT 1 FROM entry e WHERE e.plan = plan.id)
+    \\ OR EXISTS(SELECT 1 FROM step s WHERE s.plan = plan.id AND
+    \\ (s.who NOT IN ('', 'main') OR s.state > 1 OR (s.state = 1 AND s.n > 1)
+    \\ OR s.updated > plan.created OR s.brief <> '' OR s.notes <> '')))
+;
+
+/// The session's other open plans that the create note names; more are not named.
+const OTHERS_MAX: u32 = 16;
+
+/// The session's other open plans as a create found them, oldest first.
+pub const Others = struct {
+    arena: std.mem.Allocator,
+    /// No work was started on them: the create replaced them.
+    replaced: []const i64 = &.{},
+    /// Work was started on them: they stay open.
+    kept: []const Kept = &.{},
+
+    pub const Kept = struct { id: i64, title: []const u8 };
+};
+
 /// Plan ids are integers; ids stay unique after deletes through `plan_seq`.
 pub fn create(
     db: Db,
@@ -127,25 +165,61 @@ pub fn create(
     steps: []const StepIn,
     now_ms: i64,
 ) Error!Result(i64) {
+    return create_noting(db, cwd, session, title, summary, steps, now_ms, null);
+}
+
+/// `create`, and `others` gets the session's other open plans as this create found them.
+pub fn create_noting(
+    db: Db,
+    cwd: []const u8,
+    session: []const u8,
+    title: []const u8,
+    summary: []const u8,
+    steps: []const StepIn,
+    now_ms: i64,
+    others: ?*Others,
+) Error!Result(i64) {
     const clean_title = std.mem.trim(u8, title, " \t\r\n");
     if (clean_title.len == 0) return .{ .refused = .no_title };
-    if (steps.len == 0 or steps.len > PLAN_STEPS_MAX) return .{ .refused = .too_many_steps };
+    if (steps.len == 0 or expanded_count(steps) > PLAN_STEPS_MAX) {
+        return .{ .refused = .too_many_steps };
+    }
     for (steps, 1..) |step, n| {
         if (std.mem.trim(u8, step.title, " \t").len == 0) return .{ .refused = .no_title };
         if (step.accept.len > CRITERIA_MAX) return .{ .refused = .too_many_criteria };
         for (step.accept) |text| if (!one_line(text, CRITERION_BYTES_MAX))
             return .{ .refused = .bad_criterion };
         for (step.needs) |b| if (b < 1 or b > steps.len or b == n) return .{ .refused = .bad_link };
+        for (step.uses) |b| if (b < 1 or b > steps.len or b == n) return .{ .refused = .bad_link };
     }
     try db.begin_immediate();
     var committed = false;
     defer if (!committed) db.rollback();
+    if (others) |found| {
+        var statement = try db.prepare("SELECT id, title, " ++ WORK_SQL ++ " FROM plan " ++
+            "WHERE cwd = ?1 AND session = ?2 AND state = 0 ORDER BY id LIMIT ?3");
+        defer statement.finalize();
+        try statement.bind_text(1, cwd);
+        try statement.bind_text(2, session);
+        try statement.bind_int(3, OTHERS_MAX);
+        var replaced: std.ArrayList(i64) = .empty;
+        var kept: std.ArrayList(Others.Kept) = .empty;
+        while (try statement.step()) {
+            const other = statement.column_int(0);
+            if (statement.column_int(2) == 0) {
+                try replaced.append(found.arena, other);
+            } else try kept.append(found.arena, .{
+                .id = other,
+                .title = try found.arena.dupe(u8, statement.column_text(1)),
+            });
+        }
+        found.replaced = replaced.items;
+        found.kept = kept.items;
+    }
     // The session's open plans with no work started are replaced.
     {
         var statement = try db.prepare(
-            \\DELETE FROM plan WHERE cwd = ?1 AND session = ?2 AND state = 0 AND NOT (
-            \\ EXISTS(SELECT 1 FROM entry e WHERE e.plan = plan.id) OR EXISTS(SELECT 1 FROM step s WHERE s.plan = plan.id AND
-            \\ (s.who NOT IN ('', 'main') OR s.state > 1 OR (s.state = 1 AND s.n > 1) OR s.updated > plan.created OR s.brief <> '' OR s.notes <> '')))
+            "DELETE FROM plan WHERE cwd = ?1 AND session = ?2 AND state = 0 AND NOT " ++ WORK_SQL,
         );
         defer statement.finalize();
         try statement.bind_text(1, cwd);
@@ -175,15 +249,43 @@ pub fn create(
         "INSERT INTO criterion (plan, n, k, text) VALUES (?1, ?2, ?3, ?4)",
     );
     defer criterion_insert.finalize();
+    var design_insert = try db.prepare("INSERT INTO step (plan, n, title, summary, state, who, " ++
+        "updated, skills) VALUES (?1, ?2, 'Design: ' || ?3, '', ?4, ?5, ?6, '')");
+    defer design_insert.finalize();
     var link_insert = try db.prepare(
-        "INSERT OR IGNORE INTO link (plan, a, b, kind) VALUES (?1, ?2, ?3, 0)",
+        "INSERT OR IGNORE INTO link (plan, a, b, kind) VALUES (?1, ?2, ?3, ?4)",
     );
     defer link_insert.finalize();
-    for (steps, 1..) |step, n| {
+    var n: u32 = 0;
+    for (steps, 0..) |step, index| {
+        const step_title = std.mem.trim(u8, step.title, " \t");
+        if (step.design) {
+            n += 1;
+            try design_insert.bind_int(1, id);
+            try design_insert.bind_int(2, n);
+            try design_insert.bind_text(3, step_title);
+            const state: StepState = if (n == 1) .active else .todo;
+            try design_insert.bind_int(4, @backingInt(state));
+            try design_insert.bind_text(5, step.who);
+            try design_insert.bind_int(6, now_ms);
+            _ = try design_insert.step();
+            design_insert.reset();
+            for (DESIGN_CRITERIA, 1..) |text, k| {
+                try criterion_insert.bind_int(1, id);
+                try criterion_insert.bind_int(2, n);
+                try criterion_insert.bind_int(3, @intCast(k));
+                try criterion_insert.bind_text(4, text);
+                _ = try criterion_insert.step();
+                criterion_insert.reset();
+            }
+        }
+        n += 1;
+        assert(n == work_number(steps, index));
+        // A step with a design step is never the first.
         const first = n == 1 and step.needs.len == 0;
         try step_insert.bind_int(1, id);
-        try step_insert.bind_int(2, @intCast(n));
-        try step_insert.bind_text(3, std.mem.trim(u8, step.title, " \t"));
+        try step_insert.bind_int(2, n);
+        try step_insert.bind_text(3, step_title);
         try step_insert.bind_text(4, step.summary);
         try step_insert.bind_int(5, @backingInt(if (first) StepState.active else StepState.todo));
         try step_insert.bind_text(6, step.who);
@@ -193,23 +295,118 @@ pub fn create(
         step_insert.reset();
         for (step.accept, 1..) |text, k| {
             try criterion_insert.bind_int(1, id);
-            try criterion_insert.bind_int(2, @intCast(n));
+            try criterion_insert.bind_int(2, n);
             try criterion_insert.bind_int(3, @intCast(k));
             try criterion_insert.bind_text(4, text);
             _ = try criterion_insert.step();
             criterion_insert.reset();
         }
+        if (step.design) try insert_link(&link_insert, id, n, n - 1, .needs);
         for (step.needs) |b| {
-            try link_insert.bind_int(1, id);
-            try link_insert.bind_int(2, @intCast(n));
-            try link_insert.bind_int(3, b);
-            _ = try link_insert.step();
-            link_insert.reset();
+            try insert_link(&link_insert, id, n, work_number(steps, b - 1), .needs);
+        }
+        for (step.uses) |b| {
+            try insert_link(&link_insert, id, n, work_number(steps, b - 1), .uses);
         }
     }
     try db.commit();
     committed = true;
     return .{ .ok = id };
+}
+
+/// What the create of plan `id` did to the session's other open plans, one "\n" and line for
+/// each: a plan with no work was replaced; a plan with work stays open, and each write then
+/// names its plan.
+pub fn write_create_note(
+    db: Db,
+    out: *std.Io.Writer,
+    id: i64,
+    others: Others,
+) (Error || std.Io.Writer.Error)!void {
+    for (others.replaced) |old| try out.print("\nreplaced P{d} (no work started)", .{old});
+    for (others.kept) |kept| {
+        try out.print("\nkept P{d} ", .{kept.id});
+        try quote_write(out, kept.title);
+        try out.writeAll(" (");
+        try write_work(db, others.arena, out, kept.id);
+        try out.print("): work started, so it stays open. While both are open, every write " ++
+            "needs plan=N (plan={d} for the new plan, plan={d} for this one); show with no plan " ++
+            "shows P{d}. Finish it or drop it (plan action=drop plan={d}).", .{
+            id, kept.id, id, kept.id,
+        });
+    }
+}
+
+/// The work on open plan `id`: "steps 2, 3 active · step 1 done · 4 entries".
+fn write_work(
+    db: Db,
+    arena: std.mem.Allocator,
+    out: *std.Io.Writer,
+    id: i64,
+) (Error || std.Io.Writer.Error)!void {
+    const plan = (try load(db, arena, id)) orelse return;
+    var parts: u32 = 0;
+    for ([_]StepState{ .active, .blocked, .done, .skipped }) |state| {
+        var count: u32 = 0;
+        for (plan.steps) |step| count += @intFromBool(step.state == state);
+        if (count == 0) continue;
+        if (parts > 0) try out.writeAll(" · ");
+        try out.writeAll(if (count == 1) "step" else "steps");
+        var listed: u32 = 0;
+        for (plan.steps) |step| {
+            if (step.state != state) continue;
+            try out.print("{s}{d}", .{ if (listed == 0) " " else ", ", step.n });
+            listed += 1;
+        }
+        try out.print(" {t}", .{state});
+        parts += 1;
+    }
+    var statement = try db.prepare("SELECT count(*) FROM entry WHERE plan = ?1");
+    defer statement.finalize();
+    try statement.bind_int(1, id);
+    const entries = if (try statement.step()) statement.column_int(0) else 0;
+    if (entries > 0) {
+        try out.print("{s}{d} {s}", .{
+            if (parts > 0) " · " else "",
+            entries,
+            if (entries == 1) "entry" else "entries",
+        });
+        parts += 1;
+    }
+    if (parts == 0) try out.writeAll("work started");
+}
+
+/// The criteria of a design step: what its reviewer checks before the work step starts.
+const DESIGN_CRITERIA = [_][]const u8{
+    "Invariants listed",
+    "Design recorded in notes",
+    "Tests include failure cases",
+    "Reviewer approved",
+};
+comptime {
+    assert(DESIGN_CRITERIA.len <= CRITERIA_MAX);
+}
+
+/// The step number of input `index` (0-based) of `steps`: each design step up to it, its own
+/// too, moves it by one.
+pub fn work_number(steps: []const StepIn, index: usize) u32 {
+    assert(index < steps.len);
+    return @intCast(expanded_count(steps[0 .. index + 1]));
+}
+
+fn insert_link(
+    statement: *sqlite.Statement,
+    plan: i64,
+    a: u32,
+    b: u32,
+    kind: LinkKind,
+) Error!void {
+    try statement.bind_int(1, plan);
+    try statement.bind_int(2, a);
+    try statement.bind_int(3, b);
+    try statement.bind_int(4, @backingInt(kind));
+    _ = try statement.step();
+    statement.reset();
 }
 
 fn exec_plan(db: Db, sql: []const u8, id: i64) Error!void {
@@ -249,8 +446,8 @@ pub fn load(db: Db, arena: std.mem.Allocator, id: i64) Error!?Plan {
     var steps: std.ArrayList(Step) = .empty;
     {
         var statement = try db.prepare(
-            "SELECT n, title, state, who, brief, notes, skills FROM step WHERE plan = ?1 " ++
-                "ORDER BY n LIMIT ?2",
+            "SELECT n, title, state, who, brief, notes, skills, summary FROM step " ++
+                "WHERE plan = ?1 ORDER BY n LIMIT ?2",
         );
         defer statement.finalize();
         try statement.bind_int(1, id);
@@ -264,6 +461,7 @@ pub fn load(db: Db, arena: std.mem.Allocator, id: i64) Error!?Plan {
                     statement.column_int(2),
                 ) orelse return error.Mismatch,
                 .who = try arena.dupe(u8, statement.column_text(3)),
+                .summary = try arena.dupe(u8, statement.column_text(7)),
                 .brief = try arena.dupe(u8, statement.column_text(4)),
                 .notes = try arena.dupe(u8, statement.column_text(5)),
                 .skills = try arena.dupe(u8, statement.column_text(6)),
@@ -530,6 +728,23 @@ pub fn clip_brief(arena: std.mem.Allocator, brief: []const u8) error{OutOfMemory
 
 /// The plan as a short outline, one line per step: what plan show and create give.
 pub fn write_outline(out: *std.Io.Writer, plan: Plan) std.Io.Writer.Error!void {
+    return write_outline_of(out, plan, 0);
+}
+
+/// True when step `a` needs or uses step `b`, or `b` needs or uses `a`.
+fn linked(plan: Plan, a: u32, b: u32) bool {
+    if (a < 1 or b < 1 or a > plan.steps.len or b > plan.steps.len) return false;
+    const first = plan.steps[a - 1];
+    const second = plan.steps[b - 1];
+    return std.mem.findScalar(u32, first.needs, b) != null or
+        std.mem.findScalar(u32, first.uses, b) != null or
+        std.mem.findScalar(u32, second.needs, a) != null or
+        std.mem.findScalar(u32, second.uses, a) != null;
+}
+
+/// The outline with the line of step `only` and of each step linked to it; `only` 0 gives every
+/// step. A step's worker reads its own part: the rest of the list stays behind plan show.
+pub fn write_outline_of(out: *std.Io.Writer, plan: Plan, only: u32) std.Io.Writer.Error!void {
     var done: u32 = 0;
     for (plan.steps) |step| done += @intFromBool(ended(step.state));
     try out.print("P{d} ", .{plan.id});
@@ -537,6 +752,7 @@ pub fn write_outline(out: *std.Io.Writer, plan: Plan) std.Io.Writer.Error!void {
     try out.print(" ({t}, {d}/{d} done)", .{ plan.state, done, plan.steps.len });
     if (plan.summary.len > 0) try out.print("\n  {s}", .{plan.summary});
     for (plan.steps) |step| {
+        if (only > 0 and step.n != only and !linked(plan, only, step.n)) continue;
         const mark: u8 = switch (step.state) {
             .todo => ' ',
             .active => '>',
@@ -570,6 +786,26 @@ pub fn write_outline(out: *std.Io.Writer, plan: Plan) std.Io.Writer.Error!void {
             try out.print(" · {d}/{d} criteria passed", .{ passed, step.criteria.len });
         }
     }
+}
+
+/// The step's summary, criteria with their state, and notes: what its worker and a reviewer of
+/// it get in their task.
+pub fn write_step_delivery(out: *std.Io.Writer, step: Step) std.Io.Writer.Error!void {
+    try out.print(
+        "Step {d}: {s}\nSummary: {s}\nAcceptance checks:\n",
+        .{ step.n, step.title, step.summary },
+    );
+    if (step.criteria.len == 0) try out.writeAll("No acceptance criteria.\n");
+    for (step.criteria, 1..) |criterion, k| {
+        const status = if (criterion.pass) |pass|
+            (if (pass) "passed" else "failed")
+        else
+            "unchecked";
+        try out.print("{d}. {s} ({s}", .{ k, criterion.text, status });
+        if (criterion.note.len > 0) try out.print(": {s}", .{criterion.note});
+        try out.writeAll(")\n");
+    }
+    try out.print("Notes:\n{s}", .{if (step.notes.len > 0) step.notes else "No notes yet."});
 }
 
 /// "\nDecisions:\n" and one line per decision of plan `id`, oldest first; nothing with none.
@@ -663,6 +899,15 @@ pub fn drop(db: Db, id: i64) Error!Result(void) {
     return .{ .ok = {} };
 }
 
+/// `body` when it fits an entry. A longer one keeps its start, cut at a UTF-8 boundary, and
+/// ends with `ENTRY_CUT`; the marker counts toward the limit.
+pub fn entry_clip(arena: std.mem.Allocator, body: []const u8) error{OutOfMemory}![]const u8 {
+    if (body.len <= ENTRY_BYTES_MAX) return body;
+    var end = ENTRY_BYTES_MAX - ENTRY_CUT.len;
+    while (end > 0 and body[end] & 0xc0 == 0x80) end -= 1;
+    return std.mem.concat(arena, u8, &.{ body[0..end], ENTRY_CUT });
+}
+
 /// Adds an entry to step `n`. A review carries a verdict; other kinds carry none.
 pub fn add_entry(
     db: Db,
@@ -714,15 +959,62 @@ fn step_count(db: Db, id: i64) Error!?u32 {
     return @intCast(statement.column_int(0));
 }
 
-/// The verdict of `author`'s latest review entry on any plan; none when it wrote none.
+/// The verdict of `author`'s latest review entry on any plan, else its verdict on its run
+/// (work on no plan step); none when it wrote neither.
 pub fn review_verdict(db: Db, author: []const u8) Error!Verdict {
     if (author.len == 0) return .none;
-    var statement = try db.prepare("SELECT verdict FROM entry WHERE kind = 2 AND author = ?1 " ++
-        "ORDER BY id DESC LIMIT 1");
+    {
+        var statement = try db.prepare("SELECT verdict FROM entry WHERE kind = 2 AND " ++
+            "author = ?1 ORDER BY id DESC LIMIT 1");
+        defer statement.finalize();
+        try statement.bind_text(1, author);
+        if (try statement.step()) {
+            return std.enums.fromInt(Verdict, statement.column_int(0)) orelse error.Mismatch;
+        }
+    }
+    var statement = try db.prepare("SELECT verdict FROM run_verdict WHERE author = ?1");
     defer statement.finalize();
     try statement.bind_text(1, author);
     if (!try statement.step()) return .none;
     return std.enums.fromInt(Verdict, statement.column_int(0)) orelse error.Mismatch;
+}
+
+/// A verdict on a run with no plan step stays as long as a worker run.
+const RUN_VERDICT_KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
+
+/// The verdict of review run `author` when what it reviews is on no plan step: it belongs to
+/// the run, and the latest one replaces the last. Older rows of other runs go on each write.
+pub fn add_run_verdict(
+    db: Db,
+    author: []const u8,
+    verdict: Verdict,
+    body: []const u8,
+    now_ms: i64,
+) Error!void {
+    assert(author.len != 0);
+    assert(verdict != .none);
+    assert(body.len != 0 and body.len <= ENTRY_BYTES_MAX);
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    {
+        var old = try db.prepare("DELETE FROM run_verdict WHERE created < ?1");
+        defer old.finalize();
+        try old.bind_int(1, now_ms - RUN_VERDICT_KEEP_MS);
+        _ = try old.step();
+    }
+    {
+        var statement = try db.prepare("INSERT OR REPLACE INTO run_verdict (author, verdict, " ++
+            "body, created) VALUES (?1, ?2, ?3, ?4)");
+        defer statement.finalize();
+        try statement.bind_text(1, author);
+        try statement.bind_int(2, @backingInt(verdict));
+        try statement.bind_text(3, body);
+        try statement.bind_int(4, now_ms);
+        _ = try statement.step();
+    }
+    try db.commit();
+    committed = true;
 }
 
 /// The latest review verdict of step `n`; none when no review was written.
@@ -861,6 +1153,37 @@ test "workers planner: create activates the first step; a plan without work is r
         &.{.{ .title = "a", .accept = &.{"two\nlines"} }},
         10,
     )).refused);
+}
+
+test "workers planner: create puts a design step before its work step and maps the links" {
+    var t = try TestPlanner.init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const id = (try create(t.db, "/p", "s1", "Ship", "", &.{
+        .{ .title = "one" },
+        .{ .title = "two", .design = true, .who = "yw_a", .needs = &.{1} },
+        .{ .title = "three", .uses = &.{2} },
+    }, 10)).ok;
+    const plan = (try load(t.db, arena.allocator(), id)).?;
+    try testing.expectEqual(4, plan.steps.len);
+    try testing.expectEqualStrings("Design: two", plan.steps[1].title);
+    try testing.expectEqualStrings("yw_a", plan.steps[1].who);
+    try testing.expectEqual(4, plan.steps[1].criteria.len);
+    try testing.expectEqualStrings("Reviewer approved", plan.steps[1].criteria[3].text);
+    // The design step has no links; its work step needs it and the step the input named.
+    try testing.expectEqual(0, plan.steps[1].needs.len);
+    try testing.expectEqualStrings("two", plan.steps[2].title);
+    try testing.expectEqualSlices(u32, &.{ 1, 2 }, plan.steps[2].needs);
+    try testing.expectEqualSlices(u32, &.{3}, plan.steps[3].uses);
+    try testing.expectEqual(StepState.active, plan.steps[0].state);
+    // Seven steps and two design steps are more than a plan has.
+    var many: [7]StepIn = @splat(.{ .title = "a" });
+    many[0].design = true;
+    many[1].design = true;
+    try testing.expectEqual(9, expanded_count(&many));
+    const too_many = try create(t.db, "/p", "s1", "x", "", &many, 10);
+    try testing.expectEqual(Refusal.too_many_steps, too_many.refused);
 }
 
 test "workers planner: acceptance gate, checker rule, next step, and the plan ends" {

@@ -1473,6 +1473,168 @@ test "workers tools: plan with a create action shows the outline" {
     try testing.expect(!created.failed);
 }
 
+test "workers tools: plan create adds a design step and keeps uses and who" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const created = try rig.go("text(tools.plan{action='create', title='Ship', steps={" ++
+        "{title='build', design=true, accept={'tests pass'}, task='Build it.', " ++
+        "scout_skip='no files'}, {title='docs', uses={1}, who='main'}}})");
+    try testing.expect(!created.failed);
+    // The design step comes before its work step; needs and uses name the work steps.
+    try testing.expectEqualStrings("P1 \"Ship\" (open, 0/3 done)\n" ++
+        "  [>] 1 Design: build · 0/4 criteria passed\n" ++
+        "  [ ] 2 build · needs 1 · 0/1 criteria passed\n" ++
+        "  [ ] 3 docs · main · uses 2\n" ++
+        // The task of input 1 belongs to its work step, which waits for the design.
+        "step 2: worker: not started: step 2 needs step [1] to end first", created.text);
+    const made = (try planner.load(rig.planner_db, rig.arena.allocator(), 1)) orelse
+        return error.TestUnexpectedResult;
+    const design = [_][]const u8{
+        "Invariants listed",
+        "Design recorded in notes",
+        "Tests include failure cases",
+        "Reviewer approved",
+    };
+    try testing.expectEqual(design.len, made.steps[0].criteria.len);
+    for (design, made.steps[0].criteria) |want, criterion| {
+        try testing.expectEqualStrings(want, criterion.text);
+    }
+}
+
+test "workers tools: plan create tells what it did to the other open plans" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    _ = try rig.go("return tools.plan{action='create', title='Old', steps={'a'}}");
+    const second = try rig.go("text(tools.plan{action='create', title='Mid', steps={'a', 'b'}})");
+    try testing.expectEqualStrings("P2 \"Mid\" (open, 0/2 done)\n  [>] 1 a\n  [ ] 2 b\n" ++
+        "replaced P1 (no work started)", second.text);
+    _ = try rig.go("return tools.plan{action='entry', step=1, kind='report', text='did it'}");
+    const third = try rig.go("text(tools.plan{action='create', title='New', steps={'x'}})");
+    try testing.expectEqualStrings("P3 \"New\" (open, 0/1 done)\n  [>] 1 x\n" ++
+        "kept P2 \"Mid\" (step 1 active · 1 entry): work started, so it stays open. While " ++
+        "both are open, every write needs plan=N (plan=3 for the new plan, plan=2 for this " ++
+        "one); show with no plan shows P3. Finish it or drop it (plan action=drop " ++
+        "plan=2).", third.text);
+}
+
+test "workers tools: plan entry says what it saved and refuses with the reason" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    _ = try rig.go("return tools.plan{action='create', title='Ship', steps={'build'}}");
+    const long = try arena.alloc(u8, 70000);
+    @memset(long, 'x');
+    const saved = [_][2][]const u8{
+        .{
+            "{\"action\":\"entry\",\"step\":1,\"kind\":\"report\",\"text\":\"ran the checks\"}",
+            "P1.1 report saved",
+        },
+        .{
+            "{\"action\":\"entry\",\"step\":1,\"kind\":\"review\",\"verdict\":\"approve\"," ++
+                "\"text\":\"all checks passed\"}",
+            "P1.1 review saved as main (own review): no reviewer run (of=) recorded it.",
+        },
+        .{
+            "{\"action\":\"entry\",\"plan\":1,\"step\":1,\"kind\":\"task\"," ++
+                "\"text\":\"the step is done\"}",
+            "P1.1 task saved\nAn entry records text; it does not close the step. Close it with " ++
+                "step_done{step=1}.",
+        },
+        .{
+            try std.fmt.allocPrint(
+                arena,
+                "{{\"action\":\"entry\",\"step\":1,\"kind\":\"fix\",\"text\":\"{s}\"}}",
+                .{long},
+            ),
+            "P1.1 fix saved (cut to 64 KiB)",
+        },
+    };
+    for (saved) |case| {
+        const result = try rig.coordinator.call(arena, .plan, case[0]);
+        try testing.expect(!result.failed);
+        try testing.expectEqualStrings(case[1], result.text);
+    }
+    // The entry that was too long keeps its start and ends with the cut marker.
+    var last = try rig.planner_db.prepare(
+        "SELECT length(CAST(body AS BLOB)), substr(body, -29) FROM entry ORDER BY id DESC LIMIT 1",
+    );
+    defer last.finalize();
+    try testing.expect(try last.step());
+    try testing.expectEqual(65536, last.column_int(0));
+    try testing.expectEqualStrings("x[cut: entry exceeded 64 KiB]", last.column_text(1));
+
+    const refused = [_][2][]const u8{
+        .{
+            "{\"action\":\"entry\",\"step\":1,\"text\":\"t\"}",
+            "plan: kind is task, report, review or fix.",
+        },
+        .{
+            "{\"action\":\"entry\",\"step\":1,\"kind\":\"report\",\"verdict\":\"approve\"," ++
+                "\"text\":\"t\"}",
+            "plan: invalid entry kind or verdict",
+        },
+        .{
+            "{\"action\":\"entry\",\"step\":1,\"kind\":\"review\",\"text\":\"t\"}",
+            "plan: invalid entry kind or verdict",
+        },
+        .{
+            "{\"action\":\"entry\",\"step\":1,\"kind\":\"report\",\"text\":\" \\n\"}",
+            "plan: entry text is empty",
+        },
+        .{
+            "{\"action\":\"entry\",\"step\":7,\"kind\":\"report\",\"text\":\"t\"}",
+            "plan: P1 has no step 7: give plan=N and step=N. Open plans here: P1. me() shows " ++
+                "your plan and step; plan{action=\"list\"} lists this project's plans.",
+        },
+        .{
+            "{\"action\":\"entry\",\"plan\":1,\"step\":7,\"kind\":\"report\",\"text\":\"t\"}",
+            "plan: entry step does not exist",
+        },
+    };
+    for (refused) |case| {
+        const result = try rig.coordinator.call(arena, .plan, case[0]);
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings(case[1], result.text);
+    }
+}
+
+test "workers tools: plan create refusals name the limit and say that no plan was made" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const cases = [_][2][]const u8{
+        .{
+            "{\"action\":\"create\",\"title\":\" \",\"steps\":[\"a\"]}",
+            "plan create needs a title.",
+        },
+        .{
+            // Eight steps and one design step are nine steps.
+            "{\"action\":\"create\",\"title\":\"t\",\"steps\":[{\"title\":\"1\"," ++
+                "\"design\":true}," ++
+                "\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\"]}",
+            "plan create: 9 steps (design steps count), the most a plan has is 8: a plan is " ++
+                "one delivery. Split the work into plans of at most 8 steps, or merge steps. " ++
+                "No plan was made and none was replaced.",
+        },
+        .{
+            "{\"action\":\"create\",\"title\":\"t\",\"steps\":[\"a\",{\"title\":\"b\"," ++
+                "\"accept\":" ++
+                "[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\"]}]}",
+            "plan create: step 2 has 9 accept criteria, at most 8. No plan was made.",
+        },
+    };
+    for (cases) |case| {
+        const result = try rig.coordinator.call(arena, .plan, case[0]);
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings(case[1], result.text);
+        try testing.expectEqual(0, rig.coordinator.caller.plan);
+    }
+}
+
 test "workers tools: plan lists, records a decision and drops the plan" {
     var rig: Rig = undefined;
     try rig.init();
@@ -1562,6 +1724,121 @@ test "workers tools: plan, close and review keep the acceptance gate" {
     try testing.expect(std.mem.find(u8, after.text, "plan: entry needs plan=N: you have no " ++
         "open plan. me() shows your plan and step; plan{action=\"list\"} lists this " ++
         "project's plans.") != null);
+}
+test "workers tools: step packet gives a step worker the done contract and the criteria" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    _ = try rig.go("return tools.plan{action=\"create\", title=\"Ship\", steps={" ++
+        "{title=\"build\", summary=\"the binary\", accept={\"tests pass\"}}, " ++
+        "{title=\"docs\", needs={1}}, {title=\"other\"}}}");
+    const started = try rig.go(
+        "return start{task='Build it.', step=1, scout_skip='no files'}.text",
+    );
+    try testing.expect(!started.failed);
+    const run = rig.scheduler.actor.get(0);
+    const want = try std.fmt.allocPrint(testing.allocator, "Build it.\n\nYou work on step 1 of " ++
+        "plan P1. End your work with done{{status, summary, checks}} in codemode " ++
+        "(status=\"blocked\" with the reason when you cannot go on); the plan's owner closes " ++
+        "the step with close{{step=1}} (its criteria: after another agent checked them). Your " ++
+        "final answer becomes the step's report: say what you did, the files and the gate " ++
+        "there. Ask the worker of a step yours uses with msg{{to=...}}; plan{{plan=1}} shows " ++
+        "the plan.\n" ++
+        // Step 3 has no link to step 1: it stays behind plan show.
+        "P1 \"Ship\" (open, 0/3 done)\n  [>] 1 build · {s} · 0/1 criteria passed\n" ++
+        "  [ ] 2 docs · needs 1\n" ++
+        "Step 1: build\nSummary: the binary\nAcceptance checks:\n1. tests pass (unchecked)\n" ++
+        "Notes:\nNo notes yet.", .{run.id});
+    defer testing.allocator.free(want);
+    try testing.expectEqualStrings(want, run.task);
+}
+
+test "workers tools: step packet of a step with no criteria names the owner's close rule" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    _ = try rig.go("return tools.plan{action=\"create\", title=\"Ship\", " ++
+        "steps={{title=\"build\"}}}");
+    const started = try rig.go(
+        "return start{task='Build it.', step=1, scout_skip='no files'}.text",
+    );
+    try testing.expect(!started.failed);
+    const task = rig.scheduler.actor.get(0).task;
+    try testing.expect(std.mem.find(u8, task, "the plan's owner closes the step with " ++
+        "close{step=1} when your work and its checks pass (no criteria: no other agent's " ++
+        "check is needed). Your final answer") != null);
+    try testing.expect(std.mem.endsWith(u8, task, "Step 1: build\nSummary: \n" ++
+        "Acceptance checks:\nNo acceptance criteria.\nNotes:\nNo notes yet."));
+}
+
+test "workers tools: reviewer packet gives the step's criteria and the review call" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    _ = try rig.go("return tools.plan{action=\"create\", title=\"Ship\", steps={" ++
+        "{title=\"build\", summary=\"the binary\", accept={\"tests pass\"}}}}");
+    const started = try rig.go(
+        "return start{task='Build it.', step=1, scout_skip='no files'}.text",
+    );
+    try testing.expect(!started.failed);
+    const code = try std.fmt.allocPrint(testing.allocator, "return start{{task='Review it.', " ++
+        "of='{s}', name='rev', scout_skip='no files'}}.text", .{rig.scheduler.actor.get(0).id});
+    defer testing.allocator.free(code);
+    const reviewer = try rig.go(code);
+    try testing.expect(!reviewer.failed);
+    try testing.expectEqualStrings("Review it.\n\nReview P1 step 1:\nStep 1: build\n" ++
+        "Summary: the binary\nAcceptance checks:\n1. tests pass (unchecked)\nNotes:\n" ++
+        "No notes yet.\nRecord your verdict in codemode: review{plan=1,step=1," ++
+        "verdict=\"approve\",text=\"all checks passed\"} — or verdict=\"changes\" with what " ++
+        "failed. If the step has acceptance criteria, also write checks={{n,pass,note}} with " ++
+        "tools.plan{action=\"step\",plan=1,step=1,checks=...}. An approve does not close the " ++
+        "step: its owner closes it.", rig.scheduler.actor.get(1).task);
+}
+
+test "workers tools: a review of work on no plan step goes on the reviewer's run" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const started = try rig.go(
+        "return start{task='Build it.', name='builder', scout_skip='no files'}.text",
+    );
+    try testing.expect(!started.failed);
+    const code = try std.fmt.allocPrint(arena, "return start{{task='Review it.', of='{s}', " ++
+        "name='rev', scout_skip='no files'}}.text", .{rig.scheduler.actor.get(0).id});
+    const reviewer = try rig.go(code);
+    try testing.expect(!reviewer.failed);
+    try testing.expectEqualStrings("Review it.\n\nWhat you review is on no plan step. Record " ++
+        "your verdict on your run in codemode: review{verdict=\"approve\",text=\"all checks " ++
+        "passed\"} — or verdict=\"changes\" with what failed (no plan or " ++
+        "step).", rig.scheduler.actor.get(1).task);
+
+    // The parent's own review with no step is no run verdict.
+    const review = "{\"action\":\"entry\",\"kind\":\"review\",\"verdict\":\"changes\"," ++
+        "\"text\":\"fix the leak\"}";
+    const own = try rig.coordinator.call(arena, .plan, review);
+    try testing.expect(own.failed);
+    try testing.expectEqualStrings("plan: entry needs plan=N: you have no open plan. me() shows " ++
+        "your plan and step; plan{action=\"list\"} lists this project's plans.", own.text);
+
+    const id = rig.scheduler.actor.get(1).id;
+    try testing.expectEqual(planner.Verdict.none, try planner.review_verdict(rig.planner_db, id));
+    rig.coordinator.caller.id = id;
+    rig.coordinator.caller.role = .reviewer;
+    const saved = try rig.coordinator.call(arena, .plan, review);
+    try testing.expect(!saved.failed);
+    try testing.expectEqualStrings(
+        try std.fmt.allocPrint(arena, "review saved on run {s} (no plan step)", .{id}),
+        saved.text,
+    );
+    const changes = try planner.review_verdict(rig.planner_db, id);
+    try testing.expectEqual(planner.Verdict.changes, changes);
+    // The latest verdict of the run replaces the last one.
+    const again = try rig.coordinator.call(arena, .plan, "{\"action\":\"entry\",\"kind\":" ++
+        "\"review\",\"verdict\":\"approve\",\"text\":\"the leak is gone\"}");
+    try testing.expect(!again.failed);
+    const approve = try planner.review_verdict(rig.planner_db, id);
+    try testing.expectEqual(planner.Verdict.approve, approve);
 }
 
 test "workers tools: plan payload refusals come before the planner" {
