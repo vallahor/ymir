@@ -110,3 +110,242 @@ test "btw: Cmd+N forks a side session out of the list; Cmd+N and Cmd+Shift+T sho
     try testing.expect(std.mem.find(u8, t.recorded(), "is it tested?") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), REPLY) != null);
 }
+
+test "btw: forked side session inherits parent model, thinking and mode without host default" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: client_file.fixture.Fixture = .{ .host_model = false };
+    defer host.stop(io);
+    try host.start(gpa, io, &.{ "--text", REPLY });
+    var client: client_file.Client = try .init(gpa, io, .{
+        .name = "btw-settings-test",
+        .timeout_ms = client_file.fixture.TIMEOUT_MS,
+    });
+    defer client.deinit();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try client.connect(host.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const project: link.Project = .{ .id = hello.host.?.projects[0].id };
+    _ = try client.call(arena, .@"session/create", .{ .project = project.id });
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1440, .height = 900 }, 1));
+    defer t.deinit();
+
+    try link.load_sessions(&app, &client, arena, project);
+    const parent = try arena.dupe(u8, app.session_id(0));
+    try link.open(&app, &client, arena, parent);
+    // Write session-scoped model, thinking and access mode on the parent.
+    var values: std.json.ObjectMap = .{};
+    try values.put(arena, "model", .{ .string = "fake/m" });
+    try values.put(arena, "thinking", .{ .string = "high" });
+    try values.put(arena, "mode", .{ .string = "ask" });
+    _ = try client.call(arena, .@"settings/write", .{
+        .session = parent,
+        .scope = .session,
+        .values = .{ .object = values },
+    });
+    try link.open(&app, &client, arena, parent);
+    try testing.expectEqualStrings("fake/m", app.status.model());
+    try testing.expectEqual(.high, app.status.thinking_level());
+    try testing.expect(std.mem.startsWith(u8, app.status.access_label(), "Ask"));
+
+    // "/btw question" forks with the parent's model, thinking and mode and gets the reply.
+    _ = try t.settle(ctx, &app);
+    app.composer.set_text("/btw  does fork keep model?\n");
+    app.intent = .{ .submit = .queue };
+    try link.perform(&app, &client, arena, project);
+    const side = try arena.dupe(u8, app.current().?);
+    try testing.expect(std.mem.startsWith(u8, side, "b_"));
+    try testing.expectEqualStrings("fake/m", app.status.model());
+    try testing.expectEqual(.high, app.status.thinking_level());
+    try testing.expect(std.mem.startsWith(u8, app.status.access_label(), "Ask"));
+    try finish_turn(&app, &client, arena);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "No model is set.") == null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "does fork keep model?") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), REPLY) != null);
+}
+
+test "btw: center tab lifecycle, Ctrl+Tab, unused drop and Cmd+Shift+T reopen" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: client_file.fixture.Fixture = .{};
+    defer host.stop(io);
+    try host.start(gpa, io, &.{ "--text", REPLY });
+    var client: client_file.Client = try .init(gpa, io, .{
+        .name = "btw-tab-test",
+        .timeout_ms = client_file.fixture.TIMEOUT_MS,
+    });
+    defer client.deinit();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try client.connect(host.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const project: link.Project = .{ .id = hello.host.?.projects[0].id };
+    _ = try client.call(arena, .@"session/create", .{ .project = project.id });
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1440, .height = 900 }, 1));
+    defer t.deinit();
+
+    try link.load_sessions(&app, &client, arena, project);
+    const parent = try arena.dupe(u8, app.session_id(0));
+    try link.open(&app, &client, arena, parent);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("main_tab") != null);
+    try testing.expect(ctx.find_tag("btw_tab") == null);
+    try testing.expect(app.is_current(0));
+
+    // Cmd+N opens /btw as a closable center tab next to Main; sidebar keeps parent row current.
+    try press(&t, ctx, &app, 'n', CMD);
+    try link.perform(&app, &client, arena, project);
+    const unused_side = try arena.dupe(u8, app.current().?);
+    try testing.expect(std.mem.startsWith(u8, unused_side, "b_"));
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("main_tab") != null);
+    try testing.expect(ctx.find_tag("btw_tab") != null);
+    try testing.expect(ctx.find_tag("btw_close") != null);
+    try testing.expect(app.is_current(0));
+    try testing.expectEqual(1, app.session_count());
+
+    // Hovering /btw tab shows Odin's btw_tip (may wrap across tooltip lines) after hover delay.
+    try t.move_to(ctx, "btw_tab");
+    _ = try t.settle(ctx, &app);
+    t.clock_ms += 500;
+    _ = try t.settle(ctx, &app);
+    var tip_joined: std.ArrayList(u8) = .empty;
+    defer tip_joined.deinit(gpa);
+    for (ctx.commands.items) |cmd| {
+        if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+        if (tip_joined.items.len > 0) try tip_joined.append(gpa, ' ');
+        try tip_joined.appendSlice(gpa, ctx.event_text(cmd.kind.text.text));
+    }
+    try testing.expectEqualStrings(@import("Btw.zig").TEXT_TIP, tip_joined.items);
+
+    // Clicking Main tab returns to parent while keeping the /btw tab visible.
+    try t.click_tag(ctx, "main_tab");
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqualStrings(parent, app.current().?);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("btw_tab") != null);
+    try testing.expect(app.is_current(0));
+
+    // Ctrl+Tab walks Main -> /btw -> worker -> Main, and Ctrl+Shift+Tab walks backward.
+    try app.update_worker(.{ .session = "w_tab", .state = "running" });
+    app.open_worker(0);
+    app.toggle_worker_tab_pin(0);
+    app.activate_worker_tab(null);
+    _ = try t.settle(ctx, &app);
+    try t.press_key(.tab, .{ .ctrl = true });
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqualStrings(unused_side, app.current().?);
+    try testing.expectEqual(null, app.active_worker_tab());
+    _ = try t.settle(ctx, &app);
+    try t.press_key(.tab, .{ .ctrl = true });
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqual(@as(?u32, 0), app.active_worker_tab());
+    _ = try t.settle(ctx, &app);
+    try t.press_key(.tab, .{ .ctrl = true });
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqualStrings(parent, app.current().?);
+    try testing.expectEqual(null, app.active_worker_tab());
+    // Re-add the synthetic worker (not on the host) after open(parent) refreshed workers/list.
+    try app.update_worker(.{ .session = "w_tab", .state = "running" });
+    app.open_worker(0);
+    app.toggle_worker_tab_pin(0);
+    app.activate_worker_tab(null);
+    _ = try t.settle(ctx, &app);
+    try t.press_key(.tab, .{ .ctrl = true, .shift = true });
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqual(@as(?u32, 0), app.active_worker_tab());
+    _ = try t.settle(ctx, &app);
+    try t.press_key(.tab, .{ .ctrl = true, .shift = true });
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqualStrings(unused_side, app.current().?);
+    try testing.expectEqual(null, app.active_worker_tab());
+
+    // Closing an unused /btw tab returns to Main, hides the tab, and deletes the unused copy.
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "btw_close");
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqualStrings(parent, app.current().?);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("btw_tab") == null);
+    const unused_dir = try std.fs.path.join(
+        arena,
+        &.{ host.project(), ".ymir", "local", "sessions", unused_side },
+    );
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, unused_dir, .{}));
+
+    // A used /btw (sent via "/btw question") stays on disk after Cmd+W and Cmd+Shift+T reopens it.
+    app.composer.set_text("/btw  keep my history\n");
+    app.intent = .{ .submit = .queue };
+    try link.perform(&app, &client, arena, project);
+    const used_side = try arena.dupe(u8, app.current().?);
+    try testing.expect(!std.mem.eql(u8, unused_side, used_side));
+    try finish_turn(&app, &client, arena);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("btw_tab") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), REPLY) != null);
+
+    // Cmd+W closes the active /btw tab back to Main; Cmd+W on Main does not close Main.
+    try press(&t, ctx, &app, 'w', CMD);
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqualStrings(parent, app.current().?);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("btw_tab") == null);
+    try press(&t, ctx, &app, 'w', CMD);
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqualStrings(parent, app.current().?);
+
+    // Cmd+Shift+T reopens the last used /btw with its history and restores the /btw tab.
+    try press(&t, ctx, &app, 't', CMD_SHIFT);
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqualStrings(used_side, app.current().?);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("btw_tab") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "keep my history") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), REPLY) != null);
+
+    // Slash menu "/btw": selecting it inserts "/btw ", submitting opens/switches to the /btw tab.
+    try t.click_tag(ctx, "main_tab");
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqualStrings(parent, app.current().?);
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, project);
+    app.focus = .composer;
+    try t.write_text("/bt");
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, project);
+    try t.press_key(.enter, .none);
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqualStrings("/btw ", app.composer.text());
+    try t.press_key(.enter, .none);
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqualStrings(used_side, app.current().?);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("btw_tab") != null);
+}

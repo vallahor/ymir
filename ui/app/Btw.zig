@@ -1,12 +1,14 @@
 //! /btw: a side chat beside a session. The host forks the session (`session/fork` side "btw")
-//! into a session of its own, out of the session lists; ⌘N shows it (a new copy when the
-//! session has none), ⌘⇧T shows the last one again, "/btw question" asks it there.
-//! reference: src/gui/app_btw.odin:11 (the design), :44 (btw_open).
+//! into a session of its own, out of the session lists; ⌘N shows it as a center tab next to Main
+//! (a new copy when the session has none), ⌘⇧T reopens the last used one, and "/btw question"
+//! asks it there.
+//! reference: src/gui/app_btw.odin:11 (the design), :44 (btw_open), :85 (btw_close).
 const Btw = @This();
 const std = @import("std");
 const ymir_client = @import("ymir_client");
 
 const ID_MAX = ymir_client.client.SESSION_ID_BYTES_MAX;
+const ENTRIES_MAX: usize = 16;
 
 /// What a /btw key asks (src/gui/app_input.odin:288, :291).
 pub const Open = enum { side, reopen };
@@ -14,12 +16,48 @@ pub const Open = enum { side, reopen };
 /// The refusal when the session on screen has no history yet (src/i18n/i18n.odin:2345).
 pub const TEXT_FIRST = "/btw starts after the session's first message";
 
-/// The session whose side session is known, and that side session: one pair, the last one
-/// made or shown in this run.
-parent_bytes: [ID_MAX]u8 = undefined,
-parent_len: u8 = 0,
-side_bytes: [ID_MAX]u8 = undefined,
-side_len: u8 = 0,
+/// Tooltip for the `/btw` center tab (src/i18n/i18n.odin:2340).
+pub const TEXT_TIP = "A side chat on a copy of this session, in the session's security mode" ++
+    " · ⌘N · reopen the last one ⌘⇧T";
+
+/// The side session removed by `close`: unused copies are deleted, used ones kept for ⌘⇧T.
+pub const Closed = struct {
+    side_bytes: [ID_MAX]u8 = undefined,
+    side_len: u8 = 0,
+    used: bool = false,
+
+    pub fn side(closed: *const Closed) []const u8 {
+        return closed.side_bytes[0..closed.side_len];
+    }
+};
+
+const Entry = struct {
+    parent_bytes: [ID_MAX]u8 = undefined,
+    parent_len: u8 = 0,
+    /// Open `/btw` tab side session id; empty when closed.
+    side_bytes: [ID_MAX]u8 = undefined,
+    side_len: u8 = 0,
+    /// True once a turn runs in `side` or when `side` was reopened with history.
+    used: bool = false,
+    /// Most recently closed used `/btw` session id for ⌘⇧T reopen.
+    last_bytes: [ID_MAX]u8 = undefined,
+    last_len: u8 = 0,
+
+    fn parent(entry: *const Entry) []const u8 {
+        return entry.parent_bytes[0..entry.parent_len];
+    }
+
+    fn side(entry: *const Entry) []const u8 {
+        return entry.side_bytes[0..entry.side_len];
+    }
+
+    fn last(entry: *const Entry) []const u8 {
+        return entry.last_bytes[0..entry.last_len];
+    }
+};
+
+entries: [ENTRIES_MAX]Entry = @splat(.{}),
+count: u8 = 0,
 
 comptime {
     std.debug.assert(ID_MAX <= std.math.maxInt(u8));
@@ -34,36 +72,123 @@ pub fn command(text: []const u8) ?[]const u8 {
     return std.mem.trim(u8, rest, " \t\r\n");
 }
 
-/// The session a /btw belongs to: `current`, or its parent when `current` is the side session
-/// (src/gui/app_btw.odin:22, btw_parent).
+/// The session a /btw belongs to: `current`, or its parent when `current` is an open side
+/// session (src/gui/app_btw.odin:22, btw_parent).
 pub fn parent_of(btw: *const Btw, current: []const u8) []const u8 {
-    if (btw.side_len > 0 and std.mem.eql(u8, btw.side(), current)) return btw.parent();
+    for (btw.entries[0..btw.count]) |*entry| {
+        if (entry.side_len > 0 and std.mem.eql(u8, entry.side(), current)) return entry.parent();
+    }
     return current;
 }
 
-/// The known side session of `parent_id`, else null.
-pub fn side_of(btw: *const Btw, parent_id: []const u8) ?[]const u8 {
-    if (btw.side_len == 0) return null;
-    if (!std.mem.eql(u8, btw.parent(), parent_id)) return null;
-    return btw.side();
+/// True when `current` is an active `/btw` side session.
+pub fn is_side(btw: *const Btw, current: []const u8) bool {
+    for (btw.entries[0..btw.count]) |*entry| {
+        if (entry.side_len > 0 and std.mem.eql(u8, entry.side(), current)) return true;
+    }
+    return false;
 }
 
-/// Keeps `side_id` as the side session of `parent_id`.
+/// The open side session of `parent_id`, else null.
+pub fn side_of(btw: *const Btw, parent_id: []const u8) ?[]const u8 {
+    const entry = btw.find_const(parent_id) orelse return null;
+    if (entry.side_len == 0) return null;
+    return entry.side();
+}
+
+/// The last closed used side session of `parent_id` (for ⌘⇧T), else null.
+pub fn last_of(btw: *const Btw, parent_id: []const u8) ?[]const u8 {
+    const entry = btw.find_const(parent_id) orelse return null;
+    if (entry.last_len == 0) return null;
+    return entry.last();
+}
+
+/// Keeps `side_id` as the open (initially unused) side session of `parent_id`.
 pub fn set(btw: *Btw, parent_id: []const u8, side_id: []const u8) error{SessionIdTooLong}!void {
+    try btw.attach(parent_id, side_id, false);
+}
+
+/// Reattaches `side_id` as the open side session of `parent_id`, marked used (has history).
+pub fn reopen(btw: *Btw, parent_id: []const u8, side_id: []const u8) error{SessionIdTooLong}!void {
+    try btw.attach(parent_id, side_id, true);
+}
+
+/// Marks the open side session `session_id` as used so closing keeps it for ⌘⇧T.
+pub fn mark_used(btw: *Btw, session_id: []const u8) void {
+    for (btw.entries[0..btw.count]) |*entry| {
+        if (entry.side_len > 0 and std.mem.eql(u8, entry.side(), session_id)) {
+            entry.used = true;
+            return;
+        }
+    }
+}
+
+/// Drops the remembered closed side session for `parent_id` (e.g. if removed on the host).
+pub fn clear_last(btw: *Btw, parent_id: []const u8) void {
+    const entry = btw.find(parent_id) orelse return;
+    entry.last_len = 0;
+}
+
+/// Detaches the open side session of `parent_id`. If used, keeps it as `last_of` for ⌘⇧T.
+pub fn close(btw: *Btw, parent_id: []const u8) ?Closed {
+    const entry = btw.find(parent_id) orelse return null;
+    if (entry.side_len == 0) return null;
+    var closed: Closed = .{ .side_len = entry.side_len, .used = entry.used };
+    @memcpy(closed.side_bytes[0..entry.side_len], entry.side());
+    if (entry.used) {
+        @memcpy(entry.last_bytes[0..entry.side_len], entry.side());
+        entry.last_len = entry.side_len;
+    }
+    entry.side_len = 0;
+    entry.used = false;
+    return closed;
+}
+
+fn attach(
+    btw: *Btw,
+    parent_id: []const u8,
+    side_id: []const u8,
+    used: bool,
+) error{SessionIdTooLong}!void {
     if (parent_id.len == 0 or parent_id.len > ID_MAX) return error.SessionIdTooLong;
     if (side_id.len == 0 or side_id.len > ID_MAX) return error.SessionIdTooLong;
-    @memcpy(btw.parent_bytes[0..parent_id.len], parent_id);
-    btw.parent_len = @intCast(parent_id.len);
-    @memcpy(btw.side_bytes[0..side_id.len], side_id);
-    btw.side_len = @intCast(side_id.len);
+    const entry = btw.find_or_add(parent_id);
+    @memcpy(entry.side_bytes[0..side_id.len], side_id);
+    entry.side_len = @intCast(side_id.len);
+    entry.used = used;
 }
 
-fn parent(btw: *const Btw) []const u8 {
-    return btw.parent_bytes[0..btw.parent_len];
+fn find_const(btw: *const Btw, parent_id: []const u8) ?*const Entry {
+    for (btw.entries[0..btw.count]) |*entry| {
+        if (std.mem.eql(u8, entry.parent(), parent_id)) return entry;
+    }
+    return null;
 }
 
-fn side(btw: *const Btw) []const u8 {
-    return btw.side_bytes[0..btw.side_len];
+fn find(btw: *Btw, parent_id: []const u8) ?*Entry {
+    for (btw.entries[0..btw.count]) |*entry| {
+        if (std.mem.eql(u8, entry.parent(), parent_id)) return entry;
+    }
+    return null;
+}
+
+fn find_or_add(btw: *Btw, parent_id: []const u8) *Entry {
+    if (btw.find(parent_id)) |entry| return entry;
+    if (btw.count < ENTRIES_MAX) {
+        const idx = btw.count;
+        btw.count += 1;
+        btw.entries[idx] = .{};
+        @memcpy(btw.entries[idx].parent_bytes[0..parent_id.len], parent_id);
+        btw.entries[idx].parent_len = @intCast(parent_id.len);
+        return &btw.entries[idx];
+    }
+    // Shift out the oldest entry when full.
+    std.mem.copyForwards(Entry, btw.entries[0 .. ENTRIES_MAX - 1], btw.entries[1..ENTRIES_MAX]);
+    const last_idx = ENTRIES_MAX - 1;
+    btw.entries[last_idx] = .{};
+    @memcpy(btw.entries[last_idx].parent_bytes[0..parent_id.len], parent_id);
+    btw.entries[last_idx].parent_len = @intCast(parent_id.len);
+    return &btw.entries[last_idx];
 }
 
 // reference: src/gui/app_btw_test.odin:6
@@ -74,6 +199,31 @@ test "btw: the command takes the question" {
     try std.testing.expectEqual(null, command("ask /btw"));
     const chip = "see \u{a0}dot.png\u{a0}";
     try std.testing.expectEqualStrings(chip, command("/btw " ++ chip).?);
+}
+
+test "btw: close discards unused copy and keeps used copy for reopen per parent" {
+    var btw: Btw = .{};
+    try btw.set("s_a", "b_unused");
+    try std.testing.expect(btw.is_side("b_unused"));
+    try std.testing.expectEqualStrings("s_a", btw.parent_of("b_unused"));
+    try std.testing.expectEqualStrings("b_unused", btw.side_of("s_a").?);
+    const c1 = btw.close("s_a").?;
+    try std.testing.expectEqualStrings("b_unused", c1.side());
+    try std.testing.expect(!c1.used);
+    try std.testing.expectEqual(null, btw.side_of("s_a"));
+    try std.testing.expectEqual(null, btw.last_of("s_a"));
+
+    try btw.set("s_a", "b_used");
+    try btw.set("s_b", "b_other");
+    btw.mark_used("b_used");
+    const c2 = btw.close("s_a").?;
+    try std.testing.expect(c2.used);
+    try std.testing.expectEqualStrings("b_used", btw.last_of("s_a").?);
+    try std.testing.expectEqualStrings("b_other", btw.side_of("s_b").?);
+    try btw.reopen("s_a", "b_used");
+    try std.testing.expect(btw.is_side("b_used"));
+    const c3 = btw.close("s_a").?;
+    try std.testing.expect(c3.used);
 }
 
 test {
