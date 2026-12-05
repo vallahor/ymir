@@ -1210,7 +1210,7 @@ fn usage_operation(host: *Host, owner: UsageOwner) ?UsageOperation {
         .@"claude-subscription" => {
             if (!std.mem.eql(u8, origin, "https://api.anthropic.com")) return null;
         },
-        .@"chatgpt-oauth" => return null,
+        .@"chatgpt-oauth", .@"codex-oauth" => return null,
     };
     const active = host.active_index(entry.plugin) orelse return null;
     if (host.revoked.isSet(active)) return null;
@@ -1228,7 +1228,7 @@ fn usage_credential(
     // Only the host can resolve account usage credentials. Direct grants have no quota.
     const secret = if (provider.credential_strategy) |strategy| switch (strategy) {
         .@"claude-subscription" => credentials.claude_login.get("YMIR_CLAUDE_ACCESS_TOKEN"),
-        .@"chatgpt-oauth" => return null,
+        .@"chatgpt-oauth", .@"codex-oauth" => return null,
     } else ordinary: {
         if (!service_module.valid_key_env(provider.key_env)) return null;
         break :ordinary credentials.environment.get(provider.key_env);

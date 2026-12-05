@@ -19,8 +19,14 @@ pub const ContextHook = enum { before_request, before_fold, after_fold };
 /// `claude-subscription`: the user's Claude login (`CLAUDE_CODE_OAUTH_TOKEN`, else the Claude
 /// Code login). Only the provider `claude-subscription` on the Anthropic wire with
 /// `override: true` may use it.
-pub const CredentialStrategy = enum { @"claude-subscription", @"chatgpt-oauth" };
+pub const CredentialStrategy = enum {
+    @"claude-subscription",
+    @"chatgpt-oauth",
+    @"codex-oauth",
+};
 pub const CHATGPT_ID = "openai-chatgpt";
+pub const CODEX_ID = "openai-codex";
+pub const CODEX_BASE = "https://chatgpt.com/backend-api/codex";
 /// The one provider id that may use the `claude-subscription` strategy.
 pub const CLAUDE_SUBSCRIPTION_ID = "claude-subscription";
 
@@ -363,6 +369,14 @@ fn provider_of(arena: Allocator, id: []const u8, object: std.json.ObjectMap) All
                     return one_refused(arena, "provider {s}: invalid ChatGPT login route", .{id});
                 }
             },
+            .@"codex-oauth" => {
+                if (wire != .responses or !provider.override or
+                    !std.mem.eql(u8, id, CODEX_ID) or
+                    !std.mem.eql(u8, provider.base, CODEX_BASE))
+                {
+                    return one_refused(arena, "provider {s}: invalid Codex login route", .{id});
+                }
+            },
         }
         provider.credential_strategy = strategy;
     }
@@ -649,4 +663,32 @@ test "plugin descriptor: a service tool needs version 1, an origin and a variabl
             head ++ "\"service_version\":1,\"base\":\"https://a.example\"}]",
         ) == .refused,
     );
+}
+
+test "plugin descriptor: codex-oauth registers on openai-codex, responses, override" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ok_json = "[{\"kind\":\"provider\",\"id\":\"openai-codex\",\"wire\":\"responses\"," ++
+        "\"base\":\"https://chatgpt.com/backend-api/codex\"," ++
+        "\"credential_strategy\":\"codex-oauth\",\"override\":true}]";
+    const parsed = try parse_batch(arena, ok_json);
+    try testing.expectEqualStrings("openai-codex", parsed.descriptors[0].provider.id);
+    try testing.expectEqual(
+        @as(?CredentialStrategy, .@"codex-oauth"),
+        parsed.descriptors[0].provider.credential_strategy,
+    );
+    const bad_id = "[{\"kind\":\"provider\",\"id\":\"other\",\"wire\":\"responses\"," ++
+        "\"base\":\"https://chatgpt.com/backend-api/codex\"," ++
+        "\"credential_strategy\":\"codex-oauth\",\"override\":true}]";
+    const why = try refusal_test(arena, bad_id);
+    try testing.expect(std.mem.find(u8, why, "invalid Codex login route") != null);
+    const no_override = "[{\"kind\":\"provider\",\"id\":\"openai-codex\"," ++
+        "\"wire\":\"responses\",\"base\":\"https://chatgpt.com/backend-api/codex\"," ++
+        "\"credential_strategy\":\"codex-oauth\"}]";
+    try testing.expect(try parse_test(no_override) == .refused);
+    const wrong_base = "[{\"kind\":\"provider\",\"id\":\"openai-codex\"," ++
+        "\"wire\":\"responses\",\"base\":\"https://api.openai.com/v1\"," ++
+        "\"credential_strategy\":\"codex-oauth\",\"override\":true}]";
+    try testing.expect(try parse_test(wrong_base) == .refused);
 }

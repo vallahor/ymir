@@ -106,6 +106,7 @@ const explore_module = @import("../harness/explore.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const BackendDriver = @import("backend_driver.zig");
 const model_catalog = @import("../catalog/model_catalog.zig");
+const api_catalog = @import("api_catalog.zig");
 const backend_descriptor = @import("../backend/descriptor.zig");
 const backend_products = @import("../backend/products.zig");
 
@@ -2152,6 +2153,7 @@ fn login_of(
 ) ?Native.Login {
     if (config.credential_strategy) |strategy| return switch (strategy) {
         .@"chatgpt-oauth" => if (chatgpt) |login| login.login() else null,
+        .@"codex-oauth" => null,
         .@"claude-subscription" => if (config.secret.len == 0)
             (if (claude_login) |login| login.login() else null)
         else
@@ -2899,6 +2901,11 @@ fn plugin_model_of(
             key_env = ChatgptLogin.ACCESS_ENV;
             quirks = descriptor_module.CHATGPT_QUIRKS;
         },
+        .@"codex-oauth" => {
+            auth = .subscription;
+            key_env = api_catalog.Login.codex.key_env();
+            quirks = descriptor_module.CODEX_QUIRKS;
+        },
     };
     const window = for (provider.models) |listed| {
         if (std.mem.eql(u8, listed.id, model)) break listed.window;
@@ -2907,7 +2914,8 @@ fn plugin_model_of(
     // history and explicit cache marks.
     const flags: descriptor_module.Flags = switch (wire) {
         .anthropic => descriptor_module.find("anthropic").?.flags,
-        .responses => if (provider.credential_strategy == .@"chatgpt-oauth")
+        .responses => if (provider.credential_strategy == .@"chatgpt-oauth" or
+            provider.credential_strategy == .@"codex-oauth")
             descriptor_module.CHATGPT_FLAGS
         else
             .{},
@@ -16398,4 +16406,29 @@ test "runner: PoolRotator imports multi-keys and rotates on HTTP 429 and 5h wind
 
     try testing.expectEqualStrings("sk-ant-key-beta", lease2.credential.secret);
     try testing.expect(!std.mem.eql(u8, lease1.slot_id, lease2.slot_id));
+}
+
+test "runner: plugin_model_of maps codex-oauth plugin descriptor to codex headers" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("YMIR_CODEX_ACCESS_TOKEN", "fake-codex-token");
+    const provider: plugin.descriptor.Provider = .{
+        .id = plugin.descriptor.CODEX_ID,
+        .wire = .responses,
+        .base = plugin.descriptor.CODEX_BASE,
+        .credential_strategy = .@"codex-oauth",
+        .override = true,
+    };
+    const config = (try plugin_model_of(arena, provider, "gpt-6.2-sol", &env)).?;
+    try testing.expectEqual(descriptor_module.Wire.responses, config.descriptor.wire);
+    try testing.expectEqual(descriptor_module.Auth.subscription, config.descriptor.auth);
+    try testing.expectEqualStrings("YMIR_CODEX_ACCESS_TOKEN", config.descriptor.key_env);
+    try testing.expectEqualStrings("fake-codex-token", config.secret);
+    try testing.expect(config.descriptor.quirks.codex_headers);
+    try testing.expect(config.descriptor.quirks.session_header);
+    try testing.expect(config.descriptor.quirks.login_refusal_text);
+    try testing.expectEqual(descriptor_module.CacheSafe.yes, config.descriptor.flags.effort_cache_safe);
 }

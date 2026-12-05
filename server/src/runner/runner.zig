@@ -8459,6 +8459,7 @@ fn subscription_key(strategy: CredentialStrategy) []const u8 {
     return switch (strategy) {
         .@"claude-subscription" => @import("claude_login.zig").TOKEN_ENV,
         .@"chatgpt-oauth" => @import("chatgpt_login.zig").ACCESS_ENV,
+        .@"codex-oauth" => api_catalog.Login.codex.key_env(),
     };
 }
 

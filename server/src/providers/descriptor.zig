@@ -88,6 +88,11 @@ const CHAT_FLAGS: Flags = .{ .effort_cache_safe = .unknown };
 /// Wire policies for plugins that opt into the direct login. These do not publish a route.
 pub const CHATGPT_FLAGS: Flags = .{ .thinking_in_history = true, .effort_cache_safe = .yes };
 pub const CHATGPT_QUIRKS: Quirks = .{ .session_header = true, .login_refusal_text = true };
+pub const CODEX_QUIRKS: Quirks = .{
+    .codex_headers = true,
+    .session_header = true,
+    .login_refusal_text = true,
+};
 
 pub const test_claude_subscription: Descriptor = .{
     .id = "claude-subscription",
