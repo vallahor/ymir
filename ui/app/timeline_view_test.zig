@@ -4990,3 +4990,153 @@ test "turn fold summary: click and keyboard toggle fold and reveal tool cards" {
         app_mod.command_of(.{ .code = .codepoint, .codepoint = ' ' }, .timeline),
     );
 }
+
+const ResizeProbe = struct {
+    view: *timeline_view.View,
+    timeline: *const Timeline,
+    lines: u16,
+    laid_out_total: *u64,
+
+    pub fn run(probe: ResizeProbe, ctx: *Context) !void {
+        try timeline_view.draw(probe.view, gpa, probe.timeline, ctx, .{
+            .lines = probe.lines,
+            .focused = true,
+            .open = true,
+            .width = ctx.metrics.size.width,
+        });
+        probe.laid_out_total.* = @max(probe.laid_out_total.*, probe.view.stats.rows_laid_out);
+    }
+};
+
+test "timeline_view: width change lays out only visible rows plus overscan and settles lazily" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    const rows_total: u32 = 1000;
+    try load_big(&timeline, arena, rows_total);
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 900, .height = 600 }, 1));
+    defer t.deinit();
+    var laid_out_total: u64 = 0;
+    const probe: ResizeProbe = .{
+        .view = &view,
+        .timeline = &timeline,
+        .lines = 30,
+        .laid_out_total = &laid_out_total,
+    };
+
+    // Initial frame lays out all rows.
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    try testing.expectEqual(@as(u64, rows_total), laid_out_total);
+
+    // Jump to middle (row 500), then detach cursor while staying scrolled away.
+    view.cursor = 500;
+    laid_out_total = 0;
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    view.cursor = null;
+    view.away = true;
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    const anchor_row = view.line_at(view.last_first).row;
+    const lines_before = view.line_count();
+    try testing.expect(anchor_row >= 450 and anchor_row <= 520);
+
+    // Width change: must lay out only visible rows plus overscan (<= drawn + 2*8), not all 1000.
+    laid_out_total = 0;
+    t.frame_metrics.size.width = 480;
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    const max_budget: u64 = @as(u64, view.stats.rows_drawn) + 16;
+    try testing.expect(laid_out_total > 0);
+    try testing.expect(laid_out_total <= max_budget);
+    // Anchor row stays at the top of the viewport.
+    try testing.expectEqual(anchor_row, view.line_at(view.last_first).row);
+    // Total height/line estimate remains stable (never collapses or jumps wildly).
+    try testing.expect(view.line_count() >= lines_before / 2);
+    try testing.expect(view.line_count() <= lines_before * 2);
+
+    // Subsequent idle frames settle the remaining rows in small batches while keeping anchor_row.
+    var settled = false;
+    for (0..120) |_| {
+        laid_out_total = 0;
+        _ = try ymui.renderer.run_frame(ctx, &t, probe);
+        try testing.expectEqual(anchor_row, view.line_at(view.last_first).row);
+        if (laid_out_total == 0) {
+            settled = true;
+            break;
+        }
+        try testing.expect(laid_out_total <= 32);
+    }
+    try testing.expect(settled);
+
+    // Another width change followed immediately by scrolling to a stale region (row 100):
+    // visible rows around row 100 are laid out on demand without relaying all 1000 rows.
+    laid_out_total = 0;
+    t.frame_metrics.size.width = 720;
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    try testing.expect(laid_out_total > 0);
+    try testing.expect(laid_out_total <= @as(u64, view.stats.rows_drawn) + 16);
+    try testing.expectEqual(anchor_row, view.line_at(view.last_first).row);
+
+    laid_out_total = 0;
+    view.cursor = 100;
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    try testing.expect(laid_out_total > 0);
+    try testing.expect(laid_out_total <= @as(u64, view.stats.rows_drawn) + 32);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Question 100:") != null);
+
+    // Following the end across a width change: lays out only visible tail + overscan and stays at end.
+    view.cursor = null;
+    view.follow_requested = true;
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    laid_out_total = 0;
+    t.frame_metrics.size.width = 520;
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    try testing.expect(laid_out_total > 0);
+    try testing.expect(laid_out_total <= @as(u64, view.stats.rows_drawn) + 16);
+    try testing.expect(std.mem.find(u8, t.recorded(), "ls 999") != null);
+}
+
+test "timeline_view: width change anchor keeps top row across narrow and wide resizes" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    try load_big(&timeline, arena, 400);
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 960, .height = 540 }, 1));
+    defer t.deinit();
+    var laid_out_total: u64 = 0;
+    const probe: ResizeProbe = .{
+        .view = &view,
+        .timeline = &timeline,
+        .lines = 26,
+        .laid_out_total = &laid_out_total,
+    };
+
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    view.cursor = 200;
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    view.cursor = null;
+    view.away = true;
+    _ = try ymui.renderer.run_frame(ctx, &t, probe);
+    const top_row = view.line_at(view.last_first).row;
+
+    for ([_]f32{ 420, 1100, 560, 880, 440 }) |w| {
+        t.frame_metrics.size.width = w;
+        _ = try ymui.renderer.run_frame(ctx, &t, probe);
+        try testing.expectEqual(top_row, view.line_at(view.last_first).row);
+        // Settle a few idle frames at each width and verify top_row never drifts.
+        for (0..4) |_| {
+            _ = try ymui.renderer.run_frame(ctx, &t, probe);
+            try testing.expectEqual(top_row, view.line_at(view.last_first).row);
+        }
+    }
+}
