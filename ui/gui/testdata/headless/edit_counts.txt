@@ -15,9 +15,8 @@ call end_turn
 # The existing numerical compact summary now has an explicit Show/Hide affordance.
 expect "Show Work"
 expect "Failed to edit"
-# Successful edits stay behind their separate compact summaries.
-click "1 tools"
-click "2 tools"
+# Direct patched edits stay visible in Zig (1921157); the read row sits behind "1 tool".
+click "1 tool"
 move 20 700
 expect "+3" #2
 expect "-1" #2
