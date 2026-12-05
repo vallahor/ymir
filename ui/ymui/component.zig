@@ -1,7 +1,7 @@
 //! The components on top of the elements: flex rows and columns, a spacer, an icon button, a
-//! list item, a checkbox, a divider and a segmented control. Each takes `@src()` first, tokens and
-//! a style; it reads its events before it draws (`element.interact`), and a tab stop shows the
-//! focus ring after Tab only.
+//! list item, a checkbox and a divider. Each takes `@src()` first, tokens and a style; it reads
+//! its events before it draws (`element.interact`), and a tab stop shows the focus ring after Tab
+//! only.
 
 const std = @import("std");
 const command = @import("command.zig");
@@ -215,86 +215,4 @@ pub fn checkbox(
     });
     ctx.close();
     return hit.fired();
-}
-
-pub const SegmentedOptions = struct {
-    accessible_label: []const u8 = "",
-    key: Key = .none,
-    tag: []const u8 = "",
-    disabled: bool = false,
-    tab_index: u16 = 0,
-    /// A pointer press does not choose a segment when false. Arrows still work.
-    click: bool = true,
-};
-
-/// One choice of a few options in a frame: one tab stop; Left and Right move the choice while
-/// it holds the focus, and a click on an option chooses it. True when `selected` changed.
-pub fn segmented(
-    ctx: *Context,
-    src: SourceLocation,
-    options_text: []const []const u8,
-    selected: *u32,
-    options: SegmentedOptions,
-) Error!bool {
-    std.debug.assert(options_text.len > 0);
-    std.debug.assert(selected.* < options_text.len);
-    const count: u32 = @intCast(options_text.len);
-    const id = try ctx.make_id(src, options.key);
-    // The frame takes focus, but must leave the press for the segment under the pointer.
-    const hit = try element.interact(ctx, src, id, .{
-        .disabled = options.disabled,
-        .tab_index = options.tab_index,
-        .click = false,
-    });
-    const before = selected.*;
-    if (hit.focused) {
-        for (ctx.frame_events()) |*event| {
-            if (event.handled) continue;
-            const key = switch (event.data) {
-                .key => |key| key,
-                else => continue,
-            };
-            if (!key.mods.is_none()) continue;
-            switch (key.code) {
-                .left => selected.* = if (selected.* == 0) 0 else selected.* - 1,
-                .right => selected.* = @min(selected.* + 1, count - 1),
-                else => continue,
-            }
-            ctx.handle(event, src);
-        }
-    }
-    const pixel = ctx.metrics.unit == .pixel;
-    const frame = element.resolve(ctx, .segmented, .none, hit.states(false, options.disabled));
-    try element.styled_open(ctx, id, frame, .{
-        .height = if (pixel) .{ .fixed = 28 * ctx.metrics.line / 20 } else .fit,
-        .padding = if (pixel) .xs else .none,
-        .overlay_border = pixel,
-        .tag = options.tag,
-        .semantic = .segmented,
-        .accessible_label = options.accessible_label,
-    });
-    for (options_text, 0..) |text, index| {
-        const option_id = try ctx.make_id(src, .{ .number = index });
-        const option_hit = try element.interact(ctx, src, option_id, .{
-            .tab = null,
-            .disabled = options.disabled,
-            .click = options.click,
-        });
-        if (option_hit.clicked) selected.* = @intCast(index);
-        const chosen = selected.* == index;
-        const option_states = option_hit.states(chosen, options.disabled);
-        const look = element.resolve(ctx, .segment, .xs, option_states);
-        try element.styled_open(ctx, option_id, look, .{
-            .padding = if (pixel) .none else .xs,
-            .padding_x = if (pixel) .row_gap else null,
-            .height = if (pixel) .grow else .fit,
-            .align_y = .center,
-            .semantic = .choice,
-            .accessible_label = text,
-        });
-        _ = try element.label(ctx, src, text, .{ .color = look.text(), .wrap = .none });
-        ctx.close();
-    }
-    ctx.close();
-    return selected.* != before;
 }
