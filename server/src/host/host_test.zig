@@ -77,6 +77,8 @@ const LineIn = struct {
 const StubStarter = struct {
     runner_fd: std.atomic.Value(c.fd_t) = .init(host.FD_NONE),
     starts: std.atomic.Value(u32) = .init(0),
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
     /// The session of the last start; read after `starts` changes.
     session: [32]u8 = undefined,
     session_len: usize = 0,
@@ -120,19 +122,49 @@ const StubStarter = struct {
         @memcpy(self.session[0..length], request.session[0..length]);
         self.session_len = length;
         self.granted.store(request.invocation_root != null, .release);
+        self.mu.lockUncancelable(testing.io);
         self.runner_fd.store(pair[1], .release);
         _ = self.starts.fetchAdd(1, .acq_rel);
+        self.cond.broadcast(testing.io);
+        self.mu.unlock(testing.io);
         return .{ .fd = pair[0], .pid = pid };
+    }
+
+    fn wait_runner_fd(self: *StubStarter, io: std.Io) !c.fd_t {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const rounds_max = 64;
+        for (0..rounds_max) |_| {
+            const fd = self.runner_fd.load(.acquire);
+            if (fd >= 0) return fd;
+            self.cond.waitTimeout(io, &self.mu, seconds(5)) catch return error.Timeout;
+        }
+        return error.Timeout;
+    }
+
+    fn wait_starts(self: *StubStarter, io: std.Io, count: u32) !void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const rounds_max = 64;
+        for (0..rounds_max) |_| {
+            if (self.starts.load(.acquire) >= count) return;
+            self.cond.waitTimeout(io, &self.mu, seconds(30)) catch return error.Timeout;
+        }
+        return error.Timeout;
     }
 };
 
 const Ready = struct {
-    done: std.atomic.Value(bool) = .init(false),
+    event: std.Io.Event = .unset,
 
     fn on_ready(context: ?*anyopaque, socket_path: []const u8) void {
         _ = socket_path;
         const self: *Ready = @ptrCast(@alignCast(context.?));
-        self.done.store(true, .release);
+        self.event.set(testing.io);
+    }
+
+    fn wait(self: *Ready, io: std.Io) !void {
+        try self.event.waitTimeout(io, seconds(5));
     }
 };
 
@@ -140,8 +172,17 @@ fn run_host(config: host.Config, code: *u8) void {
     code.* = host.run(testing.allocator, testing.io, config);
 }
 
-fn sleep_ms(ms: c_int) void {
-    _ = c.poll(undefined, 0, ms);
+extern "c" fn mkfifo(path: [*:0]const u8, mode: c.mode_t) c_int;
+
+/// Waits for a UDP bell ring (up to WAIT_MS) and drains queued datagrams.
+fn wait_bell(bell: *@import("../workers/bell.zig")) !void {
+    var poll_fd = [1]c.pollfd{.{ .fd = bell.socket.handle, .events = c.POLL.IN, .revents = 0 }};
+    if (c.poll(&poll_fd, 1, WAIT_MS) <= 0) return error.Timeout;
+    var buffer: [16]u8 = undefined;
+    const rings_max = 64;
+    for (0..rings_max) |_| {
+        if (c.recv(bell.socket.handle, &buffer, buffer.len, c.MSG.DONTWAIT) <= 0) break;
+    }
 }
 
 // no reference test: session/export is a Zig wire method (00-phases.md:782)
@@ -244,11 +285,7 @@ fn launch_with_gate(case: LaunchCase) !void {
         thread.join();
         host.fd_module.close(gate.stub.runner_fd.load(.acquire));
     }
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
 
     const initialize = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"," ++
         "\"params\":{\"protocol_version\":1}}\n";
@@ -382,11 +419,7 @@ fn handshake_and_exit(source: ExitSource) !void {
         host.request_stop();
         thread.join();
     };
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
 
     const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
     defer gpa.free(socket_path);
@@ -468,10 +501,7 @@ fn handshake_and_exit(source: ExitSource) !void {
     // A runner method: the runner starts and gets the request under a host id.
     try client.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/read\",\"params\":" ++
         "{\"session\":\"s_1\"}}\n");
-    for (0..500) |_| {
-        if (stub.runner_fd.load(.acquire) >= 0) break;
-        sleep_ms(10);
-    }
+    _ = try stub.wait_runner_fd(testing.io);
     var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
     try testing.expect(runner.fd >= 0);
     defer host.fd_module.close(runner.fd);
@@ -848,11 +878,7 @@ test "host context/compact saves a completed fold before the reply" {
         host.request_stop();
         thread.join();
     };
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
     const socket_path = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
     var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
     defer host.fd_module.close(client.fd);
@@ -1120,11 +1146,7 @@ fn receive_reads(
         thread.join();
         testing.expectEqual(0, code) catch |err| std.log.err("read test host: {t}", .{err});
     }
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
     const socket = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
     var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
     defer host.fd_module.close(client.fd);
@@ -1179,11 +1201,7 @@ fn receive_codemode_approval(
         thread.join();
         testing.expectEqual(0, code) catch |err| std.log.err("approval test host: {t}", .{err});
     }
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
     const socket = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
     var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
     defer host.fd_module.close(client.fd);
@@ -1516,11 +1534,7 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
         host.request_stop();
         thread.join();
     };
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
     const socket = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
     var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
     defer host.fd_module.close(client.fd);
@@ -1593,8 +1607,16 @@ fn expect_pick_restart(
     const store = @import("../store/store.zig");
     const requests = @import("../workers/requests.zig");
     const db_module = @import("../workers/db.zig");
+    const Bell = @import("../workers/bell.zig");
     const io = testing.io;
     var buffer: [1024]u8 = undefined;
+    _ = try result_of(try send_request(
+        client,
+        &buffer,
+        2,
+        "session/subscribe",
+        "{\"session\":\"s_1\",\"snapshot\":\"none\"}",
+    ));
     const started = try result_of(try send_request(client, &buffer, 4, "workers/start",
         \\{"session":"s_1","task":"Check the receiver","model":"loopback/m-variant"}
     ));
@@ -1614,17 +1636,24 @@ fn expect_pick_restart(
     const path = try arena.printSentinel("{s}/.ymir/local/project.db", .{root}, 0);
     var db = try store.open(.project, path, .read_write, &refusal);
     defer db.close();
+    var sup_bell = try Bell.open(io);
+    defer sup_bell.close(io);
+    try db_module.bell_put(db, sup_bell.port(), "sup:s_1", @intCast(c.getpid()));
     const call = try requests.send(db, arena, "sup:s_1", .{
         .kind = .model,
         .id = run.session,
         .model = "loopback/m-picked",
     }, 1);
-    for (0..500) |_| {
+    var ports_buf: [4]u16 = undefined;
+    const sched_ports = try db_module.bell_ports(db, requests.SCHEDULER_BELL, &ports_buf);
+    for (sched_ports) |port| sup_bell.ring(io, port);
+    const bell_waits_max = 32;
+    for (0..bell_waits_max) |_| {
         if (try db_module.reply_take(db, arena, call)) |mail| {
             try testing.expect((try requests.parse_reply(arena, mail.text)).ok);
             break;
         }
-        sleep_ms(10);
+        try wait_bell(&sup_bell);
     } else return error.Timeout;
     try expect_worker_settings_refused(arena, client, run.session);
     var serving = try io.concurrent(fake.Server.serve, .{ provider, io, testing.allocator });
@@ -1894,11 +1923,7 @@ test "host: pre-session project settings and catalog before create" {
         host.request_stop();
         thread.join();
     }
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
     const socket_path = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
     var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
     defer host.fd_module.close(client.fd);
@@ -2109,11 +2134,7 @@ test "workspace trust: a --trust host reads shared settings before a session as 
         host.request_stop();
         thread.join();
     }
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
     const socket_path = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
     var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
     defer host.fd_module.close(client.fd);
@@ -2176,11 +2197,7 @@ const GrantHost = struct {
             .ready_context = &grant.ready,
             .pool_threads = 1,
         }, &grant.code });
-        for (0..500) |_| {
-            if (grant.ready.done.load(.acquire)) break;
-            sleep_ms(10);
-        }
-        try testing.expect(grant.ready.done.load(.acquire));
+        try grant.ready.wait(testing.io);
     }
 
     fn stop(grant: *GrantHost) void {
@@ -2218,10 +2235,7 @@ const GrantHost = struct {
 
     /// Waits for start number `count`; returns the runner's end of its wire.
     fn started(grant: *GrantHost, count: u32) !LineIn {
-        for (0..500) |_| {
-            if (grant.stub.starts.load(.acquire) >= count) break;
-            sleep_ms(10);
-        }
+        try grant.stub.wait_starts(testing.io, count);
         try testing.expectEqual(count, grant.stub.starts.load(.acquire));
         return .{ .fd = grant.stub.runner_fd.load(.acquire) };
     }
@@ -2305,12 +2319,35 @@ test "workspace trust: a granted session ends with its creating connection; a re
     // A session that no grant made does not belong to its connection.
     var plain_client = try grant.connect("drive");
     const plain_params = try grant.create_params(arena, false);
-    _ = try result_of(try send_request(&plain_client, &line, 2, "session/create", plain_params));
-    const plain = try grant.started(4);
+    const plain_created = try send_request(&plain_client, &line, 2, "session/create", plain_params);
+    const plain_session = (try codec.decode(
+        protocol.SessionIdResult,
+        arena,
+        try result_of(plain_created),
+        null,
+    )).session;
+    var plain = try grant.started(4);
     defer host.fd_module.close(plain.fd);
     try testing.expect(!grant.stub.granted.load(.acquire));
     host.fd_module.close(plain_client.fd);
-    try testing.expect(!runner_closed(plain.fd));
+    // A request from another connection still reaches the same runner (starts stays 4).
+    var probe = try grant.connect("drive");
+    defer host.fd_module.close(probe.fd);
+    const probe_params = try arena.print("{{\"session\":\"{s}\"}}", .{plain_session});
+    try write_request(&probe, &line, 2, "session/read", probe_params);
+    const forwarded = try plain.expect("\"method\":\"session/read\"");
+    const fid_start = (std.mem.find(u8, forwarded, "\"id\":") orelse return error.NoId) + 5;
+    var fid_end = fid_start;
+    while (fid_end < forwarded.len and forwarded[fid_end] >= '0' and
+        forwarded[fid_end] <= '9') fid_end += 1;
+    var ack_buf: [128]u8 = undefined;
+    try plain.send(try std.mem.print(
+        &ack_buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n",
+        .{forwarded[fid_start..fid_end]},
+    ));
+    _ = try probe.expect("\"id\":2,");
+    try testing.expectEqual(@as(u32, 4), grant.stub.starts.load(.acquire));
 
     // A reopen of a granted session starts a runner without the grant. The stub runner made
     // no session.db: the test makes the one a runner makes.
@@ -2389,11 +2426,7 @@ test "host: project/sessions lists the rows of session/create and the runner's a
         host.request_stop();
         thread.join();
     };
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
 
     const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
     defer gpa.free(socket_path);
@@ -2428,10 +2461,7 @@ test "host: project/sessions lists the rows of session/create and the runner's a
     var session_buffer: [18]u8 = undefined;
     @memcpy(&session_buffer, created[id_start..][0..18]);
     const session: []const u8 = &session_buffer;
-    for (0..500) |_| {
-        if (stub.runner_fd.load(.acquire) >= 0) break;
-        sleep_ms(10);
-    }
+    _ = try stub.wait_runner_fd(testing.io);
     var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
     try testing.expect(runner.fd >= 0);
     defer host.fd_module.close(runner.fd);
@@ -2463,6 +2493,7 @@ test "host: project/sessions lists the rows of session/create and the runner's a
         "{s}{{\"seq\":1,\"session\":\"{s}\",\"type\":\"turn.started\",\"data\":{{}}}}}}\n",
         .{ host.EVENT_PREFIX, session },
     ));
+    try sync_runner(&client, &runner, &line, 9, session);
     try expect_listed(&client, &line, 10, all_params, "\"status\":\"running\"");
     try runner.send(try std.mem.print(&event, "{s}{{\"seq\":2,\"session\":\"{s}\",\"type\":\"ses" ++
         "sion.updated\",\"data\":{{\"title\":\"hello\"}}}}}}\n", .{ host.EVENT_PREFIX, session }));
@@ -2476,6 +2507,7 @@ test "host: project/sessions lists the rows of session/create and the runner's a
         "{s}{{\"seq\":4,\"session\":\"{s}\",\"type\":\"item.completed\",\"data\":{{}}}}}}\n",
         .{ host.EVENT_PREFIX, session },
     ));
+    try sync_runner(&client, &runner, &line, 99, session);
     try expect_listed(&client, &line, 100, all_params, "\"title\":\"hello\"");
     try expect_listed(&client, &line, 200, all_params, "\"status\":\"idle\"");
 
@@ -2592,6 +2624,32 @@ test "host: project/sessions lists the rows of session/create and the runner's a
 }
 
 /// Lists until the reply has `needle`: the runner's events reach the host on their own.
+/// Synchronizes `runner`'s preceding writes with the host loop via a forwarded reply.
+fn sync_runner(
+    client: *LineIn,
+    runner: *LineIn,
+    line: []u8,
+    id: u32,
+    session: []const u8,
+) !void {
+    var params_buf: [64]u8 = undefined;
+    const params = try std.mem.print(&params_buf, "{{\"session\":\"{s}\"}}", .{session});
+    try write_request(client, line, id, "session/read", params);
+    const forwarded = try runner.expect("\"method\":\"session/read\"");
+    const fid_start = (std.mem.find(u8, forwarded, "\"id\":") orelse return error.NoId) + 5;
+    var fid_end = fid_start;
+    while (fid_end < forwarded.len and forwarded[fid_end] >= '0' and
+        forwarded[fid_end] <= '9') fid_end += 1;
+    var ack_buf: [128]u8 = undefined;
+    try runner.send(try std.mem.print(
+        &ack_buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n",
+        .{forwarded[fid_start..fid_end]},
+    ));
+    var id_buf: [32]u8 = undefined;
+    _ = try client.expect(try std.mem.print(&id_buf, "\"id\":{d},", .{id}));
+}
+
 fn expect_listed(
     client: *LineIn,
     line: []u8,
@@ -2599,18 +2657,8 @@ fn expect_listed(
     params: []const u8,
     needle: []const u8,
 ) !void {
-    for (0..100) |round| {
-        const reply = try send_request(
-            client,
-            line,
-            first_id + @as(u32, @intCast(round)),
-            "project/sessions",
-            params,
-        );
-        if (std.mem.find(u8, reply, needle) != null) return;
-        sleep_ms(20);
-    }
-    return error.NotListed;
+    const reply = try send_request(client, line, first_id, "project/sessions", params);
+    if (std.mem.find(u8, reply, needle) == null) return error.NotListed;
 }
 
 /// The next line the stub runner `runner` gets is the host's session/update of `title`.
@@ -2667,11 +2715,7 @@ test "host: session/create and session/fork apply their title: the index row lis
         host.request_stop();
         thread.join();
     };
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
 
     const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
     defer gpa.free(socket_path);
@@ -2745,14 +2789,21 @@ test "host: session/create and session/fork apply their title: the index row lis
         .{fork},
     ));
     // The runner applies the title and ends: the row keeps it.
+    _ = try result_of(try send_request(&client, &line, 220, "session/subscribe", try std.mem.print(
+        &params,
+        "{{\"session\":\"{s}\",\"snapshot\":\"none\"}}",
+        .{fork},
+    )));
     var event: [256]u8 = undefined;
     try fork_runner.send(try std.mem.print(&event, "{s}{{\"seq\":1,\"session\":\"{s}\",\"type\":" ++
         "\"session.updated\",\"data\":{{\"title\":\"plan B\"}}}}}}\n", .{
         host.EVENT_PREFIX,
         fork,
     }));
+    _ = try client.expect("\"type\":\"session.updated\"");
     host.fd_module.close(fork_runner.fd);
     fork_open = false;
+    _ = try client.expect("the session runner exited");
 
     // Create without a title: an empty title, as before.
     const plain = try send_request(&client, &line, 400, "session/create", all_params);
@@ -2790,7 +2841,14 @@ test "host: session/create and session/fork apply their title: the index row lis
         "{{\"id\":\"{s}\",\"title\":\"plan C\",",
         .{&lost_buffer},
     ));
+    try write_request(&client, &line, 615, "session/read", try std.mem.print(
+        &params,
+        "{{\"session\":\"{s}\"}}",
+        .{&lost_buffer},
+    ));
+    _ = try lost_runner.expect("\"method\":\"session/read\"");
     host.fd_module.close(lost_runner.fd);
+    _ = try client.expect("\"id\":615,");
     try expect_listed(&client, &line, 710, all_params, try std.mem.print(
         &params,
         "{{\"id\":\"{s}\",\"title\":\"\",",
@@ -2851,11 +2909,7 @@ test "host: session/fork copies the parent's session settings (model, thinking, 
         host.request_stop();
         thread.join();
     };
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
 
     const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
     defer gpa.free(socket_path);
@@ -3123,11 +3177,7 @@ test "host: a second host for the same state folder stops before it listens; the
         host.request_stop();
         thread.join();
     };
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
     const second_lock = session_module.lock.WriterLock.acquire_file(gpa, lock_path);
     try testing.expectError(error.Busy, second_lock);
     const holder_pid = session_module.lock.file_holder(gpa, lock_path);
@@ -3233,11 +3283,7 @@ fn worker_recovery(recorded: bool) !void {
         host.request_stop();
         thread.join();
     };
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
     try expect_worker_recovery(db, recorded);
 
     if (!recorded) {
@@ -3259,10 +3305,7 @@ fn worker_recovery(recorded: bool) !void {
 
         try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\"," ++
             "\"params\":{\"session\":\"" ++ SESSION ++ "\"}}\n");
-        for (0..500) |_| {
-            if (stub.runner_fd.load(.acquire) >= 0) break;
-            sleep_ms(10);
-        }
+        _ = try stub.wait_runner_fd(testing.io);
         var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
         try testing.expect(runner.fd >= 0);
         defer host.fd_module.close(runner.fd);
@@ -3433,11 +3476,7 @@ fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
         host.request_stop();
         thread.join();
     };
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
 
     // The host's bell is in project.db.
     var ports_buffer: [4]u16 = undefined;
@@ -3471,13 +3510,14 @@ fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
     );
     var bell = try Bell.open(io);
     defer bell.close(io);
+    try db_module.bell_put(db, bell.port(), "sup:s_1", @intCast(c.getpid()));
     bell.ring(io, ports[0]);
-    // A generous deadline (30 s): on a busy machine the host can serve the row seconds late.
+    const bell_waits_max = 32;
     var reply: ?db_module.Mail = null;
-    for (0..6000) |_| {
+    for (0..bell_waits_max) |_| {
         reply = try db_module.reply_take(db, gpa, call);
         if (reply != null) break;
-        sleep_ms(5);
+        try wait_bell(&bell);
     }
     var got = reply orelse return error.NoReply;
     defer got.deinit(gpa);
@@ -3493,11 +3533,11 @@ fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
                 "or do the task another way\n\n",
             .{fixture.reason},
         );
-        for (0..6000) |_| {
+        for (0..bell_waits_max) |_| {
             const mails = try db_module.mail_take(db, gpa, "sup:s_1", 10);
             defer db_module.Mail.free_all(gpa, mails);
             if (mails.len == 0) {
-                sleep_ms(5);
+                try wait_bell(&bell);
                 continue;
             }
             try testing.expectEqual(@as(usize, 1), mails.len);
@@ -3561,10 +3601,7 @@ fn start_worker_host(
         .ready_context = ready,
         .pool_threads = 1,
     }, code });
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
+    try ready.wait(testing.io);
     return thread;
 }
 
@@ -3615,6 +3652,11 @@ test "host workers: a wait end sleeps without a process; mail wakes it after a r
     ) });
     const exe_z = try arena.dupeSentinel(u8, worker_exe, 0);
     try testing.expectEqual(@as(c_int, 0), c.chmod(exe_z, 0o755));
+    {
+        const s_db = try session_module.db_path(arena, root, SESSION);
+        var writer = try session_module.Writer.open(gpa, io, s_db, SESSION, 1);
+        writer.close();
+    }
     const db_path = try paths.project_file(arena, .native, root, .project_db);
     try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(db_path).?);
     var refusal: store.Refusal = undefined;
@@ -3641,7 +3683,7 @@ test "host workers: a wait end sleeps without a process; mail wakes it after a r
         host.request_stop();
         running.join();
     };
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(io);
     var ports_buffer: [4]u16 = undefined;
     var ports = try db_module.bell_ports(db, requests.SCHEDULER_BELL, &ports_buffer);
     try testing.expectEqual(@as(usize, 1), ports.len);
@@ -3652,11 +3694,32 @@ test "host workers: a wait end sleeps without a process; mail wakes it after a r
     try run.set(gpa, "name", "sleeper");
     try run.set(gpa, "task", "wait");
     _ = try requests.send(db, gpa, "sup:s_1", .{ .kind = .start, .run = run }, 1_000);
+    const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
+    const Connect = struct {
+        fn open(path: []const u8) !LineIn {
+            var c_in: LineIn = .{ .fd = try unix_socket.connect(path) };
+            errdefer host.fd_module.close(c_in.fd);
+            var buf: [256]u8 = undefined;
+            _ = try result_of(try send_request(
+                &c_in,
+                &buf,
+                1,
+                "initialize",
+                "{\"protocol_version\":1}",
+            ));
+            try c_in.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+            _ = try result_of(try send_request(
+                &c_in,
+                &buf,
+                2,
+                "session/subscribe",
+                "{\"session\":\"s_1\",\"snapshot\":\"none\"}",
+            ));
+            return c_in;
+        }
+    };
     var bell = try Bell.open(io);
     defer bell.close(io);
-    bell.ring(io, ports[0]);
-
-    // The wait end line: the run sleeps for a message, and its process is gone.
     const Sleep = struct {
         fn state(db_handle: db_module.Db) !?run_module.Run {
             const rows = try db_module.run_load(db_handle, gpa, false);
@@ -3670,24 +3733,20 @@ test "host workers: a wait end sleeps without a process; mail wakes it after a r
             return found;
         }
     };
-    var slept = false;
-    for (0..6000) |_| {
-        var row = (try Sleep.state(db)) orelse {
-            sleep_ms(5);
-            continue;
-        };
+    {
+        var client = try Connect.open(socket_path);
+        defer host.fd_module.close(client.fd);
+        bell.ring(io, ports[0]);
+        // The wait end line: the run sleeps for a message, and its process is gone.
+        _ = try client.expect("\"state\":\"sleeping\"");
+        var row = (try Sleep.state(db)) orelse return error.TestNoRun;
         defer row.deinit(gpa);
-        if (row.state == .sleeping) {
-            try testing.expectEqual(run_module.WaitKind.message, row.wait_kind);
-            slept = true;
-            break;
-        }
-        sleep_ms(5);
+        try testing.expectEqual(run_module.State.sleeping, row.state);
+        try testing.expectEqual(run_module.WaitKind.message, row.wait_kind);
     }
-    try testing.expect(slept);
     try testing.expectEqual(@as(usize, 1), try line_count(starts));
 
-    // The host stops and starts again: the sleeping run keeps its wait.
+    // The host stops and starts again: recover_worker_roots runs before ready fires.
     host.request_stop();
     thread.?.join();
     thread = null;
@@ -3705,9 +3764,7 @@ test "host workers: a wait end sleeps without a process; mail wakes it after a r
         &ready,
         &code,
     );
-    try testing.expect(ready.done.load(.acquire));
-    // Time for a recovery that would start it again.
-    sleep_ms(200);
+    try ready.wait(io);
     {
         var row = (try Sleep.state(db)) orelse return error.TestNoRun;
         defer row.deinit(gpa);
@@ -3717,6 +3774,8 @@ test "host workers: a wait end sleeps without a process; mail wakes it after a r
     try testing.expectEqual(@as(usize, 1), try line_count(starts));
 
     // A message wakes it: a new process runs the next turn, which completes the run.
+    var client2 = try Connect.open(socket_path);
+    defer host.fd_module.close(client2.fd);
     _ = try db_module.mail_send(db, .{
         .event_kind = .message,
         .sender = "sup:s_1",
@@ -3726,9 +3785,10 @@ test "host workers: a wait end sleeps without a process; mail wakes it after a r
     ports = try db_module.bell_ports(db, requests.SCHEDULER_BELL, &ports_buffer);
     try testing.expectEqual(@as(usize, 1), ports.len);
     bell.ring(io, ports[0]);
-    for (0..6000) |_| {
+    const updates_max = 32;
+    for (0..updates_max) |_| {
         if (try line_count(starts) >= 2) break;
-        sleep_ms(5);
+        _ = try client2.expect("\"type\":\"worker.updated\"");
     }
     try testing.expect(try line_count(starts) >= 2);
 }
@@ -3783,7 +3843,8 @@ fn request_and_update(
 fn list_until(client: *LineIn, buffer: []u8, id: *u32, state: []const u8) ![]const u8 {
     var needle_buffer: [48]u8 = undefined;
     const needle = try std.mem.print(&needle_buffer, "\"state\":\"{s}\"", .{state});
-    for (0..500) |_| {
+    const updates_max = 32;
+    for (0..updates_max) |_| {
         id.* += 1;
         const reply = try send_request(
             client,
@@ -3793,7 +3854,7 @@ fn list_until(client: *LineIn, buffer: []u8, id: *u32, state: []const u8) ![]con
             "{\"session\":\"s_1\"}",
         );
         if (std.mem.find(u8, reply, needle) != null) return reply;
-        sleep_ms(10);
+        _ = try client.expect("\"type\":\"worker.updated\"");
     }
     return error.NotFound;
 }
@@ -3859,11 +3920,7 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         host.request_stop();
         thread.join();
     };
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
 
     const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
     defer gpa.free(socket_path);
@@ -4148,7 +4205,8 @@ fn list_until_run(
         "\"session\":\"{s}\",\"state\":\"{s}\"",
         .{ run, state },
     );
-    for (0..500) |_| {
+    const updates_max = 32;
+    for (0..updates_max) |_| {
         id.* += 1;
         const reply = try send_request(
             client,
@@ -4158,7 +4216,7 @@ fn list_until_run(
             "{\"session\":\"s_1\"}",
         );
         if (std.mem.find(u8, reply, needle) != null) return;
-        sleep_ms(10);
+        _ = try client.expect("\"type\":\"worker.updated\"");
     }
     return error.NotFound;
 }
@@ -4167,7 +4225,8 @@ fn list_until_run(
 fn list_until_gone(client: *LineIn, buffer: []u8, id: *u32, run: []const u8) !void {
     var needle_buffer: [64]u8 = undefined;
     const needle = try std.mem.print(&needle_buffer, "\"session\":\"{s}\"", .{run});
-    for (0..500) |_| {
+    const updates_max = 32;
+    for (0..updates_max) |_| {
         id.* += 1;
         const reply = try send_request(
             client,
@@ -4178,7 +4237,7 @@ fn list_until_gone(client: *LineIn, buffer: []u8, id: *u32, run: []const u8) !vo
         );
         if (std.mem.find(u8, reply, "\"result\":{") == null) return error.NoList;
         if (std.mem.find(u8, reply, needle) == null) return;
-        sleep_ms(10);
+        _ = try client.expect("\"type\":\"worker.updated\"");
     }
     return error.NotFound;
 }
@@ -4285,11 +4344,7 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
         host.request_stop();
         thread.join();
     };
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
 
     const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
     defer gpa.free(socket_path);
@@ -4328,12 +4383,14 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     try testing.expectEqual(@as(usize, 1), ports.len);
     var bell = try Bell.open(io);
     defer bell.close(io);
+    try db_module.bell_put(db, bell.port(), "sup:s_1", @intCast(c.getpid()));
     bell.ring(io, ports[0]);
     var started: ?db_module.Mail = null;
-    for (0..6000) |_| {
+    const bell_waits_max = 32;
+    for (0..bell_waits_max) |_| {
         started = try db_module.reply_take(db, gpa, call);
         if (started != null) break;
-        sleep_ms(5);
+        try wait_bell(&bell);
     }
     var got = started orelse return error.NoReply;
     defer got.deinit(gpa);
@@ -4359,7 +4416,8 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
         "cancelled",
     )));
     var removed = false;
-    for (0..1000) |_| {
+    const flushes_max = 8;
+    for (0..flushes_max) |round| {
         const tree_gone = if (std.Io.Dir.cwd().statFile(io, tree, .{})) |_| false else |_| true;
         if (tree_gone and !try git_ok(
             io,
@@ -4369,7 +4427,15 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
             removed = true;
             break;
         }
-        sleep_ms(10);
+        // Ring the scheduler bell so Cleaner.sweep submits, then flush the 1-thread FIFO pool.
+        bell.ring(io, ports[0]);
+        _ = try result_of(try send_request(
+            &client,
+            &buffer,
+            @intCast(200 + round),
+            "session/subscribe",
+            "{\"session\":\"s_1\",\"snapshot\":\"full\"}",
+        ));
     }
     try testing.expect(removed);
 
@@ -4446,11 +4512,7 @@ test "host: session/read with root opens a session of a project the host did not
         host.request_stop();
         thread.join();
     }
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
     const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
     defer gpa.free(socket_path);
     var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
@@ -4475,10 +4537,7 @@ test "host: session/read with root opens a session of a project the host did not
             "{{\"session\":\"s_1\",\"root\":\"{s}\"}}}}\n",
         .{root},
     ));
-    for (0..500) |_| {
-        if (stub.runner_fd.load(.acquire) >= 0) break;
-        sleep_ms(10);
-    }
+    _ = try stub.wait_runner_fd(testing.io);
     var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
     try testing.expect(runner.fd >= 0);
     defer host.fd_module.close(runner.fd);
@@ -4555,11 +4614,7 @@ test "host workers: worker.updated is durable: the root session's runner stores 
         host.request_stop();
         thread.join();
     };
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
 
     const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
     defer gpa.free(socket_path);
@@ -4582,10 +4637,7 @@ test "host workers: worker.updated is durable: the root session's runner stores 
     // A runner method starts the root session's runner; its reply makes it live.
     try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":" ++
         "{\"session\":\"s_1\"}}\n");
-    for (0..500) |_| {
-        if (stub.runner_fd.load(.acquire) >= 0) break;
-        sleep_ms(10);
-    }
+    _ = try stub.wait_runner_fd(testing.io);
     var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
     try testing.expect(runner.fd >= 0);
     defer host.fd_module.close(runner.fd);
@@ -4741,11 +4793,8 @@ fn oracle_fork(buffer: []u8, id: u32, seed: []const u8) ![]const u8 {
 
 /// Waits until the stub started `count` runners; false after about 30 s.
 fn starts_reach(stub: *StubStarter, count: u32) bool {
-    for (0..6000) |_| {
-        if (stub.starts.load(.acquire) >= count) return true;
-        sleep_ms(5);
-    }
-    return false;
+    stub.wait_starts(testing.io, count) catch return false;
+    return true;
 }
 
 /// True when the host closed the runner socket `fd` of the stub (it reads EOF).
@@ -4845,11 +4894,7 @@ test "host oracle: the app forks main's current capture by its seed file's path;
         host.request_stop();
         thread.join();
     };
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
 
     const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
     defer gpa.free(socket_path);
@@ -4872,10 +4917,7 @@ test "host oracle: the app forks main's current capture by its seed file's path;
     // Main's runner starts for a request.
     try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":" ++
         "{\"session\":\"s_1\"}}\n");
-    for (0..500) |_| {
-        if (stub.runner_fd.load(.acquire) >= 0) break;
-        sleep_ms(10);
-    }
+    _ = try stub.wait_runner_fd(testing.io);
     var main: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
     try testing.expect(main.fd >= 0);
     defer host.fd_module.close(main.fd);
@@ -4905,12 +4947,12 @@ test "host oracle: the app forks main's current capture by its seed file's path;
     // The ask: the host keeps the capture of the note; the subscriber gets the event (not
     // the note); the host forks nothing by itself.
     try oracle_ask_both(&main, &client, 1, seed_1_1, 1);
-    sleep_ms(300);
     try testing.expectEqual(@as(u32, 1), stub.starts.load(.acquire));
 
     // A seed that is not the current capture gets invalid_params.
     try client.send(try oracle_fork(&line_buffer, 11, seed_1_2));
     try expect_seed_refused(&client, "11");
+    try testing.expectEqual(@as(u32, 1), stub.starts.load(.acquire));
 
     // The app forks the current capture: the host writes the oracle from the capture row and
     // starts its runner.
@@ -5116,11 +5158,7 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
         host.request_stop();
         thread.join();
     };
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
 
     const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
     var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
@@ -5378,11 +5416,7 @@ test "host: session/create always starts on ymir and ignores driver and backend"
         host.request_stop();
         thread.join();
     };
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
 
     const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
     var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
@@ -5534,11 +5568,7 @@ test "host worker transcript: a subscribe to a run id reads its run folder" {
         host.request_stop();
         thread.join();
     }
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
 
     const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
     var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
@@ -5661,6 +5691,10 @@ test "host net drive: bash sleep 30 does not block prompts and Stop ends the op"
     const db_path = try session_module.db_path(arena, root, SESSION);
     var writer = try session_module.Writer.open(gpa, io, db_path, SESSION, 1);
     writer.close();
+    const started_fifo = try arena.printSentinel("{s}/net_started", .{root}, 0);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(started_fifo, 0o600));
+    const started_fd = try open_fifo(started_fifo, true);
+    defer host.fd_module.close(started_fd);
     try seed_net_bash_run(
         gpa,
         arena,
@@ -5718,11 +5752,7 @@ test "host net drive: bash sleep 30 does not block prompts and Stop ends the op"
         thread.join();
         testing.expectEqual(0, code) catch |err| std.log.err("net drive test host: {t}", .{err});
     }
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
 
     const socket = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
     var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
@@ -5748,8 +5778,7 @@ test "host net drive: bash sleep 30 does not block prompts and Stop ends the op"
         "{\"session\":\"s_1\"}",
     ));
     // Wait until the background bash op has written its PID and exec'd `sleep 30`.
-    const marker = try arena.print("{s}/net_started", .{root});
-    const sleep_pid = try wait_pid_file(io, cwd, marker);
+    const sleep_pid = try read_pid_fifo(started_fd);
 
     // Prompt must be served at once even while `sleep 30` is running.
     const prompt_start = clock.clock().monotonic_ns();
@@ -5779,29 +5808,47 @@ test "host net drive: bash sleep 30 does not block prompts and Stop ends the op"
     try expect_pid_gone(sleep_pid);
 }
 
-fn wait_pid_file(io: std.Io, cwd: std.Io.Dir, path: []const u8) !c.pid_t {
+fn open_fifo(path: [*:0]const u8, read_write: bool) !c.fd_t {
+    const fd = c.open(path, .{
+        .ACCMODE = if (read_write) .RDWR else .RDONLY,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+    });
+    if (fd < 0) return error.FifoOpenFailed;
+    return fd;
+}
+
+fn read_pid_fifo(fd: c.fd_t) !c.pid_t {
     var buf: [64]u8 = undefined;
-    for (0..500) |_| {
-        if (cwd.readFile(io, path, &buf)) |raw| {
-            if (std.mem.findScalar(u8, raw, '\n') != null) {
-                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-                if (trimmed.len > 0) {
-                    const pid = try std.fmt.parseInt(c.pid_t, trimmed, 10);
-                    if (pid > 0) return pid;
-                }
-            }
-        } else |_| {}
-        sleep_ms(10);
+    var len: usize = 0;
+    const reads_max = 32;
+    for (0..reads_max) |_| {
+        var pfd = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
+        if (c.poll(&pfd, 1, WAIT_MS) <= 0) return error.Timeout;
+        const n = c.read(fd, buf[len..].ptr, buf.len - len);
+        if (n <= 0) return error.Closed;
+        len += @intCast(n);
+        if (std.mem.findScalar(u8, buf[0..len], '\n') != null) {
+            const trimmed = std.mem.trim(u8, buf[0..len], " \t\r\n");
+            const pid = try std.fmt.parseInt(c.pid_t, trimmed, 10);
+            if (pid > 0) return pid;
+            return error.TestUnexpectedResult;
+        }
     }
     return error.TestUnexpectedResult;
 }
 
 fn expect_pid_gone(pid: c.pid_t) !void {
-    for (0..300) |_| {
-        if (c.kill(pid, @fromBackingInt(@intCast(0))) != 0) return;
-        sleep_ms(10);
-    }
-    return error.TestUnexpectedResult;
+    if (c.kill(pid, @fromBackingInt(@intCast(0))) != 0) return;
+    var sys_clock: SystemClock = .init(testing.io);
+    var loop = try host.Loop.init(testing.allocator, testing.io, sys_clock.clock(), .{});
+    defer loop.deinit();
+    const watch = (try loop.watch_process(pid, 1)) orelse return;
+    defer loop.unwatch_process(watch) catch |err|
+        std.log.warn("host test: unwatch_process failed: {t}", .{err});
+    var events: [4]host.Loop.Event = undefined;
+    const got = try loop.wait(&events, 5 * std.time.ns_per_s);
+    if (got.len == 0) return error.Timeout;
 }
 
 // no reference test: rg -n "host/net.drive" server/src (new host/runner net drive route)
@@ -5833,6 +5880,10 @@ test "host net drive: session/close stops running bash job and kills child" {
     const db_path = try session_module.db_path(arena, root, SESSION);
     var writer = try session_module.Writer.open(gpa, io, db_path, SESSION, 1);
     writer.close();
+    const started_fifo = try arena.printSentinel("{s}/net_started", .{root}, 0);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(started_fifo, 0o600));
+    const started_fd = try open_fifo(started_fifo, true);
+    defer host.fd_module.close(started_fd);
     try seed_net_bash_run(
         gpa,
         arena,
@@ -5879,11 +5930,7 @@ test "host net drive: session/close stops running bash job and kills child" {
         thread.join();
         testing.expectEqual(0, code) catch |err| std.log.err("net drive close host: {t}", .{err});
     }
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
 
     const socket = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
     var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
@@ -5905,8 +5952,7 @@ test "host net drive: session/close stops running bash job and kills child" {
         "{\"session\":\"s_1\"}",
     ));
 
-    const marker = try arena.print("{s}/net_started", .{root});
-    const sleep_pid = try wait_pid_file(io, cwd, marker);
+    const sleep_pid = try read_pid_fifo(started_fd);
 
     const close_start = clock.clock().monotonic_ns();
     _ = try result_of(try send_request(
@@ -5961,11 +6007,7 @@ test "host net drive: busy owner runs op after turn.completed" {
         thread.join();
         testing.expectEqual(0, code) catch |err| std.log.err("busy net drive host: {t}", .{err});
     }
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
 
     const socket = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
     var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
@@ -5984,10 +6026,7 @@ test "host net drive: busy owner runs op after turn.completed" {
     ));
     try client.send("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"session/read\"," ++
         "\"params\":{\"session\":\"s_1\"}}\n");
-    for (0..500) |_| {
-        if (stub.runner_fd.load(.acquire) >= 0) break;
-        sleep_ms(10);
-    }
+    _ = try stub.wait_runner_fd(testing.io);
     const runner_fd = stub.runner_fd.load(.acquire);
     try testing.expect(runner_fd >= 0);
     defer host.fd_module.close(runner_fd);
@@ -6075,11 +6114,7 @@ test "host net drive: runner dies and restarts then op is re-dispatched" {
         thread.join();
         testing.expectEqual(0, code) catch |err| std.log.err("restart net drive host: {t}", .{err});
     }
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
 
     const socket = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
     var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
@@ -6098,10 +6133,7 @@ test "host net drive: runner dies and restarts then op is re-dispatched" {
     ));
     try client.send("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"session/read\"," ++
         "\"params\":{\"session\":\"s_1\"}}\n");
-    for (0..500) |_| {
-        if (stub.runner_fd.load(.acquire) >= 0) break;
-        sleep_ms(10);
-    }
+    _ = try stub.wait_runner_fd(testing.io);
     const fd1 = stub.runner_fd.load(.acquire);
     try testing.expect(fd1 >= 0);
     var runner1: LineIn = .{ .fd = fd1 };
@@ -6115,10 +6147,7 @@ test "host net drive: runner dies and restarts then op is re-dispatched" {
     // Next runner RPC restarts the runner; host must re-dispatch host/net.drive on runner/ready.
     try client.send("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"session/read\"," ++
         "\"params\":{\"session\":\"s_1\"}}\n");
-    for (0..500) |_| {
-        if (stub.starts.load(.acquire) >= 2) break;
-        sleep_ms(10);
-    }
+    try stub.wait_starts(testing.io, 2);
     try testing.expect(stub.starts.load(.acquire) >= 2);
     const fd2 = stub.runner_fd.load(.acquire);
     try testing.expect(fd2 >= 0);
@@ -6136,7 +6165,9 @@ fn scan_for(fd: c.fd_t, needle: []const u8, after: *[64]u8) ![]const u8 {
     for (0..100_000) |_| {
         if (std.mem.find(u8, window[0..kept], needle)) |at| {
             var end = at + needle.len;
-            while (kept - end < after.len) {
+            while (kept - end < after.len and
+                std.mem.findScalar(u8, window[end..kept], '\n') == null)
+            {
                 var poll_fd = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
                 if (c.poll(&poll_fd, 1, WAIT_MS) <= 0) break;
                 const n = c.read(fd, window[kept..].ptr, window.len - kept);
@@ -6237,11 +6268,7 @@ test "host workers: a list over the message limit keeps the link and answers wit
         host.request_stop();
         thread.join();
     }
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
 
     const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
     defer gpa.free(socket_path);
@@ -6330,11 +6357,7 @@ test "host: session/items serves a worker run folder before a cursor" {
         host.request_stop();
         thread.join();
     }
-    for (0..500) |_| {
-        if (ready.done.load(.acquire)) break;
-        sleep_ms(10);
-    }
-    try testing.expect(ready.done.load(.acquire));
+    try ready.wait(testing.io);
 
     const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
     defer gpa.free(socket_path);
