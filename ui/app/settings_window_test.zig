@@ -459,6 +459,45 @@ test "settings window: search pixel geometry and slash shortcut" {
     }
 }
 
+test "settings window: the rail and the search hits are kit SettingsPage parts (kit tags)" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    const index = @import("settings_index.zig");
+    // The kit rail heading takes the group's number in its tag. Workspace is below the fold.
+    var bytes: [64]u8 = undefined;
+    const group: index.Group = .agent;
+    const tag = try std.mem.print(&bytes, "settings_heading_{d}", .{@backingInt(group)});
+    const heading = try s.rect(tag);
+    const general = try s.rect("general");
+    const appearance = try s.rect("appearance");
+    try testing.expectApproxEqAbs(general.x, appearance.x, 1);
+    try testing.expectApproxEqAbs(general.width, appearance.width, 1);
+    try testing.expectApproxEqAbs(general.x, heading.x, 1);
+    try testing.expect(appearance.y >= general.y + general.height);
+    // The kit hit rows: the selected one, and the others by their place in the list.
+    try s.query("sandbox");
+    const hit0 = try s.rect("settings_hit_selected");
+    const hit1 = try s.rect("settings_hit_1");
+    try testing.expect(!s.has("settings_hit_0"));
+    try testing.expectApproxEqAbs(hit0.x, hit1.x, 1);
+    try testing.expectApproxEqAbs(hit0.width, hit1.width, 1);
+    try testing.expect(hit1.y >= hit0.y + hit0.height);
+    // Narrow viewport keeps the kit rail rows aligned in the narrow rail column.
+    try s.press(.escape);
+    try s.press(.escape);
+    s.renderer.frame_metrics = NARROW;
+    try s.settle();
+    const narrow_nav = try s.rect("settings_nav");
+    const narrow_general = try s.rect("general");
+    const narrow_appearance = try s.rect("appearance");
+    const rail_narrow = ymui.components.SettingsPage.RAIL_WIDTH_NARROW;
+    try testing.expectApproxEqAbs(rail_narrow, narrow_nav.width, 1);
+    try testing.expectApproxEqAbs(narrow_general.x, narrow_appearance.x, 1);
+    try testing.expectApproxEqAbs(narrow_general.width, narrow_appearance.width, 1);
+    try testing.expect(narrow_appearance.y >= narrow_general.y + narrow_general.height);
+}
+
 test "settings window: a select pads its value 8 px and ends with a chevron 6 px in" {
     var s: Screen = undefined;
     try s.init();
