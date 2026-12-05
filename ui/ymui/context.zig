@@ -305,9 +305,12 @@ pub const Context = struct {
     duplicate_source: ?SourceLocation = null,
     /// The first SettingsRow opened inside another SettingsRow. Rejected by the testing renderer.
     nested_settings_row_source: ?SourceLocation = null,
-    /// Open SettingsRow depth in this frame and a bitmask of child-indented open rows.
+    /// The first Toggle with an empty label outside a titled SettingsRow.
+    unnamed_toggle_source: ?SourceLocation = null,
+    /// Open SettingsRow depth in this frame, child-indented bitmask, and active row titles.
     settings_row_depth: u8 = 0,
     settings_row_child_mask: u16 = 0,
+    settings_row_titles: [SETTINGS_ROWS_MAX]Span = @splat(.empty),
     /// The first element of this frame that did not fit `Options.elements_max`.
     overflow_source: ?SourceLocation = null,
     /// The overflow is logged once per context, not once per frame.
@@ -360,6 +363,8 @@ pub const Context = struct {
     focus_at_begin: Id = .none,
     /// The element store of `elements.mount`.
     window: elements.Window,
+
+    pub const SETTINGS_ROWS_MAX: u8 = 16;
 
     pub fn create(gpa: std.mem.Allocator, options: Options) error{OutOfMemory}!*Context {
         assert(options.elements_max <= 8192);
@@ -797,6 +802,14 @@ pub const Context = struct {
         return ctx.text.items[span.start..][0..span.len];
     }
 
+    /// The title of the innermost open `SettingsRow`, or empty outside a titled row.
+    pub fn settings_row_title(ctx: *const Context) []const u8 {
+        if (ctx.settings_row_depth == 0) return "";
+        const slot = ctx.settings_row_depth - 1;
+        if (slot >= SETTINGS_ROWS_MAX) return "";
+        return ctx.event_text(ctx.settings_row_titles[slot]);
+    }
+
     /// Whether `event` goes to `target` (G2). The holder of the capture gets every pointer
     /// event but the wheel, also outside its box.
     pub fn match(
@@ -1182,8 +1195,10 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.duplicate_ids = 0;
     ctx.duplicate_source = null;
     ctx.nested_settings_row_source = null;
+    ctx.unnamed_toggle_source = null;
     ctx.settings_row_depth = 0;
     ctx.settings_row_child_mask = 0;
+    ctx.settings_row_titles = @splat(.empty);
     ctx.overflow_source = null;
     ctx.build_zones.len = 0;
     ctx.build_zones.dropped = 0;
@@ -1378,6 +1393,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
         .wake_at_ms = ctx.wake_at_ms,
         .duplicate_source = ctx.duplicate_source,
         .nested_settings_row_source = ctx.nested_settings_row_source,
+        .unnamed_toggle_source = ctx.unnamed_toggle_source,
     };
 }
 

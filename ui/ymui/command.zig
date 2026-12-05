@@ -835,6 +835,8 @@ pub const Frame = struct {
     duplicate_source: ?std.lang.SourceLocation = null,
     /// The first SettingsRow opened inside another SettingsRow. Not part of the frame record.
     nested_settings_row_source: ?std.lang.SourceLocation = null,
+    /// The first Toggle with an empty label outside a titled SettingsRow. Not in the frame record.
+    unnamed_toggle_source: ?std.lang.SourceLocation = null,
 
     pub fn shape(frame: *const Frame, index: ShapeIndex) Shape {
         return frame.shapes[@backingInt(index)];

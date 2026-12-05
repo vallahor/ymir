@@ -7,6 +7,7 @@ const std = @import("std");
 const command = @import("../command.zig");
 const context = @import("../context.zig");
 const element = @import("../element.zig");
+const event = @import("../event.zig");
 const id_file = @import("../id.zig");
 const metrics = @import("../metrics.zig");
 const tooltip = @import("../tooltip.zig");
@@ -28,7 +29,7 @@ const ROW_HEIGHT_MIN: f32 = 36;
 /// A row's text keeps this much beside its control, else the control goes under the text.
 const TEXT_WIDTH_MIN: f32 = 160;
 const CUT_BYTES_MAX = 512;
-const NESTED_ROWS_MAX: u8 = 16;
+const NESTED_ROWS_MAX = Context.SETTINGS_ROWS_MAX;
 
 options: Options,
 
@@ -165,6 +166,10 @@ pub fn begin(row: SettingsRow, ctx: *Context, src: Source) Error!Row {
         @max(1, @floor(row_width - measured - gap))
     else
         0;
+    const title_span: event.Span = if (options.title.len > 0)
+        try ctx.add_text(options.title)
+    else
+        .empty;
     if (options.child) {
         const indent: u16 = if (m.unit == .pixel) m.space(.xl) else 2;
         try element.box_open_exact(ctx, outer_id, .{
@@ -204,6 +209,7 @@ pub fn begin(row: SettingsRow, ctx: *Context, src: Source) Error!Row {
         .gap = .md,
     });
     if (ctx.settings_row_depth < NESTED_ROWS_MAX) {
+        ctx.settings_row_titles[ctx.settings_row_depth] = title_span;
         const bit: u16 = @as(u16, 1) << @intCast(ctx.settings_row_depth);
         if (options.child) {
             ctx.settings_row_child_mask |= bit;
@@ -222,6 +228,7 @@ pub fn end(ctx: *Context) void {
     if (ctx.settings_row_depth > 0) {
         ctx.settings_row_depth -= 1;
         if (ctx.settings_row_depth < NESTED_ROWS_MAX) {
+            ctx.settings_row_titles[ctx.settings_row_depth] = .empty;
             const bit: u16 = @as(u16, 1) << @intCast(ctx.settings_row_depth);
             if ((ctx.settings_row_child_mask & bit) != 0) {
                 ctx.settings_row_child_mask &= ~bit;
