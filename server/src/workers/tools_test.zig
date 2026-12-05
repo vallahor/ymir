@@ -1407,7 +1407,8 @@ test "workers tools: plan create tells what it did to the other open plans" {
     try testing.expectEqualStrings("P3 \"New\" (open, 0/1 done)\n  [>] 1 x\n" ++
         "kept P2 \"Mid\" (step 1 active · 1 entry): work started, so it stays open. While " ++
         "both are open, every write needs plan=N (plan=3 for the new plan, plan=2 for this " ++
-        "one); show with no plan shows P3. Finish it or drop it (plan action=drop plan=2).", third.text);
+        "one); show with no plan shows P3. Finish it or drop it (plan action=drop " ++
+        "plan=2).", third.text);
 }
 
 test "workers tools: plan entry says what it saved and refuses with the reason" {
@@ -1429,7 +1430,8 @@ test "workers tools: plan entry says what it saved and refuses with the reason" 
             "P1.1 review saved as main (own review): no reviewer run (of=) recorded it.",
         },
         .{
-            "{\"action\":\"entry\",\"plan\":1,\"step\":1,\"kind\":\"task\",\"text\":\"the step is done\"}",
+            "{\"action\":\"entry\",\"plan\":1,\"step\":1,\"kind\":\"task\"," ++
+                "\"text\":\"the step is done\"}",
             "P1.1 task saved\nAn entry records text; it does not close the step. Close it with " ++
                 "step_done{step=1}.",
         },
@@ -1462,7 +1464,8 @@ test "workers tools: plan entry says what it saved and refuses with the reason" 
             "plan: kind is task, report, review or fix.",
         },
         .{
-            "{\"action\":\"entry\",\"step\":1,\"kind\":\"report\",\"verdict\":\"approve\",\"text\":\"t\"}",
+            "{\"action\":\"entry\",\"step\":1,\"kind\":\"report\",\"verdict\":\"approve\"," ++
+                "\"text\":\"t\"}",
             "plan: invalid entry kind or verdict",
         },
         .{
@@ -1502,14 +1505,16 @@ test "workers tools: plan create refusals name the limit and say that no plan wa
         },
         .{
             // Eight steps and one design step are nine steps.
-            "{\"action\":\"create\",\"title\":\"t\",\"steps\":[{\"title\":\"1\",\"design\":true}," ++
+            "{\"action\":\"create\",\"title\":\"t\",\"steps\":[{\"title\":\"1\"," ++
+                "\"design\":true}," ++
                 "\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\"]}",
             "plan create: 9 steps (design steps count), the most a plan has is 8: a plan is " ++
                 "one delivery. Split the work into plans of at most 8 steps, or merge steps. " ++
                 "No plan was made and none was replaced.",
         },
         .{
-            "{\"action\":\"create\",\"title\":\"t\",\"steps\":[\"a\",{\"title\":\"b\",\"accept\":" ++
+            "{\"action\":\"create\",\"title\":\"t\",\"steps\":[\"a\",{\"title\":\"b\"," ++
+                "\"accept\":" ++
                 "[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\"]}]}",
             "plan create: step 2 has 9 accept criteria, at most 8. No plan was made.",
         },
@@ -1612,14 +1617,16 @@ test "workers tools: plan, close and review keep the acceptance gate" {
         "open plan. me() shows your plan and step; plan{action=\"list\"} lists this " ++
         "project's plans.") != null);
 }
-test "workers tools: step packet gives a step worker the done contract, the outline and the criteria" {
+test "workers tools: step packet gives a step worker the done contract and the criteria" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
     _ = try rig.go("return tools.plan{action=\"create\", title=\"Ship\", steps={" ++
         "{title=\"build\", summary=\"the binary\", accept={\"tests pass\"}}, " ++
         "{title=\"docs\", needs={1}}, {title=\"other\"}}}");
-    const started = try rig.go("return start{task='Build it.', step=1, scout_skip='no files'}.text");
+    const started = try rig.go(
+        "return start{task='Build it.', step=1, scout_skip='no files'}.text",
+    );
     try testing.expect(!started.failed);
     const run = rig.scheduler.actor.get(0);
     const want = try std.fmt.allocPrint(testing.allocator, "Build it.\n\nYou work on step 1 of " ++
@@ -1644,7 +1651,9 @@ test "workers tools: step packet of a step with no criteria names the owner's cl
     defer rig.deinit();
     _ = try rig.go("return tools.plan{action=\"create\", title=\"Ship\", " ++
         "steps={{title=\"build\"}}}");
-    const started = try rig.go("return start{task='Build it.', step=1, scout_skip='no files'}.text");
+    const started = try rig.go(
+        "return start{task='Build it.', step=1, scout_skip='no files'}.text",
+    );
     try testing.expect(!started.failed);
     const task = rig.scheduler.actor.get(0).task;
     try testing.expect(std.mem.find(u8, task, "the plan's owner closes the step with " ++
@@ -1660,7 +1669,9 @@ test "workers tools: reviewer packet gives the step's criteria and the review ca
     defer rig.deinit();
     _ = try rig.go("return tools.plan{action=\"create\", title=\"Ship\", steps={" ++
         "{title=\"build\", summary=\"the binary\", accept={\"tests pass\"}}}}");
-    const started = try rig.go("return start{task='Build it.', step=1, scout_skip='no files'}.text");
+    const started = try rig.go(
+        "return start{task='Build it.', step=1, scout_skip='no files'}.text",
+    );
     try testing.expect(!started.failed);
     const code = try std.fmt.allocPrint(testing.allocator, "return start{{task='Review it.', " ++
         "of='{s}', name='rev', scout_skip='no files'}}.text", .{rig.scheduler.actor.get(0).id});
@@ -1691,7 +1702,8 @@ test "workers tools: a review of work on no plan step goes on the reviewer's run
     try testing.expect(!reviewer.failed);
     try testing.expectEqualStrings("Review it.\n\nWhat you review is on no plan step. Record " ++
         "your verdict on your run in codemode: review{verdict=\"approve\",text=\"all checks " ++
-        "passed\"} — or verdict=\"changes\" with what failed (no plan or step).", rig.scheduler.actor.get(1).task);
+        "passed\"} — or verdict=\"changes\" with what failed (no plan or " ++
+        "step).", rig.scheduler.actor.get(1).task);
 
     // The parent's own review with no step is no run verdict.
     const review = "{\"action\":\"entry\",\"kind\":\"review\",\"verdict\":\"changes\"," ++
@@ -1711,12 +1723,14 @@ test "workers tools: a review of work on no plan step goes on the reviewer's run
         try std.fmt.allocPrint(arena, "review saved on run {s} (no plan step)", .{id}),
         saved.text,
     );
-    try testing.expectEqual(planner.Verdict.changes, try planner.review_verdict(rig.planner_db, id));
+    const changes = try planner.review_verdict(rig.planner_db, id);
+    try testing.expectEqual(planner.Verdict.changes, changes);
     // The latest verdict of the run replaces the last one.
     const again = try rig.coordinator.call(arena, .plan, "{\"action\":\"entry\",\"kind\":" ++
         "\"review\",\"verdict\":\"approve\",\"text\":\"the leak is gone\"}");
     try testing.expect(!again.failed);
-    try testing.expectEqual(planner.Verdict.approve, try planner.review_verdict(rig.planner_db, id));
+    const approve = try planner.review_verdict(rig.planner_db, id);
+    try testing.expectEqual(planner.Verdict.approve, approve);
 }
 
 test "workers tools: plan payload refusals come before the planner" {

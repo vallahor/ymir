@@ -7615,7 +7615,8 @@ test "runner coordination: plan create, the family and worker give the reference
     try testing.expect(designed.failed);
     try testing.expectEqualStrings(creates[creates.len - 1].text, designed.text);
     // plan_create{} gives the same texts as plan{}.
-    const empty = try coordination.plan_action(arena, .plan_create, "{\"title\":\"t\",\"steps\":[]}");
+    const empty_list = "{\"title\":\"t\",\"steps\":[]}";
+    const empty = try coordination.plan_action(arena, .plan_create, empty_list);
     try testing.expect(empty.failed);
     try testing.expectEqualStrings(no_steps, empty.text);
     const nine = try coordination.plan_action(arena, .plan_create, "{\"title\":\"t\",\"steps\":" ++

@@ -135,8 +135,10 @@ pub fn Result(comptime T: type) type {
 /// True for an open plan with work started: an entry, a step a worker has, or a step changed
 /// since create. `plan` names the row of the plan table.
 const WORK_SQL =
-    \\(EXISTS(SELECT 1 FROM entry e WHERE e.plan = plan.id) OR EXISTS(SELECT 1 FROM step s WHERE s.plan = plan.id AND
-    \\ (s.who NOT IN ('', 'main') OR s.state > 1 OR (s.state = 1 AND s.n > 1) OR s.updated > plan.created OR s.brief <> '' OR s.notes <> '')))
+    \\(EXISTS(SELECT 1 FROM entry e WHERE e.plan = plan.id)
+    \\ OR EXISTS(SELECT 1 FROM step s WHERE s.plan = plan.id AND
+    \\ (s.who NOT IN ('', 'main') OR s.state > 1 OR (s.state = 1 AND s.n > 1)
+    \\ OR s.updated > plan.created OR s.brief <> '' OR s.notes <> '')))
 ;
 
 /// The session's other open plans that the create note names; more are not named.
@@ -262,7 +264,8 @@ pub fn create_noting(
             try design_insert.bind_int(1, id);
             try design_insert.bind_int(2, n);
             try design_insert.bind_text(3, step_title);
-            try design_insert.bind_int(4, @backingInt(if (n == 1) StepState.active else StepState.todo));
+            const state: StepState = if (n == 1) .active else .todo;
+            try design_insert.bind_int(4, @backingInt(state));
             try design_insert.bind_text(5, step.who);
             try design_insert.bind_int(6, now_ms);
             _ = try design_insert.step();
@@ -326,8 +329,8 @@ pub fn write_create_note(
         try quote_write(out, kept.title);
         try out.writeAll(" (");
         try write_work(db, others.arena, out, kept.id);
-        try out.print("): work started, so it stays open. While both are open, every write needs " ++
-            "plan=N (plan={d} for the new plan, plan={d} for this one); show with no plan " ++
+        try out.print("): work started, so it stays open. While both are open, every write " ++
+            "needs plan=N (plan={d} for the new plan, plan={d} for this one); show with no plan " ++
             "shows P{d}. Finish it or drop it (plan action=drop plan={d}).", .{
             id, kept.id, id, kept.id,
         });
@@ -347,7 +350,8 @@ fn write_work(
         var count: u32 = 0;
         for (plan.steps) |step| count += @intFromBool(step.state == state);
         if (count == 0) continue;
-        try out.print("{s}{s}", .{ if (parts > 0) " · " else "", if (count == 1) "step" else "steps" });
+        if (parts > 0) try out.writeAll(" · ");
+        try out.writeAll(if (count == 1) "step" else "steps");
         var listed: u32 = 0;
         for (plan.steps) |step| {
             if (step.state != state) continue;
@@ -390,7 +394,13 @@ pub fn work_number(steps: []const StepIn, index: usize) u32 {
     return @intCast(expanded_count(steps[0 .. index + 1]));
 }
 
-fn insert_link(statement: anytype, plan: i64, a: u32, b: u32, kind: LinkKind) Error!void {
+fn insert_link(
+    statement: *sqlite.Statement,
+    plan: i64,
+    a: u32,
+    b: u32,
+    kind: LinkKind,
+) Error!void {
     try statement.bind_int(1, plan);
     try statement.bind_int(2, a);
     try statement.bind_int(3, b);
@@ -787,7 +797,10 @@ pub fn write_step_delivery(out: *std.Io.Writer, step: Step) std.Io.Writer.Error!
     );
     if (step.criteria.len == 0) try out.writeAll("No acceptance criteria.\n");
     for (step.criteria, 1..) |criterion, k| {
-        const status = if (criterion.pass) |pass| (if (pass) "passed" else "failed") else "unchecked";
+        const status = if (criterion.pass) |pass|
+            (if (pass) "passed" else "failed")
+        else
+            "unchecked";
         try out.print("{d}. {s} ({s}", .{ k, criterion.text, status });
         if (criterion.note.len > 0) try out.print(": {s}", .{criterion.note});
         try out.writeAll(")\n");
@@ -1169,7 +1182,8 @@ test "workers planner: create puts a design step before its work step and maps t
     many[0].design = true;
     many[1].design = true;
     try testing.expectEqual(9, expanded_count(&many));
-    try testing.expectEqual(Refusal.too_many_steps, (try create(t.db, "/p", "s1", "x", "", &many, 10)).refused);
+    const too_many = try create(t.db, "/p", "s1", "x", "", &many, 10);
+    try testing.expectEqual(Refusal.too_many_steps, too_many.refused);
 }
 
 test "workers planner: acceptance gate, checker rule, next step, and the plan ends" {

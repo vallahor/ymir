@@ -1791,7 +1791,9 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
                 "plan: kind is task, report, review or fix.",
                 .{},
             );
-            return coordinator.plan_entry(arena, id, args.step, kind, args.verdict, args.text, args.plan != 0);
+            const named = args.plan != 0;
+            const step = args.step;
+            return coordinator.plan_entry(arena, id, step, kind, args.verdict, args.text, named);
         },
         .create, .step, .show => {},
         .decide => return coordinator.plan_decide(arena, id, args, now),
@@ -2258,7 +2260,8 @@ fn review(coordinator: *Coordinator, arena: Allocator, args: ReviewArgs) CallErr
         return coordinator.refuse(arena, "verdict is approve or changes", .{});
     if (verdict == .none) return coordinator.refuse(arena, "verdict is approve or changes", .{});
     const id = coordinator.caller.plan;
-    return coordinator.plan_entry(arena, id, args.step, .review, verdict, args.text, args.plan != 0);
+    const named = args.plan != 0;
+    return coordinator.plan_entry(arena, id, args.step, .review, verdict, args.text, named);
 }
 
 /// An entry on step `n` of plan `id`: one short line says what was saved. A review by any run
