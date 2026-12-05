@@ -36,13 +36,15 @@ last, a named check) follows the Google Rust style guide,
 
 Evidence, by name:
 
-- *Baseline*: 34 finished worker runs of claude-opus-5-5 from the 2 days before 2026-12-05,
+- *Baseline*: 34 finished runs of claude-opus-5-5 from the 2 days before 2026-12-05,
   2169 codemode calls (`references/measure.md`).
 - *Bench*: three runs of one task in this harness against a 12-call reference run (run
   yw_3cdc3293d765f56f): 14 to 18 calls a run, 1.6 to 3.3 s to the first token of each call,
   585,000 to 873,000 cached tokens read again per run.
 
 ## Read
+
+<a id="cm1"></a>
 
 ### CM1. Put every read that you can name in one script
 
@@ -66,12 +68,14 @@ text(tools.grep{pattern="GUIDE_HINT_MAX", path="server/src/agent", glob="*.zig"}
 ```
 
 Exception: a read whose target you can choose only after you reason about an earlier result.
-A target that code can choose is CM4.
+A target that code can choose is [CM4](#cm4).
 
 Why: the two extra calls cost 3 to 7 s and two more reads of the context (Bench). Baseline: 189
 read-only calls came directly after a read-only call.
 
 Count: read-after-read calls; ops per call.
+
+<a id="cm2"></a>
 
 ### CM2. Send one scout for a place that you cannot name
 
@@ -90,14 +94,17 @@ text(tools.scout{path="server/src/agent", queries={
 }, view="full"})
 ```
 
-Exception: a known path, symbol or line goes to `read` (CM3). A count or a list of files goes to
-`grep`. Evidence in the brief or an earlier scout comes first: `scout{recall="<id>"}`.
+Exception: a known path, symbol or line goes to `read` ([CM3](#cm3)). A count or a list of
+files goes to `grep`. Evidence in the brief or an earlier scout comes first:
+`scout{recall="<id>"}`.
 
 Why: Baseline: 27 scout ops against 364 grep ops. The guide of this harness fires a hint for "a
 literal grep with no read". When scout prints "partial" it also prints a `Continuation:` call;
 use that call, not a new grep.
 
 Count: scout ops; grep ops.
+
+<a id="cm3"></a>
 
 ### CM3. Read a definition whole, by name
 
@@ -122,6 +129,8 @@ lines and one helper.
 
 Count: single-read calls.
 
+<a id="cm4"></a>
+
 ### CM4. Select the follow-up reads in Lua
 
 Wrong: print the grep hits, read them yourself, then send a second call for the functions.
@@ -143,11 +152,13 @@ text(tools.read{path="server/src/agent/guide.zig", symbols=names})
 ```
 
 Why: "read the functions that hold the hits" is a choice that code can make. The same holds for
-"read the first failure" (CM8) and "read the lines around each match".
+"read the first failure" ([CM8](#cm8)) and "read the lines around each match".
 
 Count: read-after-read calls.
 
 ## Output
+
+<a id="cm5"></a>
 
 ### CM5. Process a structured result in Lua; print the answer, not the data
 
@@ -172,12 +183,14 @@ for i = 1, math.min(3, #files) do text(count[files[i]] .. " " .. files[i]) end
 text("hits " .. #r.items .. ", truncated " .. tostring(r.truncated))
 ```
 
-Exception: source that you will edit or cite is not data to reduce: print it whole (CM3).
+Exception: source that you will edit or cite is not data to reduce: print it whole ([CM3](#cm3)).
 
 Why: Bench: a grep with 139 hits returned 9582 bytes, and 9 rows were used. Every byte of a
 result is read again in each later call.
 
 Count: out bytes p50; calls over 16 KB.
+
+<a id="cm6"></a>
 
 ### CM6. Bound what a call prints
 
@@ -204,6 +217,8 @@ Count: calls over 16 KB.
 
 ## Edit and verify
 
+<a id="cm7"></a>
+
 ### CM7. Edit with the exact text; put all edits of a file in one `edits` list
 
 Wrong (`= 1` is in two lines; nothing is written, and the call is spent):
@@ -226,11 +241,13 @@ tools.edit{path=p, edits={
 Exception: the same change in many files goes to `edit_files` or `replace_all` with `expect=N`,
 where N comes from the scope, not from a first dry run.
 
-Why: Bench: a script that failed was sent again whole, 4418 bytes of code for the second time.
-Copy `oldText` from the newest read or from the "[current text]" block after a fold, never from
-memory.
+Why: a refused edit writes nothing and costs a call. Copy `oldText` from the newest read or from
+the "[current text]" block after a fold, never from memory. No baseline number separates this
+fault from the other errors.
 
 Count: error %.
+
+<a id="cm8"></a>
 
 ### CM8. Check in the call that edits; run the tests once, after the last edit
 
@@ -251,11 +268,10 @@ form is from `signature("tests")` and the guide text of this harness):
 ```lua
 local r = tests{names={"<the new test>"}}
 text(r.text)
-if not r.ok and r.failures[1] then
-  local f = r.failures[1]
-  text(tools.read{path=f.path, offset=math.max(1, f.line - 5), limit=11})
-end
+if not r.ok then return end
 ```
+
+`r.text` has the counts and each failure with its code, so no second call reads the failure.
 
 When `check` answers "no check for: <path>", the project has no checker for that file type: run
 the project's type check as a step, `steps{{"check", "zig build check"}}`, in the same script.
@@ -267,6 +283,8 @@ in that number; the column "edit calls with nothing after the edit" counts it).
 Count: edit calls with nothing after the edit; tests before check.
 
 ## Failures
+
+<a id="cm9"></a>
 
 ### CM9. Read the outcome of each call that can fail
 
@@ -284,9 +302,7 @@ if r.exit ~= 0 then text("exit " .. r.exit .. ": " .. r.tail) return end
 ```
 
 - A structured failure that the script does not read (`r.ok`, `r.exit`) stops the run before
-  the next call with effects: "bash failed (expected ok)". `pick(r, ...)` is not a read of it.
-- A statement that calls your own Lua function counts as a call with effects: read `r.exit`
-  in a statement before it.
+  the next call with effects: "bash failed (expected ok)".
 - An expected failure: `tools.edit({...}, {expect="fail"})` gives the error as the value.
 - `pcall` is only for a read that may miss: `local ok, err = pcall(tools.read, {path=p})`. The
   miss names close paths ("Close names there: guide.zig"). Never wrap a write in `pcall`.
@@ -294,18 +310,26 @@ if r.exit ~= 0 then text("exit " .. r.exit .. ": " .. r.tail) return end
 
 Count: error %.
 
+<a id="cm10"></a>
+
 ### CM10. After a failed script, send only what did not run
 
-The failure report lists the statements that ran and those that did not. The effects that ran
-stand. Wrong: send the whole script again (a second write, a second commit). Right: a script
-with only the failed statement, fixed, and the statements after it. When the report offers
-`resume{run="r1", code=[[...]]}`, use it: it keeps the locals (offer seen here; not run).
+The failure report lists the statements that ran ("edits in place: ... a retry must not redo
+them") and those that did not ("not_run"). The effects that ran stand. Wrong: send the whole
+script again (a second write, a second commit). Right: a script with only the failed statement,
+fixed, and the statements after it. When the report offers `resume{run="r1", code=[[...]]}`,
+use it: it runs your code in place of the failed statement, then the statements after it with
+the kept locals (the offer was seen here; `resume` was not run).
 
-Why: Bench: 2 of 3 runs sent the same edit twice after one refused helper.
+Why: Bench: one refused helper at the start of a script cost 2 calls, 28.8 s and 3703 output
+tokens over three runs, because the edits after it were sent again whole (4418 and 3248 bytes
+of code).
 
 Count: error %.
 
 ## Shell and waits
+
+<a id="cm11"></a>
 
 ### CM11. Use no shell for a read, a search or a wait
 
@@ -337,6 +361,8 @@ Why: a shell read has no structure, no enclosing definition, no bound, and no hi
 path is wrong. Baseline: 752 bash ops; 348 of them ended in under 1 s in a call with no edit.
 
 Count: short bash ops.
+
+<a id="cm12"></a>
 
 ### CM12. Ask for the contract; do not guess a field
 

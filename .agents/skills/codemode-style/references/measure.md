@@ -45,8 +45,9 @@ Limits of this baseline:
 - Only claude-opus-5-5 has op data. The gpt-6.2-astra rows have an empty `ops` field, so only
   its responses, calls and error % mean something. The claude-code and antigravity runs have
   no rows in the messages table.
-- The median of "out bytes" for claude-opus-5-5 is 0: more than half of its calls have an
-  empty `ops` list. The ratios over all calls (ops per call, batched %) are therefore too low.
+- Many claude-opus-5-5 calls have an empty `ops` list: at least 560 of the 2169 (29 % of the
+  calls hold 2 or more ops, and the mean is 1.01), and the median of "out bytes" is 0. The cause
+  is not known. The ratios over all calls (ops per call, batched %) are therefore too low.
   Version 2 prints the zero-op calls and "batched % of calls with ops".
 - "Edit, no check or tests" does not see a build that runs through `bash` in the same call.
   Version 2 adds "edit calls with nothing after the edit".
@@ -65,9 +66,9 @@ over 16 KB. It is one run of a writing task, not a comparison.
 
 ## Compare after the skill is selected
 
-1. Before: run the script with `UNTIL=<ms of the selection>` and `MODEL` set, so that version 2
-   gives all columns for the same 2 days as the baseline above
-   (`UNTIL=1796431164617` is the time of the baseline run).
+1. Before: run the script with `MODEL` set and `UNTIL=<the time of the selection, in ms>`
+   (`runs.created` of the first run that has the skill). Version 2 then gives all columns for
+   the 2 days before the selection.
 2. Select `codemode-style` for the workers of one model. Change nothing else that week: no
    prompt text, no guide hint, no tool description.
 3. After 2 days with at least 30 finished runs of that model: run the script with the default
@@ -98,7 +99,10 @@ local DAYS, RUNS_MAX = DAYS or 2, RUNS_MAX or 80
 local model_of = {}
 if not RUNS then
   RUNS = {}
-  local to = UNTIL or query{from="runs", order="-created", limit=1, select={"created"}}.rows[1].created
+  local to = UNTIL
+  if not to then
+    to = query{from="runs", order="-created", limit=1, select={"created"}}.rows[1].created
+  end
   local where = {state="done", created={gt=to - DAYS*24*3600*1000, le=to}}
   if MODEL then where.model = MODEL end
   local q = query{from="runs", where=where, order="-created", limit=RUNS_MAX, select={"id","model"}}
@@ -182,7 +186,8 @@ local function add(to, s)
   for _,o in ipairs(s.outs) do to.outs[#to.outs+1]=o end
 end
 local lines = {"run | responses | codemode calls | direct calls | ops per call | batched % | " ..
-  "single-read calls | read-after-read calls | bash ops | short bash ops | scout ops | grep ops | " ..
+  "single-read calls | read-after-read calls | bash ops | short bash ops | scout ops | " ..
+  "grep ops | " ..
   "edit calls | edit calls with no check or tests | tests before check | error % | " ..
   "out bytes p50 | calls over 16 KB | ops dropped | zero-op calls | " ..
   "batched % of calls with ops | edit calls with nothing after the edit"}
