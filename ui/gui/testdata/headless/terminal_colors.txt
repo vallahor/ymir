@@ -1,5 +1,5 @@
-# SGR colours (16, 256, truecolor), bold, inverse; a second terminal takes the unpinned tab of the first (decision
-# zig-gui-no-git-jj-views-full-window-settings-main-tab-click-t). This GUI does not show the OSC 2 title.
+# SGR colours (16, 256, truecolor), bold, inverse; the right pane's single tab strip keeps both terminals beside Diff
+# (lesson 203, right-panel-one-tab-strip). This GUI does not show the OSC 2 title.
 size 1400 900
 wait "Send a prompt to start"
 key ctrl+`
@@ -14,6 +14,6 @@ key enter
 click "<Plus>"
 type "t"
 wait "=Terminal 2"
-expect-not "=Terminal 1"
+expect "=Terminal 1"
 expect-not "my title"
 quit
