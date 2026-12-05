@@ -356,7 +356,8 @@ fn expect_centered_caption(
     try expect(first > top and first <= last);
     try expect(last < end - 1);
     if (cap_prefix != null) {
-        const band = driver.inner.cap_ink(.{ .role = .ui }, label) orelse return error.MissingCapBand;
+        const band = driver.inner.cap_ink(.{ .role = .ui }, label) orelse
+            return error.MissingCapBand;
         const cap_top = @ceil((label.y + band.top) * density);
         const baseline = @round((label.y + band.bottom) * density);
         // The raster can extend beyond the font's capital band at the antialiased edge.
