@@ -16,7 +16,6 @@ const measured_list = @import("measured_list.zig");
 const menu_file = @import("menu.zig");
 const scroll_file = @import("scroll.zig");
 const metrics = @import("metrics.zig");
-const popover_file = @import("popover.zig");
 const progress = @import("progress.zig");
 const style_file = @import("style.zig");
 const styled_label = @import("styled_label.zig");
@@ -41,6 +40,7 @@ pub const Markdown = @import("kit/markdown.zig");
 pub const NumberInput = @import("kit/number_input.zig");
 pub const OverlayBar = @import("kit/overlay_bar.zig");
 pub const Picker = @import("kit/picker.zig");
+pub const Popover = @import("kit/popover.zig");
 pub const Select = @import("kit/select.zig");
 pub const ToastCard = @import("kit/toast_card.zig");
 const Id = id_file.Id;
@@ -656,10 +656,6 @@ pub const MeasuredList = struct {
         return elements.widget(.{ .lower = Lower.call, .data = index }).id(name);
     }
 };
-
-/// Anchored popover card from `ui/ymui/popover.zig`: `Popover.new().element(name, open, trigger)`.
-/// Add body elements with `.child(...)`.
-pub const Popover = popover_file.Popover;
 
 /// Anchored action menu wrapping `ui/ymui/menu.zig`.
 pub const Menu = struct {

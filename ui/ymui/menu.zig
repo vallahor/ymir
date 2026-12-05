@@ -11,7 +11,7 @@ const id_file = @import("id.zig");
 const KeyHint = @import("kit/key_hint.zig");
 const layer = @import("layer.zig");
 const metrics = @import("metrics.zig");
-const popover = @import("popover.zig");
+const popover = @import("kit/popover.zig");
 const scroll = @import("scroll.zig");
 
 const Context = context.Context;

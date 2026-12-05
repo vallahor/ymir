@@ -1631,6 +1631,7 @@ pub const Tree = struct {
     id: Id = .none,
     trap: bool = false,
     dismiss_outside: bool = false,
+    layer_pushed: bool = false,
     close_listener: ListenerIndex = .none,
     layer: Layer = .page,
     src: SourceLocation = POSITION_SRC,
@@ -1670,6 +1671,7 @@ pub const Tree = struct {
             .id = opened.id,
             .trap = opened.trap,
             .dismiss_outside = opened.dismiss_outside,
+            .layer_pushed = opened.layer_pushed,
             .close_listener = opened.close_listener,
             .layer = opened.layer,
             .src = opened.src,
@@ -1714,6 +1716,7 @@ pub const Tree = struct {
                 tree.src,
             ) catch |err| ctx.window.fail(err);
         }
+        if (tree.layer_pushed) ctx.layer_pop();
         for (0..tree.closes) |_| ctx.close();
     }
 
@@ -1786,6 +1789,7 @@ const Open = struct {
     view_active: bool = false,
     trap: bool = false,
     dismiss_outside: bool = false,
+    layer_pushed: bool = false,
     close_listener: ListenerIndex = .none,
     layer: Layer = .page,
     src: SourceLocation = POSITION_SRC,
@@ -1921,6 +1925,7 @@ fn lower_tree_at(ctx: *Context, window: *Window, root: Element, start: Start) Er
                         .view_active = view_active,
                         .trap = opened.trap,
                         .dismiss_outside = opened.dismiss_outside,
+                        .layer_pushed = opened.layer_pushed,
                         .close_listener = opened.close_listener,
                         .layer = opened.layer,
                         .src = opened.src,
@@ -2013,6 +2018,7 @@ const Opened = struct {
     closes: u8,
     trap: bool = false,
     dismiss_outside: bool = false,
+    layer_pushed: bool = false,
     close_listener: ListenerIndex = .none,
     layer: Layer = .page,
     src: SourceLocation = POSITION_SRC,
@@ -2023,6 +2029,7 @@ fn close_opened(ctx: *Context, window: *Window, opened: Opened) Error!void {
     if (opened.dismiss_outside) {
         try check_dismiss(ctx, window, opened.id, opened.layer, opened.close_listener, opened.src);
     }
+    if (opened.layer_pushed) ctx.layer_pop();
     for (0..opened.closes) |_| ctx.close();
 }
 
@@ -2031,6 +2038,7 @@ fn close_frame(ctx: *Context, window: *Window, frame: Open) Error!void {
     if (frame.dismiss_outside) {
         try check_dismiss(ctx, window, frame.id, frame.layer, frame.close_listener, frame.src);
     }
+    if (frame.layer_pushed) ctx.layer_pop();
     for (0..frame.closes) |_| ctx.close();
 }
 
@@ -2189,6 +2197,7 @@ fn open_div(
             if (item.refine.opacity) |op| inherit.opacity = op;
         }
     }
+    const push_layer = x.float.to != .none and !x.float.passthrough and x.float.layer != .page;
     if (!node.flags.styled and node.flags.scroll_y) {
         var options = box_options(ctx, window, node, x, parent_direction);
         options.fill = look.fill;
@@ -2196,12 +2205,20 @@ fn open_div(
         options.border_color = look.border_color;
         options.radius = look.radius;
         try open_scroll(ctx, node, id, options);
+        if (push_layer) {
+            ctx.layer_push(x.float.layer, id, 2, false, .block) catch |err| {
+                ctx.close();
+                ctx.close();
+                return err;
+            };
+        }
         return .{
             .id = id,
             .inherit = inherit,
-            .closes = closes + 2,
+            .closes = if (push_layer) closes else closes + 2,
             .trap = node.flags.trap,
             .dismiss_outside = node.flags.dismiss_outside,
+            .layer_pushed = push_layer,
             .close_listener = x.close,
             .layer = x.float.layer,
             .src = src,
@@ -2228,15 +2245,23 @@ fn open_div(
         .snap_fill_origin = node.flags.snap_fill_origin,
         .tag = tag,
     });
+    if (push_layer) {
+        ctx.layer_push(x.float.layer, id, 1, false, .block) catch |err| {
+            ctx.close();
+            return err;
+        };
+    }
+    errdefer if (push_layer) ctx.layer_pop() else ctx.close();
     if (x.tooltip_text.len > 0) {
         try tooltip_file.Tooltip.new(id).text(x.tooltip_text).with(x.tooltip_options).show(ctx);
     }
     return .{
         .id = id,
         .inherit = inherit,
-        .closes = closes + 1,
+        .closes = if (push_layer) closes else closes + 1,
         .trap = node.flags.trap,
         .dismiss_outside = node.flags.dismiss_outside,
+        .layer_pushed = push_layer,
         .close_listener = x.close,
         .layer = x.float.layer,
         .src = src,
