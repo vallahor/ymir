@@ -202,6 +202,10 @@ pub const Renderer = struct {
         if (!options.shared) {
             if (!c.SDL_SetHint(c.SDL_HINT_IME_IMPLEMENTED_UI, "composition"))
                 log.info("SDL_SetHint IME: {s}", .{std.mem.span(c.SDL_GetError())});
+            // The click that activates the window also reaches the app: a window manager with
+            // focus that follows the mouse can leave the window inactive at a click.
+            if (!c.SDL_SetHint(c.SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1"))
+                log.info("SDL_SetHint click: {s}", .{std.mem.span(c.SDL_GetError())});
             if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return sdl_error("SDL_Init");
         }
         errdefer if (!options.shared) c.SDL_Quit();
