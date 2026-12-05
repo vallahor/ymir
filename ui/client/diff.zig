@@ -26,7 +26,7 @@ pub const DiffFiles = struct {
     truncated: bool = false,
 };
 
-pub const Error = std.mem.Allocator.Error || error{ BadPatch, TooManyFiles };
+pub const Error = std.mem.Allocator.Error || error{TooManyFiles};
 
 /// The bytes of a stray leading line that the log shows.
 const LEADING_LINE_SHOWN_MAX = 120;

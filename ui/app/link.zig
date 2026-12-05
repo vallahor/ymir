@@ -972,7 +972,7 @@ pub fn poll_worker_diffs(app: *App, client: *Client, arena: Allocator) LinkError
             };
             if (result.removed) break :read .gone;
             const counts = WorkerDiff.count_result(arena, result) catch |err| switch (err) {
-                error.OutOfMemory, error.BadPatch, error.TooManyFiles => break :read .failed,
+                error.OutOfMemory, error.TooManyFiles => break :read .failed,
             };
             break :read .{ .counts = counts };
         };
