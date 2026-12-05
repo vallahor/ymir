@@ -17,6 +17,47 @@ const Error = ymui.context.Error || std.mem.Allocator.Error;
 const Allocator = std.mem.Allocator;
 
 pub const FULL_DELAY_MAX_S: i32 = state.FULL_ACCESS_HIGHLIGHT_MAX;
+
+const SECONDS_CODEC: ymui.NumberInput.Codec = .{
+    .print = print_seconds,
+    .parse = parse_seconds,
+};
+
+fn print_seconds(bytes: *[ymui.NumberInput.text_bytes_max]u8, quantity: f64) ?u8 {
+    const out = std.mem.print(bytes, "{d} s", .{@as(i32, @intFromFloat(@round(quantity)))}) catch
+        return null;
+    return @intCast(out.len);
+}
+
+fn parse_seconds(text: []const u8) ?f64 {
+    const trimmed = std.mem.trim(u8, text, " ");
+    const without_unit = if (std.mem.endsWith(u8, trimmed, "s") or
+        std.mem.endsWith(u8, trimmed, "S"))
+        std.mem.trimEnd(u8, trimmed[0 .. trimmed.len - 1], " ")
+    else
+        trimmed;
+    return std.fmt.parseFloat(f64, without_unit) catch null;
+}
+
+const PERCENT_CODEC: ymui.NumberInput.Codec = .{
+    .print = print_percent,
+    .parse = parse_percent,
+};
+
+fn print_percent(bytes: *[ymui.NumberInput.text_bytes_max]u8, quantity: f64) ?u8 {
+    const out = std.mem.print(bytes, "{d}%", .{@as(i32, @intFromFloat(@round(quantity)))}) catch
+        return null;
+    return @intCast(out.len);
+}
+
+fn parse_percent(text: []const u8) ?f64 {
+    const trimmed = std.mem.trim(u8, text, " ");
+    const without_unit = if (std.mem.endsWith(u8, trimmed, "%"))
+        std.mem.trimEnd(u8, trimmed[0 .. trimmed.len - 1], " ")
+    else
+        trimmed;
+    return std.fmt.parseFloat(f64, without_unit) catch null;
+}
 pub const UPDATE_URL_BYTES_MAX: usize = 256;
 pub const SETTINGS_WIDTH_DEFAULT: f32 = 960;
 pub const SETTINGS_HEIGHT_DEFAULT: f32 = 720;
@@ -207,7 +248,6 @@ pub fn draw_voice(ctx: *Context, cs: *ClientSettings) Error!void {
 /// (reference: src/gui/app_settings.odin:419-429).
 pub fn draw_general(
     ctx: *Context,
-    select_state: *controls.Select,
     cs: *ClientSettings,
 ) Error!void {
     const start_labels = [_][]const u8{ "Launch folder", "Git root", "Home" };
@@ -222,13 +262,14 @@ pub fn draw_general(
         cs.start_at = .cwd;
         ctx.refresh(@src());
     }
-    const start_idx: u32 = @backingInt(cs.start_at);
-    if (try controls.select(ctx, @src(), select_state, &start_labels, start_idx, .{
-        .tag = "set_start_at",
-        .width = 160,
-        .text = start_labels[start_idx],
-    })) |picked| {
-        cs.start_at = @fromBackingInt(@as(u8, @intCast(picked)));
+    var start_idx: u32 = @backingInt(cs.start_at);
+    if ((try ymui.components.Select.new(&start_idx, &start_labels)
+        .tag("set_start_at")
+        .width(controls.px(ctx, 160, 16))
+        .tab_navigates(true)
+        .show(ctx, @src())).changed)
+    {
+        cs.start_at = @fromBackingInt(@as(u8, @intCast(start_idx)));
         ctx.refresh(@src());
     }
     SettingsRow.end(ctx);
@@ -331,27 +372,18 @@ pub fn draw_appearance_scale(ctx: *Context, cs: *ClientSettings, contrast: *i32)
             .items_center().child(elements.text("Interface size").whitespace_nowrap()));
         defer row.end(ctx);
         try ymui.spacer(ctx, @src(), .none);
-        var buf: [16]u8 = undefined;
-        const label = std.mem.print(&buf, "{d}%", .{cs.ui_scale}) catch unreachable;
-        const delta = try text_stepper(
-            ctx,
-            @src(),
-            label,
-            cs.ui_scale > state.UI_SCALE_MIN,
-            cs.ui_scale < state.UI_SCALE_MAX,
-            .{
-                .less_tag = "ui_scale_less",
-                .more_tag = "ui_scale_more",
-                .less_label = "Decrease interface size",
-                .more_label = "Increase interface size",
-            },
-        );
-        if (delta != 0) {
-            cs.ui_scale = std.math.clamp(
-                cs.ui_scale + 5 * delta,
-                state.UI_SCALE_MIN,
-                state.UI_SCALE_MAX,
-            );
+        var scale_pct: f64 = @floatFromInt(cs.ui_scale);
+        if (try ymui.NumberInput.new(.none)
+            .value(&scale_pct)
+            .min(state.UI_SCALE_MIN)
+            .max(state.UI_SCALE_MAX)
+            .step(5)
+            .codec(PERCENT_CODEC)
+            .label("Interface size")
+            .tag("ui_scale")
+            .show(ctx, @src()))
+        {
+            cs.ui_scale = @intFromFloat(@round(scale_pct));
             ctx.refresh(@src());
         }
     }
@@ -361,62 +393,21 @@ pub fn draw_appearance_scale(ctx: *Context, cs: *ClientSettings, contrast: *i32)
             .items_center().child(elements.text("Contrast").whitespace_nowrap()));
         defer row.end(ctx);
         try ymui.spacer(ctx, @src(), .none);
-        var buf: [16]u8 = undefined;
-        const label = std.mem.print(&buf, "{d}%", .{contrast.*}) catch unreachable;
-        const delta = try text_stepper(
-            ctx,
-            @src(),
-            label,
-            contrast.* > state.CONTRAST_MIN,
-            contrast.* < state.CONTRAST_MAX,
-            .{
-                .less_tag = "contrast_less",
-                .more_tag = "contrast_more",
-                .less_label = "Decrease contrast",
-                .more_label = "Increase contrast",
-            },
-        );
-        if (delta != 0) {
-            contrast.* = std.math.clamp(
-                contrast.* + 10 * delta,
-                state.CONTRAST_MIN,
-                state.CONTRAST_MAX,
-            );
+        var contrast_pct: f64 = @floatFromInt(contrast.*);
+        if (try ymui.NumberInput.new(.none)
+            .value(&contrast_pct)
+            .min(state.CONTRAST_MIN)
+            .max(state.CONTRAST_MAX)
+            .step(10)
+            .codec(PERCENT_CODEC)
+            .label("Contrast")
+            .tag("contrast")
+            .show(ctx, @src()))
+        {
+            contrast.* = @intFromFloat(@round(contrast_pct));
             ctx.refresh(@src());
         }
     }
-}
-
-fn text_stepper(
-    ctx: *Context,
-    src: std.lang.SourceLocation,
-    value_text: []const u8,
-    can_down: bool,
-    can_up: bool,
-    options: controls.StepperOptions,
-) Error!i8 {
-    const id = try ctx.make_id(src, options.key);
-    var tree = elements.open(ctx);
-    const row = try tree.begin_free(ctx, div().with_id(id).gap(.sm).items_center());
-    defer row.end(ctx);
-    const less = try ymui.Button.wide(ctx, @src(), "−", .{
-        .tag = options.less_tag,
-        .disabled = !can_down,
-    });
-    const scale = ctx.metrics.line / 20;
-    const pixel = ctx.metrics.unit == .pixel;
-    var value_tree = elements.open(ctx);
-    defer value_tree.close();
-    try value_tree.lower(ctx, div().at(@src()).w(.{ .fixed = if (pixel) 64 * scale else 6 })
-        .h(.{ .fixed = if (pixel) 28 * scale else 1 }).justify_center().items_center()
-        .child(elements.text(value_text).whitespace_nowrap()));
-    const more = try ymui.Button.wide(ctx, @src(), "+", .{
-        .tag = options.more_tag,
-        .disabled = !can_up,
-    });
-    if (less) return -1;
-    if (more) return 1;
-    return 0;
 }
 
 /// Chat page: display toggles, send key, and composer triggers
@@ -560,7 +551,7 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         var tree = elements.open(ctx);
         const reset = try tree.begin_free(ctx, div().at(@src()).py(.sm));
         defer reset.end(ctx);
-        if (try controls.text_button(ctx, @src(), "Reset to defaults", .{ .tag = "trig_reset" })) {
+        if (try ymui.Button.wide(ctx, @src(), "Reset to defaults", .{ .tag = "trig_reset" })) {
             cs.reset_triggers();
             ctx.refresh(@src());
         }
@@ -645,27 +636,18 @@ pub fn draw_security_local(ctx: *Context, cs: *ClientSettings) Error!void {
             cs.full_access_highlight_s = 10;
             ctx.refresh(@src());
         }
-        var buf: [24]u8 = undefined;
-        const label = std.mem.print(&buf, "{d} s", .{cs.full_access_highlight_s}) catch unreachable;
-        const delta = try controls.stepper(
-            ctx,
-            @src(),
-            label,
-            cs.full_access_highlight_s > 1,
-            cs.full_access_highlight_s < FULL_DELAY_MAX_S,
-            .{
-                .less_tag = "full_delay_less",
-                .more_tag = "full_delay_more",
-                .less_label = "Decrease Full access highlight duration",
-                .more_label = "Increase Full access highlight duration",
-            },
-        );
-        if (delta != 0) {
-            cs.full_access_highlight_s = std.math.clamp(
-                cs.full_access_highlight_s + delta,
-                1,
-                FULL_DELAY_MAX_S,
-            );
+        var seconds: f64 = @floatFromInt(cs.full_access_highlight_s);
+        if (try ymui.NumberInput.new(.none)
+            .value(&seconds)
+            .min(1)
+            .max(FULL_DELAY_MAX_S)
+            .step(1)
+            .codec(SECONDS_CODEC)
+            .label("Full access highlight duration")
+            .tag("full_delay")
+            .show(ctx, @src()))
+        {
+            cs.full_access_highlight_s = @intFromFloat(@round(seconds));
             ctx.refresh(@src());
         }
     }
@@ -732,7 +714,7 @@ pub fn draw_projects(
         _ = try SettingsRow.new(cwd).key(.{ .number = @intCast(idx) }).begin(ctx, @src());
         var tag_buf: [32]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "unhide_{d}", .{idx}) catch unreachable;
-        if (try controls.text_button(ctx, @src(), "Unhide", .{
+        if (try ymui.Button.wide(ctx, @src(), "Unhide", .{
             .key = .{ .number = @intCast(idx) },
             .tag = tag,
         })) {
@@ -767,7 +749,7 @@ pub fn draw_status_hidden(
         _ = try SettingsRow.new(item).key(.{ .number = @intCast(idx) }).begin(ctx, @src());
         var tag_buf: [32]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "show_status_{d}", .{idx}) catch unreachable;
-        if (try controls.text_button(ctx, @src(), "Show", .{
+        if (try ymui.Button.wide(ctx, @src(), "Show", .{
             .key = .{ .number = @intCast(idx) },
             .tag = tag,
         })) {
@@ -1114,8 +1096,7 @@ test "settings pages: client pages render controls, hard locks, and restore hidd
         pub fn run(p: *@This(), c: *Context) Error!void {
             _ = try PageColumn.new().begin(c, @src());
             defer PageColumn.end(c);
-            var sel: controls.Select = .{};
-            try draw_general(c, &sel, &p.cs);
+            try draw_general(c, &p.cs);
             try draw_appearance(c, &p.cs, &p.contrast);
             try draw_chat(c, &p.cs);
             try draw_security_local(c, &p.cs);

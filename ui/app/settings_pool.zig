@@ -573,7 +573,7 @@ fn draw_slot_kind_selector(ctx: *ymui.Context, pool: *Pool) Error!void {
     const kinds = [_]wire.PoolSlotKind{ .api_key, .oauth_token, .cli_account };
     for (kinds, 0..) |kind, idx| {
         const selected = pool.slot_kind == kind;
-        if (try controls.text_button(ctx, @src(), @tagName(kind), .{
+        if (try ymui.Button.wide(ctx, @src(), @tagName(kind), .{
             .key = .{ .number = idx },
             .tag = @tagName(kind),
             .on = selected,
@@ -721,7 +721,7 @@ fn draw_rule_scope_selector(ctx: *ymui.Context, pool: *Pool) Error!void {
 
     const scopes = [_]wire.PoolScopeKind{ .slot, .batch, .model_effort };
     for (scopes, 0..) |scope, idx| {
-        if (try controls.text_button(ctx, @src(), @tagName(scope), .{
+        if (try ymui.Button.wide(ctx, @src(), @tagName(scope), .{
             .key = .{ .number = idx },
             .tag = @tagName(scope),
             .on = pool.rule_scope == scope,
@@ -741,7 +741,7 @@ fn draw_rule_effort_selector(ctx: *ymui.Context, pool: *Pool) Error!void {
 
     const efforts = [_]wire.PoolEffort{ .low, .medium, .high, .xhigh };
     for (efforts, 0..) |effort, idx| {
-        if (try controls.text_button(ctx, @src(), @tagName(effort), .{
+        if (try ymui.Button.wide(ctx, @src(), @tagName(effort), .{
             .key = .{ .number = idx },
             .tag = @tagName(effort),
             .on = pool.rule_effort == effort,
@@ -767,7 +767,7 @@ fn draw_safety_rails(ctx: *ymui.Context, pool: *Pool) Error!void {
 
         const efforts = [_]wire.PoolEffort{ .low, .medium, .high, .xhigh };
         for (efforts, 0..) |effort, idx| {
-            if (try controls.text_button(ctx, @src(), @tagName(effort), .{
+            if (try ymui.Button.wide(ctx, @src(), @tagName(effort), .{
                 .key = .{ .number = idx },
                 .tag = @tagName(effort),
                 .on = pool.max_effort == effort,

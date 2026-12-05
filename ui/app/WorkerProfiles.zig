@@ -45,7 +45,6 @@ const THINKING_VALUES = [_][]const u8{
     "adaptive", "off", "minimal", "low", "medium", "high", "xhigh",
 };
 
-const WK_ROW: f32 = 30;
 const WK_ROLE_W: f32 = 92;
 const WK_GAP: f32 = 6;
 const WK_CARD_W: f32 = 250;
@@ -53,8 +52,6 @@ const WK_CARD_H: f32 = 30;
 const WK_CARD_GAP: f32 = 8;
 const WK_ACCT_W: f32 = 170;
 const WK_TABLE_MIN: f32 = 560;
-const LIST_ROWS_MAX: u32 = 10;
-const MENU_WIDTH_MIN: f32 = 260;
 
 pub const MenuKind = enum(u8) {
     none,
@@ -83,13 +80,9 @@ pub const PageOptions = struct {
 config: model.Workers,
 selected: Index = @fromBackingInt(0),
 changed: bool = false,
-menu: MenuKind = .none,
-menu_role: model.Role = .main,
-menu_fallback: bool = false,
+filter_owner: u64 = 0,
 filter_bytes: [FILTER_BYTES_MAX]u8 = undefined,
 filter_len: u32 = 0,
-menu_cursor: u32 = 0,
-focus_filter: bool = false,
 renaming: bool = false,
 deleting: bool = false,
 focus_name: bool = false,
@@ -250,7 +243,6 @@ pub fn provider_display_name(pv: []const u8) []const u8 {
 pub fn draw(
     profiles: *WorkerProfiles,
     ctx: *Context,
-    select_state: *controls.Select,
     options: *PageOptions,
     palette: *const palette_file.Palette,
     status: *const status_file.Status,
@@ -262,7 +254,7 @@ pub fn draw(
     if (@backingInt(profiles.selected) > max_idx) profiles.selected = @fromBackingInt(max_idx);
     profiles.field = .none;
 
-    try profiles.draw_limits_section(ctx, select_state, options);
+    try profiles.draw_limits_section(ctx, options);
     try profiles.draw_profiles_section(ctx, options, palette, status);
 }
 
@@ -315,17 +307,17 @@ fn pills(profiles: *WorkerProfiles, ctx: *Context, narrow: bool) Error!void {
         const tag = std.mem.print(&tag_buf, "worker_profile_{d}", .{at}) catch unreachable;
         var label_buf: [PILL_BYTES_MAX]u8 = undefined;
         const label = pill_name(&label_buf, profile.name);
-        if (try controls.text_button(ctx, @src(), label, .{
+        if (try ymui.Button.draw(ctx, @src(), label, .{
             .key = .{ .number = at },
             .tag = tag,
-            .kind = .profile,
+            .variant = .subtle,
             .size = if (narrow) .medium else .default,
+            .inset = .pill,
             .on = profiles.selected == index,
         })) {
             profiles.selected = index;
             profiles.renaming = false;
             profiles.deleting = false;
-            profiles.menu = .none;
             ctx.refresh(@src());
         }
     }
@@ -350,9 +342,9 @@ fn profile_actions(profiles: *WorkerProfiles, ctx: *Context) Error!void {
     var tree = elements.open(ctx);
     const row = try tree.begin_free(ctx, div().at(@src()).w(.grow).gap(.xs).pb(.sm).items_center());
     defer row.end(ctx);
-    if (try controls.text_button(ctx, @src(), "Duplicate", .{
+    if (try ymui.Button.wide(ctx, @src(), "Duplicate", .{
         .tag = "worker_profile_duplicate",
-        .style = .filled,
+        .variant = .secondary,
         .disabled = config.profiles.items.len == model.PROFILES_MAX,
     })) {
         const next = try model.profile_copy(config, selected);
@@ -362,9 +354,9 @@ fn profile_actions(profiles: *WorkerProfiles, ctx: *Context) Error!void {
         profiles.changed = true;
         ctx.refresh(@src());
     }
-    if (try controls.text_button(ctx, @src(), "Rename", .{
+    if (try ymui.Button.wide(ctx, @src(), "Rename", .{
         .tag = "worker_profile_rename",
-        .style = .filled,
+        .variant = .secondary,
     })) {
         profiles.renaming = !profiles.renaming;
         profiles.deleting = false;
@@ -388,9 +380,9 @@ fn profile_actions(profiles: *WorkerProfiles, ctx: *Context) Error!void {
             ) catch "Delete"
         else
             "Delete";
-        if (try controls.text_button(ctx, @src(), del_label, .{
+        if (try ymui.Button.wide(ctx, @src(), del_label, .{
             .tag = "worker_profile_delete",
-            .style = .filled,
+            .variant = .secondary,
         })) {
             if (profiles.deleting) {
                 if (model.profile_delete(config, selected)) {
@@ -549,58 +541,140 @@ fn wk_button(
     options: *const PageOptions,
     palette: ?*const palette_file.Palette,
 ) Error!void {
+    const config = &profiles.config;
+    if (menu_kind == .none or config.profiles.items.len == 0) return;
+
+    var labels: [MENU_ITEMS_MAX][]const u8 = undefined;
+    var values: [MENU_ITEMS_MAX][]const u8 = undefined;
+    var total: u32 = 0;
+
+    const selected_profile = @backingInt(profiles.selected);
+    const profile = &config.profiles.items[selected_profile];
+    const current_route = profile.routes.get(role);
+    var cur_val: []const u8 = "";
+
+    switch (menu_kind) {
+        .none => return,
+        .model => {
+            cur_val = if (fb) current_route.fallback else current_route.model;
+            labels[0] = if (fb) "None" else "Agent's default";
+            values[0] = "";
+            total = 1;
+            var found_cur = cur_val.len == 0;
+            if (palette) |pal| {
+                for (pal.entries.items) |entry| {
+                    if (entry.kind != .model or total >= MENU_ITEMS_MAX - 1) continue;
+                    const full = pal.text(entry.name);
+                    if (std.mem.eql(u8, full, cur_val)) found_cur = true;
+                    labels[total] = full;
+                    values[total] = full;
+                    total += 1;
+                }
+            }
+            if (!found_cur and total < MENU_ITEMS_MAX) {
+                labels[total] = cur_val;
+                values[total] = cur_val;
+                total += 1;
+            }
+        },
+        .global => {
+            const gi = model.index_of(config, config.global) orelse 0;
+            cur_val = config.profiles.items[gi].name;
+            for (config.profiles.items) |pr| {
+                if (total >= MENU_ITEMS_MAX) break;
+                labels[total] = pr.name;
+                values[total] = pr.name;
+                total += 1;
+            }
+        },
+        .project => {
+            cur_val = config.project.get(options.project_root) orelse "";
+            labels[0] = "Same as all projects";
+            values[0] = "";
+            total = 1;
+            for (config.profiles.items) |pr| {
+                if (total >= MENU_ITEMS_MAX) break;
+                labels[total] = pr.name;
+                values[total] = pr.name;
+                total += 1;
+            }
+        },
+        .session => {
+            cur_val = config.session.get(options.session_id) orelse "";
+            labels[0] = "Same as this project";
+            values[0] = "";
+            total = 1;
+            for (config.profiles.items) |pr| {
+                if (total >= MENU_ITEMS_MAX) break;
+                labels[total] = pr.name;
+                values[total] = pr.name;
+                total += 1;
+            }
+        },
+    }
+
+    var current: u32 = std.math.maxInt(u32);
+    for (0..total) |idx| {
+        if (std.mem.eql(u8, values[idx], cur_val)) {
+            current = @intCast(idx);
+            break;
+        }
+    }
+
     const key_num: u64 = (@as(u64, @backingInt(menu_kind)) << 8) |
         (@as(u64, @backingInt(role)) << 1) | @intFromBool(fb);
-    const id = try ctx.make_id(@src(), .{ .number = key_num });
-    const hit = try ymui.element.interact(ctx, @src(), id, .{});
-    const is_open = profiles.menu == menu_kind and
-        (menu_kind != .model or (profiles.menu_role == role and profiles.menu_fallback == fb));
-    if (hit.fired()) {
-        if (is_open) {
-            profiles.menu = .none;
-        } else {
-            profiles.menu = menu_kind;
-            profiles.menu_role = role;
-            profiles.menu_fallback = fb;
-            profiles.filter_len = 0;
-            profiles.menu_cursor = 0;
-            profiles.focus_filter = true;
-            profiles.deleting = false;
+    const owns_filter = profiles.filter_owner == key_num;
+    var filter_buf: ymui.text_input.TextBuffer = .{
+        .bytes = &profiles.filter_bytes,
+        .len = if (owns_filter) profiles.filter_len else 0,
+    };
+    var picker = ymui.components.Select.new(&current, labels[0..total])
+        .filter(&filter_buf)
+        .key(.{ .number = key_num })
+        .tag(tag)
+        .value_label(label)
+        .value_color(color)
+        .search_placeholder("Filter")
+        .empty_label("No matches")
+        .tab_navigates(true);
+    switch (width) {
+        .fixed => |w| picker = picker.width(w),
+        .grow => picker = picker.full_width(true),
+        else => {},
+    }
+    const result = try picker.show(ctx, @src());
+    if (result.open) {
+        profiles.filter_owner = key_num;
+        profiles.filter_len = filter_buf.len;
+        profiles.deleting = false;
+    } else if (owns_filter) {
+        profiles.filter_owner = 0;
+        profiles.filter_len = 0;
+    }
+    if (result.changed and current < total) {
+        const chosen = values[current];
+        switch (menu_kind) {
+            .none => {},
+            .model => {
+                const owned = if (chosen.len > 0)
+                    try config.arena.allocator().dupe(u8, chosen)
+                else
+                    "";
+                var r = profile.routes.get(role);
+                if (fb) {
+                    r.fallback = owned;
+                } else {
+                    r.model = owned;
+                }
+                profile.routes.set(role, r);
+            },
+            .global => try model.set_scope(config, .global, "", chosen),
+            .project => try model.set_scope(config, .project, options.project_root, chosen),
+            .session => try model.set_scope(config, .session, options.session_id, chosen),
         }
+        profiles.changed = true;
         ctx.refresh(@src());
     }
-    const open_now = profiles.menu == menu_kind and
-        (menu_kind != .model or (profiles.menu_role == role and profiles.menu_fallback == fb));
-    try ymui.element.box_open(ctx, id, .{
-        .tag = tag,
-        .semantic = .button,
-        .accessible_label = label,
-        .states = hit.states(open_now, false),
-        .width = width,
-        .height = .{ .fixed = controls.px(ctx, WK_ROW - 4, 1) },
-        .align_y = .center,
-        .padding_x = .sm,
-        .gap = .sm,
-        .fill = if (open_now or hit.hovered) .selection else .input,
-        .border = .thin,
-        .border_color = if (hit.ring) .focus else if (open_now) .border_focus else .border,
-        .radius = .round,
-        .clip_x = true,
-        .overlay_border = true,
-    });
-    _ = try ymui.label(ctx, @src(), label, .{ .color = color, .wrap = .none });
-    try ymui.spacer(ctx, @src(), .none);
-    const chevron: ymui.command.Icon = .chevron_down;
-    _ = try ymui.label(ctx, @src(), chevron.glyph(), .{
-        .icon = chevron,
-        .icon_size = .small,
-        .color = .muted,
-        .wrap = .none,
-    });
-    if (open_now) {
-        try profiles.draw_menu(ctx, id, options, palette);
-    }
-    ymui.box_end(ctx);
 }
 
 fn route_table(
@@ -733,264 +807,6 @@ fn draw_fallback_cell(
     var fb_tag_buf: [32]u8 = undefined;
     const fb_tag = std.mem.print(&fb_tag_buf, "wk_fb_{s}", .{@tagName(role)}) catch unreachable;
     try profiles.wk_button(ctx, text, .model, fc, fb_tag, role, true, .grow, opts, palette);
-}
-
-fn menu_src() std.lang.SourceLocation {
-    return @src();
-}
-
-/// Filterable overlay list for scope profiles and role models/fallbacks.
-fn draw_menu(
-    profiles: *WorkerProfiles,
-    ctx: *Context,
-    field_id: Id,
-    options: *const PageOptions,
-    palette: ?*const palette_file.Palette,
-) Error!void {
-    const config = &profiles.config;
-    if (profiles.menu == .none or config.profiles.items.len == 0) return;
-
-    var labels: [MENU_ITEMS_MAX][]const u8 = undefined;
-    var values: [MENU_ITEMS_MAX][]const u8 = undefined;
-    var total: u32 = 0;
-
-    const selected = @backingInt(profiles.selected);
-    const profile = &config.profiles.items[selected];
-    const current_route = profile.routes.get(profiles.menu_role);
-    var cur_val: []const u8 = "";
-
-    switch (profiles.menu) {
-        .none => return,
-        .model => {
-            cur_val = if (profiles.menu_fallback) current_route.fallback else current_route.model;
-            labels[0] = if (profiles.menu_fallback) "None" else "Agent's default";
-            values[0] = "";
-            total = 1;
-            var found_cur = cur_val.len == 0;
-            if (palette) |pal| {
-                for (pal.entries.items) |entry| {
-                    if (entry.kind != .model or total >= MENU_ITEMS_MAX - 1) continue;
-                    const full = pal.text(entry.name);
-                    if (std.mem.eql(u8, full, cur_val)) found_cur = true;
-                    labels[total] = full;
-                    values[total] = full;
-                    total += 1;
-                }
-            }
-            if (!found_cur and total < MENU_ITEMS_MAX) {
-                labels[total] = cur_val;
-                values[total] = cur_val;
-                total += 1;
-            }
-        },
-        .global => {
-            const gi = model.index_of(config, config.global) orelse 0;
-            cur_val = config.profiles.items[gi].name;
-            for (config.profiles.items) |pr| {
-                if (total >= MENU_ITEMS_MAX) break;
-                labels[total] = pr.name;
-                values[total] = pr.name;
-                total += 1;
-            }
-        },
-        .project => {
-            cur_val = config.project.get(options.project_root) orelse "";
-            labels[0] = "Same as all projects";
-            values[0] = "";
-            total = 1;
-            for (config.profiles.items) |pr| {
-                if (total >= MENU_ITEMS_MAX) break;
-                labels[total] = pr.name;
-                values[total] = pr.name;
-                total += 1;
-            }
-        },
-        .session => {
-            cur_val = config.session.get(options.session_id) orelse "";
-            labels[0] = "Same as this project";
-            values[0] = "";
-            total = 1;
-            for (config.profiles.items) |pr| {
-                if (total >= MENU_ITEMS_MAX) break;
-                labels[total] = pr.name;
-                values[total] = pr.name;
-                total += 1;
-            }
-        },
-    }
-
-    const filter = std.mem.trim(u8, profiles.filter_bytes[0..profiles.filter_len], " \t");
-    var matches: [MENU_ITEMS_MAX]u16 = undefined;
-    var match_count: u32 = 0;
-    for (0..total) |idx| {
-        if (filter.len > 0 and !contains_ci(labels[idx], filter)) continue;
-        matches[match_count] = @intCast(idx);
-        match_count += 1;
-    }
-    if (match_count > 0) {
-        profiles.menu_cursor = @min(profiles.menu_cursor, match_count - 1);
-    } else {
-        profiles.menu_cursor = 0;
-    }
-
-    const card_id = ymui.id.make(field_id, menu_src(), .none);
-    var picked: ?u16 = null;
-    for (ctx.frame_events()) |*event| {
-        if (event.handled or profiles.menu == .none) continue;
-        switch (event.data) {
-            .key => |key| {
-                if (key.mods.ctrl or key.mods.super or key.mods.alt) continue;
-                switch (key.code) {
-                    .escape => {
-                        profiles.menu = .none;
-                        ctx.focus = field_id;
-                        ctx.handle(event, @src());
-                        ctx.refresh(@src());
-                    },
-                    .up => if (match_count > 0) {
-                        profiles.menu_cursor -|= 1;
-                        ctx.handle(event, @src());
-                        ctx.refresh(@src());
-                    },
-                    .down => if (match_count > 0) {
-                        profiles.menu_cursor = @min(match_count - 1, profiles.menu_cursor + 1);
-                        ctx.handle(event, @src());
-                        ctx.refresh(@src());
-                    },
-                    .enter => if (match_count > 0) {
-                        picked = matches[profiles.menu_cursor];
-                        ctx.handle(event, @src());
-                        ctx.refresh(@src());
-                    },
-                    else => {},
-                }
-            },
-            .mouse => |mouse| {
-                if (mouse.button != .left or mouse.action != .press) continue;
-                const inside_card = if (ctx.box_of(card_id)) |box|
-                    box.contains(mouse.position)
-                else
-                    false;
-                const inside_field = if (ctx.box_of(field_id)) |box|
-                    box.contains(mouse.position)
-                else
-                    false;
-                if (!inside_card and !inside_field) {
-                    profiles.menu = .none;
-                    ctx.refresh(@src());
-                }
-            },
-            else => {},
-        }
-    }
-    if (profiles.menu == .none) return;
-
-    const width = controls.px(ctx, MENU_WIDTH_MIN, 26);
-    const opened = try ymui.Overlay.new()
-        .placement(.below)
-        .card(.{
-            .tag = "wk_menu",
-            .direction = .column,
-            .padding = .menu_hover_inset,
-            .gap = .menu_row_gap,
-            .width = .{ .fixed = width },
-            .fill = .surface,
-            .border = .thin,
-            .border_color = .border_focus,
-            .radius = .card,
-        })
-        .begin(ctx, menu_src());
-    std.debug.assert(opened == card_id);
-    defer ymui.Overlay.end(ctx);
-
-    var buffer: ymui.text_input.TextBuffer = .{
-        .bytes = &profiles.filter_bytes,
-        .len = profiles.filter_len,
-    };
-    const input = try ymui.Input.new(.none).value(&buffer)
-        .tag("wk_menu_filter")
-        .label("Filter")
-        .placeholder("Filter")
-        .enter(.submit)
-        .height(.{ .fixed = controls.px(ctx, 26, 1) })
-        .show(ctx, @src());
-    profiles.field = input.id;
-    if (profiles.focus_filter) {
-        ctx.focus = input.id;
-        profiles.focus_filter = false;
-    }
-    if (input.changed) {
-        profiles.filter_len = buffer.len;
-        profiles.menu_cursor = 0;
-        ctx.refresh(@src());
-    }
-    if (input.submitted and match_count > 0) {
-        picked = matches[profiles.menu_cursor];
-    }
-
-    const row_h = controls.px(ctx, 26, 1);
-    const shown_rows: u16 = @intCast(@max(1, @min(match_count, LIST_ROWS_MAX)));
-    const window = try ymui.scroll.scroll_list_begin(ctx, @src(), match_count, .{
-        .rows = shown_rows,
-        .row_height = row_h,
-        .gap = .menu_row_gap,
-        .reveal = profiles.menu_cursor,
-    });
-    defer ymui.scroll.scroll_list_end(ctx);
-    for (window.first..window.end) |idx| {
-        const at: u32 = @intCast(idx);
-        const item = matches[at];
-        const text = labels[item];
-        const is_current = std.mem.eql(u8, values[item], cur_val);
-        const row_id = try ctx.make_id(@src(), .{ .number = item });
-        const row_hit = try ymui.element.interact(ctx, @src(), row_id, .{ .tab = null });
-        if (row_hit.clicked) picked = item;
-        const lit = profiles.menu_cursor == at;
-        try ymui.element.box_open(ctx, row_id, .{
-            .tag = if (lit) "wk_menu_lit" else "wk_menu_item",
-            .semantic = .list_item,
-            .accessible_label = text,
-            .width = .grow,
-            .height = .{ .fixed = row_h },
-            .align_y = .center,
-            .padding_x = .sm,
-            .radius = .inner,
-            .clip_x = true,
-            .fill = if (lit) .selection else if (row_hit.hovered) .hover else .none,
-        });
-        _ = try ymui.label(ctx, @src(), text, .{
-            .color = if (is_current or lit) .strong else .text,
-            .wrap = .none,
-        });
-        ymui.box_end(ctx);
-    }
-
-    if (picked) |item| {
-        const chosen = values[item];
-        switch (profiles.menu) {
-            .none => {},
-            .model => {
-                const owned = if (chosen.len > 0)
-                    try config.arena.allocator().dupe(u8, chosen)
-                else
-                    "";
-                var r = profile.routes.get(profiles.menu_role);
-                if (profiles.menu_fallback) {
-                    r.fallback = owned;
-                } else {
-                    r.model = owned;
-                }
-                profile.routes.set(profiles.menu_role, r);
-            },
-            .global => try model.set_scope(config, .global, "", chosen),
-            .project => try model.set_scope(config, .project, options.project_root, chosen),
-            .session => try model.set_scope(config, .session, options.session_id, chosen),
-        }
-        profiles.changed = true;
-        profiles.menu = .none;
-        ctx.focus = field_id;
-        ctx.refresh(@src());
-    }
 }
 
 fn auto_fallback_row(profiles: *WorkerProfiles, ctx: *Context) Error!void {
@@ -1215,7 +1031,6 @@ fn paint_map(
 fn draw_limits_section(
     profiles: *WorkerProfiles,
     ctx: *Context,
-    select_state: *controls.Select,
     options: *PageOptions,
 ) Error!void {
     try SectionHeader.new("Worker limits").show(ctx, @src());
@@ -1223,7 +1038,6 @@ fn draw_limits_section(
 
     try limit_row(
         ctx,
-        select_state,
         "wk_max",
         "Workers at once",
         "Across every session and project; the others wait queued. " ++
@@ -1234,7 +1048,6 @@ fn draw_limits_section(
     );
     try limit_row(
         ctx,
-        select_state,
         "wk_max_session",
         "Workers at once per session",
         "In one session's tree (its workers and theirs). A run starts only when both " ++
@@ -1245,7 +1058,6 @@ fn draw_limits_section(
     );
     try limit_row(
         ctx,
-        select_state,
         "wk_max_extra",
         "Extra slots for priority work",
         "Workers started with priority 1 or more may run this many over both limits; " ++
@@ -1254,16 +1066,15 @@ fn draw_limits_section(
         def.workers_extra,
         0,
     );
-    try quota_row(ctx, select_state, &options.worker_quota_confirm, def.worker_quota_confirm);
-    try cleanup_row(ctx, select_state, &options.workers_cleanup_s, def.workers_cleanup_s);
-    try quit_row(ctx, select_state, &options.quit_workers, def.quit_workers);
-    try profiles.thinking_workers_row(ctx, select_state, options);
+    try quota_row(ctx, &options.worker_quota_confirm, def.worker_quota_confirm);
+    try cleanup_row(ctx, &options.workers_cleanup_s, def.workers_cleanup_s);
+    try quit_row(ctx, &options.quit_workers, def.quit_workers);
+    try profiles.thinking_workers_row(ctx, options);
     try prewalk_row(ctx, &options.prewalk, def.prewalk);
 }
 
 fn limit_row(
     ctx: *Context,
-    select_state: *controls.Select,
     tag: []const u8,
     title: []const u8,
     note: []const u8,
@@ -1310,20 +1121,22 @@ fn limit_row(
     }
     var shown_buf: [16]u8 = undefined;
     const shown = std.mem.print(&shown_buf, "{d}", .{value.*}) catch "";
-    if (try controls.select(ctx, @src(), select_state, labels[0..count], current, .{
-        .key = .{ .text = tag },
-        .tag = tag,
-        .width = 120,
-        .text = shown,
-    })) |picked| {
-        value.* = vals[picked];
+    var selected: u32 = current orelse std.math.maxInt(u32);
+    if ((try ymui.components.Select.new(&selected, labels[0..count])
+        .key(.{ .text = tag })
+        .tag(tag)
+        .width(controls.px(ctx, 120, 14))
+        .value_label(shown)
+        .tab_navigates(true)
+        .show(ctx, @src())).changed and selected < count)
+    {
+        value.* = vals[selected];
         ctx.refresh(@src());
     }
 }
 
 fn quota_row(
     ctx: *Context,
-    select_state: *controls.Select,
     value: *i32,
     def: i32,
 ) Error!void {
@@ -1366,19 +1179,21 @@ fn quota_row(
         if (x == value.*) current = @intCast(idx);
     }
     var shown_buf: [16]u8 = undefined;
-    if (try controls.select(ctx, @src(), select_state, labels[0..count], current, .{
-        .tag = "wk_quota",
-        .width = 120,
-        .text = quota_label(&shown_buf, value.*),
-    })) |picked| {
-        value.* = vals[picked];
+    var selected: u32 = current orelse std.math.maxInt(u32);
+    if ((try ymui.components.Select.new(&selected, labels[0..count])
+        .tag("wk_quota")
+        .width(controls.px(ctx, 120, 14))
+        .value_label(quota_label(&shown_buf, value.*))
+        .tab_navigates(true)
+        .show(ctx, @src())).changed and selected < count)
+    {
+        value.* = vals[selected];
         ctx.refresh(@src());
     }
 }
 
 fn cleanup_row(
     ctx: *Context,
-    select_state: *controls.Select,
     value: *i32,
     def: i32,
 ) Error!void {
@@ -1405,19 +1220,21 @@ fn cleanup_row(
         if (step == value.*) current = @intCast(idx);
     }
     var shown_buf: [24]u8 = undefined;
-    if (try controls.select(ctx, @src(), select_state, &labels, current, .{
-        .tag = "wk_cleanup",
-        .width = 180,
-        .text = cleanup_label(&shown_buf, value.*),
-    })) |picked| {
-        value.* = CLEANUP_STEPS[picked];
+    var selected: u32 = current orelse std.math.maxInt(u32);
+    if ((try ymui.components.Select.new(&selected, &labels)
+        .tag("wk_cleanup")
+        .width(controls.px(ctx, 180, 18))
+        .value_label(cleanup_label(&shown_buf, value.*))
+        .tab_navigates(true)
+        .show(ctx, @src())).changed and selected < labels.len)
+    {
+        value.* = CLEANUP_STEPS[selected];
         ctx.refresh(@src());
     }
 }
 
 fn quit_row(
     ctx: *Context,
-    select_state: *controls.Select,
     value: *state_file.QuitWorkers,
     def: state_file.QuitWorkers,
 ) Error!void {
@@ -1433,17 +1250,18 @@ fn quit_row(
         ctx.refresh(@src());
     }
     const items = [_][]const u8{ "Ask", "Stop workers", "Keep running" };
-    const current: u32 = switch (value.*) {
+    var current: u32 = switch (value.*) {
         .ask => 0,
         .stop => 1,
         .keep => 2,
     };
-    if (try controls.select(ctx, @src(), select_state, &items, current, .{
-        .tag = "wk_quit",
-        .width = 180,
-        .text = items[current],
-    })) |picked| {
-        value.* = switch (picked) {
+    if ((try ymui.components.Select.new(&current, &items)
+        .tag("wk_quit")
+        .width(controls.px(ctx, 180, 18))
+        .tab_navigates(true)
+        .show(ctx, @src())).changed)
+    {
+        value.* = switch (current) {
             0 => .ask,
             1 => .stop,
             else => .keep,
@@ -1455,7 +1273,6 @@ fn quit_row(
 fn thinking_workers_row(
     profiles: *WorkerProfiles,
     ctx: *Context,
-    select_state: *controls.Select,
     options: *const PageOptions,
 ) Error!void {
     const config = &profiles.config;
@@ -1463,7 +1280,6 @@ fn thinking_workers_row(
     const project_view = options.project_thinking orelse &empty_project;
     switch (try thinking_levels.draw_workers_row(
         ctx,
-        select_state,
         project_view,
         options.general_thinking,
         config.thinking,
@@ -1581,17 +1397,6 @@ fn provider_peak_label(
 fn slice_contains(list: []const []const u8, item: []const u8) bool {
     for (list) |entry| {
         if (std.mem.eql(u8, entry, item)) return true;
-    }
-    return false;
-}
-
-fn contains_ci(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (needle.len > haystack.len) return false;
-    var start: usize = 0;
-    const limit = haystack.len - needle.len;
-    while (start <= limit) : (start += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[start .. start + needle.len], needle)) return true;
     }
     return false;
 }

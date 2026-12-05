@@ -660,10 +660,10 @@ pub fn draw(
                 "secret_grant_{d}_{d}",
                 .{ @backingInt(scope), idx },
             ) catch "secret_grant";
-            if (try controls.text_button(ctx, @src(), "Revoke", .{
+            if (try ymui.Button.wide(ctx, @src(), "Revoke", .{
                 .key = .{ .number = key_num },
                 .tag = tag,
-                .style = .filled,
+                .variant = .secondary,
             })) {
                 if (edit == null) {
                     edit = .{ .revoke_grant = .{ .scope = scope, .index = @intCast(idx) } };

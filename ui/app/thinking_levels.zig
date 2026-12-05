@@ -256,26 +256,20 @@ pub const SelectList = struct {
 /// reference: src/gui/app_thinking_levels.odin:80 (thinking_select)
 pub fn thinking_select(
     ctx: *Context,
-    select_state: *controls.Select,
     tag: []const u8,
     inherit_label: []const u8,
     current: []const u8,
 ) Error!?[]const u8 {
     var list: SelectList = .{};
     list.build(inherit_label, current);
-    const picked = try controls.select(
-        ctx,
-        @src(),
-        select_state,
-        list.labels[0..list.count],
-        list.active,
-        .{
-            .tag = tag,
-            .width = THINKING_SELECT_W,
-            .text = if (list.active) |at| list.labels[at] else "",
-        },
-    ) orelse return null;
-    const next = list.values[picked];
+    var selected: u32 = list.active orelse std.math.maxInt(u32);
+    const result = try ymui.components.Select.new(&selected, list.labels[0..list.count])
+        .tag(tag)
+        .width(controls.px(ctx, THINKING_SELECT_W, 20))
+        .tab_navigates(true)
+        .show(ctx, @src());
+    if (!result.changed or selected >= list.count) return null;
+    const next = list.values[selected];
     if (std.mem.eql(u8, next, current)) return null;
     return next;
 }
@@ -349,7 +343,6 @@ pub const RowChange = union(enum) {
 /// reference: src/gui/app_thinking_levels.odin:112 (thinking_general_row)
 pub fn draw_general_row(
     ctx: *Context,
-    select_state: *controls.Select,
     current: []const u8,
 ) Error!RowChange {
     const line = try SettingsRow.new("Thinking")
@@ -362,7 +355,7 @@ pub fn draw_general_row(
     defer SettingsRow.end(ctx);
     if (line.reset) return .reset;
     const normalized = if (Level.parse(current)) |lvl| lvl.name() else current;
-    if (try thinking_select(ctx, select_state, "thinking_general", "", normalized)) |picked| {
+    if (try thinking_select(ctx, "thinking_general", "", normalized)) |picked| {
         if (std.mem.eql(u8, picked, "adaptive")) return .reset;
         return .{ .set = picked };
     }
@@ -373,7 +366,6 @@ pub fn draw_general_row(
 /// reference: src/gui/app_thinking_levels.odin:158 (thinking_project_row)
 pub fn draw_project_row(
     ctx: *Context,
-    select_state: *controls.Select,
     view: *ProjectThinkingView,
     project_name: []const u8,
     general_thinking: []const u8,
@@ -402,7 +394,7 @@ pub fn draw_project_row(
         view.write(null);
         return .reset;
     }
-    if (try thinking_select(ctx, select_state, "thinking_project", inherit, view.value())) |val| {
+    if (try thinking_select(ctx, "thinking_project", inherit, view.value())) |val| {
         if (val.len == 0) {
             view.write(null);
             return .reset;
@@ -417,7 +409,6 @@ pub fn draw_project_row(
 /// reference: src/gui/app_thinking_levels.odin:186 (thinking_workers_row)
 pub fn draw_workers_row(
     ctx: *Context,
-    select_state: *controls.Select,
     project_view: *const ProjectThinkingView,
     general_thinking: []const u8,
     worker_thinking: []const u8,
@@ -444,7 +435,7 @@ pub fn draw_workers_row(
         .begin(ctx, @src());
     defer SettingsRow.end(ctx);
     if (line.reset) return .reset;
-    if (try thinking_select(ctx, select_state, "thinking_workers", inherit, cur)) |val| {
+    if (try thinking_select(ctx, "thinking_workers", inherit, cur)) |val| {
         if (val.len == 0) return .reset;
         return .{ .set = val };
     }
