@@ -48,6 +48,8 @@ eval $D | grep -nE '^[-+].*(startsWith|endsWith|expectEqual)'
 
 ## Data layout
 
+<a id="d2"></a>
+
 ### D2. Store a typed index, never a pointer
 
 A field that refers to another object is a typed index or a generational handle. Resolve it
@@ -83,6 +85,8 @@ index is half the size, it survives the growth, and its type stops a node index 
 on another array.
 
 Check: the D2 command. A pointer in a parameter or a local for one call is right (D4).
+
+<a id="d5"></a>
 
 ### D5. Put variants in a `union(enum)`, not in a kind with optional fields
 
@@ -121,6 +125,8 @@ compiles with no reader updated. With the union a new variant is a compile error
 `switch`.
 
 Check: review. Look for a new `kind`, `state` or `type` field next to optional fields.
+
+<a id="d6"></a>
 
 ### D6. Decode text once at the edge, then pass the enum
 
@@ -170,6 +176,8 @@ Check: the D6 command.
 
 ## Safety and asserts
 
+<a id="s4"></a>
+
 ### S4. Name the error set of a public function
 
 Wrong:
@@ -213,6 +221,8 @@ diagnostics: style-safety.md section 4.
 
 Check: the S4 command.
 
+<a id="s5"></a>
+
 ### S5. Handle every error; never write `catch {}`
 
 Wrong:
@@ -241,6 +251,8 @@ that lost one. The caller cannot retry, report or stop.
 Check: the S5 command.
 
 ## Control flow, limits and names
+
+<a id="c2"></a>
 
 ### C2. Count every retry and fail at a named limit
 
@@ -274,6 +286,8 @@ limit turns it into an error that names the place. Loops over data and explicit 
 style 6.
 
 Check: the C2 command, and review of each new queue, buffer and input for its limit.
+
+<a id="c10"></a>
 
 ### C10. Store `u32`; convert once, next to the limit
 
@@ -309,6 +323,8 @@ ReleaseFast when the input grows.
 
 Check: the C10 command.
 
+<a id="c12"></a>
+
 ### C12. `[ymir]` Name the interface; do not add an `anytype` parameter
 
 Wrong:
@@ -336,6 +352,8 @@ error set (S4), and reports a wrong argument inside the body, not at the call.
 Check: the S4 command (it also finds `: anytype`).
 
 ## Memory and allocators
+
+<a id="m3"></a>
 
 ### M3. Reserve before the commit, then append with no error path
 
@@ -366,6 +384,8 @@ state after a failure of each.
 
 ## Tests
 
+<a id="t3"></a>
+
 ### T3. Return a named error when a fixture lookup fails
 
 Wrong:
@@ -394,6 +414,8 @@ Why: `unreachable` and `.?` on a missing key are a panic. The run then reports a
 test binary with no test name, and the tests after it do not run.
 
 Check: the T3 command, in test files.
+
+<a id="t13"></a>
 
 ### T13. Keep an exact comparison exact
 
