@@ -366,3 +366,22 @@ test "ymui select: the geometry in pixels" {
     try expect(probe.recorded_has("color=raised radius=round tag=sel.list"));
     try expect(probe.recorded_has("color=selection radius=round tag=sel.0"));
 }
+
+test "ymui select: value_label, value_color, tab_navigates, full_width, and part tags" {
+    var probe: Probe = try .init(pixels);
+    defer probe.deinit();
+    probe.options.value_label = "Custom (warn)";
+    probe.options.value_color = .warning;
+    probe.options.tab_navigates = true;
+    probe.options.full_width = true;
+    try probe.settle();
+    try expect(probe.recorded_has("color=warning \"Custom (warn)\" tag=sel.value"));
+    try expect(probe.has("sel.chevron"));
+    try probe.click("sel");
+    try expect(probe.has("sel.list"));
+    // Tab moves the highlight inside the open list when tab_navigates is true.
+    try probe.key(.tab);
+    try probe.key(.enter);
+    try expect(!probe.has("sel.list"));
+    try expectEqual(1, probe.selected);
+}

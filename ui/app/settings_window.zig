@@ -233,7 +233,6 @@ pub const Window = struct {
     flash_len: u8 = 0,
     revision: ?u32 = null,
     /// The open list of the page's select fields.
-    select: controls.Select = .{},
     /// Restore defaults is at work: the next schema row to look at.
     restoring: ?u8 = null,
     /// Restore defaults asks first: the bar under the title names what changes.
@@ -265,7 +264,7 @@ pub const Window = struct {
 
     fn draw_general_thinking(window: *Window, ctx: *Context, narrow: bool) Error!void {
         if (!narrow) {
-            switch (try thinking_levels.draw_general_row(ctx, &window.select, window.general_thinking())) {
+            switch (try thinking_levels.draw_general_row(ctx, window.general_thinking())) {
                 .none => {},
                 .reset => {
                     window.set_general_thinking("");
@@ -295,7 +294,6 @@ pub const Window = struct {
         const normalized = if (thinking_levels.Level.parse(current)) |lvl| lvl.name() else current;
         if (try thinking_levels.thinking_select(
             ctx,
-            &window.select,
             "thinking_general",
             "",
             normalized,
@@ -428,7 +426,6 @@ pub const Window = struct {
 
     pub fn close(window: *Window, ctx: *Context, palette: *Palette) void {
         window.shown = false;
-        window.select = .{};
         palette.close();
         ctx.focus = .none;
         ctx.refresh(@src());
@@ -440,7 +437,6 @@ pub const Window = struct {
         window.anchor_id = .none;
         window.reveal = REVEAL_FRAMES;
         window.flash_at_ms = if (at != null) @max(@as(u64, 1), ctx.now_ms) else 0;
-        window.select = .{};
         window.restoring = null;
         window.confirm = false;
         window.search_undo.clear();
@@ -489,7 +485,6 @@ pub const Window = struct {
             window.revision = palette.schema_revision;
             window.anchor = null;
             window.cursor = 0;
-            window.select = .{};
         }
         // A schema refresh can remove the open field and take the old list back to its root.
         if (palette.shown and palette.level == .settings) palette.close();
@@ -655,7 +650,6 @@ pub const Window = struct {
             return keyed;
         }
         const page_field: ymui.Id = switch (window.schema_page orelse .general) {
-            .appearance => fonts.field,
             .workers => profiles.field,
             .skills => install_skills.field,
             .plugins => window.plugins.field,
@@ -663,8 +657,9 @@ pub const Window = struct {
         };
         const color_popup_open = window.schema_page == .appearance and
             themes.editor.open and themes.editor.open_role != null;
+        const popup_open = color_popup_open or ctx.menu_open();
         const page_input_focused = (page_field != .none and ctx.focus == page_field) or
-            color_popup_open or
+            popup_open or
             (window.schema_page == .chat and client_settings.has_focused_trigger(ctx.focus)) or
             (window.schema_page == .providers and palette.providers.has_focused_field(ctx.focus));
         if (sizes.narrow) {
@@ -672,7 +667,7 @@ pub const Window = struct {
             var search_tree = elements.open(ctx);
             const search_row = try search_tree.begin_free(ctx, div().at(@src()).w(.grow)
                 .h(.{ .fixed = sizes.search }).px(.sm).py(.xs).bg(.surface));
-            try window.search_field(ctx, palette, sizes, page_input_focused, color_popup_open);
+            try window.search_field(ctx, palette, sizes, page_input_focused, popup_open);
             search_row.end(ctx);
         }
         var body_tree = elements.open(ctx);
@@ -693,7 +688,7 @@ pub const Window = struct {
             const search_row = try search_tree.begin_free(ctx, div().at(@src()).w(.grow)
                 .px(if (pixel) .none else .sm).pt(if (pixel) .none else .sm)
                 .pb(if (pixel) .toolbar_pad else .sm));
-            try window.search_field(ctx, palette, sizes, page_input_focused, color_popup_open);
+            try window.search_field(ctx, palette, sizes, page_input_focused, popup_open);
             search_row.end(ctx);
         }
         if (searching and !sizes.narrow) {
@@ -809,11 +804,11 @@ pub const Window = struct {
         tree.close();
         defer row.end(ctx);
         // src/i18n/i18n.odin:790 (cancel_btn), :2414 (set_restore_ok)
-        if (try controls.text_button(ctx, @src(), "Cancel", .{ .tag = "restore_cancel" })) {
+        if (try ymui.Button.wide(ctx, @src(), "Cancel", .{ .tag = "restore_cancel" })) {
             window.confirm = false;
             ctx.refresh(@src());
         }
-        const restore = try controls.text_button(ctx, @src(), "Restore", .{ .tag = "restore_ok" });
+        const restore = try ymui.Button.wide(ctx, @src(), "Restore", .{ .tag = "restore_ok" });
         if (restore) {
             window.confirm = false;
             ctx.refresh(@src());
@@ -867,7 +862,7 @@ pub const Window = struct {
                     const focused = id != .none and ctx.focus == id;
                     switch (key.code) {
                         // An open list or color picker takes its own Escape.
-                        .escape => if (window.select.open != .none or popup_open) {
+                        .escape => if (popup_open) {
                             continue;
                         } else if (window.confirm) {
                             window.confirm = false;
@@ -1022,7 +1017,6 @@ pub const Window = struct {
     fn open_nav(window: *Window, ctx: *Context, page: ?Page) void {
         window.schema_page = page;
         window.anchor = null;
-        window.select = .{};
         window.restoring = null;
         window.confirm = false;
         ctx.refresh(@src());
@@ -1166,7 +1160,6 @@ pub const Window = struct {
                 null;
             try @import("settings_themes.zig").draw(
                 ctx,
-                &window.select,
                 themes,
                 status.theme(),
             );
@@ -1194,7 +1187,6 @@ pub const Window = struct {
                 "project";
             switch (try thinking_levels.draw_project_row(
                 ctx,
-                &window.select,
                 &window.thinking_project,
                 project_name,
                 window.general_thinking_of(palette, main_session),
@@ -1254,7 +1246,7 @@ pub const Window = struct {
                 try window.schema_rows(ctx, palette, status, page)
             else
                 null;
-            try profiles.draw(ctx, &window.select, worker_opts, palette, status);
+            try profiles.draw(ctx, worker_opts, palette, status);
             return action;
         }
         if (page == .github) {
@@ -1280,7 +1272,7 @@ pub const Window = struct {
         }
         if (!main_session) {
             if (page == .general and pixel) {
-                try SettingsPages.draw_general(ctx, &window.select, client_settings);
+                try SettingsPages.draw_general(ctx, client_settings);
                 try window.draw_general_thinking(ctx, sizes.narrow);
             } else if (page == .security and pixel) {
                 try SettingsPages.draw_security_local(ctx, client_settings);
@@ -1304,7 +1296,7 @@ pub const Window = struct {
             .general => blk: {
                 const schema_action = try window.schema_rows(ctx, palette, status, page);
                 if (pixel) {
-                    try SettingsPages.draw_general(ctx, &window.select, client_settings);
+                    try SettingsPages.draw_general(ctx, client_settings);
                     // The host's thinking row above is the General row when the schema has it.
                     if (palette.schema.find("thinking") == null) {
                         try window.draw_general_thinking(ctx, sizes.narrow);
@@ -1398,7 +1390,7 @@ pub const Window = struct {
     }
 
     fn context_limit(
-        window: *Window,
+        _: *Window,
         ctx: *Context,
         limit: schema_file.ContextLimit,
         tokens: ?i64,
@@ -1444,11 +1436,18 @@ pub const Window = struct {
             .dirty(tokens != null)
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
-        const picked = try controls.select(ctx, @src(), &window.select, labels, selected, .{
-            .tag = key,
-            .text = shown,
-        });
-        const value = if (row.reset) null else steps[picked orelse return null];
+        var chosen_idx: u32 = selected orelse std.math.maxInt(u32);
+        const picked = try ymui.components.Select.new(&chosen_idx, labels)
+            .tag(key)
+            .value_label(shown)
+            .tab_navigates(true)
+            .show(ctx, @src());
+        const value = if (row.reset)
+            null
+        else if (picked.changed and chosen_idx < steps.len)
+            steps[chosen_idx]
+        else
+            return null;
         if (value == tokens) return null;
         return .{ .chosen = .{ .context = .{ .limit = limit, .value = value } } };
     }
@@ -1602,7 +1601,7 @@ pub const Window = struct {
 
     /// The General row of the thinking level: "adaptive (default)" while unset, and adaptive
     /// unsets it (reference: src/gui/app_thinking_levels.odin:112-124).
-    fn thinking_choice(window: *Window, ctx: *Context, entry: *const Entry, row: u8) Error!?Action {
+    fn thinking_choice(_: *Window, ctx: *Context, entry: *const Entry, row: u8) Error!?Action {
         const current = entry.value() orelse "";
         const normalized = if (thinking_levels.Level.parse(current)) |level|
             level.name()
@@ -1610,7 +1609,6 @@ pub const Window = struct {
             current;
         const picked = try thinking_levels.thinking_select(
             ctx,
-            &window.select,
             entry.key(),
             "",
             normalized,
@@ -1708,7 +1706,7 @@ pub const Window = struct {
     }
 
     fn add_model_tools(
-        window: *Window,
+        _: *Window,
         ctx: *Context,
         palette: *const Palette,
         shown: []const []const u8,
@@ -1735,11 +1733,13 @@ pub const Window = struct {
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
         const items = labels[0 .. count + 1];
-        const picked = try controls.select(ctx, @src(), &window.select, items, 0, .{
-            .tag = "model_tools_add",
-            .width = MODEL_WIDTH,
-        }) orelse return null;
-        if (picked == 0) return null;
+        var picked: u32 = 0;
+        const result = try ymui.components.Select.new(&picked, items)
+            .tag("model_tools_add")
+            .width(controls.px(ctx, MODEL_WIDTH, 20))
+            .tab_navigates(true)
+            .show(ctx, @src());
+        if (!result.changed or picked == 0) return null;
         return tools_choice(.{ .model = .{
             .target = model_tools.Model.parse(models[picked - 1]).?,
             .mode = if (palette.model_tools.default == .all) .codemode else .all,
@@ -1786,11 +1786,14 @@ pub const Window = struct {
                     std.mem.print(&buffer, "{s} (server)", .{names[current]}) catch unreachable
                 else
                     names[current];
-                const at = try controls.select(ctx, @src(), &window.select, &names, current, .{
-                    .tag = key,
-                    .width = FIELD_WIDTH,
-                    .text = caption,
-                }) orelse return null;
+                var at: u32 = current;
+                const result = try ymui.components.Select.new(&at, &names)
+                    .tag(key)
+                    .width(controls.px(ctx, FIELD_WIDTH, 20))
+                    .value_label(caption)
+                    .tab_navigates(true)
+                    .show(ctx, @src());
+                if (!result.changed or at >= names.len) return null;
                 const chosen: palette_file.Chosen = .{
                     .setting = .{ .setting = entry.known, .value = @intCast(at) },
                 };
@@ -1809,7 +1812,7 @@ pub const Window = struct {
     /// A closed set: a switch for on and off, a segmented control for a few values, else a
     /// select.
     fn choices(
-        window: *Window,
+        _: *Window,
         ctx: *Context,
         entry: *const Entry,
         status: *const Status,
@@ -1837,10 +1840,13 @@ pub const Window = struct {
             })) return null;
             return .{ .chosen = .{ .setting = .{ .setting = known, .value = @intCast(chosen) } } };
         }
-        const at = try controls.select(ctx, @src(), &window.select, labels, current, .{
-            .tag = entry.key(),
-            .text = if (current == null) entry.value() orelse "unset" else "",
-        }) orelse return null;
+        var at: u32 = current orelse std.math.maxInt(u32);
+        const result = try ymui.components.Select.new(&at, labels)
+            .tag(entry.key())
+            .placeholder(entry.value() orelse "unset")
+            .tab_navigates(true)
+            .show(ctx, @src());
+        if (!result.changed or at >= labels.len) return null;
         return .{ .chosen = .{ .setting = .{ .setting = known, .value = @intCast(at) } } };
     }
 
@@ -1958,7 +1964,7 @@ pub const Window = struct {
     /// A select of the session's models ("NAME · provider"), with an item first that resets
     /// the key. A pick writes at once.
     fn model_select(
-        window: *Window,
+        _: *Window,
         ctx: *Context,
         palette: *const Palette,
         row: u8,
@@ -2002,10 +2008,13 @@ pub const Window = struct {
             models[count] = null;
             count += 1;
         }
-        const at = try controls.select(ctx, @src(), &window.select, labels[0..count], current, .{
-            .tag = if (options.tag.len > 0) options.tag else entry.key(),
-            .width = MODEL_WIDTH,
-        }) orelse return null;
+        var at: u32 = current orelse std.math.maxInt(u32);
+        const result = try ymui.components.Select.new(&at, labels[0..count])
+            .tag(if (options.tag.len > 0) options.tag else entry.key())
+            .width(controls.px(ctx, MODEL_WIDTH, 20))
+            .tab_navigates(true)
+            .show(ctx, @src());
+        if (!result.changed or at >= count) return null;
         if (at == 0) return .{ .chosen = .{ .reset = .{ .entry = row, .scope = scope } } };
         const model_idx = models[at] orelse return null;
         const model_of: palette_file.Chosen = .{

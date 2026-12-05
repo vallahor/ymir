@@ -343,6 +343,9 @@ pub const Context = struct {
     layer_ids: std.ArrayList(LayerEntry),
     /// From the last layout.
     occluders: std.ArrayList(Occluder),
+    /// True while a menu layer (Select, Menu, popover) was open on the previous or current frame.
+    menu_open_prev: bool = false,
+    menu_open_now: bool = false,
     reduce_motion: bool,
     shadows: bool = true,
     extras: command.Extras = .{},
@@ -752,6 +755,11 @@ pub const Context = struct {
         assert(owner != .none);
         ctx.caret_owner = owner;
         ctx.extras.caret = caret;
+    }
+
+    /// True when a `.menu` layer opened in the previous or current frame.
+    pub fn menu_open(ctx: *const Context) bool {
+        return ctx.menu_open_prev or ctx.menu_open_now;
     }
 
     /// The box of an element in the last layout, or null when it was not in it.
@@ -1218,6 +1226,8 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.layer = .page;
     ctx.layer_stack.clearRetainingCapacity();
     ctx.layer_ids.clearRetainingCapacity();
+    ctx.menu_open_prev = ctx.menu_open_now;
+    ctx.menu_open_now = false;
 
     const events = input.events.events.items;
     if (events.len > ctx.options.events_max) return error.EventListFull;

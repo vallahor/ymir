@@ -66,6 +66,14 @@ pub const Options = struct {
     placeholder: []const u8 = "",
     /// The field width in the frame's unit; null: 150 px, or 20 cells.
     width: ?f32 = null,
+    /// Grow to fill the parent width instead of a fixed field width.
+    full_width: bool = false,
+    /// Text drawn in the field instead of the chosen item's list label; empty uses the item label.
+    value_label: []const u8 = "",
+    /// Override text color of the field value when enabled; null uses the style's text color.
+    value_color: ?command.ColorToken = null,
+    /// True: Tab and Shift+Tab step through the open list without leaving it.
+    tab_navigates: bool = false,
     invalid: bool = false,
     /// Groups are in ascending order of `first`. A group with no match has no header.
     groups: []const ChoiceGroup = &.{},
@@ -84,6 +92,7 @@ pub const Result = struct {
     changed: bool = false,
     cleared: bool = false,
     footer_fired: bool = false,
+    open: bool = false,
 };
 
 selection: Selection,
@@ -154,6 +163,42 @@ pub fn width(select: Select, value: f32) Select {
     assert(value > 0);
     var next = select;
     next.options.width = value;
+    return next;
+}
+
+pub fn full_width(select: Select, value: bool) Select {
+    var next = select;
+    next.options.full_width = value;
+    return next;
+}
+
+pub fn value_label(select: Select, value: []const u8) Select {
+    var next = select;
+    next.options.value_label = value;
+    return next;
+}
+
+pub fn value_color(select: Select, value: command.ColorToken) Select {
+    var next = select;
+    next.options.value_color = value;
+    return next;
+}
+
+pub fn tab_navigates(select: Select, value: bool) Select {
+    var next = select;
+    next.options.tab_navigates = value;
+    return next;
+}
+
+pub fn empty_label(select: Select, value: []const u8) Select {
+    var next = select;
+    next.options.empty_label = value;
+    return next;
+}
+
+pub fn search_placeholder(select: Select, value: []const u8) Select {
+    var next = select;
+    next.options.search_placeholder = value;
     return next;
 }
 
@@ -450,6 +495,7 @@ fn pick_list(
     if (options.clearable and selection.summary(items.len, .text).count != 0) {
         try draw_clear(ctx, id, state, &frame);
     }
+    frame.result.open = state.open;
     return frame.result;
 }
 
@@ -566,6 +612,21 @@ fn list_events(
                         state.highlight,
                     .home => state.highlight = rows.seek(options, 0, .down) orelse state.highlight,
                     .end => state.highlight = rows.seek(options, last, .up) orelse state.highlight,
+                    .tab => {
+                        if (!options.tab_navigates) continue;
+                        if (rows.count > 0) {
+                            const cur = state.highlight;
+                            if (pressed.mods.shift) {
+                                const prev = if (cur == 0) last else cur - 1;
+                                state.highlight = rows.seek(options, prev, .up) orelse
+                                    rows.seek(options, last, .up) orelse cur;
+                            } else {
+                                const next = if (cur >= last) 0 else cur + 1;
+                                state.highlight = rows.seek(options, next, .down) orelse
+                                    rows.seek(options, 0, .down) orelse cur;
+                            }
+                        }
+                    },
                     .enter => pick(ctx, state, id, rows, frame),
                     .escape => close(ctx, state, id),
                     .codepoint => {
@@ -611,14 +672,17 @@ fn inside(ctx: *const Context, id: Id, point: metrics.Point) bool {
 }
 
 fn field_width(ctx: *const Context, options: Options) f32 {
-    if (options.width) |fixed_width| {
+    const raw = if (options.width) |fixed_width| blk: {
         assert(fixed_width > 0);
-        return fixed_width;
-    }
-    return switch (ctx.metrics.unit) {
+        break :blk fixed_width;
+    } else switch (ctx.metrics.unit) {
         .pixel => WIDTH_PIXELS * ctx.metrics.line / 20,
         .cell => WIDTH_CELLS,
     };
+    if (ctx.metrics.unit != .pixel) return raw;
+    const min_w = ctx.metrics.px(80, 12);
+    const avail = @max(min_w, ctx.metrics.size.width - ctx.metrics.px(48, 4));
+    return @min(raw, avail);
 }
 
 fn draw_field(
@@ -635,22 +699,44 @@ fn draw_field(
     var states = hit.states(open, field.disabled);
     states.invalid = field.invalid;
     var look = element_file.resolve(ctx, .input, .sm, states);
-    // A one-line terminal field has no rows for a frame; the focus fill marks it.
-    if (!pixel) look.border = .none;
+    if (pixel) {
+        look.radius = .round;
+        if (!field.disabled and (open or hit.hovered)) look.look.fill = .selection;
+        if (!field.disabled and open and !hit.ring and !field.invalid) {
+            look.look.border = .border_focus;
+        }
+    } else {
+        // A one-line terminal field has no rows for a frame; the focus fill marks it.
+        look.border = .none;
+    }
+    var value = selection.summary(items.len, look.text());
+    if (field.disabled) {
+        value.color = .faint;
+    } else if (field.value_color) |custom| {
+        value.color = custom;
+    } else if (value.first == null and field.value_label.len == 0) {
+        value.color = .muted;
+    }
+    const label = if (field.value_label.len > 0)
+        field.value_label
+    else if (value.first) |index|
+        items[index]
+    else
+        field.placeholder;
+    const a11y_label = if (field.accessible_label.len > 0) field.accessible_label else label;
     try element_file.styled_open(ctx, id, look, .{
         .tag = field.tag,
         .semantic = .choice,
-        .accessible_label = field.accessible_label,
-        .width = .{ .fixed = field_width(ctx, field) },
+        .accessible_label = a11y_label,
+        .width = if (field.full_width) .grow else .{ .fixed = field_width(ctx, field) },
         .height = if (pixel) .{ .fixed = FIELD_HEIGHT_PIXELS * ctx.metrics.line / 20 } else .fit,
-        .padding_x = .sm,
-        .gap = .sm,
+        .padding_left = if (pixel) .md else .sm,
+        .padding_right = if (pixel) .field_side_pad else .sm,
+        .gap = if (pixel) .field_side_pad else .sm,
         .align_y = .center,
         .overlay_border = pixel,
         .clip_x = true,
     });
-    var value = selection.summary(items.len, look.text());
-    if (field.disabled) value.color = .faint else if (value.first == null) value.color = .muted;
     if (options.trigger) |draw| {
         value.field = id;
         _ = try component.row_begin(ctx, @src(), .{
@@ -663,8 +749,9 @@ fn draw_field(
         return draw(ctx, value);
     }
     {
-        const label = if (value.first) |index| items[index] else field.placeholder;
+        var value_tag: [tag_bytes_max]u8 = undefined;
         _ = try element_file.label(ctx, @src(), label, .{
+            .tag = tag_with(&value_tag, field.tag, "value", null),
             .color = value.color,
             .mods = look.focus_mark(&ctx.metrics),
             .wrap = .none,
@@ -672,9 +759,11 @@ fn draw_field(
         try component.spacer(ctx, @src(), .none);
     }
     const icon: command.Icon = .chevron_down;
+    var chevron_tag: [tag_bytes_max]u8 = undefined;
     _ = try element_file.label(ctx, @src(), icon.glyph(), .{
+        .tag = tag_with(&chevron_tag, field.tag, "chevron", null),
         .icon = icon,
-        .icon_size = .small,
+        .icon_size = .medium,
         .color = if (field.disabled) .faint else .muted,
         .wrap = .none,
     });
@@ -692,10 +781,20 @@ fn draw_list(
 ) Error!void {
     const options = frame.options;
     // A compact custom trigger still needs space for the filter and the choices.
-    const min_width = if (frame.options.trigger == null)
+    var min_width = if (frame.options.trigger == null and !options.full_width)
         field_width(ctx, options)
     else
         @max(field_width(ctx, options), field_width(ctx, .{}));
+    if (ctx.box_of(id)) |box| min_width = @max(min_width, box.width);
+    const pad_x: f32 = @floatFromInt(ctx.metrics.space(.menu_hover_inset) * 2 +
+        ctx.metrics.space(.sm) * 2);
+    for (rows.slice()) |index| {
+        min_width = @max(min_width, ctx.text_size(.ui, items[index]).width + pad_x);
+    }
+    if (ctx.metrics.unit == .pixel) {
+        const max_w = @max(ctx.metrics.px(120, 16), ctx.metrics.size.width - ctx.metrics.px(16, 2));
+        min_width = @min(min_width, max_w);
+    }
     var tag_bytes: [tag_bytes_max]u8 = undefined;
     const card = try layer.Overlay.new()
         .layer(.menu)

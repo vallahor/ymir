@@ -73,6 +73,8 @@ pub const Inset = enum(u8) {
     control,
     /// The wide side padding of a toolbar button and a wider gap between icon and text.
     wide,
+    /// The compact pill side padding (`Space.row_gap`, 10 px at scale 1).
+    pill,
 };
 
 pub const Options = struct {
@@ -174,7 +176,8 @@ pub fn wide(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
 pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Options) Error!bool {
     assert(text.len > 0);
     const is_wide = options.inset == .wide;
-    const variant = options.variant orelse if (is_wide) Variant.subtle else .secondary;
+    const is_pill = options.inset == .pill;
+    const variant = options.variant orelse if (is_wide or is_pill) Variant.subtle else .secondary;
     const size = options.size orelse if (is_wide) ControlSize.medium else .default;
     const inert = options.disabled or options.loading;
     const hit = try interaction_of(ctx, src, options.key, options.interaction, .{
@@ -203,8 +206,15 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
         .width = if (options.full_width) .grow else .fit,
         .height = if (pixel) .{ .fixed = height } else .fit,
         .padding = if (pixel) .none else .xs,
-        .padding_x = if (!is_wide) control_pad else if (pixel) .lg else null,
-        .pad_border_x = if (is_wide) .none else ctx.options.theme.style_of(style_id).border,
+        .padding_x = switch (options.inset) {
+            .control => control_pad,
+            .wide => if (pixel) .lg else null,
+            .pill => if (pixel) .row_gap else null,
+        },
+        .pad_border_x = if (is_wide or is_pill)
+            .none
+        else
+            ctx.options.theme.style_of(style_id).border,
         .gap = if (is_wide) .toolbar_pad else .xs,
         .align_x = .center,
         .align_y = .center,

@@ -407,7 +407,7 @@ fn forms_textarea(kit: *GalleryKit, ctx: *Context) Error!void {
 /// Sliders, range sliders and number inputs.
 fn values(kit: *GalleryKit, ctx: *Context) Error!void {
     const Slider = @import("slider.zig");
-    const NumberInput = @import("number_input.zig");
+    const NumberInput = @import("kit/number_input.zig");
     _ = try element.label(ctx, @src(), "Sliders and number inputs", .{ .color = .muted });
     const row: element.BoxOptions = .{ .align_y = .center, .gap = .md };
     var bytes: [32]u8 = undefined;
