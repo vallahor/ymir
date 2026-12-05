@@ -1520,12 +1520,7 @@ pub const App = struct {
         if (app.current()) |id| {
             if (app.find_session(id)) |index| {
                 const raw = app.session_title(index);
-                if (raw.len > 0) {
-                    title = sidebar_mod.title_prose(raw, &clean_buf);
-                } else {
-                    const prompt = app.first_user_prompt();
-                    if (prompt.len > 0) title = sidebar_mod.new_title(prompt, &clean_buf);
-                }
+                if (raw.len > 0) title = sidebar_mod.title_prose(raw, &clean_buf);
             }
         }
         return if (title.len == 0)
