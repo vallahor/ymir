@@ -64,6 +64,8 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `Select` | kit/select.zig | ComponentsPage.zig:360 | 17 |
 | `Segmented` | kit/segmented.zig | ComponentsPage.zig section_kit_status | 13 |
 | `NumberInput` | kit/number_input.zig | ComponentsPage.zig:363, gallery_kit.zig:428 | 3 |
+| `TextField` | kit/text_field.zig | ComponentsPage.zig:481 | 22 |
+| `Editor` | kit/editor.zig | ComponentsPage.zig:496, Wave7Editing.zig:58 | 4 |
 | `IconTile` | kit/icon_tile.zig | ComponentsPage.zig:210, 230 | 11 |
 | `Gap` | kit/gap.zig | ComponentsPage.zig:212 | 63 |
 | `Rule` | kit/rule.zig | ComponentsPage.zig:234 | 7 |
@@ -280,6 +282,54 @@ ymui.Segmented.new(&send_idx, &send_labels)
     .tag("set_send")
     .accessible_label("Send with")
     .show(ctx, @src())
+```
+
+### TextField
+
+One-line text field built on chained elements. Supports caret, selection (mouse drag,
+Shift+arrows, double-click word, triple-click line), clipboard copy/cut/paste, undo/redo, IME
+composition (underlined preedit and commit), placeholder, disabled, read-only, invalid border,
+Tab-only focus ring, password masking with reveal, clear button, and max length.
+
+- Chain: `TextField.new(key).value(&buffer)`, `.label`, `.tag`, `.placeholder`,
+  `.placeholder_focused`, `.role`, `.type_style`, `.enter`, `.escape`, `.focus`, `.width`,
+  `.height`, `.embedded`, `.embedded_padding`, `.fill`, `.disabled`, `.read_only`,
+  `.presentation`, `.clear_button`, `.invalid`, `.max_length`, `.tab_index`, `.undo`,
+  `.word_scope`, `.paste_hook`, `.drop_hook`, `.show(ctx, src)` (returns `TextField.Result`), or
+  `.element()` with `.on_change` and `.on_submit`.
+
+```zig
+// ui/app/InstallSkills.zig:330
+const input = try ymui.TextField.new(.none).value(&buffer)
+    .tag("skill_install_path")
+    .label("Skill folder path or git link")
+    .placeholder("https://github.com/owner/repo, or /path/to/folder")
+    .enter(.submit)
+    .show(ctx, @src());
+```
+
+### Editor
+
+Multi-line text and code editor built on chained elements. Shares the `TextField` editing engine
+and adds soft wrapping, vertical scrolling, auto-grow, character counter, history keys, inline
+chips, and code-editor mode (`Editor.draw_code`: line numbers, current-line highlight, syntax
+spans, folds, decorations, and Find bar).
+
+- Chain: `Editor.new(key).value(&buffer)`, `.lines`, `.wrap_width`, `.min_line_height`,
+  `.auto_grow`, `.counter`, `.history_keys`, `.chips`, `.chip_hook`, `.paste_hook`, `.drop_hook`,
+  `.word_scope`, `.undo`, `.max_length`, `.code`, `.enter`, `.escape`, `.placeholder`,
+  `.placeholder_focused`, `.embedded`, `.embedded_padding`, `.fill`, `.width`, `.height`,
+  `.role`, `.type_style`, `.label`, `.tag`, `.disabled`, `.read_only`, `.invalid`, `.focus`,
+  `.tab_index`, `.show(ctx, src)`, or `.element()` with `.on_change` and `.on_submit`.
+
+```zig
+// ui/app/diff_body.zig:408
+_ = try ymui.Editor.new(.none).value(&buffer)
+    .tag("diff_comment")
+    .placeholder("Add a comment…")
+    .lines(2)
+    .height(.grow)
+    .show(ctx, @src());
 ```
 
 ## Status marks
@@ -845,7 +895,6 @@ SettingsPage.new(&model, &selection, &query, &content).tag("prefs").show(ctx, @s
 |---|---|---|---|
 | `Label` | `Label.new`, `ui`, `small`, `mono`, `bold`, `h1`/`h2`/`h3`, `medium`, `muted`, `caption`, `styled` | ComponentsPage.zig:119 | 0 |
 | `Icon` | `Icon.new(icon)`, `Icon.file(file_icon)` | ComponentsPage.zig:182 | 7 |
-| `Input` | `Input.new(key).value(&buffer)` (`input.zig`) | ComponentsPage.zig:337 | 27 |
 | `ListItem` | `ListItem.new(name)`, `ListItem.menu(name, title, hint)` | ComponentsPage.zig:361 | 0 |
 | `List` | `List.new(name)`, `List.virtual(...)` | ComponentsPage.zig:359 | 0 |
 | `MeasuredList` | `MeasuredList.new(...)` | none | 0 |
@@ -875,12 +924,13 @@ These are gone. Use the kit component in the right column.
 | `settings_row.zig`, `card.zig`, `collapsible.zig`, `tabs.zig`, `empty_state.zig`, `popover.zig` (old files) | `SettingsRow`, `SectionHeader`, `PageColumn`, `Card`, `Collapsible`, `Tabs`, `EmptyState`, `Popover` |
 | `settings_controls.{stepper,text_button,select,select_placement}`, `FontSettings.draw_menu`, `WorkerProfiles.draw_menu`, `SettingsPages.text_stepper` | `NumberInput`, `Button`, `Select` |
 | `settings_window.{NavRow,search_box,look}` | `SettingsPage` |
+| `text_input.zig`, `input.zig`, `editor.zig` (old files) | `TextField`, `Editor` |
 
 ## Old widgets that stay for now
 
 These old files still draw with the begin/end API. Each gets one kit implementation later, and
 its callers move with it: `component.zig` (row, column, spacer, list_item, menu_item,
-divider), `tooltip.zig`, `layer.zig`, `text_input.zig`, `scroll.zig`,
+divider), `tooltip.zig`, `layer.zig`, `scroll.zig`,
 `scroll_area.zig`, `canvas.zig`, `badge.zig`, `menu.zig`,
-`image.zig`, `editor.zig`, `alert.zig`, `progress.zig`, `toggle.zig`, `list.zig`,
+`image.zig`, `alert.zig`, `progress.zig`, `toggle.zig`, `list.zig`,
 `measured_list.zig`, and the gallery-only files.

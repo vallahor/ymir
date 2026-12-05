@@ -1,21 +1,23 @@
-//! The text input, on one line or on many: a caret, a selection, keys, a paste as one edit, and
-//! the pointer (a press places the caret, a drag selects, Shift+press extends), and the IME
-//! (its composition shows at the caret, underlined, and goes in only when it commits). The text
-//! lives in a buffer that the caller owns, with a fixed capacity; the caret and the selection
-//! live in the retained store. The caret goes to the renderer in the frame's extras (a terminal
-//! moves its cursor there), so the text of the frame is the same in cells and in pixels.
+//! One-line text field on chained elements, plus the shared text-field editing engine used by
+//! `Editor`. Supports caret, selection (mouse drag, Shift+arrows, double-click word, triple-click
+//! line), clipboard, undo/redo, IME composition (underlined preedit and commit), placeholder,
+//! disabled, read-only, invalid border, Tab-only focus ring, password masking, clear button, and
+//! max length.
+
+const TextField = @This();
 
 const std = @import("std");
-const metrics = @import("metrics.zig");
-const command = @import("command.zig");
-const event_file = @import("event.zig");
-const id_file = @import("id.zig");
-const context = @import("context.zig");
-const element = @import("element.zig");
-const IconButton = @import("kit/icon_button.zig");
-const text_wrap = @import("text_wrap.zig");
-const text_edit = @import("text_edit.zig");
-const Input = @import("input.zig");
+const command = @import("../command.zig");
+const context = @import("../context.zig");
+const element_file = @import("../element.zig");
+const elements = @import("../elements.zig");
+const event_file = @import("../event.zig");
+const id_file = @import("../id.zig");
+const metrics = @import("../metrics.zig");
+const text_edit = @import("../text_edit.zig");
+const text_wrap = @import("../text_wrap.zig");
+const tooltip_file = @import("../tooltip.zig");
+const IconButton = @import("icon_button.zig");
 
 const Context = context.Context;
 const Error = context.Error;
@@ -27,6 +29,252 @@ const Direction = text_edit.Direction;
 pub const Undo = text_edit.Undo;
 
 const assert = std.debug.assert;
+
+/// The text; `show` and `element` require it. It lives for the frame that draws the field.
+target: ?*TextBuffer = null,
+look: FieldOptions = .{},
+
+pub fn new(key: Key) TextField {
+    return .{ .look = .{ .key = key } };
+}
+
+pub fn value(field: TextField, buffer: *TextBuffer) TextField {
+    var next = field;
+    next.target = buffer;
+    return next;
+}
+
+/// The name of the field for assistive technology.
+pub fn label(field: TextField, text: []const u8) TextField {
+    var next = field;
+    next.look.accessible_label = text;
+    return next;
+}
+
+pub fn tag(field: TextField, name: []const u8) TextField {
+    var next = field;
+    next.look.tag = name;
+    return next;
+}
+
+/// A faint text in an empty field.
+pub fn placeholder(field: TextField, text: []const u8) TextField {
+    var next = field;
+    next.look.placeholder = text;
+    return next;
+}
+
+/// Keep the placeholder while the field holds the focus.
+pub fn placeholder_focused(field: TextField, flag: bool) TextField {
+    var next = field;
+    next.look.placeholder_focused = flag;
+    return next;
+}
+
+pub fn role(field: TextField, text_role: metrics.TextRole) TextField {
+    var next = field;
+    next.look.role = text_role;
+    return next;
+}
+
+pub fn type_style(field: TextField, style: metrics.TypeStyle) TextField {
+    var next = field;
+    next.look.type_style = style;
+    return next;
+}
+
+pub fn enter(field: TextField, enter_key: EnterKey) TextField {
+    var next = field;
+    next.look.enter = enter_key;
+    return next;
+}
+
+pub fn escape(field: TextField, escape_key: EscapeKey) TextField {
+    var next = field;
+    next.look.escape = escape_key;
+    return next;
+}
+
+/// Null: the focus follows Tab and the pointer. True takes the focus, false gives it up.
+pub fn focus(field: TextField, wanted: ?bool) TextField {
+    var next = field;
+    next.look.focus = wanted;
+    return next;
+}
+
+pub fn width(field: TextField, sizing: element_file.Sizing) TextField {
+    var next = field;
+    next.look.width = sizing;
+    return next;
+}
+
+/// Null sizes the field from its visible line.
+pub fn height(field: TextField, sizing: ?element_file.Sizing) TextField {
+    var next = field;
+    next.look.height = sizing;
+    return next;
+}
+
+/// The parent draws the border.
+pub fn embedded(field: TextField, flag: bool) TextField {
+    var next = field;
+    next.look.embedded = flag;
+    return next;
+}
+
+pub fn embedded_padding(field: TextField, space: metrics.Space) TextField {
+    var next = field;
+    next.look.embedded_padding = space;
+    return next;
+}
+
+pub fn fill(field: TextField, color: ?command.ColorToken) TextField {
+    var next = field;
+    next.look.fill = color;
+    return next;
+}
+
+pub fn disabled(field: TextField, flag: bool) TextField {
+    var next = field;
+    next.look.disabled = flag;
+    return next;
+}
+
+/// Allow focus, movement, selection and copy, but not user edits.
+pub fn read_only(field: TextField, flag: bool) TextField {
+    var next = field;
+    next.look.read_only = flag;
+    return next;
+}
+
+/// Password presentation masks each code point with a dot.
+pub fn presentation(field: TextField, shown: Presentation) TextField {
+    var next = field;
+    next.look.presentation = shown;
+    return next;
+}
+
+/// Show Clear next to a nonempty, editable field.
+pub fn clear_button(field: TextField, flag: bool) TextField {
+    var next = field;
+    next.look.clear_button = flag;
+    return next;
+}
+
+/// The value is not valid: the field shows the invalid border.
+pub fn invalid(field: TextField, flag: bool) TextField {
+    var next = field;
+    next.look.invalid = flag;
+    return next;
+}
+
+/// Maximum number of Unicode code points allowed in the buffer. Null removes the cap.
+pub fn max_length(field: TextField, limit: ?u32) TextField {
+    var next = field;
+    next.look.max_length = limit;
+    return next;
+}
+
+pub fn tab_index(field: TextField, index: u16) TextField {
+    var next = field;
+    next.look.tab_index = index;
+    return next;
+}
+
+/// The undo steps of the text. A text set from outside (`TextBuffer.caret_to`) clears them.
+pub fn undo(field: TextField, steps: ?*Undo) TextField {
+    var next = field;
+    next.look.undo = steps;
+    return next;
+}
+
+/// Where the word keys step code words (an @mention).
+pub fn word_scope(field: TextField, scope: ?text_edit.WordScope) TextField {
+    var next = field;
+    next.look.word_scope = scope;
+    return next;
+}
+
+pub fn paste_hook(field: TextField, hook: ?PasteHook) TextField {
+    var next = field;
+    next.look.paste_hook = hook;
+    return next;
+}
+
+pub fn drop_hook(field: TextField, hook: ?DropHook) TextField {
+    var next = field;
+    next.look.drop_hook = hook;
+    return next;
+}
+
+/// Draw the one-line field in this frame. Tab reaches it and shows the focus ring.
+pub fn show(field: TextField, ctx: *Context, src: SourceLocation) Error!Result {
+    const buffer = field.target orelse unreachable;
+    var options = field.look;
+    options.multiline = false;
+    options.lines = 1;
+    if (options.presentation == .password_with_reveal or options.clear_button) {
+        return draw_accessory_field(ctx, src, buffer, options);
+    }
+    return draw_field(ctx, src, buffer, options, .{});
+}
+
+const Slot = struct {
+    buffer_ref: elements.ViewIndex,
+    undo_ref: ?elements.ViewIndex,
+    field: TextField,
+};
+
+/// The field as an element of a tree. The element's tag, label, role, type style, size,
+/// tab index, disabled flag, invalid flag and tooltip apply.
+pub fn element(field: TextField) elements.Element {
+    const buffer = field.target orelse unreachable;
+    const window = elements.active_window();
+    const ref = window.add_ref(buffer) orelse return .none;
+    const undo_ref = if (field.look.undo) |steps|
+        window.add_ref(steps) orelse return .none
+    else
+        null;
+    var stored = field;
+    stored.target = null;
+    stored.look.undo = null;
+    const index = window.alloc_slot(Slot, .{
+        .buffer_ref = ref,
+        .undo_ref = undo_ref,
+        .field = stored,
+    }) orelse return .none;
+    return elements.widget(.{ .lower = lower, .data = index });
+}
+
+fn lower(ctx: *Context, window: *elements.Window, id: Id, node: elements.Element) Error!void {
+    const meta = window.meta_of(node);
+    const slot = window.get_slot(Slot, window.widget_of(node).data).*;
+    var field = slot.field.value(window.ref_of(TextBuffer, slot.buffer_ref));
+    if (slot.undo_ref) |ref| field = field.undo(window.ref_of(Undo, ref));
+    const look = &field.look;
+    look.key = .{ .number = @backingInt(id) };
+    if (meta.tag.len > 0) look.tag = meta.tag;
+    look.accessible_label = if (meta.label.len > 0) meta.label else look.accessible_label orelse "";
+    if (meta.role_set) look.role = meta.role;
+    if (meta.type_style != .normal) look.type_style = meta.type_style;
+    if (meta.width != .fit) look.width = meta.width;
+    if (meta.height != .fit) look.height = meta.height;
+    look.disabled = look.disabled or meta.disabled;
+    if (meta.tab_index != 0) look.tab_index = meta.tab_index;
+    const result = try field.show(ctx, @src());
+    if (meta.tooltip_text.len > 0) {
+        try tooltip_file.Tooltip.new(result.id)
+            .text(meta.tooltip_text)
+            .with(meta.tooltip_options)
+            .show(ctx);
+    }
+    if (result.changed and meta.change != .none) {
+        try window.queue(meta.change, .{ .changed = true });
+    }
+    if (result.submitted and meta.submit != .none) {
+        try window.queue(meta.submit, .submitted);
+    }
+}
 
 /// The text of an input: the caller's bytes, a fixed capacity.
 pub const TextBuffer = struct {
@@ -52,10 +300,10 @@ pub const TextBuffer = struct {
         return buffer.bytes[0..buffer.len];
     }
 
-    pub fn set(buffer: *TextBuffer, value: []const u8) error{NoSpaceLeft}!void {
-        if (value.len > buffer.bytes.len) return error.NoSpaceLeft;
-        @memcpy(buffer.bytes[0..value.len], value);
-        buffer.len = @intCast(value.len);
+    pub fn set(buffer: *TextBuffer, src_bytes: []const u8) error{NoSpaceLeft}!void {
+        if (src_bytes.len > buffer.bytes.len) return error.NoSpaceLeft;
+        @memcpy(buffer.bytes[0..src_bytes.len], src_bytes);
+        buffer.len = @intCast(src_bytes.len);
         buffer.caret_to = buffer.len;
         buffer.typed_prefix = 0;
         buffer.version +%= 1;
@@ -63,8 +311,8 @@ pub const TextBuffer = struct {
 
     /// Replaces the bytes from `start` to `end` with `value`, cut at a codepoint boundary to
     /// the space that is left. Returns the bytes that went in.
-    pub fn replace(buffer: *TextBuffer, start: u32, end: u32, value: []const u8) u32 {
-        return buffer.replace_from(start, end, value, .external);
+    pub fn replace(buffer: *TextBuffer, start: u32, end: u32, src_bytes: []const u8) u32 {
+        return buffer.replace_from(start, end, src_bytes, .external);
     }
 
     const Origin = enum { typing, external };
@@ -73,17 +321,17 @@ pub const TextBuffer = struct {
         buffer: *TextBuffer,
         start: u32,
         end: u32,
-        value: []const u8,
+        src_bytes: []const u8,
         origin: Origin,
     ) u32 {
         assert(start <= end);
         assert(end <= buffer.len);
         const room = buffer.bytes.len - (buffer.len - (end - start));
-        const fit = fit_codepoints(value, room);
+        const fit = fit_codepoints(src_bytes, room);
         const tail_len = buffer.len - end;
         const new_end = start + fit;
         @memmove(buffer.bytes[new_end..][0..tail_len], buffer.bytes[end..][0..tail_len]);
-        @memcpy(buffer.bytes[start..][0..fit], value[0..fit]);
+        @memcpy(buffer.bytes[start..][0..fit], src_bytes[0..fit]);
         buffer.len = new_end + tail_len;
         if (start <= buffer.typed_prefix) {
             const tail = buffer.typed_prefix -| end;
@@ -143,7 +391,7 @@ const Rows = struct {
         return .{ .hard_end = line_end(text, 0) };
     }
 
-    fn projected(text: []const u8, options: InputOptions, caret: u32) Rows {
+    fn projected(text: []const u8, options: FieldOptions, caret: u32) Rows {
         var rows = Rows.init(text);
         rows.chips = options.chips;
         rows.chip_hook = options.chip_hook;
@@ -158,17 +406,17 @@ const Rows = struct {
         rows: *Rows,
         ctx: *const Context,
         text: []const u8,
-        role: metrics.TextRole,
-        width: ?f32,
+        text_role: metrics.TextRole,
+        max_w: ?f32,
     ) ?text_wrap.Piece {
         if (rows.finished) return null;
         const start = rows.start;
         rows.folded_after = false;
-        const end = if (width) |w|
+        const end = if (max_w) |w|
             soft_end(
                 ctx,
                 text,
-                role,
+                text_role,
                 start,
                 rows.hard_end,
                 w,
@@ -222,14 +470,14 @@ const FoldView = struct {
 /// suffix. ASCII before ASCII cannot join; it needs no renderer call.
 fn grapheme_after(
     ctx: *const Context,
-    role: metrics.TextRole,
+    text_role: metrics.TextRole,
     text: []const u8,
     at: u32,
     end: u32,
 ) u32 {
     assert(at < end);
     if (text[at] < 0x80 and (at + 1 == end or text[at + 1] < 0x80)) return at + 1;
-    return at + text_wrap.cut_start(ctx.measure.?, role, text[at..end], 1e-9);
+    return at + text_wrap.cut_start(ctx.measure.?, text_role, text[at..end], 1e-9);
 }
 
 /// Keep whitespace editable (unlike display-only wrapping). Break after the last fitting
@@ -305,10 +553,10 @@ fn earliest_chip(a_opt: ?text_edit.Range, b_opt: ?text_edit.Range) ?text_edit.Ra
 fn soft_end(
     ctx: *const Context,
     text: []const u8,
-    role: metrics.TextRole,
+    text_role: metrics.TextRole,
     start: u32,
     end: u32,
-    width: f32,
+    max_w: f32,
     chips: ?text_edit.Chips,
     hook: ?ChipHook,
     caret: u32,
@@ -323,17 +571,17 @@ fn soft_end(
     var at = start;
     var word = start;
     while (at < end) {
-        var next = grapheme_after(ctx, role, text, at, end);
+        var next = grapheme_after(ctx, text_role, text, at, end);
         if (line_has_chip) {
             if (cursor.peek(span_chips, hook, text, at, caret)) |chip| {
                 if (chip.start == at and chip.end <= end) next = chip.end;
             }
         }
         const used = if (line_has_chip and next > first_chip.?.start)
-            span_width(ctx, role, text, start, next, false, span_chips, hook, caret)
+            span_width(ctx, text_role, text, start, next, false, span_chips, hook, caret)
         else
-            ctx.text_size(role, text[start..next]).width;
-        if (used > width) {
+            ctx.text_size(text_role, text[start..next]).width;
+        if (used > max_w) {
             if (at == start) return next;
             // The spaces after the last glyph that fits stay on its line; the next line
             // starts at the next word (reference: src/ui/widgets.odin:107-109, next_line).
@@ -354,15 +602,15 @@ fn soft_end(
 pub fn desired_line_count(
     ctx: *const Context,
     text: []const u8,
-    role: metrics.TextRole,
-    wrap_width: f32,
+    text_role: metrics.TextRole,
+    wrap_w: f32,
     lines_max: u16,
 ) u16 {
     if (lines_max <= 1) return lines_max;
     var rows = Rows.init(text);
     var count: u16 = 1;
     while (count < lines_max) : (count += 1) {
-        _ = rows.next(ctx, text, role, wrap_width);
+        _ = rows.next(ctx, text, text_role, wrap_w);
         if (rows.finished) break;
     }
     return count;
@@ -374,7 +622,7 @@ const Located = struct {
     remaining: Rows,
 };
 
-fn locate(ctx: *Context, text: []const u8, edit: Edit, options: InputOptions) Located {
+fn locate(ctx: *Context, text: []const u8, edit: Edit, options: FieldOptions) Located {
     var rows = Rows.projected(text, options, edit.caret);
     var index: u32 = 0;
     while (rows.next(ctx, text, options.role, options.wrap_width)) |piece| : (index += 1) {
@@ -391,7 +639,7 @@ fn locate(ctx: *Context, text: []const u8, edit: Edit, options: InputOptions) Lo
 fn row_at(
     ctx: *Context,
     text: []const u8,
-    options: InputOptions,
+    options: FieldOptions,
     caret: u32,
     wanted: u32,
 ) text_wrap.Piece {
@@ -465,7 +713,7 @@ pub const Presentation = enum(u8) {
 
 pub const EscapeKey = enum(u8) { deselect, clear };
 
-pub const InputOptions = struct {
+pub const FieldOptions = struct {
     accessible_label: ?[]const u8 = null,
     key: Key = .none,
     tag: []const u8 = "",
@@ -488,9 +736,9 @@ pub const InputOptions = struct {
     lines: u16 = 1,
     /// Reserve leading for inline elements taller than the label.
     min_line_height: f32 = 0,
-    width: element.Sizing = .grow,
+    width: element_file.Sizing = .grow,
     /// Null sizes the field from its visible lines; a container can supply the height.
-    height: ?element.Sizing = null,
+    height: ?element_file.Sizing = null,
     embedded_padding: metrics.Space = .none,
     /// The parent draws the border.
     embedded: bool = false,
@@ -519,6 +767,7 @@ pub const InputOptions = struct {
     paste_hook: ?PasteHook = null,
     drop_hook: ?DropHook = null,
     /// Optional presentation for a multiline code field with no soft wrap or chips.
+    max_length: ?u32 = null,
     code: ?CodeLook = null,
 };
 
@@ -540,13 +789,13 @@ pub const CodeLook = struct {
     decorations: []const Decoration = &.{},
 };
 
-fn unfolded(options: InputOptions) InputOptions {
+fn unfolded(options: FieldOptions) FieldOptions {
     var visible = options;
     if (visible.code) |*code| code.folds = &.{};
     return visible;
 }
 
-fn has_folds(options: InputOptions) bool {
+fn has_folds(options: FieldOptions) bool {
     const code = options.code orelse return false;
     return code.folds.len > 0;
 }
@@ -590,7 +839,7 @@ pub const DropHook = struct {
     format: *const fn (*anyopaque, event_file.Drop.Source, []const u8, []const u8, u32) ?[]const u8,
 };
 
-pub const InputResult = struct {
+pub const Result = struct {
     /// Events before this index belonged to a different draft. Replacing the full selection
     /// or changing the leading byte starts a new prefixed draft, even within one input batch.
     prefix_since: u32 = 0,
@@ -600,18 +849,22 @@ pub const InputResult = struct {
     changed: bool = false,
     /// Enter on one line, or Enter with `enter = .submit`.
     submitted: bool = false,
-    /// The input holds the focus after this frame's events (a press may give it).
+    /// The field holds the focus after this frame's events (a press may give it).
     focused: bool = false,
     /// The caret after this frame's events.
     caret: u32 = 0,
 
     pub const Change = union(enum) { select_all, replace_selection: []const u8, clear };
 
-    /// Apply a field command before leaving the frame that drew this input. Do not keep a
+    /// Apply a field command before leaving the frame that drew this field. Do not keep a
     /// second selection in the menu. A replacement either fits in full or leaves the text alone.
-    pub fn apply(result: *InputResult, ctx: *Context, input: Input, change: Change) Error!void {
-        const buffer = input.target orelse unreachable; // `value` sets the target.
-        const options = input.look;
+    pub fn apply(
+        result: *Result,
+        ctx: *Context,
+        buffer: *TextBuffer,
+        options: FieldOptions,
+        change: Change,
+    ) Error!void {
         assert(result.focused);
         const edit = try ctx.state(Edit, result.id, 0, .{});
         assert(edit.anchor == result.anchor);
@@ -629,12 +882,15 @@ pub const InputResult = struct {
                 const end = if (change == .clear) buffer.len else to;
                 const bytes = if (change == .clear) "" else change.replace_selection;
                 if (buffer.bytes.len - (buffer.len - (end - start)) < bytes.len) return;
+                if (remaining_codepoints(buffer, start, end, options.max_length)) |cap| {
+                    if (codepoints(bytes) > cap) return;
+                }
                 const first: ?u8 = if (buffer.len > 0) buffer.bytes[0] else null;
                 const full_selection = start == 0 and end == buffer.len;
                 record(ctx, buffer, edit, options, .step, true);
                 edit.anchor = start;
                 edit.caret = end;
-                insert(buffer, edit, bytes);
+                _ = insert(buffer, edit, bytes, options.max_length);
                 const next: ?u8 = if (buffer.len > 0) buffer.bytes[0] else null;
                 if (first != next or full_selection) {
                     result.prefix_since = @intCast(ctx.frame_events().len);
@@ -647,21 +903,22 @@ pub const InputResult = struct {
     }
 };
 
-/// The drawing of `Input.show`: a text input over its buffer, or a text area.
-pub fn show(input: Input, ctx: *Context, src: SourceLocation) Error!InputResult {
-    const buffer = input.target orelse unreachable; // `value` sets the target.
-    const options = input.look;
-    if (input.grow != null or input.count != null) return textarea(ctx, src, buffer, input);
-    if (options.presentation == .password_with_reveal or options.clear_button) {
-        return draw_accessory_input(ctx, src, buffer, options);
-    }
-    return draw_input(ctx, src, buffer, options, .{});
-}
+pub const AutoGrow = struct {
+    min_lines: u16 = 1,
+    max_lines: u16,
+};
+
+pub const CharacterCount = union(enum) {
+    total,
+    /// A display limit, not an edit or paste limit. The count turns red above it.
+    limit: u32,
+};
 
 const Accessory = enum { reveal, clear };
-const InputFrame = struct {
+
+pub const FieldFrame = struct {
     grow: ?AutoGrow = null,
-    hit: ?element.Interaction = null,
+    hit: ?element_file.Interaction = null,
     revealed: bool = false,
     clear: bool = false,
 };
@@ -669,35 +926,37 @@ const InputFrame = struct {
 fn accessory_hit(
     ctx: *Context,
     action: Accessory,
-    options: InputOptions,
-) Error!element.Interaction {
+    options: FieldOptions,
+) Error!element_file.Interaction {
     const id = try ctx.make_id(@src(), .{ .number = @backingInt(action) });
-    return element.interact(ctx, @src(), id, .{
+    return element_file.interact(ctx, @src(), id, .{
         .tab_index = options.tab_index,
         .disabled = options.disabled,
     });
 }
 
-fn draw_accessory_input(
+fn draw_accessory_field(
     ctx: *Context,
     src: SourceLocation,
     buffer: *TextBuffer,
-    options: InputOptions,
-) Error!InputResult {
+    options: FieldOptions,
+) Error!Result {
     assert(!options.multiline);
-    const row = try element.box_begin(ctx, src, .{
-        .key = options.key,
-        .width = options.width,
-        .gap = .xs,
-        .align_y = .center,
-    });
-    defer element.box_end(ctx);
+    const row_id = try ctx.make_id(src, options.key);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var row = try tree.begin(ctx, elements.div()
+        .with_id(row_id)
+        .w(options.width)
+        .gap(.xs)
+        .items_center());
+    defer row.end(ctx);
     var field = options;
     field.key = .none;
     if (options.width != .fit) field.width = .grow;
     var hit = try input_hit(ctx, src, field);
     const reveal = options.presentation == .password_with_reveal;
-    const shown = try ctx.state(bool, row, 0, false);
+    const shown = try ctx.state(bool, row_id, 0, false);
     const reveal_hit = if (reveal) try accessory_hit(ctx, .reveal, options) else null;
     if (reveal_hit) |action| {
         if (action.fired()) shown.* = !shown.*;
@@ -710,17 +969,17 @@ fn draw_accessory_input(
     const cleared = if (clear_hit) |action| action.fired() else false;
     if (cleared) ctx.focus = hit.id;
     hit.focused = !options.disabled and ctx.focus == hit.id;
-    const result = try draw_input(ctx, src, buffer, field, .{
+    const result = try draw_field(ctx, src, buffer, field, .{
         .hit = hit,
         .revealed = shown.*,
         .clear = cleared,
     });
     if (reveal_hit) |action| {
-        const label = if (shown.*) "Hide password" else "Show password";
+        const text_label = if (shown.*) "Hide password" else "Show password";
         _ = try IconButton.button(ctx, @src(), if (shown.*) .eye_off else .eye, .{
             .tag = "input_reveal",
-            .accessible_label = label,
-            .tooltip_text = label,
+            .accessible_label = text_label,
+            .tooltip_text = text_label,
             .variant = .secondary,
             .size = .medium,
             .disabled = options.disabled,
@@ -743,73 +1002,67 @@ fn draw_accessory_input(
     return result;
 }
 
-pub const AutoGrow = struct {
-    min_lines: u16 = 1,
-    max_lines: u16,
-};
-
-pub const CharacterCount = union(enum) {
-    total,
-    /// A display limit, not an edit or paste limit. The count turns red above it.
-    limit: u32,
-};
-
-/// A multiline input that grows with its lines or counts its code points.
-fn textarea(
+/// Shared multiline text-area entry used by `Editor` when `auto_grow` or `counter` is set.
+pub fn draw_textarea(
     ctx: *Context,
     src: SourceLocation,
     buffer: *TextBuffer,
-    area: Input,
-) Error!InputResult {
-    var input = area.look;
+    options: FieldOptions,
+    grow: ?AutoGrow,
+    count: ?CharacterCount,
+) Error!Result {
+    var input = options;
     input.multiline = true;
-    if (area.grow) |grow| {
-        assert(grow.min_lines > 0);
-        assert(grow.min_lines <= grow.max_lines);
+    if (grow) |bounds| {
+        assert(bounds.min_lines > 0);
+        assert(bounds.min_lines <= bounds.max_lines);
         assert(input.height == null);
     }
-    const counter = area.count orelse
-        return draw_input(ctx, src, buffer, input, .{ .grow = area.grow });
-    _ = try element.box_begin(ctx, src, .{
-        .key = input.key,
-        .direction = .column,
-        .width = input.width,
-    });
-    defer element.box_end(ctx);
+    const counter = count orelse
+        return draw_field(ctx, src, buffer, input, .{ .grow = grow });
+    const wrap_id = try ctx.make_id(src, input.key);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var col = try tree.begin(ctx, elements.div()
+        .with_id(wrap_id)
+        .flex_col()
+        .w(input.width));
+    defer col.end(ctx);
     if (input.width != .fit) input.width = .grow;
-    const result = try draw_input(ctx, src, buffer, input, .{ .grow = area.grow });
-    try draw_counter(ctx, buffer.text(), counter, input.disabled);
+    const result = try draw_field(ctx, src, buffer, input, .{ .grow = grow });
+    try draw_counter(ctx, &col, buffer.text(), counter, input.disabled);
     return result;
 }
 
 fn draw_counter(
     ctx: *Context,
+    parent: *elements.Tree,
     bytes: []const u8,
     counter: CharacterCount,
-    disabled: bool,
+    is_disabled: bool,
 ) Error!void {
-    // Buffers are normally UTF-8. A byte count still gives a useful display for raw input.
     const count: u32 = @intCast(std.unicode.utf8CountCodepoints(bytes) catch bytes.len);
-    // Two u32 values use at most 10 digits each, plus the three separator bytes.
     var storage: [23]u8 = undefined;
-    const label = switch (counter) {
+    const text_label = switch (counter) {
         .total => std.mem.print(&storage, "{d}", .{count}) catch unreachable,
         .limit => |limit| std.mem.print(&storage, "{d} / {d}", .{ count, limit }) catch unreachable,
     };
     const over = counter == .limit and count > counter.limit;
-    _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .align_x = .end });
-    defer element.box_end(ctx);
-    _ = try element.label(ctx, @src(), label, .{
+    try parent.lower(ctx, elements.div()
+        .id("counter")
+        .w(.grow)
+        .justify_end()
+        .child(elements.label(text_label, .{
         .role = .small,
         .wrap = .none,
-        .color = if (over and !disabled) .danger else .muted,
-    });
+        .color = if (over and !is_disabled) .danger else .muted,
+    })));
 }
 
 fn fitted_lines(
     ctx: *Context,
     bytes: []const u8,
-    view: InputOptions,
+    view: FieldOptions,
     grow: AutoGrow,
     caret: u32,
 ) u16 {
@@ -822,7 +1075,11 @@ fn fitted_lines(
     return @max(count, grow.min_lines);
 }
 
-fn input_hit(ctx: *Context, src: SourceLocation, options: InputOptions) Error!element.Interaction {
+fn input_hit(
+    ctx: *Context,
+    src: SourceLocation,
+    options: FieldOptions,
+) Error!element_file.Interaction {
     const id = try ctx.make_id(src, options.key);
     if (options.focus) |wanted| {
         if (wanted) {
@@ -831,7 +1088,7 @@ fn input_hit(ctx: *Context, src: SourceLocation, options: InputOptions) Error!el
             ctx.focus = .none;
         }
     }
-    return element.interact(ctx, src, id, .{
+    return element_file.interact(ctx, src, id, .{
         .tab = .field,
         .tab_index = options.tab_index,
         .disabled = options.disabled,
@@ -839,13 +1096,14 @@ fn input_hit(ctx: *Context, src: SourceLocation, options: InputOptions) Error!el
     });
 }
 
-fn draw_input(
+/// Core chained-element field drawing and editing shared by `TextField` and `Editor`.
+pub fn draw_field(
     ctx: *Context,
     src: SourceLocation,
     buffer: *TextBuffer,
-    options: InputOptions,
-    frame: InputFrame,
-) Error!InputResult {
+    options: FieldOptions,
+    frame: FieldFrame,
+) Error!Result {
     assert(options.lines > 0);
     if (!options.multiline) assert(options.lines == 1);
     if (options.wrap_width != null) assert(options.multiline);
@@ -868,14 +1126,14 @@ fn draw_input(
     if (buffer.caret_to) |at| {
         edit.move(@min(at, buffer.len), false);
         buffer.caret_to = null;
-        if (options.undo) |undo| {
-            if (!buffer.undo_kept) undo.clear();
+        if (options.undo) |steps| {
+            if (!buffer.undo_kept) steps.clear();
         }
         buffer.undo_kept = false;
     }
     edit.caret = @min(edit.caret, buffer.len);
     edit.anchor = @min(edit.anchor, buffer.len);
-    var result: InputResult = .{};
+    var result: Result = .{};
     const label_type: metrics.LabelType = .{ .role = options.role, .style = options.type_style };
     const label_height = ctx.label_size(label_type, " ").height;
     const line_height = @max(options.min_line_height, label_height);
@@ -883,8 +1141,8 @@ fn draw_input(
     // A single-line field keeps its side inset in logical points. Its line height does not move.
     const padding_x = if (options.embedded or options.multiline) padding_y else .field_side_pad;
     const border: metrics.BorderKind = if (options.embedded) .none else .hairline;
-    const inset_x: f32 = @floatFromInt(element.box_padding(&ctx.metrics, padding_x, border));
-    const inset_y: f32 = @floatFromInt(element.box_padding(&ctx.metrics, padding_y, border));
+    const inset_x: f32 = @floatFromInt(element_file.box_padding(&ctx.metrics, padding_x, border));
+    const inset_y: f32 = @floatFromInt(element_file.box_padding(&ctx.metrics, padding_y, border));
     const caret_width: f32 = @floatFromInt(ctx.metrics.border(.thin));
     var gutter = gutter_width(ctx, options, buffer);
     var synced_version: ?u64 = null;
@@ -915,12 +1173,17 @@ fn draw_input(
     result.anchor = edit.anchor;
     result.focused = hit.focused;
     result.caret = edit.caret;
-    // A composition shows spliced in at the caret, and the text wraps again with it
-    // (reference: src/ui/text_area.odin:390-393). Its bytes stay in the buffer's free room
-    // for this drawing only: they leave before the input returns, and `buffer.len` stays.
+    // A composition shows spliced in at the caret, and the text wraps again with it.
+    // Its bytes stay in the buffer's free room for this drawing only: they leave before return.
     const composition_all, const composition_cursor = ctx.composition();
+    const max_pending_cp = remaining_codepoints(
+        buffer,
+        edit.caret,
+        edit.caret,
+        options.max_length,
+    );
     const pending = if (hit.focused and !options.read_only)
-        composition_fit(composition_all, buffer.bytes.len - buffer.len)
+        composition_fit(composition_all, buffer.bytes.len - buffer.len, max_pending_cp)
     else
         "";
     const pending_start = edit.caret;
@@ -941,7 +1204,6 @@ fn draw_input(
         buffer.version +%= 1;
     };
     const shown = buffer.bytes[0 .. buffer.len + pending.len];
-    // The view and the caret stand at the IME's cursor in the composition.
     const caret_kept = edit.caret;
     const anchor_kept = edit.anchor;
     if (pending.len > 0) {
@@ -952,7 +1214,6 @@ fn draw_input(
         edit.caret = caret_kept;
         edit.anchor = anchor_kept;
     }
-    // The view follows the caret.
     var view = if (result.changed) unfolded(options) else options;
     if (!masked) view.presentation = .plain;
     sync_visual_chips(view.chip_hook, shown, buffer.version, &synced_version);
@@ -967,9 +1228,7 @@ fn draw_input(
     const caret_line = if (visual) |v| v.index else line_index(shown, edit.caret);
     if (caret_line < edit.top_line) edit.top_line = caret_line;
     if (caret_line >= edit.top_line + lines) edit.top_line = caret_line + 1 - lines;
-    // A view that grew shows the lines above it again.
     const last_line = if (visual) |v| last: {
-        // Only count rows below the caret until the current viewport is full.
         var remaining = v.remaining;
         var last = v.index;
         while (edit.top_line > 0 and last + 1 < edit.top_line + lines) {
@@ -981,7 +1240,6 @@ fn draw_input(
     if (last_line + 1 < edit.top_line + lines) {
         edit.top_line = (last_line + 1) -| lines;
     }
-    // A fit field grows with its content. Scrolling against the old width would shrink it.
     edit.first = 0;
     if (options.multiline or options.width == .fit) {
         edit.scroll_x = 0;
@@ -1000,61 +1258,63 @@ fn draw_input(
         edit.first = start + first;
     } else {
         edit.scroll_x = 0;
-        // The first frame has no width yet: the next one places the view.
         if (buffer.len > 0 and !options.disabled) ctx.refresh(src);
     }
 
-    var resolved = element.resolve(ctx, .input, .xs, .{
+    // Focus ring shows on keyboard Tab only (`hit.ring`); mouse focus shows caret without ring.
+    const resolved = element_file.resolve(ctx, .input, .xs, .{
         .hover = hit.hovered,
-        .focus = hit.focused,
+        .focus = hit.ring,
         .disabled = options.disabled,
         .invalid = options.invalid,
     });
-    if (options.fill) |fill| resolved.look.fill = fill;
-    const height = line_height * @as(f32, @floatFromInt(lines)) + inset_y * 2;
-    const box: element.BoxOptions = .{
-        .tag = options.tag,
-        .semantic = .text_field,
-        .states = resolved.states,
-        .accessible_label = options.accessible_label orelse options.placeholder,
-        .direction = .column,
-        .padding_x = padding_x,
-        .padding_y = padding_y,
-        .width = options.width,
-        .height = options.height orelse .{ .fixed = height },
-        .align_y = if (lines == 1) .center else .start,
-        .clip_x = true,
-        .clip_y = true,
-    };
+    const fixed_height = line_height * @as(f32, @floatFromInt(lines)) + inset_y * 2;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var box_el = elements.div()
+        .flex_col()
+        .with_id(id)
+        .hit(hit)
+        .invalid(options.invalid)
+        .disabled(options.disabled)
+        .tag(options.tag)
+        .semantic(.text_field)
+        .accessible_label(options.accessible_label orelse options.placeholder)
+        .px(padding_x)
+        .py(padding_y)
+        .w(options.width)
+        .h(options.height orelse .{ .fixed = fixed_height })
+        .overflow_hidden();
+    if (lines == 1) box_el = box_el.justify_center();
     if (options.embedded) {
-        var embedded = box;
-        embedded.fill = options.fill orelse .none;
-        try element.box_open(ctx, id, embedded);
+        box_el = box_el.bg(options.fill orelse .none);
     } else {
-        try element.styled_open(ctx, id, resolved, box);
+        box_el = box_el.style(.input);
+        if (options.fill) |fill_token| box_el = box_el.bg(fill_token);
     }
-    const row: f32 = @floatFromInt(caret_line - edit.top_line);
+    var field_tree = try tree.begin(ctx, box_el);
+    const row_offset: f32 = @floatFromInt(caret_line - edit.top_line);
     const leading = (line_height - label_height) / 2;
     const ink_anchor: command.InkAnchor = if (ctx.options.form_ink_alignment and
         lines == 1 and options.code == null) .{ .input = id } else .none;
     var caret_owner = id;
-    var caret_inset: Point = .{ .x = inset_x, .y = inset_y + row * line_height + leading };
+    var caret_inset: Point = .{ .x = inset_x, .y = inset_y + row_offset * line_height + leading };
     if (buffer.len == 0 and options.placeholder.len > 0 and
         (!hit.focused or (options.placeholder_focused and ctx.composition()[0].len == 0)))
     {
-        const label_id = try element.label(ctx, src, options.placeholder, .{
+        const label_id = try field_tree.lower_id(ctx, elements.label(options.placeholder, .{
             .role = options.role,
             .type_style = options.type_style,
             .ink_anchor = ink_anchor,
             .color = .faint_text,
             .wrap = .none,
-        });
+        }));
         if (lines == 1) {
             caret_owner = label_id;
             caret_inset = .{ .x = 0, .y = 0 };
         }
     } else {
-        const caret_row = try draw_lines(ctx, src, shown, edit.*, .{
+        const caret_row = try draw_lines(ctx, &field_tree, src, shown, edit.*, .{
             .focused = hit.focused,
             .color = resolved.text(),
             .composition_start = pending_start,
@@ -1064,13 +1324,12 @@ fn draw_input(
             .gutter = gutter,
             .ink_anchor = ink_anchor,
         }, view, line_height);
-        // The resolved row follows its parent even when the height changes in this frame.
         if (lines == 1 and caret_row != .none) {
             caret_owner = caret_row;
             caret_inset = .{ .x = 0, .y = leading };
         }
     }
-    ctx.close();
+    field_tree.end(ctx);
 
     if (hit.focused) {
         const start = if (visual) |v| v.piece.start else line_start(shown, edit.caret);
@@ -1085,7 +1344,6 @@ fn draw_input(
             view.chip_hook,
             edit.caret,
         );
-        // The pixel viewport already moves the row and its caret.
         const scroll_x = if (caret_owner != id and ctx.metrics.unit == .pixel) 0 else edit.scroll_x;
         ctx.set_caret(caret_owner, .{ .role = options.role, .box = .{
             .x = caret_inset.x + gutter + prefix - scroll_x,
@@ -1113,28 +1371,28 @@ const Follow = struct {
 /// no offset. In pixels, draw the whole line to keep its glyph positions when it scrolls.
 fn follow_caret(
     ctx: *Context,
-    role: metrics.TextRole,
+    text_role: metrics.TextRole,
     line: []const u8,
     follow: Follow,
 ) struct { u32, f32 } {
     assert(follow.caret <= line.len);
-    const total = display_width(ctx, role, line, follow.masked);
+    const total = display_width(ctx, text_role, line, follow.masked);
     if (total + follow.caret_width <= follow.inner) return .{ 0, 0 };
-    const caret_x = display_width(ctx, role, line[0..follow.caret], follow.masked);
+    const caret_x = display_width(ctx, text_role, line[0..follow.caret], follow.masked);
     const lowest = @max(0, caret_x + follow.caret_width - follow.inner);
     const highest = @max(lowest, @min(caret_x, total + follow.caret_width - follow.inner));
     const wanted = std.math.clamp(follow.scroll_x, lowest, highest);
     if (ctx.metrics.unit == .pixel) return .{ 0, wanted };
     // The first codepoint edge at or after `wanted`, not past the caret: a grapheme is never cut
     // at the left edge. Each step passes at least one byte.
-    if (follow.masked) return mask_edge(ctx, role, line[0..follow.caret], wanted, .up);
+    if (follow.masked) return mask_edge(ctx, text_role, line[0..follow.caret], wanted, .up);
     var at: u32 = 0;
-    var width: f32 = 0;
-    while (at < follow.caret and width < wanted) {
+    var w: f32 = 0;
+    while (at < follow.caret and w < wanted) {
         at = next_boundary(line, at);
-        width = ctx.text_size(role, line[0..at]).width;
+        w = ctx.text_size(text_role, line[0..at]).width;
     }
-    return .{ at, width };
+    return .{ at, w };
 }
 
 // A dot per code point keeps the value hidden without changing the edit buffer.
@@ -1148,8 +1406,8 @@ const MASK_LABEL = label: {
     break :label bytes;
 };
 
-/// The start of the composition that fits in `room` bytes, cut at a codepoint edge.
-fn composition_fit(composition: []const u8, room: usize) []const u8 {
+/// The start of the composition that fits in `room` bytes and `max_cp` code points.
+fn composition_fit(composition: []const u8, room: usize, max_cp: ?u32) []const u8 {
     var len = @min(composition.len, room);
     // A codepoint has at most 3 continuation bytes to step back over.
     for (0..3) |_| {
@@ -1157,12 +1415,19 @@ fn composition_fit(composition: []const u8, room: usize) []const u8 {
         if (composition[len] & 0xc0 != 0x80) break;
         len -= 1;
     }
-    return composition[0..len];
+    const fitted = composition[0..len];
+    if (max_cp) |limit| return truncate_codepoints(fitted, limit);
+    return fitted;
 }
 
-fn display_width(ctx: *const Context, role: metrics.TextRole, bytes: []const u8, masked: bool) f32 {
-    if (!masked) return ctx.text_size(role, bytes).width;
-    return ctx.text_advance(role, MASK_GLYPH) * @as(f32, @floatFromInt(codepoints(bytes)));
+fn display_width(
+    ctx: *const Context,
+    text_role: metrics.TextRole,
+    bytes: []const u8,
+    masked: bool,
+) f32 {
+    if (!masked) return ctx.text_size(text_role, bytes).width;
+    return ctx.text_advance(text_role, MASK_GLYPH) * @as(f32, @floatFromInt(codepoints(bytes)));
 }
 
 /// Earliest chip starting at or after `from` from atomic `chips` and visual `hook.find`.
@@ -1184,7 +1449,7 @@ fn next_visual_chip(
 /// Visual width of `text[start..end]`, substituting `hook.width` for complete rendered chips.
 fn span_width(
     ctx: *const Context,
-    role: metrics.TextRole,
+    text_role: metrics.TextRole,
     text: []const u8,
     start: u32,
     end: u32,
@@ -1194,28 +1459,28 @@ fn span_width(
     caret: u32,
 ) f32 {
     if (start >= end) return 0;
-    const h = hook orelse return display_width(ctx, role, text[start..end], masked);
-    const width_fn = h.width orelse return display_width(ctx, role, text[start..end], masked);
-    if (masked) return display_width(ctx, role, text[start..end], true);
+    const h = hook orelse return display_width(ctx, text_role, text[start..end], masked);
+    const width_fn = h.width orelse return display_width(ctx, text_role, text[start..end], masked);
+    if (masked) return display_width(ctx, text_role, text[start..end], true);
     var chip = next_visual_chip(chips, hook, text, start, caret) orelse
-        return ctx.text_size(role, text[start..end]).width;
-    if (chip.start >= end) return ctx.text_size(role, text[start..end]).width;
+        return ctx.text_size(text_role, text[start..end]).width;
+    if (chip.start >= end) return ctx.text_size(text_role, text[start..end]).width;
     var total: f32 = 0;
     var at = start;
     for (0..(end - start) + 1) |_| {
         if (chip.start >= end) break;
-        if (chip.start > at) total += ctx.text_size(role, text[at..chip.start]).width;
+        if (chip.start > at) total += ctx.text_size(text_role, text[at..chip.start]).width;
         if (chip.end <= end) {
-            total += width_fn(h.context, ctx, role, text[chip.start..chip.end]);
+            total += width_fn(h.context, ctx, text_role, text[chip.start..chip.end]);
             at = chip.end;
         } else {
-            total += ctx.text_size(role, text[chip.start..end]).width;
+            total += ctx.text_size(text_role, text[chip.start..end]).width;
             at = end;
             break;
         }
         chip = next_visual_chip(chips, hook, text, chip.end, caret) orelse break;
     }
-    if (at < end) total += ctx.text_size(role, text[at..end]).width;
+    if (at < end) total += ctx.text_size(text_role, text[at..end]).width;
     return total;
 }
 
@@ -1223,12 +1488,12 @@ const MaskRound = enum { up, nearest };
 
 fn mask_edge(
     ctx: *Context,
-    role: metrics.TextRole,
+    text_role: metrics.TextRole,
     bytes: []const u8,
     x: f32,
     rounding: MaskRound,
 ) struct { u32, f32 } {
-    const unit = ctx.text_advance(role, MASK_GLYPH);
+    const unit = ctx.text_advance(text_role, MASK_GLYPH);
     if (unit <= 0) return .{ 0, 0 };
     const offset = @max(0, x) / unit;
     const rounded = if (rounding == .up) @ceil(offset) else @floor(offset + 0.5);
@@ -1242,25 +1507,23 @@ fn mask_edge(
 
 fn draw_mask(
     ctx: *Context,
-    src: SourceLocation,
+    parent: *elements.Tree,
     count: u32,
     part: usize,
-    label: element.LabelOptions,
+    look_base: element_file.LabelOptions,
 ) Error!void {
     assert(part < 3);
     for (0..@divCeil(count, MASK_POINTS_PER_LABEL)) |chunk| {
         const points = @min(count - chunk * MASK_POINTS_PER_LABEL, MASK_POINTS_PER_LABEL);
-        var look = label;
+        var look = look_base;
         look.key = .{ .number = (@as(u64, part) << 32) | chunk };
-        _ = try element.label(ctx, src, MASK_LABEL[0 .. points * MASK_GLYPH.len], look);
+        try parent.lower(ctx, elements.label(MASK_LABEL[0 .. points * MASK_GLYPH.len], look));
     }
 }
 
 const LinesLook = struct {
     focused: bool,
     color: command.ColorToken,
-    /// The IME's text that has not committed, spliced into the drawn text at the caret: it
-    /// shows underlined.
     composition_start: u32,
     composition_end: u32,
     caret_line: u32,
@@ -1269,40 +1532,40 @@ const LinesLook = struct {
     ink_anchor: command.InkAnchor,
 };
 
-const NUMBER_BYTES_MAX = 12; // A decimal u32 and two spaces.
+const NUMBER_BYTES_MAX = 12;
 
-fn gutter_width(ctx: *const Context, options: InputOptions, buffer: *const TextBuffer) f32 {
+fn gutter_width(ctx: *const Context, options: FieldOptions, buffer: *const TextBuffer) f32 {
     const code = options.code orelse return 0;
     if (!code.line_numbers) return 0;
+    const total = line_index(buffer.text(), buffer.len) + 1;
     var bytes: [NUMBER_BYTES_MAX]u8 = undefined;
-    const last = line_index(buffer.text(), buffer.len);
-    return ctx.text_size(options.role, line_number(&bytes, last)).width;
+    return ctx.text_size(options.role, line_number(&bytes, total - 1)).width;
 }
 
 fn line_number(bytes: *[NUMBER_BYTES_MAX]u8, line: u32) []const u8 {
     return std.mem.print(bytes, " {d} ", .{line + 1}) catch unreachable;
 }
 
-/// The lines in view; the selection on each line is a box with the text selection fill. A
-/// composition takes the place of the selection: it shows between the two parts of the
-/// caret's line.
 fn draw_lines(
     ctx: *Context,
+    field_tree: *elements.Tree,
     src: SourceLocation,
     text: []const u8,
     edit: Edit,
     look: LinesLook,
-    options: InputOptions,
+    options: FieldOptions,
     line_height: f32,
 ) Error!Id {
     const shifted = ctx.metrics.unit == .pixel and !options.multiline and edit.scroll_x > 0;
-    if (shifted) {
-        const viewport = try ctx.make_id(@src(), .none);
-        var clip = element.box_declaration(ctx, .{ .width = .grow, .clip_x = true });
-        clip.clip.child_offset.x = -edit.scroll_x;
-        try ctx.open(viewport, clip, .{});
-    }
-    defer if (shifted) ctx.close();
+    var lines_tree = if (shifted)
+        try field_tree.begin(ctx, elements.div()
+            .id("viewport")
+            .w(.grow)
+            .overflow_x_hidden()
+            .child_offset(-edit.scroll_x, 0))
+    else
+        field_tree.*;
+    defer if (shifted) lines_tree.end(ctx);
     const selection_start, const selection_end = edit.selection();
     assert(look.composition_start <= look.composition_end);
     const composing = look.focused and look.composition_end > look.composition_start;
@@ -1317,31 +1580,36 @@ fn draw_lines(
         const end = piece.end;
         if (line >= edit.top_line + options.lines) break;
         if (line >= edit.top_line) {
-            const row_id = try element.box_begin(ctx, src, .{
-                .key = .{ .number = line },
-                .align_y = if (options.min_line_height > 0) .center else .start,
-                .width = if (options.code != null) .grow else .fit,
-                .height = if (options.lines == 1 or options.wrap_width != null or
-                    options.code != null)
-                    .{ .fixed = line_height }
-                else
-                    .fit,
-                .fill = if (options.code) |code|
-                    if (code.current_line and line == look.caret_line) .line_active_bg else .none
-                else
-                    .none,
-            });
-            if (look.focused and line == look.caret_line) caret_row = row_id;
+            var row_el = elements.div()
+                .key(line)
+                .w(if (options.code != null) .grow else .fit)
+                .h(if (options.lines == 1 or options.wrap_width != null or options.code != null)
+                .{ .fixed = line_height }
+            else
+                .fit);
+            if (options.min_line_height > 0) row_el = row_el.items_center();
+            if (options.code) |code| {
+                if (code.current_line and line == look.caret_line) {
+                    row_el = row_el.bg(.line_active_bg);
+                }
+            }
+            var row_tree = try lines_tree.begin(ctx, row_el);
+            if (look.focused and line == look.caret_line) caret_row = row_tree.id;
             if (look.gutter > 0) {
                 const active = if (options.code) |code|
                     code.current_line and line == look.caret_line
                 else
                     false;
-                try draw_line_number(ctx, source_line, look.gutter, options.role, active);
+                try draw_line_number(
+                    ctx,
+                    &row_tree,
+                    source_line,
+                    look.gutter,
+                    options.role,
+                    active,
+                );
             }
-            // In cells, a one-line view starts on a whole codepoint.
             const from = if (edit.first > start and edit.first <= end) edit.first else start;
-            // With no selection or composition the line is one text.
             const middle_start, const middle_end = if (composing)
                 .{ look.composition_start, look.composition_end }
             else if (show_selection)
@@ -1357,7 +1625,7 @@ fn draw_lines(
             for (parts, 0..) |part, index| {
                 if (part.len == 0) continue;
                 if (!masked and index == 1 and caret_here) {
-                    _ = try element.label(ctx, src, part, .{
+                    try row_tree.lower(ctx, elements.label(part, .{
                         .key = .{ .number = index },
                         .role = options.role,
                         .type_style = options.type_style,
@@ -1365,23 +1633,22 @@ fn draw_lines(
                         .color = color,
                         .mods = .{ .underline = true },
                         .wrap = .none,
-                    });
+                    }));
                     continue;
                 }
                 const chosen = index == 1 and show_selection;
-                if (chosen) {
-                    _ = try element.box_begin(ctx, src, .{
-                        .key = .{ .text = "selection" },
-                        .align_y = if (options.min_line_height > 0) .center else .start,
-                        .fill = .text_selection,
-                    });
-                }
+                var part_tree = if (chosen) blk: {
+                    var sel = elements.div().id("selection").bg(.text_selection);
+                    if (options.min_line_height > 0) sel = sel.items_center();
+                    break :blk try row_tree.begin(ctx, sel);
+                } else row_tree;
+                defer if (chosen) part_tree.end(ctx);
                 if (masked) {
-                    try draw_mask(ctx, src, codepoints(part), index, .{
+                    try draw_mask(ctx, &part_tree, codepoints(part), index, .{
                         .role = options.role,
                         .type_style = options.type_style,
                         .ink_anchor = switch (look.ink_anchor) {
-                            .input => |id| .{ .input_mask = id },
+                            .input => |anchor_id| .{ .input_mask = anchor_id },
                             else => look.ink_anchor,
                         },
                         .color = color,
@@ -1390,12 +1657,13 @@ fn draw_lines(
                         .wrap = .none,
                     });
                 } else if (options.code != null and !look.changed and !composing) {
-                    try draw_code_part(ctx, part, starts[index], color, options);
+                    try draw_code_part(ctx, &part_tree, part, starts[index], color, options);
                 } else {
                     const chips = if (index == 1 and caret_here) null else options.chips;
                     const hook = if (index == 1 and caret_here) null else options.chip_hook;
                     try draw_part(
                         ctx,
+                        &part_tree,
                         src,
                         text,
                         starts[index],
@@ -1413,16 +1681,15 @@ fn draw_lines(
                         edit.caret,
                     );
                 }
-                if (chosen) element.box_end(ctx);
             }
             if (rows.folded_after) {
-                _ = try element.label(ctx, @src(), "  [folded]", .{
+                try row_tree.lower(ctx, elements.label("  [folded]", .{
                     .role = options.role,
                     .color = .muted,
                     .wrap = .none,
-                });
+                }));
             }
-            element.box_end(ctx);
+            row_tree.end(ctx);
         }
         if (options.code != null and !rows.finished) {
             source_line += 1;
@@ -1436,47 +1703,50 @@ fn draw_lines(
 
 fn draw_line_number(
     ctx: *Context,
+    row_tree: *elements.Tree,
     line: u32,
-    width: f32,
-    role: metrics.TextRole,
+    w: f32,
+    text_role: metrics.TextRole,
     active: bool,
 ) Error!void {
-    _ = try element.box_begin(ctx, @src(), .{ .width = .{ .fixed = width }, .align_x = .end });
-    defer element.box_end(ctx);
     var bytes: [NUMBER_BYTES_MAX]u8 = undefined;
-    _ = try element.label(ctx, @src(), line_number(&bytes, line), .{
-        .role = role,
+    try row_tree.lower(ctx, elements.div()
+        .id("gutter")
+        .w(.{ .fixed = w })
+        .justify_end()
+        .child(elements.label(line_number(&bytes, line), .{
+        .role = text_role,
         .color = if (active) .line_number_active else .line_number,
         .wrap = .none,
-    });
+    })));
 }
 
 fn draw_code_part(
     ctx: *Context,
+    part_tree: *elements.Tree,
     part: []const u8,
     start: u32,
     color: command.ColorToken,
-    options: InputOptions,
+    options: FieldOptions,
 ) Error!void {
     const code = options.code.?;
     const end = start + @as(u32, @intCast(part.len));
     var at = start;
     var index: usize = 0;
     var decoration_index: usize = 0;
-    // Each pass crosses one or more range edges, or the end of the part.
     const edges_max = 2 * (CodeLook.SPANS_MAX + CodeLook.DECORATIONS_MAX) + 3;
     for (0..edges_max) |_| {
         if (at == end) return;
         while (index < code.spans.len and code.spans[index].end <= at) : (index += 1) {}
         var next = end;
-        var role: command.CodeRole = .none;
+        var span_role: command.CodeRole = .none;
         if (index < code.spans.len and !options.disabled) {
             const span = code.spans[index];
             if (at < span.start) {
                 next = @min(next, span.start);
             } else {
                 next = @min(next, span.end);
-                role = span.role;
+                span_role = span.role;
             }
         }
         var tint = color;
@@ -1504,81 +1774,84 @@ fn draw_code_part(
             }
         }
         assert(next > at);
-        _ = try element.label(ctx, @src(), part[at - start .. next - start], .{
+        try part_tree.lower(ctx, elements.label(part[at - start .. next - start], .{
             .key = .{ .number = at },
             .role = options.role,
             .type_style = options.type_style,
             .color = if (marked) .accent else tint,
-            .code = if (marked or decorated) .none else role,
+            .code = if (marked or decorated) .none else span_role,
             .mods = .{ .underline = marked or decorated },
             .text_width = .advance,
             .wrap = .none,
-        });
+        }));
         at = next;
     }
     assert(at == end);
 }
 
-/// A part of a line at byte `start` of `text`: plain labels, and a chip (the raised fill, the
-/// accent color) for each chip in it. The chips do not cross a line or a selection edge.
 fn draw_part(
     ctx: *Context,
+    part_tree: *elements.Tree,
     src: SourceLocation,
     text: []const u8,
     start: u32,
     part: []const u8,
     index: usize,
-    label: element.LabelOptions,
+    look_base: element_file.LabelOptions,
     chips_or_null: ?text_edit.Chips,
     hook: ?ChipHook,
     caret: u32,
 ) Error!void {
     const end: u32 = start + @as(u32, @intCast(part.len));
     if (chips_or_null == null and (hook == null or hook.?.find == null)) {
-        return plain_part(ctx, src, part, index, label);
+        return plain_part(ctx, part_tree, part, index, look_base);
     }
     var chip = next_visual_chip(chips_or_null, hook, text, start, caret) orelse
-        return plain_part(ctx, src, part, index, label);
-    if (chip.start >= end) return plain_part(ctx, src, part, index, label);
+        return plain_part(ctx, part_tree, part, index, look_base);
+    if (chip.start >= end) return plain_part(ctx, part_tree, part, index, look_base);
     var at = start;
-    // Each pass draws one chip or the rest: at most a chip per byte, and the rest.
     for (0..part.len + 1) |_| {
         const chip_start = @max(chip.start, at);
         const chip_end = @min(chip.end, end);
         if (chip_start > at) {
-            try plain_part(ctx, src, text[at..chip_start], at, label);
+            try plain_part(ctx, part_tree, text[at..chip_start], at, look_base);
         }
         const token = text[chip_start..chip_end];
-        const id = try ctx.make_id(src, .{ .number = chip_start });
+        const chip_id = try ctx.make_id(src, .{ .number = chip_start });
         const drawn = if (hook) |take| drawn: {
             if (chip_start != chip.start or chip_end != chip.end) break :drawn false;
-            const kind: metrics.LabelType = .{ .role = label.role, .style = label.type_style };
-            break :drawn try take.draw(take.context, ctx, token, id, chip_start, kind);
+            const kind: metrics.LabelType = .{
+                .role = look_base.role,
+                .style = look_base.type_style,
+            };
+            break :drawn try take.draw(take.context, ctx, token, chip_id, chip_start, kind);
         } else false;
         if (!drawn) {
-            try element.box_open(ctx, id, .{ .tag = "chip", .fill = .raised });
-            var accent_label = label;
+            var accent_label = look_base;
             accent_label.color = .accent;
-            _ = try element.label(ctx, src, token, accent_label);
-            element.box_end(ctx);
+            try part_tree.lower(ctx, elements.div()
+                .with_id(chip_id)
+                .tag("chip")
+                .bg(.raised)
+                .child(elements.label(token, accent_label)));
         }
         at = chip_end;
         chip = next_visual_chip(chips_or_null, hook, text, chip.end, caret) orelse break;
         if (chip.start >= end) break;
     }
-    if (at < end) try plain_part(ctx, src, text[at..end], at, label);
+    if (at < end) try plain_part(ctx, part_tree, text[at..end], at, look_base);
 }
 
 fn plain_part(
     ctx: *Context,
-    src: SourceLocation,
+    part_tree: *elements.Tree,
     part: []const u8,
-    index: usize,
-    label: element.LabelOptions,
+    key_index: usize,
+    look_base: element_file.LabelOptions,
 ) Error!void {
-    var keyed = label;
-    keyed.key = .{ .number = index };
-    _ = try element.label(ctx, src, part, keyed);
+    var look = look_base;
+    look.key = .{ .number = key_index };
+    try part_tree.lower(ctx, elements.label(part, look));
 }
 
 /// The byte under `position`: its line from the top line, then the nearest codepoint edge.
@@ -1588,7 +1861,7 @@ fn byte_at(
     edit: *Edit,
     origin: Point,
     line_height: f32,
-    options: InputOptions,
+    options: FieldOptions,
     view_caret: u32,
     position: Point,
     extend: bool,
@@ -1612,16 +1885,16 @@ fn byte_at(
 fn nearest(
     ctx: *Context,
     text: []const u8,
-    options: InputOptions,
+    options: FieldOptions,
     piece: text_wrap.Piece,
     x: f32,
     caret: u32,
 ) u32 {
-    const role = options.role;
+    const text_role = options.role;
     const start = piece.start;
     const end = piece.end;
     if (options.presentation != .plain) {
-        const at, _ = mask_edge(ctx, role, text[start..end], x, .nearest);
+        const at, _ = mask_edge(ctx, text_role, text[start..end], x, .nearest);
         return start + at;
     }
     const custom_w = options.chip_hook != null and options.chip_hook.?.width != null;
@@ -1640,7 +1913,7 @@ fn nearest(
     var at = start;
     while (at < end) {
         var next = if (options.wrap_width != null)
-            grapheme_after(ctx, role, text, at, end)
+            grapheme_after(ctx, text_role, text, at, end)
         else
             next_boundary(text, at);
         if (line_has_chip) {
@@ -1649,21 +1922,31 @@ fn nearest(
             }
         }
         const left = if (line_has_chip and at > first_chip.?.start)
-            span_width(ctx, role, text, start, at, false, span_chips, options.chip_hook, caret)
+            span_width(ctx, text_role, text, start, at, false, span_chips, options.chip_hook, caret)
         else
-            ctx.text_size(role, text[start..at]).width;
+            ctx.text_size(text_role, text[start..at]).width;
         const right = if (line_has_chip and next > first_chip.?.start)
-            span_width(ctx, role, text, start, next, false, span_chips, options.chip_hook, caret)
+            span_width(
+                ctx,
+                text_role,
+                text,
+                start,
+                next,
+                false,
+                span_chips,
+                options.chip_hook,
+                caret,
+            )
         else
-            ctx.text_size(role, text[start..next]).width;
+            ctx.text_size(text_role, text[start..next]).width;
         if (x < (left + right) / 2) break;
         at = next;
     }
     return at;
 }
 
-/// A left press places the caret (Shift keeps the anchor) and takes the capture; a drag with
-/// the capture moves the caret.
+/// A left press places the caret (Shift keeps the anchor) and takes the capture; double-click
+/// selects a word; triple-click selects a line; a drag with the capture moves the caret.
 fn pointer(
     ctx: *Context,
     src: SourceLocation,
@@ -1672,7 +1955,7 @@ fn pointer(
     edit: *Edit,
     origin: Point,
     line_height: f32,
-    options: InputOptions,
+    options: FieldOptions,
 ) void {
     const view_caret = edit.caret;
     for (ctx.frame_events()) |*event| {
@@ -1694,6 +1977,9 @@ fn pointer(
                             mouse.position,
                             mouse.mods.shift,
                         );
+                        if (!mouse.mods.shift and mouse.clicks >= 2) {
+                            select_clicks(text, edit, options, mouse.clicks);
+                        }
                         ctx.capture_set(target.id);
                     },
                     .release => ctx.capture_release(target.id),
@@ -1720,19 +2006,82 @@ fn pointer(
     }
 }
 
-/// The keys and pastes of a focused input. While the IME composes, the keys with no text are
-/// its own (Enter, Backspace and the arrows edit the composition): the input drops them. The
-/// commit is a key with its text. A caret that lands in an atomic token goes to its edge.
+fn select_clicks(text: []const u8, edit: *Edit, options: FieldOptions, clicks: u8) void {
+    const len: u32 = @intCast(text.len);
+    if (len == 0) return;
+    if (options.presentation != .plain) {
+        edit.anchor = 0;
+        edit.caret = len;
+        edit.trailing = false;
+        return;
+    }
+    if (clicks >= 3) {
+        edit.anchor = if (options.multiline) line_start(text, edit.caret) else 0;
+        edit.caret = if (options.multiline) line_end(text, edit.caret) else len;
+        edit.trailing = false;
+        return;
+    }
+    var range = text_edit.word_range(text, edit.caret);
+    if (options.chips) |chips| {
+        var from: u32 = 0;
+        for (0..text.len + 1) |_| {
+            const chip = chips.next(text, from) orelse break;
+            if (chip.start >= range.end) break;
+            if (chip.end > range.start) {
+                range.start = @min(range.start, chip.start);
+                range.end = @max(range.end, chip.end);
+            }
+            if (chip.end <= from) break;
+            from = chip.end;
+        }
+    }
+    edit.anchor = range.start;
+    edit.caret = range.end;
+    edit.trailing = false;
+}
+
+fn remaining_codepoints(
+    buffer: *const TextBuffer,
+    start: u32,
+    end: u32,
+    limit: ?u32,
+) ?u32 {
+    const cap = limit orelse return null;
+    const kept = codepoints(buffer.bytes[0..start]) + codepoints(buffer.bytes[end..buffer.len]);
+    return cap -| kept;
+}
+
+fn truncate_codepoints(bytes: []const u8, max_cp: u32) []const u8 {
+    var at: u32 = 0;
+    var count: u32 = 0;
+    while (at < bytes.len and count < max_cp) {
+        at = next_boundary(bytes, at);
+        count += 1;
+    }
+    return bytes[0..at];
+}
+
+fn limit_insert(
+    buffer: *const TextBuffer,
+    start: u32,
+    end: u32,
+    text: []const u8,
+    max_len: ?u32,
+) []const u8 {
+    const cap = remaining_codepoints(buffer, start, end, max_len) orelse return text;
+    return truncate_codepoints(text, cap);
+}
+
 fn keys(
     ctx: *Context,
     src: SourceLocation,
     buffer: *TextBuffer,
     edit: *Edit,
-    options: InputOptions,
+    options: FieldOptions,
     focused: bool,
     synced_version: *?u64,
-) InputResult {
-    var result: InputResult = .{};
+) Result {
+    var result: Result = .{};
     var composing = ctx.composing_at_begin;
     const caret_before = edit.caret;
     const len_before = buffer.len;
@@ -1778,16 +2127,19 @@ fn keys(
                         start, end = edit.selection();
                     },
                 }
-                const value = hook.format(
+                const val = hook.format(
                     hook.context,
                     drop.source,
                     ctx.event_text(drop.path),
                     buffer.text(),
                     start,
                 ) orelse continue;
-                if (value.len > buffer.bytes.len - buffer.len + end - start) continue;
+                if (val.len > buffer.bytes.len - buffer.len + end - start) continue;
+                if (remaining_codepoints(buffer, start, end, options.max_length)) |cap| {
+                    if (codepoints(val) > cap) continue;
+                }
                 record(ctx, buffer, edit, options, .step, true);
-                const added = buffer.replace(start, end, value);
+                const added = buffer.replace(start, end, val);
                 edit.move(start + added, false);
                 result.changed = true;
                 ctx.handle(event, src);
@@ -1803,13 +2155,17 @@ fn keys(
                     raw,
                 ) else null;
                 const pasted = hooked orelse raw;
-                record(ctx, buffer, edit, options, .step, true);
-                if (options.multiline) {
-                    insert(buffer, edit, pasted);
-                } else {
-                    insert_one_line(buffer, edit, pasted);
+                const start, const end = edit.selection();
+                const allowed = limit_insert(buffer, start, end, pasted, options.max_length);
+                if (allowed.len > 0 or start != end) {
+                    record(ctx, buffer, edit, options, .step, true);
+                    if (options.multiline) {
+                        _ = insert(buffer, edit, pasted, options.max_length);
+                    } else {
+                        _ = insert_one_line(buffer, edit, pasted, options.max_length);
+                    }
+                    result.changed = true;
                 }
-                result.changed = true;
                 ctx.handle(event, src);
             },
             .key => |key| {
@@ -1849,24 +2205,23 @@ fn keys(
     return result;
 }
 
-/// Before an edit: an undo step, unless the edit continues the last one.
 fn record(
     ctx: *const Context,
     buffer: *const TextBuffer,
     edit: *const Edit,
-    options: InputOptions,
+    options: FieldOptions,
     kind: Undo.Kind,
     force: bool,
 ) void {
-    const undo = options.undo orelse return;
-    undo.record(buffer.snapshot(edit.caret, edit.anchor), kind, force, ctx.now_ms);
+    const steps = options.undo orelse return;
+    steps.record(buffer.snapshot(edit.caret, edit.anchor), kind, force, ctx.now_ms);
 }
 
-fn moved(options: InputOptions) void {
-    if (options.undo) |undo| undo.moved();
+fn moved(options: FieldOptions) void {
+    if (options.undo) |steps| steps.moved();
 }
 
-fn clear_text(ctx: *Context, buffer: *TextBuffer, edit: *Edit, options: InputOptions) bool {
+fn clear_text(ctx: *Context, buffer: *TextBuffer, edit: *Edit, options: FieldOptions) bool {
     if (options.disabled or options.read_only or buffer.len == 0) return false;
     record(ctx, buffer, edit, options, .step, true);
     _ = buffer.replace(0, buffer.len, "");
@@ -1874,32 +2229,36 @@ fn clear_text(ctx: *Context, buffer: *TextBuffer, edit: *Edit, options: InputOpt
     return true;
 }
 
-fn insert(buffer: *TextBuffer, edit: *Edit, text: []const u8) void {
+fn insert(buffer: *TextBuffer, edit: *Edit, text: []const u8, max_len: ?u32) bool {
     const start, const end = edit.selection();
-    const added = buffer.replace(start, end, text);
+    const limited = limit_insert(buffer, start, end, text, max_len);
+    if (limited.len == 0 and start == end) return false;
+    const added = buffer.replace(start, end, limited);
     edit.move(start + added, false);
+    return true;
 }
 
-/// Typed text replaces the selection; an edit of a selection is an undo step of its own.
 fn type_text(
     ctx: *const Context,
     buffer: *TextBuffer,
     edit: *Edit,
-    options: InputOptions,
+    options: FieldOptions,
     text: []const u8,
-) void {
-    record(ctx, buffer, edit, options, .insert, edit.selected());
+) bool {
     const start, const end = edit.selection();
-    const added = buffer.replace_from(start, end, text, .typing);
+    const limited = limit_insert(buffer, start, end, text, options.max_length);
+    if (limited.len == 0 and start == end) return false;
+    record(ctx, buffer, edit, options, .insert, edit.selected());
+    const added = buffer.replace_from(start, end, limited, .typing);
     edit.move(start + added, false);
+    return true;
 }
 
-/// Deletes the selection, else the bytes between the caret and `to`. False: nothing to delete.
 fn delete_to(
-    ctx: *const Context,
+    ctx: *Context,
     buffer: *TextBuffer,
     edit: *Edit,
-    options: InputOptions,
+    options: FieldOptions,
     to: u32,
 ) bool {
     assert(to <= buffer.len);
@@ -1916,24 +2275,34 @@ fn delete_to(
     return true;
 }
 
-/// A paste on one line: each new line becomes a space, in one edit.
-fn insert_one_line(buffer: *TextBuffer, edit: *Edit, text: []const u8) void {
+/// A paste on one line: each new line becomes a space, in one edit, respecting `max_len`.
+fn insert_one_line(buffer: *TextBuffer, edit: *Edit, text: []const u8, max_len: ?u32) bool {
     const start, const end = edit.selection();
+    var cap = remaining_codepoints(buffer, start, end, max_len);
+    if (cap != null and cap.? == 0 and start == end) return false;
     var at = start;
     var rest = text;
     var first = true;
-    // One part per line of the paste, bounded by its bytes.
     for (0..text.len + 1) |_| {
         const cut = std.mem.findScalar(u8, rest, '\n');
-        const part = std.mem.trimEnd(u8, rest[0 .. cut orelse rest.len], "\r");
+        var part = std.mem.trimEnd(u8, rest[0 .. cut orelse rest.len], "\r");
+        if (cap) |left| {
+            part = truncate_codepoints(part, left);
+            cap = left -| codepoints(part);
+        }
         const removed = if (first) end - start else 0;
         first = false;
         at += buffer.replace(at, at + removed, part);
         const next = cut orelse break;
+        if (cap) |left| {
+            if (left == 0) break;
+            cap = left - 1;
+        }
         at += buffer.replace(at, at, " ");
         rest = rest[next + 1 ..];
     }
     edit.move(at, false);
+    return true;
 }
 
 /// How far a move or a delete goes.
@@ -2049,8 +2418,8 @@ fn key_edit(
     buffer: *TextBuffer,
     edit: *Edit,
     key: event_file.Key,
-    options: InputOptions,
-    result: *InputResult,
+    options: FieldOptions,
+    result: *Result,
 ) bool {
     const text = buffer.text();
     const mods = key.mods;
@@ -2063,8 +2432,7 @@ fn key_edit(
         const new_line_mods: event_file.Modifiers = .{ .shift = mods.shift, .alt = mods.alt };
         if (!mods.eql(new_line_mods)) return false;
         if (options.read_only) return true;
-        type_text(ctx, buffer, edit, options, "\n");
-        result.changed = true;
+        if (type_text(ctx, buffer, edit, options, "\n")) result.changed = true;
         return true;
     }
     if (command_of(key)) |key_command| {
@@ -2077,8 +2445,7 @@ fn key_edit(
             const typed = ctx.event_text(key.text);
             if (typed.len == 0) return false;
             if (options.read_only) return true;
-            type_text(ctx, buffer, edit, options, typed);
-            result.changed = true;
+            if (type_text(ctx, buffer, edit, options, typed)) result.changed = true;
         },
         .enter => {
             if (!multiline) {
@@ -2087,8 +2454,7 @@ fn key_edit(
             }
             if (extend) return false;
             if (options.read_only) return true;
-            type_text(ctx, buffer, edit, options, "\n");
-            result.changed = true;
+            if (type_text(ctx, buffer, edit, options, "\n")) result.changed = true;
         },
         .up, .down => {
             if (!multiline) return false;
@@ -2166,7 +2532,7 @@ fn key_edit(
 
 /// The code word edge in the input's word scope, for a word or line step; null outside it.
 fn scoped_target(
-    options: InputOptions,
+    options: FieldOptions,
     text: []const u8,
     caret: u32,
     unit: Unit,
@@ -2183,8 +2549,8 @@ fn run_command(
     edit: *Edit,
     edit_command: Command,
     extend: bool,
-    options: InputOptions,
-    result: *InputResult,
+    options: FieldOptions,
+    result: *Result,
 ) bool {
     if (options.read_only) switch (edit_command) {
         .delete_back, .delete_forward, .kill_line, .cut, .undo, .redo => return true,
@@ -2283,16 +2649,16 @@ fn run_command(
             ctx.copy(text[start..end]) catch return false;
             if (edit_command == .cut) {
                 record(ctx, buffer, edit, options, .step, true);
-                insert(buffer, edit, "");
+                _ = insert(buffer, edit, "", options.max_length);
                 result.changed = true;
             }
         },
         .undo, .redo => {
-            const undo = options.undo orelse return false;
+            const steps = options.undo orelse return false;
             const current = buffer.snapshot(edit.caret, edit.anchor);
             const step = (switch (edit_command) {
-                .undo => undo.undo_step(current),
-                .redo => undo.redo_step(current),
+                .undo => steps.undo_step(current),
+                .redo => steps.redo_step(current),
                 else => unreachable,
             }) orelse return true;
             _ = buffer.replace(0, buffer.len, step.text);

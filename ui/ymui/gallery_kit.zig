@@ -3,7 +3,7 @@
 //! here; each component adds a section to its page with tags that tests reach.
 
 const std = @import("std");
-const Input = @import("input.zig");
+
 const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
@@ -15,7 +15,8 @@ const SettingsRow = @import("kit/settings_row.zig");
 const Checkbox = @import("checkbox.zig");
 const RadioGroup = @import("radio.zig");
 const Select = @import("kit/select.zig");
-const text_input = @import("text_input.zig");
+const TextField = @import("kit/text_field.zig");
+const Editor = @import("kit/editor.zig");
 const metrics = @import("metrics.zig");
 const Button = @import("kit/button.zig");
 const IconButton = @import("kit/icon_button.zig");
@@ -279,7 +280,7 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
 /// Fields, settings rows and section headers.
 fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
     const Field = @import("field.zig");
-    const input = @import("text_input.zig");
+
     const pixel = ctx.metrics.unit == .pixel;
     const scale = ctx.metrics.line / 20;
     const line = ctx.metrics.control_height(.medium);
@@ -323,8 +324,11 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
         std.debug.assert(kit.forms_name_len <= kit.forms_name.len);
-        var buffer: input.TextBuffer = .{ .bytes = &kit.forms_name, .len = kit.forms_name_len };
-        _ = try Input.new(.none).value(&buffer)
+        var buffer: TextField.TextBuffer = .{
+            .bytes = &kit.forms_name,
+            .len = kit.forms_name_len,
+        };
+        _ = try TextField.new(.none).value(&buffer)
             .tag("forms_name")
             .label("Display name")
             .placeholder("Your name")
@@ -355,8 +359,11 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
         .required(true).begin(ctx, @src());
     defer Field.end(ctx);
     std.debug.assert(kit.forms_email_len <= kit.forms_email.len);
-    var buffer: input.TextBuffer = .{ .bytes = &kit.forms_email, .len = kit.forms_email_len };
-    const result = try Input.new(.none).value(&buffer)
+    var buffer: TextField.TextBuffer = .{
+        .bytes = &kit.forms_email,
+        .len = kit.forms_email_len,
+    };
+    const result = try TextField.new(.none).value(&buffer)
         .tag("forms_email")
         .label("Email")
         .placeholder("name@example.com")
@@ -371,11 +378,11 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
 fn forms_password_field(kit: *GalleryKit, ctx: *Context) Error!void {
     _ = try element.label(ctx, @src(), "Password", .{});
     const pixel = ctx.metrics.unit == .pixel;
-    var buffer: text_input.TextBuffer = .{
+    var buffer: TextField.TextBuffer = .{
         .bytes = &kit.forms_password,
         .len = kit.forms_password_len,
     };
-    _ = try Input.new(.none).value(&buffer)
+    _ = try TextField.new(.none).value(&buffer)
         .tag("forms_password")
         .label("Password")
         .placeholder("Enter a password")
@@ -393,8 +400,8 @@ fn forms_textarea(kit: *GalleryKit, ctx: *Context) Error!void {
     const width: f32 = if (ctx.metrics.unit == .pixel) 320 * ctx.metrics.line / 20 else 32;
     const inset: f32 = @floatFromInt(element.box_padding(&ctx.metrics, .text_pad, .hairline));
     const caret: f32 = @floatFromInt(ctx.metrics.border(.thin));
-    var notes: text_input.TextBuffer = .{ .bytes = &kit.forms_notes, .len = kit.forms_notes_len };
-    _ = try Input.new(.none).value(&notes).tag("forms_notes").label("Notes")
+    var notes: Editor.TextBuffer = .{ .bytes = &kit.forms_notes, .len = kit.forms_notes_len };
+    _ = try Editor.new(.none).value(&notes).tag("forms_notes").label("Notes")
         .placeholder("Add a note").width(.{ .fixed = width }).wrap_width(width - 2 * inset - caret)
         .auto_grow(.{ .min_lines = 2, .max_lines = 4 }).counter(.{ .limit = 160 })
         .show(ctx, @src());
@@ -487,7 +494,7 @@ fn choices(kit: *GalleryKit, ctx: *Context) Error!void {
     _ = try component.row_begin(ctx, @src(), .{ .gap = .lg, .align_y = .center });
     _ = try Select.new(&kit.theme, &THEMES).tag("select_theme").accessible_label("Theme")
         .show(ctx, @src());
-    var filter: text_input.TextBuffer = .{
+    var filter: TextField.TextBuffer = .{
         .bytes = &kit.fruit_filter_bytes,
         .len = kit.fruit_filter_len,
     };
@@ -516,7 +523,7 @@ fn plant_choices(indices: []const u32) Select.ChoiceSet {
 
 fn choice_example(kit: *GalleryKit, ctx: *Context) Error!void {
     _ = try element.label(ctx, @src(), "Choose several plants", .{ .role = .bold });
-    var query: text_input.TextBuffer = .{
+    var query: TextField.TextBuffer = .{
         .bytes = &kit.choice_query_bytes,
         .len = kit.choice_query_len,
     };
@@ -564,7 +571,7 @@ fn select_example(kit: *GalleryKit, ctx: *Context) Error!void {
     _ = try element.label(ctx, @src(), "Choose one theme", .{ .role = .bold });
     _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
     defer component.row_end(ctx);
-    var query: text_input.TextBuffer = .{
+    var query: TextField.TextBuffer = .{
         .bytes = &kit.choice_theme_query,
         .len = kit.choice_theme_query_len,
     };
@@ -1529,10 +1536,10 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
         .{ .label = "Project", .value = "ymui" },
         .{ .label = "Build", .value = "wave 4b", .copy = .{ .tag = "content_copy" } },
     }, .{});
-    var query: text_input.TextBuffer = .init(&kit.content_search);
+    var query: TextField.TextBuffer = .init(&kit.content_search);
     query.len = kit.content_query_len;
     _ = try InputGroup.new(.none).value(&query).search()
-        .input(Input.new(.none).tag("content_search").placeholder("Search content"))
+        .input(TextField.new(.none).tag("content_search").placeholder("Search content"))
         .clear_tag("content_clear").show(ctx, @src());
     kit.content_query_len = query.len;
     try kit.content_form(ctx);
@@ -1572,14 +1579,14 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
 
 fn content_form(kit: *GalleryKit, ctx: *Context) Error!void {
     const Form = @import("form.zig");
-    var name: text_input.TextBuffer = .init(&kit.content_entry);
+    var name: TextField.TextBuffer = .init(&kit.content_entry);
     name.len = kit.content_name_len;
     var form = try Form.new(.none).label_width(7 * ctx.metrics.line).begin(ctx, @src());
     const invalid = name.len == 0;
     const row = try form.field_begin(ctx, @src(), @import("field.zig").new(.none)
         .label("Path").required(true).error_text(if (invalid) "Enter a path" else ""));
     const result = try InputGroup.new(.none).value(&name).prefix(.{ .text = "/" })
-        .input(Input.new(.none).tag("content_path").invalid(row.invalid)).show(ctx, @src());
+        .input(TextField.new(.none).tag("content_path").invalid(row.invalid)).show(ctx, @src());
     kit.content_name_len = name.len;
     form.field_end(ctx, @src(), .{ .id = result.input.id, .submitted = result.input.submitted });
     if (try form.end(ctx, @src(), .{ .tag = "content_submit" })) {
@@ -1627,13 +1634,13 @@ fn content_labels(ctx: *Context) Error!void {
 
 fn content_addons(kit: *GalleryKit, ctx: *Context) Error!void {
     _ = try element.label(ctx, @src(), "Input add-ons", .{});
-    var value: text_input.TextBuffer = .{
+    var value: TextField.TextBuffer = .{
         .bytes = &kit.content_addon_value,
         .len = kit.content_addon_length,
     };
     const pixel = ctx.metrics.unit == .pixel;
     const result = try InputGroup.new(.none).value(&value).tag("content_addons").width(.fit)
-        .input(Input.new(.none).tag("content_addon_value").label("Example ID").placeholder("ID")
+        .input(TextField.new(.none).tag("content_addon_value").label("Example ID").placeholder("ID")
             .width(.fit)
             .height(if (pixel) .{ .fixed = ctx.metrics.control_height(.medium) } else null)
             .clear_button(true))
@@ -2424,7 +2431,7 @@ fn panels_dock_content(
 }
 
 fn panels_settings(kit: *GalleryKit, ctx: *Context) Error!void {
-    var query: text_input.TextBuffer = .{
+    var query: TextField.TextBuffer = .{
         .bytes = &kit.panels_query_bytes,
         .len = kit.panels_query_len,
     };

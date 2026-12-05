@@ -4,7 +4,7 @@
 //! A window with its own catalog draws the same parts: `rail_begin`, `search_begin`,
 //! `list_begin`, `rail_heading`, `rail_row`, `hit_row` and `body_begin`.
 const std = @import("std");
-const Input = @import("../input.zig");
+const TextField = @import("text_field.zig");
 const command = @import("../command.zig");
 const context = @import("../context.zig");
 const element = @import("../element.zig");
@@ -17,7 +17,7 @@ const Card = @import("card.zig");
 const PageColumn = @import("page_column.zig");
 const SectionHeader = @import("section_header.zig");
 const SettingsRow = @import("settings_row.zig");
-const TextBuffer = @import("../text_input.zig").TextBuffer;
+const TextBuffer = TextField.TextBuffer;
 const SettingsPage = @This();
 const Space = @import("../metrics.zig").Space;
 const Context = context.Context;
@@ -227,7 +227,7 @@ fn rail(
     var bytes: TagBuffer = undefined;
     const row_height = ctx.metrics.control_height(.medium);
     const box = try search_begin(ctx, .{});
-    const typed = try search_input(ctx, Input.new(.none).value(query)
+    const typed = try search_input(ctx, TextField.new(.none).value(query)
         .tag(part_tag(&bytes, options.tag, "search", null))
         .disabled(options.disabled).tab_index(options.tab_index)).show(ctx, @src());
     try search_end(ctx, box, .{});
@@ -532,7 +532,7 @@ pub fn search_begin(ctx: *Context, options: SearchOptions) Error!elements.Tree {
 
 /// The input's look in the search field: no frame of its own, the placeholder "Search
 /// settings", which stays while it has the focus at the pixel frame.
-pub fn search_input(ctx: *Context, input: Input) Input {
+pub fn search_input(ctx: *Context, input: TextField) TextField {
     const pixels = ctx.metrics.unit == .pixel;
     const padding: f32 = @floatFromInt(ctx.metrics.space(.toolbar_pad));
     const line = ctx.label_size(.{ .role = .ui }, " ").height;

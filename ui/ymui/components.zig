@@ -19,7 +19,6 @@ const metrics = @import("metrics.zig");
 const progress = @import("progress.zig");
 const style_file = @import("style.zig");
 const styled_label = @import("styled_label.zig");
-const text_input = @import("text_input.zig");
 const tooltip_file = @import("tooltip.zig");
 
 const assert = std.debug.assert;
@@ -31,9 +30,11 @@ pub const Badge = @import("kit/badge.zig");
 pub const Button = @import("kit/button.zig");
 pub const Clipboard = @import("kit/clipboard.zig");
 pub const DiffStat = @import("kit/diff_stat.zig");
+pub const Editor = @import("kit/editor.zig");
 pub const IconButton = @import("kit/icon_button.zig");
 pub const Spinner = @import("kit/spinner.zig");
 pub const Tag = @import("kit/tag.zig");
+pub const TextField = @import("kit/text_field.zig");
 pub const Toggle = @import("kit/toggle.zig");
 pub const ListRow = @import("kit/list_row.zig");
 pub const Markdown = @import("kit/markdown.zig");
@@ -262,8 +263,6 @@ pub const ShimmerLabel = @import("kit/shimmer_label.zig");
 pub const Dialog = @import("kit/dialog.zig").Dialog;
 pub const DialogHeader = @import("kit/dialog_header.zig");
 pub const EditMenu = @import("kit/edit_menu.zig");
-
-pub const Input = @import("input.zig");
 
 /// A selectable list row wrapping `component.list_item` and `component.menu_item`.
 pub const ListItem = struct {

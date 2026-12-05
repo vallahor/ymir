@@ -263,8 +263,8 @@ fn draw_bar(
         .begin(ctx, @src());
     const icon: ymui.command.Icon = .oct_search;
     _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .faint });
-    var buffer: ymui.text_input.TextBuffer = .{ .bytes = &find.query, .len = find.len };
-    const edited = try ymui.Input.new(.none).value(&buffer)
+    var buffer: ymui.TextField.TextBuffer = .{ .bytes = &find.query, .len = find.len };
+    const edited = try ymui.TextField.new(.none).value(&buffer)
         .tag("diff_find_query")
         .placeholder(placeholder)
         .placeholder_focused(true)

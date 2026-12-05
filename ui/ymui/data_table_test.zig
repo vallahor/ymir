@@ -57,7 +57,7 @@ const Screen = struct {
             },
         };
         if (screen.reversed) std.mem.swap(DataTable.Column, &columns[0], &columns[1]);
-        var buffer: @import("text_input.zig").TextBuffer = .{
+        var buffer: @import("kit/text_field.zig").TextBuffer = .{
             .bytes = &screen.filter_bytes,
             .len = screen.filter_len,
         };

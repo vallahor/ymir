@@ -569,6 +569,18 @@ pub const Element = enum(u32) {
         if (node_of(e)) |n| n.flags.disabled = off;
         return e;
     }
+    pub fn invalid(e: Element, flag: bool) Element {
+        if (node_of(e)) |n| n.flags.invalid = flag;
+        return e;
+    }
+    pub fn ink_anchor(e: Element, anchor: command.InkAnchor) Element {
+        if (extra_of(e)) |x| x.ink_anchor = anchor;
+        return e;
+    }
+    pub fn code_role(e: Element, role: command.CodeRole) Element {
+        if (extra_of(e)) |x| x.code = role;
+        return e;
+    }
     /// Tab reaches the element; Enter and Space click it.
     pub fn focusable(e: Element) Element {
         if (node_of(e)) |n| n.flags.focusable = true;
@@ -926,7 +938,8 @@ const Flags = packed struct(u32) {
     square_bottom: bool = false,
     dismiss_outside: bool = false,
     trap: bool = false,
-    _pad: u6 = 0,
+    invalid: bool = false,
+    _pad: u5 = 0,
 };
 
 const Kind = enum(u8) { div, text, widget, view };
@@ -975,6 +988,8 @@ const Extra = struct {
     link: []const u8 = "",
     /// The ink from `ink`; null: the color token's.
     ink_override: ?command.Rgba = null,
+    ink_anchor: command.InkAnchor = .none,
+    code: command.CodeRole = .none,
     hover_listener: ListenerIndex = .none,
     key: ListenerIndex = .none,
     change: ListenerIndex = .none,
@@ -1488,8 +1503,7 @@ pub fn text(bytes: []const u8) Element {
 /// A text with the options of `element.label`, for a caller that builds the options step by step
 /// (the timeline's inline spans). The options with no tree form stay at their defaults.
 pub fn label(bytes: []const u8, options: element.LabelOptions) Element {
-    assert(options.code == .none);
-    assert(options.ink_anchor == .none and options.shine == null and options.file_icon == null);
+    assert(options.shine == null and options.file_icon == null);
     assert(options.icon == .none and options.rotation == 0);
     var e = text(bytes).text_role(options.role).text_color(options.color).wrap(options.wrap);
     if (options.type_style != .normal) e = e.type_style(options.type_style);
@@ -1499,6 +1513,8 @@ pub fn label(bytes: []const u8, options: element.LabelOptions) Element {
     if (options.text_width == .advance) e = e.advance_width();
     if (options.link.len > 0) e = e.link_to(options.link);
     if (options.ink_override) |ink| e = e.ink(ink);
+    if (options.ink_anchor != .none) e = e.ink_anchor(options.ink_anchor);
+    if (options.code != .none) e = e.code_role(options.code);
     if (!std.meta.eql(options.mods, metrics.Modifiers{})) e = e.text_mods(options.mods);
     switch (options.key) {
         .none => {},
@@ -1996,10 +2012,10 @@ fn lower_text(
         .type_style = x.type_style,
         .mods = mods,
         .text_width = if (node.wrap == .none and !node.flags.advance_width) .label else .advance,
-        .ink_anchor = .none,
+        .ink_anchor = x.ink_anchor,
         .color = color,
         .ink_override = x.ink_override,
-        .code = .none,
+        .code = x.code,
         .text_opacity = if (node.flags.opacity_set) x.text_opacity else inherit.opacity,
         .shine = null,
         .icon = x.icon,
@@ -2135,11 +2151,13 @@ fn open_div(
     const looks = node.flags.styled or has_refine;
     var states: style_file.States = .{
         .on = node.flags.selected,
+        .invalid = node.flags.invalid,
         .disabled = node.flags.disabled,
     };
     if (node.flags.pre_hit) {
         states = x.pre_states;
         states.on = node.flags.selected;
+        states.invalid = node.flags.invalid;
         states.disabled = node.flags.disabled;
     } else if (listens or looks or node.flags.focusable) {
         const hit = try element.interact(ctx, src, id, .{
@@ -2149,6 +2167,7 @@ fn open_div(
             .click = node.click != .none,
         });
         states = hit.states(node.flags.selected, node.flags.disabled);
+        states.invalid = node.flags.invalid;
         if (listens) try queue_events(ctx, window, node, x, id, hit);
     }
     // A disabled element has no hit state; its pointer hover comes from the last layout.
@@ -2157,6 +2176,7 @@ fn open_div(
     }
 
     var look: Look = .{
+        .states = if (node.flags.pre_hit) states else .{},
         .fill = node.bg,
         .fill_override = x.fill_override,
         .border = node.border,
@@ -2170,7 +2190,7 @@ fn open_div(
         inherit.mods = resolved.focus_mark(&ctx.metrics);
         look = .{
             .states = resolved.states,
-            .fill = resolved.look.fill,
+            .fill = if (node.bg != .none) node.bg else resolved.look.fill,
             .fill_override = x.fill_override orelse resolved.fill_override,
             .border = resolved.border,
             .border_color = if (resolved.look.border == .none) .border else resolved.look.border,

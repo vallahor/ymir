@@ -79,9 +79,9 @@ const Query = struct {
         tag: []const u8,
         placeholder: []const u8,
         focus: ?bool,
-    ) Error!ymui.text_input.InputResult {
-        var buffer: ymui.text_input.TextBuffer = .{ .bytes = &query.bytes, .len = query.len };
-        const result = try ymui.Input.new(.none).value(&buffer)
+    ) Error!ymui.TextField.Result {
+        var buffer: ymui.TextField.TextBuffer = .{ .bytes = &query.bytes, .len = query.len };
+        const result = try ymui.TextField.new(.none).value(&buffer)
             .tag(tag)
             .label(placeholder)
             .placeholder(placeholder)

@@ -3232,7 +3232,7 @@ pub const App = struct {
         }
         const edit = &app.composer.undo;
         const typing = (edit.kind != .none and ctx.now_ms -| edit.kind_ms <=
-            ymui.text_input.Undo.GROUP_MS) or
+            ymui.text_edit.Undo.GROUP_MS) or
             app.card.since_typed(ctx.now_ms) < dialogs_file.DIALOG_TYPING_GUARD_MS;
         const card_row: ?u32 = if (!worker_view and app.current() != null)
             try app.card.sync(app.gpa, ctx, &app.timeline, typing or app.modal_shown)

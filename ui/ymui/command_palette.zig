@@ -1,9 +1,9 @@
 //! A searchable command dialog. Return command indices; the caller runs the actions.
 const std = @import("std");
-const Input = @import("input.zig");
+
 const context = @import("context.zig");
 const dialog = @import("kit/dialog.zig");
-const input = @import("text_input.zig");
+const TextField = @import("kit/text_field.zig");
 const lists = @import("list.zig");
 const element = @import("element.zig");
 const event = @import("event.zig");
@@ -258,10 +258,10 @@ fn search_input(
     state: *State,
     options: Options,
     card: id_file.Id,
-) Error!input.InputResult {
-    var buffer: input.TextBuffer = .{ .bytes = &state.bytes, .len = state.len };
+) Error!TextField.Result {
+    var buffer: TextField.TextBuffer = .{ .bytes = &state.bytes, .len = state.len };
     if (state.reset_caret) buffer.caret_to = state.len;
-    const result = try Input.new(.none).value(&buffer)
+    const result = try TextField.new(.none).value(&buffer)
         .tag(options.search_tag)
         .placeholder(options.placeholder)
         .label(options.placeholder)
@@ -292,7 +292,7 @@ fn command_rows(
     commands: []const Command,
     state: *State,
     options: Options,
-    search: input.InputResult,
+    search: TextField.Result,
 ) Error!?u32 {
     var buffer: [COMMANDS_MAX]u32 = undefined;
     const ranked = rank(commands, state.parent, state.query(), &buffer);
@@ -328,7 +328,7 @@ fn draw_rows(
     commands: []const Command,
     state: *State,
     selection: *lists.Selection,
-    search: input.InputResult,
+    search: TextField.Result,
     max_rows: u16,
 ) Error!?u32 {
     if (view.count == 0) {

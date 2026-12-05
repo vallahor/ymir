@@ -417,11 +417,11 @@ fn rename_row(profiles: *WorkerProfiles, ctx: *Context) Error!void {
     }
     _ = try SettingsRow.new("Name").control_width(controls.px(ctx, 240, 24)).begin(ctx, @src());
     defer SettingsRow.end(ctx);
-    var buffer: ymui.text_input.TextBuffer = .{
+    var buffer: ymui.TextField.TextBuffer = .{
         .bytes = &profiles.name_bytes,
         .len = profiles.name_len,
     };
-    const input = try ymui.Input.new(.none).value(&buffer)
+    const input = try ymui.TextField.new(.none).value(&buffer)
         .tag("worker_profile_name")
         .label("Name")
         .enter(.submit)
@@ -624,7 +624,7 @@ fn wk_button(
     const key_num: u64 = (@as(u64, @backingInt(menu_kind)) << 8) |
         (@as(u64, @backingInt(role)) << 1) | @intFromBool(fb);
     const owns_filter = profiles.filter_owner == key_num;
-    var filter_buf: ymui.text_input.TextBuffer = .{
+    var filter_buf: ymui.TextField.TextBuffer = .{
         .bytes = &profiles.filter_bytes,
         .len = if (owns_filter) profiles.filter_len else 0,
     };
