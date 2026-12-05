@@ -37,6 +37,7 @@ pub fn word(err: anyerror) []const u8 {
         error.SymLinkLoop => "ELOOP",
         error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => "EMFILE",
         error.NoSpaceLeft => "ENOSPC",
+        error.NotRegularFile => "not a regular file",
         else => @errorName(err),
     };
 }
