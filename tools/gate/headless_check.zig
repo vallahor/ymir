@@ -194,6 +194,8 @@ const Ctx = struct {
     environ: *const std.process.Environ.Map,
     cwd: []const u8,
     clock: Io.Timestamp,
+    /// Optional fixed elapsed time for finished scripts (null measures wall clock).
+    fake_elapsed_ms: ?u64 = null,
     gui: []const u8 = "",
     server: []const u8 = "",
     folder: []const u8 = "",
@@ -1374,7 +1376,8 @@ fn finish(ctx: *Ctx, job: *Job, end_code: ?u8, end_why: ?[]const u8) Fatal!void 
             why = "no view comparison totals";
         }
     }
-    const elapsed_ms: u64 = @intCast(@max(0, ctx.now_ms() - job.started_ms));
+    const elapsed_ms: u64 = ctx.fake_elapsed_ms orelse
+        @intCast(@max(0, ctx.now_ms() - job.started_ms));
     const stderr = try read_or_empty(ctx, ctx.handles.items[job.handle].stderr);
     if (code != null and code.? == 0) {
         if (first_leak_line(stderr)) |leak_line| {
@@ -2382,7 +2385,7 @@ test "headless: over budget fails with both numbers and times file records scrip
     const arena = arena_state.allocator();
     const base = try safe_root.create(arena, testing.io, null);
     defer remove_tree(base);
-    const gui = try make_fake_gui(arena, base, "#!/bin/sh\nsleep 0.08\nexit 0\n");
+    const gui = try make_fake_gui(arena, base, "#!/bin/sh\nexit 0\n");
     const times_file = try common.join(arena, &.{ base, "headless-times.txt" });
     var environ: std.process.Environ.Map = .init(arena);
     var out_writer: Io.Writer.Allocating = .init(arena);
@@ -2395,6 +2398,7 @@ test "headless: over budget fails with both numbers and times file records scrip
         .environ = &environ,
         .cwd = try std.process.currentPathAlloc(testing.io, arena),
         .clock = .now(testing.io, .awake),
+        .fake_elapsed_ms = 80,
         .budget_ms = 20,
         .times_path = times_file,
     };

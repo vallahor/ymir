@@ -391,6 +391,9 @@ fn stop(connection: *HostConnection, socket: []const u8) Failure!void {
     const fresh = client.socket_handle() orelse return error.StopFailed;
     if (peer_pid(fresh) != pid) return error.StopFailed;
     std.posix.kill(pid, .TERM) catch return error.StopFailed;
+    // Wait for the host socket peer to close on exit before probing reconnect.
+    var pfd = [1]std.c.pollfd{.{ .fd = fresh, .events = std.c.POLL.IN, .revents = 0 }};
+    _ = std.c.poll(&pfd, 1, @intCast(STOP_TRIES_MAX * POLL_MS));
     for (0..STOP_TRIES_MAX) |_| {
         client.connect(socket) catch |err| switch (err) {
             error.ConnectionRefused, error.FileNotFound => return,
@@ -410,12 +413,20 @@ const SETTLE_PASSES_MAX = 2000;
 /// Runs the frame loop's pump and perform until the app is online.
 fn settle_online(connection: *HostConnection, app: *App, arena: Allocator, now: *u64) !void {
     const io = connection.client.io;
-    for (0..SETTLE_PASSES_MAX) |_| {
+    const settle_rounds_max = 64;
+    for (0..settle_rounds_max) |_| {
         _ = connection.pump(app, arena, now.*);
         connection.perform(app, arena, now.*);
         if (online(app)) return;
-        try io.sleep(.fromMilliseconds(10), .awake);
-        now.* += 10;
+        if (connection.future != null) {
+            try connection.ready.waitTimeout(io, .{
+                .duration = .{ .clock = .awake, .raw = .fromSeconds(20) },
+            });
+        } else if (app.host_status.state == .retrying) {
+            now.* = @max(now.*, connection.retry_at_ms);
+        } else {
+            return error.NotOnline;
+        }
     }
     return error.NotOnline;
 }
@@ -695,7 +706,12 @@ fn stop_pipe_host(connection: *HostConnection, socket: []const u8) Failure!void 
 }
 
 /// The test host's side: reads one request, waits `delay_ms`, then answers it with no settings.
-fn answer_late(io: Io, peer: Io.net.Stream, delay_ms: u32) !void {
+fn answer_with_deadline_check(
+    io: Io,
+    peer: Io.net.Stream,
+    client: *const Client,
+    min_budget_ms: i64,
+) !void {
     var read_buffer: [1024]u8 = undefined;
     var reader = peer.reader(io, &read_buffer);
     const line = try reader.interface.takeDelimiterExclusive('\n');
@@ -705,7 +721,9 @@ fn answer_late(io: Io, peer: Io.net.Stream, delay_ms: u32) !void {
     const head = try std.json.parseFromSliceLeaky(Head, fixed.allocator(), line, .{
         .ignore_unknown_fields = true,
     });
-    try io.sleep(.fromMilliseconds(delay_ms), .awake);
+    const dl = client.deadline orelse return error.MissingAttachDeadline;
+    const left = dl.toDurationFromNow(io) orelse return error.MissingAttachDeadline;
+    if (left.raw.toMilliseconds() < min_budget_ms) return error.ShortAttachDeadline;
     var reply_buffer: [128]u8 = undefined;
     const reply = try std.mem.print(&reply_buffer,
         \\{{"jsonrpc":"2.0","id":{d},"result":{{"settings":[]}}}}
@@ -736,11 +754,15 @@ test "host connection: the first attach waits for a project settings reply of 40
 
     var connection: HostConnection = try .init(gpa, io, null, "/p", .normal);
     defer connection.deinit();
+    // Zero default timeout so activate only succeeds when it sets an attach deadline >= 400 ms.
+    connection.client.config.timeout_ms = 0;
     try connection.client.connect(path);
     connection.client.served.insert(.@"settings/read");
     const peer = try server.accept(io);
     defer peer.close(io);
-    var late = try io.concurrent(answer_late, .{ io, peer, 400 });
+    var late = try io.concurrent(answer_with_deadline_check, .{
+        io, peer, &connection.client, 400,
+    });
     defer late.cancel(io) catch |err| std.log.warn("test host: {t}", .{err});
     connection.project = .{ .root = "/p" };
 

@@ -12,8 +12,8 @@ const project: link.Project = .{ .id = "project" };
 const reply = "{\"id\":1,\"result\":{\"diff\":\"\",\"files\":[" ++
     "{\"path\":\"late.txt\",\"status\":\"modified\",\"added\":1}]}}\n";
 
-fn delayed_reply(peer: std.Io.net.Stream) !void {
-    try io.sleep(.fromMilliseconds(2000), .awake);
+fn gated_reply(peer: std.Io.net.Stream, release: *std.Io.Event) !void {
+    try release.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     var writer = peer.writer(io, &.{});
     try writer.interface.writeAll(reply);
 }
@@ -46,8 +46,10 @@ test "diff pending: input draws within 50 ms while the Git reply takes two secon
     app.intent = .none;
     app.diff_pending = true;
     try frames.write_text("typing");
-    var future = try io.concurrent(delayed_reply, .{peer});
+    var release: std.Io.Event = .unset;
+    var future = try io.concurrent(gated_reply, .{ peer, &release });
     defer if (future.cancel(io)) |_| {} else |_| {};
+    defer release.set(io);
     const start = std.Io.Timestamp.now(io, .awake);
     try link.perform(&app, &client, arena.allocator(), project);
     _ = try link.read_connected(&app, &client, arena.allocator(), project);
@@ -58,6 +60,7 @@ test "diff pending: input draws within 50 ms while the Git reply takes two secon
     try testing.expect(app.diff.loading);
     try testing.expect(std.mem.find(u8, frames.recorded(), "Refreshing diff…") != null);
     try testing.expect(std.mem.find(u8, frames.recorded(), "prior.txt") != null);
+    release.set(io);
     try future.await(io);
     try testing.expect(try link.read_connected(&app, &client, arena.allocator(), project));
     try testing.expectEqualStrings("late.txt", app.diff.path(0));

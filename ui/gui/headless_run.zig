@@ -57,6 +57,8 @@ pub const Options = struct {
     real: bool = false,
     /// The state directory override and, with the real host, its socket path.
     environ_map: *const std.process.Environ.Map,
+    /// Optional offset applied only when running on the real clock (tests virtual clock isolation).
+    real_clock_offset_ms: u64 = 0,
 };
 
 const HostConnection = @import("HostConnection.zig");
@@ -3952,6 +3954,7 @@ pub fn run(
         .inner = undefined,
         .gpa = gpa,
         .clock = if (options.real) .real else .{ .virtual = VIRTUAL_CLOCK_START_MS },
+        .skew_ms = options.real_clock_offset_ms,
     };
     try screen.inner.init(gpa, io, .{
         .title = "ymir headless",
@@ -4443,9 +4446,7 @@ test "headless run: two runs of a spinner script emit identical shot bytes" {
     defer gpa.free(first);
     try std.testing.expect(first.len > 0);
 
-    // Move the real clock so a real-clock runner draws a different animation phase.
-    try io.sleep(.fromMilliseconds(250), .awake);
-
+    // Shift the real clock so a real-clock runner draws a different animation phase.
     var out2: std.Io.Writer.Allocating = .init(gpa);
     defer out2.deinit();
     var err2: std.Io.Writer.Allocating = .init(gpa);
@@ -4454,6 +4455,7 @@ test "headless run: two runs of a spinner script emit identical shot bytes" {
         .script = script_path,
         .folder = project_root,
         .environ_map = &environ,
+        .real_clock_offset_ms = 250,
     });
     try std.testing.expectEqual(0, code2);
     const second = try tmp.dir.readFileAlloc(io, "spinner.png", gpa, .limited(4 << 20));

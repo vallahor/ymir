@@ -197,7 +197,14 @@ fn pump_until(
         if (tab.state == expected) {
             if (std.mem.find(u8, tab.screen orelse "", needle) != null) return;
         }
-        try testing.io.sleep(.fromMilliseconds(POLL_MS), .awake);
+        if (runtime.slots[0].id != null and runtime.slots[0].process.master >= 0) {
+            var pfd = [1]std.c.pollfd{.{
+                .fd = runtime.slots[0].process.master,
+                .events = std.c.POLL.IN,
+                .revents = 0,
+            }};
+            _ = std.c.poll(&pfd, 1, 500);
+        }
     }
     return error.TerminalTimeout;
 }
