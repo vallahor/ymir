@@ -73,9 +73,21 @@ const READ_ONLY_BUSY_TIMEOUT_MS: u31 = 50;
 
 /// Opens `path` as a database of `kind`. On a refusal, `refusal` says why.
 pub fn open(kind: Kind, path: [:0]const u8, mode: Mode, refusal: *Refusal) OpenError!Db {
+    const timeout_ms = if (mode == .read_only) READ_ONLY_BUSY_TIMEOUT_MS else BUSY_TIMEOUT_MS;
+    return open_with_timeout(kind, path, mode, timeout_ms, refusal);
+}
+
+/// As `open`, with an explicit SQLite busy timeout in milliseconds.
+pub fn open_with_timeout(
+    kind: Kind,
+    path: [:0]const u8,
+    mode: Mode,
+    busy_timeout_ms: u31,
+    refusal: *Refusal,
+) OpenError!Db {
     const s = schema.of(kind);
     refusal.* = .{ .known = s.version };
-    // A consent store is never written through a link at its name.
+    // A consent store is never opened through a symbolic link in its path.
     const open_mode: sqlite.OpenMode = switch (kind) {
         .trust, .mcp, .plugins => if (mode == .read_only)
             .read_only_no_follow
@@ -88,7 +100,7 @@ pub fn open(kind: Kind, path: [:0]const u8, mode: Mode, refusal: *Refusal) OpenE
     };
     var db = try Db.open(path, open_mode);
     errdefer db.close();
-    try db.busy_timeout(if (mode == .read_only) READ_ONLY_BUSY_TIMEOUT_MS else BUSY_TIMEOUT_MS);
+    try db.busy_timeout(busy_timeout_ms);
 
     // The version first: a refused file gets no write, not even the journal mode.
     const version = try db.user_version();

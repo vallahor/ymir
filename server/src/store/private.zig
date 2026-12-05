@@ -54,7 +54,13 @@ pub fn open_consent_read_only(
     refusal: *store.Refusal,
 ) OpenReadOnlyError!sqlite.Db {
     try check_existing_or_missing(path);
-    return store.open(consent.kind(), path, .read_only, refusal);
+    return store.open_with_timeout(
+        consent.kind(),
+        path,
+        .read_only,
+        store.BUSY_TIMEOUT_MS,
+        refusal,
+    );
 }
 
 /// Checks `path` and its folder, and makes `path` private (mode 0600, or the user's DACL entry
@@ -97,7 +103,12 @@ pub fn check_existing(path: [:0]const u8) error{Unsafe}!void {
 
 fn check_existing_or_missing(path: [:0]const u8) error{ FileNotFound, Unsafe }!void {
     const folder = std.fs.path.dirname(path) orelse ".";
-    if (IS_WINDOWS) return error.Unsafe;
+    if (IS_WINDOWS) {
+        return private_windows.check_existing(folder, path) catch |err| switch (err) {
+            error.FileNotFound => error.FileNotFound,
+            error.Unsafe, error.SystemResources, error.NameTooLong => error.Unsafe,
+        };
+    }
     const c = std.c;
     const uid = c.getuid();
     var folder_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -231,6 +242,41 @@ test "store private (Windows): each new consent store passes the owner and DACL 
     try testing.expectError(
         error.Unsafe,
         ensure_private(try temp_path(&folder_buffer, &tmp, "folder")),
+    );
+}
+
+test "store private (Windows): read-only open checks existing stores and does not create" {
+    // skip: requires Windows.
+    if (!IS_WINDOWS) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var refusal: store.Refusal = .{};
+    var missing_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const missing = try temp_path(&missing_buf, &tmp, "missing.db");
+    try testing.expectError(
+        error.FileNotFound,
+        open_consent_read_only(.plugins, missing, &refusal),
+    );
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "missing.db", .{}));
+    var nested_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const nested = try temp_path(&nested_buf, &tmp, "no-such-folder/plugins.db");
+    try testing.expectError(
+        error.FileNotFound,
+        open_consent_read_only(.plugins, nested, &refusal),
+    );
+    for ([_]Consent{ .trust, .mcp, .plugins }) |consent| {
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try temp_path(&buffer, &tmp, @tagName(consent));
+        var db = try open_consent(consent, path, &refusal);
+        db.close();
+        var reader = try open_consent_read_only(consent, path, &refusal);
+        reader.close();
+    }
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try testing.expectError(
+        error.Unsafe,
+        open_consent_read_only(.plugins, try temp_path(&folder_buf, &tmp, "folder"), &refusal),
     );
 }
 

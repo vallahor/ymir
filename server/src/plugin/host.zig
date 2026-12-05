@@ -3028,3 +3028,42 @@ test "plugin host: a service tool on a host with no service I/O fails" {
         outcome.text,
     );
 }
+
+test "plugin host: reload waits out a brief exclusive lock on plugins.db" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    const arena = fixture.arena();
+    try fixture.activate(&host);
+    try testing.expect(host.active_index("demo") != null);
+    var refusal: store.Refusal = .{};
+    var writer = try consent.open_store(host.store_path, &refusal);
+    defer writer.close();
+    // Hold an exclusive lock (blocking readers too) longer than the 50 ms read-only timeout.
+    try writer.exec("PRAGMA locking_mode = EXCLUSIVE");
+    try writer.exec("BEGIN EXCLUSIVE");
+    try writer.exec("DELETE FROM plugin_policy WHERE plugin_id = '__lock_test__'");
+    const Holder = struct {
+        db: *sqlite.Db,
+        fn release(self: *@This()) void {
+            testing.io.sleep(.fromMilliseconds(150), .awake) catch |err| {
+                std.log.warn("plugin lock sleep: {t}", .{err});
+                return;
+            };
+            self.db.exec("COMMIT") catch |err|
+                std.log.warn("plugin lock commit: {t}", .{err});
+            self.db.exec("PRAGMA locking_mode = NORMAL") catch |err|
+                std.log.warn("plugin lock mode: {t}", .{err});
+            self.db.exec("SELECT 1 FROM plugin_policy LIMIT 1") catch |err|
+                std.log.warn("plugin lock read: {t}", .{err});
+        }
+    };
+    var holder: Holder = .{ .db = &writer };
+    const thread = try std.Thread.spawn(.{}, Holder.release, .{&holder});
+    defer thread.join();
+    try host.reload(arena, null);
+    try testing.expect(host.active_index("demo") != null);
+}

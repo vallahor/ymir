@@ -184,11 +184,11 @@ pub fn sleep_ms(ms: u31) void {
 
 pub const OpenMode = enum {
     read_only,
-    /// As `read_only`, and a link at the file's own name is refused.
+    /// As `read_only`, and a symbolic link in the path is refused.
     read_only_no_follow,
     read_write,
     read_write_create,
-    /// As `read_write_create`, and a link at the file's own name is refused.
+    /// As `read_write_create`, and a symbolic link in the path is refused.
     read_write_create_no_follow,
 };
 

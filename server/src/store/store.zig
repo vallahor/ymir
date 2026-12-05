@@ -10,6 +10,7 @@ pub const OpenError = shared.OpenError;
 pub const Refusal = shared.Refusal;
 pub const BUSY_TIMEOUT_MS = shared.BUSY_TIMEOUT_MS;
 pub const open = shared.open;
+pub const open_with_timeout = shared.open_with_timeout;
 pub const ensure = shared.ensure;
 
 const testing = std.testing;
