@@ -1,5 +1,6 @@
 //! On-demand quota metadata from the official Antigravity CLI.
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const descriptor = @import("descriptor.zig");
 const products = @import("products.zig");
@@ -170,6 +171,8 @@ pub fn run(
 const testing = std.testing;
 
 test "backend_usage: read the four limits through the official CLI" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();

@@ -610,6 +610,25 @@ pub fn build(b: *std.Build) void {
     }
     b.step("test_times", "Time each test of the test step alone, the slowest first")
         .dependOn(&test_times.step);
+    // Cross-compile check for Windows (server, GUI and their tests). Kept separate from `check`
+    // so native checks stay fast; the gate can invoke this step later.
+    const check_windows_jobs = b.option(
+        u16,
+        "check_windows_jobs",
+        "check_windows: -jN for the nested zig build (default 2)",
+    ) orelse 2;
+    const check_windows = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build",
+        "check",
+        "-Dgui",
+        "-Dtarget=x86_64-windows",
+        b.fmt("-j{d}", .{check_windows_jobs}),
+    });
+    check_windows.setCwd(b.path("."));
+    check_windows.has_side_effects = true;
+    b.step("check_windows", "Type check the server, GUI and tests for x86_64-windows")
+        .dependOn(&check_windows.step);
 }
 
 /// Share the full gate's test binaries and fixture edges with the lane and timing steps.
