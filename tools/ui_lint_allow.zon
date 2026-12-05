@@ -13,7 +13,7 @@
     .{ .path = "app/diff_body.zig", .count = 6 },
     .{ .path = "app/diff_find.zig", .count = 2 },
     .{ .path = "app/diff_view.zig", .count = 14 },
-    .{ .path = "app/files_view.zig", .count = 13 },
+    .{ .path = "app/files_view.zig", .count = 11 },
     .{ .path = "app/frame_layout.zig", .count = 8 },
     .{ .path = "app/grammar_card.zig", .count = 1 },
     .{ .path = "app/image_pipeline_test.zig", .count = 2 },

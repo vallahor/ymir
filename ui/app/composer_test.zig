@@ -2496,3 +2496,299 @@ test "composer chips: image chip draws image icon and queue edit/restore restore
     try testing.expect(std.mem.find(u8, screen.app.composer.text(), "[Context #1]") == null);
     try testing.expect(std.mem.find(u8, screen.app.composer.text(), "Quote") != null);
 }
+
+fn open_file_source(screen: *Screen, path: []const u8, source: []const u8) !void {
+    const app = &screen.app;
+    app.diff.surface = .files;
+    try testing.expect(app.files.open(.{ .path = path }));
+    try app.files.receive_source(gpa, source, source.len, &.{});
+    try screen.settle();
+}
+
+fn drag_points(screen: *Screen, from: ymui.event.Point, to: ymui.event.Point) !void {
+    try screen.t.push(.{ .mouse = .{ .action = .press, .button = .left, .position = from } });
+    try screen.t.push(.{ .motion = .{ .position = to, .button = .left } });
+    try screen.t.push(.{ .mouse = .{ .action = .release, .button = .left, .position = to } });
+    try screen.settle();
+}
+
+// reference: src/gui/app_files.odin:684-696, 742-795
+test "file view selection: drag selects expected bytes and Cmd+C copies them" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const ctx = screen.ctx;
+    const source = "alpha beta gamma\ndelta epsilon zeta\nomega\n";
+    try open_file_source(&screen, "src/sample.txt", source);
+
+    const before = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const line1 = try pane_text(&before, "alpha beta gamma");
+    const line2 = try pane_text(&before, "delta epsilon zeta");
+    const adv = screen.t.measure_text(.mono, "0").width;
+
+    // Drag from "beta" on line 1 through "delta" on line 2.
+    const from: ymui.event.Point = .{ .x = line1.x + 6 * adv, .y = line1.y + line1.height / 2 };
+    const to: ymui.event.Point = .{ .x = line2.x + 5 * adv, .y = line2.y + line2.height / 2 };
+    try drag_points(&screen, from, to);
+
+    // Selection highlight draws inside the code pane.
+    const after = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const sel_rgba = ctx.options.theme.rgba(.text_selection);
+    var sel_rects: u32 = 0;
+    for (after.commands) |command| {
+        if (command.kind != .rectangle) continue;
+        if (std.meta.eql(command.kind.rectangle.color, sel_rgba)) sel_rects += 1;
+    }
+    try testing.expect(sel_rects >= 2);
+
+    // Cmd+C copies the exact selected bytes across lines.
+    try screen.t.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .action = .press,
+        .mods = .{ .super = true },
+    } });
+    try screen.settle();
+    const clip = ctx.extras.clipboard orelse return error.MissingClipboard;
+    try testing.expectEqualStrings(
+        "beta gamma\ndelta",
+        ctx.text.items[clip.start..][0..clip.len],
+    );
+
+    // Escape clears the text selection.
+    try screen.t.push(.{ .key = .{ .code = .escape, .action = .press } });
+    try screen.settle();
+    const cleared = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    for (cleared.commands) |command| {
+        if (command.kind != .rectangle) continue;
+        try testing.expect(!std.meta.eql(command.kind.rectangle.color, sel_rgba));
+    }
+}
+
+// reference: src/gui/app_files.odin:655-682, 727-732, 783-795 and app_diff_sel.odin:189-320
+test "file view line pick: click, shift-click extend, copy and Add to prompt" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const ctx = screen.ctx;
+    var buf: [2048]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    for (1..21) |n| try writer.print("line {d} of main\n", .{n});
+    try open_file_source(&screen, "src/main.txt", writer.buffered());
+
+    const frame = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const num3 = try pane_text(&frame, "3");
+    const num7 = try pane_text(&frame, "7");
+
+    // Click line 3 number: picks line 3 and opens the floating Add to prompt / Prompt toolbar.
+    try screen.t.click(num3.center());
+    try screen.settle();
+    try testing.expect(ctx.find_tag("diff_selection_add") != null);
+    try testing.expect(ctx.find_tag("diff_selection_now") != null);
+
+    // Shift-click line 7 number: extends the picked range to lines 3-7.
+    try screen.t.push(.{ .mouse = .{
+        .action = .press,
+        .button = .left,
+        .position = num7.center(),
+        .mods = .{ .shift = true },
+    } });
+    try screen.t.push(.{ .mouse = .{
+        .action = .release,
+        .button = .left,
+        .position = num7.center(),
+        .mods = .{ .shift = true },
+    } });
+    try screen.settle();
+
+    // Cmd+C copies all picked lines.
+    try screen.t.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .action = .press,
+        .mods = .{ .super = true },
+    } });
+    try screen.settle();
+    const clip = ctx.extras.clipboard orelse return error.MissingClipboard;
+    try testing.expectEqualStrings(
+        "line 3 of main\nline 4 of main\nline 5 of main\nline 6 of main\nline 7 of main",
+        ctx.text.items[clip.start..][0..clip.len],
+    );
+
+    // Add to prompt opens the comment box; Cmd+Enter inserts the diff-ref chip into composer.
+    try screen.t.click_tag(ctx, "diff_selection_add");
+    try screen.settle();
+    try testing.expect(ctx.find_tag("diff_comment") != null);
+    try screen.t.write_text("look");
+    try screen.settle();
+    try screen.t.push(.{ .key = .{
+        .code = .enter,
+        .action = .press,
+        .mods = .{ .super = true },
+    } });
+    try screen.settle();
+    try testing.expect(ctx.find_tag("diff_comment") == null);
+
+    const after = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    _ = try pane_text(&after, "main.txt\xc2\xa0L3–7");
+
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const body = try screen.app.composer.send_text(scratch.allocator());
+    try testing.expect(std.mem.find(
+        u8,
+        body,
+        "<diff-ref file=\"src/main.txt\" lines=\"3-7\">\n line 3 of main\n",
+    ) != null);
+    try testing.expect(std.mem.find(u8, body, "\n line 7 of main\n</diff-ref>") != null);
+    try testing.expect(std.mem.find(u8, body, "[Context #1] look") != null);
+
+    // Clicking a single picked line toggles the pick off.
+    try screen.t.click(num3.center());
+    try screen.settle();
+    try testing.expect(ctx.find_tag("diff_selection_add") != null);
+    try screen.t.click(num3.center());
+    try screen.settle();
+    try testing.expect(ctx.find_tag("diff_selection_add") == null);
+}
+
+// reference: src/gui/app_files.odin:632-696, 742-795
+test "file view selection: selection survives scroll and clips at pane edge" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const ctx = screen.ctx;
+    var buf: [16384]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    const tail: [180]u8 = @splat('x');
+    try writer.print("PREFIX_KEEP_{s}\n", .{tail});
+    for (2..61) |n| try writer.print("row {d} body text\n", .{n});
+    try open_file_source(&screen, "src/long.txt", writer.buffered());
+
+    const pane = try pane_box(ctx, "file_source");
+    const before = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const line1 = try pane_text(&before, "PREFIX_KEEP_" ++ tail);
+
+    // Drag across line 1 from byte 0 past the pane's right edge.
+    const from: ymui.event.Point = .{ .x = line1.x, .y = line1.y + line1.height / 2 };
+    const to: ymui.event.Point = .{ .x = pane.x + pane.width - 4, .y = from.y };
+    try drag_points(&screen, from, to);
+
+    // Copy before scrolling to record exact selected bytes.
+    try screen.t.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .action = .press,
+        .mods = .{ .super = true },
+    } });
+    try screen.settle();
+    const before_clip = ctx.extras.clipboard orelse return error.MissingClipboard;
+    const expected = try gpa.dupe(
+        u8,
+        ctx.text.items[before_clip.start..][0..before_clip.len],
+    );
+    defer gpa.free(expected);
+    try testing.expect(std.mem.startsWith(u8, expected, "PREFIX_KEEP_"));
+
+    // The selection highlight is drawn inside a clip bounded by the pane box.
+    const framed = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const sel_rgba = ctx.options.theme.rgba(.text_selection);
+    var active_clip: ymui.metrics.Rect = .{ .x = 0, .y = 0, .width = 1400, .height = 900 };
+    var saw_sel = false;
+    for (framed.commands) |command| switch (command.kind) {
+        .scissor_start => active_clip = command.box,
+        .scissor_end => active_clip = .{ .x = 0, .y = 0, .width = 1400, .height = 900 },
+        .rectangle => if (std.meta.eql(command.kind.rectangle.color, sel_rgba)) {
+            saw_sel = true;
+            try testing.expect(command.box.x >= line1.x - 1);
+            try testing.expect(active_clip.x >= pane.x - 1);
+            try testing.expect(active_clip.x + active_clip.width <= pane.x + pane.width + 1);
+        },
+        else => {},
+    };
+    try testing.expect(saw_sel);
+
+    // Scroll sideways: selection stays clipped to the code area, never overlapping the gutter.
+    try screen.t.push(.{ .wheel = .{
+        .position = pane.center(),
+        .delta = .{ .x = 3, .y = 0 },
+    } });
+    try screen.settle();
+    try testing.expect(screen.app.files.scroll_x > 0);
+    const hscrolled = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    for (hscrolled.commands) |command| {
+        if (command.kind != .rectangle) continue;
+        if (std.meta.eql(command.kind.rectangle.color, sel_rgba)) {
+            try testing.expect(command.box.x >= line1.x - 1);
+        }
+    }
+
+    // Scroll vertically past line 1 and verify selection survives and still copies exact bytes.
+    try screen.t.push(.{ .wheel = .{
+        .position = pane.center(),
+        .delta = .{ .x = 0, .y = 10 },
+    } });
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"PREFIX_KEEP_") == null);
+    ctx.extras.clipboard = null;
+    try screen.t.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .action = .press,
+        .mods = .{ .super = true },
+    } });
+    try screen.settle();
+    const after_scroll = ctx.extras.clipboard orelse return error.MissingClipboard;
+    try testing.expectEqualStrings(
+        expected,
+        ctx.text.items[after_scroll.start..][0..after_scroll.len],
+    );
+
+    // Scroll back up: selection highlight is visible again.
+    try screen.t.push(.{ .wheel = .{
+        .position = pane.center(),
+        .delta = .{ .x = 0, .y = -10 },
+    } });
+    try screen.settle();
+    const back = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    var visible_again = false;
+    for (back.commands) |command| {
+        if (command.kind != .rectangle) continue;
+        if (std.meta.eql(command.kind.rectangle.color, sel_rgba)) visible_again = true;
+    }
+    try testing.expect(visible_again);
+}
+
+// reference: src/gui/app_files.odin:591-611, 733-740
+test "file view find: Cmd+F opens Find in file, counts matches, and Esc closes" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const ctx = screen.ctx;
+    var buf: [4096]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    for (1..61) |n| try writer.print("line {d} of main\n", .{n});
+    try open_file_source(&screen, "src/main.txt", writer.buffered());
+
+    const frame = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const line20 = try pane_text(&frame, "line 20 of main");
+    try screen.t.click(line20.center());
+    try screen.settle();
+
+    try screen.t.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'f',
+        .action = .press,
+        .mods = .{ .super = true },
+    } });
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Find in file\"") != null);
+
+    try screen.t.write_text("line 5");
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"1/11\"") != null);
+
+    try screen.t.push(.{ .key = .{ .code = .escape, .action = .press } });
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Find in file\"") == null);
+}

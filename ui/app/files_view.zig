@@ -9,6 +9,9 @@ const frame_layout = @import("frame_layout.zig");
 const SourceTarget = @import("markdown.zig").SourceTarget;
 const MarkdownPreview = @import("MarkdownPreview.zig");
 const DiffView = @import("diff_view.zig").DiffView;
+const DiffFind = @import("diff_find.zig");
+const diff_body = @import("diff_body.zig");
+const sel = @import("diff_selection.zig");
 const PathCache = @import("PathCache.zig");
 const Tree = @import("FileTree.zig");
 const palette = @import("palette.zig");
@@ -32,8 +35,11 @@ drag: ?Drag = null,
 open_len: u16 = 0,
 open_bytes: [SourceTarget.PATH_BYTES_MAX]u8 = undefined,
 reveal_line: ?u32 = null,
+pulse_row: ?u32 = null,
 active_line: ?u32 = null,
 pulse_pending: bool = false,
+body: diff_body.Body = .{},
+find: DiffFind = .{},
 /// The sideways scroll of the open file's code in px, its widest line in columns, and the
 /// thumb's grab point while its bar is dragged.
 scroll_x: f32 = 0,
@@ -126,11 +132,42 @@ pub fn open(files: *Files, target: SourceTarget) bool {
     files.preview = .loading;
     files.markdown.reset(if (target.line == null) .rendered else .source);
     files.reveal_line = target.line;
+    files.pulse_row = if (target.line) |line| line - 1 else null;
     files.active_line = if (target.line) |line| line - 1 else null;
     files.pulse_pending = target.line != null;
     files.scroll_x = 0;
+    files.body = .{};
+    files.find = .{};
     files.menu = null;
     return true;
+}
+
+pub fn close(files: *Files) void {
+    files.open_len = 0;
+    files.body = .{};
+    files.find = .{};
+    files.reveal_line = null;
+    files.pulse_row = null;
+    files.pulse_pending = false;
+}
+
+pub fn showing_source(files: *const Files, ctx: *const ymui.Context) bool {
+    if (files.open_len == 0 or files.preview != .ready) return false;
+    const name = files.open_bytes[0..files.open_len];
+    if (ctx.metrics.unit == .pixel and MarkdownPreview.supports(name) and
+        files.source.items.len <= MarkdownPreview.BYTES_MAX and
+        files.markdown.mode == .rendered)
+    {
+        return false;
+    }
+    return true;
+}
+
+pub fn copy_selection(files: *const Files, ctx: *ymui.Context) Error!void {
+    if (files.body.comment_open) return;
+    const selection = files.body.selection orelse return;
+    if (selection.is_empty()) return;
+    try selection.copy_lines(files.source.items, files.lines.items, ctx);
 }
 
 pub fn dismiss_menu(files: *Files, ctx: *ymui.Context) void {
@@ -236,6 +273,11 @@ pub fn receive_source(
         files.widest = @max(files.widest, columns);
     }
     if (files.lines.getLast() < text.len) files.lines.appendAssumeCapacity(@intCast(text.len));
+    const count: u32 = if (files.lines.items.len > 1) @intCast(files.lines.items.len - 1) else 0;
+    if (files.body.selection) |s| {
+        if (@max(s.anchor.row, s.end.row) >= count) files.body.clear_selection();
+    }
+    files.find.invalidate();
     files.preview = .{ .ready = cut };
 }
 const Result = union(enum) {
@@ -741,121 +783,124 @@ fn draw_preview(
                     },
                 )) return;
             }
-            try files.draw_lines(ctx, name, font);
+            try files.draw_lines(ctx, font);
         },
     }
 }
 
-fn draw_lines(files: *Files, ctx: *ymui.Context, name: []const u8, font: i32) Error!void {
-    const pane = try ctx.make_id(@src(), .none);
-    const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(pane).flex_col()
-        .size_full().overflow_hidden().bg(.code));
-    defer column.end(ctx);
-    const height = if (ctx.box_of(pane)) |box| box.height else ctx.metrics.size.height;
-    const pitch = @import("diff_body.zig").Geometry.of(ctx, font).pitch;
-    // The rows end above the sideways bar's band: the bar never covers row text.
-    const rows_height = height - kit.OverlayBar.band_height(ctx);
-    const rows: u16 = @intFromFloat(@min(VISIBLE_ROWS_MAX, @max(1, @floor(rows_height / pitch))));
-    const count: u32 = @intCast(files.lines.items.len - 1);
-    const reveal = if (files.reveal_line) |line| if (count > 0)
-        @min(line, count) - 1
+fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
+    const list = try ctx.make_id(@src(), .none);
+    const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(list)
+        .tag("file_source").flex_col().size_full().overflow_hidden().bg(.code));
+    if (!ctx.previous_ids.contains(list)) ctx.refresh(@src());
+    const g: diff_body.Geometry = .of(ctx, font);
+    const height = if (ctx.box_of(list)) |box| box.height else ctx.metrics.size.height;
+    const count: u32 = if (files.lines.items.len > 1) @intCast(files.lines.items.len - 1) else 0;
+    const digits: u8 = if (count > 0) @intCast(std.math.log10_int(count) + 1) else 1;
+    const code_x = g.gutter(digits) + g.separator + g.text_pad;
+    const bar_id = try ctx.make_id(@src(), .none);
+    const list_target = ctx.target_of(list);
+    const visible: ymui.metrics.Rect = if (list_target) |target|
+        target.clip orelse target.box
     else
-        null else null;
+        .{};
+    var bar: kit.OverlayBar = .{
+        .offset = files.scroll_x,
+        .view_width = @max(0, visible.width - code_x),
+        .content_width = @as(f32, @floatFromInt(files.widest)) * g.advance,
+    };
+    if (list_target) |target| {
+        bar.wheel(ctx, target);
+        kit.OverlayBar.drag(&files.bar_grab, ctx, bar_id, visible, &bar);
+    }
+    bar.clamp_offset(bar.offset);
+    files.scroll_x = bar.offset;
+
+    try files.body.draw_selection(ctx, list, g);
+    files.body.input_file(
+        ctx,
+        list,
+        files.source.items,
+        files.lines.items,
+        g,
+        &files.active_line,
+    );
+    if (files.body.sideways != 0) {
+        bar.clamp_offset(bar.offset + files.body.sideways * 2 * ctx.metrics.line);
+        files.scroll_x = bar.offset;
+        files.body.sideways = 0;
+        files.body.sideways_file = null;
+    }
+    files.body.count = 0;
+
     if (files.pulse_pending) {
-        try ymui.animation.animate(ctx, @src(), pane, 0, .{
+        try ymui.animation.animate(ctx, @src(), list, 0, .{
             .from = 32,
             .to = 0,
             .duration_ms = REVEAL_MS,
             .easing = .linear,
             .pacing = .decorative,
         });
+        files.pulse_pending = false;
     }
-    const pulse = try ymui.animation.animation_value(ctx, @src(), pane, 0) orelse 0;
-    const advance = @max(1, ctx.text_advance(.mono, " "));
-    const digits = std.math.log10_int(files.lines.items.len - 1) + 1;
-    const gutter = advance + 1 + @as(f32, @floatFromInt(digits + 1)) * advance;
-    const bar_id = try ctx.make_id(@src(), .none);
-    const pane_target = ctx.target_of(pane);
-    // The pane is as wide as its widest line; the view clips it.
-    const visible: ymui.metrics.Rect = if (pane_target) |target|
-        target.clip orelse target.box
-    else
-        .{};
-    // The sideways wheel and the bar go before the list: the list takes every wheel it gets.
-    var bar: kit.OverlayBar = .{
-        .offset = files.scroll_x,
-        .view_width = @max(0, visible.width - gutter),
-        .content_width = @as(f32, @floatFromInt(files.widest)) * advance,
-    };
-    if (pane_target) |target| {
-        bar.wheel(ctx, target);
-        kit.OverlayBar.drag(&files.bar_grab, ctx, bar_id, visible, &bar);
+    const pulse = try ymui.animation.animation_value(ctx, @src(), list, 0) orelse 0;
+    // The rows end above the sideways bar's band: the bar never covers row text.
+    const rows_end = @max(g.pitch, height - kit.OverlayBar.band_height(ctx));
+    const visible_rows: u32 = @intFromFloat(@min(
+        VISIBLE_ROWS_MAX,
+        @max(1, @floor(rows_end / g.pitch)),
+    ));
+    if (files.find.take()) |hit| {
+        const above: u32 = @intFromFloat(@max(0, @floor(rows_end / (3 * g.pitch))));
+        files.body.first = hit.row -| above;
     }
-    bar.clamp_offset(bar.offset);
-    files.scroll_x = bar.offset;
-    // A floating bar draws over the list that follows it.
-    if (pane_target) |target| {
-        const shown = ctx.hovered(target);
-        try kit.OverlayBar.draw(ctx, bar_id, "file_hbar", visible, shown, bar);
+    if (files.reveal_line) |line| {
+        if (ctx.box_of(list) != null) {
+            const target_row = if (count > 0) @min(line, count) - 1 else 0;
+            const above: u32 = @intFromFloat(@max(0, @floor(rows_end / (3 * g.pitch))));
+            files.body.first = target_row -| above;
+            files.reveal_line = null;
+        } else ctx.refresh(@src());
     }
-    const window = try ymui.scroll.scroll_list_begin(ctx, @src(), count, .{
-        .key = .{ .text = name },
-        .tag = "file_source",
-        .row_height = pitch,
-        .rows = rows,
-        .reveal = reveal,
-        .force_reveal = files.pulse_pending,
-    });
-    defer ymui.scroll.scroll_list_end(ctx);
-    files.pulse_pending = false;
-    for (window.first..window.end) |line| {
+    files.body.first = @min(files.body.first, count -| visible_rows);
+    var y: f32 = 0;
+    var drawn: u32 = 0;
+    for (files.body.first..count) |line| {
+        if (drawn >= VISIBLE_ROWS_MAX or y + g.pitch > rows_end) break;
         const row: u32 = @intCast(line);
-        const percent: u8 = if (reveal == row) @intFromFloat(@round(pulse)) else 0;
-        try files.draw_line(ctx, line, pitch, percent);
-    }
-}
-
-fn draw_line(
-    files: *Files,
-    ctx: *ymui.Context,
-    line: usize,
-    pitch: f32,
-    percent: u8,
-) Error!void {
-    const start = files.lines.items[line];
-    const end = files.lines.items[line + 1];
-    const text = std.mem.trimEnd(u8, files.source.items[start..end], "\r\n");
-    const row: u32 = @intCast(line);
-    const id = try ctx.make_id(@src(), .{ .number = row });
-    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    if (hit.fired()) files.active_line = row;
-    const active = files.active_line != null and files.active_line.? == row;
-    const theme = &ctx.options.theme;
-    const advance = @max(1, ctx.text_advance(.mono, " "));
-    const digits = std.math.log10_int(files.lines.items.len - 1) + 1;
-    var number: [7]u8 = undefined; // At most SOURCE_BYTES_MAX lines.
-    const label = std.mem.print(&number, "{d}", .{line + 1}) catch unreachable;
-    const tree = elements.open(ctx);
-    var line_row = div().with_id(id).w(.grow).h(.{ .fixed = pitch }).py(.xs)
-        .bg(if (active) .line_active_bg else .none).child(kit.Gap.w(advance + 1))
-        .child(div().at(@src()).w(.{ .fixed = @as(f32, @floatFromInt(digits + 1)) * advance })
-        .child(kit.Label.mono(label).whitespace_nowrap()
-        .text_color(if (active) .line_number_active else .line_number)));
-    if (percent > 0) {
-        line_row = line_row.fill_override(
-            ymui.themes.mix(theme.rgba(.code), theme.rgba(.accent), percent),
+        const start = files.lines.items[row];
+        const raw_line = @import("markdown.zig").clip_utf8(
+            sel.line_slice(files.source.items, files.lines.items, row),
+            LINE_BYTES_MAX,
         );
+        const percent: u8 = if (files.pulse_row == row) @intFromFloat(@round(pulse)) else 0;
+        const active = files.active_line != null and files.active_line.? == row;
+        try files.body.draw_file_line(
+            ctx,
+            g,
+            row,
+            digits,
+            raw_line,
+            start,
+            files.spans.items,
+            y,
+            files.find.marks(row),
+            files.scroll_x,
+            active,
+            percent,
+        );
+        y += g.pitch;
+        y += try files.body.draw_comment_box(ctx, row);
+        drawn += 1;
     }
-    // `begin_and_close`: the code draws its own trees inside the row.
-    const code_row = try tree.begin_and_close(ctx, line_row);
-    defer code_row.end(ctx);
-    // reference: src/gui/app_files.odin:716: the row in its tree-sitter colors (hl_line).
-    const shown = @import("markdown.zig").clip_utf8(text, LINE_BYTES_MAX);
-    if (shown.len == 0) return;
-    // The sideways scroll cuts the code at the left; the line number stays.
-    const skip = ymui.text_wrap.cut_start(ctx.measure.?, .mono, shown, files.scroll_x);
-    const timeline_view = @import("timeline_view.zig");
-    try timeline_view.draw_code(.{}, ctx, shown, skip, start, files.spans.items, .text);
+    try files.body.draw_hover_plus(ctx, list, g);
+    if (list_target) |target| {
+        try kit.OverlayBar.draw(ctx, bar_id, "file_hbar", visible, ctx.hovered(target), bar);
+    }
+    column.end(ctx);
+    if (ctx.box_of(list)) |area| {
+        try files.find.bar_lines(ctx, files.source.items, files.lines.items, area);
+    } else if (files.find.shown) ctx.refresh(@src());
 }
 
 /// The x of the first drawn text command whose bytes are `bytes`, or null.
