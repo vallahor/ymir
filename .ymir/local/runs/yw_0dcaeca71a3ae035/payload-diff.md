@@ -182,3 +182,58 @@ Note on `<code_tooling>` in the bench repo (`base/repo`): the repo has 41,469 tr
   - **`cache_control` breakpoints**: `system[1]` (end of `HEAD_MAIN`), optional fold boundary (`fold_bare - 1`, matching Odin `marks`), and last block of last message (e.g. `messages[24].content[0]` in `s_bench-body.json`; `messages[0].content[0]` in `s_smoke-body.json`). Breakpoints skip thinking/redacted_thinking blocks. 1h TTL (`"ttl":"1h"`) when `cache_long` is set. — **0 B diff**.
   - **`thinking` config**: `{"type":"adaptive","display":"summarized"}` + `"output_config":{"effort":"high"}` on `claude-opus-5-5` (budget fallback `{"type":"enabled","budget_tokens":N,"display":"summarized"}` on older models). — **0 B diff**.
   - **`tool_choice`**: omitted on Anthropic Messages (same as Odin `anthropic.odin`); `"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"]` on OpenAI Responses (same as Odin `responses.odin:72`). — **0 B diff**.
+
+---
+
+## 4. Live Reference Body Verification & Residual Diff (After Deliverable 2)
+
+After `~/.cache/ymir-gate/agent-bench-v4/v4-ref-smoke/log/s_smoke-body.json` (`19,747 B`) and `s_accept-body.json` (`20,964 B`) arrived from reference `a0301b53d` (`claude-opus-5-5`, high, codemode tools mode), we verified both against Zig before and against a fresh Zig build after Deliverable 2.
+
+### 4.1 Live Reference vs Pre-Change Zig Smoke & Accept Bodies (`claude-opus-5-5`)
+
+| File | Reference `a0301b53d` | Zig (`e7ac9b4fd`) | Raw Delta | Breakdown |
+| --- | ---: | ---: | ---: | --- |
+| `s_smoke-body.json` | 19,747 B | 19,872 B | +125 B | +20 B run dir name (`2 × 10 B`), +82 B JSON Z1 (`Symbol history: git{history=...}`), +23 B U1 (`+ is only for numbers; `) |
+| `s_accept-body.json` | 20,964 B | 21,089 B | +125 B | Exact same +125 B; `messages[2]` tool result (`check` + `tests` + `trace` + `net:` + `verified:` + `[ymir guide]`) is **0 B diff** |
+
+Top-level JSON key order (`["model","max_tokens","stream","thinking","output_config","system","tools","messages"]`), tool key order (`["name","description","eager_input_streaming","strict","input_schema"]`), `input_schema` (`260 B`), `system[0]` (`57 B`), `system[1]` (`6,595 B`), `system[2]` (after run dir normalization), and `messages` are **0 B diff**.
+
+### 4.2 Total Payload Bytes Before and After (Both Arms)
+
+| Arm & Segment | Reference `a0301b53d` | Zig Before (`ea113f2de`) | Zig After (`HEAD`) | Residual Delta |
+| --- | ---: | ---: | ---: | --- |
+| Trusted smoke `system` (same cwd) | 9,217 B | 9,217 B | 9,217 B | 0 B |
+| Trusted smoke `tools` (`name` + `description` + `input_schema`) | 9,741 B | 9,845 B | 9,845 B | +104 B (Z1 +81 B, U1 +23 B) |
+| **Trusted smoke total (`system` + `tools`)** | **18,958 B** | **19,062 B** | **19,062 B** | **+104 B** |
+| Trusted bench `system` (same cwd) | 9,219 B | 9,219 B | 9,219 B | 0 B |
+| Trusted bench `tools` | 9,741 B | 9,845 B | 9,845 B | +104 B (Z1 +81 B, U1 +23 B) |
+| **Trusted bench total (`system` + `tools`)** | **18,960 B** | **19,064 B** | **19,064 B** | **+104 B** |
+| Untrusted `<workspace_trust>` notice template (excl. root) | 345 B | 328 B (-17 B drift) | 345 B | **0 B (fixed)** |
+
+### 4.3 Residual Diff of Fresh Zig Smoke Body vs Reference `v4-ref-smoke/log/s_smoke-body.json`
+
+Captured from freshly built `zig-out/bin/ymir-server --run` on `~/.cache/ymir-gate/agent-bench-v4/base/repo` with `"Reply with the word ok"` in codemode tools mode:
+- **System prompt** (`system[1] + system[2]` normalized for repo path): **0 B diff**.
+- **Codemode `input_schema`** (excluding Anthropic strict wrapper): **0 B diff**.
+- **Untrusted capture `<workspace_trust>` notice**: **0 B diff** vs `a0301b53d:src/agent_core/workspace_trust.odin:52`.
+- **Codemode `description`**: differs only in Z1 (`+81 B`) and U1 (`+23 B`):
+
+```diff
+--- ref_cm_desc.txt
++++ zig_cm_desc.txt
+@@ -14,6 +14,7 @@
+   Structure: tools.read{path="src/a.c",outline=true}, then symbols={"A","B"}; tools.read{path="src",symbol="main",callers=true}; refs{name="old_name",path="src"} for uses with enclosing definitions; region{path="src/a.c",line=12}; where{text="no such file",path="src"}.
+   Search: tools.grep{pattern="main",path="src",glob="*.c"}; structured items have path,line,col,text,symbol,kind; expand="definition" adds def={name,kind,first,last}. tools.ls{path="src"}; tools.find{path="src",pattern="*.c"} (skips hidden and ignored folders).
+   Repo: git{base?, rev?, range?, paths?, names?, log?, show="REV:PATH", blame={path,from?,to?}} returns text; hunks=true: patches; no stat/diff/patch/staged fields (index: tools.bash{command="git diff --cached"}). dir="/path/to/worktree" switches repositories. lessons{about?, file?, symbol?, topic?, limit?} returns text; lesson{topic, title?, symptom, cause, fix, cites?}; tools.skill{load|select|drop|deselect="name"}.
++  Symbol history: git{history={path, symbol, n?}} traces a definition from HEAD.
+   Ymir's own data (runs, events, mail, messages, plans, steps, criteria, entries, lessons, settings): query{from="runs", where={state="failed"}, select={"id","plan.title","error"}, limit=5} -> {rows,count,more,text}, no SQL, no schema lookup; contract("query"): fields. db{}: other databases.
+ 
+ Examples:
+@@ -34,7 +35,7 @@
+ 
+ Lua:
+   Strings: regex, backslashes and multi-line text go in long brackets, as in [=[a\.b]=]; text containing ]=] needs [==[...]==]. re.find/match/gmatch/gsub take regex (RE2-like: \d \w \b (?:...); no lookaround or backreferences); string.* take Lua patterns (%d %w %s); fmt is string.format. No io, os, require or setmetatable. Also string.lines(s), json.encode, store(key,value), load(key).
+-  Lua, not JS/Python/Go: not x, a ~= b, if c then ... elseif d then ... end, for _,v in ipairs(t) do ... end, for l in string.lines(s) do (one value per line), x = x + 1 (no +=), #t is a length, .. joins text (tostring(v) for a boolean or nil), nil (no null), no continue (goto next ... ::next::), local a, b = f(). A field of a result goes inside the call: text(f(x).text), never text(f(x)).text.
++  Lua, not JS/Python/Go: not x, a ~= b, if c then ... elseif d then ... end, for _,v in ipairs(t) do ... end, for l in string.lines(s) do (one value per line), x = x + 1 (no +=), #t is a length, .. joins text (+ is only for numbers; tostring(v) for a boolean or nil), nil (no null), no continue (goto next ... ::next::), local a, b = f(). A field of a result goes inside the call: text(f(x).text), never text(f(x)).text.
+ Helpers ("-> a, b": several values, not a table): pick, read_lines, around, outline, region, refs, where, check, claim, git, git_data, search, stacks, replace_all, tail, wait_for, procs; me(), parent(), children(), siblings(); db (read-only SELECT: project, session, planner, a run id), transcript{id}.
+```
