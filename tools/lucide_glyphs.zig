@@ -47,31 +47,20 @@ const NewGlyph = struct {
 
 /// The glyphs to add, from the icon data of @lucide/svelte 1.47.0.
 fn new_glyphs(arena: std.mem.Allocator) error{OutOfMemory}![]const NewGlyph {
-    // glasses: circles at 6,15 and 18,15 with radius 4; the bridge
-    // "M14 15a2 2 0 0 0-2-2 2 2 0 0 0-2 2"; the arms "M2.5 13 5 7c.7-1.3 1.4-2 3-2" and
-    // "M21.5 13 19 7c-.7-1.3-1.5-2-3-2".
-    var bridge: std.ArrayList(Point) = .empty;
-    try arc(arena, &bridge, .{ .x = 12, .y = 15 }, 2, 0, -std.math.pi);
-    var left_arm: std.ArrayList(Point) = .empty;
-    try left_arm.append(arena, .{ .x = 2.5, .y = 13 });
-    try cubic(arena, &left_arm, .{
-        .{ .x = 5, .y = 7 }, .{ .x = 5.7, .y = 5.7 }, .{ .x = 6.4, .y = 5 }, .{ .x = 8, .y = 5 },
-    });
-    var right_arm: std.ArrayList(Point) = .empty;
-    try right_arm.append(arena, .{ .x = 21.5, .y = 13 });
-    try cubic(arena, &right_arm, .{
-        .{ .x = 19, .y = 7 },   .{ .x = 18.3, .y = 5.7 },
-        .{ .x = 17.5, .y = 5 }, .{ .x = 16, .y = 5 },
-    });
-    const glasses = try arena.dupe(Shape, &.{
-        .{ .circle = .{ .center = .{ .x = 6, .y = 15 }, .radius = 4 } },
-        .{ .circle = .{ .center = .{ .x = 18, .y = 15 }, .radius = 4 } },
-        .{ .path = bridge.items },
-        .{ .path = left_arm.items },
-        .{ .path = right_arm.items },
-    });
+    // triangle: "M13.73 4a2 2 0 0 0-3.46 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z", a
+    // closed path whose three corners are arcs of radius 2.
+    const top: Point = .{ .x = 12 + @sqrt(3.0), .y = 4 };
+    var outline: std.ArrayList(Point) = .empty;
+    try outline.append(arena, top);
+    try arc(arena, &outline, .{ .x = 12, .y = 5 }, 2, -std.math.pi / 6.0, -5 * std.math.pi / 6.0);
+    try outline.append(arena, .{ .x = 4 - @sqrt(3.0), .y = 18 });
+    try arc(arena, &outline, .{ .x = 4, .y = 19 }, 2, 7 * std.math.pi / 6.0, std.math.pi / 2.0);
+    try outline.append(arena, .{ .x = 20, .y = 21 });
+    try arc(arena, &outline, .{ .x = 20, .y = 19 }, 2, std.math.pi / 2.0, -std.math.pi / 6.0);
+    try outline.append(arena, top);
+    const triangle = try arena.dupe(Shape, &.{.{ .path = outline.items }});
     return arena.dupe(NewGlyph, &.{
-        .{ .codepoint = 0xe901, .shapes = glasses },
+        .{ .codepoint = 0xe902, .shapes = triangle },
     });
 }
 

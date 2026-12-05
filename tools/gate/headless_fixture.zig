@@ -1585,12 +1585,31 @@ const builders = struct {
             .role = "worker",
             .parent_id = "sup:icons",
         });
-        try fx.add_worker_session("icon-supervisor", "", "Role supervisor", "", AT_NOV_04, &.{
-            "user", "Compare role icons",
+        try fx.add_worker("icons", .{
+            .session = "icon-reviewer",
+            .state = "running",
+            .agent = "reviewer",
+            .role = "reviewer",
+            .parent_id = "sup:icons",
         });
-        try fx.add_worker_session("icon-worker", "", "Role worker", "", AT_NOV_04, &.{
-            "user", "Compare role icons",
+        try fx.add_worker("icons", .{
+            .session = "icon-oracle",
+            .state = "running",
+            .agent = "oracle",
+            .role = "oracle",
+            .parent_id = "sup:icons",
         });
+        const roles = [_][2][]const u8{
+            .{ "icon-supervisor", "Role supervisor" },
+            .{ "icon-worker", "Role worker" },
+            .{ "icon-reviewer", "Role reviewer" },
+            .{ "icon-oracle", "Role oracle" },
+        };
+        for (roles) |role| {
+            try fx.add_worker_session(role[0], "", role[1], "", AT_NOV_04, &.{
+                "user", "Compare role icons",
+            });
+        }
     }
 
     fn plan_running(fx: *Fixture, _: []const u8) Error!void {

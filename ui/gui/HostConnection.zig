@@ -498,6 +498,57 @@ test "host connection: a folder picked while the link is down joins the sidebar"
     try std.testing.expectEqual(0, sidebar.current_project(&app));
 }
 
+// no reference test: user report 2026-12-05, after a restart the sidebar showed only the launch
+// folder. A view state saved by an older build (the right item "terminal", gone from
+// dock.Item) made the whole saved state fail to decode, so the saved projects were lost.
+test "host connection: a restart lists every saved project that still exists" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const state_store = @import("state_store");
+    var fixture: ymir_client.fixture.Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    var path_buffer: [256]u8 = undefined;
+    const other_folder = try std.mem.print(&path_buffer, "{s}/q", .{fixture.root()});
+    try ymir_client.fixture.init_project(gpa, io, fixture.root(), other_folder);
+    var other_buffer: [256]u8 = undefined;
+    const other = try discover.real_folder(io, other_folder, &other_buffer);
+    var first_buffer: [256]u8 = undefined;
+    const first = try discover.real_folder(io, fixture.project(), &first_buffer);
+    var gone_buffer: [256]u8 = undefined;
+    const gone = try std.mem.print(&gone_buffer, "{s}/gone", .{fixture.root()});
+    var home_buffer: [256]u8 = undefined;
+    const home_folder = try std.mem.print(&home_buffer, "{s}/h", .{fixture.root()});
+    var launch_buffer: [256]u8 = undefined;
+    const launch = try discover.real_folder(io, home_folder, &launch_buffer);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The saved state as an older build wrote it: three projects, one view with a terminal.
+    const bytes = try arena.print(
+        "{{\"version\":1,\"projects\":[\"{s}\",\"{s}\",\"{s}\"]," ++
+            "\"view_states\":[{{\"id\":\"old\",\"right_item\":\"terminal\"}}]}}",
+        .{ first, other, gone },
+    );
+    const saved = try state_store.schema.decode(arena, bytes);
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.set_project(std.fs.path.basename(launch));
+    app.set_project_root(launch);
+    try state_store.bridge.restore(&app, &saved, launch);
+    var connection: HostConnection = try .init(gpa, io, fixture.state_dir(), launch, .normal);
+    defer connection.deinit();
+    var now: u64 = 1000;
+    try connection.settle_online(&app, arena, &now);
+    try std.testing.expectEqualStrings("", app.composer.notice());
+    // The launch folder, then both saved projects that exist; the gone one is left out.
+    try std.testing.expectEqual(3, app.side.project_count);
+    try std.testing.expectEqualStrings(launch, app.side.projects[0].cwd.get());
+    try std.testing.expectEqualStrings(first, app.side.projects[1].cwd.get());
+    try std.testing.expectEqualStrings(other, app.side.projects[2].cwd.get());
+}
+
 // reference: src/cli/cli.odin:24 (a bare launch's folder is "."), src/gui/main.odin:359 and
 // src/gui/app_project_list.odin:17-31 (the launch folder, then each saved project), and
 // src/gui/app_ctxmenu.odin:278 (a project's New session starts in that project's folder).

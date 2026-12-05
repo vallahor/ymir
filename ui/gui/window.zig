@@ -511,10 +511,10 @@ pub const Renderer = struct {
 
     pub fn cap_ink(
         r: *const Renderer,
-        role: ymui.metrics.TextRole,
+        kind: ymui.metrics.LabelType,
         slot: ymui.metrics.Rect,
     ) ?ymui.context.InkBand {
-        return paint.cap_ink(&r.fonts, role, slot, r.scale);
+        return paint.cap_ink(&r.fonts, kind, slot, r.scale);
     }
 
     pub fn measure_text(

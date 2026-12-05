@@ -109,10 +109,10 @@ const StatusMeasure = struct {
 
     pub fn cap_ink(
         m: *StatusMeasure,
-        role: ymui.metrics.TextRole,
+        kind: ymui.metrics.LabelType,
         slot: Rect,
     ) ?ymui.context.InkBand {
-        return gui.paint.cap_ink(&m.fonts, role, slot, m.scale);
+        return gui.paint.cap_ink(&m.fonts, kind, slot, m.scale);
     }
 };
 
@@ -136,7 +136,7 @@ test "status ink: the timeline ends one painted cap gap above the status" {
         const frame = try ymui.context.end(ctx);
         const row = try box(ctx, "status");
         const field = try caption(ctx, row, "$1.37");
-        const ink = m.cap_ink(.small, field).?;
+        const ink = m.cap_ink(.{ .role = .small }, field).?;
         const prompt = try box(ctx, "prompt_card");
         const timeline = try box(ctx, "timeline");
         for (frame.commands) |cmd| {
@@ -356,7 +356,8 @@ fn expect_centered_caption(
     try expect(first > top and first <= last);
     try expect(last < end - 1);
     if (cap_prefix != null) {
-        const band = driver.inner.cap_ink(.ui, label) orelse return error.MissingCapBand;
+        const band = driver.inner.cap_ink(.{ .role = .ui }, label) orelse
+            return error.MissingCapBand;
         const cap_top = @ceil((label.y + band.top) * density);
         const baseline = @round((label.y + band.bottom) * density);
         // The raster can extend beyond the font's capital band at the antialiased edge.
@@ -675,6 +676,190 @@ test "sidebar paint: tree lines touch the icon ink at both densities" {
         const down = column_of(image, square, lead.y + lead.height - 1, line) orelse
             return error.MissingChildLine;
         try expect_line_meets_ink(image, down, lead.y + lead.height - 1, 0, -1, line, ground);
+    }
+}
+
+// no reference test: lesson 206 (sidebar-role-icons), user decisions 2026-12-04: icon tree
+// with one child of each role under a session; the reference draws no lines.
+test "sidebar paint: each role's child gets its icon, a tick into it and one indent" {
+    const roles = [_]struct { role: []const u8, icon: ymui.command.Icon }{
+        .{ .role = "supervisor", .icon = .diamond },
+        .{ .role = "worker", .icon = .square },
+        .{ .role = "reviewer", .icon = .circle },
+        .{ .role = "oracle", .icon = .triangle },
+    };
+    for ([_]u8{ 1, 2 }) |density| {
+        const scale: f32 = @floatFromInt(density);
+        var app: App = .init(gpa);
+        defer app.deinit();
+        app.workers_cleanup_s = -1;
+        try app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .running }});
+        try app.set_current("root");
+        try expect(!app.load_workers(&.{
+            .{
+                .session = "w_sup",
+                .state = "running",
+                .role = "supervisor",
+                .parent_id = "sup:root",
+            },
+            .{
+                .session = "w_plain",
+                .state = "running",
+                .role = "worker",
+                .parent_id = "sup:root",
+            },
+            .{
+                .session = "w_review",
+                .state = "done",
+                .role = "reviewer",
+                .parent_id = "sup:root",
+            },
+            .{
+                .session = "w_oracle",
+                .state = "running",
+                .role = "oracle",
+                .parent_id = "sup:root",
+            },
+        }));
+        var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };
+        try driver.inner.init(gpa, std.testing.io, .{
+            .width = 1400,
+            .height = 900,
+            .density = density,
+            .target = .offscreen,
+        });
+        defer driver.inner.deinit();
+        defer driver.script.deinit();
+        const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+        defer ctx.destroy(gpa);
+        _ = try driver.settle(ctx, &app);
+        var image = try driver.inner.capture(gpa);
+        defer image.deinit(gpa);
+        const line = rgba_color(ctx.options.theme.rgba(.faint));
+        const session_box = try box(ctx, "session_0");
+        const session = gui.paint.pixel_rect(session_box, scale);
+        const pyramid = gui.paint.pixel_rect(try icon_in(ctx, session_box, .pyramid), scale);
+        // The line starts just under the pyramid: up from the session row's bottom it meets
+        // the pyramid's ink.
+        const trunk = column_of(image, pyramid, session.y + session.height - 1, line) orelse
+            return error.MissingTrunk;
+        const session_ground = pixel_at(image, session.x + 1, session.y + session.height - 1);
+        const session_bottom = session.y + session.height - 1;
+        try expect_line_meets_ink(image, trunk, session_bottom, 0, -1, line, session_ground);
+        const trunk_middle = @as(f32, @floatFromInt(trunk)) + scale / 2;
+        for (roles, 0..) |role, index| {
+            var tag_buffer: [16]u8 = undefined;
+            const tag = try std.mem.print(&tag_buffer, "child_0_{d}", .{index});
+            const row_box = try box(ctx, tag);
+            const row = gui.paint.pixel_rect(row_box, scale);
+            // Each role its icon.
+            const tile = gui.paint.pixel_rect(try icon_in(ctx, row_box, role.icon), scale);
+            const ground = pixel_at(image, row.x + 1, row.y + 1);
+            // The line comes down into each child's row.
+            try std.testing.expectEqual(line, pixel_at(image, trunk, row.y));
+            // One tick, one logical pixel thick, from the line into the icon's ink.
+            var tick_rows: u32 = 0;
+            var y = row.y;
+            while (y < row.y + row.height) : (y += 1) {
+                if (!std.mem.eql(u8, &pixel_at(image, tile.x - 1, y), &line)) continue;
+                tick_rows += 1;
+                try expect_line_meets_ink(image, tile.x - 1, y, 1, 0, line, ground);
+            }
+            try std.testing.expectEqual(density, tick_rows);
+            // The child's icon is one indent (14 logical px) right of the line.
+            const tile_middle = @as(f32, @floatFromInt(tile.x)) +
+                @as(f32, @floatFromInt(tile.width)) / 2;
+            try std.testing.expectApproxEqAbs(14 * scale, tile_middle - trunk_middle, 1);
+            // The line runs on past every child but the last.
+            const bottom = pixel_at(image, trunk, row.y + row.height - 1);
+            try std.testing.expectEqual(index + 1 < roles.len, std.mem.eql(u8, &bottom, &line));
+        }
+    }
+}
+
+// no reference test: user decision 2026-12-05 (worker rows in the preview): a worker row's
+// fill has the same room above the name's capitals as below the state line's baseline, and
+// one gap parts two worker rows, so two fills never touch; the tree line runs through it.
+test "sidebar paint: a worker row has equal insets and a gap parts worker rows" {
+    for ([_]u8{ 1, 2 }) |density| {
+        const scale: f32 = @floatFromInt(density);
+        var app: App = .init(gpa);
+        defer app.deinit();
+        app.workers_cleanup_s = -1;
+        try app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .running }});
+        try app.set_current("root");
+        try expect(!app.load_workers(&.{
+            .{ .session = "one", .state = "failed", .parent_id = "sup:root" },
+            .{ .session = "two", .state = "failed", .parent_id = "sup:root" },
+            .{ .session = "three", .state = "failed", .parent_id = "sup:root" },
+        }));
+        var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };
+        try driver.inner.init(gpa, std.testing.io, .{
+            .width = 1400,
+            .height = 900,
+            .density = density,
+            .target = .offscreen,
+        });
+        defer driver.inner.deinit();
+        defer driver.script.deinit();
+        const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+        defer ctx.destroy(gpa);
+        _ = try driver.settle(ctx, &app);
+        var image = try driver.inner.capture(gpa);
+        defer image.deinit(gpa);
+        const line = rgba_color(ctx.options.theme.rgba(.faint));
+        var gaps: [2]i32 = undefined;
+        var previous_bottom: ?i32 = null;
+        var trunk: ?i32 = null;
+        for (0..3) |index| {
+            var tag_buffer: [16]u8 = undefined;
+            const tag = try std.mem.print(&tag_buffer, "child_0_{d}", .{index});
+            const row_box = try box(ctx, tag);
+            // The row's hover and selection fill takes the row's box.
+            const row = gui.paint.pixel_rect(row_box, scale);
+            const ground = pixel_at(image, row.x + 1, row.y + 1);
+            const title = gui.paint.pixel_rect(try caption(ctx, row_box, "Unnamed worker"), scale);
+            // The "U" of "Unnamed": a capital, the title's first 4 px.
+            const capital: gui.paint.PixelRect = .{
+                .x = title.x,
+                .y = title.y,
+                .width = @intFromFloat(4 * scale),
+                .height = title.height,
+            };
+            const cap_top = (try ink_rows(image, capital, ground))[0];
+            // "Failed" has no descender: its last ink row sits on the baseline.
+            const state = gui.paint.pixel_rect(try caption(ctx, row_box, "Failed"), scale);
+            const baseline = (try ink_rows(image, state, ground))[1] + 1;
+            const top_inset = cap_top - row.y;
+            const bottom_inset = row.y + row.height - baseline;
+            if (@abs(top_inset - bottom_inset) > 1) {
+                std.debug.print("density {d} {s}: top inset {d}, bottom inset {d}\n", .{
+                    density, tag, top_inset, bottom_inset,
+                });
+                return error.InsetsDiffer;
+            }
+            if (previous_bottom) |bottom| {
+                gaps[index - 1] = row.y - bottom;
+                // The tree line runs on through the gap.
+                const x = trunk orelse return error.MissingTrunk;
+                var y = bottom;
+                while (y < row.y) : (y += 1) {
+                    try std.testing.expectEqual(line, pixel_at(image, x, y));
+                }
+            }
+            previous_bottom = row.y + row.height;
+            if (trunk == null) {
+                const search: gui.paint.PixelRect = .{
+                    .x = row.x,
+                    .y = row.y,
+                    .width = title.x - row.x,
+                    .height = 1,
+                };
+                trunk = column_of(image, search, row.y, line);
+            }
+        }
+        try expect(gaps[0] > 0);
+        try std.testing.expectEqual(gaps[0], gaps[1]);
     }
 }
 

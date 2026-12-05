@@ -264,10 +264,10 @@ const Screen = struct {
 
     pub fn cap_ink(
         screen: *const Screen,
-        role: ymui.metrics.TextRole,
+        kind: ymui.metrics.LabelType,
         slot: ymui.metrics.Rect,
     ) ?ymui.context.InkBand {
-        return screen.inner.cap_ink(role, slot);
+        return screen.inner.cap_ink(kind, slot);
     }
 
     pub fn measure_generation(screen: *const Screen) u32 {
