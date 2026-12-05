@@ -9966,9 +9966,10 @@ test "runner coordination: done{} accepts recorded steps checks and refuses unru
             \\assert(#r.steps == 2 and #r.not_run == 1 and r.not_run[1] == "tests")
             \\local ok1, e1 = pcall(done, {status="pass", summary="s", checks="from_run"})
             \\local ok2, e2 = pcall(done, {status="pass", summary="s", checks=r})
-            \\local unrun = {{cmd=r.steps[1].cmd, exit=0}, {cmd="sh run_tests.sh ok_test", exit=0}}
+            \\local c1 = r.steps[1].command
+            \\local unrun = {{cmd=c1, exit=0}, {cmd="sh run_tests.sh ok_test", exit=0}}
             \\local ok3, e3 = pcall(done, {status="pass", summary="s", checks=unrun})
-            \\local fake = {{cmd=r.steps[1].cmd, exit=0}, {cmd=r.steps[2].cmd, exit=0}}
+            \\local fake = {{cmd=r.steps[1].command, exit=0}, {cmd=r.steps[2].command, exit=0}}
             \\local ok4, e4 = pcall(done, {status="pass", summary="s", checks=fake})
             \\assert(not ok1 and not ok2 and not ok3 and not ok4)
             \\local iss = done{status="issues", summary="fmt failed", checks="from_run"}
@@ -9986,7 +9987,7 @@ test "runner coordination: done{} accepts recorded steps checks and refuses unru
         const out = try evidence_script(tool, arena, &stop,
             \\local r = steps{filters={"ok_test"}, base="main"}
             \\assert(r.ok == true and #r.steps == 3 and #r.not_run == 0)
-            \\local extra = {{cmd=r.steps[1].cmd, exit=0}, {cmd="never-ran", exit=0}}
+            \\local extra = {{cmd=r.steps[1].command, exit=0}, {cmd="never-ran", exit=0}}
             \\local bad_ok, _ = pcall(done, {status="pass", summary="s", checks=extra})
             \\assert(not bad_ok)
             \\local d1 = done{status="pass", summary="fixed via from_run", checks="from_run"}
