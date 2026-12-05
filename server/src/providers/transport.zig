@@ -160,6 +160,7 @@ fn system_lookup(
 pub const Lookups = struct {
     resolver: Resolver = .system,
     mutex: std.Io.Mutex = .init,
+    waiters_changed: std.Io.Condition = .init,
     flights: [FLIGHTS_MAX]Flight = @splat(.{}),
     waiters: [WAITERS_MAX]Waiter = @splat(.{}),
     /// Guarded by `mutex`: a ping and a request of one agent can run at once.
@@ -281,6 +282,7 @@ pub const Lookups = struct {
         }
         const waiter = &lookups.waiters[free_waiter.?];
         waiter.* = .{ .active = true, .flight = flight_index.? };
+        lookups.waiters_changed.broadcast(io);
         lookups.mutex.unlock(io);
 
         if (start) {
@@ -346,6 +348,8 @@ pub const Lookups = struct {
 /// The turn's abort flag and the socket that `set` shuts down. Not copied after the first call.
 pub const Abort = struct {
     event: std.Io.Event = .unset,
+    /// Set when `wait_ms` enters a backoff wait; tests wait on it before canceling.
+    waiting_started: std.Io.Event = .unset,
     /// Guards `stream`: `set` never shuts down a socket that the call already gave back.
     mutex: std.Io.Mutex = .init,
     /// The socket of the call's connection while a request is in flight.
@@ -370,6 +374,7 @@ pub const Abort = struct {
         assert(abort.stream == null);
         assert(abort.wake == null);
         abort.event.reset();
+        abort.waiting_started.reset();
     }
 
     pub fn is_set(abort: *const Abort) bool {
@@ -417,6 +422,7 @@ pub const Abort = struct {
 
     /// Waits `ms` or until the flag is set, whichever comes first.
     fn wait_ms(abort: *Abort, io: std.Io, ms: u32) error{Canceled}!void {
+        abort.waiting_started.set(io);
         abort.event.waitTimeout(
             io,
             .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } },
@@ -2153,6 +2159,7 @@ test "providers transport: a transfer failure reads as libcurl's; the code gives
 /// A resolver that waits until `release`, then fails: a stalled system resolver.
 const StallResolver = struct {
     calls: std.atomic.Value(u32) = .init(0),
+    entered: std.Io.Event = .unset,
     release: std.Io.Event = .unset,
 
     fn resolver(stall: *StallResolver) Resolver {
@@ -2171,6 +2178,7 @@ const StallResolver = struct {
         _ = out;
         const stall: *StallResolver = @ptrCast(@alignCast(context.?));
         _ = stall.calls.fetchAdd(1, .acq_rel);
+        stall.entered.set(io);
         try stall.release.wait(io);
         return error.UnknownHostName;
     }
@@ -2211,17 +2219,23 @@ test "transport: calls to a host whose lookup stalls share one lookup and start 
     // Every call waits on the one flight of the host.
     var waiting: u32 = 0;
     var flights: u32 = 0;
-    var waited_ms: u32 = 0;
-    while (waited_ms < STALL_READY_MS_MAX) : (waited_ms += 5) {
+    const deadline: std.Io.Timeout = .{
+        .duration = .{ .clock = .awake, .raw = .fromMilliseconds(STALL_READY_MS_MAX) },
+    };
+    const waits_max = 64;
+    {
         lookups.mutex.lockUncancelable(io);
-        waiting = 0;
-        flights = 0;
-        for (lookups.waiters) |waiter| waiting += @intFromBool(waiter.active);
-        for (lookups.flights) |flight| flights += @intFromBool(flight.active);
-        lookups.mutex.unlock(io);
-        if (waiting == STALL_CALLS) break;
-        try io.sleep(.fromMilliseconds(5), .awake);
+        defer lookups.mutex.unlock(io);
+        for (0..waits_max) |_| {
+            waiting = 0;
+            flights = 0;
+            for (lookups.waiters) |waiter| waiting += @intFromBool(waiter.active);
+            for (lookups.flights) |flight| flights += @intFromBool(flight.active);
+            if (waiting == STALL_CALLS) break;
+            lookups.waiters_changed.waitTimeout(io, &lookups.mutex, deadline) catch break;
+        }
     }
+    try stall.entered.waitTimeout(io, deadline);
     try testing.expectEqual(STALL_CALLS, waiting);
     try testing.expectEqual(@as(u32, 1), flights);
     try testing.expectEqual(@as(u32, 1), stall.calls.load(.acquire));

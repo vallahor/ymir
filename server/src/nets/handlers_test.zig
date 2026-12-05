@@ -231,11 +231,13 @@ const CheckThread = struct {
     admission: *Admission,
     paths: []const []const u8,
     stop: *const std.atomic.Value(bool),
+    started: std.Io.Event = .unset,
     ended: std.atomic.Value(bool) = .init(false),
     outcome: ?handlers.Outcome = null,
 
     fn run(thread: *CheckThread) void {
         defer thread.ended.store(true, .release);
+        thread.started.set(testing.io);
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const policy: handlers.Policy = .{ .gate = .none, .asker = null, .stop = thread.stop };
@@ -294,10 +296,24 @@ test "nets handlers: a check waits for the session's check lock" {
         check_mutex.unlock(io);
         return err;
     };
-    try io.sleep(.fromMilliseconds(300), .awake);
+    try thread.started.waitTimeout(io, .{
+        .duration = .{ .clock = .awake, .raw = .fromSeconds(5) },
+    });
+    // Wait until the worker blocks on check_mutex (contended) or finishes (broken lock).
+    var contended = false;
+    const yields_max = 1_000_000;
+    for (0..yields_max) |_| {
+        if (thread.ended.load(.acquire)) break;
+        if (check_mutex.state.load(.acquire) == .contended) {
+            contended = true;
+            break;
+        }
+        std.Thread.yield() catch |err| std.log.debug("check lock yield: {t}", .{err});
+    }
     const ended_while_locked = thread.ended.load(.acquire);
     check_mutex.unlock(io);
     spawned.join();
+    try testing.expect(contended);
     try testing.expect(!ended_while_locked);
     try testing.expect(thread.ended.load(.acquire));
     try testing.expectEqual(handlers.Outcome.failed, thread.outcome.?);

@@ -943,6 +943,8 @@ const TestRunnerCtx = struct {
     io: std.Io,
     active_call_id: []const u8 = "",
     delay_ms: i64 = 0,
+    entered: std.Io.Event = .unset,
+    release: ?*std.Io.Event = null,
     return_syntax_error: bool = false,
     return_payload_bytes: usize = 0,
     call_count: std.atomic.Value(u32) = .init(0),
@@ -994,6 +996,19 @@ const TestRunnerCtx = struct {
         const id_copy = try self.gpa.dupe(u8, parent_call_id);
         try self.seen_parent_ids.append(self.gpa, id_copy);
         self.mu.unlock(self.io);
+        self.entered.set(self.io);
+
+        if (self.release) |rel| {
+            rel.waitTimeout(self.io, .{
+                .duration = .{ .clock = .awake, .raw = .fromSeconds(5) },
+            }) catch |err| std.log.warn("mcp test release wait: {t}", .{err});
+            if (abort.load(.acquire)) {
+                return .{
+                    .text = try gpa.dupe(u8, "aborted during run"),
+                    .is_error = true,
+                };
+            }
+        }
 
         if (self.delay_ms > 0) {
             const steps: usize = @intCast(@divTrunc(self.delay_ms + 9, 10));
@@ -1270,10 +1285,12 @@ test "backend_mcp: two clients serialize calls in arrival order" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
+    var release: std.Io.Event = .unset;
+    defer release.set(io);
     var ctx: TestRunnerCtx = .{
         .gpa = gpa,
         .io = io,
-        .delay_ms = 80,
+        .release = &release,
     };
     defer ctx.deinit();
 
@@ -1294,13 +1311,25 @@ test "backend_mcp: two clients serialize calls in arrival order" {
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"," ++
             "\"params\":{\"name\":\"codemode\",\"arguments\":{\"code\":\"first\"}}}",
     );
-    // Give client 1 time to enter run_codemode before client 2 arrives.
-    try io.sleep(std.Io.Duration.fromMilliseconds(25), .awake);
+    // Wait until client 1 enters run_codemode before sending client 2.
+    try ctx.entered.waitTimeout(io, .{
+        .duration = .{ .clock = .awake, .raw = .fromSeconds(5) },
+    });
     try send_line(
         fd2,
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\"," ++
             "\"params\":{\"name\":\"codemode\",\"arguments\":{\"code\":\"second\"}}}",
     );
+    // Wait until client 2 queues its ticket behind client 1, then release both.
+    const ticket_yields_max = 100_000;
+    for (0..ticket_yields_max) |_| {
+        server.call_mu.lockUncancelable(io);
+        const queued = server.next_ticket >= 2;
+        server.call_mu.unlock(io);
+        if (queued) break;
+        std.Thread.yield() catch |err| std.log.debug("mcp ticket yield: {t}", .{err});
+    }
+    release.set(io);
 
     const r1 = try recv_line(gpa, fd1);
     defer gpa.free(r1);
@@ -1362,10 +1391,12 @@ test "backend_mcp: abort still returns isError true" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
+    var release: std.Io.Event = .unset;
+    defer release.set(io);
     var ctx: TestRunnerCtx = .{
         .gpa = gpa,
         .io = io,
-        .delay_ms = 500,
+        .release = &release,
     };
     defer ctx.deinit();
 
@@ -1385,8 +1416,11 @@ test "backend_mcp: abort still returns isError true" {
         "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\"," ++
             "\"params\":{\"name\":\"codemode\",\"arguments\":{\"code\":\"slow\"}}}",
     );
-    try io.sleep(std.Io.Duration.fromMilliseconds(25), .awake);
+    try ctx.entered.waitTimeout(io, .{
+        .duration = .{ .clock = .awake, .raw = .fromSeconds(5) },
+    });
     server.set_abort(true);
+    release.set(io);
 
     const resp1 = try recv_line(gpa, fd);
     defer gpa.free(resp1);

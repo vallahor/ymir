@@ -1018,11 +1018,9 @@ test "lsp tool E07: the server exits while the client waits for a reply" {
     try fixture.expect_tool_failure(request, "lsp: the server ended");
     try testing.expectEqual(0, fixture.client.sessions.items.len);
     // The server thread frees the slot after the client reports the crash.
-    const poll_ms = 10;
-    for (0..WAIT_MS_MAX / poll_ms) |_| {
-        if (fixture.servers.count() == 0) break;
-        try testing.io.sleep(.fromMilliseconds(poll_ms), .awake);
-    }
+    try testing.expect(fixture.servers.wait_empty(.{
+        .duration = .{ .clock = .awake, .raw = .fromMilliseconds(WAIT_MS_MAX) },
+    }));
     try testing.expectEqual(@as(u32, 0), fixture.servers.count());
     // A new server reads the request on the next call and exits again.
     try fixture.expect_tool_failure(request, "lsp: the server ended");

@@ -1887,11 +1887,12 @@ test "host work: full subscribe publishes before runner ready and keeps the snap
         \\{"id":7,"method":"session/subscribe","params":{"session":"s1","snapshot":"full"}}
     );
     try testing.expectEqual(State.running, t.h.jobs[0].state);
-    const timeout_ms = 2000;
-    for (0..timeout_ms) |_| {
+    var events: [8]host.Loop.Event = undefined;
+    for (0..16) |_| {
         on_pool(&t.h);
         if (!t.h.jobs[0].pending) break;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
+        const got = try t.loop.wait(&events, 2 * std.time.ns_per_s);
+        if (got.len == 0) return error.SnapshotTimeout;
     } else return error.SnapshotTimeout;
     const out = try t.wire(0);
     try testing.expect(has(out, "\"id\":7,\"result\":{\"last_seq\":1,\"snapshot\":"));

@@ -50,6 +50,59 @@ const payload_module = @import("payload.zig");
 
 const ServeFuture = std.Io.Future(@typeInfo(@TypeOf(fake.Server.serve)).@"fn".return_type.?);
 
+/// Event-driven wake for `agent.next()` and `runner.waits_for_agent()`.
+const TestWake = struct {
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    seq: u64 = 0,
+
+    fn wake(w: *TestWake) seam.Wake {
+        return .{ .context = w, .function = notify };
+    }
+
+    fn from(native: *const Native) ?*TestWake {
+        if (native.wake.function != notify) return null;
+        return @ptrCast(@alignCast(native.wake.context.?));
+    }
+
+    fn notify(context: ?*anyopaque) void {
+        const w: *TestWake = @ptrCast(@alignCast(context.?));
+        w.mutex.lockUncancelable(testing.io);
+        w.seq +%= 1;
+        w.cond.broadcast(testing.io);
+        w.mutex.unlock(testing.io);
+    }
+
+    fn snapshot(w: *TestWake) u64 {
+        w.mutex.lockUncancelable(testing.io);
+        defer w.mutex.unlock(testing.io);
+        return w.seq;
+    }
+
+    fn wait_after(w: *TestWake, seen: u64) !void {
+        w.mutex.lockUncancelable(testing.io);
+        defer w.mutex.unlock(testing.io);
+        while (w.seq == seen) {
+            w.cond.waitTimeout(
+                testing.io,
+                &w.mutex,
+                .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
+            ) catch return error.Timeout;
+        }
+    }
+};
+
+fn step_runner(runner: *Runner, wake: *TestWake) !bool {
+    if (!runner.wants_step() and !runner.waits_for_agent()) return false;
+    const seen = wake.snapshot();
+    if (runner.wants_step()) try runner.step();
+    if (runner.waits_for_agent()) {
+        try wake.wait_after(seen);
+        runner.agent_woke();
+    }
+    return true;
+}
+
 /// A fake provider on a free port and a native agent that calls it.
 const Harness = struct {
     server: fake.Server,
@@ -58,6 +111,7 @@ const Harness = struct {
     descriptor: Descriptor,
     clock: FakeClock = .{},
     retry_clock: FakeClock = .{},
+    wake: TestWake = .{},
     native: Native,
     finished: bool = false,
 
@@ -76,6 +130,7 @@ const Harness = struct {
         h.finished = false;
         h.clock = .{};
         h.retry_clock = .{};
+        h.wake = .{};
         h.clock.set_wall_ms(1_800_000_000_000);
         h.native = .init(testing.allocator, io, h.clock.clock(), .{
             .descriptor = &h.descriptor,
@@ -89,6 +144,7 @@ const Harness = struct {
                 .jitter = 0.5,
             },
         });
+        h.native.wake = h.wake.wake();
     }
 
     fn advance_retry(context: ?*anyopaque, ms: u32) void {
@@ -138,10 +194,12 @@ const Harness = struct {
 /// run of delta outputs is one line: how the text splits into deltas depends on timing.
 fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
     const agent = native.agent();
+    const wake = TestWake.from(native);
     var waited: u32 = 0;
     var in_delta = false;
     const w = &out.writer;
     while (waited < 10_000) {
+        const seen = if (wake) |wk| wk.snapshot() else 0;
         const output = agent.next() orelse {
             if (in_delta) try w.writeAll("\n");
             return;
@@ -156,7 +214,10 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
             .user_item => return error.TestUnexpectedResult,
             .pending => {
                 waited += 1;
-                try testing.io.sleep(.fromMilliseconds(1), .awake);
+                if (wake) |wk|
+                    try wk.wait_after(seen)
+                else
+                    try testing.io.sleep(.fromMilliseconds(1), .awake);
                 continue;
             },
             .message_start => try w.writeAll("start\n"),
@@ -944,7 +1005,9 @@ const TestTools = struct {
     run_ids: [tools_module.CALLS_MAX][]const u8 = undefined,
     run_count: usize = 0,
     blocked_started: std.atomic.Value(u32) = .init(0),
+    blocked_two_event: std.Io.Event = .unset,
     started: std.atomic.Value(bool) = .init(false),
+    started_event: std.Io.Event = .unset,
     before: u32 = 0,
     after: u32 = 0,
     ends: u32 = 0,
@@ -967,6 +1030,7 @@ const TestTools = struct {
     /// The idle hook waits for its stop.
     idle_block: bool = false,
     idle_started: std.atomic.Value(bool) = .init(false),
+    idle_started_event: std.Io.Event = .unset,
     idle_stopped: std.atomic.Value(bool) = .init(false),
     /// The keepwarm tests: each call spends its tool round so.
     ping_round: ?struct { harness: *Harness, round: PingRound } = null,
@@ -1054,9 +1118,11 @@ const TestTools = struct {
     ) tools_module.Result {
         const t = from(context);
         t.started.store(true, .release);
+        t.started_event.set(testing.io);
         if (t.ping_round) |spend| spend_round(spend.harness, spend.round);
         if (t.block) {
-            _ = t.blocked_started.fetchAdd(1, .release);
+            if (t.blocked_started.fetchAdd(1, .release) + 1 >= 2)
+                t.blocked_two_event.set(testing.io);
             var waited: u32 = 0;
             while (!stop.load(.acquire) and waited < 10_000) : (waited += 1)
                 testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
@@ -1137,6 +1203,7 @@ const TestTools = struct {
         const t = from(context);
         if (!t.idle_block) return;
         t.idle_started.store(true, .release);
+        t.idle_started_event.set(testing.io);
         var waited: u32 = 0;
         while (!stop.load(.acquire) and waited < 10_000) : (waited += 1)
             testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
@@ -1908,9 +1975,10 @@ test "agent core: the turn's end and the next turn do not wait for the idle work
     try h.native.agent().prompt(.{ .text = "first" });
     try pull(&h.native, &out, null);
     // The idle work runs after the turn's end went out, and nothing stops it yet.
-    var waited: u32 = 0;
-    while (!t.idle_started.load(.acquire) and waited < 5_000) : (waited += 1)
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    try t.idle_started_event.waitTimeout(
+        testing.io,
+        .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    );
     try testing.expect(t.idle_started.load(.acquire));
     try testing.expect(!t.idle_stopped.load(.acquire));
     // The next turn's start stops it and goes on at once.
@@ -2580,11 +2648,11 @@ test "agent core: a cancel in a mixed answer keeps one result per call in answer
     h.native.hooks = t.hooks();
     const agent = h.native.agent();
     try agent.prompt(.{ .text = "go" });
-    const wait_ms_max = 5000;
-    for (0..wait_ms_max) |_| {
-        if (t.blocked_started.load(.acquire) == 2) break;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
-    } else return error.TestUnexpectedResult;
+    try t.blocked_two_event.waitTimeout(
+        testing.io,
+        .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    );
+    try testing.expectEqual(@as(u32, 2), t.blocked_started.load(.acquire));
     try testing.expect(agent.abort());
     try testing.expect(agent.next() == null);
     // The early read and the edit started; the late calls depend on the edit.
@@ -2900,6 +2968,7 @@ test "agent core: a deny with a note gives the rule text with the note" {
     var waited: u32 = 0;
     while (call_id_len == 0) : (waited += 1) {
         if (waited >= 10_000) return error.Timeout;
+        const seen = h.wake.snapshot();
         const output = agent.next() orelse return error.TestUnexpectedResult;
         switch (output) {
             .approval => |approval| {
@@ -2907,7 +2976,8 @@ test "agent core: a deny with a note gives the rule text with the note" {
                 @memcpy(call_id[0..call_id_len], approval.call_id);
                 nonce = approval.nonce;
             },
-            else => try testing.io.sleep(.fromMilliseconds(1), .awake),
+            .pending => try h.wake.wait_after(seen),
+            else => {},
         }
     }
     agent.deny(.{ .call_id = call_id[0..call_id_len], .nonce = nonce }, "use the staging registry");
@@ -3111,6 +3181,7 @@ test "agent core: approval rejects stale nonces even with the same call id" {
     var waited: u32 = 0;
     while (call_id_len == 0) : (waited += 1) {
         if (waited >= 10_000) return error.Timeout;
+        const seen = h.wake.snapshot();
         const output = agent.next() orelse return error.TestUnexpectedResult;
         switch (output) {
             .approval => |approval| {
@@ -3118,13 +3189,16 @@ test "agent core: approval rejects stale nonces even with the same call id" {
                 @memcpy(call_id[0..call_id_len], approval.call_id);
                 nonce = approval.nonce;
             },
-            else => try testing.io.sleep(.fromMilliseconds(1), .awake),
+            .pending => try h.wake.wait_after(seen),
+            else => {},
         }
     }
     try testing.expect(nonce != .none);
     agent.answer(.{ .call_id = "not-this-call", .nonce = nonce }, true);
     agent.answer(.{ .call_id = call_id[0..call_id_len] }, true);
-    try testing.io.sleep(.fromMilliseconds(50), .awake);
+    // `answer` rejects mismatched call ids and nonces synchronously under `native.mutex`.
+    try testing.expect(h.native.waiting_approval);
+    try testing.expect(h.native.answer_allow == null);
     try testing.expectEqual(@as(?seam.Output, .pending), agent.next());
     try testing.expectEqualStrings("", t.runs.items);
     agent.answer(.{ .call_id = call_id[0..call_id_len], .nonce = nonce }, true);
@@ -3284,9 +3358,10 @@ test "agent core: cancel interrupts bash and leaves the dependent bash unstarted
     h.native.tools = t.tools();
     const agent = h.native.agent();
     try agent.prompt(.{ .text = "go" });
-    var waited: u32 = 0;
-    while (!t.started.load(.acquire) and waited < 5000) : (waited += 1)
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    try t.started_event.waitTimeout(
+        testing.io,
+        .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    );
     try testing.expect(t.started.load(.acquire));
     const before = std.Io.Timestamp.now(testing.io, .awake);
     try testing.expect(agent.abort());
@@ -3325,10 +3400,10 @@ test "agent core: interrupt after a shell write compares and refreshes the guide
     h.native.tools = t.tools();
     const agent = h.native.agent();
     try agent.prompt(.{ .text = "go" });
-    for (0..5000) |_| {
-        if (t.started.load(.acquire)) break;
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
+    try t.started_event.waitTimeout(
+        io,
+        .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    );
     try testing.expect(t.started.load(.acquire));
     const shell = try std.process.run(arena, io, .{
         .argv = &.{ "/bin/sh", "-c", "echo saved > output" },
@@ -4106,12 +4181,11 @@ test "agent recovery: cancel during backoff sends no extra HTTP request" {
     const agent = h.native.agent();
 
     try agent.prompt(.{ .text = "go" });
-    // Only backoff waits on this event. A server-side reply signal would race the wait.
-    const ready_ms_max = 5_000;
-    for (0..ready_ms_max) |_| {
-        if (@atomicLoad(std.Io.Event, &h.native.abort_call.event, .acquire) == .waiting) break;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
-    } else return error.BackoffNotReached;
+    // Only backoff sets `waiting_started` right before waiting on `abort_call.event`.
+    h.native.abort_call.waiting_started.waitTimeout(
+        testing.io,
+        .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    ) catch return error.BackoffNotReached;
     try testing.expect(agent.abort());
     try testing.expect(agent.next() == null);
     const bodies = try h.finish_recovery();
@@ -5304,6 +5378,9 @@ const StreamProof = struct {
     first_ms: ?i64 = null,
     count: u32 = 0,
     wait_ms: u32 = 60,
+    /// When set, `wait` blocks on `release[id - 1]` instead of sleeping `wait_ms`.
+    gate: bool = false,
+    release: [2]std.Io.Event = .{ .unset, .unset },
     /// The calls whose wait ended; the run thread adds, the test reads.
     ended: std.atomic.Value(u32) = .init(0),
 
@@ -5330,13 +5407,24 @@ const StreamProof = struct {
 
     fn wait(
         context: *anyopaque,
-        _: Catalog.CallId,
+        id: Catalog.CallId,
         _: std.mem.Allocator,
     ) error{OutOfMemory}!Catalog.Result {
         const proof: *StreamProof = @ptrCast(@alignCast(context));
-        testing.io.sleep(.fromMilliseconds(proof.wait_ms), .awake) catch |err| switch (err) {
-            error.Canceled => return .{ .text = "interrupted", .failed = true },
-        };
+        if (proof.gate) {
+            const index = @as(usize, @backingInt(id)) - 1;
+            proof.release[index].waitTimeout(
+                testing.io,
+                .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
+            ) catch |err| switch (err) {
+                error.Canceled => return .{ .text = "interrupted", .failed = true },
+                error.Timeout => return .{ .text = "timeout", .failed = true },
+            };
+        } else {
+            testing.io.sleep(.fromMilliseconds(proof.wait_ms), .awake) catch |err| switch (err) {
+                error.Canceled => return .{ .text = "interrupted", .failed = true },
+            };
+        }
         _ = proof.ended.fetchAdd(1, .release);
         return .{ .text = "" };
     }
@@ -5437,7 +5525,9 @@ test "agent core: a native streamed call holds its approval until the arguments 
             try held.reached_gate.waitTimeout(io, .{
                 .duration = .{ .raw = .fromSeconds(10), .clock = .awake },
             });
-            try io.sleep(.fromMilliseconds(30), .awake);
+            try tool.streams[0].stream.?.holding_gate.waitTimeout(io, .{
+                .duration = .{ .raw = .fromSeconds(10), .clock = .awake },
+            });
             try testing.expect(!held.asked.load(.acquire));
             call.args_json = PROOF_TAIL;
             try testing.expect(tools.stream(call));
@@ -5714,7 +5804,7 @@ test "agent core: a streamed run past its answer shows before the join: one star
     defer h.close();
     h.descriptor.wire = .responses;
     // The script's call waits past the end of the answer.
-    var proof: StreamProof = .{ .wait_ms = 400 };
+    var proof: StreamProof = .{ .gate = true };
     var tool: tools_module.codemode = .{
         .gpa = testing.allocator,
         .io = testing.io,
@@ -5728,8 +5818,41 @@ test "agent core: a streamed run past its answer shows before the join: one star
     h.native.set_tools_mode(.all);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt(.{ .text = "run the proof" });
-    try pull(&h.native, &out, null);
+    const agent = h.native.agent();
+    try agent.prompt(.{ .text = "run the proof" });
+    const w = &out.writer;
+    var released = false;
+    var waited: u32 = 0;
+    while (waited < 10_000) {
+        const seen = h.wake.snapshot();
+        const output = agent.next() orelse break;
+        switch (output) {
+            .pending => {
+                waited += 1;
+                try h.wake.wait_after(seen);
+            },
+            .message_end => |text| try w.print("end {s}\n", .{text}),
+            .tool_start => |start| {
+                try w.print("tool {s} {s}", .{ start.name, start.args });
+                if (start.parent.len > 0) try w.print(
+                    " in {s} as {s}",
+                    .{ start.parent, start.call_id },
+                );
+                try w.writeAll("\n");
+                if (!released and std.mem.eql(u8, start.call_id, "call_proof/1")) {
+                    try h.server.first_reply_done.waitTimeout(
+                        testing.io,
+                        .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
+                    );
+                    proof.release[0].set(testing.io);
+                    released = true;
+                }
+            },
+            .tool_end => |end| try w.print("result {s}\n", .{end.output}),
+            else => {},
+        }
+    }
+    try testing.expect(released);
     try h.finish();
     const lines = out.written();
     errdefer std.debug.print("outputs:\n{s}\n", .{lines});
@@ -5768,8 +5891,8 @@ test "agent core: a streamed run's nested calls show live, while the script stil
     try h.start(&replies, false);
     defer h.close();
     h.descriptor.wire = .responses;
-    // Each script call waits past the end of the answer.
-    var proof: StreamProof = .{ .wait_ms = 400 };
+    // Each script call waits on its gate until the client sees it start.
+    var proof: StreamProof = .{ .gate = true };
     var tool: tools_module.codemode = .{
         .gpa = testing.allocator,
         .io = testing.io,
@@ -5789,16 +5912,23 @@ test "agent core: a streamed run's nested calls show live, while the script stil
     const w = &out.writer;
     var waited: u32 = 0;
     while (waited < 10_000) {
+        const seen = h.wake.snapshot();
         const output = agent.next() orelse break;
         switch (output) {
             .pending => {
                 waited += 1;
-                try testing.io.sleep(.fromMilliseconds(1), .awake);
+                try h.wake.wait_after(seen);
             },
-            .tool_start => |start| try w.print(
-                "start {s} {d}\n",
-                .{ start.call_id, proof.ended.load(.acquire) },
-            ),
+            .tool_start => |start| {
+                try w.print(
+                    "start {s} {d}\n",
+                    .{ start.call_id, proof.ended.load(.acquire) },
+                );
+                if (std.mem.eql(u8, start.call_id, "call_proof/1"))
+                    proof.release[0].set(testing.io);
+                if (std.mem.eql(u8, start.call_id, "call_proof/2"))
+                    proof.release[1].set(testing.io);
+            },
             .tool_end => |end| try w.print(
                 "end {s} {d}\n",
                 .{ end.call_id, proof.ended.load(.acquire) },
@@ -8089,9 +8219,10 @@ test "agent core: context/compact during approval folds before the next request"
     const agent = h.native.agent();
     try agent.prompt(.{ .text = "Ship it." });
     const approval = wait: for (0..10_000) |_| {
+        const seen = h.wake.snapshot();
         const output = agent.next() orelse return error.TestUnexpectedResult;
         if (output == .approval) break :wait output.approval;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
+        if (output == .pending) try h.wake.wait_after(seen);
     } else return error.Timeout;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -8418,9 +8549,10 @@ test "agent core: metrics: fake prompt to first event and to completion" {
         try agent.prompt(.{ .text = "reply with PONG" });
         var waited: u32 = 0;
         while (waited < 100_000) : (waited += 1) {
+            const seen = h.wake.snapshot();
             const output = agent.next() orelse break;
             if (output == .pending) {
-                try testing.io.sleep(.fromMicroseconds(20), .awake);
+                try h.wake.wait_after(seen);
                 continue;
             }
             if (firsts[run] == 0)
@@ -8707,12 +8839,13 @@ fn foreground_status(route: StatusRoute) !void {
     var released = false;
     for (0..15_000) |_| {
         if (!runner.busy()) break;
-        if (runner.waits_for_agent()) {
-            try io.sleep(.fromMilliseconds(1), .awake);
-            runner.agent_woke();
-        }
+        const seen = h.wake.snapshot();
         const start = out.written().len;
         try runner.step();
+        if (runner.waits_for_agent()) {
+            try h.wake.wait_after(seen);
+            runner.agent_woke();
+        }
         const event = out.written()[start..];
         if (!released and std.mem.find(u8, event, "\"status_text\":\"phase one\"") != null) {
             try testing.expect(route != .held);
@@ -8830,11 +8963,7 @@ test "image input: the runner sends prompt, steer and queue images and stores th
             "\"mode\":\"steer\",\"input\":{\"text\":\"" ++ steer ++ "\"," ++ images ++ "}}}");
         var steps: u32 = 0;
         while (runner.busy() and steps < 10_000) : (steps += 1) {
-            if (runner.waits_for_agent()) {
-                try testing.io.sleep(.fromMilliseconds(1), .awake);
-                runner.agent_woke();
-            }
-            try runner.step();
+            if (!try step_runner(&runner, &h.wake)) break;
         }
         try testing.expect(!runner.busy());
         try testing.expectEqual(2, runner.turns);
@@ -8931,12 +9060,7 @@ test "runner restart restores saved answer usage for session stats and read" {
             try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
                 "\"params\":{\"session\":\"s_test\",\"input\":{\"text\":\"answer\"}}}");
             for (0..10_000) |_| {
-                if (runner.waits_for_agent()) {
-                    try testing.io.sleep(.fromMilliseconds(1), .awake);
-                    runner.agent_woke();
-                }
-                if (!runner.wants_step()) break;
-                try runner.step();
+                if (!try step_runner(&runner, &first.wake)) break;
             }
             try testing.expect(!runner.busy());
         }
@@ -9059,12 +9183,7 @@ fn saved_prompt_after_restart(comptime mode: @import("../wire/protocol.zig").Tur
         var runner = try Runner.open(gpa, testing.io, &out.writer, options);
         defer runner.close();
         for (0..10_000) |_| {
-            if (runner.waits_for_agent()) {
-                try testing.io.sleep(.fromMilliseconds(1), .awake);
-                runner.agent_woke();
-            }
-            if (!runner.wants_step()) break;
-            try runner.step();
+            if (!try step_runner(&runner, &h.wake)) break;
         }
         try testing.expect(!runner.busy());
         try testing.expectEqual(2, runner.turns);
@@ -9129,12 +9248,7 @@ test "runner restart delivers a saved worker completion once to the parent provi
     try runner.mail_watch();
     try testing.expect(runner.busy());
     for (0..10_000) |_| {
-        if (runner.waits_for_agent()) {
-            try io.sleep(.fromMilliseconds(1), .awake);
-            runner.agent_woke();
-        }
-        if (!runner.wants_step()) break;
-        try runner.step();
+        if (!try step_runner(&runner, &h.wake)) break;
     }
     try testing.expect(!runner.busy());
     try testing.expectEqual(0, try worker_db.mail_unread(runner.project_db, parent));
@@ -9529,22 +9643,20 @@ test "agent core: a steer sent during the fold reaches the provider and the save
     var h: Harness = undefined;
     try h.start(&replies, false);
     defer h.close();
-    h.server.frame_delay_ms = 75;
+    h.server.hold_first_frame = true;
     h.native.log = log.log();
     h.native.set_fold_at(12);
     h.native.set_fold_keep(9);
     const agent = h.native.agent();
     try agent.prompt(.{ .text = "two" });
-    for (0..2000) |_| {
-        h.server.mutex.lockUncancelable(testing.io);
-        const started = h.server.served == 1 and h.server.responding == 1;
-        h.server.mutex.unlock(testing.io);
-        if (started) break;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
-    } else return error.Timeout;
+    try h.server.first_frame_sent.waitTimeout(
+        testing.io,
+        .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    );
     try testing.expect(try agent.steer(.{ .text = "steer during fold" }));
     // The summary itself exceeds the tiny test threshold; do not request another fold.
     h.native.set_fold_at(0);
+    h.server.first_frame_release.set(testing.io);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try pull(&h.native, &out, null);
@@ -10662,9 +10774,10 @@ test "harness reference: batch bash commands see earlier bash writes" {
     var second: []const u8 = "";
     const event_polls_max = 10_000;
     for (0..event_polls_max) |_| {
+        const seen = h.wake.snapshot();
         const event = agent.next() orelse break;
         switch (event) {
-            .pending => try testing.io.sleep(.fromMilliseconds(1), .awake),
+            .pending => try h.wake.wait_after(seen),
             .tool_end => |end| {
                 if (count >= order.len) return error.TestUnexpectedResult;
                 order[count] = try arena.dupe(u8, end.call_id);
@@ -10992,15 +11105,18 @@ test "agent credential rotation: required model credits end a Claude worker with
     const agent = h.native.agent();
     try agent.prompt(.{ .text = "continue" });
     const end: @import("../workers/wire.zig").End = end: {
-        for (0..10_000) |_| switch (agent.next() orelse return error.MissingRefusal) {
-            .pending => try testing.io.sleep(.fromMilliseconds(1), .awake),
-            .failure => |f| break :end .{
-                .status = .failed,
-                .text = f.text,
-                .provider_end = f.provider_end,
-            },
-            else => return error.ExpectedPermanentRefusal,
-        };
+        for (0..10_000) |_| {
+            const seen = h.wake.snapshot();
+            switch (agent.next() orelse return error.MissingRefusal) {
+                .pending => try h.wake.wait_after(seen),
+                .failure => |f| break :end .{
+                    .status = .failed,
+                    .text = f.text,
+                    .provider_end = f.provider_end,
+                },
+                else => return error.ExpectedPermanentRefusal,
+            }
+        }
         return error.Timeout;
     };
     try testing.expectEqualStrings("HTTP 429: " ++ reason, end.text);

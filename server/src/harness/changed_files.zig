@@ -243,16 +243,19 @@ test "harness changed files: written and deleted files since the start, sorted" 
     try git.run(arena, root, &.{ "add", "." });
     try git.run(arena, root, &.{ "commit", "-q", "-m", "x" });
     try tmp.dir.writeFile(io, .{ .sub_path = "before.txt", .data = "x\n" });
+    const now_ns = Io.Timestamp.now(io, .real).nanoseconds;
+    const before_stamp: Io.Timestamp = .{ .nanoseconds = now_ns - 2 * std.time.ns_per_s };
+    try tmp.dir.setTimestamps(io, "before.txt", .{ .modify_timestamp = .{ .new = before_stamp } });
 
     var changed: ChangedFiles = .init(testing.allocator, io);
     defer changed.deinit();
     // A file written before the start is not the command's.
-    const start = Io.Timestamp.now(io, .real);
-    // Linux stamps a file with a coarse clock: a write right after the start can get an
-    // earlier time.
-    try io.sleep(.fromMilliseconds(30), .awake);
+    const start: Io.Timestamp = .{ .nanoseconds = now_ns - std.time.ns_per_s };
+    const after_stamp: Io.Timestamp = .{ .nanoseconds = now_ns };
     try tmp.dir.writeFile(io, .{ .sub_path = "z.txt", .data = "z\n" });
+    try tmp.dir.setTimestamps(io, "z.txt", .{ .modify_timestamp = .{ .new = after_stamp } });
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "a\n" });
+    try tmp.dir.setTimestamps(io, "a.txt", .{ .modify_timestamp = .{ .new = after_stamp } });
     try tmp.dir.deleteFile(io, "old.txt");
     const first = try changed.since(arena, root, start);
     try testing.expectEqual(3, first.len);
@@ -333,16 +336,22 @@ test "harness changed files: new, nested, same-size, deleted, staged and moved f
             .want = &.{"moved/dir/z.txt"},
         },
     };
+    const base_ns = Io.Timestamp.now(io, .real).nanoseconds;
     for (steps, 0..) |step, index| {
-        const start = Io.Timestamp.now(io, .real);
-        // Linux stamps a file with a coarse clock: a write right after the start can get an
-        // earlier time.
-        try io.sleep(.fromMilliseconds(30), .awake);
-        for (step.writes) |write| try git.put(tmp.dir, write[0], write[1]);
+        const start: Io.Timestamp = .{
+            .nanoseconds = base_ns + @as(i96, @intCast(index + 1)) * std.time.ns_per_s,
+        };
+        for (step.writes) |write| {
+            try git.put(tmp.dir, write[0], write[1]);
+            try tmp.dir.setTimestamps(io, write[0], .{ .modify_timestamp = .{ .new = start } });
+        }
         if (step.delete.len > 0) try tmp.dir.deleteFile(io, step.delete);
         if (step.stage.len > 0) try git.run(arena, root, &.{ "add", step.stage });
         if (step.rename[0].len > 0) try tmp.dir.rename(step.rename[0], tmp.dir, step.rename[1], io);
-        for (step.then) |write| try git.put(tmp.dir, write[0], write[1]);
+        for (step.then) |write| {
+            try git.put(tmp.dir, write[0], write[1]);
+            try tmp.dir.setTimestamps(io, write[0], .{ .modify_timestamp = .{ .new = start } });
+        }
         const got = try changed.since(arena, root, start);
         if (got.len != step.want.len) {
             std.debug.print("step {d}: got {d} paths\n", .{ index, got.len });

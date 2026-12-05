@@ -318,10 +318,10 @@ test "lifeline: this process is alive; another start or a gone owner is not" {
     try testing.expect(owners_of(testing.io, &env, true).gone);
 }
 
-var file_gone_flag: std.atomic.Value(bool) = .init(false);
+var file_gone_event: std.Io.Event = .unset;
 
 fn mark_file_gone() void {
-    file_gone_flag.store(true, .release);
+    file_gone_event.set(testing.io);
 }
 
 test "lifeline: watch_file fires when the write end of a pipe closes" {
@@ -337,21 +337,15 @@ test "lifeline: watch_file fires when the write end of a pipe closes" {
     defer if (write_open) {
         _ = std.c.close(fds[1]);
     };
-    file_gone_flag.store(false, .release);
+    file_gone_event = .unset;
     const read_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
     try watch_file(testing.io, read_file, mark_file_gone);
-    try testing.expect(!file_gone_flag.load(.acquire));
+    try testing.expect(!file_gone_event.isSet());
     _ = std.c.close(fds[1]);
     write_open = false;
-    var fired = false;
-    for (0..100) |_| {
-        if (file_gone_flag.load(.acquire)) {
-            fired = true;
-            break;
-        }
-        try testing.io.sleep(.fromMilliseconds(10), .awake);
-    }
-    try testing.expect(fired);
+    try file_gone_event.waitTimeout(testing.io, .{
+        .duration = .{ .clock = .awake, .raw = .fromSeconds(5) },
+    });
     _ = std.c.close(fds[0]);
     read_open = false;
 }

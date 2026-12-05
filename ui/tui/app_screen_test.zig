@@ -201,7 +201,7 @@ const Screen = struct {
                 std.debug.print("ymir-tui ended: {any}\n{s}\n", .{ tui.term(), text });
                 return error.TuiEnded;
             }
-            try testing.io.sleep(.fromMilliseconds(POLL_MS), .awake);
+            wait_pty_or_exit(pty.master, tui.pid, 500);
         }
         const text = try screen.terminal.plainString(gpa);
         defer gpa.free(text);
@@ -217,11 +217,53 @@ const Screen = struct {
                 if (pty.master >= 0) screen.pump(pty.master, stream);
                 return;
             }
-            try testing.io.sleep(.fromMilliseconds(POLL_MS), .awake);
+            wait_pty_or_exit(pty.master, tui.pid, 500);
         }
         return error.TuiStillRuns;
     }
 };
+
+fn wait_pty_or_exit(master: posix.fd_t, pid: posix.pid_t, timeout_ms: u32) void {
+    if (comptime @import("builtin").os.tag.isDarwin()) {
+        const kq = c.kqueue();
+        if (kq >= 0) {
+            defer _ = c.close(kq);
+            var changes: [2]c.Kevent = undefined;
+            var n: usize = 0;
+            changes[n] = .{
+                .ident = @intCast(pid),
+                .filter = c.EVFILT.PROC,
+                .flags = c.EV.ADD | c.EV.ONESHOT,
+                .fflags = c.NOTE.EXIT,
+                .data = 0,
+                .udata = 0,
+            };
+            n += 1;
+            if (master >= 0) {
+                changes[n] = .{
+                    .ident = @intCast(master),
+                    .filter = c.EVFILT.READ,
+                    .flags = c.EV.ADD | c.EV.ONESHOT,
+                    .fflags = 0,
+                    .data = 0,
+                    .udata = 0,
+                };
+                n += 1;
+            }
+            var out: [2]c.Kevent = undefined;
+            const ts: c.timespec = .{
+                .sec = @intCast(timeout_ms / 1000),
+                .nsec = @intCast((timeout_ms % 1000) * 1_000_000),
+            };
+            _ = c.kevent(kq, changes[0..n].ptr, @intCast(n), &out, out.len, &ts);
+            return;
+        }
+    }
+    if (master >= 0) {
+        var pfd = [1]c.pollfd{.{ .fd = master, .events = c.POLL.IN, .revents = 0 }};
+        _ = c.poll(&pfd, 1, @intCast(timeout_ms));
+    }
+}
 
 const METHOD_TIMEOUT_MS = 5000;
 const SOCKET_SUFFIX = "/run/host/server.sock";
