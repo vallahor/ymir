@@ -38,6 +38,7 @@ const json = std.json;
 const common = @import("common.zig");
 const fixture = @import("headless_fixture.zig");
 const safe_root = @import("safe_root");
+const state_db = @import("state_db");
 
 const USAGE = "usage: headless_check GUI [--jobs N] [SCRIPT...]\n";
 const FOLDER = "ui/gui/testdata/headless";
@@ -132,6 +133,7 @@ const Job = struct {
     has_fixture: bool,
     fixture: ?[]const u8 = null,
     fixture_args: []const []const u8 = &.{},
+    session: ?[]const u8 = null,
     project: ?[]const u8 = null,
     socket: []const u8 = "",
     handle: Handle = 0,
@@ -1314,6 +1316,7 @@ fn start_job(ctx: *Ctx, job: *Job, vars: *Vars, work: []const u8) Fatal!bool {
     const resume_last = std.mem.eql(u8, job.name, "real_continue") or
         std.mem.eql(u8, job.name, "real_new_chat");
     if (resume_last) try argv.append(ctx.arena, "-c");
+    if (job.session) |sid| try argv.appendSlice(ctx.arena, &.{ "--session", sid });
     if (job.project) |project| try argv.append(ctx.arena, project);
     const paths: []const []const u8 = if (job.fixture) |file| &.{file} else &.{};
     try guard_job(ctx, job, job.project orelse work, work, vars.*, paths);
@@ -1601,6 +1604,118 @@ fn needs_files_host(name: []const u8) bool {
     return false;
 }
 
+/// Real-host fixture for `history_window`: a 260-item session on a private ymir-server host,
+/// so the GUI opens with the 200-item `auto` tail and fetches older items on scroll to top.
+fn history_window_setup(ctx: *Ctx, job: *Job, index: usize) Fatal!RealSetup {
+    const sid = "hw_long";
+    const total_items: u32 = 260;
+    const created_ms: i64 = 1_761_700_000_000;
+    var vars, const work = try vars_of(ctx, index);
+    const base = common.dir_name(work);
+    const project = try init_project(ctx, try child_dir(ctx, base, "proj"), vars, false);
+    const state = vars.get("YMIR_STATE_DIR").?;
+    const listen = try child_dir(ctx, try child_dir(ctx, state, "run"), "host");
+    const expected_socket = try ctx.join(&.{ listen, "server.sock" });
+    try guard_job(ctx, job, project, work, vars, &.{expected_socket});
+
+    const local_dir = try ctx.join(&.{ project, ".ymir", "local" });
+    const sess_dir = try ctx.join(&.{ local_dir, "sessions", sid });
+    try safe_check(ctx, ctx.root.?, project, &.{ local_dir, sess_dir });
+    std.Io.Dir.cwd().createDirPath(ctx.io, sess_dir) catch |err|
+        return ctx.die("history_window dir: {t}", .{err});
+    const sess_db_path = try ctx.join(&.{ sess_dir, "session.db" });
+    const sess_db_z = try ctx.arena.dupeSentinel(u8, sess_db_path, 0);
+    var refusal: state_db.Refusal = .{};
+    var sdb = state_db.open(.session, sess_db_z, .read_write, &refusal) catch |err|
+        return ctx.die("history_window session db: {t}", .{err});
+    defer sdb.close();
+    sdb.exec("BEGIN") catch |err| return ctx.die("history_window begin: {t}", .{err});
+    {
+        var meta = sdb.prepare(
+            "INSERT INTO meta(k, id, created, title) VALUES (0, ?, ?, 'History window')",
+        ) catch |err| return ctx.die("history_window meta: {t}", .{err});
+        defer meta.finalize();
+        meta.bind_text(1, sid) catch |err| return ctx.die("history_window meta: {t}", .{err});
+        meta.bind_int(2, created_ms) catch |err|
+            return ctx.die("history_window meta: {t}", .{err});
+        _ = meta.step() catch |err| return ctx.die("history_window meta: {t}", .{err});
+    }
+    {
+        var ev = sdb.prepare(
+            "INSERT INTO event(seq, type, item, at, data) " ++
+                "VALUES (?, 'item.completed', ?, ?, '{}')",
+        ) catch |err| return ctx.die("history_window event: {t}", .{err});
+        defer ev.finalize();
+        var it = sdb.prepare(
+            "INSERT INTO item(id, seq, kind, data) VALUES (?, ?, 'user_message', ?)",
+        ) catch |err| return ctx.die("history_window item: {t}", .{err});
+        defer it.finalize();
+        var id_buf: [24]u8 = undefined;
+        var data_buf: [192]u8 = undefined;
+        for (0..total_items) |i| {
+            const seq: i64 = @intCast(i + 1);
+            const item_id = std.mem.print(&id_buf, "hw_{d}", .{i}) catch unreachable;
+            const payload = std.mem.print(
+                &data_buf,
+                "{{\"id\":\"hw_{d}\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+                    "\"at\":\"2026-01-01T00:00:00Z\"," ++
+                    "\"data\":{{\"text\":\"HW{d:0>3} history item\"}}}}",
+                .{ i, i },
+            ) catch unreachable;
+            ev.reset();
+            ev.bind_int(1, seq) catch |err| return ctx.die("history_window ev: {t}", .{err});
+            ev.bind_text(2, item_id) catch |err|
+                return ctx.die("history_window ev: {t}", .{err});
+            ev.bind_int(3, created_ms) catch |err|
+                return ctx.die("history_window ev: {t}", .{err});
+            _ = ev.step() catch |err| return ctx.die("history_window ev: {t}", .{err});
+            it.reset();
+            it.bind_text(1, item_id) catch |err|
+                return ctx.die("history_window it: {t}", .{err});
+            it.bind_int(2, seq) catch |err| return ctx.die("history_window it: {t}", .{err});
+            it.bind_text(3, payload) catch |err|
+                return ctx.die("history_window it: {t}", .{err});
+            _ = it.step() catch |err| return ctx.die("history_window it: {t}", .{err});
+        }
+    }
+    sdb.exec("COMMIT") catch |err| return ctx.die("history_window commit: {t}", .{err});
+
+    const proj_db_path = try ctx.join(&.{ local_dir, "project.db" });
+    const proj_db_z = try ctx.arena.dupeSentinel(u8, proj_db_path, 0);
+    var pdb = state_db.open(.project, proj_db_z, .read_write, &refusal) catch |err|
+        return ctx.die("history_window project db: {t}", .{err});
+    defer pdb.close();
+    {
+        var ps = pdb.prepare(
+            "INSERT INTO session(id, kind, title, created, last_seq, last_active) " ++
+                "VALUES (?, 'user', 'History window', ?, ?, ?)",
+        ) catch |err| return ctx.die("history_window ps: {t}", .{err});
+        defer ps.finalize();
+        ps.bind_text(1, sid) catch |err| return ctx.die("history_window ps: {t}", .{err});
+        ps.bind_int(2, created_ms) catch |err| return ctx.die("history_window ps: {t}", .{err});
+        ps.bind_int(3, total_items) catch |err|
+            return ctx.die("history_window ps: {t}", .{err});
+        ps.bind_int(4, created_ms) catch |err| return ctx.die("history_window ps: {t}", .{err});
+        _ = ps.step() catch |err| return ctx.die("history_window ps: {t}", .{err});
+    }
+
+    vars.set("YMIR_HEADLESS_REAL", "1");
+    const host_argv = &.{ ctx.server, "--host", "--state", state, "--project", project };
+    const host, const address = try spawn_ready(
+        ctx,
+        try clean(ctx, host_argv, vars),
+        work,
+        "ready unix:",
+        "the history_window host",
+    );
+    const same = std.mem.eql(u8, address, expected_socket);
+    try ctx.expect(same, "refuse unexpected host socket: {s}", .{address});
+    job.project = project;
+    job.session = sid;
+    job.socket = expected_socket;
+    return .{ vars, work, try ctx.arena.dupe(Handle, &.{host}) };
+}
+
 fn body(ctx: *Ctx, scripts: []const []const u8) BodyError!void {
     try make_root(ctx); // No nested script, including a fixture builder, runs before the guard.
     if (ctx.offline) try check_offline(ctx);
@@ -1660,6 +1775,16 @@ fn body(ctx: *Ctx, scripts: []const []const u8) BodyError!void {
             if (job.real != null) {
                 // A host or provider that does not start fails this script only.
                 if (real_setup(ctx, job, next_index)) |set| {
+                    vars, work, job.extra = set;
+                } else |err| switch (err) {
+                    error.Fatal => {
+                        ready = false;
+                        why = ctx.message;
+                    },
+                    else => |rest| return rest,
+                }
+            } else if (std.mem.eql(u8, job.name, "history_window")) {
+                if (history_window_setup(ctx, job, next_index)) |set| {
                     vars, work, job.extra = set;
                 } else |err| switch (err) {
                     error.Fatal => {
