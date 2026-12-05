@@ -29,6 +29,7 @@ const approval_module = @import("../policy/approval.zig");
 const age_text = @import("../agent/focus.zig").age_text;
 const clip_utf8 = @import("status_push.zig").clip_utf8;
 const policy_layers = @import("../policy/layers.zig");
+const settings_layers = @import("../settings/layers.zig");
 const link = @import("link.zig");
 const notes_module = @import("../agent/notes.zig");
 const harness_catalog = @import("../harness/catalog.zig");
@@ -45,6 +46,9 @@ const Run = run_module.Run;
 db: db_module.Db,
 planner_db: db_module.Db,
 session_db: []const u8 = "",
+root: []const u8 = "",
+global_settings: ?[]const u8 = null,
+tree: settings_layers.Tree = .{ .trusted = null },
 io: ?std.Io = null,
 scout: ?start_scout.Context = null,
 control: Control,
@@ -876,7 +880,12 @@ fn dispatch(
                 coordinator.stop orelse &NO_STOP,
             );
         },
-        .read_link => link.tool(arena, coordinator.io, try coordinator.runs_dir(arena), args_json),
+        .read_link => link.tool_in(
+            arena,
+            coordinator.query_place(),
+            try coordinator.runs_dir(arena),
+            args_json,
+        ),
     };
 }
 
@@ -3808,6 +3817,10 @@ pub fn query_place(coordinator: Coordinator) query_module.Place {
         .planner = coordinator.planner_db,
         .session = coordinator.session_db,
         .caller = coordinator.caller,
+        .io = coordinator.io,
+        .root = coordinator.root,
+        .global_settings = coordinator.global_settings,
+        .tree = coordinator.tree,
     };
 }
 

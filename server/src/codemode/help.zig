@@ -378,26 +378,28 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "db", "db{name?:\"project\"|\"session\"|\"planner\"|id|path (project), sql:string, args?:any[], " ++
         "limit?:integer (200, max 2000), schema?:boolean} -> {columns, rows={{col=value}}, " ++
         "count, more, text}: one read-only SELECT (or PRAGMA table_info); a session or run " ++
-        "id opens its session.db. Tables and columns that hold credentials are refused. " ++
-        "Ymir's own files show only your session tree (your session and its runs): run, " ++
-        "event, mail, kv, run_result, run_test, run_summary and planner tables read through " ++
-        "views of it; other tables of project.db and planner.db, main.<table>, EXPLAIN and " ++
-        "the session.db of another session are refused (use query{}). Cells past 4000 bytes " ++
-        "are cut. tostring gives a tab table. schema=true (no sql): every table with its " ++
-        "columns and the project's db notes (.ymir/notes.json); rows {table, columns, note}." },
+        "id opens its session.db, also another session's unless its settings lock it. Tables " ++
+        "and columns that hold credentials are refused. project and planner show only your " ++
+        "session tree (your session and its runs): run, event, mail, kv, run_result, " ++
+        "run_test, run_summary and planner tables read through views of it; other tables of " ++
+        "project.db and planner.db, main.<table> and EXPLAIN are refused (use query{}). " ++
+        "Cells past 4000 bytes are cut. tostring gives a tab table. schema=true (no sql): " ++
+        "every table with its columns and the project's db notes (.ymir/notes.json); rows " ++
+        "{table, columns, note}." },
     .{ "query", "query{from:entity, where?:{field=value | " ++
         "{gt=,lt=,ge=,le=,like=,[\"in\"]={...},null=true}}, select?:field|field[], " ++
         "order?:field|field[] (\"-field\": descending), limit?:integer (20, max 200), " ++
-        "count?:true, group?:field|field[], of?:session or run id (messages, " ++
-        "session_settings)} -> {columns, rows={{field=value}}, count, more, text}: typed " ++
+        "count?:true, group?:field|field[], of?:session or run id} -> {columns, " ++
+        "rows={{field=value}}, count, more, text}: typed " ++
         "rows of ymir's own databases with no SQL. Entities: runs, events, mail, messages, " ++
         "settings, session_settings, kv, lessons, plans, steps, criteria, entries, " ++
         "decisions, plan_runs, plan_sessions, reports, checks; a field of a related entity " ++
         "is \"relation.field\" (runs: plan.title). count=true or group gives {group fields..., " ++
         "count}. An unknown entity, field or operator, or a value of the wrong type, raises " ++
-        "with the valid names.\nResults are your session tree's only (your session, its runs, " ++
-        "their mail, plans and conversations); of= takes only a session or run of " ++
-        "it.\nDefaults: a filter you do not name is yours (plan entities: your plan, a " ++
+        "with the valid names.\nResults are your session tree's (your session, its runs, " ++
+        "their mail, plans and conversations); of= names another session or run to read its " ++
+        "tree instead. A session that its settings lock is refused.\nDefaults: a filter you do " ++
+        "not name is yours (plan entities: your plan, a " ++
         "worker's entries and criteria also its step; mail: to or from you; a worker's " ++
         "events: its run); \"me\" and \"mine\" name you, your plan and step; text starts with " ++
         "the scope, e.g. query{from=\"entries\"} in a worker of plan 900 step 2 -> \"scope: " ++

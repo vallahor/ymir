@@ -543,6 +543,7 @@ fn open_coordination(
     session_id: []const u8,
     own_db: []const u8,
     worker_run: ?WorkerRun,
+    tree: settings_layers.Tree,
 ) OpenCoordinationError!bool {
     const os = paths.Os.native;
     const project_db = try paths.project_file(arena, os, root, .project_db);
@@ -580,6 +581,8 @@ fn open_coordination(
         .caller = caller,
         .root = root,
         .session_db = own_db,
+        .global_settings = layout.settings_file,
+        .tree = tree,
     });
     return true;
 }
@@ -996,6 +999,7 @@ pub fn run(
         session_id,
         own_db,
         worker_run,
+        workspace_trust.tree(),
     ) catch |err| no_tools: {
         std.log.warn("coordination: the tools did not open: {t}", .{err});
         break :no_tools null;
@@ -5820,6 +5824,7 @@ test "runner process: the coordination caller has the role of the run's agent; a
             "yw_1",
             "",
             .{ .id = "yw_1", .agent = case.agent },
+            .{ .trusted = null },
         ));
         defer coordination.deinit();
         try testing.expectEqual(case.role, coordination.coordinator.caller.role);
@@ -5841,6 +5846,7 @@ test "runner process: the coordination caller has the role of the run's agent; a
         "s_1",
         "",
         null,
+        .{ .trusted = null },
     ));
     defer coordination.deinit();
     try testing.expectEqual(Coordinator.Role.main, coordination.coordinator.caller.role);
@@ -5923,6 +5929,7 @@ test "runner process: a turn that the wait tool ended writes a wait end line" {
         "yw_1",
         "",
         .{ .id = "yw_1", .agent = .worker },
+        .{ .trusted = null },
     ));
     defer coordination.deinit();
     const waiting = try coordination.coordinator.call(
@@ -9682,6 +9689,7 @@ const CoordinationRig = struct {
             rig.session_id,
             "",
             run_row,
+            .{ .trusted = null },
         )) return error.NoCoordination;
     }
 

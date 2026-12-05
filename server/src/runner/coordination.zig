@@ -41,6 +41,7 @@ const limits_module = @import("../workers/limits.zig");
 const red_green_run = @import("red_green_run.zig");
 const housekeeping = @import("../workers/housekeeping.zig");
 const worker_query = @import("../workers/query.zig");
+const settings_layers = @import("../settings/layers.zig");
 const agent_module = @import("agent.zig");
 const policy_check = @import("../policy/check.zig");
 const proc_stacks = @import("../platform/proc_stacks.zig");
@@ -118,6 +119,10 @@ pub const Options = struct {
     root: []const u8 = "",
     /// The caller's session.db: its context for a consult with `context=full`; empty: none.
     session_db: []const u8 = "",
+    /// Global settings file path for cross-session lock checks; null: none.
+    global_settings: ?[]const u8 = null,
+    /// Trust state of the project working tree.
+    tree: settings_layers.Tree = .{ .trusted = null },
 };
 
 pub const OpenError = store.OpenError || db_module.Error || std.Io.net.IpAddress.BindError;
@@ -168,6 +173,9 @@ pub fn open(
             .db = db,
             .planner_db = planner_db,
             .session_db = options.session_db,
+            .root = options.root,
+            .global_settings = options.global_settings,
+            .tree = options.tree,
             .io = io,
             .control = .{
                 .context = coordination,
@@ -2802,10 +2810,25 @@ fn read_worker_look(
             .details_json = "{\"workers\":[],\"text\":\"" ++ NO_LIVE_WORKERS ++ "\"}",
         };
     }
-    if (helper == .brief_of) {
+    if (!all) {
         const run = try parse_args(run_module.Run, arena, statement.column_text(0));
-        const answer = try arena.dupe(u8, statement.column_text(1));
-        return coordination.worker_brief(arena, &run, answer);
+        const place = coordination.coordinator.query_place();
+        const own = try worker_query.tree_id(place, run.id);
+        switch (try worker_query.check_peer_read(place, arena, run.id, own)) {
+            .own, .cross => {},
+            .locked => |layer| return .{
+                .text = try arena.print(
+                    "worker: {s} is locked by its {s} settings (cross_read); " ++
+                        "another session cannot read it",
+                    .{ run.id, layer.name() },
+                ),
+                .failed = true,
+            },
+        }
+        if (helper == .brief_of) {
+            const answer = try arena.dupe(u8, statement.column_text(1));
+            return coordination.worker_brief(arena, &run, answer);
+        }
     }
     return coordination.worker_activity(arena, &statement, args);
 }
@@ -3775,6 +3798,27 @@ fn worker(
         if (brief.failed) return brief;
         return with_text(arena, .{ .text = brief.text }, .{ .text = .{ .text = brief.text } });
     }
+    const place = coordination.coordinator.query_place();
+    const own = worker_query.tree_id(place, found.id) catch |err|
+        return failed(arena, "worker", err);
+    const access = worker_query.check_peer_read(
+        place,
+        arena,
+        found.id,
+        own,
+    ) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        error.Canceled => return .{ .text = "worker: Canceled", .failed = true },
+        else => |e| return failed(arena, "worker", e),
+    };
+    if (access == .locked) return .{
+        .text = try arena.print(
+            "worker: {s} is locked by its {s} settings (cross_read); " ++
+                "another session cannot read it",
+            .{ found.id, access.locked.name() },
+        ),
+        .failed = true,
+    };
     const shown = coordination.worker_text(arena, &found, .status, 0, "", false) catch |err|
         return failed(arena, "worker", err);
     return with_text(arena, .{ .text = shown.text }, .{ .text = .{ .text = shown.text } });
@@ -11926,6 +11970,10 @@ const QueryFixture = struct {
             \\INSERT INTO agent_message (at,data) VALUES (1,'{"role":"user"}');
             \\INSERT INTO setting (key,value,at) VALUES ('model','"secret"',1);
         );
+        try fixture.tmp.dir.writeFile(testing.io, .{
+            .sub_path = "repo/.ymir/local/sessions/s_two/settings.json",
+            .data = "{\"cross_read\":\"locked\"}",
+        });
     }
 
     fn seed_main_session(fixture: *QueryFixture, refusal: *store.Refusal) !void {
@@ -12275,12 +12323,12 @@ const QUERY_REFERENCE_DB = [_]QueryReferenceCase{
     },
     .{
         .code = "db{name=\"s_two\", sql=\"SELECT * FROM setting\"}",
-        .want = "s_two is not of your session tree",
+        .want = "s_two is locked by its session settings (cross_read)",
         .bad = true,
     },
     .{
         .code = "db{name=\"s_two\", sql=\"SELECT * FROM agent_message\"}",
-        .want = "s_two is not of your session tree",
+        .want = "s_two is locked by its session settings (cross_read)",
         .bad = true,
     },
 };
@@ -12517,12 +12565,12 @@ const QUERY_REFERENCE_HIDDEN = [_]QueryReferenceCase{
     },
     .{
         .code = "query{from=\"messages\", of=\"s_two\"}",
-        .want = "query: of=s_two is not of your session tree",
+        .want = "query: of=s_two is locked by its session settings (cross_read)",
         .bad = true,
     },
     .{
         .code = "query{from=\"session_settings\", of=\"yw_x\"}",
-        .want = "query: of=yw_x is not of your session tree",
+        .want = "query: of=yw_x is locked by its session settings (cross_read)",
         .bad = true,
     },
     .{
@@ -12642,12 +12690,12 @@ const QUERY_REFERENCE_HIDDEN = [_]QueryReferenceCase{
     },
     .{
         .code = "db{name=\"s_two\", sql=\"SELECT * FROM setting\"}",
-        .want = "s_two is not of your session tree",
+        .want = "s_two is locked by its session settings (cross_read)",
         .bad = true,
     },
     .{
         .code = "db{name=\"s_two\", sql=\"SELECT * FROM agent_message\"}",
-        .want = "s_two is not of your session tree",
+        .want = "s_two is locked by its session settings (cross_read)",
         .bad = true,
     },
     .{
@@ -12870,7 +12918,7 @@ test "query reference: named message projection checks its owner and preserves t
     try fixture.main_db.exec("UPDATE meta SET id='s_two' WHERE k=0");
     const denied = try fixture.run(script);
     try testing.expect(denied.failed);
-    try testing.expect(std.mem.find(u8, denied.text, "not of your session tree") != null);
+    try testing.expect(std.mem.find(u8, denied.text, "not a readable session database") != null);
 }
 
 test "explicit session paths and aliases require the current owner" {
@@ -12905,6 +12953,10 @@ test "descendant conversation scope through transcript, db and messages" {
     var fixture: QueryFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "repo/.ymir/local/sessions/s_one/settings.json",
+        .data = "{\"cross_read\":\"locked\"}",
+    });
     fixture.worker();
     const arena = fixture.memory.allocator();
     const ids = [_][]const u8{
@@ -12956,7 +13008,12 @@ test "descendant conversation scope through transcript, db and messages" {
                 const result = try fixture.run(code);
                 const allowed = i < 2 or (supervisor and i == 2);
                 const payload = try arena.print("payload-{s}", .{id});
-                const marker = if (allowed) payload else "not of your session tree";
+                const marker = if (allowed)
+                    payload
+                else if (i >= 4)
+                    "not a readable"
+                else
+                    "locked by its session settings (cross_read)";
                 const matched = std.mem.find(u8, result.text, marker) != null;
                 const leaked = !allowed and (std.mem.find(u8, result.text, payload) != null or
                     std.mem.find(u8, result.details_json, payload) != null);
@@ -13049,7 +13106,11 @@ test "query reference: database classification by file" {
             "{{\"name\":\"{s}\",\"sql\":\"SELECT * FROM setting\"}}",
             .{name},
         ));
-        const outside = std.mem.find(u8, result.text, "is not of your session tree") != null;
+        const want = if (std.mem.eql(u8, name, "two_link.db"))
+            "is locked by its session settings (cross_read)"
+        else
+            "not a readable SQLite file of this project or checkout";
+        const outside = std.mem.find(u8, result.text, want) != null;
         if (!result.failed or !outside) {
             std.debug.print("{s}: {s}\n", .{ name, result.text });
             pass = false;

@@ -158,30 +158,30 @@ an or nil), nil (no null), no continue (goto next ... ::next::), local a, b = f(
 result goes inside the call: text(f(x).text), never text(f(x)).text.\nHelpers (\"-> a, b\": seve
 ral values, not a table): pick, read_lines, around, outline, region, refs, where, check, claim, 
 git, git_data, search, stacks, replace_all, tail, wait_for, procs; me(), parent(), children(), s
-iblings(); db (read-only SELECT: project, session, planner, a run id), transcript{id}.\nFor isol
-ated implementation, use start{} in its managed worktree; no manual git worktree add.\nBrief: ba
-se, scope, dependencies, limits, acceptance checks and report. Main delegates supervision, child
- questions, review and integration; otherwise handle pushed mail.\nPass the code you read in the
- brief to spare a reread.\ntext(start{task=[=[<goal, scope, check, report>\nEvidence: <path:line
-s: what they show>\nFirst script: <next call>]=],name=\"<2-5 words>\",scout={{clone=\"<scout id>
-\"}}})\nNo scout id: scout={{path=\"<file or folder>\"}}, or name the files in the task: start r
-uns their scout. scout_skip=\"<why>\" only for a task with no checkout source.\nUse pushed mail;
- work or end turn. Wait only on explicit user wait or a blocking dependency with no useful work 
-left; no polling. Verify acceptance, review and integration before closing a step.\nCoordination
- (implicit run, plan, step, parent; a refusal names the fix): plan{title,steps={{title,kind?,acc
-ept?,needs?,task?,scout_skip?}}} creates and starts the tasks; plan{step=N,state=?,brief=?} chan
-ges a step; plan{} shows. start{task,kind?,step?,of?,scout|scout_skip} -> {run,text}.\ndone{stat
-us=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a
- step).\nclose{step,checks=\"claimed\"|{{n=1,pass=true},...}}: the owner closes a step (a check 
-per criterion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.\nmsg{to?=pare
-nt,text,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brie
-f?}. wait{ids?|mail=true}.\nReads: query{from=\"steps\"|\"runs\"|\"mail\"|...}. Also consult{que
-stion,handoff}, decisions, ask_user; checkpoint and rewind act after the script.\nOutcomes: ever
-y call and helper takes expect=\"ok\" (default), \"fail\" or \"any\". A failure the script does 
-not read (r.ok, r.exit, check's ok) stops the run before the next call with effects; reads still
- run. expect=\"fail\" or \"any\" gives a raising call's error as its value. A call with always=t
-rue runs even after a stop (a restore).","parameters":{"type":"object","properties":{"code":{"ty
-pe":"string","description":"Lua 5.4 code. Write regex, backslashes and multi-line text in long b
-rackets: [=[usage\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"required":["code"]},"s
-trict":false}],"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_c
-ontent"],"prompt_cache_key":"s_a6684da9e6e5d848","reasoning":{"summary":"auto"}}
+iblings(); db (read-only SELECT: project, session, planner, a session or run id), transcript{id}
+.\nFor isolated implementation, use start{} in its managed worktree; no manual git worktree add.
+\nBrief: base, scope, dependencies, limits, acceptance checks and report. Main delegates supervi
+sion, child questions, review and integration; otherwise handle pushed mail.\nPass the code you 
+read in the brief to spare a reread.\ntext(start{task=[=[<goal, scope, check, report>\nEvidence:
+ <path:lines: what they show>\nFirst script: <next call>]=],name=\"<2-5 words>\",scout={{clone=\
+"<scout id>\"}}})\nNo scout id: scout={{path=\"<file or folder>\"}}, or name the files in the ta
+sk: start runs their scout. scout_skip=\"<why>\" only for a task with no checkout source.\nUse p
+ushed mail; work or end turn. Wait only on explicit user wait or a blocking dependency with no u
+seful work left; no polling. Verify acceptance, review and integration before closing a step.\nC
+oordination (implicit run, plan, step, parent; a refusal names the fix): plan{title,steps={{titl
+e,kind?,accept?,needs?,task?,scout_skip?}}} creates and starts the tasks; plan{step=N,state=?,br
+ief=?} changes a step; plan{} shows. start{task,kind?,step?,of?,scout|scout_skip} -> {run,text}.
+\ndone{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (nev
+er closes a step).\nclose{step,checks=\"claimed\"|{{n=1,pass=true},...}}: the owner closes a ste
+p (a check per criterion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.\nm
+sg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|
+model?|brief?}. wait{ids?|mail=true}.\nReads: query{from=\"steps\"|\"runs\"|\"mail\"|...}. Also 
+consult{question,handoff}, decisions, ask_user; checkpoint and rewind act after the script.\nOut
+comes: every call and helper takes expect=\"ok\" (default), \"fail\" or \"any\". A failure the s
+cript does not read (r.ok, r.exit, check's ok) stops the run before the next call with effects; 
+reads still run. expect=\"fail\" or \"any\" gives a raising call's error as its value. A call wi
+th always=true runs even after a stop (a restore).","parameters":{"type":"object","properties":{
+"code":{"type":"string","description":"Lua 5.4 code. Write regex, backslashes and multi-line tex
+t in long brackets: [=[usage\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"required":[
+"code"]},"strict":false}],"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.
+encrypted_content"],"prompt_cache_key":"s_a6684da9e6e5d848","reasoning":{"summary":"auto"}}
