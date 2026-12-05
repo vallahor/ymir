@@ -16533,5 +16533,8 @@ test "runner: plugin_model_of maps codex-oauth plugin descriptor to codex header
     try testing.expect(config.descriptor.quirks.codex_headers);
     try testing.expect(config.descriptor.quirks.session_header);
     try testing.expect(config.descriptor.quirks.login_refusal_text);
-    try testing.expectEqual(descriptor_module.CacheSafe.yes, config.descriptor.flags.effort_cache_safe);
+    try testing.expectEqual(
+        descriptor_module.CacheSafe.yes,
+        config.descriptor.flags.effort_cache_safe,
+    );
 }
