@@ -26,13 +26,14 @@ pub const SCHEDULER_BELL = "scheduler";
 /// Requests one serve call takes at most.
 pub const SERVE_MAX: u32 = 64;
 
-pub const Kind = enum { start, cancel, @"resume", cleanup, report, model, housekeep, limit };
+pub const Kind = enum { start, cancel, @"resume", cleanup, report, model, housekeep, limit, purge };
 
 pub const Limit = struct {
     max: u32 = 0,
     plan: i64 = 0,
 };
 const housekeeping = @import("housekeeping.zig");
+const lifetime = @import("lifetime.zig");
 const ThinkingLevel = @import("../agent/thinking.zig").Level;
 
 pub const MODEL_BYTES_MAX = 512;
@@ -78,6 +79,8 @@ pub const Request = struct {
     housekeep: ?housekeeping.Delete = null,
     /// limit: the sender's tree runs at most `max` at once (0: back to Settings), bound to `plan`.
     limit: ?Limit = null,
+    /// purge: count only, change nothing.
+    dry: bool = true,
 };
 
 pub const Reply = struct {
@@ -93,6 +96,8 @@ pub const HousekeepReply = struct { text: []const u8, details_json: []const u8 =
 pub const Housekeeper = struct {
     context: *anyopaque,
     begin: *const fn (*anyopaque, Allocator, db_module.Mail, housekeeping.Delete) Scheduler.Error!?Reply,
+    /// The project whose run folders a purge removes with the rows; null: the folders stay.
+    folders: ?lifetime.Folders = null,
 };
 
 /// The reply of a reply row's text. A stored row follows the rule of a stored file: an unknown
@@ -172,10 +177,41 @@ fn dispatch(
     const parsed = std.json.parseFromSliceLeaky(Request, arena, mail.text, .{
         .ignore_unknown_fields = true,
     }) catch return .{ .ok = false, .@"error" = "bad request" };
+    if (parsed.kind == .purge) {
+        const folders = if (housekeeper) |current| current.folders else null;
+        return try purge(scheduler, arena, mail.sender, parsed.dry, folders);
+    }
     if (parsed.kind != .housekeep) return try handle(scheduler, arena, mail.sender, parsed);
     const current = housekeeper orelse return .{ .ok = false, .@"error" = "the delete could not look at the runs (the workers' database does not open)" };
     const args = parsed.housekeep orelse return .{ .ok = false, .@"error" = "bad request" };
     return current.begin(current.context, arena, mail, args);
+}
+
+/// The maintenance of ended runs (`lifetime.run_maintenance`): a main session only, since it
+/// removes the rows of every tree of the project.
+fn purge(
+    scheduler: *Scheduler,
+    arena: Allocator,
+    sender: []const u8,
+    dry: bool,
+    folders: ?lifetime.Folders,
+) Scheduler.Error!Reply {
+    if (!std.mem.startsWith(u8, sender, actor_module.SESSION_PREFIX)) return .{
+        .ok = false,
+        .@"error" = "only the main session runs the purge",
+    };
+    const answered = try lifetime.run_maintenance(
+        scheduler.db,
+        arena,
+        &scheduler.actor,
+        folders,
+        dry,
+        scheduler.clock.wall_ms(),
+    );
+    return .{ .ok = true, .housekeep = .{
+        .text = answered.text,
+        .details_json = answered.details_json,
+    } };
 }
 
 pub fn answer(
@@ -236,7 +272,7 @@ fn handle(
     request: Request,
 ) Scheduler.Error!Reply {
     switch (request.kind) {
-        .housekeep => unreachable,
+        .housekeep, .purge => unreachable,
         .start => {
             const run = request.run orelse return .{ .ok = false, .@"error" = "start needs a run" };
             if (run.id.len == 0) return .{ .ok = false, .@"error" = "start needs a run id" };
@@ -626,4 +662,62 @@ test "workers requests: limit sets tree slots, unblocks queued runs and refuses 
     defer raised_reply.deinit(gpa);
     try testing.expectEqualStrings("{\"ok\":true,\"id\":\"\",\"error\":\"\"}", raised_reply.text);
     try testing.expectEqual(run_module.State.running, s.actor.get(s.actor.find("yw_2").?).state);
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers requests: purge counts by default, removes with dry=false and refuses workers" {
+    const gpa = testing.allocator;
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 10 * lifetime.GRACE_MS };
+    var context: u8 = 0;
+    var s: Scheduler = .init(gpa, t.db, fake.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
+        .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
+    });
+    defer s.deinit();
+    try t.db.exec("INSERT INTO run (id, parent, state, created, ended, data) VALUES " ++
+        "('yw_old', 'sup:s1', 'done', 1, 2, '{\"id\":\"yw_old\"}')");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const denied = try send(t.db, gpa, "yw_1", .{ .kind = .purge, .dry = false }, 1);
+    const counted = try send(t.db, gpa, "sup:s1", .{ .kind = .purge }, 2);
+    try testing.expectEqual(@as(u32, 2), try serve(&s));
+    var denied_reply = (try db_module.reply_take(t.db, gpa, denied)).?;
+    defer denied_reply.deinit(gpa);
+    try testing.expectEqualStrings(
+        "{\"ok\":false,\"id\":\"\",\"error\":\"only the main session runs the purge\"}",
+        denied_reply.text,
+    );
+    var counted_reply = (try db_module.reply_take(t.db, gpa, counted)).?;
+    defer counted_reply.deinit(gpa);
+    const dry = try parse_reply(arena, counted_reply.text);
+    try testing.expect(dry.ok);
+    try testing.expectEqualStrings("dry run, nothing removed: 1 run would go, 0 would keep " ++
+        "only their cleanup data (run row, mail, run folder).\nrows: run 1.\n" ++
+        "worker{action=\"purge\", dry=false} removes them.", dry.housekeep.?.text);
+    try testing.expectEqual(1, try run_rows(t.db, "yw_old"));
+
+    const removed = try send(t.db, gpa, "sup:s1", .{ .kind = .purge, .dry = false }, 3);
+    try testing.expectEqual(@as(u32, 1), try serve(&s));
+    var removed_reply = (try db_module.reply_take(t.db, gpa, removed)).?;
+    defer removed_reply.deinit(gpa);
+    const real = try parse_reply(arena, removed_reply.text);
+    try testing.expect(real.ok);
+    try testing.expectEqualStrings("1 run removed, 0 kept only their cleanup data " ++
+        "(run row, mail, run folder).\nrows: run 1.", real.housekeep.?.text);
+    try testing.expectEqual(0, try run_rows(t.db, "yw_old"));
+}
+
+fn run_rows(db: Db, id: []const u8) !i64 {
+    var statement = try db.prepare("SELECT count(*) FROM run WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    _ = try statement.step();
+    return statement.column_int(0);
 }

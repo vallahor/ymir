@@ -118,8 +118,8 @@ const WORKER_SCHEMA =
     "{\"properties\":{\"action\":{\"enum\":[\"start\",\"status\"," ++
     "\"list\",\"wait\",\"steer\",\"cancel\",\"resume\",\"link\",\"monitor\"," ++
     "\"cleanup\",\"limit\",\"model\",\"activity\",\"brief\",\"find\"," ++
-    "\"delete\",\"orphans\"],\"type\":\"string\"},\"agent\":{\"description\":\"start: ag" ++
-    "ent kind (default worker)\"," ++
+    "\"delete\",\"orphans\",\"purge\"],\"type\":\"string\"},\"agent\":{\"description\":" ++
+    "\"start: agent kind (default worker)\"," ++
     "\"type\":\"string\"},\"display_description\":{\"description\":\"UI objective, ≤320 bytes\"," ++
     "\"type\":\"string\"},\"policy\":{\"description\":\"start only: the worker's own pol" ++
     "icy {\\\"rules\\\":[...]}; its deny and ask rules narrow your policy, allows are dr" ++
@@ -191,7 +191,7 @@ const WORKER_SCHEMA =
     "\"type\":\"boolean\"},\"leftovers\":{\"description\":\"find, delete, a main session" ++
     " only: the runs of ended sessions project-wide, minimal fields\"," ++
     "\"type\":\"boolean\"},\"dry\":{\"description\":\"delete: show what would go and wha" ++
-    "t is refused\"," ++
+    "t is refused; purge (main session: ended runs): count only, default true\"," ++
     "\"type\":\"boolean\"},\"discard\":{\"description\":\"delete: also unmerged commits " ++
     "and source changes; the answer gives the head commit to recover them\"," ++
     "\"type\":\"boolean\"},\"expect\":{\"description\":\"delete: the count that must go," ++

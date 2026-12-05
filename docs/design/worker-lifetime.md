@@ -37,11 +37,11 @@ A run goes when all of these hold (`server/src/workers/lifetime.zig`, `select_sq
    operation starts, and each run id in the arguments of an open operation (a `wait` lists its runs
    there). The purge reads them from the net log, at most `NET_OPS_MAX`; with more, no run goes.
 
-Not wired yet: nothing calls `purge` or `trim_folder`. The host check every `CHECK_MS`, the maintenance
-below and the setting `worker_run_folder` come with a later change. The check finds the runs from the
-delivered notice rows (`mail.run`), so it reads the mail table once and not once per run. One purge
-collects the runs that may go before its first delete: a real purge takes the runs that its dry run
-counted.
+The host runs `purge` (`Scope.live`) every `CHECK_MS` from its slice (`purge_ended` in
+`server/src/host/workers.zig`), except while a delete job holds the rows it selected. The check finds
+the runs from the delivered notice rows (`mail.run`), so it reads the mail table once and not once per
+run. One purge collects the runs that may go before its first delete: a real purge takes the runs that
+its dry run counted.
 
 What goes, in one transaction per batch (`?1`: the JSON array of the batch's run ids, `IDS` =
 `(SELECT value FROM json_each(?1))`). `search_fts` goes first, while its `search_doc` rows still name its
@@ -64,8 +64,11 @@ DELETE FROM run WHERE id IN IDS
 Source 3 is the `reports` search source. Mail the run sent that is still unread stays for its
 recipient. The mail at the run goes with it: rule 5 holds the run while an end notice is unread there.
 A request that names the run but comes from another sender stays: the host answers it.
-After the commit the actor forgets its entry. Its run folder `.ymir/local/runs/<run>/` keeps only
-`report.md`: the end notice text, else the final answer. `all` keeps the whole folder.
+After the commit the actor forgets its entry. Its run folder `.ymir/local/runs/<run>/` goes whole,
+before the rows of its batch: a crash between them leaves rows that the next purge takes again, never a
+folder that no row names. A folder that does not go keeps its run out of the batch. A link in the
+folder is removed itself; its target is not touched. `trim_folder` and the setting `worker_run_folder`
+are not called.
 
 `trim_folder` takes the project root and the run id, and it acts in `<root>/.ymir/local/runs/<run>`
 only. It refuses an id that is not a run id (`yw_` and letters, digits, `_`, `-`), a run folder that is
@@ -90,8 +93,9 @@ result in the notice is not deleted with the parent.
 
 ## Maintenance for old rows
 
-Planned, not wired yet: `x-ymir/workers/purge` (wire) and `worker{action="purge"}` (codemode, main
-session only) take `dry` (default true). A dry run counts the rows and bytes per table of the eligible
+`worker{action="purge"}` (codemode, main session only; a worker is refused) takes `dry` (default
+true). The request goes to the host's scheduler (`requests.purge`), which runs
+`lifetime.run_maintenance`. No wire method exists yet. A dry run counts the rows and bytes per table of the eligible
 runs and changes nothing. A real run deletes in batches of `BATCH_MAX` runs, one transaction per batch.
 The maintenance (`Scope.legacy`) also takes old rows: a row written before the `told` mark existed
 counts as told, and it counts as settled when no notice of it waits or failed and it ended `GRACE_MS`

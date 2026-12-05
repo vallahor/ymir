@@ -3298,6 +3298,7 @@ fn native_worker(
         brief,
         activity,
         limit,
+        purge,
     };
     const NativeArgs = struct {
         action: []const u8,
@@ -3305,6 +3306,7 @@ fn native_worker(
         text: []const u8 = "",
         timeout: ?f64 = null,
         max: i64 = 0,
+        dry: bool = true,
     };
     const input = parse_args(std.json.Value, arena, args_json) catch |err|
         return bad_args(arena, .worker, err);
@@ -3377,7 +3379,31 @@ fn native_worker(
         },
         .activity => return coordination.worker_look(arena, .worker_activity, args_json),
         .limit => return coordination.worker_limit(arena, args.max),
+        .purge => return coordination.worker_purge(arena, args.dry),
     }
+}
+
+/// worker{action="purge", dry?}: the maintenance of ended runs; the host's scheduler counts
+/// (dry, the default) or removes them and answers with the counts.
+fn worker_purge(
+    coordination: *Coordination,
+    arena: Allocator,
+    dry: bool,
+) Allocator.Error!catalog_module.Result {
+    const reply = request(coordination, arena, .{ .kind = .purge, .dry = dry }) catch |err|
+        switch (err) {
+            error.NoReply => return .{
+                .text = "worker: the session host's worker scheduler did not answer",
+                .failed = true,
+            },
+            else => return failed(arena, "worker", err),
+        };
+    if (reply.housekeep) |result| return .{
+        .text = result.text,
+        .details_json = result.details_json,
+        .failed = !reply.ok,
+    };
+    return refused(arena, "worker: {s}", .{reply.@"error"});
 }
 
 /// The tree's own concurrency limit: at or below the user's Settings it holds at once; above
