@@ -4651,14 +4651,14 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     };
     // A wheel scroll, jump, or fold toggle can land `window.first` on rows still at an old width.
     // Lay out the newly visible rows (plus overscan) immediately while keeping `window.first` on
-    // its row.
+    // its row, then reclamp to the updated scroll end so shrinking rows leave no blank band.
     if (window.first < message_count) {
         const first_row = view.row_of_line(window.first);
         const first_rel = window.first - view.line_starts.items[first_row];
         const need_window_relayout = view.rows.items[first_row].width_gen != view.width_gen or
             (view.has_stale_width() and pre_relayed_row != first_row);
         if (need_window_relayout) {
-            if (try view.relayout_around(
+            var relayed = try view.relayout_around(
                 gpa,
                 timeline,
                 ctx,
@@ -4668,12 +4668,31 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 layout,
                 running_turn,
                 false,
-            )) {
+            );
+            if (view.has_stale_width()) {
+                if (try view.relayout_around(
+                    gpa,
+                    timeline,
+                    ctx,
+                    0,
+                    height,
+                    WIDTH_OVERSCAN_ROWS,
+                    layout,
+                    running_turn,
+                    true,
+                )) relayed = true;
+            }
+            if (relayed) {
                 const new_start = view.line_starts.items[first_row];
                 const new_total = view.line_starts.items[first_row + 1] - new_start;
                 message_count = view.line_count();
                 count = message_count + @intFromBool(running);
-                window.first = @min(new_start + @min(first_rel, new_total -| 1), count -| 1);
+                last_first = if (measured_rows)
+                    first_ending_at(view, ctx, count - 1, height)
+                else
+                    count -| row_budget;
+                const anchored = new_start + @min(first_rel, new_total -| 1);
+                window.first = @min(anchored, last_first);
                 var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, window.id);
                 bookmark.state.offset = window.first;
                 try bookmark.restore(ctx, window.id);
@@ -4683,20 +4702,85 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     const density = ctx.metrics.density;
     const snap = !cells and density > 0;
-    // Following the end, the last line ends at the bottom whatever the height: a line above
-    // the window shows in part. The list offset counts whole lines, so without this the end
-    // moves by up to a line when the height changes (the composer grows or shrinks).
+    // Whenever the remaining lines leave slack inside the viewport and rows exist above
+    // `window.first`, pin the last line flush to the bottom so scrolling back down or row height
+    // changes never leave an empty band below the last row.
     var pin: f32 = 0;
     const following = reveal != null and reveal.? + 1 == count and view.cursor == null;
-    if (!cells and measured_rows and following) {
+    if (!cells and measured_rows) {
         var used: f32 = 0;
         var index = window.first;
-        while (index < count and used <= height) : (index += 1)
+        var pin_relayed = false;
+        while (index < count and used <= height) : (index += 1) {
+            if (index < message_count) {
+                const vis_row = view.row_of_line(index);
+                if (view.rows.items[vis_row].width_gen != view.width_gen) {
+                    if (try view.relayout_row_if_stale(
+                        gpa,
+                        timeline,
+                        vis_row,
+                        layout,
+                        running_turn,
+                    )) {
+                        view.sum_starts(timeline);
+                        message_count = view.line_count();
+                        count = message_count + @intFromBool(running);
+                        pin_relayed = true;
+                    }
+                }
+            }
             used += band(view, ctx, index).height();
-        if (index == count) {
+        }
+        if (pin_relayed) {
+            last_first = first_ending_at(view, ctx, count - 1, height);
+            if (window.first > last_first) {
+                window.first = last_first;
+                used = 0;
+                index = window.first;
+                while (index < count and used <= height) : (index += 1)
+                    used += band(view, ctx, index).height();
+            }
+            var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, window.id);
+            bookmark.state.offset = @min(bookmark.state.offset, last_first);
+            try bookmark.restore(ctx, window.id);
+        }
+        if (index >= count and (used < height or (following and window.first == last_first))) {
+            var prev_relayed = false;
+            var prev_delta: i64 = 0;
             while (window.first > 0 and used < height) {
                 window.first -= 1;
+                if (window.first < message_count) {
+                    const prev_row = view.row_of_line(window.first);
+                    if (view.rows.items[prev_row].width_gen != view.width_gen) {
+                        if (try view.relayout_row_if_stale(
+                            gpa,
+                            timeline,
+                            prev_row,
+                            layout,
+                            running_turn,
+                        )) {
+                            const prev_end = view.line_starts.items[prev_row + 1];
+                            view.sum_starts(timeline);
+                            const delta = @as(i64, view.line_starts.items[prev_row + 1]) -
+                                @as(i64, prev_end);
+                            window.first = shift_u32(window.first, delta);
+                            prev_delta += delta;
+                            prev_relayed = true;
+                            message_count = view.line_count();
+                            count = message_count + @intFromBool(running);
+                        }
+                    }
+                }
                 used += band(view, ctx, window.first).height();
+            }
+            if (prev_relayed) {
+                last_first = first_ending_at(view, ctx, count - 1, height);
+                var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, window.id);
+                bookmark.state.offset = @min(
+                    shift_u32(bookmark.state.offset, prev_delta),
+                    last_first,
+                );
+                try bookmark.restore(ctx, window.id);
             }
             if (used > height) pin = height - used;
         }
@@ -5446,7 +5530,7 @@ fn chevron_press(view: *View, ctx: *Context, chevron: ymui.Id, row: u32) void {
         if (mouse.button != .left or mouse.action != .press) continue;
         if (ctx.match(event, target, @src()) != .yes) continue;
         ctx.handle(event, @src());
-        view.point(row);
+        if (ctx.metrics.unit == .cell or view.cursor != null) view.point(row);
         if (mouse.clicks == 1) view.set_open(row, !view.open.isSet(row));
         ctx.refresh(@src());
     }
