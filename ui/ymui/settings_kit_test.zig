@@ -14,6 +14,7 @@ const Id = @import("id.zig").Id;
 const PageColumn = components.PageColumn;
 const SectionHeader = components.SectionHeader;
 const SettingsRow = components.SettingsRow;
+const Toggle = components.Toggle;
 const gpa = std.testing.allocator;
 const expect = std.testing.expect;
 const expect_equal = std.testing.expectEqual;
@@ -94,6 +95,14 @@ const Probe = struct {
 
     fn shows(probe: *Probe, part: []const u8) bool {
         return std.mem.find(u8, probe.testing.recorded(), part) != null;
+    }
+
+    fn data_of(probe: *const Probe, tag: []const u8) !@import("command.zig").UserData {
+        const id = probe.ctx.find_tag(tag) orelse return error.TagNotFound;
+        for (probe.ctx.data.items) |data| {
+            if (data.id == id) return data;
+        }
+        return error.TagNotFound;
     }
 };
 
@@ -305,4 +314,116 @@ test "kit settings: a SettingsRow opened inside a SettingsRow fails the frame" {
         probe.testing.settle(probe.ctx, NestedScene{}),
     );
     try std.testing.expectEqualStrings("run", probe.ctx.nested_settings_row_source.?.fn_name);
+}
+
+test "kit settings: Toggle with empty label in SettingsRow inherits row title" {
+    const Semantic = @import("command.zig").Semantic;
+    const ShadowsScene = struct {
+        shadows: bool = true,
+        sandbox: bool = false,
+        long_on: bool = true,
+
+        pub fn run(scene: *@This(), ctx: *Context) Error!void {
+            _ = try PageColumn.new().begin(ctx, @src());
+            defer PageColumn.end(ctx);
+            {
+                _ = try SettingsRow.new("Shadows").begin(ctx, @src());
+                defer SettingsRow.end(ctx);
+                _ = try Toggle.draw(ctx, @src(), "", &scene.shadows, .{ .tag = "shadows" });
+            }
+            {
+                _ = try SettingsRow.new("Plugin").begin(ctx, @src());
+                defer SettingsRow.end(ctx);
+                _ = try Toggle.draw(ctx, @src(), "Sandbox", &scene.sandbox, .{ .tag = "sandbox" });
+            }
+            {
+                _ = try SettingsRow.new(LONG_PATH).begin(ctx, @src());
+                defer SettingsRow.end(ctx);
+                _ = try Toggle.draw(ctx, @src(), "", &scene.long_on, .{ .tag = "long_toggle" });
+            }
+        }
+    };
+    var probe: Probe = try .init(.pixels(.{ .width = 360, .height = 400 }, 1));
+    defer probe.deinit();
+    var scene: ShadowsScene = .{};
+    _ = try probe.testing.settle(probe.ctx, &scene);
+
+    const shadows = try probe.data_of("shadows");
+    try expect_equal(Semantic.toggle, shadows.semantic);
+    try std.testing.expectEqualStrings("Shadows", probe.ctx.event_text(shadows.label));
+
+    const sandbox = try probe.data_of("sandbox");
+    try expect_equal(Semantic.toggle, sandbox.semantic);
+    try std.testing.expectEqualStrings("Sandbox", probe.ctx.event_text(sandbox.label));
+
+    // Even when `word_cut` shortens the visible title, the switch keeps the full row title.
+    const long_toggle = try probe.data_of("long_toggle");
+    try expect_equal(Semantic.toggle, long_toggle.semantic);
+    try std.testing.expectEqualStrings(LONG_PATH, probe.ctx.event_text(long_toggle.label));
+}
+
+test "kit settings: Toggle with empty label outside a titled SettingsRow fails the frame" {
+    const BareScene = struct {
+        on: bool = false,
+
+        pub fn run(scene: *@This(), ctx: *Context) Error!void {
+            _ = try PageColumn.new().begin(ctx, @src());
+            defer PageColumn.end(ctx);
+            _ = try Toggle.draw(ctx, @src(), "", &scene.on, .{ .tag = "bare" });
+        }
+    };
+    const AfterRowScene = struct {
+        on: bool = false,
+
+        pub fn run(scene: *@This(), ctx: *Context) Error!void {
+            _ = try PageColumn.new().begin(ctx, @src());
+            defer PageColumn.end(ctx);
+            {
+                _ = try SettingsRow.new("Shadows").begin(ctx, @src());
+                defer SettingsRow.end(ctx);
+                _ = try Toggle.draw(ctx, @src(), "", &scene.on, .{ .tag = "inside" });
+            }
+            _ = try Toggle.draw(ctx, @src(), "", &scene.on, .{ .tag = "outside" });
+        }
+    };
+    const EmptyRowScene = struct {
+        on: bool = false,
+
+        pub fn run(scene: *@This(), ctx: *Context) Error!void {
+            _ = try PageColumn.new().begin(ctx, @src());
+            defer PageColumn.end(ctx);
+            _ = try SettingsRow.new("").begin(ctx, @src());
+            defer SettingsRow.end(ctx);
+            _ = try Toggle.draw(ctx, @src(), "", &scene.on, .{ .tag = "untitled" });
+        }
+    };
+    const NamedScene = struct {
+        on: bool = false,
+
+        pub fn run(scene: *@This(), ctx: *Context) Error!void {
+            _ = try PageColumn.new().begin(ctx, @src());
+            defer PageColumn.end(ctx);
+            _ = try Toggle.draw(ctx, @src(), "Wrap", &scene.on, .{ .tag = "wrap" });
+        }
+    };
+
+    inline for (.{ BareScene{}, AfterRowScene{}, EmptyRowScene{} }) |initial| {
+        var probe: Probe = try .init(WIDE);
+        defer probe.deinit();
+        probe.testing.log_unnamed_toggle = false;
+        var scene = initial;
+        try std.testing.expectError(
+            error.UnnamedToggle,
+            probe.testing.settle(probe.ctx, &scene),
+        );
+        try std.testing.expectEqualStrings("run", probe.ctx.unnamed_toggle_source.?.fn_name);
+    }
+
+    var probe: Probe = try .init(WIDE);
+    defer probe.deinit();
+    var named: NamedScene = .{};
+    _ = try probe.testing.settle(probe.ctx, &named);
+    const wrap = try probe.data_of("wrap");
+    try expect_equal(@import("command.zig").Semantic.toggle, wrap.semantic);
+    try std.testing.expectEqualStrings("Wrap", probe.ctx.event_text(wrap.label));
 }
