@@ -1125,10 +1125,10 @@ fn admit(
     args_json: []const u8,
 ) Allocator.Error!Admit {
     const gate = nested.policy.evaluator_gate();
-    const refused = try gate.check(gate.context, arena, name, args_json, 0);
-    if (refused.len == 0) return .allow;
+    const checked = try gate.check(gate.context, arena, name, args_json, 0);
+    if (checked.refused.len == 0) return .allow;
     if (nested.stopped) return .interrupted;
-    return .{ .refused = refused };
+    return .{ .refused = checked.refused };
 }
 
 fn add_git_facts(

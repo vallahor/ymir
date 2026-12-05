@@ -147,8 +147,17 @@ pub const Prerun = struct {
     }
 };
 
-/// The check of one call before it starts: its refusal text, or "" when it may run.
-/// `number`: the call's number in the script, as its observer gets it; 0: not numbered.
+pub const WriteTarget = @import("../platform/write_target.zig").WriteTarget;
+pub const BoundMode = @import("../platform/write_target.zig").BoundMode;
+
+/// Outcome of `Gate.check`: refusal text (empty when allowed) plus any bound write target.
+pub const GateCheck = struct {
+    refused: []const u8 = "",
+    write_target: ?WriteTarget = null,
+};
+
+/// The check of one call before it starts: its refusal text, or "" when it may run, plus an open
+/// bound write target for native writes. `number`: the call's number in the script; 0: unnumbered.
 pub const Gate = struct {
     context: *anyopaque,
     check: *const fn (
@@ -157,7 +166,7 @@ pub const Gate = struct {
         name: []const u8,
         args_json: []const u8,
         number: u32,
-    ) Allocator.Error![]const u8,
+    ) Allocator.Error!GateCheck,
     /// Sees each ended call's text: a bash result with the sandbox hint gets its audit row.
     /// Null: none.
     ended: ?*const fn (
@@ -166,6 +175,8 @@ pub const Gate = struct {
         args_json: []const u8,
         text: []const u8,
     ) void = null,
+    /// When `.required`, a policy gate ran and native writes refuse if `write_target` is null.
+    bound_mode: BoundMode = .optional,
 };
 
 /// A read call that started while the arguments of the codemode call streamed (stream.zig).
@@ -1764,11 +1775,15 @@ pub fn git_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
     const gate = runner.options.gate orelse return null;
     // Time spent waiting for permission is not script execution time.
     const before = runner.clock.mark();
-    const refused = try gate.check(gate.context, ev.arena, "git_state", args_json, 0);
+    const checked = try gate.check(gate.context, ev.arena, "git_state", args_json, 0);
     runner.clock.add_gate_wait(before);
-    if (refused.len == 0) return null;
+    if (checked.write_target) |target| if (runner.options.io) |io| {
+        var copy = target;
+        copy.deinit(io);
+    };
+    if (checked.refused.len == 0) return null;
     runner.gate_refused = true;
-    return refused;
+    return checked.refused;
 }
 
 /// A coordination helper with effects meets the gate with its real arguments before it runs: the
@@ -1798,11 +1813,15 @@ fn coordination_refusal(
     };
     // Time spent waiting for permission is not script execution time.
     const before = runner.clock.mark();
-    const refused = try gate.check(gate.context, ev.arena, name, args, 0);
+    const checked = try gate.check(gate.context, ev.arena, name, args, 0);
     runner.clock.add_gate_wait(before);
-    if (refused.len == 0) return null;
+    if (checked.write_target) |target| if (runner.options.io) |io| {
+        var copy = target;
+        copy.deinit(io);
+    };
+    if (checked.refused.len == 0) return null;
     runner.gate_refused = true;
-    return refused;
+    return checked.refused;
 }
 
 fn coord_args(
@@ -3110,6 +3129,7 @@ const CatalogJob = union(enum) {
         id: catalog_module.CallId,
         external_effect: bool = false,
         prefetched_ms: ?i64 = null,
+        write_target: ?WriteTarget = null,
     },
     ready: Result,
 };
@@ -3642,9 +3662,27 @@ fn outcome_ctx(
 ) Allocator.Error![]const u8 {
     if (!runner.options.outcome.contains(.ctx) or runner.options.root.len == 0) return "";
     const io = runner.options.checks.io orelse return "";
-    const gate: ?checks_context.ScriptGate = if (runner.options.gate) |g| .{
-        .context = g.context,
-        .check = g.check,
+    const Adapter = struct {
+        fn check(
+            context: *anyopaque,
+            a: Allocator,
+            name: []const u8,
+            args_json: []const u8,
+            number: u32,
+        ) Allocator.Error![]const u8 {
+            const r: *const Runner = @ptrCast(@alignCast(context));
+            const g = r.options.gate.?;
+            const checked = try g.check(g.context, a, name, args_json, number);
+            if (checked.write_target) |t| if (r.options.io) |cur_io| {
+                var copy = t;
+                copy.deinit(cur_io);
+            };
+            return checked.refused;
+        }
+    };
+    const gate: ?checks_context.ScriptGate = if (runner.options.gate != null) .{
+        .context = @constCast(runner),
+        .check = Adapter.check,
     } else null;
     const block = try checks_context.of_text(arena, io, runner.options.root, gate, places);
     if (block.len == 0) return "";
@@ -5551,14 +5589,20 @@ fn start_catalog(
         .text = try arena.print(harness_catalog.RENAMED_REFUSAL, .{ name, now, now }),
         .failed = true,
     } };
+    var write_target: ?WriteTarget = null;
+    var target_handed_off = false;
+    defer if (!target_handed_off) {
+        if (write_target) |*t| if (runner.options.io) |io| t.deinit(io);
+    };
     if (runner.options.gate) |gate| {
         // Time spent waiting for permission is not script execution time.
         const before = runner.clock.mark();
-        const refused = try gate.check(gate.context, arena, name, args_json, number);
+        const checked = try gate.check(gate.context, arena, name, args_json, number);
         runner.clock.add_gate_wait(before);
-        if (refused.len > 0) {
+        write_target = checked.write_target;
+        if (checked.refused.len > 0) {
             runner.gate_refused = true;
-            return .{ .ready = .{ .text = refused, .failed = true } };
+            return .{ .ready = .{ .text = checked.refused, .failed = true } };
         }
     }
     // A call with effects drops the kept run (a tool the script names at run time too).
@@ -5602,6 +5646,8 @@ fn start_catalog(
             ) else "",
             .parent_call_id = runner.options.parent_call_id,
             .line = line,
+            .write_target = write_target,
+            .bound_mode = if (runner.options.gate) |g| g.bound_mode else .optional,
             .status = status: {
                 const kind = harness_catalog.kind_of(name) orelse break :status null;
                 if (harness_catalog.lane_of(kind) != .bash) break :status null;
@@ -5622,7 +5668,12 @@ fn start_catalog(
         };
     };
     runner.stream_effects = true;
-    return .{ .started = .{ .id = id, .external_effect = external } };
+    target_handed_off = true;
+    return .{ .started = .{
+        .id = id,
+        .external_effect = external,
+        .write_target = write_target,
+    } };
 }
 
 fn test_external_effect(runner: *const Runner, name: []const u8) bool {
@@ -5639,8 +5690,14 @@ fn test_external_effect(runner: *const Runner, name: []const u8) bool {
 fn wait_catalog(runner: *Runner, arena: Allocator, job: CatalogJob) Allocator.Error!Result {
     return switch (job) {
         .started => |call| result: {
-            defer if (call.external_effect)
-                runner.options.test_reuse.?.end_effect(runner.options.io.?);
+            defer {
+                if (call.write_target) |t| if (runner.options.io) |io| {
+                    var copy = t;
+                    copy.deinit(io);
+                };
+                if (call.external_effect)
+                    runner.options.test_reuse.?.end_effect(runner.options.io.?);
+            }
             break :result runner.catalog.wait(call.id, arena);
         },
         .ready => |result| result,

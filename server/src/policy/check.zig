@@ -19,6 +19,7 @@ const Index = @import("../wire/document.zig").Index;
 const plugin_registry = @import("../plugin/registry.zig");
 const run_module = @import("../workers/run.zig");
 const secrets_module = @import("../platform/secrets.zig");
+const write_target = @import("../platform/write_target.zig");
 
 pub const Action = action.Action;
 pub const Decision = action.Decision;
@@ -167,6 +168,8 @@ pub const Outcome = struct {
     actions: []const Action = &.{},
     /// The verdict of each action, in the order of `actions`; a granted ask is an allow.
     verdicts: []const Verdict = &.{},
+    /// Bound write handle when `check_bound` / `check_call_bound` admitted a native write.
+    write_target: ?write_target.WriteTarget = null,
 };
 
 /// How the check turns a call of a named tool into actions. MCP and plugin tools are an open
@@ -331,6 +334,38 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
 pub const Actions = struct {
     actions: []const Action = &.{},
     refusal: ?Refusal = null,
+    write_target: ?write_target.WriteTarget = null,
+    needs_handle: bool = false,
+    target_is_dir: bool = false,
+};
+
+const UNRESOLVED_LINK_LOCK: Refusal = .{
+    .rule = "symlink",
+    .why = "cannot resolve link target (link loop or too many links)",
+    .lock = true,
+    .unseen = "cannot resolve link target (link loop or too many links)",
+};
+
+const CANNOT_BIND_LOCK: Refusal = .{
+    .rule = "write_target",
+    .why = "cannot bind write target to its parent folder",
+    .lock = true,
+    .unseen = "cannot bind write target to its parent folder",
+};
+
+const BAD_PATH_REFUSAL: Refusal = .{
+    .rule = "path",
+    .why = "invalid file path",
+};
+
+const PATH_TOO_DEEP_REFUSAL: Refusal = .{
+    .rule = "path",
+    .why = "file path is too long or too deep",
+};
+
+const IS_DIR_REFUSAL: Refusal = .{
+    .rule = "path",
+    .why = "target path is a folder, not a file",
 };
 
 /// `lock`: a hard lock of the bash parse; its deny text is the hard-lock text with `why`.
@@ -609,6 +644,16 @@ pub fn actions_of(
     call: Call,
     resolver: Resolver,
 ) Error!Actions {
+    return actions_of_bound(arena, policy, call, resolver, false);
+}
+
+pub fn actions_of_bound(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    call: Call,
+    resolver: Resolver,
+    keep_handle: bool,
+) Error!Actions {
     const tool = call.tool;
     if (std.mem.eql(u8, tool, "coord")) return coord_actions(arena, policy, call);
     // Null: an MCP or a plugin tool, or an unknown tool.
@@ -643,7 +688,38 @@ pub fn actions_of(
             const kind: action.Kind = if (known == .write) .file_write else .file_read;
             const path = string_member(&document, "path") orelse ".";
             const lexical = try path_target(arena, policy, path);
-            const target = try resolver.resolve(arena, lexical);
+            var target: []const u8 = "";
+            var bound_target: ?write_target.WriteTarget = null;
+            var target_is_dir = false;
+            var target_handed_off = false;
+            defer if (!target_handed_off) {
+                if (bound_target) |*bt| if (resolver.io) |io| bt.deinit(io);
+            };
+            if (kind == .file_write and resolver.io != null) {
+                const io = resolver.io.?;
+                const resolved = try write_target.resolve(
+                    arena,
+                    io,
+                    lexical,
+                    .{ .keep_handle = keep_handle },
+                );
+                switch (resolved) {
+                    .unresolved_link => return .{ .refusal = UNRESOLVED_LINK_LOCK },
+                    .cannot_bind => return .{ .refusal = CANNOT_BIND_LOCK },
+                    .bad_path => return .{ .refusal = BAD_PATH_REFUSAL },
+                    .path_too_deep => return .{ .refusal = PATH_TOO_DEEP_REFUSAL },
+                    .is_dir => |vol| {
+                        target = vol;
+                        target_is_dir = true;
+                    },
+                    .bound => |info| {
+                        target = info.policy_path;
+                        bound_target = info.target;
+                    },
+                }
+            } else {
+                target = try resolver.resolve(arena, lexical);
+            }
             const item: Action = .{ .kind = kind, .target = target };
             try out.append(arena, item);
             if (kind == .file_write and in_git(target)) {
@@ -660,7 +736,14 @@ pub fn actions_of(
                     try path_refusal(arena, account, tool, known, item, null)
                 else
                     null;
-            return .{ .actions = out.items, .refusal = refusal };
+            if (refusal != null) return .{ .actions = out.items, .refusal = refusal };
+            target_handed_off = true;
+            return .{
+                .actions = out.items,
+                .write_target = bound_target,
+                .needs_handle = keep_handle and kind == .file_write and resolver.io != null,
+                .target_is_dir = target_is_dir,
+            };
         },
         .bash => {
             const command = string_member(&document, "command") orelse return .{};
@@ -806,8 +889,21 @@ pub fn check_call(
     resolver: Resolver,
     grants: Grants,
 ) Error!Outcome {
+    return check_call_bound(arena, io, policy, call, session, resolver, grants, false);
+}
+
+pub fn check_call_bound(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    policy: *const Policy,
+    call: Call,
+    session: Session,
+    resolver: Resolver,
+    grants: Grants,
+    keep_handle: bool,
+) Error!Outcome {
     if (try inline_code_outcome(arena, io, policy, call)) |refused| return refused;
-    return check(arena, policy, call, session, resolver, grants);
+    return check_bound(arena, policy, call, session, resolver, grants, keep_handle);
 }
 
 /// The hard lock for a Scout source path. Scout checks the canonical target of each read
@@ -897,7 +993,23 @@ pub fn check(
     resolver: Resolver,
     grants: Grants,
 ) Error!Outcome {
-    const found = try actions_of(arena, policy, call, resolver);
+    return check_bound(arena, policy, call, session, resolver, grants, false);
+}
+
+pub fn check_bound(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    call: Call,
+    session: Session,
+    resolver: Resolver,
+    grants: Grants,
+    keep_handle: bool,
+) Error!Outcome {
+    var found = try actions_of_bound(arena, policy, call, resolver, keep_handle);
+    var target_handed_off = false;
+    defer if (!target_handed_off) {
+        if (found.write_target) |*bt| if (resolver.io) |io| bt.deinit(io);
+    };
     const refused = if (found.refusal) |refusal| refusal_at(refusal, policy.floor_locks) else null;
     if (refused) |refusal| {
         const verdict: Verdict = .{
@@ -914,7 +1026,30 @@ pub fn check(
             .actions = found.actions,
         };
     }
-    return decide_actions(arena, policy, call, session, grants, found.actions, .all);
+    var outcome = try decide_actions(arena, policy, call, session, grants, found.actions, .all);
+    const escalated_ask = session == .worker and
+        outcome.decision == .deny and
+        outcome.verdict.decision == .ask;
+    if (outcome.decision == .deny and !escalated_ask) return outcome;
+    if (found.needs_handle and found.write_target == null) {
+        const refusal = if (found.target_is_dir) IS_DIR_REFUSAL else CANNOT_BIND_LOCK;
+        const verdict: Verdict = .{
+            .decision = .deny,
+            .rule = refusal.rule,
+            .layer = .floor,
+            .why = refusal.why,
+            .lock = if (refusal.lock) refusal.why else "",
+        };
+        return .{
+            .decision = .deny,
+            .verdict = verdict,
+            .text = try deny_text(arena, verdict),
+            .actions = found.actions,
+        };
+    }
+    outcome.write_target = found.write_target;
+    target_handed_off = true;
+    return outcome;
 }
 
 /// The rules that decide the actions of a call.
@@ -4104,4 +4239,226 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
             try testing.expect(std.mem.find(u8, outcome.text, "spawn * model=*opus*") != null);
         }
     }
+}
+
+test "worker confinement: refuse an unresolved dangling chain" {
+    // skip: requires POSIX (not supported on Windows).
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = base });
+    defer policy.deinit();
+    policy.role = .worker;
+    for (0..9) |i| {
+        const name = try arena.print("link{d}", .{i});
+        const target = try arena.print("link{d}", .{i + 1});
+        try tmp.dir.symLink(io, target, name, .{});
+    }
+    const call: Call = .{ .tool = "write", .args = "{\"path\":\"link0\"}" };
+    const actions = try actions_of(arena, &policy, call, .{ .io = io });
+    try testing.expect(actions.refusal != null);
+}
+
+test "pw3 b1: policy path uses real on-disk case for parent folder and existing leaf" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "work/docs");
+    // skip: requires a case-insensitive volume (macOS APFS / Windows NTFS).
+    if (tmp.dir.openDir(io, "work/DOCS", .{})) |opened| {
+        opened.close(io);
+    } else |_| return error.SkipZigTest;
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/secrets.env", .data = "KEY=1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/Note.txt", .data = "hi\n" });
+    const work = try std.fs.path.join(arena, &.{ base, "work" });
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"allow\":\"file.write **\"}," ++
+            "{\"deny\":\"file.write docs/**\",\"why\":\"docs are generated\"}," ++
+            "{\"deny\":\"file.write secrets.env\",\"why\":\"secrets stay manual\"}]}"},
+        .{ .workspace = work, .home = base },
+    );
+    defer policy.deinit();
+
+    // Parent folder case variant (`DOCS` vs `docs`) must match the `docs/**` deny rule.
+    const docs_upper = try arena.print("{s}/work/DOCS/b.md", .{base});
+    const docs_real = try arena.print("{s}/work/docs/b.md", .{base});
+    const docs_args = try arena.print("{{\"path\":\"{s}\",\"content\":\"x\"}}", .{docs_upper});
+    var docs_out = try check_bound(
+        arena,
+        &policy,
+        .{ .tool = "write", .args = docs_args },
+        .main,
+        .{ .io = io },
+        .{},
+        true,
+    );
+    defer if (docs_out.write_target) |*t| t.deinit(io);
+    try testing.expectEqual(Decision.deny, docs_out.decision);
+    try testing.expectEqualStrings(docs_real, docs_out.actions[0].target);
+    try testing.expect(docs_out.write_target == null);
+
+    // Existing leaf case variant (`SECRETS.ENV` vs `secrets.env`) must match `secrets.env` deny.
+    const leaf_upper = try arena.print("{s}/work/SECRETS.ENV", .{base});
+    const leaf_real = try arena.print("{s}/work/secrets.env", .{base});
+    const leaf_args = try arena.print("{{\"path\":\"{s}\",\"content\":\"x\"}}", .{leaf_upper});
+    var leaf_out = try check_bound(
+        arena,
+        &policy,
+        .{ .tool = "write", .args = leaf_args },
+        .main,
+        .{ .io = io },
+        .{},
+        true,
+    );
+    defer if (leaf_out.write_target) |*t| t.deinit(io);
+    try testing.expectEqual(Decision.deny, leaf_out.decision);
+    try testing.expectEqualStrings(leaf_real, leaf_out.actions[0].target);
+    try testing.expect(leaf_out.write_target == null);
+
+    // Existing allowed leaf preserves its real on-disk name in both policy target and bound leaf.
+    const note_upper = try arena.print("{s}/work/NOTE.TXT", .{base});
+    const note_real = try arena.print("{s}/work/Note.txt", .{base});
+    const note_args = try arena.print("{{\"path\":\"{s}\",\"content\":\"ok\"}}", .{note_upper});
+    var note_out = try check_bound(
+        arena,
+        &policy,
+        .{ .tool = "write", .args = note_args },
+        .main,
+        .{ .io = io },
+        .{},
+        true,
+    );
+    defer if (note_out.write_target) |*t| t.deinit(io);
+    try testing.expectEqual(Decision.allow, note_out.decision);
+    try testing.expectEqualStrings(note_real, note_out.actions[0].target);
+    try testing.expect(note_out.write_target != null);
+    try testing.expectEqualStrings("Note.txt", note_out.write_target.?.leaf);
+}
+
+test "pw3 n1: failed root open refuses file_write instead of falling back" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "work");
+    const work = try std.fs.path.join(arena, &.{ base, "work" });
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"allow\":\"file.write **\"}]}"},
+        .{ .workspace = work, .home = base },
+    );
+    defer policy.deinit();
+
+    const FailRoot = struct {
+        fn open_dir(
+            _: ?*anyopaque,
+            _: std.Io.Dir,
+            _: []const u8,
+            _: std.Io.Dir.OpenOptions,
+        ) std.Io.Dir.OpenError!std.Io.Dir {
+            return error.ProcessFdQuotaExceeded;
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.dirOpenDir = FailRoot.open_dir;
+    const failing_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+
+    const target_path = try arena.print("{s}/work/a.txt", .{base});
+    const args = try arena.print("{{\"path\":\"{s}\",\"content\":\"x\"}}", .{target_path});
+    var outcome = try check_bound(
+        arena,
+        &policy,
+        .{ .tool = "write", .args = args },
+        .main,
+        .{ .io = failing_io },
+        .{},
+        true,
+    );
+    defer if (outcome.write_target) |*t| t.deinit(io);
+    try testing.expectEqual(Decision.deny, outcome.decision);
+    try testing.expect(outcome.write_target == null);
+    try testing.expect(std.mem.find(u8, outcome.text, "cannot bind") != null);
+}
+
+test "pw3 b1: unreadable leaf case variant is denied on case-insensitive volume" {
+    // skip: requires POSIX chmod (not supported on Windows).
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/secrets.env", .data = "KEY=1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/plain.env", .data = "KEY=1\n" });
+    // skip: requires a case-insensitive volume (macOS APFS).
+    if (tmp.dir.statFile(io, "work/SECRETS.ENV", .{})) |_| {} else |_| {
+        return error.SkipZigTest;
+    }
+
+    const real_z: [*:0]const u8 = @ptrCast(
+        (try arena.print("{s}/work/secrets.env\x00", .{base})).ptr,
+    );
+    defer _ = std.c.chmod(real_z, 0o600);
+
+    const work = try std.fs.path.join(arena, &.{ base, "work" });
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"allow\":\"file.write **\"}," ++
+            "{\"deny\":\"file.write secrets.env\",\"why\":\"secrets stay manual\"}," ++
+            "{\"deny\":\"file.write plain.env\",\"why\":\"plain stays manual\"}]}"},
+        .{ .workspace = work, .home = base },
+    );
+    defer policy.deinit();
+
+    const secrets_real = try arena.print("{s}/work/secrets.env", .{base});
+    const plain_real = try arena.print("{s}/work/plain.env", .{base});
+
+    // Check both mode 0o200 (write-only) and mode 0o000 (no permissions).
+    for ([_]std.c.mode_t{ 0o200, 0o000 }) |mode| {
+        try testing.expectEqual(@as(c_int, 0), std.c.chmod(real_z, mode));
+        const cases = [_]struct { typed: []const u8, expected: []const u8 }{
+            .{ .typed = "secrets.env", .expected = secrets_real },
+            .{ .typed = "PLAIN.ENV", .expected = plain_real },
+            .{ .typed = "SECRETS.ENV", .expected = secrets_real },
+        };
+        for (cases) |c| {
+            const path = try arena.print("{s}/work/{s}", .{ base, c.typed });
+            const args = try arena.print("{{\"path\":\"{s}\",\"content\":\"PWNED\\n\"}}", .{path});
+            var outcome = try check_bound(
+                arena,
+                &policy,
+                .{ .tool = "write", .args = args },
+                .main,
+                .{ .io = io },
+                .{},
+                true,
+            );
+            defer if (outcome.write_target) |*t| t.deinit(io);
+            try testing.expectEqual(Decision.deny, outcome.decision);
+            try testing.expectEqualStrings(c.expected, outcome.actions[0].target);
+            try testing.expect(outcome.write_target == null);
+        }
+    }
+
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(real_z, 0o600));
+    var buf: [64]u8 = undefined;
+    const on_disk = try tmp.dir.realPathFileAlloc(io, "work/secrets.env", arena);
+    try testing.expectEqualStrings("secrets.env", std.fs.path.basename(on_disk));
+    try testing.expectEqualStrings("KEY=1\n", try tmp.dir.readFile(io, "work/secrets.env", &buf));
 }
