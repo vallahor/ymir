@@ -7,7 +7,7 @@ const QuitDialog = @This();
 const std = @import("std");
 const ymui = @import("ymui");
 const state_file = @import("state.zig");
-const clip_utf8 = @import("markdown.zig").clip_utf8;
+const clip_utf8 = ymui.markdown.clip_utf8;
 
 const Context = ymui.Context;
 const elements = ymui.elements;

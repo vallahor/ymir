@@ -8,7 +8,7 @@
 const std = @import("std");
 const ymir_client = @import("ymir_client");
 const status_file = @import("status.zig");
-const markdown = @import("markdown.zig");
+const markdown = @import("ymui").markdown;
 
 const wire = ymir_client.wire;
 const SETTINGS = status_file.SETTINGS;

@@ -14,7 +14,7 @@ const ymir_client = @import("ymir_client");
 const ask = @import("ask.zig");
 const ask_refs = @import("ask_refs.zig");
 const Images = @import("Images.zig");
-const markdown = @import("markdown.zig");
+const markdown = ymui.markdown;
 const mention = @import("mention.zig");
 const PathCache = @import("PathCache.zig");
 

@@ -6,7 +6,7 @@ const elements = ymui.elements;
 const div = elements.div;
 const kit = ymui.components;
 const frame_layout = @import("frame_layout.zig");
-const SourceTarget = @import("markdown.zig").SourceTarget;
+const SourceTarget = ymui.markdown.SourceTarget;
 const MarkdownPreview = @import("MarkdownPreview.zig");
 const DiffView = @import("diff_view.zig").DiffView;
 const DiffFind = @import("diff_find.zig");
@@ -318,7 +318,7 @@ pub fn draw(
     defer column.end(ctx);
     if (files.open_len != 0) return files.draw_preview(gpa, ctx, width, options);
     switch (files.result) {
-        .loading => _ = try ymui.label(ctx, @src(), "Loading paths…", .{}),
+        .loading => try draw_loading(ctx, "files_loading", "files_loading_spinner"),
         .failed => |reason| {
             const message = switch (reason) {
                 .refused => "File search refused",
@@ -326,13 +326,55 @@ pub fn draw(
                 .too_large => "Path list exceeds display limit",
                 .session_required => "Open a session to list project files",
             };
-            _ = try ymui.label(ctx, @src(), message, .{});
+            const detail = switch (reason) {
+                .refused => "Check access settings for this folder, then try again.",
+                .unavailable => "The file index is unavailable right now.",
+                .too_large => "Narrow the project root or refresh after ignoring build folders.",
+                .session_required => "Open or start a session to browse project files.",
+            };
+            var state = kit.EmptyState.new(message)
+                .tag("files_error")
+                .icon(.triangle_alert)
+                .description(detail);
+            if (reason != .session_required) {
+                state = state.action("Retry").action_tag("files_retry");
+            }
+            if (try state.show(ctx, @src())) {
+                files.menu = null;
+                files.result = .loading;
+                ctx.refresh(@src());
+            }
         },
         .ready => |count| {
             if (count == 0) {
-                _ = try ymui.label(ctx, @src(), "No project files found", .{});
+                try files.draw_empty_project(ctx);
             } else try files.draw_tree(ctx, pane, options);
         },
+    }
+}
+
+fn draw_loading(ctx: *ymui.Context, tag: []const u8, spinner_tag: []const u8) Error!void {
+    const row = try elements.open(ctx).begin_and_close(
+        ctx,
+        div().at(@src()).tag(tag).w(.grow).p(.md).gap(.sm).items_center(),
+    );
+    defer row.end(ctx);
+    try kit.Spinner.draw(ctx, @src(), .{ .tag = spinner_tag, .size = .compact });
+    _ = try ymui.label(ctx, @src(), "Loading paths…", .{ .color = .muted });
+}
+
+fn draw_empty_project(files: *Files, ctx: *ymui.Context) Error!void {
+    if (try kit.EmptyState.new("No project files found")
+        .tag("files_empty")
+        .icon(.folder)
+        .description("This folder has no listed files yet.")
+        .action("Refresh")
+        .action_tag("files_empty_refresh")
+        .show(ctx, @src()))
+    {
+        files.menu = null;
+        files.result = .loading;
+        ctx.refresh(@src());
     }
 }
 
@@ -390,7 +432,7 @@ fn draw_tree(files: *Files, ctx: *ymui.Context, pane: ymui.Id, options: Options)
     var buffer: [Tree.NODES_MAX]Tree.Id = undefined;
     const visible = files.tree.visible(&buffer);
     if (visible.len == 0) {
-        _ = try ymui.label(ctx, @src(), "No project files found", .{});
+        try files.draw_empty_project(ctx);
         return;
     }
     if (options.focused and !typed.focused and files.menu == null and !files.finder_shown) {
@@ -495,6 +537,9 @@ fn draw_matches(
     finder: bool,
     options: Options,
 ) Error!void {
+    if (files.result == .loading) {
+        return draw_loading(ctx, "files_finder_loading", "files_finder_loading_spinner");
+    }
     if (files.result != .ready) return;
     var buffer: [PATHS_MAX]Match = undefined;
     var matches = std.ArrayList(Match).initBuffer(&buffer);
@@ -512,7 +557,18 @@ fn draw_matches(
         }
     }.less);
     if (matches.items.len == 0) {
-        _ = try ymui.label(ctx, @src(), "No matching files", .{ .color = .muted });
+        if (try kit.EmptyState.new("No matching files")
+            .variant(.compact)
+            .tag("files_matches_empty")
+            .icon(.search)
+            .description("Try another path or clear the filter.")
+            .action("Clear filter")
+            .action_tag("files_clear_filter")
+            .show(ctx, @src()))
+        {
+            if (finder) files.finder.len = 0 else files.filter.len = 0;
+            ctx.refresh(@src());
+        }
     }
     for (matches.items, 0..) |match, i| {
         const index = match.index;
@@ -869,7 +925,7 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
         if (drawn >= VISIBLE_ROWS_MAX or y + g.pitch > rows_end) break;
         const row: u32 = @intCast(line);
         const start = files.lines.items[row];
-        const raw_line = @import("markdown.zig").clip_utf8(
+        const raw_line = ymui.markdown.clip_utf8(
             sel.line_slice(files.source.items, files.lines.items, row),
             LINE_BYTES_MAX,
         );
@@ -1149,5 +1205,65 @@ test "files view: drawn colours of lua and zig operators, keyword.operator and d
             }
         }
         try testing.expect(matched);
+    }
+}
+
+test "files view: empty and loading states show action or spinner, never both" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const widths = [_]f32{ 320, 720 };
+    for (widths) |w| {
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = w, .height = 480 }, 1));
+        defer t.deinit();
+
+        var files: Files = .{};
+        defer files.deinit(gpa);
+        const Screen = struct {
+            files: *Files,
+            width: f32,
+            pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+                try self.files.draw(gpa, c, self.width, .{
+                    .font = 0,
+                    .focused = true,
+                    .composer = .none,
+                });
+            }
+        };
+        var screen: Screen = .{ .files = &files, .width = w };
+
+        // Loading state: shows spinner and loading text, never the empty state text.
+        _ = try t.settle(ctx, &screen);
+        try testing.expect(ctx.find_tag("files_loading") != null);
+        try testing.expect(ctx.find_tag("files_loading_spinner") != null);
+        try testing.expect(ctx.find_tag("files_empty") == null);
+        try testing.expect(std.mem.find(u8, t.recorded(), "Loading paths…") != null);
+        try testing.expect(std.mem.find(u8, t.recorded(), "No project files found") == null);
+
+        // Empty state: shows EmptyState with Refresh action; clicking starts loading.
+        files.receive(&.{});
+        _ = try t.settle(ctx, &screen);
+        const empty_box = ctx.box_of(ctx.find_tag("files_empty").?).?;
+        const refresh_box = ctx.box_of(ctx.find_tag("files_empty_refresh").?).?;
+        try testing.expect(ctx.find_tag("files_loading") == null);
+        try testing.expect(refresh_box.y >= empty_box.y);
+        try testing.expect(std.mem.find(u8, t.recorded(), "No project files found") != null);
+        try t.click_tag(ctx, "files_empty_refresh");
+        _ = try t.settle(ctx, &screen);
+        try testing.expectEqual(.loading, files.result);
+
+        // Empty filter matches: shows compact EmptyState with Clear filter action.
+        files.receive(&.{"src/main.zig"});
+        const query = "zzz";
+        @memcpy(files.filter.bytes[0..query.len], query);
+        files.filter.len = query.len;
+        _ = try t.settle(ctx, &screen);
+        try testing.expect(ctx.find_tag("files_matches_empty") != null);
+        try testing.expect(ctx.find_tag("files_clear_filter") != null);
+        try testing.expect(std.mem.find(u8, t.recorded(), "No matching files") != null);
+        try t.click_tag(ctx, "files_clear_filter");
+        _ = try t.settle(ctx, &screen);
+        try testing.expectEqual(0, files.filter.len);
     }
 }

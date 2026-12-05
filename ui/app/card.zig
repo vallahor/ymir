@@ -21,7 +21,7 @@ const assert = std.debug.assert;
 const ask_card = @import("ask_card.zig");
 const AskCard = ask_card.AskCard;
 pub const dialogs = @import("dialogs.zig");
-const clip_utf8 = @import("markdown.zig").clip_utf8;
+const clip_utf8 = ymui.markdown.clip_utf8;
 
 /// A longer request id is not shown as a card.
 pub const REQUEST_BYTES_MAX = 128;

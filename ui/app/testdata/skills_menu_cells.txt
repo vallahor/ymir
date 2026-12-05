@@ -62,7 +62,7 @@ border 29,15 70x4 color=focus kind=focus radius=pill width=1,1,1,1 tag=prompt_ca
 scissor_end 0,0 0x0
 scissor_start 28,19 72x1
 text 28,19 1x1 role=small color=muted "…"
-rectangle 90,19 10x1 color=selection radius=round tag=status_skills
+rectangle 90,19 10x1 color=selection radius=chip tag=status_skills
 text 90,19 10x1 role=ui color=strong "Skills (1)"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

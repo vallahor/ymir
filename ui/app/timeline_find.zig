@@ -2,7 +2,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const timeline = @import("ymir_client").timeline;
 const search = @import("timeline_find_index.zig");
-const markdown = @import("markdown.zig");
+const markdown = ymui.markdown;
 const Pane = @import("app.zig").Pane;
 test {
     _ = @import("timeline_find_test.zig");

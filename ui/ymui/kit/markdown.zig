@@ -816,15 +816,18 @@ pub fn draw_fence_header(
     const copy_src = @src();
     const wrap_src = @src();
     const run_src = @src();
-    const copy_state = try Clipboard.status(ctx, lane, copy_src, copy_key);
-    const held_extra = ctx.capture != .none and
-        (ctx.capture == id_file.make(lane, wrap_src, .none) or
+    const copy_btn_id = Clipboard.button_id(lane, copy_src, copy_key);
+    const copied = Clipboard.is_copied(ctx, lane, copy_src, copy_key);
+    const held = ctx.capture != .none and
+        (ctx.capture == copy_btn_id or
+            ctx.capture == id_file.make(lane, wrap_src, .none) or
             ctx.capture == id_file.make(lane, run_src, .none));
-    const focused_extra = ctx.tabs.visible and ctx.focus != .none and
-        (ctx.focus == id_file.make(lane, wrap_src, .none) or
+    const focused = ctx.tabs.visible and ctx.focus != .none and
+        (ctx.focus == copy_btn_id or
+            ctx.focus == id_file.make(lane, wrap_src, .none) or
             ctx.focus == id_file.make(lane, run_src, .none));
-    const active = hovered or copy_state.held or copy_state.focused or held_extra or focused_extra;
-    var btns = markdown.code_buttons(language, active, copy_state.copied);
+    const active = hovered or held or focused;
+    var btns = markdown.code_buttons(language, active, copied);
     if (!allow_wrap_run) {
         btns.show_wrap = false;
         btns.show_run = false;
@@ -865,19 +868,15 @@ pub fn draw_fence_header(
             action = .run;
         }
     }
-    if (copy_state.copied) {
-        var tree = elements.open(ctx);
-        defer tree.close();
-        try tree.lower(ctx, elements.text("Copied").at(@src()).text_role(.small)
-            .whitespace_nowrap());
-    }
     if (btns.show_copy) {
         _ = try Clipboard.draw(ctx, copy_src, body, .{
             .key = copy_key,
             .size = .medium,
             .tag = "copy_fence",
-            .label = "Copy code",
-            .copied_label = "Copied",
+            .tooltip_text = "Copy code",
+            .copied_tooltip = "",
+            .feedback = .beside_before,
+            .gap = .none,
         });
     }
     return action;
@@ -950,23 +949,24 @@ pub fn end_table_card(ctx: *Context) void {
 }
 
 /// Floating Copy-as-CSV and Copy-as-Markdown action bar at the top right of a table header.
+/// Uses kit `Clipboard` with lazy copy (`value = null`); caller writes clipboard bytes on return.
 pub fn draw_table_copy_bar(
     ctx: *Context,
     card: Id,
     card_hovered: bool,
     bar_height: f32,
-    copied: TableCopyFormat,
-    deadline_ms: u64,
 ) Error!TableCopyFormat {
     const bar_src = @src();
     const csv_src = @src();
     const markdown_src = @src();
     const bar = id_file.make(card, bar_src, .none);
+    const copied = Clipboard.is_copied(ctx, bar, csv_src, .none) or
+        Clipboard.is_copied(ctx, bar, markdown_src, .none);
     const bar_hovered = if (ctx.target_of(bar)) |target| ctx.hovered(target) else false;
     const held = ctx.capture != .none and
-        (ctx.capture == id_file.make(bar, csv_src, .none) or
-            ctx.capture == id_file.make(bar, markdown_src, .none));
-    if (!card_hovered and !bar_hovered and !held and copied == .none) return .none;
+        (ctx.capture == Clipboard.button_id(bar, csv_src, .none) or
+            ctx.capture == Clipboard.button_id(bar, markdown_src, .none));
+    if (!card_hovered and !bar_hovered and !held and !copied) return .none;
     const gap = ctx.metrics.gap(.sm);
     var declaration = element.box_declaration(ctx, .{
         .height = .{ .fixed = bar_height },
@@ -982,29 +982,29 @@ pub fn draw_table_copy_bar(
     };
     try ctx.open(try ctx.make_id(bar_src, .none), declaration, .{ .color = .surface });
     defer ctx.close();
-    if (copied != .none) {
-        var tree = elements.open(ctx);
-        defer tree.close();
-        try tree.lower(ctx, elements.text("Copied").at(@src()).text_role(.small)
-            .whitespace_nowrap());
-        if (deadline_ms > ctx.now_ms) ctx.wake_at(deadline_ms, @src());
-    }
-    if (try IconButton.button(ctx, csv_src, if (copied == .csv) .check else .file, .{
+    var action: TableCopyFormat = .none;
+    if (try Clipboard.draw(ctx, csv_src, null, .{
         .size = .medium,
         .tag = "copy_table_csv",
-        .tooltip_text = if (copied == .csv) "" else "Copy as CSV",
+        .icon = .file,
+        .tooltip_text = "Copy as CSV",
+        .copied_tooltip = "",
+        .feedback = .beside_before,
+        .gap = .none,
     })) {
-        return .csv;
+        action = .csv;
     }
-    const md_icon: command.Icon = if (copied == .markdown) .check else .copy;
-    if (try IconButton.button(ctx, markdown_src, md_icon, .{
+    if (try Clipboard.draw(ctx, markdown_src, null, .{
         .size = .medium,
         .tag = "copy_table_md",
-        .tooltip_text = if (copied == .markdown) "" else "Copy as Markdown",
+        .tooltip_text = "Copy as Markdown",
+        .copied_tooltip = "",
+        .feedback = .beside_before,
+        .gap = .none,
     })) {
-        return .markdown;
+        action = .markdown;
     }
-    return .none;
+    return action;
 }
 
 /// Standalone Markdown renderer: parses `source` with `ymui.markdown` and draws all blocks

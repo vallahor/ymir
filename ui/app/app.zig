@@ -20,7 +20,7 @@ const sidebar = @import("sidebar.zig");
 const session_jump = @import("session_jump.zig");
 const tabs = @import("tabs.zig");
 const timeline_view = @import("timeline_view.zig");
-const markdown = @import("markdown.zig");
+const markdown = ymui.markdown;
 const composer_file = @import("composer.zig");
 const card_file = @import("card.zig");
 const palette_file = @import("palette.zig");
@@ -675,7 +675,7 @@ pub const App = struct {
     /// tabs (src/gui/app_surfaces.odin:13).
     const FileKeep = struct {
         len: u16 = 0,
-        bytes: [@import("markdown.zig").SourceTarget.PATH_BYTES_MAX]u8 = undefined,
+        bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
         shown: bool = false,
     };
 
@@ -4579,11 +4579,43 @@ pub const App = struct {
                     var pane = center;
                     pane.width = rect.width;
                     try app.draw_worker(ctx, tab, pane);
-                } else {
-                    _ = try ymui.label(ctx, @src(), "No worker open", .{
-                        .role = .small,
-                        .color = .muted,
+                } else if (app.workers.loading) {
+                    const loading = try elements.open(ctx).begin_and_close(
+                        ctx,
+                        div().at(@src()).tag("worker_panel_loading").size_full()
+                            .items_center().justify_center().p(.lg).gap(.sm),
+                    );
+                    defer loading.end(ctx);
+                    try kit.Spinner.draw(ctx, @src(), .{
+                        .tag = "worker_panel_loading_spinner",
+                        .size = .default,
                     });
+                    _ = try ymui.label(ctx, @src(), "Loading workers…", .{ .color = .muted });
+                } else {
+                    const empty_wrap = try elements.open(ctx).begin_and_close(
+                        ctx,
+                        div().at(@src()).flex_col().size_full()
+                            .items_center().justify_center().p(.lg),
+                    );
+                    defer empty_wrap.end(ctx);
+                    var state = kit.EmptyState.new("No worker open")
+                        .tag("worker_panel_empty")
+                        .icon(.bot)
+                        .description(if (app.workers.count > 0)
+                        "Select a worker from the sidebar or open the latest one."
+                    else
+                        "Start a worker from chat to follow its transcript here.");
+                    if (app.workers.count > 0) {
+                        state = state.action("Open worker").action_tag("worker_panel_open");
+                    }
+                    if (try state.show(ctx, @src())) {
+                        app.open_worker(0);
+                        if (app.active_worker_tab()) |tab| {
+                            app.toggle_worker_tab_pin(tab);
+                            app.activate_worker_tab(null);
+                        }
+                        ctx.refresh(@src());
+                    }
                 }
             },
             .settings => {
@@ -6871,7 +6903,7 @@ pub const App = struct {
         return action;
     }
 
-    fn open_source(app: *App, ctx: *Context, target: @import("markdown.zig").SourceTarget) void {
+    fn open_source(app: *App, ctx: *Context, target: markdown.SourceTarget) void {
         var source = target;
         source.path = ymir_client.diff.relative_path(target.path, app.project_root());
         if (app.diff.focus_recorded(source.path, source.line)) {

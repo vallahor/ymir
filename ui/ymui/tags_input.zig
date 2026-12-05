@@ -1,6 +1,7 @@
 //! A text entry with removable chips. The caller owns the tags and the draft.
 const std = @import("std");
 const Input = @import("input.zig");
+const Tag = @import("kit/tag.zig");
 const badges = @import("badge.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
@@ -142,7 +143,7 @@ fn chips(ctx: *Context, tags: *const Tags, options: Options, group: ChipGroup) E
         var buttons: [Tags.COUNT_MAX]ids.Id = undefined;
         for (layout[0..tags.count], buttons[0..tags.count], 0..) |row, *button, index| {
             const parent = ids.make(group.group, row_src, .{ .number = row });
-            button.* = badges.tag_remove_id(parent, chip_src, .{
+            button.* = Tag.remove_id(parent, chip_src, .{
                 .text = tags.at(@intCast(index)),
             });
         }
@@ -227,7 +228,7 @@ fn draw_chip(
 ) Error!bool {
     var label: ["Remove ".len + Tags.BYTES_MAX]u8 = undefined;
     const remove_label = std.mem.print(&label, "Remove {s}", .{text}) catch unreachable;
-    return badges.tag(ctx, src, text, .{
+    const res = try Tag.draw(ctx, src, text, .{
         .key = .{ .text = text },
         .remove_tag = if (index < options.remove_tags.len) options.remove_tags[index] else "",
         .remove_label = remove_label,
@@ -235,4 +236,5 @@ fn draw_chip(
         .tone = options.tone,
         .tab_index = options.tab_index,
     });
+    return res.removed;
 }

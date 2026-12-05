@@ -15,7 +15,7 @@ const elements = ymui.elements;
 const div = elements.div;
 const kit = ymui.components;
 const ymir_client = @import("ymir_client");
-const markdown = @import("markdown.zig");
+const markdown = ymui.markdown;
 
 const wire = ymir_client.wire;
 const themes = ymui.themes;
@@ -1289,9 +1289,10 @@ const SkillsChip = struct {
 
     fn render(chip: *SkillsChip, window: *ymui.elements.Window, cx: *Cx) ymui.elements.Element {
         const pixels = window.context().metrics.unit == .pixel;
-        return ymui.elements.Button.new("status_skills").tag("status_skills").control(.compact)
-            .text_role(if (pixels) .small else .ui).selected(chip.button.open)
-            .label(skills_chip_label(&chip.buffer, chip.button))
+        return ymui.Tag.chip("status_skills", skills_chip_label(&chip.buffer, chip.button))
+            .tag("status_skills")
+            .text_role(if (pixels) .small else .ui)
+            .selected(chip.button.open)
             .on_click(cx.listener(on_click));
     }
 

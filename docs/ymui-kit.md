@@ -8,7 +8,7 @@ has one implementation and a bug has one place to fix. The element API under the
 
 - One file per component: `ui/ymui/kit/<name>.zig`. One re-export line in
   `ui/ymui/components.zig` (`pub const Gap = @import("kit/gap.zig");`). `ui/ymui/root.zig`
-  also exports `Badge`, `Button`, `Clipboard`, `IconButton`, `Markdown`, `Spinner` and
+  also exports `Badge`, `Button`, `Clipboard`, `IconButton`, `Markdown`, `Spinner`, `Tag` and
   `Toggle` as `ymui.<Name>`.
 - An element component is a function that returns an `elements.Element`: a preset `div()`, or a
   `widget` with its own `lower`. Its chain is the `Element` chain, so layout, paint, `tag`,
@@ -47,10 +47,11 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 |---|---|---|---|
 | `Button` | kit/button.zig | ComponentsPage.zig:120 | 189 |
 | `IconButton` | kit/icon_button.zig | ComponentsPage.zig:214, 279, 281 | 44 |
-| `Spinner` | kit/spinner.zig | ComponentsPage.zig:271 | 0 |
-| `Badge` | kit/badge.zig | ComponentsPage.zig:268 | 12 |
-| `Toggle` | kit/toggle.zig | ComponentsPage.zig:272 | 30 |
-| `Clipboard` | kit/clipboard.zig | ComponentsPage.zig:274 | 0 |
+| `Spinner` | kit/spinner.zig | ComponentsPage.zig:325 | 3 |
+| `Badge` | kit/badge.zig | ComponentsPage.zig:321 | 1 |
+| `Tag` | kit/tag.zig | ComponentsPage.zig:323 | 2 |
+| `Toggle` | kit/toggle.zig | ComponentsPage.zig:326 | 30 |
+| `Clipboard` | kit/clipboard.zig | ComponentsPage.zig:328 | 17 |
 | `KeyHint` | kit/key_hint.zig | ComponentsPage.zig:227 | 1 |
 | `OptionRow` | kit/option_row.zig | ComponentsPage.zig:205 | 1 |
 | `ChoiceRow` | kit/choice_row.zig | ComponentsPage.zig section_kit | 4 |
@@ -71,8 +72,9 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `ButtonBar` | kit/button_bar.zig | ComponentsPage.zig:206 | 2 |
 | `Collapsible` | kit/collapsible.zig | gallery_kit.zig:1860 | 0 |
 | `Tabs` | kit/tabs.zig | ComponentsPage.zig:431 | 0 |
-| `EmptyState` | kit/empty_state.zig | gallery_kit.zig:1592 | 1 |
+| `EmptyState` | kit/empty_state.zig | gallery_kit.zig:1575 | 12 |
 | `SettingsRow` | kit/settings_row.zig | gallery_kit.zig:290 | 182 |
+| `SettingsRow.child` | kit/settings_row.zig | gallery_kit.zig:306 | 2 |
 | `SettingsPage` | kit/settings_page.zig | none | 0 |
 | `PageColumn` | kit/page_column.zig | gallery_kit.zig:285 | 20 |
 | `SectionHeader` | kit/section_header.zig | gallery_kit.zig:288 | 23 |
@@ -187,10 +189,13 @@ tasks), quotes, rules, code fences with kit `Clipboard`, and aligned tables.
 
 ### Clipboard
 
-A copy button. A click, Enter or Space copies the value and shows the check for a while. The
-UI owns the feedback, not the caller.
+A copy button. A click, Enter or Space copies the value and shows the check or "Copied" for
+`Clipboard.FEEDBACK_MS` (1500 ms). The UI owns the feedback, not the caller, and tags every
+instance with `Clipboard.COMPONENT_TAG` (`"clipboard"`).
 
-- Chain: `Clipboard.new(value)`, `.tag`, `.tooltip`. Begin/end: `Clipboard.draw`.
+- Chain: `Clipboard.new(value)`, `Clipboard.action(value, label)`, `.tag`, `.tooltip`.
+- Begin/end: `Clipboard.draw` (`Look`: `.control`, `.action_text`, `.inline_text`, `.plain_icon`;
+  `Feedback`: `.replace`, `.beside_before`, `.beside_after`).
 
 ```zig
 // ui/ymui/ComponentsPage.zig:274
@@ -247,10 +252,27 @@ events, no tab stop.
 - Chain: `Badge.new(text, tone)`. Begin/end: `Badge.draw(ctx, @src(), text, Badge.Options)`.
 
 ```zig
-// ui/ymui/ComponentsPage.zig:268
+// ui/ymui/ComponentsPage.zig:321
 .child(Badge.new("Online", .success).tag("comp_kit_badge"))
 // ui/app/ask_card.zig:1617
 try ymui.Badge.draw(ctx, @src(), TEXT_RECOMMENDED, .{
+```
+
+### Tag
+
+A chip with a short label, optional tone, optional close button and optional click action. It
+replaces `badge.tag`.
+
+- Chain: `Tag.new(text, tone)` (closable), `Tag.closable(text, Tag.ElementOptions)`,
+  `Tag.chip(name, text)` (clickable chip without close button).
+- Begin/end: `Tag.draw(ctx, @src(), text, Tag.Options)` returns `Tag.Result` (`id`, `clicked`,
+  `removed`); `Tag.remove_id` gives the close button's focus target.
+
+```zig
+// ui/ymui/ComponentsPage.zig:323
+.child(Tag.new("Zig", .accent).tag("comp_kit_tag"))
+// ui/app/mention_chips.zig:483
+const res = try ymui.Tag.draw(ctx, src, label, .{
 ```
 
 ### KeyHint
@@ -631,8 +653,10 @@ Tabs.panel(page.tab_selected, 0).id("tp0")
 What a view with no content shows: an icon, a title, a description and one action. Begin/end
 only.
 
-- Chain: `EmptyState.new(title)`, `.icon`, `.description`, `.action`, `.action_tag`,
-  `.action_variant`, then `show(ctx, @src())` (true when the action fired).
+- Chain: `EmptyState.new(title)`, `.variant(.default | .compact)`, `.icon`, `.description`,
+  `.action`, `.action_tag`, `.action_variant`, then `show(ctx, @src())` (true when the action
+  fired). `.compact` left-aligns with tight padding and omits the default icon for menus and
+  inline lists.
 
 ```zig
 // ui/ymui/gallery_kit.zig:1592-1596
@@ -708,8 +732,10 @@ description at the left, then the controls between `begin` and `end`. A hairline
 row. Begin/end only.
 
 - Chain: `SettingsRow.new(title)`, `.description`, `.dirty`, `.control_width`, `.control_below`,
-  `.lit`, `.title_tag`, then `begin(ctx, @src())` returns `Row` (`row.reset` when the reset icon
-  fired); `SettingsRow.end(ctx)`.
+  `.child`, `.lit`, `.title_tag`, then `begin(ctx, @src())` returns `Row` (`row.reset` when the
+  reset icon fired); `SettingsRow.end(ctx)`. `.child(true)` indents the text and hairline by
+  `Space.xl` (2 cells) while keeping the control on the same right edge; opening a row inside
+  another row fails a test frame with `error.NestedSettingsRow`.
 
 ```zig
 // ui/ymui/gallery_kit.zig:290-296
@@ -764,6 +790,7 @@ These are gone. Use the kit component in the right column.
 | `buttons.zig` (`buttons.button`, `buttons.icon_only`) | `Button`, `IconButton` |
 | `IconAction` | `IconButton.action` (or `IconButton.Options{ .shape = .action }`) |
 | `badge.kbd`, `Kbd` | `KeyHint` |
+| `badge.tag` | `Tag` |
 | `progress.spinner` | `Spinner` |
 | `copy_button` | `Clipboard` |
 | `component.toggle` | `Toggle` |

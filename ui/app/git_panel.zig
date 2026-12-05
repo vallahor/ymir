@@ -383,6 +383,7 @@ pub const Panel = struct {
     has_repo: bool = false,
     is_jj: bool = false,
     busy: bool = false,
+    loading: bool = false,
     tab: Tab = .status,
     /// Current branch name (empty if detached or no repo).
     branch_bytes: [128]u8 = undefined,
@@ -787,7 +788,16 @@ pub const Panel = struct {
             return;
         }
         if (!panel.has_repo) {
-            try draw_no_repo(ctx);
+            if (panel.loading) {
+                try draw_loading(
+                    ctx,
+                    "git_loading",
+                    "git_loading_spinner",
+                    "Loading repository…",
+                );
+            } else {
+                try draw_no_repo(ctx);
+            }
             return;
         }
 
@@ -825,13 +835,27 @@ pub const Panel = struct {
         }
     }
 
-    fn draw_no_repo(ctx: *Context) Error!void {
-        const no_repo = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("git_no_repo").w(.grow).p(.md).gap(.xs));
-        defer no_repo.end(ctx);
+    fn draw_loading(
+        ctx: *Context,
+        tag: []const u8,
+        spinner_tag: []const u8,
+        text: []const u8,
+    ) Error!void {
+        const row = try elements.open(ctx).begin_and_close(
+            ctx,
+            div().at(@src()).tag(tag).w(.grow).p(.sm).gap(.sm).items_center(),
+        );
+        defer row.end(ctx);
+        try kit.Spinner.draw(ctx, @src(), .{ .tag = spinner_tag, .size = .compact });
+        _ = try ymui.label(ctx, @src(), text, .{ .color = .muted, .role = .small });
+    }
 
-        _ = try ymui.label(ctx, @src(), Strings.no_repo, .{ .role = .bold });
-        _ = try ymui.label(ctx, @src(), Strings.no_repo_text, .{ .color = .muted, .role = .small });
+    fn draw_no_repo(ctx: *Context) Error!void {
+        _ = try kit.EmptyState.new(Strings.no_repo)
+            .tag("git_no_repo")
+            .icon(.git_branch)
+            .description(Strings.no_repo_text)
+            .show(ctx, @src());
     }
 
     fn draw_toolbar(panel: *Panel, ctx: *Context) Error!void {
@@ -1069,7 +1093,26 @@ pub const Panel = struct {
         }
 
         if (panel.files.items.len == 0) {
-            _ = try ymui.label(ctx, @src(), Strings.no_changes, .{ .color = .muted, .role = .small });
+            if (panel.loading) {
+                try draw_loading(
+                    ctx,
+                    "git_status_loading",
+                    "git_status_loading_spinner",
+                    "Loading changes…",
+                );
+            } else if (try kit.EmptyState.new(Strings.no_changes)
+                .variant(.compact)
+                .tag("git_status_empty")
+                .icon(.circle_check)
+                .description("Edit a file or fetch to see changes here.")
+                .action(Strings.fetch)
+                .action_tag("git_status_empty_fetch")
+                .disabled(panel.busy)
+                .show(ctx, @src()))
+            {
+                panel.pending_action = .fetch;
+                ctx.refresh(@src());
+            }
         } else {
             for (panel.files.items, 0..) |f, idx| {
                 const status_file_id = try ctx.make_id(@src(), .{ .number = idx });
@@ -1243,10 +1286,28 @@ pub const Panel = struct {
         }
 
         if (n_working == 0 and (panel.is_jj or n_staged == 0)) {
-            _ = try ymui.label(ctx, @src(), if (panel.is_jj) jj_panel.Strings.nothing else Strings.no_changes, .{
-                .color = .muted,
-                .role = .small,
-            });
+            if (panel.loading) {
+                try draw_loading(
+                    ctx,
+                    "git_files_loading",
+                    "git_files_loading_spinner",
+                    "Loading changes…",
+                );
+            } else if (try kit.EmptyState.new(
+                if (panel.is_jj) jj_panel.Strings.nothing else Strings.no_changes,
+            )
+                .variant(.compact)
+                .tag("git_files_empty")
+                .icon(.circle_check)
+                .description("Your working tree is clean.")
+                .action(Strings.fetch)
+                .action_tag("git_files_empty_fetch")
+                .disabled(panel.busy)
+                .show(ctx, @src()))
+            {
+                panel.pending_action = .fetch;
+                ctx.refresh(@src());
+            }
         } else {
             for (panel.files.items, 0..) |f, idx| {
                 if (!f.working) continue;
@@ -1513,7 +1574,21 @@ pub const Panel = struct {
             try panel.draw_branch_row(ctx, b, idx);
         }
         if (local_count == 0) {
-            _ = try ymui.label(ctx, @src(), Strings.no_branches, .{ .color = .muted, .role = .small });
+            if (panel.loading) {
+                try draw_loading(
+                    ctx,
+                    "git_branches_loading",
+                    "git_branches_loading_spinner",
+                    "Loading branches…",
+                );
+            } else {
+                _ = try kit.EmptyState.new(Strings.no_branches)
+                    .variant(.compact)
+                    .tag("git_branches_empty")
+                    .icon(.git_branch)
+                    .description("Enter a branch name above to create one.")
+                    .show(ctx, @src());
+            }
         }
 
         // Remote branches
@@ -1619,7 +1694,26 @@ pub const Panel = struct {
         defer commits_tab.end(ctx);
 
         if (panel.commits.items.len == 0) {
-            _ = try ymui.label(ctx, @src(), Strings.no_commits, .{ .color = .muted, .role = .small });
+            if (panel.loading) {
+                try draw_loading(
+                    ctx,
+                    "git_commits_loading",
+                    "git_commits_loading_spinner",
+                    "Loading commits…",
+                );
+            } else if (try kit.EmptyState.new(Strings.no_commits)
+                .variant(.compact)
+                .tag("git_commits_empty")
+                .icon(.history)
+                .description("Make a commit on the Status tab or fetch history.")
+                .action(Strings.fetch)
+                .action_tag("git_commits_empty_fetch")
+                .disabled(panel.busy)
+                .show(ctx, @src()))
+            {
+                panel.pending_action = .fetch;
+                ctx.refresh(@src());
+            }
             return;
         }
 
@@ -1804,7 +1898,21 @@ pub const Panel = struct {
         }
 
         if (panel.stashes.items.len == 0) {
-            _ = try ymui.label(ctx, @src(), Strings.no_stashes, .{ .color = .muted, .role = .small });
+            if (panel.loading) {
+                try draw_loading(
+                    ctx,
+                    "git_stash_loading",
+                    "git_stash_loading_spinner",
+                    "Loading stashes…",
+                );
+            } else {
+                _ = try kit.EmptyState.new(Strings.no_stashes)
+                    .variant(.compact)
+                    .tag("git_stash_empty")
+                    .icon(.archive)
+                    .description("Save work in progress using the Stash button above.")
+                    .show(ctx, @src());
+            }
             return;
         }
 

@@ -53,7 +53,8 @@ const Probe = struct {
         p.ctx.destroy(gpa);
     }
 
-    const FrameError = context.Error || error{ LayoutFailed, DuplicateId } || std.Io.Writer.Error;
+    const FrameError = context.Error ||
+        error{ LayoutFailed, DuplicateId, NestedSettingsRow } || std.Io.Writer.Error;
 
     fn frame(p: *Probe, row: *Row) FrameError!void {
         _ = try renderer.run_frame(p.ctx, &p.screen, row);
