@@ -5002,7 +5002,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             if (line.kind == .rich_block) {
                 const parsed = view.rich_result(gpa, row, line);
                 const key = (@as(u64, row.index) << 32) | line.block_start;
-                view.rich_wheels.add(try rich_view.draw(ctx, @src(), parsed, .{
+                const block = try rich_view.draw(ctx, @src(), parsed, .{
                     .key = .{ .number = key ^ (view.link_epoch *% 0x9e3779b97f4a7c15) },
                     .width = width,
                     .height = b.body,
@@ -5012,7 +5012,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                         &view.rich_export
                     else
                         null,
-                }));
+                });
+                view.selection.add_skip(block.card);
+                view.rich_wheels.add(block.wheel);
                 break :body b;
             }
             if (line.kind == .rich_failure) {

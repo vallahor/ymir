@@ -145,19 +145,10 @@ pub const Panels = struct {
         if (!enabled) return;
         const live = widths(sizes.*, panels, window.width);
         for (std.enums.values(Side)) |side| {
+            const box = panel_splitter_rect(side, sizes.*, live, window, scale) orelse continue;
             const current = if (side == .left) live.sidebar else live.right;
-            if (current <= 0 or live.center <= 0) continue;
             const id = try ctx.make_id(@src(), .{ .number = @backingInt(side) });
-            const edge = if (side == .left)
-                current + 1.5 * sizes.gap
-            else
-                window.width - current - 1.5 * sizes.gap;
-            const target: ymui.context.Target = .{ .id = id, .box = .{
-                .x = edge - 3 * scale,
-                .width = 6 * scale,
-                .y = sizes.title + sizes.gap,
-                .height = @max(0, window.height - sizes.title - sizes.gap),
-            } };
+            const target: ymui.context.Target = .{ .id = id, .box = box };
             const captured = ctx.capture == id;
             _ = ymui.drag.source(ctx, @src(), target, .splitter, .horizontal);
             if (ctx.hovered(target) or ctx.capture == id) ctx.extras.pointer = .resize_horizontal;
@@ -436,8 +427,7 @@ pub fn dock_splitters(
     if (ctx.metrics.unit != .pixel or !enabled) return false;
     const center = placed.sides.center;
     if (center == .none or !placed.shown[@backingInt(center)]) return false;
-    const scale = ctx.metrics.line / PIXEL_LINE;
-    const grip = 6 * scale;
+    const grip = splitter_grip(ctx.metrics.line / PIXEL_LINE);
     var stack: [dock.NODES_MAX]dock.Index = undefined;
     stack[0] = center;
     var depth: u32 = 1;
@@ -462,20 +452,7 @@ pub fn dock_splitters(
         };
         if (room <= 1) continue;
         const id = try ctx.make_id(@src(), .{ .number = number });
-        const box: Rect = switch (joint.axis) {
-            .horizontal => .{
-                .x = first.x + first.width + sizes.gap / 2 - grip / 2,
-                .y = area.y,
-                .width = grip,
-                .height = area.height,
-            },
-            .vertical => .{
-                .x = area.x,
-                .y = first.y + first.height + sizes.gap / 2 - grip / 2,
-                .width = area.width,
-                .height = grip,
-            },
-        };
+        const box = dock_splitter_rect(joint.axis, area, first, sizes.gap, grip);
         const target: ymui.context.Target = .{ .id = id, .box = box };
         const captured = ctx.capture == id;
         const drag_axis: ymui.drag.Axis = if (joint.axis == .horizontal) .horizontal else .vertical;
@@ -500,6 +477,103 @@ pub fn dock_splitters(
         }
     }
     return changed;
+}
+
+pub const SPLITTER_RECTS_MAX = 2 + dock.NODES_MAX;
+
+fn splitter_grip(scale: f32) f32 {
+    return 6 * scale;
+}
+
+fn panel_splitter_rect(
+    side: Side,
+    sizes: Sizes,
+    live: Widths,
+    window: ymui.metrics.Size,
+    scale: f32,
+) ?Rect {
+    const current = if (side == .left) live.sidebar else live.right;
+    if (current <= 0 or live.center <= 0) return null;
+    const edge = if (side == .left)
+        current + 1.5 * sizes.gap
+    else
+        window.width - current - 1.5 * sizes.gap;
+    const grip = splitter_grip(scale);
+    return .{
+        .x = edge - grip / 2,
+        .width = grip,
+        .y = sizes.title + sizes.gap,
+        .height = @max(0, window.height - sizes.title - sizes.gap),
+    };
+}
+
+fn dock_splitter_rect(axis: dock.Axis, area: Rect, first: Rect, gap: f32, grip: f32) Rect {
+    return switch (axis) {
+        .horizontal => .{
+            .x = first.x + first.width + gap / 2 - grip / 2,
+            .y = area.y,
+            .width = grip,
+            .height = area.height,
+        },
+        .vertical => .{
+            .x = area.x,
+            .y = first.y + first.height + gap / 2 - grip / 2,
+            .width = area.width,
+            .height = grip,
+        },
+    };
+}
+
+/// Active panel and dock splitter grips for the current frame, for input consumers that run
+/// before `splitters` and `dock_splitters`.
+pub fn splitter_rects(
+    panels: *const Panels,
+    tree: *const dock.Tree,
+    placed: *const Placed,
+    frame_metrics: *const Metrics,
+    sizes: Sizes,
+    out: *[SPLITTER_RECTS_MAX]Rect,
+) []const Rect {
+    if (frame_metrics.unit != .pixel) return out[0..0];
+    const scale = frame_metrics.line / PIXEL_LINE;
+    const window = frame_metrics.size;
+    var count: usize = 0;
+    const live = widths(sizes, panels, window.width);
+    for (std.enums.values(Side)) |side| {
+        if (panel_splitter_rect(side, sizes, live, window, scale)) |box| {
+            out[count] = box;
+            count += 1;
+        }
+    }
+    const center = placed.sides.center;
+    if (center == .none or !placed.shown[@backingInt(center)]) return out[0..count];
+    const grip = splitter_grip(scale);
+    var stack: [dock.NODES_MAX]dock.Index = undefined;
+    stack[0] = center;
+    var depth: u32 = 1;
+    while (depth > 0) {
+        depth -= 1;
+        const node = stack[depth];
+        const number = @backingInt(node);
+        const joint = switch (tree.nodes[number]) {
+            .split => |split| split,
+            else => continue,
+        };
+        assert(depth + 2 <= dock.NODES_MAX);
+        stack[depth] = joint.second;
+        stack[depth + 1] = joint.first;
+        depth += 2;
+        const area = placed.rects[number];
+        const first = placed.rects[@backingInt(joint.first)];
+        const room = switch (joint.axis) {
+            .horizontal => area.width - sizes.gap,
+            .vertical => area.height - sizes.gap,
+        };
+        if (room <= 1) continue;
+        out[count] = dock_splitter_rect(joint.axis, area, first, sizes.gap, grip);
+        count += 1;
+    }
+    return out[0..count];
 }
 
 /// Where a dragged tab lands on a leaf: the center joins its stack, an edge splits it, the

@@ -23,6 +23,7 @@ const Screen = struct {
     arena: std.heap.ArenaAllocator = .init(gpa),
     timeline: Timeline = .init(gpa),
     view: timeline_view.View = .{},
+    select: bool = false,
 
     fn load(screen: *Screen, body: []const u8, status: enum { running, completed }) !void {
         const arena = screen.arena.allocator();
@@ -60,7 +61,36 @@ const Screen = struct {
         screen.arena.deinit();
     }
 
+    fn load_prompt_and_reply(screen: *Screen, prompt: []const u8, body: []const u8) !void {
+        const arena = screen.arena.allocator();
+        const json = try arena.print(
+            "{{\"snapshot_seq\":2," ++
+                "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":2}}," ++
+                "\"items\":[" ++
+                "{{\"id\":\"u\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+                "\"data\":{{\"text\":{f}}}}}," ++
+                "{{\"id\":\"a\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+                "\"data\":{{\"text\":{f}}}}}]}}",
+            .{ std.json.fmt(prompt, .{}), std.json.fmt(body, .{}) },
+        );
+        const snapshot = try std.json.parseFromSliceLeaky(
+            ymir_client.wire.Snapshot,
+            arena,
+            json,
+            .{ .ignore_unknown_fields = true },
+        );
+        try screen.timeline.load(arena, snapshot);
+    }
+
     pub fn run(screen: *Screen, ctx: *Context) !void {
+        if (screen.select and !screen.view.ctx_menu.open) try screen.view.selection.input(
+            ctx,
+            screen.view.selection_sources(&screen.timeline),
+            screen.view.last_list,
+            &screen.view.cursor,
+            &screen.view.cursor_pointed,
+            true,
+        );
         try timeline_view.draw(&screen.view, gpa, &screen.timeline, ctx, .{
             .lines = 24,
             .focused = false,
@@ -362,4 +392,28 @@ test "rich_block_view: export name uses 9999 and then reports the limit" {
     const last = try rich_view.next_export_name("s", names[0 .. names.len - 1], &buffer);
     try std.testing.expectEqualStrings("s-9999.png", last);
     try std.testing.expectError(error.ExportsFull, rich_view.next_export_name("s", names, &buffer));
+}
+
+test "rich_block_view: timeline selection does not steal Export PNG or Copy clicks" {
+    var screen: Screen = .{ .select = true };
+    defer screen.deinit();
+    try screen.load_prompt_and_reply("Show the latency chart", CHART);
+    screen.view.rich_export_enabled = true;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var testing: Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1));
+    defer testing.deinit();
+    _ = try testing.settle(ctx, &screen);
+    try testing.move_to(ctx, "rich_block");
+    _ = try testing.settle(ctx, &screen);
+    try testing.click_tag(ctx, "export_rich_block");
+    _ = try ymui.renderer.run_frame(ctx, &testing, &screen);
+    const request = screen.view.take_rich_export();
+    try expect(request != null);
+    try equal(.chart, request.?.info);
+    try equal(null, screen.view.selection.anchor);
+    try testing.click_tag(ctx, "copy_rich_block");
+    _ = try testing.settle(ctx, &screen);
+    try expect(has(testing.clipboard_text(), "\"Latency\""));
+    try equal(null, screen.view.selection.anchor);
 }
