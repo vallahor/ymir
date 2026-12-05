@@ -151,10 +151,12 @@ pub const Prerun = struct {
 pub const WriteTarget = @import("../platform/write_target.zig").WriteTarget;
 pub const BoundMode = @import("../platform/write_target.zig").BoundMode;
 
-/// Outcome of `Gate.check`: refusal text (empty when allowed) plus any bound write target.
+/// Outcome of `Gate.check`: refusal text (empty when allowed), bound write target, and for
+/// single-path file reads, the exact path the gate evaluated.
 pub const GateCheck = struct {
     refused: []const u8 = "",
     write_target: ?WriteTarget = null,
+    resolved_path: []const u8 = "",
 };
 
 /// The check of one call before it starts: its refusal text, or "" when it may run, plus an open
@@ -820,6 +822,14 @@ fn path_env_of(env: ?std.process.Environ.Map) []const u8 {
     return if (env) |*m| m.get("PATH") orelse "" else "";
 }
 
+fn home_env_of(env: ?std.process.Environ.Map) []const u8 {
+    const map = if (env) |*m| m else return "";
+    if (@import("builtin").os.tag == .windows) {
+        return map.get("USERPROFILE") orelse map.get("HOME") orelse "";
+    }
+    return map.get("HOME") orelse "";
+}
+
 fn prerun_refusal(
     arena: Allocator,
     check: Prerun,
@@ -1113,6 +1123,7 @@ fn resume_run(
         options.root,
         options.io,
         path_env_of(options.env),
+        home_env_of(options.env),
         options.gate,
         options.coordination,
         if (options.explore) |state| state.finder else null,
@@ -1835,23 +1846,48 @@ fn runner_of(ev: *Eval) *Runner {
     return @ptrCast(@alignCast(ev.lib_ctx.?));
 }
 
-/// git{} and git_data{}: one gate check of tool git_state with the call's fields; the refusal
-/// text, or null when the call may go on.
-pub fn git_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
+/// Outcome of `gate_check_path`: refusal text (null when allowed) and the gate's resolved path.
+pub const GateOutcome = struct {
+    refused: ?[]const u8 = null,
+    resolved_path: []const u8 = "",
+};
+
+/// One gate check of `tool_name` with `args_json`, returning any refusal and the resolved path
+/// the gate evaluated (when the gate checked a single file read).
+pub fn gate_check_path(
+    ev: *Eval,
+    tool_name: []const u8,
+    args_json: []const u8,
+) LuaFailure!GateOutcome {
     const runner = runner_of(ev);
     try eval.check_stop(ev, 0);
-    const gate = runner.options.gate orelse return null;
+    const gate = runner.options.gate orelse return .{};
     // Time spent waiting for permission is not script execution time.
     const before = runner.clock.mark();
-    const checked = try gate.check(gate.context, ev.arena, "git_state", args_json, 0);
+    const checked = try gate.check(gate.context, ev.arena, tool_name, args_json, 0);
     runner.clock.add_gate_wait(before);
     if (checked.write_target) |target| if (runner.options.io) |io| {
         var copy = target;
         copy.deinit(io);
     };
-    if (checked.refused.len == 0) return null;
+    if (checked.refused.len == 0) return .{ .resolved_path = checked.resolved_path };
     runner.gate_refused = true;
-    return checked.refused;
+    return .{ .refused = checked.refused };
+}
+
+/// One gate check of `tool_name` with `args_json`; the refusal text, or null when allowed.
+pub fn gate_check(
+    ev: *Eval,
+    tool_name: []const u8,
+    args_json: []const u8,
+) LuaFailure!?[]const u8 {
+    return (try gate_check_path(ev, tool_name, args_json)).refused;
+}
+
+/// git{} and git_data{}: one gate check of tool git_state with the call's fields; the refusal
+/// text, or null when the call may go on.
+pub fn git_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
+    return gate_check(ev, "git_state", args_json);
 }
 
 /// A coordination helper with effects meets the gate with its real arguments before it runs: the
@@ -2017,6 +2053,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.options.root,
         runner.options.io,
         path_env_of(runner.options.env),
+        home_env_of(runner.options.env),
         runner.options.gate,
         runner.options.coordination,
         if (runner.options.explore) |state| state.finder else null,

@@ -67,6 +67,7 @@ pub const ENTRIES: std.EnumSet(Helper) = .initMany(
         .tail,
         .wait_for,
         .procs,
+        .remove,
     },
 );
 /// The verifications: a later change makes their result stale.

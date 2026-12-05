@@ -21,7 +21,39 @@ const Io = std.Io;
 const FileLock = @import("../platform/file_lock.zig");
 const status = @import("status.zig");
 
+pub const KIB: u64 = 1 << 10;
+pub const MIB: u64 = 1 << 20;
 pub const GIB: u64 = 1 << 30;
+/// Bounded cache folder walk limits (shared by disk{} and remove{}).
+pub const CACHE_WALK_ENTRIES_MAX: u32 = 200_000;
+pub const CACHE_WALK_DEPTH_MAX: u8 = 64;
+
+/// Closed set of build cache folder names that remove{} may delete.
+pub const CacheDir = enum {
+    zig_cache,
+    zig_out,
+    zig_pkg,
+
+    pub fn dir_name(self: CacheDir) []const u8 {
+        return switch (self) {
+            .zig_cache => ".zig-cache",
+            .zig_out => "zig-out",
+            .zig_pkg => "zig-pkg",
+        };
+    }
+
+    pub fn parse(name: []const u8) ?CacheDir {
+        return CACHE_DIR_NAMES.get(name);
+    }
+};
+
+const CACHE_DIR_NAMES = std.StaticStringMap(CacheDir).initComptime(.{
+    .{ "zig-cache", .zig_cache },
+    .{ ".zig-cache", .zig_cache },
+    .{ "zig-out", .zig_out },
+    .{ "zig-pkg", .zig_pkg },
+});
+
 /// resource-strategy.md section 3: the `hold` level, no new build below 8 GiB free.
 pub const FLOOR_BYTES_DEFAULT: u64 = 8 * GIB;
 /// resource-strategy.md section 2: the `build` resource, 2 concurrent builds.
@@ -155,6 +187,114 @@ pub fn level_notice(
 
 fn gib(bytes: u64) f64 {
     return @as(f64, @floatFromInt(bytes)) / @as(f64, @floatFromInt(GIB));
+}
+
+fn format_gib_value(
+    arena: std.mem.Allocator,
+    bytes: u64,
+) error{OutOfMemory}![]const u8 {
+    if (bytes % GIB == 0) return arena.print("{d}", .{bytes / GIB});
+    return arena.print("{d:.1}", .{gib(bytes)});
+}
+
+/// Returns `"disk N GiB free"` only when free disk is below `WARN_BYTES_DEFAULT` (16 GiB).
+pub fn warn_line(
+    arena: std.mem.Allocator,
+    free_bytes_opt: ?u64,
+) error{OutOfMemory}!?[]const u8 {
+    const free = free_bytes_opt orelse return null;
+    if (free >= WARN_BYTES_DEFAULT) return null;
+    return try arena.print("disk {d} GiB free", .{free / GIB});
+}
+
+/// Error text for `disk{floor=N}` when free bytes are below `floor`; null when at or above it.
+pub fn disk_floor_error(
+    arena: std.mem.Allocator,
+    free: u64,
+    floor: u64,
+    build_floor: u64,
+) error{OutOfMemory}!?[]const u8 {
+    if (free >= floor) return null;
+    const floor_str = try format_gib_value(arena, floor);
+    const build_str = try format_gib_value(arena, build_floor);
+    return try arena.print(
+        "disk: {d} GiB free, under the floor of {s} GiB (a heavy build is refused under {s} GiB)",
+        .{ free / GIB, floor_str, build_str },
+    );
+}
+
+/// Human-readable size for cache folders (`2.9 GiB`, `412 MiB`, `4 KiB`, `512 B`).
+pub fn format_bytes(
+    arena: std.mem.Allocator,
+    bytes: u64,
+) error{OutOfMemory}![]const u8 {
+    if (bytes >= GIB) return arena.print("{d:.1} GiB", .{gib(bytes)});
+    if (bytes >= MIB) return arena.print("{d} MiB", .{bytes / MIB});
+    if (bytes >= KIB) return arena.print("{d} KiB", .{bytes / KIB});
+    return arena.print("{d} B", .{bytes});
+}
+
+pub const DirSize = struct {
+    bytes: u64 = 0,
+    truncated: bool = false,
+};
+
+/// Bounded size walk of a real directory; returns null when `path` is missing, a symlink, or
+/// not a directory. Never follows symbolic links.
+pub fn dir_size_bytes(
+    io: Io,
+    path: []const u8,
+    stop: *const std.atomic.Value(bool),
+) ?DirSize {
+    const root_stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch
+        return null;
+    if (root_stat.kind != .directory) return null;
+    var root_dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return null;
+    defer root_dir.close(io);
+    var total: DirSize = .{};
+    var entries: u32 = 0;
+    walk_dir_size(io, root_dir, 0, stop, &entries, &total);
+    return total;
+}
+
+fn walk_dir_size(
+    io: Io,
+    dir: Io.Dir,
+    depth: u8,
+    stop: *const std.atomic.Value(bool),
+    entries: *u32,
+    total: *DirSize,
+) void {
+    if (depth >= CACHE_WALK_DEPTH_MAX) {
+        total.truncated = true;
+        return;
+    }
+    var it = dir.iterate();
+    while (true) {
+        if (entries.* >= CACHE_WALK_ENTRIES_MAX or stop.load(.acquire)) {
+            total.truncated = true;
+            return;
+        }
+        const maybe = it.next(io) catch return;
+        const entry = maybe orelse return;
+        entries.* += 1;
+        switch (entry.kind) {
+            .file => {
+                const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch
+                    continue;
+                if (st.kind == .file) total.bytes +|= st.size;
+            },
+            .directory => {
+                const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch
+                    continue;
+                if (st.kind != .directory) continue;
+                var child = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
+                defer child.close(io);
+                walk_dir_size(io, child, depth + 1, stop, entries, total);
+            },
+            else => {},
+        }
+    }
 }
 
 /// The bytes free for the user on the volume of `path`; null: not measured (no such path, an
@@ -436,4 +576,56 @@ test "build gate: waiters hold no slot, a stop ends a wait, no folder means no l
     waiters[1 - late].result.slot.release(io);
     second.release(io);
     try testing.expect(take(io, .{}, &never, 0, null) == .unlimited);
+}
+
+test "disk: build_gate floor error, warn line, cache enum and bounded size walk" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqual(CacheDir.zig_cache, CacheDir.parse("zig-cache").?);
+    try testing.expectEqual(CacheDir.zig_cache, CacheDir.parse(".zig-cache").?);
+    try testing.expectEqual(CacheDir.zig_out, CacheDir.parse("zig-out").?);
+    try testing.expectEqual(CacheDir.zig_pkg, CacheDir.parse("zig-pkg").?);
+    try testing.expectEqual(@as(?CacheDir, null), CacheDir.parse("src"));
+    try testing.expectEqualStrings(".zig-cache", CacheDir.zig_cache.dir_name());
+
+    try testing.expect((try warn_line(arena, null)) == null);
+    try testing.expect((try warn_line(arena, WARN_BYTES_DEFAULT)) == null);
+    try testing.expectEqualStrings("disk 11 GiB free", (try warn_line(arena, 11 * GIB)).?);
+
+    try testing.expect((try disk_floor_error(arena, 13 * GIB, 13 * GIB, FLOOR_BYTES_DEFAULT)) ==
+        null);
+    const err_text = (try disk_floor_error(arena, 7 * GIB, 13 * GIB, FLOOR_BYTES_DEFAULT)).?;
+    try testing.expectEqualStrings(
+        "disk: 7 GiB free, under the floor of 13 GiB (a heavy build is refused under 8 GiB)",
+        err_text,
+    );
+
+    try testing.expectEqualStrings("2.9 GiB", try format_bytes(arena, 3_113_851_289));
+    try testing.expectEqualStrings("412 MiB", try format_bytes(arena, 412 * MIB));
+    try testing.expectEqualStrings("4 KiB", try format_bytes(arena, 4 * KIB));
+    try testing.expectEqualStrings("512 B", try format_bytes(arena, 512));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, ".zig-cache/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zig-cache/a.bin", .data = "123456" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zig-cache/sub/b.bin", .data = "7890" });
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/big.bin", .data = "01234567890123456789" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const outside = try std.fs.path.join(arena, &.{ base, "outside" });
+    try tmp.dir.symLink(io, outside, ".zig-cache/link_dir", .{ .is_directory = true });
+    try tmp.dir.symLink(io, outside, "linked_cache", .{ .is_directory = true });
+
+    const never: std.atomic.Value(bool) = .init(false);
+    const cache_path = try std.fs.path.join(arena, &.{ base, ".zig-cache" });
+    const sz = dir_size_bytes(io, cache_path, &never).?;
+    try testing.expectEqual(@as(u64, 10), sz.bytes);
+    try testing.expect(!sz.truncated);
+
+    const linked_path = try std.fs.path.join(arena, &.{ base, "linked_cache" });
+    try testing.expectEqual(@as(?DirSize, null), dir_size_bytes(io, linked_path, &never));
 }

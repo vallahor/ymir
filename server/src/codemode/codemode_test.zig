@@ -5103,3 +5103,644 @@ test "codemode mcp_call_budget_ms: wait returns slice_limited, clamps bash, nati
         );
     }
 }
+
+fn run_git_fixture(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    cwd: []const u8,
+    args: []const []const u8,
+) !void {
+    var argv: [12][]const u8 = undefined;
+    argv[0..3].* = .{ "git", "-C", cwd };
+    @memcpy(argv[3..][0..args.len], args);
+    const res = try std.process.run(arena, io, .{
+        .argv = argv[0 .. 3 + args.len],
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    });
+    if (!res.term.success()) {
+        std.debug.print("git failed: {s}\n", .{res.stderr});
+        return error.GitFailed;
+    }
+}
+
+fn init_git_worktree_fixture(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    tmp: *testing.TmpDir,
+) !struct { repo: []const u8, wt: []const u8 } {
+    try tmp.dir.createDirPath(io, "repo/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/keep.txt", .data = "keep\n" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const repo = try std.fs.path.join(arena, &.{ base, "repo" });
+    const wt = try std.fs.path.join(arena, &.{ base, "wt" });
+    try run_git_fixture(io, arena, repo, &.{ "init", "-q" });
+    try run_git_fixture(io, arena, repo, &.{ "config", "user.email", "t@example.com" });
+    try run_git_fixture(io, arena, repo, &.{ "config", "user.name", "Test" });
+    try run_git_fixture(io, arena, repo, &.{ "add", "src/keep.txt" });
+    try run_git_fixture(io, arena, repo, &.{ "commit", "-q", "-m", "init" });
+    try run_git_fixture(io, arena, repo, &.{ "worktree", "add", "-q", "-b", "wt-branch", wt });
+    return .{ .repo = repo, .wt = wt };
+}
+
+const TestPolicy = @import("../policy/layers.zig").Policy;
+
+fn strip_trace(text: []const u8) []const u8 {
+    const at = std.mem.find(u8, text, "\n\ntrace[") orelse return text;
+    return text[0..at];
+}
+
+fn run_session_cm(
+    arena: std.mem.Allocator,
+    tools: agent_tools.Tools,
+    stop: *const std.atomic.Value(bool),
+    code: []const u8,
+) !agent_tools.Result {
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .code = code }, .{});
+    const call: agent_tools.Call = .{ .id = "cm", .name = "codemode", .args_json = args };
+    return tools.run(arena, call, stop);
+}
+
+test "disk: free GiB and the floor" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, ".zig-cache");
+    var buf: [4096]u8 = @splat('x');
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zig-cache/a.bin", .data = &buf });
+    try tmp.dir.createDirPath(io, "blocked");
+
+    var clock = SystemClock.init(io);
+    var gate: PolicyGate = .init(gpa, io, try TestPolicy.load(gpa, &.{
+        null,                                                                  null, null,
+        "{\"mode\":\"auto\",\"rules\":[{\"deny\":\"file.read blocked/**\"}]}",
+    }, .{ .workspace = root, .project = root }), .main, clock.clock());
+    defer gate.deinit();
+    gate.guide_on = false;
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, &gate);
+    defer harness.deinit();
+    defer session.deinit();
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. disk{} reports free_gib, cache_kib, ok=true, and formatted text with .zig-cache.
+    const r1 = try run_session_cm(arena, tools, &stop,
+        \\local d = disk{}
+        \\assert(d.ok == true, "expected ok=true")
+        \\assert(d.free_gib >= 0, "expected free_gib")
+        \\assert(d.cache_kib ~= nil and d.cache_kib >= 4, "expected cache_kib >= 4")
+        \\assert(type(signature("disk")) == "string" and #signature("disk") > 0)
+        \\return d.text
+    );
+    try testing.expect(!r1.is_error);
+    try testing.expect(std.mem.find(u8, r1.text, " GiB free; .zig-cache ") != null);
+
+    // 2. Without .zig-cache, cache_kib is omitted and text has no .zig-cache clause.
+    try tmp.dir.deleteTree(io, ".zig-cache");
+    const r2 = try run_session_cm(arena, tools, &stop,
+        \\local d = disk{}
+        \\assert(d.ok == true)
+        \\assert(d.cache_kib == nil, "expected nil cache_kib")
+        \\return d.text
+    );
+    try testing.expect(!r2.is_error);
+    try testing.expect(std.mem.endsWith(u8, r2.text, " GiB free"));
+    try testing.expect(std.mem.find(u8, r2.text, ".zig-cache") == null);
+
+    // 3. disk{floor=1000000} raises with the floor text naming the 8 GiB build floor.
+    const r3 = try run_session_cm(arena, tools, &stop,
+        \\local ok, err = pcall(disk, {floor = 1000000})
+        \\assert(not ok, "expected floor error")
+        \\return tostring(err)
+    );
+    try testing.expect(!r3.is_error);
+    try testing.expect(std.mem.startsWith(u8, r3.text, "disk: "));
+    try testing.expect(std.mem.find(
+        u8,
+        r3.text,
+        " GiB free, under the floor of 1000000 GiB (a heavy build is refused under 8 GiB)",
+    ) != null);
+
+    // 4. disk{floor=0} passes under any non-negative free disk.
+    const r4 = try run_session_cm(arena, tools, &stop,
+        \\local d = disk{floor = 0}
+        \\assert(d.ok == true)
+        \\return "ok"
+    );
+    try testing.expect(!r4.is_error);
+    try testing.expectEqualStrings("ok", r4.text);
+
+    // 5. Read scope of dir is enforced before statfs/walk.
+    const r5 = try run_session_cm(arena, tools, &stop,
+        \\local ok, err = pcall(disk, {dir = "blocked"})
+        \\assert(not ok, "expected blocked dir refusal")
+        \\return tostring(err)
+    );
+    try testing.expect(!r5.is_error);
+    try testing.expect(std.mem.find(u8, r5.text, "deny file.read blocked/**") != null);
+}
+
+test "disk and remove: link/.. uses the gate lexical path" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const dirs = try init_git_worktree_fixture(io, arena, &tmp);
+
+    // 1. disk{dir="link/.."} with link -> blocked/sub must check and walk <root>, not blocked/.
+    try tmp.dir.createDirPath(io, "repo/blocked/sub");
+    try tmp.dir.createDirPath(io, "repo/blocked/.zig-cache");
+    var buf: [4096]u8 = @splat('x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/blocked/.zig-cache/a.bin", .data = &buf });
+    try tmp.dir.symLink(io, "blocked/sub", "repo/link", .{ .is_directory = true });
+
+    // 2. remove{dir="wt_link/.."} with wt_link -> wt/sub must target repo, not wt.
+    try tmp.dir.createDirPath(io, "wt/sub");
+    try tmp.dir.createDirPath(io, "wt/.zig-cache");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wt/.zig-cache/c.bin", .data = "cache" });
+    const wt_sub = try std.fs.path.join(arena, &.{ dirs.wt, "sub" });
+    try tmp.dir.symLink(io, wt_sub, "repo/wt_link", .{ .is_directory = true });
+
+    var clock = SystemClock.init(io);
+    var gate: PolicyGate = .init(gpa, io, try TestPolicy.load(gpa, &.{
+        null,                                                                  null, null,
+        "{\"mode\":\"auto\",\"rules\":[{\"deny\":\"file.read blocked/**\"}]}",
+    }, .{ .workspace = dirs.repo, .project = dirs.repo }), .main, clock.clock());
+    defer gate.deinit();
+    gate.guide_on = false;
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, dirs.repo, &clock, &gate);
+    defer harness.deinit();
+    defer session.deinit();
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    // link/.. resolves lexically to <repo> (no .zig-cache there); must not walk blocked/.zig-cache.
+    const r_dotdot = try run_session_cm(arena, tools, &stop,
+        \\local d = disk{dir = "link/.."}
+        \\assert(d.ok == true)
+        \\assert(d.cache_kib == nil, "unexpected cache_kib: " .. tostring(d.cache_kib))
+        \\return d.text
+    );
+    try testing.expect(!r_dotdot.is_error);
+    try testing.expect(std.mem.endsWith(u8, r_dotdot.text, " GiB free"));
+    try testing.expect(std.mem.find(u8, r_dotdot.text, ".zig-cache") == null);
+
+    // Direct link -> blocked/sub is refused by the policy gate.
+    const r_link = try run_session_cm(arena, tools, &stop,
+        \\local ok, err = pcall(disk, {dir = "link"})
+        \\assert(not ok, "expected blocked link refusal")
+        \\return tostring(err)
+    );
+    try testing.expect(!r_link.is_error);
+    try testing.expect(std.mem.find(u8, r_link.text, "deny file.read blocked/**") != null);
+
+    // remove{dir="wt_link/.."} resolves lexically to <repo> (no .zig-cache); wt/.zig-cache stays.
+    const r_rem = try run_session_cm(arena, tools, &stop,
+        \\local r = remove{dir = "wt_link/..", caches = {"zig-cache"}}
+        \\assert(r.ok == true)
+        \\assert(#r.removed == 0, "expected nothing removed from repo")
+        \\return r.text
+    );
+    try testing.expect(!r_rem.is_error);
+    try testing.expectEqualStrings("nothing to remove", strip_trace(r_rem.text));
+    try tmp.dir.access(io, "wt/.zig-cache/c.bin", .{});
+}
+
+test "disk and remove: trailing-space symlink component is resolved once by the gate" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const dirs = try init_git_worktree_fixture(io, arena, &tmp);
+
+    // Blocked dir with .zig-cache; symlink `ok ` (trailing space) -> `blocked`.
+    try tmp.dir.createDirPath(io, "repo/blocked/.zig-cache");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/blocked/.zig-cache/a.bin", .data = "secret" });
+    try tmp.dir.symLink(io, "blocked", "repo/ok ", .{ .is_directory = true });
+
+    // Listed worktree whose real name ends in a space, with a symlink `wt_ok ` -> `../wt `.
+    const wt_space_arg = "../wt ";
+    const add_wt = try std.process.run(arena, io, .{
+        .argv = &.{ "git", "-C", dirs.repo, "worktree", "add", "-b", "wt-space", wt_space_arg },
+    });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, add_wt.term);
+    try tmp.dir.createDirPath(io, "wt /.zig-cache");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wt /.zig-cache/c.bin", .data = "keep" });
+    const wt_space_real = try tmp.dir.realPathFileAlloc(io, "wt ", arena);
+    try tmp.dir.symLink(io, wt_space_real, "repo/wt_ok ", .{ .is_directory = true });
+
+    const wt_deny = try arena.print("file.read {s}/**", .{wt_space_real});
+    const policy_json = try arena.print(
+        "{{\"mode\":\"auto\",\"rules\":[{{\"deny\":\"file.read blocked/**\"}},{{\"deny\":{f}}}]}}",
+        .{std.json.fmt(wt_deny, .{})},
+    );
+
+    var clock = SystemClock.init(io);
+    var gate: PolicyGate = .init(gpa, io, try TestPolicy.load(gpa, &.{
+        null, null, null, policy_json,
+    }, .{ .workspace = dirs.repo, .project = dirs.repo }), .main, clock.clock());
+    defer gate.deinit();
+    gate.guide_on = false;
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, dirs.repo, &clock, &gate);
+    defer harness.deinit();
+    defer session.deinit();
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    // disk{dir="ok /x/.."} resolves lexically to <repo>/ok  (trailing space); the gate must not
+    // run tool_path a second time (which would trim the trailing space to <repo>/ok and allow it).
+    const r_disk = try run_session_cm(arena, tools, &stop,
+        \\local ok, err = pcall(disk, {dir = "ok /x/.."})
+        \\assert(not ok, "expected blocked trailing-space symlink refusal")
+        \\return tostring(err)
+    );
+    try testing.expect(!r_disk.is_error);
+    try testing.expect(std.mem.find(u8, r_disk.text, "deny file.read blocked/**") != null);
+
+    // remove{dir="wt_ok /x/.."} must also check the gate once on the raw dir so the trailing space
+    // of the worktree real path is not trimmed away by a second tool_path pass.
+    const r_rem = try run_session_cm(arena, tools, &stop,
+        \\local ok, err = pcall(remove, {dir = "wt_ok /x/..", caches = {"zig-cache"}})
+        \\assert(not ok, "expected blocked trailing-space worktree refusal")
+        \\return tostring(err)
+    );
+    try testing.expect(!r_rem.is_error);
+    try testing.expect(std.mem.find(u8, r_rem.text, wt_deny) != null);
+    try tmp.dir.access(io, "wt /.zig-cache/c.bin", .{});
+}
+
+test "remove: only the cache names, under the project or a listed worktree" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const dirs = try init_git_worktree_fixture(io, arena, &tmp);
+
+    try tmp.dir.createDirPath(io, "repo/.zig-cache");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.zig-cache/c.bin", .data = "cache" });
+    try tmp.dir.createDirPath(io, "repo/zig-out");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/zig-out/o.bin", .data = "out" });
+    try tmp.dir.createDirPath(io, "repo/zig-pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/zig-pkg/p.bin", .data = "pkg" });
+
+    try tmp.dir.createDirPath(io, "wt/.zig-cache");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wt/.zig-cache/c.bin", .data = "cache" });
+    try tmp.dir.createDirPath(io, "wt/zig-out");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wt/zig-out/o.bin", .data = "out" });
+    try tmp.dir.createDirPath(io, "wt/zig-pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wt/zig-pkg/p.bin", .data = "pkg" });
+
+    var clock = SystemClock.init(io);
+    var gate: PolicyGate = .init(gpa, io, try TestPolicy.load(gpa, &.{
+        null, null, null, "{\"mode\":\"auto\"}",
+    }, .{ .workspace = dirs.repo, .project = dirs.repo }), .main, clock.clock());
+    defer gate.deinit();
+    gate.guide_on = false;
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, dirs.repo, &clock, &gate);
+    defer harness.deinit();
+    defer session.deinit();
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    // Unknown cache name is rejected; src stays intact.
+    const bad_name = try run_session_cm(arena, tools, &stop,
+        \\local ok, err = pcall(remove, {caches = {"src"}})
+        \\assert(not ok, "expected unknown cache error")
+        \\assert(type(signature("remove")) == "string" and #signature("remove") > 0)
+        \\return tostring(err)
+    );
+    try testing.expect(!bad_name.is_error);
+    try testing.expect(std.mem.find(u8, bad_name.text, "unknown cache") != null);
+    try tmp.dir.access(io, "repo/src/keep.txt", .{});
+
+    // No path field is accepted.
+    const bad_field = try run_session_cm(arena, tools, &stop,
+        \\local ok, err = pcall(remove, {path = ".zig-cache"})
+        \\assert(not ok, "expected unknown field error")
+        \\return tostring(err)
+    );
+    try testing.expect(!bad_field.is_error);
+    try testing.expect(std.mem.find(u8, bad_field.text, "path") != null);
+    try tmp.dir.access(io, "repo/.zig-cache/c.bin", .{});
+
+    // Default set removes .zig-cache and zig-out under project root, leaving zig-pkg and src.
+    const r_root = try run_session_cm(arena, tools, &stop, "return remove{}.text");
+    try testing.expect(!r_root.is_error);
+    const root_body = strip_trace(r_root.text);
+    try testing.expect(std.mem.startsWith(u8, root_body, "removed .zig-cache ("));
+    try testing.expect(std.mem.find(u8, root_body, ", zig-out (") != null);
+    try testing.expect(std.mem.find(u8, root_body, "zig-pkg") == null);
+    try testing.expect(std.mem.endsWith(u8, root_body, " GiB free"));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "repo/.zig-cache", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "repo/zig-out", .{}));
+    try tmp.dir.access(io, "repo/zig-pkg/p.bin", .{});
+    try tmp.dir.access(io, "repo/src/keep.txt", .{});
+
+    // All 3 cache names under a listed worktree (also accepting ".zig-cache" spelling).
+    const wt_code = try arena.print(
+        "return remove{{caches={{\".zig-cache\",\"zig-out\",\"zig-pkg\"}}, dir={f}}}.text",
+        .{std.json.fmt(dirs.wt, .{})},
+    );
+    const r_wt = try run_session_cm(arena, tools, &stop, wt_code);
+    try testing.expect(!r_wt.is_error);
+    try testing.expect(std.mem.startsWith(u8, r_wt.text, "removed .zig-cache ("));
+    try testing.expect(std.mem.find(u8, r_wt.text, ", zig-out (") != null);
+    try testing.expect(std.mem.find(u8, r_wt.text, ", zig-pkg (") != null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "wt/.zig-cache", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "wt/zig-out", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "wt/zig-pkg", .{}));
+    try tmp.dir.access(io, "wt/src/keep.txt", .{});
+}
+
+test "remove: a folder outside the worktrees is refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const dirs = try init_git_worktree_fixture(io, arena, &tmp);
+
+    try tmp.dir.createDirPath(io, "outside/.zig-cache");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/.zig-cache/keep.bin", .data = "safe" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const outside = try std.fs.path.join(arena, &.{ base, "outside" });
+
+    var clock = SystemClock.init(io);
+    var gate: PolicyGate = .init(gpa, io, try TestPolicy.load(gpa, &.{
+        null, null, null, "{\"mode\":\"auto\"}",
+    }, .{ .workspace = dirs.repo, .project = dirs.repo }), .main, clock.clock());
+    defer gate.deinit();
+    gate.guide_on = false;
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, dirs.repo, &clock, &gate);
+    defer harness.deinit();
+    defer session.deinit();
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    const code = try arena.print(
+        "local ok, err = pcall(remove, {{dir = {f}}})\nassert(not ok)\nreturn tostring(err)",
+        .{std.json.fmt(outside, .{})},
+    );
+    const res = try run_session_cm(arena, tools, &stop, code);
+    try testing.expect(!res.is_error);
+    const expected = try arena.print(
+        "remove: {s} is not the project or one of its worktrees",
+        .{outside},
+    );
+    try testing.expectEqualStrings(expected, strip_trace(res.text));
+    try tmp.dir.access(io, "outside/.zig-cache/keep.bin", .{});
+}
+
+test "remove: a linked .zig-cache is refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.createDirPath(io, "target");
+    try tmp.dir.writeFile(io, .{ .sub_path = "target/keep.txt", .data = "do not delete" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/zig-out", .data = "regular file" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ base, "root" });
+    const target = try std.fs.path.join(arena, &.{ base, "target" });
+    try tmp.dir.symLink(io, target, "root/.zig-cache", .{ .is_directory = true });
+
+    var clock = SystemClock.init(io);
+    var gate: PolicyGate = .init(gpa, io, try TestPolicy.load(gpa, &.{
+        null, null, null, "{\"mode\":\"auto\"}",
+    }, .{ .workspace = root, .project = root }), .main, clock.clock());
+    defer gate.deinit();
+    gate.guide_on = false;
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, &gate);
+    defer harness.deinit();
+    defer session.deinit();
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    const r_link = try run_session_cm(arena, tools, &stop,
+        \\local ok, err = pcall(remove, {caches = {"zig-cache"}})
+        \\assert(not ok)
+        \\return tostring(err)
+    );
+    try testing.expect(!r_link.is_error);
+    try testing.expectEqualStrings(
+        "remove: .zig-cache is a symbolic link, not a folder",
+        strip_trace(r_link.text),
+    );
+    try tmp.dir.access(io, "target/keep.txt", .{});
+    const link_stat = try tmp.dir.statFile(io, "root/.zig-cache", .{ .follow_symlinks = false });
+    try testing.expectEqual(std.Io.File.Kind.sym_link, link_stat.kind);
+
+    const r_file = try run_session_cm(arena, tools, &stop,
+        \\local ok, err = pcall(remove, {caches = {"zig-out"}})
+        \\assert(not ok)
+        \\return tostring(err)
+    );
+    try testing.expect(!r_file.is_error);
+    try testing.expectEqualStrings("remove: zig-out is not a folder", strip_trace(r_file.text));
+    try tmp.dir.access(io, "root/zig-out", .{});
+}
+
+test "remove: a denied rm is a denied remove with the bash text" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const dirs = try init_git_worktree_fixture(io, arena, &tmp);
+
+    try tmp.dir.createDirPath(io, "repo/.zig-cache");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.zig-cache/c.bin", .data = "cache" });
+    try tmp.dir.createDirPath(io, "wt/.zig-cache");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wt/.zig-cache/c.bin", .data = "cache" });
+
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. Policy denies `exec rm *`: remove{} returns the exact bash refusal text.
+    {
+        var clock = SystemClock.init(io);
+        var gate: PolicyGate = .init(gpa, io, try TestPolicy.load(gpa, &.{
+            null,                                                       null, null,
+            "{\"mode\":\"auto\",\"rules\":[{\"deny\":\"exec rm *\"}]}",
+        }, .{ .workspace = dirs.repo, .project = dirs.repo }), .main, clock.clock());
+        defer gate.deinit();
+        gate.guide_on = false;
+        var harness: FileHarness = undefined;
+        var session: SessionCatalog = undefined;
+        var mcp_set: McpSet = undefined;
+        try file_catalog(&harness, &session, &mcp_set, arena, dirs.repo, &clock, &gate);
+        defer harness.deinit();
+        defer session.deinit();
+        const tools = session.tools();
+
+        const target = try std.fs.path.join(arena, &.{ dirs.repo, ".zig-cache" });
+        const bash_cmd = try arena.print("rm -rf -- '{s}'", .{target});
+        const bash_code = try arena.print(
+            "local r = tools.bash({{command = {f}}}, {{structured = true, expect = \"any\"}})\n" ++
+                "assert(not r.ok)\nreturn r.text",
+            .{std.json.fmt(bash_cmd, .{})},
+        );
+        const r_bash = try run_session_cm(arena, tools, &stop, bash_code);
+        try testing.expect(!r_bash.is_error);
+        try testing.expect(std.mem.find(u8, r_bash.text, "deny exec rm *") != null);
+
+        const r_rem = try run_session_cm(arena, tools, &stop,
+            \\local ok, err = pcall(remove, {caches = {"zig-cache"}})
+            \\assert(not ok)
+            \\return tostring(err)
+        );
+        try testing.expect(!r_rem.is_error);
+        try testing.expectEqualStrings(strip_trace(r_bash.text), strip_trace(r_rem.text));
+        try tmp.dir.access(io, "repo/.zig-cache/c.bin", .{});
+    }
+
+    // 1b. Reviewer role: refused even when the requested cache folder is missing.
+    {
+        var clock = SystemClock.init(io);
+        var policy = try TestPolicy.load(gpa, &.{
+            null, null, null, "{\"mode\":\"auto\"}",
+        }, .{ .workspace = dirs.repo, .project = dirs.repo });
+        policy.role = .reviewer;
+        var gate: PolicyGate = .init(gpa, io, policy, .worker, clock.clock());
+        defer gate.deinit();
+        gate.guide_on = false;
+        var harness: FileHarness = undefined;
+        var session: SessionCatalog = undefined;
+        var mcp_set: McpSet = undefined;
+        try file_catalog(&harness, &session, &mcp_set, arena, dirs.repo, &clock, &gate);
+        defer harness.deinit();
+        defer session.deinit();
+        const tools = session.tools();
+
+        const r_rev = try run_session_cm(arena, tools, &stop,
+            \\local ok, err = pcall(remove, {caches = {"zig-pkg"}})
+            \\assert(not ok)
+            \\return tostring(err)
+        );
+        try testing.expect(!r_rev.is_error);
+        try testing.expect(std.mem.find(u8, strip_trace(r_rev.text), "Blocked") != null);
+    }
+
+    // 2. Worker role: removing caches in another worktree is refused by the role rule.
+    {
+        var clock = SystemClock.init(io);
+        var policy = try TestPolicy.load(gpa, &.{
+            null, null, null, "{\"mode\":\"auto\"}",
+        }, .{ .workspace = dirs.repo, .project = dirs.repo });
+        policy.role = .worker;
+        var gate: PolicyGate = .init(gpa, io, policy, .worker, clock.clock());
+        defer gate.deinit();
+        gate.guide_on = false;
+        var harness: FileHarness = undefined;
+        var session: SessionCatalog = undefined;
+        var mcp_set: McpSet = undefined;
+        try file_catalog(&harness, &session, &mcp_set, arena, dirs.repo, &clock, &gate);
+        defer harness.deinit();
+        defer session.deinit();
+        const tools = session.tools();
+
+        const wt_code = try arena.print(
+            "local ok, err = pcall(remove, {{caches = {{\"zig-cache\"}}, dir = {f}}})\n" ++
+                "assert(not ok)\nreturn tostring(err)",
+            .{std.json.fmt(dirs.wt, .{})},
+        );
+        const r_worker = try run_session_cm(arena, tools, &stop, wt_code);
+        try testing.expect(!r_worker.is_error);
+        try testing.expect(std.mem.find(
+            u8,
+            r_worker.text,
+            "a worker writes only in its worktree and its temp folder",
+        ) != null);
+        try tmp.dir.access(io, "wt/.zig-cache/c.bin", .{});
+    }
+}
+
+test "remove: a missing folder is not listed" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, ".zig-cache");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zig-cache/c.bin", .data = "cache" });
+
+    var clock = SystemClock.init(io);
+    var gate: PolicyGate = .init(gpa, io, try TestPolicy.load(gpa, &.{
+        null, null, null, "{\"mode\":\"auto\"}",
+    }, .{ .workspace = root, .project = root }), .main, clock.clock());
+    defer gate.deinit();
+    gate.guide_on = false;
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, &gate);
+    defer harness.deinit();
+    defer session.deinit();
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    // Only .zig-cache exists: zig-out and zig-pkg are omitted from the output and removed list.
+    const r1 = try run_session_cm(arena, tools, &stop,
+        \\local r = remove{caches = {"zig-cache", "zig-out", "zig-pkg"}}
+        \\assert(r.ok == true)
+        \\assert(#r.removed == 1 and r.removed[1] == ".zig-cache")
+        \\return r.text
+    );
+    try testing.expect(!r1.is_error);
+    try testing.expect(std.mem.startsWith(u8, r1.text, "removed .zig-cache ("));
+    try testing.expect(std.mem.find(u8, r1.text, "zig-out") == null);
+    try testing.expect(std.mem.find(u8, r1.text, "zig-pkg") == null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, ".zig-cache", .{}));
+
+    // Nothing left: returns "nothing to remove".
+    const r2 = try run_session_cm(arena, tools, &stop,
+        \\local r = remove{caches = {"zig-cache", "zig-out"}}
+        \\assert(r.ok == true)
+        \\assert(#r.removed == 0)
+        \\return r.text
+    );
+    try testing.expect(!r2.is_error);
+    try testing.expectEqualStrings("nothing to remove", strip_trace(r2.text));
+}

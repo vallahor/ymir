@@ -202,6 +202,15 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "command}}, text}: the running processes whose command line holds match (literal; " ++
         "regex=true: re.find), from ps -eo; the ps call itself is left out. Read only: it " ++
         "never signals." },
+    .{ "disk", "disk{dir?:string, floor?:number} -> {free_gib:integer, cache_kib?:integer, " ++
+        "ok:boolean, text:string}: free GiB on the volume of dir (default project root) and " ++
+        "bounded .zig-cache size when present; reads stay inside the ls read scope of dir. " ++
+        "With floor=N, raises when free disk is below N GiB." },
+    .{ "remove", "remove{caches?:string[], dir?:string} -> {removed:string[], " ++
+        "free_gib?:integer, job?:string, state?:string, ok?:boolean, text:string}: removes " ++
+        "only the fixed build cache folders (.zig-cache, zig-out, zig-pkg; default " ++
+        ".zig-cache and zig-out) under the project root or a git worktree listed by git " ++
+        "worktree list. Refuses links (lstat) and checks bash policy on the equivalent rm -rf." },
     .{ "headless", "headless{scripts?:string[], seconds?:integer} -> tests{} fields plus " ++
         "results:{script, ok, step, line, expected, got, screenshot}[]." },
     .{ "steps", "steps{{name, command, seconds?}|\"command\", ..., dir?:string, env?:table, " ++
@@ -543,6 +552,12 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{ "what", "why", "evidence" },
         },
     } } },
+    .{ "disk", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "dir", "floor" },
+            .required = &.{},
+        },
+    } } },
     .{ "done", Arguments{ .variants = &.{
         .{
             .fields = &.{ "status", "summary", "text", "checks", "issues", "not_checked", "red_green", "red_green_verify" },
@@ -635,6 +650,12 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
         .{
             .fields = &.{ "name", "path" },
             .required = &.{"name"},
+        },
+    } } },
+    .{ "remove", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "caches", "dir" },
+            .required = &.{},
         },
     } } },
     .{ "review", Arguments{ .variants = &.{
