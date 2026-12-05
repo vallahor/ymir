@@ -37,6 +37,7 @@ const risk_review = @import("../workers/risk_review.zig");
 const git_facts = @import("../workers/git_facts.zig");
 const red_green = @import("../workers/red_green.zig");
 const Status = @import("../workers/status.zig");
+const limits_module = @import("../workers/limits.zig");
 const red_green_run = @import("red_green_run.zig");
 const housekeeping = @import("../workers/housekeeping.zig");
 const worker_query = @import("../workers/query.zig");
@@ -3275,12 +3276,24 @@ fn native_worker(
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
     const coordination: *Coordination = @ptrCast(@alignCast(context));
-    const Action = enum { start, steer, @"resume", wait, status, cancel, model, brief, activity };
+    const Action = enum {
+        start,
+        steer,
+        @"resume",
+        wait,
+        status,
+        cancel,
+        model,
+        brief,
+        activity,
+        limit,
+    };
     const NativeArgs = struct {
         action: []const u8,
         id: []const u8 = "",
         text: []const u8 = "",
         timeout: ?f64 = null,
+        max: i64 = 0,
     };
     const input = parse_args(std.json.Value, arena, args_json) catch |err|
         return bad_args(arena, .worker, err);
@@ -3352,7 +3365,149 @@ fn native_worker(
             return coordination.worker(arena, payload);
         },
         .activity => return coordination.worker_look(arena, .worker_activity, args_json),
+        .limit => return coordination.worker_limit(arena, args.max),
     }
+}
+
+/// The tree's own concurrency limit: at or below the user's Settings it holds at once; above
+/// them the main session asks the user on ask_user's card, and a denied raise changes nothing.
+fn worker_limit(
+    coordination: *Coordination,
+    arena: Allocator,
+    max: i64,
+) Allocator.Error!catalog_module.Result {
+    if (max < 0) return .{
+        .text = "worker limit: max is a number of workers (0: back to the Settings)",
+        .failed = true,
+    };
+    const n: u32 = @intCast(@min(max, limits_module.LIMIT_MAX));
+    const caller = coordination.coordinator.caller;
+    // Only the main session: a worker or oracle must not change or undo the tree's limit.
+    if (caller.role != .main) return .{
+        .text = "worker limit: only the main session sets its tree's limit; " ++
+            "ask your supervisor (msg) if you need more",
+        .failed = true,
+    };
+    const l = limits_module.read(coordination.db, arena) catch |err|
+        return failed(arena, "worker", err);
+    var cur = limits_module.tree_limit(coordination.db, arena, caller.id) catch |err|
+        return failed(arena, "worker", err);
+    if (cur == 0) cur = @min(l.session, l.global);
+    if (n > l.session or n > l.global) {
+        const which = if (n > l.session and n > l.global)
+            try arena.print("per-session limit {d}, global limit {d}", .{ l.session, l.global })
+        else if (n > l.session)
+            try arena.print("per-session limit {d}", .{l.session})
+        else
+            try arena.print("global limit {d}", .{l.global});
+        const question = try arena.print(
+            "The agent wants {d} workers at once ({s}). Allow until this task ends?",
+            .{ n, which },
+        );
+        const LimitQuestion = struct {
+            header: []const u8,
+            kind: []const u8,
+            question: []const u8,
+            context: []const u8,
+        };
+        const questions = [_]LimitQuestion{.{
+            .header = "Workers",
+            .kind = "confirm",
+            .question = question,
+            .context = "Until its plan ends or its last worker ends; " ++
+                "then your Settings hold again.",
+        }};
+        const ask_args = try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .questions = &questions },
+            .{},
+        );
+        const stopped: std.atomic.Value(bool) = .init(false);
+        const res = try coordination.ask_user(
+            arena,
+            ask_args,
+            coordination.coordinator.stop orelse &stopped,
+        );
+        if (res.failed) return .{
+            .text = try arena.print(
+                "Interrupted: {s} The limit is unchanged: at most {d} of your workers run at once.",
+                .{ res.text, cur },
+            ),
+            .failed = true,
+        };
+        if (std.mem.find(u8, res.text, "\nA: Yes") == null) return .{
+            .text = try arena.print(
+                "Denied: the user kept the limit ({s}); at most {d} of your workers run at once.",
+                .{ which, cur },
+            ),
+            .failed = false,
+        };
+    }
+    const plan_id = coordination.main_plan_id() catch |err|
+        return failed(arena, "worker", err);
+    const reply = request(coordination, arena, .{
+        .kind = .limit,
+        .limit = .{ .max = n, .plan = plan_id },
+    }) catch |err| switch (err) {
+        error.NoReply => return .{
+            .text = "worker: the session host's worker scheduler did not answer",
+            .failed = true,
+        },
+        else => return failed(arena, "worker", err),
+    };
+    if (!reply.ok) return .{ .text = reply.@"error", .failed = true };
+    if (n == 0) return .{
+        .text = try arena.print(
+            "Back to the Settings: at most {d} of your workers run at once " ++
+                "({d} across every session).",
+            .{ l.session, l.global },
+        ),
+    };
+    return .{ .text = try limit_text(arena, n, plan_id) };
+}
+
+fn limit_text(arena: Allocator, n: u32, plan_id: i64) Allocator.Error![]const u8 {
+    if (plan_id == 0) return arena.print(
+        "At most {d} of your workers run at once until this task ends " ++
+            "(its plan or its last worker).",
+        .{n},
+    );
+    return arena.print(
+        "At most {d} of your workers run at once until this task ends " ++
+            "(P{d}, your newest open plan, or its last worker).",
+        .{ n, plan_id },
+    );
+}
+
+/// The main session's open plan: when more than one is open, the newest; else its active plan
+/// while still open; else its newest open plan; 0: none.
+fn main_plan_id(coordination: *Coordination) db_module.Error!i64 {
+    const caller = coordination.coordinator.caller;
+    var newest: i64 = 0;
+    var own_count: u32 = 0;
+    if (caller.session.len > 0) {
+        var rows = try coordination.planner_db.prepare(
+            "SELECT id FROM plan WHERE cwd = ?1 AND session = ?2 AND state = 0 " ++
+                "ORDER BY id DESC LIMIT 2",
+        );
+        defer rows.finalize();
+        try rows.bind_text(1, caller.cwd);
+        try rows.bind_text(2, caller.session);
+        while (try rows.step()) {
+            if (own_count == 0) newest = rows.column_int(0);
+            own_count += 1;
+        }
+    }
+    if (own_count > 1) return newest;
+    if (caller.plan != 0) {
+        var row = try coordination.planner_db.prepare("SELECT state FROM plan WHERE id = ?1");
+        defer row.finalize();
+        try row.bind_int(1, caller.plan);
+        if (try row.step()) {
+            if (row.column_int(0) == @backingInt(planner.PlanState.open)) return caller.plan;
+        }
+    }
+    return newest;
 }
 
 const WorkerArgs = struct {
@@ -12861,4 +13016,379 @@ test "query reference: every mapped field and relation reads the migrated schema
         }
     }
     try testing.expect(passed);
+}
+
+const LimitCallJob = struct {
+    coordination: *Coordination,
+    args: []const u8,
+    arena: std.heap.ArenaAllocator,
+    result: catalog_module.Result = .{ .text = "" },
+
+    fn run(job: *LimitCallJob) void {
+        job.result = job.coordination.coordinator.call(
+            job.arena.allocator(),
+            .worker,
+            job.args,
+        ) catch .{ .text = "out of memory", .failed = true };
+    }
+};
+
+fn take_limit_card_wait(card: *ask_card_module.Card, arena: Allocator) !?[]const u8 {
+    for (0..2000) |_| {
+        if (try card.take_posted(arena)) |questions| return questions;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return null;
+}
+
+fn tree_limit_of(db: db_module.Db, arena: Allocator, root: []const u8) !u32 {
+    const trees = try limits_module.trees_read(db, arena);
+    for (trees) |tree| {
+        if (std.mem.eql(u8, tree.root, root)) return tree.max;
+    }
+    return 0;
+}
+
+test "runner coordination: worker limit sets tree limit, asks above Settings and resets" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &project_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &planner_buffer,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var system_clock: clock_module.SystemClock = .init(io);
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    const host_thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        host_thread.join();
+    }
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
+        .reply_timeout_ms = 10_000,
+    });
+    defer coordination.deinit();
+    var card: ask_card_module.Card = .init(gpa, io);
+    defer card.deinit();
+    coordination.ask_card = &card;
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Within Settings (4, 4) through codemode tools.worker: holds at once without asking.
+    var empty: u8 = 0;
+    const tools_catalog = try coordination.catalog(.{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    var stop: std.atomic.Value(bool) = .init(false);
+    const within = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return tools.worker{action=\"limit\", max=2}",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!within.failed);
+    try testing.expectEqualStrings(
+        "At most 2 of your workers run at once until this task ends " ++
+            "(its plan or its last worker).",
+        within.text,
+    );
+    try testing.expectEqual(@as(u32, 2), try tree_limit_of(host.db, arena, "s_1"));
+
+    // Above both Settings limits: asks the user; No keeps 2, Yes raises to 6.
+    const answers = [_]u8{ 1, 0 };
+    for (answers) |pick| {
+        var job: LimitCallJob = .{
+            .coordination = &coordination,
+            .args = "{\"action\":\"limit\",\"max\":6}",
+            .arena = .init(gpa),
+        };
+        defer job.arena.deinit();
+        const th = try std.Thread.spawn(.{}, LimitCallJob.run, .{&job});
+        const posted = (try take_limit_card_wait(&card, arena)) orelse {
+            card.close();
+            th.join();
+            return error.TestUnexpectedResult;
+        };
+        const expected_q = "The agent wants 6 workers at once " ++
+            "(per-session limit 4, global limit 4). Allow until this task ends?";
+        try testing.expect(std.mem.find(u8, posted, expected_q) != null);
+        try testing.expect(std.mem.find(u8, posted, "\"header\":\"Workers\"") != null);
+        try testing.expect(std.mem.find(u8, posted, "\"kind\":\"confirm\"") != null);
+        const expected_ctx = "Until its plan ends or its last worker ends; " ++
+            "then your Settings hold again.";
+        try testing.expect(std.mem.find(u8, posted, expected_ctx) != null);
+        const reply_json = try arena.print(
+            "{{\"answers\":[{{\"picked\":[{d}]}}]}}",
+            .{pick},
+        );
+        try card.resolve(reply_json);
+        th.join();
+        if (pick == 1) {
+            try testing.expect(!job.result.failed);
+            try testing.expectEqualStrings(
+                "Denied: the user kept the limit (per-session limit 4, global limit 4); " ++
+                    "at most 2 of your workers run at once.",
+                job.result.text,
+            );
+            try testing.expectEqual(@as(u32, 2), try tree_limit_of(host.db, arena, "s_1"));
+        } else {
+            try testing.expect(!job.result.failed);
+            try testing.expectEqualStrings(
+                "At most 6 of your workers run at once until this task ends " ++
+                    "(its plan or its last worker).",
+                job.result.text,
+            );
+            try testing.expectEqual(@as(u32, 6), try tree_limit_of(host.db, arena, "s_1"));
+        }
+    }
+
+    // Asymmetric Settings limits: per-session only, then global only.
+    try limits_module.write(host.db, .{ .session = 2, .global = 6 });
+    {
+        var job: LimitCallJob = .{
+            .coordination = &coordination,
+            .args = "{\"action\":\"limit\",\"max\":4}",
+            .arena = .init(gpa),
+        };
+        defer job.arena.deinit();
+        const th = try std.Thread.spawn(.{}, LimitCallJob.run, .{&job});
+        const posted = (try take_limit_card_wait(&card, arena)) orelse {
+            card.close();
+            th.join();
+            return error.TestUnexpectedResult;
+        };
+        try testing.expect(std.mem.find(
+            u8,
+            posted,
+            "The agent wants 4 workers at once (per-session limit 2). Allow until this task ends?",
+        ) != null);
+        try card.resolve("{\"answers\":[{\"picked\":[1]}]}");
+        th.join();
+        try testing.expect(!job.result.failed);
+        try testing.expectEqualStrings(
+            "Denied: the user kept the limit (per-session limit 2); " ++
+                "at most 6 of your workers run at once.",
+            job.result.text,
+        );
+    }
+    try limits_module.write(host.db, .{ .session = 6, .global = 2 });
+    {
+        var job: LimitCallJob = .{
+            .coordination = &coordination,
+            .args = "{\"action\":\"limit\",\"max\":4}",
+            .arena = .init(gpa),
+        };
+        defer job.arena.deinit();
+        const th = try std.Thread.spawn(.{}, LimitCallJob.run, .{&job});
+        const posted = (try take_limit_card_wait(&card, arena)) orelse {
+            card.close();
+            th.join();
+            return error.TestUnexpectedResult;
+        };
+        try testing.expect(std.mem.find(
+            u8,
+            posted,
+            "The agent wants 4 workers at once (global limit 2). Allow until this task ends?",
+        ) != null);
+        try card.resolve("{\"answers\":[{\"picked\":[1]}]}");
+        th.join();
+        try testing.expect(!job.result.failed);
+        try testing.expectEqualStrings(
+            "Denied: the user kept the limit (global limit 2); " ++
+                "at most 6 of your workers run at once.",
+            job.result.text,
+        );
+    }
+
+    // Reset to Settings (max=0): clears the tree limit.
+    try limits_module.write(host.db, .{ .session = 4, .global = 4 });
+    const reset = try coordination.coordinator.call(
+        arena,
+        .worker,
+        "{\"action\":\"limit\",\"max\":0}",
+    );
+    try testing.expect(!reset.failed);
+    try testing.expectEqualStrings(
+        "Back to the Settings: at most 4 of your workers run at once " ++
+            "(4 across every session).",
+        reset.text,
+    );
+    try testing.expectEqual(@as(u32, 0), try tree_limit_of(host.db, arena, "s_1"));
+
+    // With two open plans, names the newest open plan and binds the tree limit to it.
+    const steps: []const planner.StepIn = &.{.{ .title = "one" }};
+    _ = (try planner.create(coordination.planner_db, "/p", "s_1", "First", "", steps, 1)).ok;
+    const newest = (try planner.create(
+        coordination.planner_db,
+        "/p",
+        "s_1",
+        "Second",
+        "",
+        steps,
+        2,
+    )).ok;
+    const with_plan = try coordination.coordinator.call(
+        arena,
+        .worker,
+        "{\"action\":\"limit\",\"max\":3}",
+    );
+    try testing.expect(!with_plan.failed);
+    const expected_plan = try arena.print(
+        "At most 3 of your workers run at once until this task ends " ++
+            "(P{d}, your newest open plan, or its last worker).",
+        .{newest},
+    );
+    try testing.expectEqualStrings(expected_plan, with_plan.text);
+    const trees = try limits_module.trees_read(host.db, arena);
+    try testing.expectEqual(@as(usize, 1), trees.len);
+    try testing.expectEqual(newest, trees[0].plan);
+
+    // Clamping above LIMIT_MAX (64) asks for 64.
+    {
+        var job: LimitCallJob = .{
+            .coordination = &coordination,
+            .args = "{\"action\":\"limit\",\"max\":999}",
+            .arena = .init(gpa),
+        };
+        defer job.arena.deinit();
+        const th = try std.Thread.spawn(.{}, LimitCallJob.run, .{&job});
+        const posted = (try take_limit_card_wait(&card, arena)) orelse {
+            card.close();
+            th.join();
+            return error.TestUnexpectedResult;
+        };
+        try testing.expect(std.mem.find(
+            u8,
+            posted,
+            "The agent wants 64 workers at once (per-session limit 4, global limit 4).",
+        ) != null);
+        try card.resolve("{\"answers\":[{\"picked\":[0]}]}");
+        th.join();
+        try testing.expect(!job.result.failed);
+        try testing.expectEqual(@as(u32, limits_module.LIMIT_MAX), try tree_limit_of(
+            host.db,
+            arena,
+            "s_1",
+        ));
+    }
+}
+
+test "runner coordination: worker limit refusal paths give exact Odin texts" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var clock: clock_module.FakeClock = .{ .wall = 1_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
+        .reply_timeout_ms = 20,
+    });
+    defer coordination.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Negative max: exact Odin refusal.
+    const neg = try coordination.coordinator.call(
+        arena,
+        .worker,
+        "{\"action\":\"limit\",\"max\":-1}",
+    );
+    try testing.expect(neg.failed);
+    try testing.expectEqualStrings(
+        "worker limit: max is a number of workers (0: back to the Settings)",
+        neg.text,
+    );
+
+    // Non-main roles (worker, oracle, reviewer, consultant) are refused before any ask card.
+    const roles = [_]Coordinator.Role{ .worker, .oracle, .reviewer, .consultant };
+    for (roles) |role| {
+        coordination.coordinator.caller.role = role;
+        const refused_low = try coordination.coordinator.call(
+            arena,
+            .worker,
+            "{\"action\":\"limit\",\"max\":0}",
+        );
+        try testing.expect(refused_low.failed);
+        try testing.expectEqualStrings(
+            "worker limit: only the main session sets its tree's limit; " ++
+                "ask your supervisor (msg) if you need more",
+            refused_low.text,
+        );
+        const refused_high = try coordination.coordinator.call(
+            arena,
+            .worker,
+            "{\"action\":\"limit\",\"max\":9}",
+        );
+        try testing.expect(refused_high.failed);
+        try testing.expectEqualStrings(
+            "worker limit: only the main session sets its tree's limit; " ++
+                "ask your supervisor (msg) if you need more",
+            refused_high.text,
+        );
+    }
+    coordination.coordinator.caller.role = .main;
+
+    // Interrupted ask card (no card attached): exact Odin Interrupted text with current limit.
+    const interrupted = try coordination.coordinator.call(
+        arena,
+        .worker,
+        "{\"action\":\"limit\",\"max\":6}",
+    );
+    try testing.expect(interrupted.failed);
+    try testing.expectEqualStrings(
+        "Interrupted: " ++ ask_card_module.NO_CARD ++
+            " The limit is unchanged: at most 4 of your workers run at once.",
+        interrupted.text,
+    );
+
+    // No scheduler answers within reply_timeout_ms: exact Odin refusal.
+    const no_sched = try coordination.coordinator.call(
+        arena,
+        .worker,
+        "{\"action\":\"limit\",\"max\":2}",
+    );
+    try testing.expect(no_sched.failed);
+    try testing.expectEqualStrings(
+        "worker: the session host's worker scheduler did not answer",
+        no_sched.text,
+    );
 }

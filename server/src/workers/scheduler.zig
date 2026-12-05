@@ -62,6 +62,10 @@ usage_arena_busy: bool = false,
 adopt_at_ms: i64 = 0,
 /// The user's limits were read from project.db once (`limits_step`).
 limits_loaded: bool = false,
+/// The arena backing `actor.config.trees` from `limits_step`.
+trees_arena: std.heap.ArenaAllocator,
+/// Wall time of the last planner.db check for tree limits (`PLAN_CHECK_MS`).
+plans_at_ms: i64 = 0,
 
 /// Starts and ends runner processes.
 pub const Runners = struct {
@@ -491,6 +495,7 @@ pub fn init(gpa: std.mem.Allocator, db: Db, clock: clock_module.Clock, options: 
         .clock = clock,
         .options = options,
         .usage_arena = .init(gpa),
+        .trees_arena = .init(gpa),
     };
 }
 
@@ -512,6 +517,7 @@ pub fn deinit(scheduler: *Scheduler) void {
     for (scheduler.resumes_held.items) |held| scheduler.gpa.free(held.text);
     scheduler.resumes_held.deinit(scheduler.gpa);
     scheduler.usage_arena.deinit();
+    scheduler.trees_arena.deinit();
     scheduler.actor.deinit();
     scheduler.held.deinit(scheduler.gpa);
     scheduler.* = undefined;
@@ -870,9 +876,17 @@ fn admit(scheduler: *Scheduler, run: Run) Error!void {
     for (effects.slice()) |effect| try scheduler.run_effect(effect, null);
 }
 
-/// Reads the user's limits (kv `limits`: Settings > Workers) before the slots are filled, so
-/// a change holds at the next tick without a restart. A read that fails keeps the limits that
-/// held.
+/// Reads updated limits (Settings and tree limits) and lets queued runs take newly free slots.
+pub fn refresh_limits(scheduler: *Scheduler) Error!void {
+    scheduler.limits_step();
+    var effects: Effects = .{};
+    try scheduler.actor.receive(.tick, scheduler.clock.wall_ms(), &effects);
+    try scheduler.run_effects(&effects, null);
+}
+
+/// Reads the user's limits (kv `limits`: Settings > Workers) and active tree limits (kv `trees`)
+/// before the slots are filled, so a change holds at the next tick without a restart. A read
+/// that fails keeps the limits that held.
 fn limits_step(scheduler: *Scheduler) void {
     var buffer: [1024]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
@@ -883,6 +897,83 @@ fn limits_step(scheduler: *Scheduler) void {
     scheduler.actor.config.slots_max = value.global;
     scheduler.actor.config.session_slots_max = value.session;
     scheduler.limits_loaded = true;
+    scheduler.trees_step();
+}
+
+fn trees_step(scheduler: *Scheduler) void {
+    var scratch: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer scratch.deinit();
+    const existing = limits_module.trees_read(scheduler.db, scratch.allocator()) catch |err| {
+        std.log.warn("workers: the tree limits were not read: {t}", .{err});
+        return;
+    };
+    if (existing.len == 0) {
+        scheduler.actor.config.trees = &.{};
+        _ = scheduler.trees_arena.reset(.retain_capacity);
+        return;
+    }
+    var live_buf: [limits_module.TREES_MAX][]const u8 = undefined;
+    var live_len: usize = 0;
+    var has_plan = false;
+    for (existing) |tree| {
+        if (tree.plan != 0) has_plan = true;
+        for (scheduler.actor.entries.items, 0..) |entry, i| {
+            if (entry.run.state.terminal()) continue;
+            if (std.mem.eql(u8, scheduler.actor.session_of(@intCast(i)), tree.root)) {
+                live_buf[live_len] = tree.root;
+                live_len += 1;
+                break;
+            }
+        }
+    }
+    const now_ms = scheduler.clock.wall_ms();
+    var planner_db: ?Db = null;
+    defer if (planner_db) |*db| db.close();
+    if (has_plan and scheduler.options.state_root.len > 0 and
+        now_ms - scheduler.plans_at_ms >= limits_module.PLAN_CHECK_MS)
+    {
+        scheduler.plans_at_ms = now_ms;
+        planner_db = open_planner_for_limits(scratch.allocator(), scheduler.options.state_root);
+    }
+    const plan_ended: ?limits_module.PlanEnded = if (planner_db) |*db|
+        limits_module.PlanEnded.of_planner(db)
+    else
+        null;
+    var next_arena: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    errdefer next_arena.deinit();
+    const slots = limits_module.trees_step(
+        scheduler.db,
+        next_arena.allocator(),
+        now_ms,
+        live_buf[0..live_len],
+        plan_ended,
+    ) catch |err| {
+        std.log.warn("workers: the tree limits step failed: {t}", .{err});
+        next_arena.deinit();
+        return;
+    };
+    scheduler.trees_arena.deinit();
+    scheduler.trees_arena = next_arena;
+    scheduler.actor.config.trees = slots;
+}
+
+fn open_planner_for_limits(arena: std.mem.Allocator, root: []const u8) ?Db {
+    const file = std.fs.path.join(arena, &.{ root, "planner.db" }) catch |err| {
+        std.log.warn("workers: planner.db path failed for tree limits: {t}", .{err});
+        return null;
+    };
+    const path = arena.dupeSentinel(u8, file, 0) catch |err| {
+        std.log.warn("workers: planner.db path alloc failed for tree limits: {t}", .{err});
+        return null;
+    };
+    var refusal: store.Refusal = .{};
+    return store.open(.planner, path, .read_only, &refusal) catch |err| switch (err) {
+        error.CantOpen => null,
+        else => {
+            std.log.warn("workers: planner.db did not open for tree limits: {t}", .{err});
+            return null;
+        },
+    };
 }
 
 /// Sends the run's update when what it shows changed since the last one.
