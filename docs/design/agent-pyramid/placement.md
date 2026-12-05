@@ -59,7 +59,8 @@ Question 1: can these rules run on the whole tree as part of `check`? No.
 | `text_compare` (review, outside `_test.zig`) | 595 | 144 | 110 |
 | `orelse_unreachable` (review, `_test.zig` only) | 2 | 1 | 0 |
 
-2421 fail hits exist today. So the lint reads only the lines a lane adds: old code stays, new
+The counts are of tokens in every file of the folder; pitfalls.md used a text search outside
+test files, so its numbers are lower. 2421 fail hits exist today. So the lint reads only the lines a lane adds: old code stays, new
 code cannot add to the count.
 
 Question 2: how many hits and false hits on real lane work? The range

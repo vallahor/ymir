@@ -153,13 +153,13 @@ edit changes text a model reads at load, so it waits for the user (lane 16).
 | E1 to E4 | judgment | - |
 | P1 to P7 | judgment | frame tests per screen |
 | M1 to M8, M10 | judgment (a measuring method) | - |
-| M9 | enforced | the pixel and cell goldens compare at zero tolerance |
+| M9 | enforced in part | the pixel and cell golden tests; their tolerance was not checked |
 | V1 to V4 | layer 5 | the user approves an image |
 | K1, K2, K5, K6 | judgment | - |
 | K3 (no removed widget) | enforceable | a name list in `ui_lint` (lane 8) |
 | K4 (a kit component with its gallery entry and doc row) | enforceable | a check of `ui/ymui/kit/*.zig` against the gallery and `docs/ymui-kit.md` (lane 8) |
 | D1 (tokens only) | enforced in part | `ui_lint` counts raw sizes against 43 allow rows |
-| D2 (the scale) | enforced | the token type |
+| D2 (the scale) | enforceable by a type | whether every inset takes the token type was not checked |
 | D3, D4, D12 | enforceable | frame tests; a row rule in `ui_lint` (lane 8) |
 | D6 (a fill token is not a text colour) | enforceable by a type | lane 8 |
 | D5, D7 to D11 | judgment | - |
