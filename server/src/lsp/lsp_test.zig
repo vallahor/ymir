@@ -127,6 +127,10 @@ const Fixture = struct {
             .path_env = "/usr/bin:/bin",
             .fallback = fixture.line_finder.finder(),
             .request_ns = setup.request_ns,
+            // Cold debug fake_lsp launch + 3000-row relation payload + Debug JSON scan takes
+            // ~120 ms idle and can exceed the 1 s production scout budget under -j load; line 292
+            // still tests the exploration deadline deterministically with deadline = 0.
+            .scout_ns = setup.request_ns,
         });
         // The servers line has its own test; the other cases read later answers.
         fixture.client.introduced.store(true, .release);
@@ -244,6 +248,60 @@ test "scout client: reject an oversized relation result and changed targets" {
     try testing.expect(!stale.failed);
     try testing.expect(std.mem.find(u8, stale.text, "[relation ") == null);
     try expect_contains(stale.text, "rejected targets 2");
+}
+
+test "scout client: oversized relation check survives slow server startup within request_ns" {
+    // skip: POSIX socketpair stdio is not supported on Windows.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const SlowStartClock = struct {
+        reads: std.atomic.Value(u32) = .init(0),
+        fn clock(self: *@This()) @import("../clock.zig").Clock {
+            return .{ .context = self, .vtable = &.{
+                .monotonic_ns = monotonic_ns,
+                .wall_ms = wall_ms,
+            } };
+        }
+        fn monotonic_ns(context: *anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            // Simulate 1.2 s of CPU/IO stall after the scout deadline is armed.
+            const n = self.reads.fetchAdd(1, .acq_rel);
+            return if (n >= 2) 1_200 * std.time.ns_per_ms else 0;
+        }
+        fn wall_ms(_: *anyopaque) i64 {
+            return 1_000;
+        }
+    };
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    var slow: SlowStartClock = .{};
+    fixture.client.options.clock = slow.clock();
+    const arena = fixture.arena_state.allocator();
+    try fixture.use_cached_definition_server();
+    const repo = try fixture.tmp.dir.openDir(testing.io, "ws", .{});
+    defer repo.close(testing.io);
+    var disk: DiskTree = .{ .io = testing.io, .root = repo };
+    var tree = disk.tree();
+    tree.checkout = fixture.workspace;
+    var finder: TreeFinder = .{ .io = testing.io };
+    defer finder.deinit();
+    var receiver: scout_tool.Scout = .{
+        .io = testing.io,
+        .tree = tree,
+        .finder = finder.finder(),
+        .store = null,
+        .session = "",
+        .inventory_settings = &fixture.table,
+        .inventory_client = &fixture.client,
+    };
+    const data = "fn alpha() void {\n    _ = alpha;\n}\n";
+    try repo.writeFile(testing.io, .{ .sub_path = "large_relations.zig", .data = data });
+    const large = try receiver.call(arena, "{\"path\":\"large_relations.zig\",\"depth\":1}", false);
+    try testing.expect(!large.failed);
+    try expect_contains(
+        large.text,
+        "navigation error: relation response exceeds bounded parse limit",
+    );
 }
 
 test "scout client: render symbols failures at the receiver" {

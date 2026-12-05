@@ -255,13 +255,37 @@ fn caller_role_of(agent: WorkerAgent) Coordinator.Role {
     };
 }
 
+/// Retries on SQLite Busy when opening project.db read-only at worker startup.
+/// store.open(.read_only) uses READ_ONLY_BUSY_TIMEOUT_MS (50 ms); 60 retries cover
+/// store.BUSY_TIMEOUT_MS (3000 ms) so a brief lock does not report "the run is not in project.db".
+const WORKER_RUN_BUSY_ATTEMPTS_MAX: u32 = 60;
+const WORKER_RUN_BUSY_SLEEP_MS: i64 = 25;
+
 /// The run row of worker `id` in project.db; its strings live in `arena`. Null: no such run.
-fn worker_run_of(arena: std.mem.Allocator, root: []const u8, id: []const u8) !?WorkerRun {
+fn worker_run_of(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    root: []const u8,
+    id: []const u8,
+) !?WorkerRun {
     const path = try paths.project_file(arena, paths.Os.native, root, .project_db);
     const path_z = try arena.dupeSentinel(u8, path, 0);
     var refusal: store.Refusal = undefined;
-    var db = try store.open(.project, path_z, .read_only, &refusal);
+    var attempt: u32 = 0;
+    var db = while (true) : (attempt += 1) {
+        const started = std.Io.Timestamp.now(io, .awake);
+        break store.open(.project, path_z, .read_only, &refusal) catch |err| {
+            if (err == error.Busy and attempt + 1 < WORKER_RUN_BUSY_ATTEMPTS_MAX) {
+                if (started.untilNow(io, .awake).toMilliseconds() < WORKER_RUN_BUSY_SLEEP_MS) {
+                    try io.sleep(.fromMilliseconds(WORKER_RUN_BUSY_SLEEP_MS), .awake);
+                }
+                continue;
+            }
+            return err;
+        };
+    };
     defer db.close();
+    try db.busy_timeout(store.BUSY_TIMEOUT_MS);
     return worker_db.run_get(db, arena, id);
 }
 
@@ -294,9 +318,58 @@ test "runner process: a worker finds its run row past the row cap of a list read
         try db.exec("COMMIT");
     }
     const newest = try arena.print("yw_{d:0>6}", .{worker_db.ROWS_MAX});
-    const row = (try worker_run_of(arena, root, newest)) orelse return error.TestExpectedRunRow;
+    const row = (try worker_run_of(io, arena, root, newest)) orelse
+        return error.TestExpectedRunRow;
     try testing.expectEqualStrings(newest, row.id);
-    try testing.expect(try worker_run_of(arena, root, "yw_missing") == null);
+    try testing.expect(try worker_run_of(io, arena, root, "yw_missing") == null);
+}
+
+test "runner process: worker_run_of waits out a brief exclusive lock on project.db" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try safe_root.create(arena, io, null);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err|
+        std.log.warn("run row lock fixture: {t}", .{err});
+    const db_path = try paths.project_file(arena, .native, root, .project_db);
+    try std.Io.Dir.cwd().createDirPath(
+        io,
+        std.fs.path.dirname(db_path) orelse return error.NoDirectory,
+    );
+    const db_path_z = try arena.dupeSentinel(u8, db_path, 0);
+    var refusal: store.Refusal = .{};
+    var writer = try store.open(.project, db_path_z, .read_write, &refusal);
+    defer writer.close();
+    const seed: WorkerRun = .{ .id = "yw_locked", .created_ms = 1, .worktree = false };
+    try worker_db.run_put(writer, arena, &seed, "s_test", null);
+    // Hold an exclusive DB lock (blocking readers too) longer than READ_ONLY_BUSY_TIMEOUT_MS.
+    try writer.exec("PRAGMA locking_mode = EXCLUSIVE");
+    try writer.exec("BEGIN EXCLUSIVE");
+    try writer.exec("INSERT OR REPLACE INTO kv (key, value) VALUES ('lock_test', '1')");
+    const Holder = struct {
+        db: *store.Db,
+        fn release(self: *@This()) void {
+            testing.io.sleep(.fromMilliseconds(150), .awake) catch |err| {
+                std.log.warn("run row lock sleep: {t}", .{err});
+                return;
+            };
+            self.db.exec("COMMIT") catch |err|
+                std.log.warn("run row lock commit: {t}", .{err});
+            self.db.exec("PRAGMA locking_mode = NORMAL") catch |err|
+                std.log.warn("run row unlock mode: {t}", .{err});
+            self.db.exec("SELECT 1 FROM kv LIMIT 1") catch |err|
+                std.log.warn("run row unlock read: {t}", .{err});
+        }
+    };
+    var holder: Holder = .{ .db = &writer };
+    const thread = try std.Thread.spawn(.{}, Holder.release, .{&holder});
+    defer thread.join();
+    const row = (try worker_run_of(io, arena, root, "yw_locked")) orelse
+        return error.TestExpectedRunRow;
+    try testing.expectEqualStrings("yw_locked", row.id);
 }
 
 /// A worker's prompt: what woke or resumed it (else its task) with the resume note `note`,
@@ -627,7 +700,7 @@ pub fn run(
     ) catch return fail.send(out, session_id, "the session runner did not open: Project") else root;
     // A worker's run row: its prompt, its policy chain, its security mode and its role.
     const worker_run: ?WorkerRun = if (parsed.worker)
-        (worker_run_of(arena, root, session_id) catch |err| no_run: {
+        (worker_run_of(io, arena, root, session_id) catch |err| no_run: {
             std.log.warn("runner: the run row did not read: {t}", .{err});
             break :no_run null;
         }) orelse return fail.send(

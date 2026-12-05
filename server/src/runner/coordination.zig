@@ -10019,6 +10019,54 @@ test "wait review: native mail waits use the script cap" {
         "this script waited 1s in all: end it; wait waits longer and wakes on mail", result.text);
 }
 
+test "wait review: wait clock expiry counts against the script cap even below 1 s awake" {
+    const FastWall = struct {
+        wall: std.atomic.Value(i64) = .init(1_000),
+        reads: std.atomic.Value(u32) = .init(0),
+
+        fn clock(self: *@This()) clock_module.Clock {
+            return .{ .context = self, .vtable = &.{
+                .monotonic_ns = monotonic_ns,
+                .wall_ms = wall_ms,
+            } };
+        }
+
+        fn monotonic_ns(_: *anyopaque) u64 {
+            return 0;
+        }
+
+        fn wall_ms(context: *anyopaque) i64 {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            // Advance wall_ms across the 1 s deadline on the poll so awake time stays < 1 s.
+            const n = self.reads.fetchAdd(1, .acq_rel);
+            const step: i64 = @intCast(n / 2);
+            return self.wall.load(.acquire) + step * 1_000;
+        }
+    };
+    var fast: FastWall = .{};
+    var coordination: Coordination = undefined;
+    try WaitReview.open(&coordination, fast.clock());
+    defer coordination.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var none: u8 = 0;
+    const tools_catalog = try WaitReview.catalog(&coordination, &none);
+    const stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(testing.allocator, arena, tools_catalog,
+        \\local _, timeout = wait{mail=true, seconds=2}
+        \\local ok, err = pcall(wait, {mail=true, seconds=1})
+        \\return timeout..'\n'..tostring(ok)..'\n'..((err or ''):match('this script.*') or '')
+    , .{
+        .io = testing.io,
+        .stop = &stop,
+        .coordination = coordination.helpers(),
+        .script_wait_cap_ms = 1_000,
+    });
+    try testing.expectEqualStrings("No mail after 1 s.\nfalse\n" ++
+        "this script waited 1s in all: end it; wait waits longer and wakes on mail", result.text);
+}
+
 // no reference test: git grep -niE 'absolute deadline|typed.*wait' a0301b53d -- '*_test.odin'
 test "wait review: nested native waits share one deadline" {
     const io = testing.io;
