@@ -960,8 +960,9 @@ pub fn worker_plan_popup(
             .overflow_x_hidden()
             .child(elements.text(c.meta).text_role(.small).text_color(.muted)
             .whitespace_nowrap());
+        const close_w = ctx.metrics.control_height(.compact);
         const meta = try meta_tree.begin_free(ctx, div().at(@src()).w(.grow).items_center()
-            .gap(.sm).child(Gap.w(PLAN_NAV * scale)).child(meta_text));
+            .gap(.sm).child(Gap.w(close_w)).child(meta_text));
         if (try ymui.IconButton.button(ctx, @src(), .close, .{
             .tag = "worker_plan_close",
             .size = .compact,
@@ -973,9 +974,10 @@ pub fn worker_plan_popup(
         meta.end(ctx);
     } else {
         // Single page: centered title with Close at right and no nav arrows.
+        const close_w = ctx.metrics.control_height(.compact);
         var header_tree = elements.open(ctx);
         const header = try header_tree.begin_free(ctx, div().at(@src()).w(.grow).items_center()
-            .gap(.sm).child(Gap.w(PLAN_NAV * scale)));
+            .gap(.sm).child(Gap.w(close_w)));
         var title_tree = elements.open(ctx);
         const title_box = try title_tree.lower_id(ctx, div().at(@src()).tag("plan_popup_title")
             .w(.grow).justify_center().overflow_x_hidden()
