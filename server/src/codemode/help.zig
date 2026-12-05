@@ -204,13 +204,16 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "never signals." },
     .{ "headless", "headless{scripts?:string[], seconds?:integer} -> tests{} fields plus " ++
         "results:{script, ok, step, line, expected, got, screenshot}[]." },
-    .{ "steps", "steps{{name, command, seconds?}|\"command\", ..., seconds?:integer} -> {ok, " ++
-        "failed?:string (the step that failed), steps:{name, command, ok, exit, ms, " ++
-        "timed_out, tail, spill?, lines?, runner?, failures?, leaks?, results?, error?}[], " ++
-        "not_run:string[], text}: the commands in order, stopping at the first failure (no " ++
-        "log files, no tail: each step's exit, tail and whole output are fields). A step " ++
-        "that runs the project's tests or headless runner (checks.json) runs as tests{} / " ++
-        "headless{} and adds its parsed failures." },
+    .{ "steps", "steps{{name, command, seconds?}|\"command\", ..., dir?:string, env?:table, " ++
+        "keep_going?:boolean, wait?:integer, job?:string, seconds?:integer} -> {ok?, job?, " ++
+        "state?, failed?:string (the first step that failed), steps:{name, command, ok, exit, " ++
+        "ms?, timed_out, tail, log?, spill?, lines?, failure_lines?, running?, runner?, " ++
+        "failures?, leaks?, results?, error?}[], not_run:string[], text}: runs the commands " ++
+        "in order (dir runs each in that folder as cd DIR &&; env adds K=V prefixes; " ++
+        "keep_going=true runs past failures; wait=N returns a running job past N s and " ++
+        "steps{job=ID, wait=N} gets the end). A passed step is one line; a failure shows its " ++
+        "exit, time, log path and failure lines. A step that runs the project's tests or " ++
+        "headless runner (checks.json) runs as tests{} / headless{} and adds its parsed failures." },
     .{ "gate", "gate{seconds?:integer, wait?:integer (150), job?:string} -> steps{} result plus job " ++
         "and state for the checks.json \"gate\" list (a runner id or a command each, in " ++
         "order), run as one background job: it waits up to wait s; while the job runs, " ++
@@ -671,6 +674,20 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
         .{
             .fields = &.{ "step", "plan", "brief", "checks" },
             .required = &.{"step"},
+        },
+    } } },
+    .{ "steps", Arguments{ .variants = &.{
+        .{
+            .fields = &.{ "seconds", "dir", "env", "keep_going", "wait" },
+            .required = &.{},
+        },
+        .{
+            .fields = &.{ "job", "wait" },
+            .required = &.{"job"},
+        },
+        .{
+            .fields = &.{ "seconds", "check", "fmt", "tests", "filters", "names", "packages", "base", "dir", "env", "keep_going", "wait" },
+            .required = &.{},
         },
     } } },
     .{ "tail", Arguments{ .variants = &.{

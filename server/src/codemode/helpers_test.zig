@@ -2557,26 +2557,25 @@ test "codemode helpers: steps runs each command until one fails" {
     try expect_cases(&.{
         .{
             .source = "return tostring(steps{{'build', 'make', seconds=60}, 'make lint'})",
-            .text = "steps: ok (2 steps)\nbuild ok · exit 0 · ?\nmake ok · exit 0 · ?",
+            .text = "build ok\nmake ok",
             .calls = RUNNERS ++ "bash {\"command\":\"make\",\"timeout\":60}\nbash " ++
                 "{\"command\":\"make lint\"}\n",
         },
         .{
             .source = "local r = steps{{'t', 'make fail'}, 'make'} return tostring(r)..' | " ++
                 "'..tostring(r.ok)..' '..r.failed..' '..r.not_run[1]",
-            .text = "steps: FAIL at t (1 of 2 steps ran)\nt FAIL · exit 2 · ?\n  err1\n  " ++
-                "err2\nmake not run | false t make",
+            .text = "t FAILED exit 2\n  err1\n  err2\nnot run: make | false t make",
             .calls = RUNNERS ++ "bash {\"command\":\"make fail\"}\n",
         },
         .{
             .source = "return tostring(steps{{name='n', run='make'}})",
-            .text = "steps: ok (1 steps)\nn ok · exit 0 · ?",
+            .text = "n ok",
         },
         // cmd= is a command too; command= comes before run= and cmd=.
         .{
             .source = "return tostring(steps{{name='n', cmd='make'}, " ++
                 "{name='m', cmd='a', run='b', command='make lint'}})",
-            .text = "steps: ok (2 steps)\nn ok · exit 0 · ?\nm ok · exit 0 · ?",
+            .text = "n ok\nm ok",
             .calls = RUNNERS ++ "bash {\"command\":\"make\"}\nbash {\"command\":\"make lint\"}\n",
         },
         .{ .source = "return select(2, pcall(steps, {}))", .text = STEPS_USAGE },
@@ -5845,4 +5844,915 @@ test "codemode helpers: steps lane check runs check, fmt, filtered tests and sto
         try testing.expect(!res.failed);
         try testing.expectEqualStrings("custom_ok", res.text);
     }
+}
+
+const StepsPolicyCatalog = struct {
+    arena: Allocator,
+    commands: std.ArrayList([]const u8) = .empty,
+    /// Optional fixed bash responses (indexed by call count); null uses default ok/fail rules.
+    const TOOLS_LIST = [_]Tool{
+        .{
+            .name = "bash",
+            .description = "",
+            .schema_json = @import("../harness/catalog.zig").TOOLS[3].schema_json,
+            .effect = .process,
+            .strict = true,
+        },
+    };
+    const VTABLE: catalog_module.Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
+
+    fn catalog(self: *StepsPolicyCatalog) catalog_module.Catalog {
+        return .{ .context = self, .vtable = &VTABLE };
+    }
+
+    fn list(_: *anyopaque) []const Tool {
+        return &TOOLS_LIST;
+    }
+
+    fn start(
+        context: *anyopaque,
+        name: []const u8,
+        args_json: []const u8,
+        _: catalog_module.StartOptions,
+        _: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!CallId {
+        const self: *StepsPolicyCatalog = @ptrCast(@alignCast(context));
+        if (!std.mem.eql(u8, name, "bash")) return error.UnknownTool;
+        const parsed = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            self.arena,
+            args_json,
+            .{},
+        ) catch return error.OutOfMemory;
+        const cmd = if (parsed == .object)
+            if (parsed.object.get("command")) |v| if (v == .string) v.string else "" else ""
+        else
+            "";
+        try self.commands.append(self.arena, try self.arena.dupe(u8, cmd));
+        return @fromBackingInt(@intCast(self.commands.items.len));
+    }
+
+    fn wait(context: *anyopaque, id: CallId, arena: Allocator) Allocator.Error!Result {
+        const self: *StepsPolicyCatalog = @ptrCast(@alignCast(context));
+        const idx: usize = @intCast(@backingInt(id) - 1);
+        const cmd = self.commands.items[idx];
+        if (std.mem.find(u8, cmd, "FAIL_BUILD") != null) {
+            const out =
+                "ui/ymui/kit/menu.zig:412:17: error: expected type 'u32', found 'usize'\n" ++
+                "  note: unsigned 64-bit int cannot represent all possible unsigned 32-bit values\n";
+            const details = try arena.print(
+                "{{\"exit\":1,\"ms\":212000,\"lines\":2,\"bytes\":{d},\"spill\":\".ymir/local/spill/steps-3-test.txt\",\"metadata\":{{\"tail\":{f}}}}}",
+                .{ out.len, std.json.fmt(out, .{}) },
+            );
+            return .{ .text = out, .details_json = details, .failed = true };
+        }
+        if (std.mem.find(u8, cmd, "NO_SUCH_BIN") != null) {
+            const out = "/bin/bash: line 1: zig-missing: command not found\n";
+            const details = try arena.print(
+                "{{\"exit\":127,\"ms\":10,\"lines\":1,\"bytes\":{d},\"metadata\":{{\"tail\":{f}}}}}",
+                .{ out.len, std.json.fmt(out, .{}) },
+            );
+            return .{ .text = out, .details_json = details, .failed = true };
+        }
+        const details = "{\"exit\":0,\"ms\":41000,\"lines\":1,\"bytes\":3,\"metadata\":{\"tail\":\"ok\\n\"}}";
+        return .{ .text = "ok\n", .details_json = details, .failed = false };
+    }
+};
+
+const StepsBgCatalog = struct {
+    arena: Allocator,
+    polls: u32 = 0,
+    started_cmd: []const u8 = "",
+    const TOOLS_LIST = [_]Tool{
+        .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
+    };
+    const VTABLE: catalog_module.Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
+
+    fn catalog(self: *StepsBgCatalog) catalog_module.Catalog {
+        return .{ .context = self, .vtable = &VTABLE };
+    }
+
+    fn list(_: *anyopaque) []const Tool {
+        return &TOOLS_LIST;
+    }
+
+    fn start(
+        context: *anyopaque,
+        name: []const u8,
+        args_json: []const u8,
+        _: catalog_module.StartOptions,
+        _: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!CallId {
+        const self: *StepsBgCatalog = @ptrCast(@alignCast(context));
+        if (!std.mem.eql(u8, name, "bash")) return error.UnknownTool;
+        const parsed = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            self.arena,
+            args_json,
+            .{},
+        ) catch return error.OutOfMemory;
+        if (parsed == .object) {
+            if (parsed.object.get("background")) |bg| {
+                if (bg == .bool and bg.bool) {
+                    if (parsed.object.get("command")) |c| {
+                        if (c == .string) self.started_cmd = try self.arena.dupe(u8, c.string);
+                    }
+                    return @fromBackingInt(1);
+                }
+            }
+            if (parsed.object.get("job")) |_| {
+                self.polls += 1;
+                return @fromBackingInt(@intCast(1 + self.polls));
+            }
+        }
+        return @fromBackingInt(99);
+    }
+
+    fn wait(_: *anyopaque, id: CallId, arena: Allocator) Allocator.Error!Result {
+        const n = @backingInt(id);
+        if (n == 1) {
+            return .{
+                .text = "started job b7",
+                .details_json = "{\"job\":\"b7\",\"state\":\"running\"}",
+                .failed = false,
+            };
+        }
+        if (n == 2) {
+            // First wait (up to 270 s): still running on step 2 (229 s of 270 s).
+            // Return running on the first 3 polls (120 + 120 + 30 = 270 s) — here wait=60 in test
+            // so 1 poll returns running immediately with zero sleep.
+            const spill_running =
+                "@@ymir-steps-plan 1 check\n" ++
+                "@@ymir-steps-plan 2 test\n" ++
+                "@@ymir-gate 1 command - check\n" ++
+                "ok\n" ++
+                "\n" ++
+                "@@ymir-gate-end 1 0 41\n" ++
+                "@@ymir-gate 2 command - test\n" ++
+                "running tests...\n";
+            const details = try arena.print(
+                "{{\"job\":\"b7\",\"state\":\"running\",\"ms\":270000,\"spill\":{f}}}",
+                .{std.json.fmt(spill_running, .{})},
+            );
+            return .{ .text = "running", .details_json = details, .failed = false };
+        }
+        // Subsequent steps{job="b7", wait=60} gets the ended job.
+        const spill_ended =
+            "@@ymir-steps-plan 1 check\n" ++
+            "@@ymir-steps-plan 2 test\n" ++
+            "@@ymir-gate 1 command - check\n" ++
+            "ok\n" ++
+            "\n" ++
+            "@@ymir-gate-end 1 0 41\n" ++
+            "@@ymir-gate 2 command - test\n" ++
+            "passed\n" ++
+            "\n" ++
+            "@@ymir-gate-end 2 0 235\n";
+        const details = try arena.print(
+            "{{\"job\":\"b7\",\"state\":\"ended\",\"exit\":0,\"ms\":276000,\"spill\":{f}}}",
+            .{std.json.fmt(spill_ended, .{})},
+        );
+        return .{ .text = "ended", .details_json = details, .failed = false };
+    }
+};
+
+test "steps: a passed step is one line" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cat: StepsPolicyCatalog = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const res = try codemode.run(testing.allocator, arena, cat.catalog(),
+        \\local r = steps{{"check", "echo ok"}}
+        \\assert(r.ok == true)
+        \\assert(r.failed == nil)
+        \\assert(#r.not_run == 0)
+        \\return r.text
+    , .{ .stop = &stop });
+    errdefer std.debug.print("got: {s}\n", .{res.text});
+    try testing.expect(!res.failed);
+    try testing.expectEqualStrings("check ok 41 s", res.text);
+}
+
+test "steps: keep_going runs the step after a failed one and names both" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cat: StepsPolicyCatalog = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const res = try codemode.run(testing.allocator, arena, cat.catalog(),
+        \\local r = steps{
+        \\  {"test", "FAIL_BUILD"},
+        \\  {"fmt", "echo fmt-ok"},
+        \\  keep_going = true,
+        \\}
+        \\assert(r.ok == false)
+        \\assert(r.failed == "test")
+        \\assert(#r.steps == 2)
+        \\assert(r.steps[1].ok == false and r.steps[2].ok == true)
+        \\assert(#r.not_run == 0)
+        \\return r.text
+    , .{ .stop = &stop });
+    errdefer std.debug.print("got: {s}\n", .{res.text});
+    try testing.expect(!res.failed);
+    const expected =
+        "test FAILED exit 1, 212 s; log .ymir/local/spill/steps-3-test.txt\n" ++
+        "  ui/ymui/kit/menu.zig:412:17: error: expected type 'u32', found 'usize'\n" ++
+        "    note: unsigned 64-bit int cannot represent all possible unsigned 32-bit values\n" ++
+        "fmt ok 41 s";
+    try testing.expectEqualStrings(expected, res.text);
+}
+
+test "steps: dir runs each step in that folder" {
+    // skip: requires POSIX /bin/sh (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/marker.txt", .data = "in-sub\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const sub = try tmp.dir.realPathFileAlloc(io, "sub", arena);
+
+    var shell: ShellFixtureCatalog = .{ .arena = arena, .cwd = root };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const script = try arena.print(
+        \\local r = steps{{
+        \\  {{"one", "pwd && cat marker.txt"}},
+        \\  {{"two", "test -f marker.txt && echo found"}},
+        \\  dir = "{s}",
+        \\}}
+        \\assert(r.ok == true)
+        \\assert(r.steps[1].tail:find("in-sub", 1, true) ~= nil)
+        \\assert(r.steps[2].tail:find("found", 1, true) ~= nil)
+        \\return "ok"
+    , .{sub});
+    const res = try codemode.run(testing.allocator, arena, shell.catalog(), script, .{
+        .stop = &stop,
+        .io = io,
+        .root = root,
+    });
+    errdefer std.debug.print("got: {s}\n", .{res.text});
+    try testing.expect(!res.failed);
+    try testing.expectEqualStrings("ok", res.text);
+}
+
+test "steps: the policy sees cd DIR and the env prefix" {
+    const policy_bash = @import("../policy/bash.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const GateRec = struct {
+        seen: std.ArrayList([]const u8) = .empty,
+        arena: Allocator,
+
+        fn check(
+            ctx: *anyopaque,
+            a: Allocator,
+            name: []const u8,
+            args_json: []const u8,
+            _: u32,
+        ) Allocator.Error!codemode.GateCheck {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.eql(u8, name, "bash")) {
+                const parsed = std.json.parseFromSliceLeaky(
+                    std.json.Value,
+                    a,
+                    args_json,
+                    .{},
+                ) catch return .{};
+                if (parsed == .object) {
+                    if (parsed.object.get("command")) |c| {
+                        if (c == .string) {
+                            try self.seen.append(self.arena, try self.arena.dupe(u8, c.string));
+                            const pb = try policy_bash.parse(a, c.string, .{
+                                .cwd = "/work",
+                                .home = "/home/u",
+                            });
+                            if (pb.hard_lock) |why| return .{ .refused = why };
+                        }
+                    }
+                }
+            }
+            return .{};
+        }
+    };
+
+    var rec: GateRec = .{ .arena = arena };
+    var cat: StepsPolicyCatalog = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const gate: codemode.Gate = .{ .context = &rec, .check = GateRec.check };
+
+    // 1. Allowed dir + env: exact admitted command text seen by policy.
+    {
+        const res = try codemode.run(testing.allocator, arena, cat.catalog(),
+            \\local r = steps{
+            \\  {"build", "zig build check"},
+            \\  dir = "work/sub",
+            \\  env = {TMPDIR = ".zig-cache/tmp", A_VAR = "hello $USER world"},
+            \\}
+            \\assert(r.ok == true)
+            \\return "ok"
+        , .{ .stop = &stop, .gate = gate });
+        errdefer std.debug.print("case 1: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(usize, 1), rec.seen.items.len);
+        try testing.expectEqualStrings(
+            "cd 'work/sub' && A_VAR='hello $USER world' TMPDIR='.zig-cache/tmp' zig build check",
+            rec.seen.items[0],
+        );
+    }
+
+    // 2. Denied cd target (~/.ssh/keys): policy/bash.zig hard-locks it.
+    {
+        rec.seen.clearRetainingCapacity();
+        const res = try codemode.run(testing.allocator, arena, cat.catalog(),
+            \\local r = steps{
+            \\  {"peek", "ls"},
+            \\  dir = "~/.ssh/keys",
+            \\}
+            \\assert(r.ok == false)
+            \\assert(r.failed == "peek")
+            \\assert(r.steps[1].error ~= nil and #r.steps[1].error > 0)
+            \\return r.steps[1].error
+        , .{ .stop = &stop, .gate = gate });
+        errdefer std.debug.print("case 2: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(usize, 1), rec.seen.items.len);
+        try testing.expectEqualStrings("cd '~/.ssh/keys' && ls", rec.seen.items[0]);
+        try testing.expect(std.mem.find(u8, res.text, ".ssh") != null);
+    }
+
+    // 3. Denied env prefix (KEY="~/.ssh/id_rsa"): policy/bash.zig hard-locks it.
+    {
+        rec.seen.clearRetainingCapacity();
+        const res = try codemode.run(testing.allocator, arena, cat.catalog(),
+            \\local r = steps{
+            \\  {"envchk", "echo hi"},
+            \\  env = {KEY = "~/.ssh/id_rsa"},
+            \\}
+            \\assert(r.ok == false)
+            \\assert(r.failed == "envchk")
+            \\assert(r.steps[1].error ~= nil and #r.steps[1].error > 0)
+            \\return r.steps[1].error
+        , .{ .stop = &stop, .gate = gate });
+        errdefer std.debug.print("case 3: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(usize, 1), rec.seen.items.len);
+        try testing.expectEqualStrings("KEY='~/.ssh/id_rsa' echo hi", rec.seen.items[0]);
+        try testing.expect(std.mem.find(u8, res.text, ".ssh") != null);
+    }
+}
+
+test "steps: a refused step is a failed step with the refusal text" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const DenyFirst = struct {
+        checks: u32 = 0,
+
+        fn check(
+            ctx: *anyopaque,
+            a: Allocator,
+            name: []const u8,
+            args_json: []const u8,
+            _: u32,
+        ) Allocator.Error!codemode.GateCheck {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.eql(u8, name, "bash")) {
+                self.checks += 1;
+                if (std.mem.find(u8, args_json, "DENIED_STEP") != null) {
+                    return .{ .refused = try a.dupe(u8, "Refused: policy denied DENIED_STEP") };
+                }
+            }
+            return .{};
+        }
+    };
+
+    var deny: DenyFirst = .{};
+    var cat: StepsPolicyCatalog = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const gate: codemode.Gate = .{ .context = &deny, .check = DenyFirst.check };
+
+    // Without keep_going: step 1 fails with refusal text, step 2 is not run.
+    {
+        const res = try codemode.run(testing.allocator, arena, cat.catalog(),
+            \\local r = steps{
+            \\  {"bad", "DENIED_STEP"},
+            \\  {"good", "echo ok"},
+            \\}
+            \\assert(r.ok == false)
+            \\assert(r.failed == "bad")
+            \\assert(#r.steps == 1)
+            \\assert(r.steps[1].error == "Refused: policy denied DENIED_STEP")
+            \\assert(#r.not_run == 1 and r.not_run[1] == "good")
+            \\return r.text
+        , .{ .stop = &stop, .gate = gate });
+        errdefer std.debug.print("stop mode: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(u32, 1), deny.checks);
+        try testing.expectEqualStrings(
+            "bad FAILED exit -1\n  Refused: policy denied DENIED_STEP\nnot run: good",
+            res.text,
+        );
+    }
+
+    // With keep_going=true: step 1 fails with refusal text, step 2 still passes its own policy check.
+    {
+        deny.checks = 0;
+        const res = try codemode.run(testing.allocator, arena, cat.catalog(),
+            \\local r = steps{
+            \\  {"bad", "DENIED_STEP"},
+            \\  {"good", "echo ok"},
+            \\  keep_going = true,
+            \\}
+            \\assert(r.ok == false)
+            \\assert(r.failed == "bad")
+            \\assert(#r.steps == 2)
+            \\assert(r.steps[1].ok == false and r.steps[2].ok == true)
+            \\assert(#r.not_run == 0)
+            \\return r.text
+        , .{ .stop = &stop, .gate = gate });
+        errdefer std.debug.print("keep_going mode: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(u32, 2), deny.checks);
+        try testing.expectEqualStrings(
+            "bad FAILED exit -1\n  Refused: policy denied DENIED_STEP\ngood ok 41 s",
+            res.text,
+        );
+    }
+}
+
+test "steps: wait returns the job and steps{job} gets the end" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var bg: StepsBgCatalog = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const res = try codemode.run(testing.allocator, arena, bg.catalog(),
+        \\local r1 = steps{
+        \\  {"check", "zig build check"},
+        \\  {"test", "zig build test", seconds=900},
+        \\  wait = 60,
+        \\}
+        \\assert(r1.state == "running")
+        \\assert(r1.ok == nil)
+        \\assert(r1.job == "b7")
+        \\assert(#r1.steps == 2)
+        \\assert(r1.steps[1].ok == true)
+        \\assert(r1.steps[2].running == true)
+        \\local r2 = steps{job = r1.job, wait = 60}
+        \\assert(r2.state == "ended")
+        \\assert(r2.ok == true)
+        \\assert(r2.job == "b7")
+        \\assert(#r2.steps == 2)
+        \\assert(#r2.not_run == 0)
+        \\return r1.text .. "\n---\n" .. r2.text
+    , .{ .stop = &stop });
+    errdefer std.debug.print("got: {s}\n", .{res.text});
+    try testing.expect(!res.failed);
+    const expected =
+        "steps running 270 s: check ok 41 s; test running 229 s (job b7)\n" ++
+        "---\n" ++
+        "check ok 41 s\n" ++
+        "test ok 235 s";
+    try testing.expectEqualStrings(expected, res.text);
+}
+
+test "steps: env name refusal and literal env value with spaces and $" {
+    // skip: requires POSIX /bin/sh (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var shell: ShellFixtureCatalog = .{ .arena = arena, .cwd = root };
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // Invalid env names are refused before running.
+    {
+        const res = try codemode.run(testing.allocator, arena, shell.catalog(),
+            \\local ok1, err1 = pcall(steps, {{"a", "echo x"}, env = {["1BAD"] = "v"}})
+            \\local ok2, err2 = pcall(steps, {{"a", "echo x"}, env = {["A-B"] = "v"}})
+            \\assert(not ok1 and not ok2)
+            \\return tostring(err1) .. "\n" .. tostring(err2)
+        , .{ .stop = &stop, .io = io, .root = root });
+        errdefer std.debug.print("invalid env: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "1BAD") != null);
+        try testing.expect(std.mem.find(u8, res.text, "A-B") != null);
+    }
+
+    // Env value with spaces, single quote, and $ stays literal (never expanded).
+    {
+        const res = try codemode.run(testing.allocator, arena, shell.catalog(),
+            \\local r = steps{
+            \\  {"env", "printenv VAL"},
+            \\  env = {VAL = "two words $HOME '$USER'"},
+            \\}
+            \\assert(r.ok == true)
+            \\return r.steps[1].tail
+        , .{ .stop = &stop, .io = io, .root = root });
+        errdefer std.debug.print("literal env: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqualStrings("two words $HOME '$USER'", res.text);
+    }
+}
+
+test "steps: signature and contract include dir, env, keep_going, wait, job" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cat: StepsPolicyCatalog = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const res = try codemode.run(testing.allocator, arena, cat.catalog(),
+        \\local sig = signature("steps")
+        \\local c = contract("steps")
+        \\for _, f in ipairs({"dir", "env", "keep_going", "wait", "job"}) do
+        \\  assert(sig:find(f, 1, true) ~= nil, "missing in signature: " .. f)
+        \\  assert(c.text:find(f, 1, true) ~= nil, "missing in contract: " .. f)
+        \\end
+        \\return "ok"
+    , .{ .stop = &stop });
+    errdefer std.debug.print("sig/contract: {s}\n", .{res.text});
+    try testing.expect(!res.failed);
+    try testing.expectEqualStrings("ok", res.text);
+}
+
+test "steps: program not found names the program and PATH folders" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cat: StepsPolicyCatalog = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var env_map: std.process.Environ.Map = .init(arena);
+    try env_map.put("PATH", "/opt/tools/bin:/usr/bin:/bin");
+
+    const res = try codemode.run(testing.allocator, arena, cat.catalog(),
+        \\local r = steps{{"build", "NO_SUCH_BIN"}}
+        \\assert(r.ok == false)
+        \\return r.text
+    , .{ .stop = &stop, .env = env_map });
+    errdefer std.debug.print("got: {s}\n", .{res.text});
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "zig-missing") != null);
+    try testing.expect(std.mem.find(u8, res.text, "/opt/tools/bin") != null);
+    try testing.expect(std.mem.find(u8, res.text, "/usr/bin") != null);
+    try testing.expect(std.mem.find(u8, res.text, "command not found") == null);
+}
+
+test "bash: dir that is no folder is an error before the run" {
+    // skip: requires POSIX /bin/sh (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "a_file.txt", .data = "hi\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    // Empty dir is rejected syntactically before bash runs (no filesystem probe).
+    {
+        var cat: StepsPolicyCatalog = .{ .arena = arena };
+        var stop: std.atomic.Value(bool) = .init(false);
+        const res = try codemode.run(testing.allocator, arena, cat.catalog(),
+            \\local ok0, e0 = pcall(tools.bash, {command = "echo RAN_EMPTY", dir = ""})
+            \\assert(not ok0)
+            \\return tostring(e0)
+        , .{ .stop = &stop, .io = io, .root = root });
+        errdefer std.debug.print("empty dir: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(usize, 0), cat.commands.items.len);
+        try testing.expect(std.mem.find(u8, res.text, "bash: dir \"\" is not a folder") != null);
+    }
+
+    // Missing folder and file path: shell `cd` fails before the command after `&&` runs.
+    {
+        var shell: ShellFixtureCatalog = .{ .arena = arena, .cwd = root };
+        var stop: std.atomic.Value(bool) = .init(false);
+        const res = try codemode.run(testing.allocator, arena, shell.catalog(),
+            \\local ok1, e1 = pcall(
+            \\  tools.bash, {command = "echo RAN_AFTER_CD", dir = "no-such-folder"}
+            \\)
+            \\local ok2, e2 = pcall(tools.bash, {command = "echo RAN_AFTER_CD", dir = "a_file.txt"})
+            \\assert(not ok1 and not ok2)
+            \\return tostring(e1) .. "\n---\n" .. tostring(e2)
+        , .{ .stop = &stop, .io = io, .root = root });
+        errdefer std.debug.print("got: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "RAN_AFTER_CD") == null);
+        try testing.expect(std.mem.find(u8, res.text, "no-such-folder") != null);
+        try testing.expect(std.mem.find(u8, res.text, "a_file.txt") != null);
+        try testing.expect(std.mem.find(u8, res.text, "cd:") != null);
+    }
+}
+
+test "bash: dir, env, unknown-field list, literal value, and policy admission" {
+    // skip: requires POSIX /bin/sh (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/tag.txt", .data = "sub-ok\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    // 1. Direct bash schema in harness/catalog.zig stays unchanged (no dir/env in provider schema).
+    const direct_schema = @import("../harness/catalog.zig").TOOLS[3].schema_json;
+    try testing.expect(std.mem.find(u8, direct_schema, "\"dir\"") == null);
+    try testing.expect(std.mem.find(u8, direct_schema, "\"env\"") == null);
+
+    // 2. Unknown field on codemode tools.bash lists dir and env.
+    {
+        var cat: StepsPolicyCatalog = .{ .arena = arena };
+        var stop: std.atomic.Value(bool) = .init(false);
+        const res = try codemode.run(testing.allocator, arena, cat.catalog(),
+            \\return tools.bash{command = "echo ok", zzz = 1}
+        , .{ .stop = &stop, .io = io, .root = root });
+        errdefer std.debug.print("unknown field: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "ignored unknown field zzz; fields: ") != null);
+        try testing.expect(std.mem.find(u8, res.text, ", dir, env)") != null);
+    }
+
+    // 3. tools.bash executes in dir with literal env value containing spaces and $, refuses bad env name.
+    {
+        var shell: ShellFixtureCatalog = .{ .arena = arena, .cwd = root };
+        var stop: std.atomic.Value(bool) = .init(false);
+        const res = try codemode.run(testing.allocator, arena, shell.catalog(),
+            \\local ok_bad, err_bad = pcall(tools.bash, {command = "echo x", env = {["9NO"] = "1"}})
+            \\assert(not ok_bad)
+            \\local out = tools.bash{
+            \\  command = "sh -c 'cat tag.txt && printenv MSG'",
+            \\  dir = "sub",
+            \\  env = {MSG = "hello $USER world"},
+            \\}
+            \\return tostring(err_bad) .. " || " .. out
+        , .{ .stop = &stop, .io = io, .root = root });
+        errdefer std.debug.print("exec dir+env: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "9NO") != null);
+        try testing.expect(std.mem.find(u8, res.text, "sub-ok\nhello $USER world") != null);
+    }
+
+    // 4. Policy check sees `cd 'DIR' && K='V' COMMAND` and denies denied cd target / env prefix.
+    {
+        const policy_bash = @import("../policy/bash.zig");
+        const GateCheck = struct {
+            seen: std.ArrayList([]const u8) = .empty,
+            arena: Allocator,
+            fn check(
+                ctx: *anyopaque,
+                a: Allocator,
+                name: []const u8,
+                args_json: []const u8,
+                _: u32,
+            ) Allocator.Error!codemode.GateCheck {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (std.mem.eql(u8, name, "bash")) {
+                    const parsed = std.json.parseFromSliceLeaky(
+                        std.json.Value,
+                        a,
+                        args_json,
+                        .{},
+                    ) catch return .{};
+                    if (parsed == .object) {
+                        if (parsed.object.get("command")) |c| {
+                            if (c == .string) {
+                                try self.seen.append(self.arena, try self.arena.dupe(u8, c.string));
+                                const pb = try policy_bash.parse(a, c.string, .{
+                                    .cwd = "/work",
+                                    .home = "/home/u",
+                                });
+                                if (pb.hard_lock) |why| return .{ .refused = why };
+                            }
+                        }
+                    }
+                }
+                return .{};
+            }
+        };
+        var rec: GateCheck = .{ .arena = arena };
+        var cat: StepsPolicyCatalog = .{ .arena = arena };
+        var stop: std.atomic.Value(bool) = .init(false);
+        const gate: codemode.Gate = .{ .context = &rec, .check = GateCheck.check };
+
+        // Allowed call: dir + env stripped from JSON, composed into command.
+        const r_ok = try codemode.run(testing.allocator, arena, cat.catalog(),
+            \\return tools.bash{command = "git status", dir = "sub", env = {FOO = "a b"}}
+        , .{ .stop = &stop, .io = io, .root = root, .gate = gate });
+        try testing.expect(!r_ok.failed);
+        try testing.expectEqual(@as(usize, 1), rec.seen.items.len);
+        try testing.expectEqualStrings("cd 'sub' && FOO='a b' git status", rec.seen.items[0]);
+
+        // Denied env prefix (~/.ssh/id_rsa): refused by policy/bash.zig.
+        rec.seen.clearRetainingCapacity();
+        const r_deny = try codemode.run(testing.allocator, arena, cat.catalog(),
+            \\local ok, err = pcall(tools.bash, {command = "echo hi", env = {SECRET = "~/.ssh/id_rsa"}})
+            \\assert(not ok)
+            \\return tostring(err)
+        , .{ .stop = &stop, .io = io, .root = root, .gate = gate });
+        try testing.expect(!r_deny.failed);
+        try testing.expectEqual(@as(usize, 1), rec.seen.items.len);
+        try testing.expectEqualStrings("SECRET='~/.ssh/id_rsa' echo hi", rec.seen.items[0]);
+        try testing.expect(std.mem.find(u8, r_deny.text, ".ssh") != null);
+
+        // Denied cd target (real folder containing .ssh/): passes folder check, then refused by policy/bash.zig.
+        try tmp.dir.createDirPath(io, ".ssh/keys");
+        rec.seen.clearRetainingCapacity();
+        const r_deny_cd = try codemode.run(testing.allocator, arena, cat.catalog(),
+            \\local ok, err = pcall(tools.bash, {command = "ls", dir = ".ssh/keys"})
+            \\assert(not ok)
+            \\return tostring(err)
+        , .{ .stop = &stop, .io = io, .root = root, .gate = gate });
+        try testing.expect(!r_deny_cd.failed);
+        try testing.expectEqual(@as(usize, 1), rec.seen.items.len);
+        try testing.expectEqualStrings("cd '.ssh/keys' && ls", rec.seen.items[0]);
+        try testing.expect(std.mem.find(u8, r_deny_cd.text, ".ssh") != null);
+
+        // Static prerun also sees composed cd + env on literal tools.bash{dir=, env=}.
+        const PrerunCheck = struct {
+            seen: std.ArrayList([]const u8) = .empty,
+            arena: Allocator,
+            fn check(
+                ctx: *anyopaque,
+                a: Allocator,
+                calls: []const @import("../policy/prerun.zig").LiteralCall,
+                _: []const u8,
+            ) Allocator.Error![]const u8 {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                for (calls) |call| {
+                    if (std.mem.eql(u8, call.name, "bash")) {
+                        const parsed = std.json.parseFromSliceLeaky(
+                            std.json.Value,
+                            a,
+                            call.args,
+                            .{},
+                        ) catch continue;
+                        if (parsed == .object) {
+                            if (parsed.object.get("command")) |c| {
+                                if (c == .string) {
+                                    try self.seen.append(self.arena, try self.arena.dupe(u8, c.string));
+                                    const pb = try policy_bash.parse(a, c.string, .{
+                                        .cwd = "/work",
+                                        .home = "/home/u",
+                                    });
+                                    if (pb.hard_lock) |why| return why;
+                                }
+                            }
+                        }
+                    }
+                }
+                return "";
+            }
+        };
+        var pr: PrerunCheck = .{ .arena = arena };
+        const prerun: codemode.Prerun = .{ .context = &pr, .check = PrerunCheck.check };
+        const r_pre = try codemode.run(testing.allocator, arena, cat.catalog(),
+            \\return tools.bash{command = "ls", dir = ".ssh/keys", env = {K = "v"}}
+        , .{ .stop = &stop, .io = io, .root = root, .prerun = prerun });
+        try testing.expect(r_pre.failed);
+        try testing.expectEqual(@as(usize, 1), pr.seen.items.len);
+        try testing.expectEqualStrings("cd '.ssh/keys' && K='v' ls", pr.seen.items[0]);
+        try testing.expect(std.mem.find(u8, r_pre.text, ".ssh") != null);
+    }
+}
+
+test "bash: denied dir gives the same policy refusal whether it exists or not" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Only `.ssh/exists` is created; `.ssh/absent` and `~/.ssh/keys` do not exist here.
+    try tmp.dir.createDirPath(io, ".ssh/exists");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    const policy_bash = @import("../policy/bash.zig");
+    const GateCheck = struct {
+        seen: std.ArrayList([]const u8) = .empty,
+        arena: Allocator,
+        fn check(
+            ctx: *anyopaque,
+            a: Allocator,
+            name: []const u8,
+            args_json: []const u8,
+            _: u32,
+        ) Allocator.Error!codemode.GateCheck {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.eql(u8, name, "bash")) {
+                const parsed = std.json.parseFromSliceLeaky(
+                    std.json.Value,
+                    a,
+                    args_json,
+                    .{},
+                ) catch return .{};
+                if (parsed == .object) {
+                    if (parsed.object.get("command")) |c| {
+                        if (c == .string) {
+                            try self.seen.append(self.arena, try self.arena.dupe(u8, c.string));
+                            const pb = try policy_bash.parse(a, c.string, .{
+                                .cwd = "/work",
+                                .home = "/home/u",
+                            });
+                            if (pb.hard_lock) |why| return .{ .refused = why };
+                        }
+                    }
+                }
+            }
+            return .{};
+        }
+    };
+    var rec: GateCheck = .{ .arena = arena };
+    var cat: StepsPolicyCatalog = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const gate: codemode.Gate = .{ .context = &rec, .check = GateCheck.check };
+
+    // 1. tools.bash{}: existing vs absent denied dir give the same policy refusal, no probe text.
+    const r_bash_exists = try codemode.run(testing.allocator, arena, cat.catalog(),
+        \\local ok, err = pcall(tools.bash, {command = "true", dir = ".ssh/exists"})
+        \\assert(not ok)
+        \\return tostring(err)
+    , .{ .stop = &stop, .io = io, .root = root, .gate = gate });
+    try testing.expect(!r_bash_exists.failed);
+
+    const r_bash_absent = try codemode.run(testing.allocator, arena, cat.catalog(),
+        \\local ok, err = pcall(tools.bash, {command = "true", dir = ".ssh/absent"})
+        \\assert(not ok)
+        \\return tostring(err)
+    , .{ .stop = &stop, .io = io, .root = root, .gate = gate });
+    try testing.expect(!r_bash_absent.failed);
+
+    const r_bash_tilde = try codemode.run(testing.allocator, arena, cat.catalog(),
+        \\local ok, err = pcall(tools.bash, {command = "true", dir = "~/.ssh/keys"})
+        \\assert(not ok)
+        \\return tostring(err)
+    , .{ .stop = &stop, .io = io, .root = root, .gate = gate });
+    try testing.expect(!r_bash_tilde.failed);
+
+    try testing.expectEqual(@as(usize, 0), cat.commands.items.len);
+    try testing.expectEqual(@as(usize, 3), rec.seen.items.len);
+    try testing.expectEqualStrings("cd '.ssh/exists' && true", rec.seen.items[0]);
+    try testing.expectEqualStrings("cd '.ssh/absent' && true", rec.seen.items[1]);
+    try testing.expectEqualStrings("cd '~/.ssh/keys' && true", rec.seen.items[2]);
+    try testing.expect(std.mem.find(u8, r_bash_exists.text, "is not a folder") == null);
+    try testing.expect(std.mem.find(u8, r_bash_absent.text, "is not a folder") == null);
+    try testing.expect(std.mem.find(u8, r_bash_tilde.text, "is not a folder") == null);
+    try testing.expect(std.mem.find(u8, r_bash_exists.text, ".ssh") != null);
+    try testing.expectEqualStrings(r_bash_exists.text, r_bash_absent.text);
+    try testing.expectEqualStrings(r_bash_exists.text, r_bash_tilde.text);
+
+    // 2. steps{} sync and wait/background: existing vs absent denied dir give the same refusal.
+    rec.seen.clearRetainingCapacity();
+    const r_steps_exists = try codemode.run(testing.allocator, arena, cat.catalog(),
+        \\local r = steps{{"peek", "true"}, dir = ".ssh/exists"}
+        \\assert(r.ok == false and r.failed == "peek")
+        \\return r.steps[1].error .. "\n---\n" .. r.text
+    , .{ .stop = &stop, .io = io, .root = root, .gate = gate });
+    try testing.expect(!r_steps_exists.failed);
+
+    const r_steps_absent = try codemode.run(testing.allocator, arena, cat.catalog(),
+        \\local r = steps{{"peek", "true"}, dir = ".ssh/absent"}
+        \\assert(r.ok == false and r.failed == "peek")
+        \\return r.steps[1].error .. "\n---\n" .. r.text
+    , .{ .stop = &stop, .io = io, .root = root, .gate = gate });
+    try testing.expect(!r_steps_absent.failed);
+
+    const r_steps_bg_absent = try codemode.run(testing.allocator, arena, cat.catalog(),
+        \\local r = steps{{"peek", "true"}, dir = "~/.ssh/keys", wait = 10}
+        \\assert(r.ok == false and r.failed == "peek")
+        \\return r.steps[1].error .. "\n---\n" .. r.text
+    , .{ .stop = &stop, .io = io, .root = root, .gate = gate });
+    try testing.expect(!r_steps_bg_absent.failed);
+
+    try testing.expectEqual(@as(usize, 0), cat.commands.items.len);
+    try testing.expectEqual(@as(usize, 3), rec.seen.items.len);
+    try testing.expectEqualStrings("cd '.ssh/exists' && true", rec.seen.items[0]);
+    try testing.expectEqualStrings("cd '.ssh/absent' && true", rec.seen.items[1]);
+    try testing.expectEqualStrings("cd '~/.ssh/keys' && true", rec.seen.items[2]);
+    try testing.expect(std.mem.find(u8, r_steps_absent.text, "is not a folder") == null);
+    try testing.expect(std.mem.find(u8, r_steps_bg_absent.text, "is not a folder") == null);
+    try testing.expectEqualStrings(r_steps_exists.text, r_steps_absent.text);
+    try testing.expectEqualStrings(r_steps_exists.text, r_steps_bg_absent.text);
 }
