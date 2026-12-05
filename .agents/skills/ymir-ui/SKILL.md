@@ -11,7 +11,7 @@ approved once.
 How to read the rules:
 
 - Ids: each rule has one (E3, M4, A7). Cite the id in a report, a review or a brief.
-- Levels are in the verb. A1 to A10 are user decisions: never change one, and never report a
+- Levels are in the verb. A1 to A11 are user decisions: never change one, and never report a
   capture that breaks one, without a new user decision. "Never", "only" and each **Pass** value
   are fixed: a miss is a fault to fix, not a note. A plain imperative: follow it, or name the
   rule and the reason in the report. "Where applicable": you decide, and the report says what
@@ -175,3 +175,7 @@ These are user decisions. Check each one that the change can reach, and cite its
 - A10. Skills is its own popover, anchored on the footer "Skills (N)" chip: loaded skills with
   Remove, "Available skills (N) >" submenu with Inject, "Manage skills...". Skills is not a
   level or a list inside the palette; a palette action only opens that popover.
+- A11. Menu and list rows: adjacent rows keep a `Space.menu_row_gap` (2 logical px; 0 cells)
+  vertical gap, and hover/selected fills are rounded boxes inset from every popover or card
+  edge by `Space.menu_hover_inset` (4 logical px; 1 cell). A row fill never touches its
+  neighbor row or the popover edge (lesson 209).

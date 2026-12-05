@@ -840,7 +840,7 @@ pub fn worker_plan_popup(
             .width = .{ .fixed = pop.width },
             .height = .{ .fixed = pop.height },
             .padding = .md,
-            .gap = .xs,
+            .gap = .menu_row_gap,
             .fill = .surface,
             .border = .thin,
             .border_color = .border_focus,

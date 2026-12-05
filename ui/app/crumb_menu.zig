@@ -236,14 +236,17 @@ pub const Menu = struct {
         const anchor = ctx.box_of(menu.anchor) orelse return null;
         const scale = if (ctx.metrics.unit == .pixel) ctx.metrics.line / 20 else 1;
         const width = @min(ctx.metrics.size.width, sizes.crumb_max);
-        const padding: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        const padding = ctx.metrics.gap(.menu_hover_inset);
+        const row_gap = ctx.metrics.gap(.menu_row_gap);
         const has_parent = parent != null;
         const total_items: u32 = @as(u32, workers.count) + 1 + @as(u32, if (has_parent) 1 else 0);
         const est_rows: u32 = @min(
             ROWS_VISIBLE_MAX,
             total_items + @as(u32, if (workers.count == 0) 1 else 0),
         );
-        const est_h = @as(f32, @floatFromInt(est_rows)) * sizes.chip + 2 * padding;
+        const est_gaps: f32 = @floatFromInt(est_rows -| 1);
+        const est_h = @as(f32, @floatFromInt(est_rows)) * sizes.chip +
+            est_gaps * row_gap + 2 * padding;
         const placed = menu_place(anchor, width, est_h, ctx.metrics.size, scale);
         menu.card = try ymui.Overlay.new()
             .origin(.{ .x = placed.x, .y = placed.y })
@@ -252,7 +255,8 @@ pub const Menu = struct {
                 .tag = "crumb_choices",
                 .direction = .column,
                 .width = .{ .fixed = width },
-                .padding = .sm,
+                .padding = .menu_hover_inset,
+                .gap = .menu_row_gap,
                 .fill = .surface,
                 .border = .thin,
                 .radius = .round,
@@ -262,7 +266,7 @@ pub const Menu = struct {
         const count: u32 = @as(u32, workers.count) + 1;
         menu.cursor = @min(menu.cursor, total_items - 1);
         const available = @max(0, placed.height - 2 * padding);
-        const fit = @max(1, @floor(available / sizes.chip));
+        const fit = @max(1, @floor((available + row_gap) / (sizes.chip + row_gap)));
         const visible: u32 = @intFromFloat(@min(ROWS_VISIBLE_MAX, fit));
         const worker_cursor = @min(menu.cursor, count - 1);
         const first = worker_cursor -| (visible - 1);
@@ -347,14 +351,18 @@ pub const Menu = struct {
             ctx.metrics.size.width - 16 * scale,
             if (ctx.metrics.unit == .pixel) 360 * scale else 42,
         );
-        const padding: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        const padding = ctx.metrics.gap(.menu_hover_inset);
+        const row_gap = ctx.metrics.gap(.menu_row_gap);
         var open_n: usize = 0;
         for (entries) |entry| if (entry.open) {
             open_n += 1;
         };
         const heads: usize = @as(usize, if (open_n > 0) 1 else 0) +
             @as(usize, if (entries.len > open_n) 1 else 0);
-        const est_h = @as(f32, @floatFromInt(entries.len + 1 + heads)) * sizes.chip + 2 * padding;
+        const total_rows = entries.len + 1 + heads;
+        const est_gaps: f32 = @floatFromInt(total_rows -| 1);
+        const est_h = @as(f32, @floatFromInt(total_rows)) * sizes.chip +
+            est_gaps * row_gap + 2 * padding;
         const placed = menu_place(anchor, width, est_h, ctx.metrics.size, scale);
         menu.card = try ymui.Overlay.new()
             .origin(.{ .x = placed.x, .y = placed.y })
@@ -363,7 +371,8 @@ pub const Menu = struct {
                 .tag = "crumb_project_choices",
                 .direction = .column,
                 .width = .{ .fixed = width },
-                .padding = .sm,
+                .padding = .menu_hover_inset,
+                .gap = .menu_row_gap,
                 .fill = .surface,
                 .border = .thin,
                 .radius = .round,

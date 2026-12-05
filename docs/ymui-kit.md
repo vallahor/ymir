@@ -21,8 +21,13 @@ has one implementation and a bug has one place to fix. The element API under the
 - A component allocates nothing. The nodes and slots of the frame `Window` hold it.
 - A component draws with `ymui.elements` and theme tokens. It does not wrap an old widget. When
   it replaces an old widget or a copy drawn by hand, all callers move and the old code goes.
-- Pixels stay the same. `ui/app/testdata` and the goldens do not change. Check each converted
-  call site with the frame record of the old and the new code (s1 and s2, rest and hover).
+- Menu and list rows keep a vertical gap (`metrics.Space.menu_row_gap`: 2 logical px in pixels,
+  0 in cells) between adjacent rows. Hover and selected fills are rounded boxes (`.round`)
+  inset from every popover or card edge by `metrics.Space.menu_hover_inset` (4 logical px in
+  pixels, 1 cell in cells). A row fill never touches its neighbor row or the popover edge.
+- Pixels stay the same on pure refactors. `ui/app/testdata` and the goldens do not change without
+  a deliberate visual change. Check each converted call site with the frame record of the old
+  and the new code (s1 and s2, rest and hover).
 
 ## How to count uses
 
@@ -200,7 +205,8 @@ links = links.child(kit.TextLink.new(text).tag("show_more").on_click(more));
 ### Select
 
 A dropdown that picks one item of a list, or many with `multiple`; `.filter` makes it a
-combobox. A pick calls `on_change` with the index (`cx.event()` `.picked`).
+combobox. Its popover card pads `.menu_hover_inset` and parts rows by `.menu_row_gap` with
+rounded hover/selection fills. A pick calls `on_change` with the index (`cx.event()` `.picked`).
 
 - Chain: `Select.new(&selected, items)`, `.multiple`, `.filter`, `.show(ctx, src)`, or
   `.element()` with `.on_change`.
@@ -425,9 +431,9 @@ try kit.OverlayBar.draw(ctx, bar_id, "file_hbar", visible, shown, bar);
 The right-click edit menu of a text surface: a card that opens at the press point. When the
 card does not fit to the right or below, it ends at the point instead; when neither fits, it
 moves inside the window. The caller gives the rows (Cut, Copy, Paste, Select All and its own
-rows) and runs the picked row. The menu owns its place, its card and its dismissal: Escape, a
-press outside the card or a lost focus closes it. The prompt, the settings fields and the
-terminal use it.
+rows) and runs the picked row. The menu owns its place, its card (`.menu_hover_inset` padding, `.menu_row_gap` between rows)
+and its dismissal: Escape, a press outside the card or a lost focus closes it. The prompt, the
+settings fields and the terminal use it.
 
 - Begin/end: `menu.open_at(point)` on the right press, `menu.take_input(ctx)` while open,
   `menu.draw(ctx, src, tag, rows)` returns the index of the picked row.
@@ -441,7 +447,9 @@ const index = try menu.draw(ctx, @src(), tag, menu_rows(prompt, enabled, &rows))
 ### OptionRow
 
 One answer choice of a question card: the key hint, the label and the description. A picked or
-keyed row fills in `.selection`, a row under the pointer in `.hover`. The row is a div:
+keyed row fills in `.selection` and a row under the pointer fills in `.hover`, both as rounded
+boxes (`.round`) inside a container padded by `.menu_hover_inset` with `.menu_row_gap`. The row
+is a div:
 `Tree.begin` keeps it open for the caller's chips and badges.
 
 - Chain: `OptionRow.new(OptionRow.Look)`.
@@ -456,8 +464,10 @@ var row = try tree.begin(ctx, ymui.components.OptionRow.new(.{
 ### ChoiceRow
 
 One choice of an anchored menu: a full-width row of a fixed height, its content centered on one
-line and clipped at the right. The row under the pointer fills in `.hover`, the keyboard's row
-in `.selection`; the pointer wins. The crumb menus use it for workers, projects and New session.
+line and clipped at the right. The row under the pointer fills in `.hover` and the keyboard's
+row fills in `.selection` as rounded boxes (`.round`); the pointer wins. Place rows in a card
+padded by `.menu_hover_inset` with `.menu_row_gap`. The crumb menus use it for workers,
+projects and New session.
 
 - Chain: `ChoiceRow.new(ChoiceRow.Look)`, then `.with_id`, `.tag` and the children.
 
