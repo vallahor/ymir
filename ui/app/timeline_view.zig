@@ -579,9 +579,14 @@ pub const View = struct {
     /// The last frame showed the first line.
     at_top: bool = false,
     /// The list came to its first line and the timeline has older items: the app reads the
-    /// page before its first row and clears it. Set once per arrival, so a failed read does
-    /// not repeat each frame.
+    /// page before its first row and clears it.
     older_wanted: bool = false,
+    /// Relative backoff queued by `note_older_failed` until the next draw arms the timer.
+    older_retry_delay_ms: u64 = 0,
+    /// Frame clock (`ctx.now_ms`) when the next automatic `session/items` retry fires.
+    older_retry_at_ms: ?u64 = null,
+    /// Consecutive automatic retries scheduled while staying at the top.
+    older_retries: u8 = 0,
     follow_requested: bool = false,
     run_bytes: [RUN_BYTES_MAX]u8 = undefined,
     run_len: u32 = 0,
@@ -1131,6 +1136,7 @@ pub const View = struct {
         view.away = false;
         view.at_top = false;
         view.older_wanted = false;
+        view.clear_older_retry();
         view.rows_seen = 0;
         view.copy_pending = false;
         view.copied_fence = null;
@@ -1192,6 +1198,34 @@ pub const View = struct {
         view.forget();
         view.last_list = list;
         view.prepended += added;
+    }
+
+    /// First delay before retrying a failed `session/items` read, in milliseconds.
+    pub const OLDER_RETRY_BASE_MS: u64 = 1000;
+    /// Longest delay between `session/items` retries, in milliseconds.
+    pub const OLDER_RETRY_MAX_MS: u64 = 16_000;
+    /// Maximum consecutive automatic retries before waiting for a new arrival at the top.
+    pub const OLDER_RETRY_LIMIT: u8 = 5;
+
+    /// Records a failed `session/items` call and schedules a bounded exponential retry
+    /// up to `OLDER_RETRY_LIMIT` while the list stays at its first line.
+    pub fn note_older_failed(view: *View) void {
+        if (view.older_retries >= OLDER_RETRY_LIMIT) {
+            view.older_retry_delay_ms = 0;
+            view.older_retry_at_ms = null;
+            return;
+        }
+        const shift: u6 = @intCast(@min(view.older_retries, 4));
+        view.older_retry_delay_ms = @min(OLDER_RETRY_MAX_MS, OLDER_RETRY_BASE_MS << shift);
+        view.older_retry_at_ms = null;
+        view.older_retries += 1;
+    }
+
+    /// Cancels any pending `session/items` retry and resets its backoff counter.
+    pub fn clear_older_retry(view: *View) void {
+        view.older_retry_delay_ms = 0;
+        view.older_retry_at_ms = null;
+        view.older_retries = 0;
     }
 
     /// Drops the cached lines: each row lays out again.
@@ -4027,15 +4061,16 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         else
             width * (1 - BUBBLE_FRACTION) + bubble_padding(ctx),
     };
+    const prepend_list = if (view.prepended > 0) view.last_list else .none;
     try view.build(gpa, timeline, layout);
     if (view.prepended > 0) {
         // The rows put before the first row push the line at the top down by their lines:
         // the list offset moves by as many, so the same row stays at the top.
-        if (view.prepended < view.line_starts.items.len and view.last_list != .none) {
+        if (view.prepended < view.line_starts.items.len and prepend_list != .none) {
             const lines = view.line_starts.items[view.prepended];
-            var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, view.last_list);
+            var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, prepend_list);
             bookmark.state.offset +|= lines;
-            try bookmark.restore(ctx, view.last_list);
+            try bookmark.restore(ctx, prepend_list);
 
             view.last_first +|= lines;
         }
@@ -4651,7 +4686,27 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     // The first line came into view: the page before the first row comes in a later frame.
     const at_top = window.first == 0;
-    if (at_top and !view.at_top and timeline.history_cursor() != null) view.older_wanted = true;
+    if (at_top and timeline.history_cursor() != null) {
+        if (!view.at_top) {
+            view.clear_older_retry();
+            view.older_wanted = true;
+        } else if (view.older_retry_delay_ms > 0) {
+            const target_ms = view.older_retry_at_ms orelse blk: {
+                const due = ctx.now_ms +| view.older_retry_delay_ms;
+                view.older_retry_at_ms = due;
+                break :blk due;
+            };
+            if (ctx.now_ms >= target_ms) {
+                view.older_retry_delay_ms = 0;
+                view.older_retry_at_ms = null;
+                view.older_wanted = true;
+            } else {
+                ctx.wake_at(target_ms, @src());
+            }
+        }
+    } else {
+        view.clear_older_retry();
+    }
     view.at_top = at_top;
     view.last_list = window.id;
     if (!cells and !view.ctx_menu.open and view.selection.is_citable(sources)) {

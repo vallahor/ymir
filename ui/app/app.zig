@@ -3710,9 +3710,11 @@ pub const App = struct {
                     .live = worker_live(app.workers.states[app.workers.index_at(tab)]),
                 },
             );
-            if (ready and app.worker_view.older_wanted and app.intent == .none) {
-                app.worker_view.older_wanted = false;
-                app.intent = .{ .older_items = .worker };
+            if (ready and app.worker_view.older_wanted) {
+                if (app.intent == .none) {
+                    app.worker_view.older_wanted = false;
+                    app.intent = .{ .older_items = .worker };
+                } else ctx.wake_at(ctx.now_ms +| 100, @src());
             }
         }
         if (pixels or app.worker_bar_bottom) {
@@ -5116,9 +5118,11 @@ pub const App = struct {
                 .images = &app.images,
                 .images_folded = app.client_settings.images_folded,
             });
-            if (app.view.older_wanted and app.intent == .none) {
-                app.view.older_wanted = false;
-                app.intent = .{ .older_items = .session };
+            if (app.view.older_wanted) {
+                if (app.intent == .none) {
+                    app.view.older_wanted = false;
+                    app.intent = .{ .older_items = .session };
+                } else ctx.wake_at(ctx.now_ms +| 100, @src());
             }
             if (app.view.take_user_fold_clicked() and app.focus == .timeline) app.focus = .composer;
             if (app.view.take_source()) |target| app.open_source(ctx, target);

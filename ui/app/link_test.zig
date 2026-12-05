@@ -2657,3 +2657,126 @@ test "worker timeline: the tab opens with the auto tail and loads older items at
     try testing.expect(std.mem.find(u8, req5, "\"method\":\"session/subscribe\"") != null);
     try testing.expect(std.mem.find(u8, req5, "\"snapshot\":\"full\"") != null);
 }
+
+test "link: failed older-page fetch retries on a timer with bounded backoff and a cap" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{
+        .name = "older-retry",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    client.served.insert(.@"session/items");
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    // 1 initial attempt + 5 timed retries fail; then one scroll-away + return succeeds.
+    var replies: std.Io.Writer.Allocating = .init(scratch);
+    for (1..7) |id| {
+        try replies.writer.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32603," ++
+                "\"message\":\"temporary failure\"}}}}\n",
+            .{id},
+        );
+    }
+    try replies.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"items\":[");
+    try worker_questions(&replies.writer, 60, 100);
+    try replies.writer.writeAll(
+        "],\"next\":\"60\"}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"error\":{\"code\":-32603," ++
+            "\"message\":\"temporary failure\"}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"items\":[",
+    );
+    try worker_questions(&replies.writer, 20, 60);
+    try replies.writer.writeAll("],\"next\":\"20\"}}\n");
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(replies.written());
+
+    var snap_json: std.Io.Writer.Allocating = .init(scratch);
+    try snap_json.writer.writeAll(
+        "{\"snapshot_seq\":140,\"session\":{\"id\":\"s_r\",\"status\":\"idle\"," ++
+            "\"last_seq\":140},\"items\":[",
+    );
+    try worker_questions(&snap_json.writer, 100, 140);
+    try snap_json.writer.writeAll("],\"history_cursor\":\"100\"}");
+    const snap = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Snapshot,
+        scratch,
+        snap_json.written(),
+        .{ .ignore_unknown_fields = true },
+    );
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.reserve_session("s_r");
+    try app.load_current(scratch, "s_r", &snap, .existing);
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(100, 24));
+    defer t.deinit();
+    t.frame_ms = 0;
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(app_file.Intent.none, app.intent);
+
+    // Arrival at top triggers the initial fetch, which fails.
+    const pos = try Testing.center_of(ctx, "timeline");
+    try t.push(.{ .wheel = .{ .position = pos, .delta = .{ .x = 0, .y = -1000 } } });
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(app_file.Intent{ .older_items = .session }, app.intent);
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqual(40, app.timeline.row_count());
+
+    // Bounded exponential backoff: 1s, 2s, 4s, 8s, 16s without scrolling away.
+    const delays = [_]u64{ 1000, 2000, 4000, 8000, 16_000 };
+    for (delays) |delay| {
+        _ = try t.settle(ctx, &app);
+        try testing.expectEqual(app_file.Intent.none, app.intent);
+        t.clock_ms += delay - 1;
+        _ = try t.settle(ctx, &app);
+        try testing.expectEqual(app_file.Intent.none, app.intent);
+        t.clock_ms += 1;
+        _ = try t.settle(ctx, &app);
+        try testing.expectEqual(app_file.Intent{ .older_items = .session }, app.intent);
+        try link.perform(&app, &client, scratch, .{ .id = "project" });
+    }
+
+    // Retry cap reached: staying at the top no longer schedules retries.
+    _ = try t.settle(ctx, &app);
+    t.clock_ms += 60_000;
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(app_file.Intent.none, app.intent);
+
+    // Scrolling away and returning to the top starts a fresh fetch that succeeds.
+    try t.push(.{ .wheel = .{ .position = pos, .delta = .{ .x = 0, .y = 10 } } });
+    _ = try t.settle(ctx, &app);
+    try t.push(.{ .wheel = .{ .position = pos, .delta = .{ .x = 0, .y = -1000 } } });
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(app_file.Intent{ .older_items = .session }, app.intent);
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqual(80, app.timeline.row_count());
+    try testing.expectEqualStrings("60", app.timeline.history_cursor().?);
+
+    // A timed retry that succeeds prepends the page without scrolling away.
+    _ = try t.settle(ctx, &app);
+    try t.push(.{ .wheel = .{ .position = pos, .delta = .{ .x = 0, .y = -1000 } } });
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(app_file.Intent{ .older_items = .session }, app.intent);
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqual(80, app.timeline.row_count());
+    _ = try t.settle(ctx, &app);
+    t.clock_ms += 1000;
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(app_file.Intent{ .older_items = .session }, app.intent);
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqual(120, app.timeline.row_count());
+    try testing.expectEqualStrings("20", app.timeline.history_cursor().?);
+}
