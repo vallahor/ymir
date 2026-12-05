@@ -610,6 +610,25 @@ pub fn build(b: *std.Build) void {
     } else {
         lane.dependOn(&b.addFail("test_impact needs -Dbase=BASE (e.g. main)").step);
     }
+    // `zig build diff_lint -Dbase=BASE`: the handoff faults that a token scan finds on the Zig
+    // lines a lane added (tools/diff_lint.zig). `zig build verify_table [-Dbase=BASE]`: the
+    // check, test steps and filters by area, read from the tree (tools/verify_table.zig).
+    const diff_lint = b.step("diff_lint", "Lint the Zig lines added in BASE...HEAD (-Dbase=BASE)");
+    const verify_table = b.addRunArtifact(tool_exe(b, "verify_table"));
+    verify_table.setCwd(b.path("."));
+    verify_table.has_side_effects = true;
+    if (base) |ref| {
+        const run = b.addRunArtifact(tool_exe(b, "diff_lint"));
+        run.addArg(ref);
+        run.setCwd(b.path("."));
+        run.has_side_effects = true;
+        diff_lint.dependOn(&run.step);
+        verify_table.addArg(ref);
+    } else {
+        diff_lint.dependOn(&b.addFail("diff_lint needs -Dbase=BASE (e.g. main)").step);
+    }
+    b.step("verify_table", "Print the check, test steps and filters by area (-Dbase: changed areas)")
+        .dependOn(&verify_table.step);
     b.step("test_times", "Time each test of the test step alone, the slowest first")
         .dependOn(&test_times.step);
     // Cross-compile check for Windows (server, GUI and their tests). Kept separate from `check`
@@ -1803,6 +1822,8 @@ const TOOL_ROOTS = [_][]const u8{
     "net_ab_bench",
     "backend_conformance",
     "lucide_glyphs",
+    "diff_lint",
+    "verify_table",
 };
 
 /// The tools that start a host: they check their private root with shared/safe_root.zig.

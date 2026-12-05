@@ -19,7 +19,7 @@ pub fn from_diff(paths: []const u8) error{ EmptyDiff, BadDiff, DiffTooLarge }!Ro
     return roots;
 }
 
-fn path_roots(path: []const u8) Roots {
+pub fn path_roots(path: []const u8) Roots {
     const exact = std.StaticStringMap(Roots).initComptime(.{
         .{ "docs/configuration.md", Roots.initMany(&.{ .server, .tools }) },
         .{ "server/tests/gui_state.zig", Roots.initOne(.gui) },
