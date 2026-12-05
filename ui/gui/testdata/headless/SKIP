@@ -75,7 +75,6 @@ qa_agent_exit: timeline: the Working-for status: does not draw "Working for" (li
 qa_commands: the Working-for status: does not draw "Working for" (line 6)
 queue_images_sessions: in the /btw tab (opened from the launcher) the Main session's queued row stays on screen: "main row" is still drawn after 3000 ms (line 24)
 queue_keep: needs host state: queue
-rail: timeline: the message rail: the run times out after 180 s
 sandbox_switch: "/ymir-sandbox off" goes to the agent as a plain prompt with no ymir:sandbox id, and the app shows no status: does not draw "OS sandbox off for this session" (line 10)
 script_error: does not draw "=text" (line 12)
 select_bubble: the clipboard is "" (line 23)
