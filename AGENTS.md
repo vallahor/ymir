@@ -18,7 +18,6 @@
 - Ask the catalog owner to link a new skill and restart the server if load by name fails.
 - For app drawing, read `a0301b53d` by object ID in the Odin checkout `/Users/vallahor/projects/odin/ymir`.
 - Kit states: `longbridge/gpui-kit@59d2accb`; `.ymir/local/runs/yw_88e22042139d1b59/kit-spec.md`.
-- Keep `docs/parity/visual` unchanged.
 - Names: `snake_case` for functions and variables, `PascalCase` for types, `SCREAMING_SNAKE_CASE` for constants;
   compound words take `_` (`host_conn`, `turn_loop`).
 - Write what the code does and why, in its own terms. Do not call code a port, a translation or a copy of another
