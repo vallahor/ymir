@@ -92,6 +92,13 @@ pub const Body = struct {
     count: u16 = 0,
     selection: ?sel.Selection = null,
     selection_card: ?ymui.metrics.Rect = null,
+    drag_mode: ymui.selection.DragMode = .char,
+    press_pos: ymui.event.Point = .{ .x = 0, .y = 0 },
+    drag_moved: bool = false,
+    unit_anchor_row: u32 = 0,
+    unit_anchor_lo: u32 = 0,
+    unit_anchor_hi: u32 = 0,
+    click_tracker: ymui.selection.ClickTracker = .{},
     hovered_row: ?u32 = null,
     hovered_plus: bool = false,
     comment_bytes: [COMMENT_BYTES_MAX]u8 = undefined,
@@ -148,6 +155,96 @@ pub const Body = struct {
         );
     }
 
+    const MatchedHit = struct {
+        hit: Hit,
+        source: []const u8,
+        pos: sel.Position,
+        on_gutter: bool,
+    };
+
+    fn match_hit(
+        body: *const Body,
+        target: ymui.context.Target,
+        src: InputSource,
+        g: Geometry,
+        position: ymui.event.Point,
+    ) ?MatchedHit {
+        if (body.count == 0) return null;
+        const lx = position.x - target.box.x;
+        const ly = position.y - target.box.y;
+        const pane_clip: ymui.metrics.Rect = .{
+            .x = 0,
+            .y = 0,
+            .width = @max(1, target.box.width),
+            .height = @max(1, target.box.height),
+        };
+        var matcher = ymui.selection.HitMatcher.init(.{ .x = lx, .y = ly });
+        for (body.hits[0..body.count], 0..) |hit, i| {
+            const code_w = @max(1, target.box.width - hit.text_x);
+            const op: ymui.metrics.Rect = .{
+                .x = hit.text_x - hit.skip_x,
+                .y = hit.y,
+                .width = code_w + hit.skip_x,
+                .height = g.pitch,
+            };
+            const clip: ymui.metrics.Rect = .{
+                .x = hit.text_x,
+                .y = pane_clip.y,
+                .width = code_w,
+                .height = pane_clip.height,
+            };
+            matcher.consider(@intCast(i), op, clip);
+        }
+        const found = matcher.finish() orelse return null;
+        const hit = body.hits[found.index];
+        const source = src.row_bytes(hit.row);
+        const above_first = matcher.is_above_first();
+        const below_last = matcher.is_below_last();
+        const byte: u32 = if (above_first)
+            0
+        else if (below_last)
+            @intCast(source.len)
+        else blk: {
+            const col: u32 = @intFromFloat(@round(@max(0, found.local_x) / g.advance));
+            break :blk sel.byte_at(source, col);
+        };
+        const in_band = ly >= hit.y and ly < hit.y + g.pitch;
+        const on_gutter = in_band and lx < hit.text_x;
+        return .{
+            .hit = hit,
+            .source = source,
+            .pos = .{ .row = hit.row, .byte = byte },
+            .on_gutter = on_gutter,
+        };
+    }
+
+    fn extend_selection(body: *Body, s: *sel.Selection, matched: MatchedHit) void {
+        if (s.file != matched.hit.file) return;
+        if (s.lines or body.drag_mode == .char) {
+            s.end = matched.pos;
+            return;
+        }
+        const bounds: [2]u32 = if (body.drag_mode == .word)
+            sel.word(matched.source, matched.pos.byte)
+        else
+            .{ 0, @intCast(matched.source.len) };
+        const hit_lo: sel.Position = .{ .row = matched.hit.row, .byte = bounds[0] };
+        const hit_hi: sel.Position = .{ .row = matched.hit.row, .byte = bounds[1] };
+        const unit_lo: sel.Position = .{ .row = body.unit_anchor_row, .byte = body.unit_anchor_lo };
+        const unit_hi: sel.Position = .{ .row = body.unit_anchor_row, .byte = body.unit_anchor_hi };
+        const before_unit = hit_lo.row < unit_lo.row or
+            (hit_lo.row == unit_lo.row and hit_lo.byte < unit_lo.byte);
+        if (before_unit) {
+            s.anchor = unit_hi;
+            s.end = hit_lo;
+        } else {
+            s.anchor = unit_lo;
+            const after = hit_hi.row > unit_hi.row or
+                (hit_hi.row == unit_hi.row and hit_hi.byte > unit_hi.byte);
+            s.end = if (after) hit_hi else unit_hi;
+        }
+    }
+
     fn input_source(body: *Body, ctx: *Context, id: ymui.Id, src: InputSource, g: Geometry) void {
         const target = ctx.target_of(id) orelse return;
         if (body.comment_open) return;
@@ -182,6 +279,7 @@ pub const Body = struct {
                 else => continue,
             };
             const is_press = event.data == .mouse and event.data.mouse.action == .press;
+            const is_release = event.data == .mouse and event.data.mouse.action == .release;
             if (is_press) {
                 if (body.selection_card) |card| {
                     const lx = position.x - target.box.x;
@@ -189,74 +287,104 @@ pub const Body = struct {
                     if (card.contains(.{ .x = lx, .y = ly })) continue;
                 }
             }
-            const dragging = if (body.selection) |s| s.dragging else false;
-            var y = position.y - target.box.y;
-            if (dragging and event.data == .motion and body.count > 0) {
-                // Dragging past the pane edge clamps to the edge row and scrolls the list
-                // (reference: src/gui/app_files.odin:692, 770-775).
-                if (position.y < target.box.y and body.first > 0) {
-                    body.first -= 1;
-                    ctx.refresh(@src());
-                } else if (position.y >= target.box.y + target.box.height) {
-                    body.first += 1;
-                    ctx.refresh(@src());
-                }
-                const first_y = body.hits[0].y;
-                const last_y = body.hits[body.count - 1].y + g.pitch - 0.5;
-                y = std.math.clamp(y, first_y, @max(first_y, last_y));
-            }
-            for (body.hits[0..body.count]) |hit| {
-                if (y < hit.y or y >= hit.y + g.pitch) continue;
-                const x = position.x - target.box.x - hit.text_x;
-                const col: u32 = @intFromFloat(@round((@max(0, x) + hit.skip_x) / g.advance));
-                const source = src.row_bytes(hit.row);
-                const pos: sel.Position = .{ .row = hit.row, .byte = sel.byte_at(source, col) };
-                if (is_press) {
-                    const mouse = event.data.mouse;
-                    if (src == .file and x >= 0) src.file.active.* = hit.row;
-                    if (mouse.mods.shift and body.selection != null and
-                        body.selection.?.file == hit.file and body.selection.?.lines == (x < 0))
-                    {
-                        body.selection.?.end = pos;
-                    } else if (body.selection) |s| {
-                        const same_line = s.anchor.row == hit.row and s.end.row == hit.row;
-                        if (x < 0 and s.lines and same_line) {
-                            body.clear_selection();
-                        } else {
-                            body.selection = new_selection(hit.file, pos, x, mouse.clicks);
-                        }
+            if (is_press) {
+                const matched = body.match_hit(target, src, g, position) orelse continue;
+                const mouse = event.data.mouse;
+                const clicks = body.click_tracker.resolve(mouse.clicks, ctx.now_ms, position);
+                const lines_pick = matched.on_gutter;
+                if (src == .file and !lines_pick) src.file.active.* = matched.hit.row;
+                if (mouse.mods.shift and body.selection != null and
+                    body.selection.?.file == matched.hit.file and
+                    body.selection.?.lines == lines_pick)
+                {
+                    body.selection.?.end = matched.pos;
+                    body.drag_mode = .char;
+                    body.drag_moved = true;
+                } else if (body.selection) |s| {
+                    const same_line = s.anchor.row == matched.hit.row and
+                        s.end.row == matched.hit.row;
+                    if (lines_pick and s.lines and same_line) {
+                        body.clear_selection();
                     } else {
-                        body.selection = new_selection(hit.file, pos, x, mouse.clicks);
+                        body.selection = new_selection(matched.hit.file, matched.pos, lines_pick);
                     }
-                    if (body.selection) |*s| {
-                        if (mouse.clicks == 2 and x >= 0) {
-                            const bounds = sel.word(source, pos.byte);
-                            s.anchor.byte = bounds[0];
-                            s.end.byte = bounds[1];
-                        }
+                } else {
+                    body.selection = new_selection(matched.hit.file, matched.pos, lines_pick);
+                }
+                if (body.selection) |*s| {
+                    body.press_pos = position;
+                    if (clicks == 2 and !lines_pick) {
+                        const bounds = sel.word(matched.source, matched.pos.byte);
+                        body.drag_mode = .word;
+                        body.drag_moved = true;
+                        body.unit_anchor_row = matched.hit.row;
+                        body.unit_anchor_lo = bounds[0];
+                        body.unit_anchor_hi = bounds[1];
+                        s.anchor.byte = bounds[0];
+                        s.end.byte = bounds[1];
+                    } else if (clicks >= 3 and !lines_pick) {
                         // A triple click on code selects the line's text, not a line pick
                         // (src/gui/app_diff_text.odin:145-149).
-                        if (mouse.clicks >= 3 and x >= 0) {
-                            s.anchor.byte = 0;
-                            s.end.byte = @intCast(source.len);
+                        body.drag_mode = .para;
+                        body.drag_moved = true;
+                        body.unit_anchor_row = matched.hit.row;
+                        body.unit_anchor_lo = 0;
+                        body.unit_anchor_hi = @intCast(matched.source.len);
+                        s.anchor.byte = 0;
+                        s.end.byte = @intCast(matched.source.len);
+                    } else {
+                        body.drag_mode = .char;
+                        body.drag_moved = lines_pick;
+                    }
+                    ctx.capture_set(id);
+                }
+                ctx.handle(event, @src());
+                ctx.refresh(@src());
+                continue;
+            }
+            if (body.selection) |*s| {
+                if (s.dragging) {
+                    if (body.drag_mode == .char and !body.drag_moved) {
+                        if (ymui.selection.past_drag_threshold(body.press_pos, position)) {
+                            body.drag_moved = true;
                         }
-                        ctx.capture_set(id);
+                    }
+                    if (body.drag_moved) {
+                        if (body.match_hit(target, src, g, position)) |matched| {
+                            body.extend_selection(s, matched);
+                        }
                     }
                     ctx.handle(event, @src());
                     ctx.refresh(@src());
-                    break;
-                } else if (body.selection) |*s| {
-                    if (!s.dragging or s.file != hit.file) break;
-                    s.end = pos;
-                } else break;
-                ctx.handle(event, @src());
-                ctx.refresh(@src());
-                break;
+                }
             }
-            if (event.data == .mouse and event.data.mouse.action == .release) {
+            if (is_release) {
                 if (body.selection) |*s| s.dragging = false;
                 ctx.capture_release(id);
                 ctx.refresh(@src());
+            }
+        }
+        // Continuous auto-scroll when dragging past top or bottom edge, even while holding still.
+        if (body.selection) |*s| {
+            if (s.dragging and body.drag_moved and ctx.capture == id and body.count > 0) {
+                const edge = ymui.selection.edge_delta(
+                    ctx.pointer.y,
+                    target.box.y,
+                    target.box.y + target.box.height,
+                );
+                if (edge < 0 and body.first > 0) {
+                    body.first -= 1;
+                    if (body.match_hit(target, src, g, ctx.pointer)) |matched| {
+                        body.extend_selection(s, matched);
+                    }
+                    ctx.refresh(@src());
+                } else if (edge > 0) {
+                    body.first += 1;
+                    if (body.match_hit(target, src, g, ctx.pointer)) |matched| {
+                        body.extend_selection(s, matched);
+                    }
+                    ctx.refresh(@src());
+                }
             }
         }
     }
@@ -943,13 +1071,13 @@ fn marked_code_at(
     try code(ctx, line[at..], base_offset + at, spans, .none);
 }
 
-fn new_selection(file: u32, point: sel.Position, x: f32, clicks: u8) sel.Selection {
+fn new_selection(file: u32, point: sel.Position, lines_pick: bool) sel.Selection {
     return .{
         .file = file,
         .anchor = point,
         .end = point,
-        .lines = x < 0,
-        .dragging = clicks == 1,
+        .lines = lines_pick,
+        .dragging = true,
     };
 }
 
@@ -1062,4 +1190,84 @@ test "diff body: Targino selection uses Visual bg #2d1524; other themes keep the
         }
         try testing.expect(found_tn_sel);
     }
+}
+
+test "selection: diff press below last line, small move click, and double-click word drag" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const diff_text =
+        "diff --git a/init.lua b/init.lua\n" ++
+        "--- a/init.lua\n" ++
+        "+++ a/init.lua\n" ++
+        "@@ -1,2 +1,2 @@\n" ++
+        " alpha beta gamma\n" ++
+        " delta epsilon\n";
+    const files = [_]patch.FileInput{.{ .path = "init.lua", .patch = diff_text, .spans = &.{} }};
+    var store: patch.Store = .{};
+    defer store.deinit(gpa);
+    try store.load(gpa, &files);
+
+    const Screen = struct {
+        body: *Body,
+        store: *const patch.Store,
+        g: Geometry = undefined,
+        pub fn run(self: *@This(), c: *Context) Error!void {
+            const g = Geometry.of(c, @import("spacing.zig").CODE_FONT_DEFAULT);
+            self.g = g;
+            const list_id = try c.make_id(@src(), .none);
+            const open = elements.open(c);
+            const tree = try open.begin_and_close(c, div().with_id(list_id).flex_col().size_full());
+            self.body.input(c, list_id, self.store, g);
+            self.body.count = 0;
+            try self.body.draw_line(self.store, c, g, 0, 0, 0, .{}, 0);
+            try self.body.draw_line(self.store, c, g, 0, 1, g.pitch, .{}, 0);
+            tree.end(c);
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 200 }, 1));
+    defer t.deinit();
+    var body: Body = .{};
+    var screen: Screen = .{ .body = &body, .store = &store };
+    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    const g = screen.g;
+    const text_x = body.hits[0].text_x;
+
+    // 1) Press below the last line maps to the end of the last line.
+    const below: ymui.event.Point = .{ .x = text_x + 4, .y = g.pitch * 4 };
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = below } });
+    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    try testing.expect(body.selection != null);
+    try testing.expectEqual(@as(u32, 1), body.selection.?.anchor.row);
+    try testing.expectEqual(@as(u32, "delta epsilon".len), body.selection.?.anchor.byte);
+    try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = below } });
+    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+
+    // 2) Small pointer move under 3 logical px stays a click (empty selection).
+    const mid = text_x + g.advance * 2.5;
+    const press: ymui.event.Point = .{ .x = mid - 0.8, .y = g.pitch * 0.5 };
+    const nudge: ymui.event.Point = .{ .x = mid + 1.2, .y = g.pitch * 0.5 };
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = press } });
+    try t.push(.{ .motion = .{ .position = nudge, .button = .left } });
+    try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = nudge } });
+    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    try testing.expect(body.selection == null or body.selection.?.is_empty());
+
+    // 3) Double-click press + drag extends by whole words ("alpha beta").
+    const on_alpha: ymui.event.Point = .{ .x = text_x + g.advance * 2, .y = g.pitch * 0.5 };
+    const on_beta: ymui.event.Point = .{ .x = text_x + g.advance * 8, .y = g.pitch * 0.5 };
+    try t.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = on_alpha,
+        .clicks = 2,
+    } });
+    try t.push(.{ .motion = .{ .position = on_beta, .button = .left } });
+    try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = on_beta } });
+    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    const s = body.selection orelse return error.MissingDiffSelection;
+    try testing.expectEqual(@as(u32, 0), s.anchor.byte);
+    try testing.expectEqual(@as(u32, "alpha beta".len), s.end.byte);
 }
