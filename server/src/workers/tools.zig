@@ -1388,6 +1388,14 @@ fn start_with_options(
         if (try coordinator.skill_names_problem(arena, extra.skills)) |why|
             return coordinator.refuse(arena, "worker start: {s}", .{why});
     };
+    const explicit_model = std.mem.trim(u8, args.model, " \t\r\n");
+    if (explicit_model.len > 0 and !requests.valid_model(explicit_model)) {
+        return coordinator.refuse(
+            arena,
+            "worker start: model: {s} is not provider/id",
+            .{try link.quote_alloc(arena, args.model)},
+        );
+    }
     const check_base = args.worktree orelse (args.of.len == 0);
     const base = if (check_base) try coordinator.worktree_base(arena) else null;
     var buffer: [19]u8 = undefined;
@@ -1403,7 +1411,7 @@ fn start_with_options(
         .task = args.task,
         .lessons = args.lessons,
         .scout_seed = scout.text,
-        .model = try coordinator.control.start_model(arena, args.model),
+        .model = try coordinator.control.start_model(arena, explicit_model),
         .thinking = @import("run.zig").Thinking.from(thinking),
         .thinking_from = if (explicit != null) .worker_start else if (thinking != null)
             .workers

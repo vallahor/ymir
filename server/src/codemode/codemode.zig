@@ -2182,6 +2182,8 @@ fn effects_load(
 }
 
 const WholeRead = enum { bytes, text };
+/// A whole-file read takes at most 9 pages at 1 MiB/page for 8 MiB; cap loops tightly.
+const WHOLE_READ_PAGES_MAX: u32 = 64;
 
 /// Each page is a counted read; append its contents without trimming them.
 fn read_whole(
@@ -2193,7 +2195,8 @@ fn read_whole(
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
     var data: std.ArrayList(u8) = .empty;
     // A page either ends the loop or advances toward the whole-read byte limit.
-    while (true) {
+    var pages: u32 = 0;
+    while (pages < WHOLE_READ_PAGES_MAX) : (pages += 1) {
         const args = try std.json.Stringify.valueAlloc(ev.arena, .{
             .byte = data.items.len,
             .bytes = if (form == .bytes) @as(?bool, true) else null,
@@ -2220,7 +2223,12 @@ fn read_whole(
         if (chunk.len == 0) break;
         try data.appendSlice(arena, chunk);
         if (data.items.len >= size) break;
-    }
+    } else return .{
+        .fail = try arena.print(
+            "{s}: whole read exceeded {d} pages",
+            .{ path, WHOLE_READ_PAGES_MAX },
+        ),
+    };
     return .{ .data = data.items };
 }
 
@@ -3923,8 +3931,11 @@ const Link = struct {
     fn read_replacement(context: *anyopaque, arena: Allocator, path: []const u8) LuaFailure!file_helpers.Read {
         const link: *Link = @ptrCast(@alignCast(context));
         var data: std.ArrayList(u8) = .empty;
-        // The declared file size bounds the loop; every non-final page must add bytes.
-        while (data.items.len <= file_helpers.READ_WHOLE_MAX) {
+        // The declared file size and page cap bound the loop; each non-final page adds bytes.
+        var pages: u32 = 0;
+        while (data.items.len <= file_helpers.READ_WHOLE_MAX and
+            pages < WHOLE_READ_PAGES_MAX) : (pages += 1)
+        {
             const args = try std.json.Stringify.valueAlloc(arena, .{
                 .byte = data.items.len,
                 .path = path,

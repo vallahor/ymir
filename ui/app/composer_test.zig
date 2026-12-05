@@ -2754,6 +2754,64 @@ test "composer chips: uncached symbol chip click queues find_symbol_nav over wir
     try testing.expectEqualStrings("next", nav.symbol());
 }
 
+test "composer chips: soft_end chip scan over 64 KiB draft is linear" {
+    const composer_file = @import("composer.zig");
+    const mention_file = @import("mention.zig");
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer screen.deinit();
+
+    // Case 1: 64 KiB plain draft with caret at 0 wraps visible rows via soft_end.
+    const full: [composer_file.TEXT_BYTES_MAX]u8 = @splat('x');
+    screen.app.composer.set_text(&full);
+    screen.app.composer.caret_to = 0;
+    mention_file.reset_inline_scan_stats();
+    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const plain_head = mention_file.inline_scan_stats();
+    if (plain_head.bytes_scanned > 4 * full.len) {
+        std.debug.print(
+            "inline chip scan exceeded linear bound: calls={d} bytes={d} max={d}\n",
+            .{ plain_head.calls, plain_head.bytes_scanned, 4 * full.len },
+        );
+    }
+    try testing.expect(plain_head.bytes_scanned <= 4 * full.len);
+
+    // Case 2: Steady-state redraw of the same 64 KiB draft rescans 0 bytes.
+    mention_file.reset_inline_scan_stats();
+    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const steady = mention_file.inline_scan_stats();
+    try testing.expectEqual(@as(u64, 0), steady.bytes_scanned);
+
+    // Case 3: Caret at end of the 64 KiB draft walks all soft_end rows to byte 65536.
+    screen.app.composer.caret_to = full.len;
+    mention_file.reset_inline_scan_stats();
+    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const plain_tail = mention_file.inline_scan_stats();
+    try testing.expect(plain_tail.bytes_scanned <= 4 * full.len);
+
+    // Case 4: 64 KiB draft packed with inline chips scans linearly once.
+    var dense: [composer_file.TEXT_BYTES_MAX]u8 = undefined;
+    const chunk = "@src/a.zig @ui/app/mention.zig:next@ ";
+    var pos: usize = 0;
+    while (pos + chunk.len <= dense.len) : (pos += chunk.len) {
+        @memcpy(dense[pos..][0..chunk.len], chunk);
+    }
+    @memset(dense[pos..], 'x');
+    screen.app.composer.set_text(&dense);
+    mention_file.reset_inline_scan_stats();
+    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const with_chips = mention_file.inline_scan_stats();
+    try testing.expect(with_chips.bytes_scanned <= 4 * dense.len);
+    const cached_cap = screen.app.composer.inline_chips.chips.capacity;
+    try testing.expect(screen.app.composer.inline_chips.chips.items.len > 1000);
+
+    // Steady-state redraw with dense chips rescans 0 bytes and retains capacity (0 allocs).
+    mention_file.reset_inline_scan_stats();
+    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    try testing.expectEqual(@as(u64, 0), mention_file.inline_scan_stats().bytes_scanned);
+    try testing.expectEqual(cached_cap, screen.app.composer.inline_chips.chips.capacity);
+}
+
 fn open_file_source(screen: *Screen, path: []const u8, source: []const u8) !void {
     const app = &screen.app;
     app.diff.surface = .files;

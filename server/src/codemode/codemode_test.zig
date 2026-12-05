@@ -298,6 +298,64 @@ test "codemode parity replay: read all large files" {
     try testing.expect(!result.failed);
 }
 
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "codemode read_all: FIFO fails promptly with a clear error instead of hanging" {
+    // skip: requires POSIX (not supported on Windows).
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const fifo_full = try arena.print("{s}/pipe.fifo", .{root});
+    const fifo_z = try std.posix.toPosixPath(fifo_full);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(&fifo_z, 0o600));
+    var clock = SystemClock.init(io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
+    defer harness.deinit();
+    defer session.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const opts: codemode.Options = .{ .stop = &stop };
+
+    const Watch = struct {
+        io: std.Io,
+        fifo: [*:0]const u8,
+        done: std.Io.Event = .unset,
+        timed_out: std.atomic.Value(bool) = .init(false),
+
+        fn run(w: *@This()) void {
+            w.done.waitTimeout(w.io, .{ .duration = .{
+                .raw = .fromMilliseconds(250),
+                .clock = .awake,
+            } }) catch {
+                w.timed_out.store(true, .release);
+                const fd = std.c.open(w.fifo, .{ .ACCMODE = .WRONLY, .NONBLOCK = true });
+                if (fd >= 0) _ = std.c.close(fd);
+            };
+        }
+    };
+    var watch: Watch = .{ .io = io, .fifo = &fifo_z };
+    const thread = try std.Thread.spawn(.{}, Watch.run, .{&watch});
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        session.codemode.catalog,
+        "return read_all('pipe.fifo')",
+        opts,
+    );
+    watch.done.set(io);
+    thread.join();
+    try testing.expect(!watch.timed_out.load(.acquire));
+    try testing.expect(result.failed);
+    try testing.expect(std.mem.find(u8, result.text, "not a regular file") != null);
+}
+
 // no reference test: git grep 'text(.*tools.find\|text(fs)\|text(f)' -- 'src/*_test.odin'
 // expected from: the reference binary, rand-ref-c call 1 (before the agent guide line)
 test "codemode parity replay: show a structured find" {
