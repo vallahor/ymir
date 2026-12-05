@@ -209,7 +209,7 @@ fn parse_args(args: []const []const u8) ?Args {
             .@"--backend" => parsed.backend = if (claude_module.backend_of(value)) |backend|
                 switch (backend) {
                     .ymir, .fake => .{ .selected = backend },
-                    .@"claude-code", .antigravity => .invalid,
+                    .@"claude-code", .antigravity, .codex => .invalid,
                 }
             else |_|
                 .invalid,
@@ -1438,6 +1438,11 @@ pub fn run(
         effective_start_model,
         BackendDriver.ANTIGRAVITY_PROVIDER ++ "/",
     )) effective_start_model else "";
+    const codex_default_model = if (std.mem.startsWith(
+        u8,
+        effective_start_model,
+        BackendDriver.CODEX_PROVIDER ++ "/",
+    )) effective_start_model else "";
 
     const catalogs_dir = try catalogs_dir_of(arena, init.environ_map, layout.root);
     models.catalogs_dir = catalogs_dir;
@@ -1489,6 +1494,29 @@ pub fn run(
     });
     defer antigravity_driver.deinit();
 
+    var codex_driver = BackendDriver.init(gpa, io, system_clock.clock(), .{
+        .product = .codex,
+        .cwd = launch,
+        .home = folders.home,
+        .ymir_home = layout.root,
+        .session_id = session_id,
+        .ymir_server_exe = self_exe,
+        .path_env = init.environ_map.get("PATH") orelse "",
+        .runner_env = shell_env,
+        .codemode_tool = &session_catalog.codemode,
+        .path_override = backend_overrides.codex.path,
+        .max_children_override = backend_overrides.codex.max_children,
+        .sandbox_guard = &session_tools.guard,
+        .sandbox_enabled = session_tools.harness.admission.setting.?.procs_switch().on(),
+        .fold_at_tokens = context.at,
+        .fold_keep_tokens = context.keep,
+        .default_model = codex_default_model,
+        .thinking_level = thinking_name,
+        .start_refusal = claude_refusal,
+        .notes = note_sources.sources(),
+    });
+    defer codex_driver.deinit();
+
     var claude_agent: claude_module.ClaudeAgent = .init(gpa, io, system_clock.clock(), .{
         .start_refusal = claude_refusal,
         .env = shell_env,
@@ -1518,6 +1546,7 @@ pub fn run(
         .claude = &claude_agent,
         .claude_driver = claude_driver.agent(),
         .antigravity_driver = antigravity_driver.agent(),
+        .codex_driver = codex_driver.agent(),
         .discovered_in_native = true,
         .on_native_resume_ctx = &models,
         .on_native_resume_fn = Models.invalidate_native_history_cb,
@@ -1531,6 +1560,7 @@ pub fn run(
         .section_on = section_on,
         .claude_driver = &claude_driver,
         .antigravity_driver = &antigravity_driver,
+        .codex_driver = &codex_driver,
         .grammars = &session_catalog.store,
         .catalog = &session_catalog,
         .session_tools = &session_tools,
@@ -1676,6 +1706,8 @@ pub fn run(
         policy_feed.claude = &claude_agent;
     } else if (runner.backend == .antigravity) {
         try antigravity_driver.agent().select_model(start_model);
+    } else if (runner.backend == .codex) {
+        try codex_driver.agent().select_model(start_model);
     }
     try backend_agent.refresh();
     session_catalog.set_table(&runner.languages);
@@ -1701,6 +1733,7 @@ pub fn run(
     try give_bridge_texts(arena, &models, &session_catalog, &.{
         &claude_driver,
         &antigravity_driver,
+        &codex_driver,
     });
     var pin_kv: PinKv = undefined;
     if (global_db) |db| {
@@ -1732,10 +1765,12 @@ pub fn run(
     models.set_log(log);
     claude_driver.set_log(log);
     antigravity_driver.set_log(log);
+    codex_driver.set_log(log);
     model_control.models = &models;
     model_control.backend_agent = &backend_agent;
     model_control.claude_driver = &claude_driver;
     model_control.antigravity_driver = &antigravity_driver;
+    model_control.codex_driver = &codex_driver;
     model_control.runner = &runner;
     models.worker_control = if (model_control.db != null) &model_control else null;
     runner.keys = &keys;
@@ -1754,10 +1789,12 @@ pub fn run(
         models.set_wake(loop_wake);
         claude_driver.set_wake(loop_wake);
         antigravity_driver.set_wake(loop_wake);
+        codex_driver.set_wake(loop_wake);
         defer models.halt();
         defer {
             claude_driver.close();
             antigravity_driver.close();
+            codex_driver.close();
         }
         const note = if (run_row.resume_text.len > 0 and run_row.note.len > 0)
             try resume_note.text(arena, io, &run_row, log)
@@ -1818,6 +1855,7 @@ pub fn run(
     models.set_wake(loop_wake);
     claude_driver.set_wake(loop_wake);
     antigravity_driver.set_wake(loop_wake);
+    codex_driver.set_wake(loop_wake);
     question_card.wake = loop_wake;
     reload_slot.wake = .{ .context = &loop, .function = wake_loop };
     runner.ask_card = &question_card;
@@ -1831,6 +1869,7 @@ pub fn run(
     defer {
         claude_driver.close();
         antigravity_driver.close();
+        codex_driver.close();
     }
     const waits = if (coordinated) &coordination else null;
     if (waits) |service| service.serve_script_waits(false);
@@ -2280,6 +2319,7 @@ const WorkerModelControl = struct {
     backend_agent: ?*claude_module.BackendAgent = null,
     claude_driver: ?*BackendDriver = null,
     antigravity_driver: ?*BackendDriver = null,
+    codex_driver: ?*BackendDriver = null,
     runner: ?*Runner = null,
 
     const LivePick = struct {
@@ -2334,6 +2374,7 @@ const WorkerModelControl = struct {
         if (control.models) |models| models.set_thinking(level);
         if (control.claude_driver) |drv| try drv.set_thinking(level);
         if (control.antigravity_driver) |drv| try drv.set_thinking(level);
+        if (control.codex_driver) |drv| try drv.set_thinking(level);
     }
 
     /// The parent's new `start{effort=}` level is the one that session/read shows.
@@ -2427,6 +2468,9 @@ const WorkerModelControl = struct {
                                     try drv.agent().select_model(control.model);
                                 },
                                 .@"claude-code" => if (control.claude_driver) |drv| {
+                                    try drv.agent().select_model(control.model);
+                                },
+                                .codex => if (control.codex_driver) |drv| {
                                     try drv.agent().select_model(control.model);
                                 },
                                 .ymir, .fake => {},
@@ -3294,6 +3338,7 @@ const PolicyFeed = struct {
     /// Codemode backend drivers: they get on-the-fly thinking/effort updates immediately.
     claude_driver: ?*BackendDriver = null,
     antigravity_driver: ?*BackendDriver = null,
+    codex_driver: ?*BackendDriver = null,
     /// The grammar store: it gets the new `auto_download`.
     grammars: ?*Store = null,
     /// The session's tools: they get the new `codemode_preferred`.
@@ -3372,6 +3417,7 @@ const PolicyFeed = struct {
         try feed.gate.allow_secrets(stack);
         if (feed.claude_driver) |drv| try drv.set_thinking(thinking);
         if (feed.antigravity_driver) |drv| try drv.set_thinking(thinking);
+        if (feed.codex_driver) |drv| try drv.set_thinking(thinking);
         errdefer comptime unreachable;
         const mode = next.mode;
         feed.gate.put(next, mode_written);

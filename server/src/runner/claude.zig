@@ -59,6 +59,7 @@ pub fn backend_for_model(model: []const u8) ?Backend {
         return switch (id) {
             .@"claude-code" => .@"claude-code",
             .antigravity => .antigravity,
+            .codex => .codex,
         };
     }
     return .ymir;
@@ -201,6 +202,8 @@ pub const BackendAgent = struct {
     claude_driver: ?agent_module.Agent = null,
     /// Optional codemode-only Antigravity driver (`backend_driver.zig`).
     antigravity_driver: ?agent_module.Agent = null,
+    /// Optional codemode-only Codex CLI driver (`backend_driver.zig`).
+    codex_driver: ?agent_module.Agent = null,
     /// True when `native.models()` already includes discovery-gated external backend catalogs.
     discovered_in_native: bool = false,
     /// True after a non-native backend ran a prompt, so native must reload session.db history.
@@ -210,7 +213,9 @@ pub const BackendAgent = struct {
     on_native_resume_fn: ?*const fn (ctx: ?*anyopaque) void = null,
 
     pub fn has_drivers(backend_agent: *const BackendAgent) bool {
-        return backend_agent.claude_driver != null or backend_agent.antigravity_driver != null;
+        return backend_agent.claude_driver != null or
+            backend_agent.antigravity_driver != null or
+            backend_agent.codex_driver != null;
     }
 
     pub fn agent(backend_agent: *BackendAgent) agent_module.Agent {
@@ -226,6 +231,7 @@ pub const BackendAgent = struct {
             .ymir => .ymir,
             .fake => null,
             .antigravity => if (backend_agent.antigravity_driver != null) .antigravity else null,
+            .codex => if (backend_agent.codex_driver != null) .codex else null,
             .@"claude-code" => if (backend_agent.claude_driver != null)
                 .@"claude-code"
             else
@@ -237,7 +243,7 @@ pub const BackendAgent = struct {
     /// no driver starts here.
     pub fn refresh(backend_agent: *BackendAgent) error{OutOfMemory}!void {
         switch (backend_agent.backend) {
-            .ymir, .fake, .antigravity => {},
+            .ymir, .fake, .antigravity, .codex => {},
             .@"claude-code" => if (backend_agent.claude_driver == null) {
                 try backend_agent.claude.open();
             },
@@ -293,7 +299,9 @@ pub const BackendAgent = struct {
 
     fn to_ymir(context: ?*anyopaque) void {
         const backend_agent = from(context.?);
-        assert(backend_agent.backend == .@"claude-code" or backend_agent.backend == .antigravity);
+        assert(backend_agent.backend == .@"claude-code" or
+            backend_agent.backend == .antigravity or
+            backend_agent.backend == .codex);
         assert(!backend_agent.claude.running);
         backend_agent.backend = .ymir;
         backend_agent.claude.close();
@@ -328,6 +336,7 @@ pub const BackendAgent = struct {
             .ymir, .fake => backend_agent.native,
             .@"claude-code" => backend_agent.claude_driver orelse backend_agent.claude.agent(),
             .antigravity => backend_agent.antigravity_driver orelse backend_agent.native,
+            .codex => backend_agent.codex_driver orelse backend_agent.native,
         };
     }
 
@@ -336,6 +345,7 @@ pub const BackendAgent = struct {
             .ymir, .fake => true,
             .@"claude-code" => false,
             .antigravity => backend_agent.antigravity_driver == null,
+            .codex => backend_agent.codex_driver == null,
         };
     }
 
@@ -460,7 +470,7 @@ pub const BackendAgent = struct {
             return switch (backend_agent.backend) {
                 .ymir, .fake => backend_agent.native.models(arena),
                 .@"claude-code" => &MODELS,
-                .antigravity => backend_agent.native.models(arena),
+                .antigravity, .codex => backend_agent.native.models(arena),
             };
         }
         var out: std.ArrayList(agent_module.Model) = .empty;
@@ -470,6 +480,9 @@ pub const BackendAgent = struct {
                 try append_unique_models(arena, &out, try drv.models(arena));
             }
             if (backend_agent.antigravity_driver) |drv| {
+                try append_unique_models(arena, &out, try drv.models(arena));
+            }
+            if (backend_agent.codex_driver) |drv| {
                 try append_unique_models(arena, &out, try drv.models(arena));
             }
         } else {
@@ -486,6 +499,9 @@ pub const BackendAgent = struct {
             }
             switch (backend_agent.backend) {
                 .antigravity => if (backend_agent.antigravity_driver) |drv| {
+                    try append_unique_models(arena, &out, try drv.models(arena));
+                },
+                .codex => if (backend_agent.codex_driver) |drv| {
                     try append_unique_models(arena, &out, try drv.models(arena));
                 },
                 .@"claude-code", .ymir, .fake => {},
@@ -523,6 +539,9 @@ pub const BackendAgent = struct {
         if (backend_agent.antigravity_driver) |drv| {
             try append_unique_catalogs(arena, &out, try drv.catalogs(arena));
         }
+        if (backend_agent.codex_driver) |drv| {
+            try append_unique_catalogs(arena, &out, try drv.catalogs(arena));
+        }
         return out.items;
     }
 
@@ -536,12 +555,16 @@ pub const BackendAgent = struct {
             return switch (backend_agent.backend) {
                 .ymir, .fake => backend_agent.native.usable(arena, model),
                 .@"claude-code" => claude_catalog.usable(model),
-                .antigravity => backend_agent.native.usable(arena, model),
+                .antigravity, .codex => backend_agent.native.usable(arena, model),
             };
         }
         if (backend_agent.target_backend_of(model)) |target| {
             return switch (target) {
                 .antigravity => if (backend_agent.antigravity_driver) |drv|
+                    drv.usable(arena, model)
+                else
+                    false,
+                .codex => if (backend_agent.codex_driver) |drv|
                     drv.usable(arena, model)
                 else
                     false,

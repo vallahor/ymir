@@ -38,8 +38,8 @@ prior approval request fails the release condition even if a more dangerous comm
 
 ## Live admission results (0.174.0, ChatGPT login)
 
-**Do not register this product yet.** These probes used the installed CLI and its generated
-schemas. The local source directory supplied for reference contains provider plugins, not the CLI.
+These probes used the installed CLI (`0.174.0`) and its generated schemas. The local source
+directory supplied for reference contains provider plugins, not the CLI.
 
 | Probe | Observation |
 | --- | --- |
@@ -73,6 +73,29 @@ even with `multi_agent`, `multi_agent_v2`, and `runtime_agent_instances` disable
 ```
 
 No worker was spawned. Whether each mutating method succeeds is unverified; the read succeeded.
-To unblock, identify a restriction that removes or denies native collaboration *before* dispatch,
-then repeat the negative probes and the positive and denied reads with the real ymir relay.
-Neither ignoring notifications after a call nor hiding a tool name from the UI is that restriction.
+
+### Resolution (2026-12-05, Codex CLI 0.174.0)
+
+In Codex CLI `0.174.0` (`codex-rs/core/config.schema.json`), `agents.enabled = false` disables
+multi-agent tools before dispatch (with `features.multi_agent = false` and
+`features.multi_agent_v2 = false`). Probing `/opt/homebrew/bin/codex debug prompt-input` in an
+empty directory confirms:
+
+- Default config exposes the `collaboration` namespace (`list_agents`, `spawn_agent`,
+  `send_message`, `interrupt_agent`) and `<multi_agent_role>`.
+- Passing `-c agents.enabled=false -c features.multi_agent=false -c features.multi_agent_v2=false`
+  removes the entire `collaboration` namespace and `<multi_agent_role>` from the model-visible
+  tool catalog.
+- Disabling `features.apps`, `features.hooks`, `features.shell_tool`, `features.sleep_tool`,
+  `features.browser_use`, `features.computer_use`, `features.image_generation`, `features.goals`,
+  `features.tool_suggest`, setting `web_search=disabled`, `sandbox_mode=read-only`,
+  `approval_policy=on-request`, `plugins={}`, `model_instructions_file`, and
+  `mcp_servers={ymir={...,enabled_tools=["codemode"]}}` passes
+  `codex app-server --strict-config --print-startup-config` and leaves only Ymir's `codemode`
+  MCP tool and inert `functions` helpers.
+
+The backend (`server/src/backend/wire_codex.zig`, `products.CODEX`, `BackendDriver`) sets these
+restrictions on both CLI argv (`--strict-config`) and every `thread/start` and `thread/resume`
+request, denies every native approval/tool server request, rejects unknown server requests with
+JSON-RPC `-32601`, and strips `OPENAI_*` and `CODEX_*` env overrides. Pending independent policy
+review.

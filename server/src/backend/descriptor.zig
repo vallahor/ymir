@@ -29,6 +29,7 @@ const ENV_ENTRIES_MAX: u32 = 256;
 pub const Wire = enum {
     stream_json,
     acp,
+    codex_app_server,
 };
 
 /// Where Ymir's rules block is placed for a backend.
@@ -49,6 +50,7 @@ pub const TemplateId = enum {
     system_md,
     agy_agent_md,
     agy_mcp_config_json,
+    codex_config_toml,
 };
 
 /// Closed set of argv template placeholders (`{name}`).

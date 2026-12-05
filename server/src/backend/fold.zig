@@ -120,7 +120,7 @@ pub fn format_claude_autocompact(
 /// Returns the allowed token overhead budget for a wire family (spec 3.6 rule 8).
 pub fn overhead_budget(wire_kind: descriptor.Wire) u64 {
     return switch (wire_kind) {
-        .stream_json => OVERHEAD_BUDGET_CLAUDE,
+        .stream_json, .codex_app_server => OVERHEAD_BUDGET_CLAUDE,
         .acp => OVERHEAD_BUDGET_AGY,
     };
 }

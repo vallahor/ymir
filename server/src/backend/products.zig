@@ -28,17 +28,20 @@ const host = @import("../host/host.zig");
 pub const ProductId = enum {
     @"claude-code",
     antigravity,
+    codex,
 
     pub fn id(self: ProductId) []const u8 {
         return switch (self) {
             .@"claude-code" => CLAUDE_CODE_ID,
             .antigravity => ANTIGRAVITY_ID,
+            .codex => CODEX_ID,
         };
     }
 };
 
 pub const CLAUDE_CODE_ID = "claude-code";
 pub const ANTIGRAVITY_ID = "antigravity";
+pub const CODEX_ID = "codex";
 
 /// Environment variable set on Claude Code ONLY when the user explicitly configured an OAuth
 /// token in Ymir's settings (`claude setup-token`).
@@ -222,8 +225,93 @@ pub const ANTIGRAVITY: Descriptor = .{
     .levers = Levers.ALL,
 };
 
+/// Codex CLI backend descriptor (`codex`, verified against Codex CLI 0.174.0).
+/// Disables native collaboration (`agents.enabled=false`, `features.multi_agent=false`,
+/// `features.multi_agent_v2=false`), native shell/apps/hooks/plugins/web-search, and exposes
+/// only Ymir's `codemode` MCP server over stdio.
+pub const CODEX: Descriptor = .{
+    .id = CODEX_ID,
+    .product = "Codex",
+    .exe_names = &.{"codex"},
+    .exe_paths = &.{},
+    .version_args = &.{"--version"},
+    .min_version = .{ .major = 0, .minor = 174, .patch = 0 },
+    .wire = .codex_app_server,
+    .files = &.{
+        .{ .path = "system.md", .template = .system_md },
+        .{ .path = "config.toml", .template = .codex_config_toml },
+    },
+    .argv = &.{
+        .{ .tokens = &.{
+            "app-server",
+            "--stdio",
+            "--strict-config",
+            "-c",
+            "agents.enabled=false",
+            "-c",
+            "features.multi_agent=false",
+            "-c",
+            "features.multi_agent_v2=false",
+            "-c",
+            "features.apps=false",
+            "-c",
+            "features.hooks=false",
+            "-c",
+            "features.shell_tool=false",
+            "-c",
+            "features.sleep_tool=false",
+            "-c",
+            "features.browser_use=false",
+            "-c",
+            "features.computer_use=false",
+            "-c",
+            "features.image_generation=false",
+            "-c",
+            "features.goals=false",
+            "-c",
+            "features.tool_suggest=false",
+            "-c",
+            "web_search=disabled",
+            "-c",
+            "sandbox_mode=read-only",
+            "-c",
+            "approval_policy=on-request",
+            "-c",
+            "model_instructions_file=\"{system_file}\"",
+            "-c",
+            "{mcp_config}",
+        } },
+    },
+    .env_drop = &.{
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "OPENAI_ORG_ID",
+        "OPENAI_PROJECT",
+        "OPENAI_ORGANIZATION",
+        "CODEX_API_KEY",
+        "CODEX_HOME",
+        "CODEX_MODEL",
+        "CODEX_PROVIDER",
+    },
+    .env_drop_prefix = &.{"OPENAI_"},
+    .env_set = &.{},
+    .tool_name = "mcp__ymir__codemode",
+    .inert_tools = &.{},
+    .levels = &.{ "low", "medium", "high", "xhigh", "max" },
+    .level_config = "effort",
+    .window_default = 272_000,
+    .login_hint = "codex login",
+    .rules_place = .system,
+    .call_filters = &.{},
+    .max_children = descriptor.DEFAULT_MAX_CHILDREN,
+    .sandbox_trees = &.{
+        "~/.codex",
+    },
+    .levers = Levers.ALL,
+};
+
 /// All built-in backend product descriptors in deterministic order.
-pub const ALL: []const *const Descriptor = &.{ &CLAUDE_CODE, &ANTIGRAVITY };
+pub const ALL: []const *const Descriptor = &.{ &CLAUDE_CODE, &ANTIGRAVITY, &CODEX };
 
 /// Parses a closed backend product id string.
 pub fn parse_id(id: []const u8) ?ProductId {
@@ -235,6 +323,7 @@ pub fn descriptor_for(id: ProductId) *const Descriptor {
     return switch (id) {
         .@"claude-code" => &CLAUDE_CODE,
         .antigravity => &ANTIGRAVITY,
+        .codex => &CODEX,
     };
 }
 
@@ -298,6 +387,11 @@ pub fn render_template(
         ),
         .agy_agent_md => render_agy_agent_md(arena, ctx.system_prompt),
         .agy_mcp_config_json => render_agy_mcp_config_json(
+            arena,
+            ctx.ymir_server_exe,
+            ctx.mcp_socket,
+        ),
+        .codex_config_toml => render_codex_config_toml(
             arena,
             ctx.ymir_server_exe,
             ctx.mcp_socket,
@@ -375,6 +469,60 @@ fn render_agy_mcp_config_json(
     return out.toOwnedSlice(arena);
 }
 
+fn render_codex_config_toml(
+    arena: Allocator,
+    ymir_server_exe: []const u8,
+    mcp_socket: []const u8,
+) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(
+        arena,
+        "sandbox_mode = \"read-only\"\n" ++
+            "approval_policy = \"on-request\"\n" ++
+            "web_search = \"disabled\"\n\n" ++
+            "[agents]\n" ++
+            "enabled = false\n\n" ++
+            "[features]\n" ++
+            "multi_agent = false\n" ++
+            "multi_agent_v2 = false\n" ++
+            "apps = false\n" ++
+            "hooks = false\n" ++
+            "shell_tool = false\n" ++
+            "sleep_tool = false\n" ++
+            "browser_use = false\n" ++
+            "computer_use = false\n" ++
+            "image_generation = false\n" ++
+            "goals = false\n" ++
+            "tool_suggest = false\n\n" ++
+            "[plugins]\n",
+    );
+    if (ymir_server_exe.len > 0 and mcp_socket.len > 0) {
+        try out.appendSlice(arena, "\n[mcp_servers.ymir]\ncommand = ");
+        try wire.append_json_string(&out, arena, ymir_server_exe);
+        try out.appendSlice(arena, "\nargs = [\"--mcp-stdio\", ");
+        try wire.append_json_string(&out, arena, mcp_socket);
+        try out.appendSlice(arena, "]\nenabled_tools = [\"codemode\"]\n");
+    }
+    return out.toOwnedSlice(arena);
+}
+
+fn format_codex_mcp_inline(
+    arena: Allocator,
+    ymir_server_exe: []const u8,
+    mcp_socket: []const u8,
+) Allocator.Error![]u8 {
+    if (ymir_server_exe.len == 0 or mcp_socket.len == 0) {
+        return arena.dupe(u8, "mcp_servers={}");
+    }
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, "mcp_servers={ymir={command=");
+    try wire.append_json_string(&out, arena, ymir_server_exe);
+    try out.appendSlice(arena, ",args=[\"--mcp-stdio\",");
+    try wire.append_json_string(&out, arena, mcp_socket);
+    try out.appendSlice(arena, "],enabled_tools=[\"codemode\"]}}");
+    return out.toOwnedSlice(arena);
+}
+
 /// Inputs used to compute argv placeholder values for one backend child start.
 pub const LaunchValues = struct {
     /// Absolute session folder path (`<ymir_home>/backends/<id>/<session>`).
@@ -389,6 +537,10 @@ pub const LaunchValues = struct {
     @"resume": []const u8 = "",
     /// Effective context window for Claude `--autocompact` (0 uses `desc.window_default`).
     context_window: u64 = 0,
+    /// Absolute path to the `ymir-server` binary (used by Codex `-c mcp_servers=...`).
+    ymir_server_exe: []const u8 = "",
+    /// Private Unix socket path for `ymir-server --mcp-stdio` (used by Codex `-c mcp_servers=...`).
+    mcp_socket: []const u8 = "",
 };
 
 /// Builds `PlaceholderValues` for `desc` from `launch`, allocating strings in `arena`.
@@ -411,6 +563,13 @@ pub fn build_placeholder_values(
             },
             .system_md, .agy_agent_md => {
                 system_file = try std.fs.path.join(arena, &.{ launch.folder, f.path });
+            },
+            .codex_config_toml => {
+                mcp_config = try format_codex_mcp_inline(
+                    arena,
+                    launch.ymir_server_exe,
+                    launch.mcp_socket,
+                );
             },
         }
     }
@@ -474,7 +633,7 @@ test "backend_products: claude-code and antigravity pass L0 validation" {
 
     try testing.expect(parse_id("claude-code") == .@"claude-code");
     try testing.expect(parse_id("antigravity") == .antigravity);
-    try testing.expect(parse_id("codex") == null);
+    try testing.expect(parse_id("codex") == .codex);
     try testing.expectEqual(&CLAUDE_CODE, descriptor_by_id("claude-code").?);
     try testing.expectEqual(&ANTIGRAVITY, descriptor_by_id("antigravity").?);
     try testing.expect(descriptor_by_id("unknown") == null);
@@ -896,4 +1055,48 @@ test "backend_products: /usage passthrough bypasses rules and handoff on antigra
     try testing.expect(std.mem.find(u8, sent, "MUST NOT APPEAR") == null);
     // Pending handoff must remain preserved for the next normal prompt.
     try testing.expectEqualStrings("HANDOFF MUST NOT APPEAR", sess.pending_handoff);
+}
+
+test "backend_products: codex descriptor disables native collaboration and validates" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const desc = descriptor_by_id("codex") orelse return error.TestUnexpectedResult;
+    var diag: descriptor.Validation = .{};
+    try descriptor.validate(desc, &diag);
+    try testing.expectEqual(descriptor.Wire.codex_app_server, desc.wire);
+    try testing.expectEqualStrings("codex login", desc.login_hint);
+
+    const files = try render_files(arena, desc, .{
+        .ymir_server_exe = "/usr/local/bin/ymir-server",
+        .mcp_socket = "/tmp/ymir/mcp.sock",
+        .system_prompt = "You are Ymir.",
+        .rules_block = "<rules/>",
+    });
+    try testing.expectEqual(@as(usize, 2), files.len);
+    try testing.expectEqualStrings("config.toml", files[1].path);
+    try testing.expect(std.mem.find(u8, files[1].content, "[agents]\nenabled = false") != null);
+    try testing.expect(
+        std.mem.find(u8, files[1].content, "enabled_tools = [\"codemode\"]") != null,
+    );
+
+    const values = try build_placeholder_values(arena, desc, .{
+        .folder = "/Users/alice/.ymir/backends/codex/s1",
+        .home = "/Users/alice",
+        .ymir_server_exe = "/usr/local/bin/ymir-server",
+        .mcp_socket = "/tmp/ymir/mcp.sock",
+    });
+    const argv = try descriptor.resolve_argv(arena, "/opt/homebrew/bin/codex", desc, values);
+    var saw_agents_off = false;
+    var saw_multi_off = false;
+    var saw_mcp = false;
+    for (argv) |tok| {
+        if (std.mem.eql(u8, tok, "agents.enabled=false")) saw_agents_off = true;
+        if (std.mem.eql(u8, tok, "features.multi_agent=false")) saw_multi_off = true;
+        if (std.mem.find(u8, tok, "mcp_servers={ymir={") != null) saw_mcp = true;
+    }
+    try testing.expect(saw_agents_off);
+    try testing.expect(saw_multi_off);
+    try testing.expect(saw_mcp);
 }

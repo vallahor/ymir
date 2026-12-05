@@ -3187,3 +3187,188 @@ test "backend driver: sign-in completes after notice and no-link refusal keeps h
         try testing.expect(driver.agent().next() == null);
     }
 }
+
+test "backend_integration: codex route, discovery, config deny, usage and resume" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Routing: codex/<model> routes to .codex; OpenAI API provider stays .native.
+    try testing.expectEqual(
+        BackendDriver.RouteDecision{ .backend = .codex },
+        BackendDriver.resolve_route("codex/gpt-6-luna"),
+    );
+    try testing.expectEqual(
+        BackendDriver.RouteDecision.native,
+        BackendDriver.resolve_route("openai/gpt-6-luna"),
+    );
+
+    // 2. Discovery gating with a fake codex binary (no real CLI in tests).
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try write_fake_exe(io, tmp.dir, "fake-codex", "codex-cli 0.174.0");
+    const codex_exe = try tmp.dir.realPathFileAlloc(io, "fake-codex", arena);
+
+    var fake_clock: FakeClock = .{};
+    var cache = descriptor.DiscoveryCache.init(gpa);
+    defer cache.deinit();
+    var env_map: std.process.Environ.Map = .init(arena);
+
+    const discovered = try BackendDriver.discovered_models(
+        arena,
+        io,
+        fake_clock.clock(),
+        &cache,
+        &env_map,
+        .{ .codex = .{ .path = codex_exe } },
+    );
+    var saw_codex_model = false;
+    for (discovered) |m| {
+        if (std.mem.eql(u8, m.provider, "codex") and std.mem.eql(u8, m.id, "gpt-6-luna")) {
+            saw_codex_model = true;
+        }
+    }
+    try testing.expect(saw_codex_model);
+
+    // 3. Drive full Codex app-server handshake, config echo, approval denial, usage, and resume.
+    var fake_child = FakeChild.init(gpa);
+    defer fake_child.deinit();
+
+    var driver = BackendDriver.init(gpa, io, fake_clock.clock(), .{
+        .product = .codex,
+        .cwd = "/workspace",
+        .default_model = "codex/gpt-6-luna",
+        .thinking_level = "high",
+        .test_child_ops = fake_child.ops(),
+    });
+    defer driver.deinit();
+
+    try driver.open();
+    try driver.agent().prompt(.{ .text = "echo config" });
+
+    // Initialize sent first.
+    try testing.expectEqual(@as(usize, 1), fake_child.written.items.len);
+    try testing.expect(
+        std.mem.find(u8, fake_child.written.items[0], "\"method\":\"initialize\"") != null,
+    );
+
+    // Fake CLI replies to initialize -> driver sends initialized + thread/start BEFORE first turn.
+    try driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"fake-codex/0.174.0\"}}",
+    );
+    try testing.expectEqual(@as(usize, 3), fake_child.written.items.len);
+    const thread_start_line = fake_child.written.items[2];
+    try testing.expect(std.mem.find(u8, thread_start_line, "\"method\":\"thread/start\"") != null);
+    const has_agents_off = std.mem.find(
+        u8,
+        thread_start_line,
+        "\"agents\":{\"enabled\":false}",
+    ) != null;
+    const has_multi_off = std.mem.find(
+        u8,
+        thread_start_line,
+        "\"multi_agent\":false",
+    ) != null;
+    try testing.expect(has_agents_off);
+    try testing.expect(has_multi_off);
+
+    // Fake CLI finishes thread/start -> driver sends turn/start.
+    try driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":" ++
+            "{\"thread\":{\"id\":\"thr-fake-1\"},\"model\":\"gpt-6-luna\"}}",
+    );
+    try testing.expectEqual(@as(usize, 4), fake_child.written.items.len);
+    try testing.expect(
+        std.mem.find(u8, fake_child.written.items[3], "\"method\":\"turn/start\"") != null,
+    );
+
+    // Fake CLI accepts turn/start, sends native approval request, echoes config, usage, and done.
+    try driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":" ++
+            "{\"turn\":{\"id\":\"turn-1\",\"status\":\"inProgress\",\"items\":[]}}}",
+    );
+    try driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":" ++
+            "\"item/commandExecution/requestApproval\",\"params\":{\"command\":\"pwd\"}}",
+    );
+    try testing.expectEqual(@as(usize, 5), fake_child.written.items.len);
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"decision\":\"decline\"}}",
+        fake_child.written.items[4],
+    );
+
+    // Fake CLI echoes the config it received before the first turn.
+    const echo_delta = if (has_agents_off and has_multi_off)
+        "config:agents.enabled=false,multi_agent=false"
+    else
+        "config:missing";
+    const delta_line = try std.fmt.allocPrint(
+        arena,
+        "{{\"method\":\"item/agentMessage/delta\",\"params\":{{\"threadId\":\"thr-fake-1\"," ++
+            "\"turnId\":\"turn-1\",\"itemId\":\"m1\",\"delta\":\"{s}\"}}}}",
+        .{echo_delta},
+    );
+    try driver.feed_line(delta_line);
+
+    // Send duplicate thread/tokenUsage/updated notifications: must not double-count.
+    const usage_line =
+        "{\"method\":\"thread/tokenUsage/updated\",\"params\":" ++
+        "{\"threadId\":\"thr-fake-1\",\"turnId\":\"turn-1\",\"tokenUsage\":{" ++
+        "\"total\":{\"inputTokens\":120,\"cachedInputTokens\":20," ++
+        "\"cacheWriteInputTokens\":0,\"outputTokens\":50," ++
+        "\"reasoningOutputTokens\":10,\"totalTokens\":170}," ++
+        "\"last\":{\"inputTokens\":120,\"cachedInputTokens\":20," ++
+        "\"cacheWriteInputTokens\":0,\"outputTokens\":50," ++
+        "\"reasoningOutputTokens\":10,\"totalTokens\":170}," ++
+        "\"modelContextWindow\":272000}}}";
+    try driver.feed_line(usage_line);
+    try driver.feed_line(usage_line);
+
+    try driver.feed_line(
+        "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr-fake-1\"," ++
+            "\"turn\":{\"id\":\"turn-1\",\"status\":\"completed\",\"items\":[]}}}",
+    );
+
+    var saw_echo = false;
+    var saw_done = false;
+    var saw_approval = false;
+    while (driver.agent().next()) |ev| {
+        switch (ev) {
+            .delta => |d| {
+                if (std.mem.find(u8, d, "agents.enabled=false") != null) saw_echo = true;
+            },
+            .done => saw_done = true,
+            .approval => saw_approval = true,
+            else => {},
+        }
+    }
+    try testing.expect(saw_echo);
+    try testing.expect(saw_done);
+    try testing.expect(!saw_approval);
+
+    const stats = driver.agent().stats();
+    try testing.expectEqual(@as(i64, 100), stats.input);
+    try testing.expectEqual(@as(i64, 20), stats.cache_read);
+    try testing.expectEqual(@as(i64, 40), stats.output);
+    try testing.expectEqual(@as(i64, 272_000), stats.context_window);
+
+    // 4. Simulated crash + next prompt resumes stored threadId with the same tool restrictions.
+    try driver.feed_exit(.{ .code = 1 });
+    try driver.agent().prompt(.{ .text = "after restart" });
+    try driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"userAgent\":\"fake-codex/0.174.0\"}}",
+    );
+    // Find the thread/resume request carrying thr-fake-1 and agents.enabled=false.
+    var saw_resume = false;
+    for (fake_child.written.items) |line| {
+        if (std.mem.find(u8, line, "\"method\":\"thread/resume\"") != null and
+            std.mem.find(u8, line, "\"threadId\":\"thr-fake-1\"") != null and
+            std.mem.find(u8, line, "\"agents\":{\"enabled\":false}") != null)
+        {
+            saw_resume = true;
+        }
+    }
+    try testing.expect(saw_resume);
+}
