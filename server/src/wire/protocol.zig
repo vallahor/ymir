@@ -326,7 +326,7 @@ pub const ToolCallData = struct {
     /// The calls a script ran.
     @"x-ymir/nested": Raw = .{},
     @"x-ymir/highlight": []const Highlight = &.{},
-    /// A codemode call's display of its script, on its completed item (the item of history).
+    /// A codemode call's display of its script, on its started and completed items.
     @"x-ymir/lua_display": Raw = .{},
     /// Wall-clock milliseconds when the call started (0: unknown).
     started_ms: i64 = 0,

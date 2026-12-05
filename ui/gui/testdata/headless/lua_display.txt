@@ -10,14 +10,19 @@ agent {"type":"tool_execution_start","toolCallId":"lua1","toolName":"codemode","
 # The server's display of the script (server/src/syntax/lua_display_wire.zig `of_tool`), as the host
 # sends it: the GUI has no Lua grammar.
 agent {"type":"tool_execution_update","toolCallId":"lua1","toolName":"codemode","x-ymir/lua_display":{"version":1,"source":"local display_sample={first=1,second=2};if display_sample.first then text(display_sample.first);text(display_sample.second) else text('not ready') end;for i=1,2 do text(i) end;local pattern=\"close\\(&.*db\";text(pattern)","text":"local display_sample = {\n  first = 1,\n  second = 2\n}\nif display_sample.first then\n  text(display_sample.first)\n  text(display_sample.second)\nelse\n  text('not ready')\nend\nfor i = 1, 2 do\n  text(i)\nend\nlocal pattern = \"close\\(&.*db\"\ntext(pattern)","map":[[21,0,1],[2,20,1],[2,21,1],[3,22,0],[5,23,1],[2,27,1],[3,28,1],[3,30,0],[6,31,1],[2,36,1],[2,37,1],[32,38,1],[2,69,0],[27,70,1],[2,96,0],[33,97,1],[2,129,0],[27,130,1],[2,156,1],[3,157,1],[6,159,1],[2,164,0],[25,165,1],[2,189,1],[29,190,1]],"colors":[[0,5,1],[21,22,18],[23,24,4],[27,32,16],[33,34,18],[35,36,10],[36,37,21],[40,46,16],[47,48,18],[49,50,10],[51,52,4],[53,55,2],[70,71,21],[71,76,16],[77,81,2],[84,88,5],[88,89,14],[103,104,21],[104,109,16],[109,110,14],[113,117,5],[117,118,14],[132,133,21],[133,139,16],[139,140,14],[141,145,2],[148,152,5],[152,153,14],[153,164,8],[164,165,14],[166,169,2],[170,173,2],[176,177,18],[178,179,10],[179,180,21],[181,182,10],[183,185,2],[188,192,5],[192,193,14],[194,195,14],[196,199,2],[200,205,1],[214,215,18],[216,222,8],[222,223,9],[223,230,8],[231,235,5],[235,236,14],[243,244,14]]}}
-agent {"type":"tool_execution_end","toolCallId":"lua1","toolName":"codemode","result":{"content":[{"type":"text","text":"done"}]},"isError":false}
-call end_turn
+# While the call is still running, the open row must already show the formatted display.
 click "1 tool"
 # The preview extends past the pane. Click its visible start, not its unclipped center.
 click "local display_sample" x=400
 wait "=second"
 expect "=first"
 # Identifier highlighting can expose second before the formatting answer arrives.
+wait "=for"
+expect "=for"
+agent {"type":"tool_execution_end","toolCallId":"lua1","toolName":"codemode","result":{"content":[{"type":"text","text":"done"}]},"isError":false}
+call end_turn
+wait "=second"
+expect "=first"
 wait "=for"
 expect "=for"
 expect "=text"

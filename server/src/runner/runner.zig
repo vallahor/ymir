@@ -2256,8 +2256,8 @@ fn publish_tool_item(
         .failed = status == .failed,
     };
     const shown = try highlight.present_tool(runner.highlighter, arena, tool_item);
-    // The client has no Lua grammar: a script's display goes with its started call (as an
-    // update) and with its completed item, which history keeps.
+    // The client has no Lua grammar: a script's display goes on both its started and completed
+    // items, so live runs, snapshots, replays and workers all have it while the call runs.
     const display = try lua_display_wire.of_tool(arena, runner.highlighter, tool.name, tool.args);
     const now_ms = runner.clock.wall_ms();
     const ended_ms: i64 = if (event_type == .@"item.completed") now_ms else 0;
@@ -2287,20 +2287,11 @@ fn publish_tool_item(
             .@"x-ymir/call_id" = tool.call_id,
             .@"x-ymir/highlight" = shown.highlights,
             .@"x-ymir/presentation" = if (status == .running) null else shown.presentation,
-            .@"x-ymir/lua_display" = .{
-                .json = if (event_type == .@"item.completed") display else "",
-            },
+            .@"x-ymir/lua_display" = .{ .json = display },
         },
     };
     const source = session.Writer.ItemSource.event_data;
     _ = try runner.publish(event_type, runner.turn.items, tool.item, null, item, source);
-    if (event_type == .@"item.started" and display.len > 0) {
-        const update: protocol.ItemUpdatedData = .{
-            .item = tool.item,
-            .@"x-ymir/lua_display" = .{ .json = display },
-        };
-        _ = try runner.publish(.@"item.updated", runner.turn.items, tool.item, null, update, null);
-    }
 }
 
 fn tool_started(runner: *Runner, start: agent_module.ToolStart) !void {
