@@ -14,10 +14,15 @@ Native fork is not used yet. Each ymir session gives agy its own `--gemini-dir`,
 adapter has no `session/load`, so a forked runner cannot see the parent conversation. The
 fork keeps the history replay until a lane shares or copies the conversation folder.
 
-Launch: `agy acp --agent ymir --dangerously-skip-permissions`. The `ymir` agent has
-`tools: []`, ACP `fs` and `terminal` client calls get -32601, and ymir's OS sandbox wraps
-the child when the process sandbox is on. A built-in tool that agy still starts is seen only
-after it starts, and it stops the child. See `antigravity-permissions-review.md`.
+Launch: `agy acp --gemini-dir <session> --agent ymir --disable-telemetry
+--dangerously-skip-permissions`, always under ymir's OS sandbox with the `model_proxy` profile,
+also when the process sandbox setting is off. The profile writes only the session folder and
+the agy trees, reads only the system trees, the session folder, the agy trees and its binaries,
+hides the project, ymir's state and the floor's secrets (also from a socket connect), and leaves
+the network open but for the MCP sockets of other sessions. agy starts in its session folder, and ACP `session/new` gets that folder as `cwd`. Where
+no OS sandbox works, agy does not start. The `ymir` agent has `tools: []`, ACP `fs` and
+`terminal` client calls get -32601, and the first built-in tool (or a `tool_call` with no name)
+stops the child. See `antigravity-permissions-review.md`.
 
 Check the existing launch policy against 1.5.24; do not silently change permissions. Omit
 conversation deletion until ownership can be proved. Interactive themes, dictation, remote

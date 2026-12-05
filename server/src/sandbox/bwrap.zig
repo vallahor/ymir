@@ -11,6 +11,7 @@
 //! readable inside. Without the relay or the socket an allowlist is closed.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const profile_module = @import("profile.zig");
 const Profile = profile_module;
 
@@ -71,10 +72,20 @@ pub fn wrap(
     argv: []const []const u8,
     relay_exe: []const u8,
 ) error{OutOfMemory}![]const []const u8 {
+    // A prefix denial holds only when the root is not bound: the other sockets are then absent.
+    if (profile.socket_prefixes_deny.len > 0) assert(profile.read_roots != null);
     var out: std.ArrayList([]const u8) = .empty;
-    try out.appendSlice(arena, &BASE);
-    // Open writes: the root is bound read-write; the read-only rules below still hold.
-    if (profile.writes_open) out.items[1] = "--bind";
+    if (profile.read_roots) |roots| {
+        // Reads only in the listed trees: they replace the root bind; the write roots, own
+        // trees and reveals are bound below.
+        try out.append(arena, BWRAP);
+        for (roots) |root| try bind(arena, &out, probe, "--ro-bind", root);
+        try out.appendSlice(arena, BASE[4..]);
+    } else {
+        try out.appendSlice(arena, &BASE);
+        // Open writes: the root is bound read-write; the read-only rules below still hold.
+        if (profile.writes_open) out.items[1] = "--bind";
+    }
     for (profile.write_roots) |root| try bind(arena, &out, probe, "--bind", root);
     for (profile.own) |tree| try bind(arena, &out, probe, "--bind", tree);
     for (profile.mount_guards) |rule|
@@ -89,11 +100,15 @@ pub fn wrap(
         }
     }
     for (profile.hide) |item| try hide(arena, &out, probe, item.path);
+    // After the hides: a bind inside a hidden folder's tmpfs shows the path again.
+    for (profile.reveal) |item|
+        try bind(arena, &out, probe, if (item.write) "--bind" else "--ro-bind", item.path);
     for (profile.sockets_deny) |socket| {
         try out.appendSlice(arena, &.{ "--unsetenv", "SSH_AUTH_SOCK" });
         if (probe.kind(socket) != .missing)
             try out.appendSlice(arena, &.{ "--ro-bind", "/dev/null", socket });
     }
+    for (profile.sockets_allow) |socket| try bind(arena, &out, probe, "--bind", socket);
     if (profile.net.effective() != .on) try out.append(arena, "--unshare-net");
     const relay = profile.net.effective() == .allowlist and relay_ready(probe, profile, relay_exe);
     const socket = profile.net.socket;
@@ -239,6 +254,37 @@ test "sandbox bwrap: library roots protection pins parents before read-only file
     try testing.expectEqualStrings(BWRAP ++ " --ro-bind / / --dev /dev --proc /proc" ++
         " --bind /w /w --ro-bind /w/.ymir /w/.ymir --ro-bind /w/config.json /w/config.json" ++
         " --unshare-net --unshare-pid --die-with-parent -- /bin/true", joined);
+}
+
+// no reference test: the model proxy profile is new (antigravity-permissions-review.md, D1 and
+// D2 of the AGG review)
+test "sandbox bwrap: read roots replace the root bind, reveals follow the hides" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var list: ListProbe = .{ .entries = &.{
+        "/usr/",      "/s/",          "/s/session/", "/h/.agy/", "/b/exe",
+        "/tmp/m/own", "/tmp/m/other",
+    } };
+    const profile: Profile = .{
+        .write_roots = &.{"/s/session"},
+        .own = &.{"/h/.agy"},
+        .read_roots = &.{ "/usr", "/lib32" },
+        .hide = &.{.{ .path = "/s", .tree = true }},
+        .reveal = &.{
+            .{ .path = "/s/session", .write = true },
+            .{ .path = "/b/exe", .write = false },
+        },
+        .socket_prefixes_deny = &.{"/tmp/m/"},
+        .sockets_allow = &.{"/tmp/m/own"},
+        .net = .{ .mode = .on },
+    };
+    const argv = try wrap(arena, list.probe(), &profile, &.{"/bin/true"}, "");
+    const joined = try std.mem.join(arena, " ", argv);
+    try testing.expectEqualStrings(BWRAP ++ " --ro-bind /usr /usr --dev /dev --proc /proc" ++
+        " --bind /s/session /s/session --bind /h/.agy /h/.agy --tmpfs /s" ++
+        " --bind /s/session /s/session --ro-bind /b/exe /b/exe --bind /tmp/m/own /tmp/m/own" ++
+        " --unshare-pid --die-with-parent -- /bin/true", joined);
 }
 
 test "sandbox bwrap: missing roots entries leave the project .ymir folder writable" {

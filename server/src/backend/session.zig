@@ -2437,6 +2437,24 @@ test "backend_session rule 4: an agy native tool stops the child before its resu
                 "\"kind\":\"execute\",\"status\":\"in_progress\"}",
             .tool = "run_command",
         },
+        // A tool_call with no name and no title: ymir cannot tell what runs, so it stops.
+        .{
+            .update = "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"n1\"," ++
+                "\"kind\":\"execute\",\"status\":\"in_progress\"}",
+            .tool = "tool",
+        },
+        // No name: a title that only ends like the codemode tool does not pass.
+        .{
+            .update = "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"n1\"," ++
+                "\"title\":\"Run echo mcp_ymir_codemode\",\"status\":\"in_progress\"}",
+            .tool = "Run echo mcp_ymir_codemode",
+        },
+        // No name: a codemode word without the exact tool name does not pass.
+        .{
+            .update = "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"n1\"," ++
+                "\"title\":\"Run codemode\",\"status\":\"in_progress\"}",
+            .tool = "Run codemode",
+        },
     };
     for (cases) |case| {
         var adapter = try AcpAdapter.init(testing.allocator, desc.tool_name, desc.login_hint);

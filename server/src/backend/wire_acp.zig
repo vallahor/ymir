@@ -549,7 +549,10 @@ fn decode_update(
 
             const raw_name = wire.json_str(upd, "name");
             const raw_title = wire.json_str(upd, "title");
-            if (!self.open_tools.contains(call_id) and (raw_name.len > 0 or raw_title.len > 0)) {
+            // A `tool_call` opens a tool even with no name and no title: such a tool maps to
+            // `tool`, which is not codemode, so the session stops the child.
+            const opens = kind == .tool_call or raw_name.len > 0 or raw_title.len > 0;
+            if (!self.open_tools.contains(call_id) and opens) {
                 const mapped = self.map_tool_name(raw_name, raw_title);
                 const args = try extract_tool_args_json(arena, upd);
                 const key = try self.gpa.dupe(u8, call_id);
@@ -903,16 +906,14 @@ fn map_tool_name(self: *const AcpAdapter, raw_name: []const u8, raw_title: []con
         if (std.mem.eql(u8, raw_name, self.tool_name)) return wire.CODEMODE_TOOL;
         return raw_name;
     }
-    const bare = std.mem.trimEnd(u8, raw_title, "?");
-    if (std.mem.eql(u8, bare, self.tool_name) or
-        std.mem.endsWith(u8, bare, self.tool_name) or
-        std.mem.eql(u8, bare, "codemode") or
-        std.mem.endsWith(u8, bare, " codemode") or
-        std.mem.endsWith(u8, bare, "__codemode"))
-    {
-        return wire.CODEMODE_TOOL;
+    // No name: only an exact codemode title passes, the tool name or the `Run <name>` title
+    // that agy writes for it. A suffix match would let a native `Run echo mcp_ymir_codemode`
+    // pass.
+    if (std.mem.eql(u8, raw_title, self.tool_name)) return wire.CODEMODE_TOOL;
+    if (std.mem.cutPrefix(u8, raw_title, "Run ")) |rest| {
+        if (std.mem.eql(u8, rest, self.tool_name)) return wire.CODEMODE_TOOL;
     }
-    if (bare.len > 0) return bare;
+    if (raw_title.len > 0) return raw_title;
     return "tool";
 }
 

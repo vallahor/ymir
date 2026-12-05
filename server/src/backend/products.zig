@@ -187,6 +187,8 @@ pub const ANTIGRAVITY: Descriptor = .{
         "TMPDIR",
         "PYTHONUNBUFFERED",
         "ANTIGRAVITY_HARNESS_PATH",
+        // The ssh agent signs as the user; the model proxy profile also denies its socket.
+        "SSH_AUTH_SOCK",
     },
     .env_drop_prefix = &.{
         "GOOGLE_CLOUD_",
@@ -214,6 +216,9 @@ pub const ANTIGRAVITY: Descriptor = .{
         "~/.cache/antigravity-cli",
         "~/Library/Application Support/antigravity-cli",
     },
+    // agy is only a model proxy: ymir runs every tool through codemode (user decision
+    // 2026-12-04, docs/design/antigravity-permissions-review.md).
+    .confinement = .model_proxy,
     .levers = Levers.ALL,
 };
 

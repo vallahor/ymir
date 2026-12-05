@@ -28,8 +28,20 @@ deny: []const Deny = &.{},
 own: []const []const u8 = &.{},
 /// Accepted input spellings for selection when a hidden target becomes verifiable.
 own_names: []const []const u8 = &.{},
+/// Paths inside the hidden trees that the process may use again, written after the hides: a
+/// model proxy's own session folder inside ymir's state, the bridge binary it starts.
+reveal: []const Reveal = &.{},
 /// Unix sockets no process may connect to (the ssh agent signs as the user).
 sockets_deny: []const []const u8 = &.{},
+/// Path prefixes (not trees) of Unix sockets no process may connect to: the MCP sockets of
+/// other ymir sessions. Linux holds them only with `read_roots` (the folders are not bound).
+socket_prefixes_deny: []const []const u8 = &.{},
+/// Unix sockets the process may connect to after every socket denial: a model proxy's own MCP
+/// socket.
+sockets_allow: []const []const u8 = &.{},
+/// The trees the process may read besides the write roots, its own trees and the reveals;
+/// null: every path but the hides and denials. A model proxy reads only these.
+read_roots: ?[]const []const u8 = null,
 /// Keep the names as well as the targets: a link can move before the next launch.
 source: ?LaunchSource = null,
 /// Folders and links on the way to a hidden, denied or read-only path: a move of one of
@@ -137,6 +149,12 @@ pub const Hide = struct {
     tree: bool,
 };
 
+/// A path that a later rule opens again after the hides: readable, and writable when `write`.
+pub const Reveal = struct {
+    path: []const u8,
+    write: bool,
+};
+
 pub const Net = struct {
     mode: NetMode = .allowlist,
     /// The proxy's ports on 127.0.0.1; 0 when the proxy did not start.
@@ -174,8 +192,16 @@ pub fn key(profile: *const Profile) u64 {
         hasher.update(&.{@intFromBool(deny.read)});
     }
     hasher.update("|");
+    for (profile.reveal) |item| {
+        hash_text(&hasher, item.path);
+        hasher.update(&.{@intFromBool(item.write)});
+    }
+    hasher.update("|");
     hash_list(&hasher, profile.own);
     hash_list(&hasher, profile.sockets_deny);
+    hash_list(&hasher, profile.socket_prefixes_deny);
+    hash_list(&hasher, profile.sockets_allow);
+    if (profile.read_roots) |roots| hash_list(&hasher, roots) else hasher.update("*");
     hash_list(&hasher, profile.guarded);
     hash_list(&hasher, profile.protected_entries);
     for (profile.mount_guards) |rule| {
@@ -307,6 +333,50 @@ pub const CACHE_TREES = [_][]const u8{ ".cache", "Library/Caches", ".npm", ".car
 pub const LIST_MAX = 128;
 /// The most folders above one path that the guard walks.
 const DEPTH_MAX = 64;
+/// The most folders above a revealed or readable path whose metadata Seatbelt gives back
+/// (`write_ancestors`): a deeper path is refused (`check_depth`), not opened in part.
+pub const ANCESTORS_MAX = 64;
+
+/// The system trees a process with `read_roots` reads: programs, libraries, the system
+/// configuration and devices. User folders are not in the list. macOS: `/etc`, `/var` and
+/// `/tmp` are links at the root; the entry opens the link, not the folder it names.
+pub const SYSTEM_READS: []const []const u8 = switch (builtin.os.tag) {
+    .macos => &.{
+        "/System",         "/usr",                "/bin", "/sbin", "/Library", "/private/etc",
+        "/private/var/db", "/private/var/select", "/dev", "/etc",  "/var",     "/tmp",
+    },
+    else => &.{
+        "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/run/systemd/resolve",
+    },
+};
+
+/// The number of folders above `path` (an absolute path): its components.
+fn ancestor_count(path: []const u8) u32 {
+    var current = path;
+    var count: u32 = 0;
+    while (std.fs.path.dirname(current)) |parent| {
+        if (count > ANCESTORS_MAX) break;
+        current = parent;
+        count += 1;
+    }
+    return count;
+}
+
+/// Refuses a profile with a revealed, readable or own path more than `ANCESTORS_MAX` folders
+/// deep: Seatbelt would not give the metadata of the folders above it back.
+pub fn check_depth(profile: *const Profile) error{PathTooDeep}!void {
+    for (profile.reveal) |item| {
+        if (ancestor_count(item.path) > ANCESTORS_MAX) return error.PathTooDeep;
+    }
+    const lists = [_][]const []const u8{
+        profile.read_roots orelse &.{}, profile.write_roots, profile.own,
+    };
+    for (lists) |list| {
+        for (list) |path| {
+            if (ancestor_count(path) > ANCESTORS_MAX) return error.PathTooDeep;
+        }
+    }
+}
 /// The most linked worktrees whose `config.worktree` stays read-only.
 const WORKTREES_MAX = 64;
 
@@ -633,7 +703,7 @@ fn make_hooks(arena: std.mem.Allocator, io: std.Io, git: []const u8) error{OutOf
     return true;
 }
 
-const GitTop = struct {
+pub const GitTop = struct {
     /// The git top of the folder, else the folder itself.
     root: []const u8,
     /// Git's common dir; empty: none.
@@ -642,7 +712,7 @@ const GitTop = struct {
 
 /// The first folder at or above `cwd` with a `.git` folder or a `.git` file
 /// (`gitdir: <common>/worktrees/<name>` for a linked worktree).
-fn git_top(arena: std.mem.Allocator, io: std.Io, cwd: []const u8) error{OutOfMemory}!GitTop {
+pub fn git_top(arena: std.mem.Allocator, io: std.Io, cwd: []const u8) error{OutOfMemory}!GitTop {
     var folder = cwd;
     for (0..DEPTH_MAX) |_| {
         const git = try std.fs.path.join(arena, &.{ folder, ".git" });

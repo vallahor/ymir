@@ -190,6 +190,16 @@ pub const Levers = struct {
     };
 };
 
+/// How the OS sandbox wraps a backend child.
+pub const Confinement = enum {
+    /// The `agent_backend` profile, while the session's process sandbox is on.
+    session_switch,
+    /// A model proxy: always its own profile, whatever the process sandbox setting says. The
+    /// project, ymir's state and the floor's secrets are hidden, and the child starts in its
+    /// session folder. Where no OS sandbox works, the child does not start.
+    model_proxy,
+};
+
 /// Static data describing one external agent product.
 pub const Descriptor = struct {
     /// Provider id of the route (`claude-code`, `antigravity`).
@@ -234,6 +244,7 @@ pub const Descriptor = struct {
     max_children: u32 = DEFAULT_MAX_CHILDREN,
     /// Product's own writable trees for the sandbox profile.
     sandbox_trees: []const []const u8 = &.{},
+    confinement: Confinement = .session_switch,
     /// Required isolation levers verified at descriptor load.
     levers: Levers = .{},
     /// Maximum duration in ms for one MCP `tools/call` before clamping waits (`0` = unlimited).
