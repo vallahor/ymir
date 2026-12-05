@@ -1040,21 +1040,51 @@ pub fn main_strip(
 ) Error!bool {
     try strip_begin(ctx, sizes, "center_tabs");
     const active = app.active_worker_tab();
+    const btw_on = app.btw_active();
+    const btw_shown = app.btw_tab();
     view.dock_main = try ctx.make_id(@src(), .none);
     {
         var tree = elements.open(ctx);
         defer tree.close();
         try tree.lower(ctx, Tab.new("Main", .{
-            .active = active == null,
+            .active = active == null and !btw_on,
             .underlined = underlined,
             .join = .flush_left,
             // Main drags the chat panel anywhere; a worker tab moves along its strip.
             .drag = .both,
         }).with_id(view.dock_main).tag("main_tab"));
     }
-    if (Tab.action(ctx, view.dock_main) == .select and active != null) {
-        app.activate_worker_tab(null);
-        ctx.refresh(@src());
+    if (Tab.action(ctx, view.dock_main) == .select) {
+        if (active != null) app.activate_worker_tab(null);
+        if (btw_on) app.ask(.btw_leave);
+        if (active != null or btw_on) ctx.refresh(@src());
+    }
+    if (btw_shown) {
+        const btw_id = try ctx.make_id(@src(), .none);
+        {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, Tab.new("/btw", .{
+                .active = active == null and btw_on,
+                .close_tag = "btw_close",
+            }).with_id(btw_id).tag("btw_tab"));
+        }
+        try ymui.Tooltip.new(btw_id)
+            .text(@import("Btw.zig").TEXT_TIP)
+            .side(.below)
+            .show(ctx);
+        switch (Tab.action(ctx, btw_id)) {
+            .none => {},
+            .select => {
+                if (active != null) app.activate_worker_tab(null);
+                if (!btw_on) app.ask(.{ .btw = .side });
+                ctx.refresh(@src());
+            },
+            .close => {
+                app.ask(.btw_close);
+                ctx.refresh(@src());
+            },
+        }
     }
     const picked = try view_launcher(view, ctx, sizes, .center, app, &app.terminals);
     var act: TabAction = .none;
@@ -1372,14 +1402,28 @@ fn view_launcher(
             tabs.selected = null;
         }
     }
-    const names = .{ "Image", "/btw" };
-    const icons = .{ .file, .message_square };
-    inline for (names, icons) |name, icon| {
-        _ = try ymui.list_item(ctx, @src(), name, .{
-            .key = .{ .text = name },
-            .icon = icon,
-            .disabled = true,
-        });
+    const can_btw = if (app) |current| current.current() != null else false;
+    const ExtraEntry = struct { kind: enum { image, btw }, name: []const u8, icon: Icon };
+    const extra_entries = [_]ExtraEntry{
+        .{ .kind = .image, .name = "Image", .icon = .file },
+        .{ .kind = .btw, .name = "/btw", .icon = .message_square },
+    };
+    inline for (extra_entries) |entry| {
+        const disabled = switch (entry.kind) {
+            .image => true,
+            .btw => !can_btw,
+        };
+        if (try ymui.list_item(ctx, @src(), entry.name, .{
+            .key = .{ .text = entry.name },
+            .icon = entry.icon,
+            .disabled = disabled,
+        }) and entry.kind == .btw) {
+            if (app) |current| {
+                current.ask(.{ .btw = .side });
+                view.launcher = .closed;
+                ctx.refresh(@src());
+            }
+        }
     }
     if (app) |current| for (0..current.worker_count()) |i| {
         const worker: u32 = @intCast(i);

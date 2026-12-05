@@ -2108,6 +2108,8 @@ const Runner = struct {
             .refresh_projects,
             .set_worker_model,
             .btw,
+            .btw_leave,
+            .btw_close,
             => return .{},
         }
     }
@@ -2306,6 +2308,8 @@ const Runner = struct {
             .more_sessions,
             .older_items,
             .btw,
+            .btw_leave,
+            .btw_close,
             => {},
             .rename_session => {
                 // The scripted equivalent of the host's session/update. Rename the target,

@@ -194,6 +194,10 @@ pub const Intent = union(enum) {
     refresh_projects,
     /// ⌘N, ⌘⇧T: show the side session of the open session, forked when it has none.
     btw: @import("Btw.zig").Open,
+    /// Return from the active `/btw` side tab to its parent Main session; the `/btw` tab stays.
+    btw_leave,
+    /// Close the `/btw` side tab (delete unused copy, keep used for ⌘⇧T).
+    btw_close,
 };
 
 /// What a key does in the app.
@@ -1739,8 +1743,27 @@ pub const App = struct {
         return app.current_bytes[0..app.current_len];
     }
 
-    pub fn is_current(app: *const App, index: u32) bool {
+    /// True when the session on screen is an active `/btw` side session.
+    pub fn btw_active(app: *const App) bool {
         const id = app.current() orelse return false;
+        return app.btw.is_side(id);
+    }
+
+    /// True when the center tab strip shows the `/btw` tab (src/gui/app_tabs.odin:414, btw_tab).
+    pub fn btw_tab(app: *const App) bool {
+        const id = app.current() orelse return false;
+        return app.btw.is_side(id) or app.btw.side_of(id) != null;
+    }
+
+    /// The session id the sidebar marks current: a `/btw` marks its parent's
+    /// (src/gui/app_btw.odin:26, listed_file).
+    pub fn listed_session(app: *const App) ?[]const u8 {
+        const id = app.current() orelse return null;
+        return app.btw.parent_of(id);
+    }
+
+    pub fn is_current(app: *const App, index: u32) bool {
+        const id = app.listed_session() orelse return false;
         return std.mem.eql(u8, app.session_id(index), id);
     }
 
@@ -1822,11 +1845,13 @@ pub const App = struct {
     /// Live status for a sidebar row; null lets the session summary list decide.
     pub fn ymir_status(app: *const App, index: u32) ?RowStatus {
         if (index >= app.session_count()) return null;
-        if (app.is_current(index)) {
-            if (app.card.request_len > 0) return .waiting;
-            if (app.turn_running() or app.prompt_wait) return .running;
-            if (app.timeline.turn_status == .failed or app.agent_exited) return .failed;
-            return null;
+        if (app.current()) |cur| {
+            if (std.mem.eql(u8, app.session_id(index), cur)) {
+                if (app.card.request_len > 0) return .waiting;
+                if (app.turn_running() or app.prompt_wait) return .running;
+                if (app.timeline.turn_status == .failed or app.agent_exited) return .failed;
+                return null;
+            }
         }
         return switch (app.session_status(index)) {
             .running => .running,
@@ -1953,6 +1978,11 @@ pub const App = struct {
         }
         if (app.active_worker_tab()) |tab| {
             app.close_worker_tab(tab);
+            ctx.refresh(@src());
+            return true;
+        }
+        if (app.btw_active()) {
+            app.ask(.btw_close);
             ctx.refresh(@src());
             return true;
         }
@@ -2227,8 +2257,15 @@ pub const App = struct {
             if (app.session_panel_keeps.items.len < SESSION_PANEL_KEEPS_MAX) {
                 try app.session_panel_keeps.ensureUnusedCapacity(app.gpa, 1);
             }
+            const same_root = if (app.current()) |old|
+                std.mem.eql(u8, app.btw.parent_of(old), app.btw.parent_of(id))
+            else
+                false;
+            const kept_workers = if (same_root) app.workers else null;
             if (app.current() != null) {
-                if (!app.order_pending) try app.views.items[0].keep(app.gpa, &app.workers);
+                if (!same_root and !app.order_pending) {
+                    try app.views.items[0].keep(app.gpa, &app.workers);
+                }
                 app.views.items[0].panel_seen = true;
                 app.views.items[0].panel_hidden = app.panels.hidden.get(.right);
                 app.views.items[0].viewed_ms = app.next_view_ms(app.toasts.live_ms orelse 0);
@@ -2257,6 +2294,7 @@ pub const App = struct {
                 app.composer.restore(app.gpa, &slot.queue.recovered, &slot.queue.continuation);
             }
             app.clear_session_view();
+            if (kept_workers) |workers| app.workers = workers;
             app.load_session_panel_keep(id);
         }
         @memcpy(app.current_bytes[0..id.len], id);
@@ -2682,7 +2720,7 @@ pub const App = struct {
     }
 
     /// Asks the server for `intent` unless the frame asked for another one first.
-    fn ask(app: *App, intent: Intent) void {
+    pub fn ask(app: *App, intent: Intent) void {
         if (app.intent == .none) app.intent = intent;
     }
 
@@ -5241,7 +5279,7 @@ pub const App = struct {
         var flow: ?elements.Tree = null;
         if (pixels) {
             const empty = app.timeline.row_count() == 0 and !app.timeline.busy();
-            const underlined = before == null and empty and
+            const underlined = before == null and !app.btw_active() and empty and
                 center.timeline_lines > center.flow_lines;
             if (try diff_view.main_strip(&app.diff, ctx, sizes, app, underlined)) {
                 if (!app.panels.shown(.right)) app.toggle_side(.right);
@@ -5250,7 +5288,7 @@ pub const App = struct {
             flow = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
                 .size_full());
         } else if (center.cell_tab) {
-            if (app.worker_tab_count() > 0) {
+            if (app.worker_tab_count() > 0 or app.btw_tab()) {
                 if (try diff_view.main_strip(&app.diff, ctx, sizes, app, false)) {
                     if (!app.panels.shown(.right)) app.toggle_side(.right);
                 }
@@ -7107,7 +7145,7 @@ pub const App = struct {
             .main => app.activate_worker_tab(null),
             .worker => |index| app.open_worker(index),
             .session => |index| {
-                if (index < app.session_count() and !app.is_current(index)) {
+                if (index < app.session_count() and (!app.is_current(index) or app.btw_active())) {
                     app.ask(.{ .open = index });
                     app.focus = .composer;
                 }
@@ -7280,7 +7318,7 @@ pub const App = struct {
                 ctx.handle(event, @src());
                 if (app.intent != .none) continue;
                 const index = jump.target(app) orelse continue;
-                if (app.is_current(index)) continue;
+                if (app.is_current(index) and !app.btw_active()) continue;
                 app.ask(.{ .open = index });
                 app.focus = .composer;
                 continue;
@@ -7347,13 +7385,29 @@ pub const App = struct {
     /// Control+Tab, Control+Shift+Tab: the next or previous center tab, wrapping. Main, then
     /// the worker tabs in the order shown (src/gui/app_tabs.odin:442, center_tab_step).
     fn center_tab_step(app: *App, step: TabStep) void {
-        const count = app.worker_tab_count() + 1;
-        const shown: u32 = if (app.active_worker_tab()) |tab| tab + 1 else 0;
-        const next = switch (step) {
-            .next => (shown + 1) % count,
-            .previous => (shown + count - 1) % count,
+        const btw = app.btw_tab();
+        const off: u32 = if (btw) 2 else 1;
+        const count = app.worker_tab_count() + off;
+        if (count <= 1) return;
+        const current_tab: u32 = if (app.active_worker_tab()) |tab|
+            tab + off
+        else if (btw and app.btw_active())
+            1
+        else
+            0;
+        const next: u32 = switch (step) {
+            .next => (current_tab + 1) % count,
+            .previous => (current_tab + count - 1) % count,
         };
-        app.activate_worker_tab(if (next == 0) null else next - 1);
+        if (next == 0) {
+            if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+            if (app.btw_active()) app.ask(.btw_leave);
+        } else if (btw and next == 1) {
+            if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+            if (!app.btw_active()) app.ask(.{ .btw = .side });
+        } else {
+            app.activate_worker_tab(next - off);
+        }
     }
 
     fn sidebar_key(app: *App, key_command: KeyCommand) void {
