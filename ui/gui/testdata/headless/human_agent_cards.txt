@@ -18,7 +18,7 @@ shot build/headless-shots/human_agent_cards-worker.png 285 60 470 500 scale 1
 # A legacy supervisor has an identity, not an invented human objective or leaked task.
 move 900 800
 wait 800
-move 120 144
+move "=legacy-review-slug"
 wait "=legacy-review-slug" 3000
 expect "=supervisor"
 wait "Task: Tally the rest" 3000
@@ -28,7 +28,7 @@ expect-not "Description: Preserve saved entries"
 dump "Task:"
 shot build/headless-shots/human_agent_cards-legacy-supervisor.png 285 60 470 500 scale 1
 # Opening the worker still selects its unchanged execution transcript.
-click 380 48
+click "=Keep entry storage reliable"
 wait "Counting now" 5000
 dclick "=Counting now"
 key cmd+c
@@ -36,7 +36,7 @@ expect-clip "=Counting"
 # Fixed 1400x900, density 1 fixture: target the first title line at y=180.
 # A substring also matches the top tab. The new run must verify this row target.
 dump "Keep entry"
-move 120 180
+move "=Keep entry storage reliable" #2
 wait "=Keep entry storage reliable" 3000
 key cmd+c
 expect-clip "=Counting"

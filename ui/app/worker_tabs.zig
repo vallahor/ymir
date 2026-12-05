@@ -303,6 +303,7 @@ pub const Meta = struct {
             .state = state,
             .role = self.role,
             .specialty = self.specialty,
+            .agent = self.agent.get(),
             .activity = self.activity,
             .reason = self.reason,
             .cleanup = self.cleanup,
@@ -340,6 +341,7 @@ fn parse_cleanup_phase(phase: []const u8) worker_activity.CleanupPhase {
 pub const BackgroundMeta = struct {
     role: worker_activity.WorkerRole = .unknown,
     specialty: worker_activity.WorkerSpecialty = .unknown,
+    agent: InlineText(AGENT_BYTES_MAX) = .{},
     needs_you: bool = false,
     paused: bool = false,
     diff_add: i32 = 0,
@@ -725,6 +727,7 @@ pub const Background = struct {
                 if (bg_meta.role == .unknown) bg_meta.role = .worker;
                 bg_meta.specialty = .review;
             }
+            if (entry.agent.len > 0) bg_meta.agent.set(entry.agent);
             if (entry.name.len > 0) bg_meta.name.set(entry.name);
             if (entry.of.len > 0) bg_meta.of.set(entry.of);
             if (entry.parent_id.len > 0) bg_meta.parent_id.set(entry.parent_id);
@@ -1727,4 +1730,30 @@ test "worker_tabs: the context ring is the last model call, not the run's token 
     try testing.expectEqual(@as(i64, 605_656), sums.input);
     const last = Meta.from_wire(.{ .session = "yw_last", .state = "running", .context_tokens = 63_144 });
     try testing.expectEqual(@as(i64, 63_144), last.ctx_tokens);
+}
+
+test "worker_tabs: snapshot carries the wire agent for role metadata labels" {
+    var buf: [worker_activity.METADATA_BYTES_MAX]u8 = undefined;
+    const worker_meta = Meta.from_wire(.{
+        .session = "yw_s",
+        .state = "running",
+        .agent = "worker",
+    });
+    const worker_snap = worker_meta.snapshot(.running);
+    try testing.expectEqualStrings("worker", worker_snap.agent);
+    try testing.expectEqualStrings(
+        "worker",
+        worker_activity.worker_metadata_label(worker_snap, &buf),
+    );
+    const sup_meta = Meta.from_wire(.{
+        .session = "yw_t",
+        .state = "running",
+        .agent = "supervisor",
+    });
+    const sup_snap = sup_meta.snapshot(.running);
+    try testing.expectEqualStrings("supervisor", sup_snap.agent);
+    try testing.expectEqualStrings(
+        "supervisor",
+        worker_activity.worker_metadata_label(sup_snap, &buf),
+    );
 }
