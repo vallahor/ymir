@@ -90,15 +90,35 @@ pub const Pty = struct {
         _ = c.close(pty.slave);
         pty.* = undefined;
     }
+
+    /// Kills `pid`, closes the master so tty drain cannot stall exit, and reaps with a limit.
+    pub fn kill_and_reap(pty: *Pty, pid: posix.pid_t) void {
+        _ = c.kill(-pid, .KILL);
+        _ = c.kill(pid, .KILL);
+        pty.close_master();
+        reap_bounded(pid);
+    }
 };
+
+fn reap_bounded(pid: posix.pid_t) void {
+    var status: c_int = 0;
+    for (0..POLLS_MAX) |_| {
+        const rc = c.waitpid(pid, &status, c.W.NOHANG);
+        if (rc == pid) return;
+        if (rc < 0 and posix.errno(rc) != .INTR) return;
+        testing.io.sleep(.fromMilliseconds(5), .awake) catch return;
+    }
+}
 
 fn run_fixture(mode: []const u8, output: *[OUTPUT_BYTES_MAX]u8) !Outcome {
     // skip: missing test_options.restore_fixture build artifact.
     if (test_options.restore_fixture.len == 0) return error.SkipZigTest;
-    const master = posix_openpt(open_flags(.{ .ACCMODE = .RDWR, .NOCTTY = true }));
+    var master = posix_openpt(open_flags(.{ .ACCMODE = .RDWR, .NOCTTY = true }));
     // skip: cannot allocate a PTY (posix_openpt failed).
     if (master < 0) return error.SkipZigTest;
-    defer _ = c.close(master);
+    defer if (master >= 0) {
+        _ = c.close(master);
+    };
     try testing.expectEqual(0, grantpt(master));
     try testing.expectEqual(0, unlockpt(master));
     var path_buffer: [256]u8 = undefined;
@@ -133,7 +153,9 @@ fn run_fixture(mode: []const u8, output: *[OUTPUT_BYTES_MAX]u8) !Outcome {
     }
     if (!ended) {
         _ = c.kill(pid, .KILL);
-        _ = c.waitpid(pid, &status, 0);
+        _ = c.close(master);
+        master = -1;
+        reap_bounded(pid);
         return error.FixtureTimeout;
     }
     len = read_available(master, output, len);
@@ -291,8 +313,7 @@ test "stop: SIGTSTP restores, SIGCONT enters again; a dropped stop enters again 
         }
         try testing.io.sleep(.fromMilliseconds(5), .awake);
     } else {
-        _ = c.kill(pid, .KILL);
-        _ = c.waitpid(pid, &status, 0);
+        pty.kill_and_reap(pid);
         return error.FixtureTimeout;
     }
     // In an orphaned process group the system drops SIGTSTP: the fixture enters again at once
@@ -316,8 +337,7 @@ test "stop: SIGTSTP restores, SIGCONT enters again; a dropped stop enters again 
         try testing.io.sleep(.fromMilliseconds(5), .awake);
     }
     if (!ended) {
-        _ = c.kill(pid, .KILL);
-        _ = c.waitpid(pid, &status, 0);
+        pty.kill_and_reap(pid);
         return error.FixtureTimeout;
     }
     len = read_available(pty.master, &output, len);
