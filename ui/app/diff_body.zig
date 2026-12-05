@@ -549,23 +549,32 @@ pub const Body = struct {
             .bg(.surface).border_1().border_color(.border_focus).overlay_border()
             .rounded(.card).popup_shadow());
         defer card.end(ctx);
-        try body.draw_comment(ctx);
+        try body.draw_comment(ctx, card.id);
         return height;
     }
 
     /// The comment, then the keys and Cancel, Prompt and Add to prompt: right to left, the
     /// primary at the edge (reference: src/gui/app_diff_sel.odin:258-297).
-    fn draw_comment(body: *Body, ctx: *Context) Error!void {
+    fn draw_comment(body: *Body, ctx: *Context, card_id: ymui.Id) Error!void {
         var buffer: ymui.Editor.TextBuffer = .{
             .bytes = &body.comment_bytes,
             .len = body.comment_len,
         };
+        const wrap_w: ?f32 = if (ctx.box_of(card_id)) |c| blk: {
+            const inner = c.width - @as(f32, @floatFromInt(
+                2 * ctx.metrics.space(.md) +
+                    2 * ymui.element.box_padding(&ctx.metrics, .text_pad, .hairline) +
+                    ctx.metrics.border(.thin),
+            ));
+            break :blk if (inner > 0) inner else null;
+        } else null;
         _ = try ymui.Editor.new(.none).value(&buffer)
             .tag("diff_comment")
             .placeholder("Add a comment…")
             .placeholder_focused(true)
             .lines(2)
             .height(.grow)
+            .wrap_width(wrap_w)
             .focus(if (body.comment_focus) true else null)
             .show(ctx, @src());
         body.comment_focus = false;

@@ -127,6 +127,8 @@ pub const Intent = union(enum) {
     start_worktree,
     /// Send the composer's text: `turn/start` (with no open session, make one first).
     submit: wire.TurnMode,
+    /// Send `direct_prompt` as a turn (`turn/start`) without touching the composer draft.
+    send_prompt,
     /// Request a context summary without submitting a prompt.
     compact,
     /// Send `/compact` silently to fold the context on the next request.
@@ -661,6 +663,8 @@ pub const App = struct {
     worker_bar_bottom: bool = false,
     /// The worker bar's height in the last layout (pixels); null: not measured yet.
     worker_bar_height: ?f32 = null,
+    /// Standalone prompt text queued by `Intent.send_prompt` (e.g., Diff comment Prompt).
+    direct_prompt: std.ArrayList(u8) = .empty,
 
     pub const SESSION_PANEL_KEEPS_MAX = 64;
     /// The panel choices of a session's own view, or of a worker view by its id.
@@ -722,6 +726,7 @@ pub const App = struct {
         app.view.deinit(app.gpa);
         app.queues.deinit(app.gpa);
         app.pending.deinit(app.gpa);
+        app.direct_prompt.deinit(app.gpa);
         app.composer.deinit(app.gpa);
         app.images.deinit(app.gpa);
         app.paths.deinit(app.gpa);
@@ -2797,11 +2802,20 @@ pub const App = struct {
             .cleanup_request,
             .rename_session,
             .refresh_projects,
+            .send_prompt,
             => {},
             .older_items => |target| if (target != .worker) return .none,
             else => return .none,
         };
         return intent;
+    }
+
+    pub fn direct_prompt_text(app: *const App) []const u8 {
+        return app.direct_prompt.items;
+    }
+
+    pub fn clear_direct_prompt(app: *App) void {
+        app.direct_prompt.clearRetainingCapacity();
     }
 
     /// Apply a plan poll outcome: append `/plan` chat rows, clear composer if unchanged,
@@ -4385,10 +4399,7 @@ pub const App = struct {
                 if (app.terminals.selected != null) app.focus_terminal(ctx);
             },
             .add_selection => try app.add_diff_selection(ctx),
-            .send_selection => {
-                try app.add_diff_selection(ctx);
-                if (app.diff.body.selection == null) try app.ask_submit(ctx, .queue);
-            },
+            .send_selection => try app.send_diff_selection(ctx),
             .open_file => |file| {
                 if (app.files.open(.{ .path = app.diff.path(@backingInt(file)) })) {
                     app.show_file();
@@ -5691,7 +5702,8 @@ pub const App = struct {
             .project_draft = pixels and app.current() == null,
             .focused = !app.files.finder_shown and !app.view.find.shown and
                 app.focus == .composer and !app.layout_dialog.open and
-                !app.settings_window.shown and !app.diff.body.comment_open and !app.status.more.focused(ctx) and
+                !app.settings_window.shown and !app.diff.body.comment_open and
+                !app.files.body.comment_open and !app.status.more.focused(ctx) and
                 app.status.more.card == .none and
                 (popup == .none or (above and popup != .palette) or
                     (popup == .card and !app.card.armed and !app.card.ask.active() and
@@ -7042,10 +7054,7 @@ pub const App = struct {
         switch (app.files.body.pick) {
             .none => {},
             .add => try app.add_file_selection(ctx),
-            .send => {
-                try app.add_file_selection(ctx);
-                if (app.files.body.selection == null) try app.ask_submit(ctx, .queue);
-            },
+            .send => try app.send_file_selection(ctx),
         }
         if (app.files.wanted_path() != null) {
             app.ask(.read_path);
@@ -7083,6 +7092,33 @@ pub const App = struct {
         ctx.refresh(@src());
     }
 
+    fn send_file_selection(app: *App, ctx: *Context) Error!void {
+        const selection = app.files.body.selection orelse return;
+        const path = app.files.open_path() orelse return;
+        const prompt = composer_file.Composer.format_file_prompt(
+            app.gpa,
+            app.files.source.items,
+            app.files.lines.items,
+            selection,
+            path,
+            app.files.body.comment(),
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WriteFailed => {
+                app.composer.set_notice(.failure, "Cannot add selected lines", .{});
+                return;
+            },
+        };
+        defer app.gpa.free(prompt);
+        app.direct_prompt.clearRetainingCapacity();
+        try app.direct_prompt.appendSlice(app.gpa, prompt);
+        app.files.body.clear_selection();
+        app.panel_maxed = false;
+        ctx.focus = .none;
+        app.intent = .send_prompt;
+        ctx.refresh(@src());
+    }
+
     fn add_diff_selection(app: *App, ctx: *Context) Error!void {
         const selection = app.diff.body.selection orelse return;
         const added = app.composer.append_diff(
@@ -7107,6 +7143,31 @@ pub const App = struct {
         } else {
             app.composer.set_notice(.info, "Make room in the draft to add these lines", .{});
         }
+        ctx.refresh(@src());
+    }
+
+    fn send_diff_selection(app: *App, ctx: *Context) Error!void {
+        const selection = app.diff.body.selection orelse return;
+        const prompt = composer_file.Composer.format_diff_prompt(
+            app.gpa,
+            &app.diff.rows,
+            selection,
+            app.diff.path(selection.file),
+            app.diff.body.comment(),
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WriteFailed => {
+                app.composer.set_notice(.failure, "Cannot add selected lines", .{});
+                return;
+            },
+        };
+        defer app.gpa.free(prompt);
+        app.direct_prompt.clearRetainingCapacity();
+        try app.direct_prompt.appendSlice(app.gpa, prompt);
+        app.diff.body.clear_selection();
+        app.panel_maxed = false;
+        ctx.focus = .none;
+        app.intent = .send_prompt;
         ctx.refresh(@src());
     }
 

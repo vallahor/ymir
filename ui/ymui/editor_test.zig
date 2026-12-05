@@ -249,3 +249,67 @@ test "ymui wave7 editor: reject a span past the buffer" {
     try screen.source.set("let one = 1");
     try testing.expectError(error.InvalidCodeSpan, renderer.run_frame(ctx, &recording, &screen));
 }
+
+const GrowEditorScreen = struct {
+    buffer: TextBuffer,
+    wrap_width: ?f32 = null,
+    height: f32 = 80,
+
+    pub fn run(screen: *GrowEditorScreen, ctx: *context.Context) context.Error!void {
+        const elements = @import("elements.zig");
+        const box = try elements.open(ctx).begin_and_close(ctx, elements.div().at(@src())
+            .flex_col().w(.grow).h(.{ .fixed = screen.height }));
+        defer box.end(ctx);
+        _ = try Editor.new(.none).value(&screen.buffer)
+            .tag("grow_editor")
+            .lines(2)
+            .height(.grow)
+            .wrap_width(screen.wrap_width)
+            .focus(true)
+            .show(ctx, @src());
+    }
+};
+
+test "ymui editor: multiline empty leading line keeps row height aligned with caret" {
+    const ctx = try context.Context.create(gpa, .{ .reduce_motion = true });
+    defer ctx.destroy(gpa);
+    var recording: Testing = .init(gpa, Metrics.pixels(.{ .width = 360, .height = 140 }, 1));
+    defer recording.deinit();
+    var bytes: [128]u8 = undefined;
+    var screen: GrowEditorScreen = .{ .buffer = .init(&bytes) };
+    try screen.buffer.set("\nabc");
+    _ = try recording.settle(ctx, &screen);
+    const frame = try renderer.run_frame(ctx, &recording, &screen);
+    const text_cmd = try find_text(frame, "abc");
+    const caret = frame.extras.caret orelse return error.MissingCaret;
+    try testing.expectApproxEqAbs(text_cmd.box.y, caret.box.y, 0.5);
+    try testing.expectApproxEqAbs(text_cmd.box.x + text_cmd.box.width, caret.box.x, 1.0);
+}
+
+test "ymui editor: caret sits right after typed text on line 1 in grow-height box" {
+    for ([_]f32{ 240, 560 }) |width| {
+        const ctx = try context.Context.create(gpa, .{ .reduce_motion = true });
+        defer ctx.destroy(gpa);
+        var recording: Testing = .init(gpa, Metrics.pixels(.{ .width = width, .height = 140 }, 1));
+        defer recording.deinit();
+        var bytes: [128]u8 = undefined;
+        var screen: GrowEditorScreen = .{
+            .buffer = .init(&bytes),
+            .wrap_width = width - 16,
+        };
+        _ = try recording.settle(ctx, &screen);
+        try recording.write_text("abc");
+        _ = try recording.settle(ctx, &screen);
+        const frame = try renderer.run_frame(ctx, &recording, &screen);
+        const text_cmd = try find_text(frame, "abc");
+        const caret = frame.extras.caret orelse return error.MissingCaret;
+        try testing.expectApproxEqAbs(text_cmd.box.y, caret.box.y, 0.5);
+        try testing.expectApproxEqAbs(text_cmd.box.x + text_cmd.box.width, caret.box.x, 1.0);
+        try recording.write_text(" ");
+        _ = try recording.settle(ctx, &screen);
+        const spaced = try renderer.run_frame(ctx, &recording, &screen);
+        const spaced_caret = spaced.extras.caret orelse return error.MissingCaret;
+        try testing.expectApproxEqAbs(text_cmd.box.y, spaced_caret.box.y, 0.5);
+        try testing.expect(spaced_caret.box.x > caret.box.x);
+    }
+}
