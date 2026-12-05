@@ -714,3 +714,43 @@ test "worker tab: double-click selects a word and Cmd+C copies it" {
     _ = try t.settle(ctx, &app);
     try T.expectEqualStrings("Counting", t.clipboard_text());
 }
+
+test "worker tab rules: dock Worker panel shows loading spinner or EmptyState with action" {
+    const widths = [_]f32{ 1120, 1480 };
+    for (widths) |w| {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .pixels(.{ .width = w, .height = 720 }, 1));
+        defer t.deinit();
+        try app.set_current("root");
+        app.dock_open(.worker, app.dock.find(.views).leaf);
+
+        // Loading state: spinner shown, no empty text.
+        app.workers.loading = true;
+        _ = try t.settle(ctx, &app);
+        try T.expect(ctx.find_tag("worker_panel_loading") != null);
+        try T.expect(ctx.find_tag("worker_panel_loading_spinner") != null);
+        try T.expect(ctx.find_tag("worker_panel_empty") == null);
+        try T.expect(std.mem.find(u8, t.recorded(), "Loading workers…") != null);
+        try T.expect(std.mem.find(u8, t.recorded(), "No worker open") == null);
+
+        // Empty with no workers in roster: EmptyState without Open button.
+        try T.expect(!app.load_workers(&.{}));
+        _ = try t.settle(ctx, &app);
+        try T.expect(ctx.find_tag("worker_panel_empty") != null);
+        try T.expect(ctx.find_tag("worker_panel_open") == null);
+        try T.expect(std.mem.find(u8, t.recorded(), "No worker open") != null);
+
+        // Empty with a worker in roster: Open worker action opens it.
+        try T.expect(!app.load_workers(&.{.{ .session = "w_done", .state = "done" }}));
+        _ = try t.settle(ctx, &app);
+        const empty_box = ctx.box_of(ctx.find_tag("worker_panel_empty").?).?;
+        const open_box = ctx.box_of(ctx.find_tag("worker_panel_open").?).?;
+        try T.expect(open_box.y >= empty_box.y);
+        try t.click_tag(ctx, "worker_panel_open");
+        _ = try t.settle(ctx, &app);
+        try T.expectEqual(1, app.worker_tab_count());
+    }
+}

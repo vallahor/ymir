@@ -16,15 +16,23 @@ const Error = context.Error;
 const Key = id_file.Key;
 const Source = std.lang.SourceLocation;
 
+pub const Variant = enum(u8) {
+    /// Full empty state for a page or panel: centered icon, heading title, description and action.
+    default,
+    /// Compact empty state for menus and list sections: left-aligned, tight padding, small text.
+    compact,
+};
+
 options: Options,
 
 const Options = struct {
     title: []const u8,
     key: Key = .none,
     tag: []const u8 = "",
+    variant: Variant = .default,
     disabled: bool = false,
     tab_index: u16 = 0,
-    icon: command.Icon = .circle_alert,
+    icon: ?command.Icon = null,
     description: []const u8 = "",
     /// Empty: no action button.
     action: []const u8 = "",
@@ -35,6 +43,12 @@ const Options = struct {
 pub fn new(title: []const u8) EmptyState {
     assert(title.len > 0);
     return .{ .options = .{ .title = title } };
+}
+
+pub fn variant(state: EmptyState, value: Variant) EmptyState {
+    var next = state;
+    next.options.variant = value;
+    return next;
 }
 
 pub fn key(state: EmptyState, value: Key) EmptyState {
@@ -98,20 +112,64 @@ pub fn tab_index(state: EmptyState, value: u16) EmptyState {
 /// Returns true when the action fires.
 pub fn show(state: EmptyState, ctx: *Context, src: Source) Error!bool {
     const options = state.options;
+    const is_compact = options.variant == .compact;
+    const shown_icon = options.icon orelse switch (options.variant) {
+        .default => command.Icon.circle_alert,
+        .compact => command.Icon.none,
+    };
     _ = try element.box_begin(ctx, src, .{
         .key = options.key,
         .tag = options.tag,
         .semantic = .group,
         .direction = .column,
-        .align_x = .center,
+        .align_x = if (is_compact) .start else .center,
         .width = .grow,
-        .padding = .md,
-        .gap = .sm,
+        .padding = if (is_compact) .sm else .md,
+        .gap = if (is_compact) .xs else .sm,
     });
     defer element.box_end(ctx);
-    if (options.icon != .none) {
-        _ = try element.label(ctx, @src(), options.icon.glyph(), .{
-            .icon = options.icon,
+    if (is_compact) {
+        if (shown_icon != .none) {
+            _ = try element.box_begin(ctx, @src(), .{
+                .direction = .row,
+                .align_y = .center,
+                .width = .grow,
+                .gap = .xs,
+            });
+            defer element.box_end(ctx);
+            _ = try element.label(ctx, @src(), shown_icon.glyph(), .{
+                .icon = shown_icon,
+                .color = .muted,
+                .wrap = .none,
+            });
+            _ = try element.label(ctx, @src(), options.title, .{
+                .role = .small,
+                .color = .muted,
+            });
+        } else {
+            _ = try element.label(ctx, @src(), options.title, .{
+                .role = .small,
+                .color = .muted,
+            });
+        }
+        if (options.description.len > 0) {
+            _ = try element.label(ctx, @src(), options.description, .{
+                .role = .small,
+                .color = .faint_text,
+            });
+        }
+        if (options.action.len == 0) return false;
+        return Button.draw(ctx, @src(), options.action, .{
+            .tag = options.action_tag,
+            .variant = options.action_variant,
+            .size = .compact,
+            .disabled = options.disabled,
+            .tab_index = options.tab_index,
+        });
+    }
+    if (shown_icon != .none) {
+        _ = try element.label(ctx, @src(), shown_icon.glyph(), .{
+            .icon = shown_icon,
             .color = .muted,
             .wrap = .none,
         });
