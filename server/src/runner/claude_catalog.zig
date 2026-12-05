@@ -4,10 +4,19 @@
 //! is read: the reply's `account` object is never stored or logged.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
 const model_catalog = @import("../catalog/model_catalog.zig");
+const paths = @import("../platform/paths.zig");
+const floor_paths = @import("../policy/layers.zig").floor_paths;
+const guard_module = @import("../sandbox/guard.zig");
+const Guard = guard_module.Guard;
+const Profile = @import("../sandbox/profile.zig");
+const seatbelt = @import("../sandbox/seatbelt.zig");
+const bwrap = @import("../sandbox/bwrap.zig");
+const McpServer = @import("../backend/mcp_server.zig");
 
 /// The route id of the list and the name of its cache file.
 pub const ROUTE = "claude-code";
@@ -30,6 +39,403 @@ pub const TIMEOUT_MS: u32 = 30_000;
 const READ_STEP_BYTES = 4096;
 
 pub const FetchError = error{ OutOfMemory, SpawnFailed, Timeout, BadOutput };
+pub const ProfileError = Allocator.Error || error{PathTooDeep};
+pub const PrepareError = ProfileError || guard_module.SpawnError;
+
+/// Paths that confine the Claude catalog refresh child inside the OS sandbox.
+pub const SandboxContext = struct {
+    /// User home folder for `~/.claude`, `~/.claude.json`, `~/.local/share/claude`,
+    /// `~/.local/state/claude`, `~/.cache/claude`, and macOS login keychain read access.
+    home: []const u8 = "",
+    /// OS account home for hard-lock hides independent of `HOME`; empty skips the second home.
+    account_home: []const u8 = "",
+    /// Session project folder (hidden with its git top and main checkout).
+    project: []const u8 = "",
+    /// Ymir state folder (hidden).
+    ymir_home: []const u8 = "",
+    /// Parent folder for the child's private 0700 temp directory; empty uses `TMPDIR` or `/tmp`.
+    temp_base: []const u8 = "",
+};
+
+/// The prepared spawn options of the Claude catalog refresh child.
+pub const PreparedSpawn = struct {
+    argv: []const []const u8,
+    env: std.process.Environ.Map,
+    cwd: []const u8,
+    profile: Profile,
+};
+
+/// macOS: the user's login keychain file below `home`. Claude Code opens it in its own process
+/// to read its login item; `securityd` still enforces item ACLs. Ymir never reads it.
+const LOGIN_KEYCHAIN: ?[]const u8 = if (builtin.os.tag == .macos)
+    "Library/Keychains/login.keychain-db"
+else
+    null;
+
+/// Read-only Claude Code config and state paths under `home` (`~` expanded).
+const CLAUDE_CONFIG_PATHS = [_][]const u8{
+    ".claude",
+    ".claude.json",
+    ".local/share/claude",
+    ".local/state/claude",
+};
+
+/// Builds the least-privilege sandbox profile for the Claude catalog refresh child:
+/// - Reads: `Profile.SYSTEM_READS`, `exe_path` (symlink and real target), Claude's config trees
+///   read-only, and on macOS `~/Library/Keychains/login.keychain-db` read-only.
+/// - Writes: only `temp_dir` (private 0700 `TMPDIR` and `cwd`) and Claude's own cache
+///   (`~/.cache/claude`, plus `$XDG_CACHE_HOME/claude` when set and absolute).
+/// - Hidden: `project` (with git top and main checkout), `ymir_home`, and policy floor
+///   `@ymir_state`/`@secrets` paths under `home` and `account_home`.
+/// - Sockets: `SSH_AUTH_SOCK` and `ymir-mcp-*` prefix denied; no MCP socket allowed.
+/// - Network: open (`.on`), because `initialize` fetches the account's live `/model` list and
+///   may refresh Claude's OAuth token against Anthropic endpoints.
+pub fn build_profile(
+    arena: Allocator,
+    io: std.Io,
+    exe_path: []const u8,
+    temp_dir: []const u8,
+    xdg_cache_home: []const u8,
+    ssh_agent: []const u8,
+    context: SandboxContext,
+) ProfileError!Profile {
+    assert(exe_path.len > 0);
+    assert(temp_dir.len > 0);
+
+    const temp_real = try resolve_path(arena, io, temp_dir);
+    var write_roots: std.ArrayList([]const u8) = .empty;
+    try append_unique_path(arena, &write_roots, temp_real);
+
+    if (context.home.len > 0) {
+        const cache = try std.fs.path.join(arena, &.{ context.home, ".cache", "claude" });
+        try append_unique_path(arena, &write_roots, try resolve_path(arena, io, cache));
+    }
+    if (xdg_cache_home.len > 0 and std.fs.path.isAbsolute(xdg_cache_home)) {
+        const xdg_cache = try std.fs.path.join(arena, &.{ xdg_cache_home, "claude" });
+        try append_unique_path(arena, &write_roots, try resolve_path(arena, io, xdg_cache));
+    }
+
+    const hides = try build_hides(arena, io, context);
+    const reveals = try build_reveals(arena, io, exe_path, write_roots.items, context.home);
+
+    var sockets: []const []const u8 = &.{};
+    if (std.fs.path.isAbsolute(ssh_agent)) {
+        const socket = paths.real_path(arena, io, ssh_agent) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => ssh_agent,
+        };
+        sockets = try arena.dupe([]const u8, &.{socket});
+    }
+
+    const profile: Profile = .{
+        .write_roots = write_roots.items,
+        .write_named = write_roots.items,
+        .hide = hides,
+        .reveal = reveals,
+        .sockets_deny = sockets,
+        .socket_prefixes_deny = &.{McpServer.SOCKET_FOLDER_PREFIX},
+        .read_roots = Profile.SYSTEM_READS,
+        .net = .{ .mode = .on },
+        .writes_open = false,
+    };
+    try profile.check_depth();
+    assert(profile.reveal.len >= 1);
+    return profile;
+}
+
+fn build_hides(
+    arena: Allocator,
+    io: std.Io,
+    context: SandboxContext,
+) Allocator.Error![]const Profile.Hide {
+    var candidates: std.ArrayList([]const u8) = .empty;
+    if (context.project.len > 0) {
+        const project = try resolve_path(arena, io, context.project);
+        const top = try Profile.git_top(arena, io, project);
+        try candidates.append(arena, project);
+        try candidates.append(arena, top.root);
+        const common_is_git = std.mem.eql(u8, std.fs.path.basename(top.common), ".git");
+        if (top.common.len > 0 and common_is_git) {
+            if (std.fs.path.dirname(top.common)) |main| try candidates.append(arena, main);
+        }
+    }
+    if (context.ymir_home.len > 0) {
+        try candidates.append(arena, try resolve_path(arena, io, context.ymir_home));
+    }
+    // Claude reads its own login under `<home>/.claude` (read-only reveal); omit `<home>/.claude`
+    // subpaths from `hide` so bwrap does not mount `/dev/null` before `--ro-bind`ing `~/.claude`.
+    const home_claude = if (context.home.len > 0)
+        try resolve_path(arena, io, try std.fs.path.join(arena, &.{ context.home, ".claude" }))
+    else
+        "";
+    const floor = try floor_paths(arena, .{
+        .home = context.home,
+        .account_home = context.account_home,
+        .state = context.ymir_home,
+        .project = context.project,
+    });
+    for (floor) |entry| {
+        if (entry.set != .ymir_state and entry.set != .secrets) continue;
+        const tree = Profile.glob_tree(entry.glob, false) orelse continue;
+        const resolved = try resolve_path(arena, io, tree);
+        if (home_claude.len > 0 and Profile.in_tree(resolved, home_claude)) continue;
+        try candidates.append(arena, resolved);
+    }
+
+    var hides: std.ArrayList(Profile.Hide) = .empty;
+    for (candidates.items) |path| {
+        if (std.mem.eql(u8, path, "/")) continue;
+        if (hidden_by(hides.items, path)) continue;
+        try hides.append(arena, .{ .path = path, .tree = true });
+    }
+    assert(hides.items.len <= Profile.LIST_MAX);
+    return hides.items;
+}
+
+fn build_reveals(
+    arena: Allocator,
+    io: std.Io,
+    exe_path: []const u8,
+    write_roots: []const []const u8,
+    home: []const u8,
+) Allocator.Error![]const Profile.Reveal {
+    var reveal: std.ArrayList(Profile.Reveal) = .empty;
+    for (write_roots) |root| {
+        try append_unique_reveal(arena, &reveal, .{ .path = root, .write = true });
+    }
+    // Reveal both the symlink path (parent symlinks resolved, leaf kept) and the real target so
+    // symlinked binaries such as `~/.local/bin/claude` execute cleanly under Seatbelt and bwrap.
+    const exe_link = try resolve_parent_keep_leaf(arena, io, exe_path);
+    try append_unique_reveal(arena, &reveal, .{ .path = exe_link, .write = false });
+    if (paths.real_path(arena, io, exe_path)) |exe_real| {
+        try append_unique_reveal(arena, &reveal, .{ .path = exe_real, .write = false });
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    }
+    if (home.len > 0) {
+        for (CLAUDE_CONFIG_PATHS) |rel| {
+            const full = try std.fs.path.join(arena, &.{ home, rel });
+            const resolved = try resolve_path(arena, io, full);
+            try append_unique_reveal(arena, &reveal, .{ .path = resolved, .write = false });
+        }
+        if (LOGIN_KEYCHAIN) |rel| {
+            if (std.fs.path.isAbsolute(home)) {
+                const keychain = try std.fs.path.join(arena, &.{ home, rel });
+                const resolved = try resolve_path(arena, io, keychain);
+                try append_unique_reveal(arena, &reveal, .{ .path = resolved, .write = false });
+            }
+        }
+    }
+    return reveal.items;
+}
+
+/// Prepares the sandboxed spawn argv, environment, working directory and profile for the refresh
+/// child. Uses `guard.prepare` with `.accepted = .full`: macOS (Seatbelt) and Linux (bwrap) wrap
+/// `argv` with the profile, while a platform without a sandbox (Windows `.passthrough`, or an
+/// unavailable backend) keeps today's unwrapped `argv` behavior.
+pub fn prepare_spawn(
+    arena: Allocator,
+    io: std.Io,
+    guard: *const Guard,
+    exe_path: []const u8,
+    env: *const std.process.Environ.Map,
+    temp_dir: []const u8,
+    context: SandboxContext,
+) PrepareError!PreparedSpawn {
+    assert(exe_path.len > 0);
+    assert(temp_dir.len > 0);
+    const temp_real = try resolve_path(arena, io, temp_dir);
+    const xdg_cache_home = env.get("XDG_CACHE_HOME") orelse "";
+    const ssh_agent = env.get("SSH_AUTH_SOCK") orelse "";
+    const profile = try build_profile(
+        arena,
+        io,
+        exe_path,
+        temp_real,
+        xdg_cache_home,
+        ssh_agent,
+        context,
+    );
+
+    const raw_argv = try arena.alloc([]const u8, ARGS.len + 1);
+    raw_argv[0] = exe_path;
+    @memcpy(raw_argv[1..], &ARGS);
+
+    var env_list: std.ArrayList([]const u8) = .empty;
+    var it = env.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (std.mem.eql(u8, key, "TMPDIR")) continue;
+        if (std.mem.eql(u8, key, "SSH_AUTH_SOCK")) continue;
+        try env_list.append(arena, try arena.print("{s}={s}", .{ key, entry.value_ptr.* }));
+    }
+    try env_list.append(arena, try arena.print("TMPDIR={s}", .{temp_real}));
+
+    // Platforms without an OS sandbox (Windows `.passthrough`, or an unavailable backend) accept
+    // the missing sandbox capabilities so the refresh keeps today's unwrapped argv behavior.
+    var missing: guard_module.Capabilities = .empty;
+    const prepared_opts = try guard_module.prepare(
+        arena,
+        guard,
+        .{
+            .profile = &profile,
+            .options = .{
+                .argv = raw_argv,
+                .env = env_list.items,
+                .cwd = temp_real,
+            },
+            .accepted = .full,
+        },
+        &missing,
+    );
+
+    var child_env: std.process.Environ.Map = .init(arena);
+    for (prepared_opts.env) |entry| {
+        const key, const value = std.mem.cutScalar(u8, entry, '=') orelse continue;
+        if (std.process.Environ.Map.validateKeyForPut(key)) {
+            try child_env.put(key, value);
+        }
+    }
+    return .{
+        .argv = prepared_opts.argv,
+        .env = child_env,
+        .cwd = temp_real,
+        .profile = profile,
+    };
+}
+
+fn hidden_by(hides: []const Profile.Hide, path: []const u8) bool {
+    for (hides) |item| {
+        if (Profile.in_tree(path, item.path)) return true;
+    }
+    return false;
+}
+
+fn append_unique_path(
+    arena: Allocator,
+    list: *std.ArrayList([]const u8),
+    path: []const u8,
+) Allocator.Error!void {
+    for (list.items) |existing| {
+        if (std.mem.eql(u8, existing, path)) return;
+    }
+    try list.append(arena, path);
+}
+
+fn append_unique_reveal(
+    arena: Allocator,
+    list: *std.ArrayList(Profile.Reveal),
+    item: Profile.Reveal,
+) Allocator.Error!void {
+    for (list.items) |existing| {
+        if (existing.write == item.write and std.mem.eql(u8, existing.path, item.path)) return;
+    }
+    try list.append(arena, item);
+}
+
+fn trim_trailing_slashes(path: []const u8) []const u8 {
+    var end = path.len;
+    while (end > 1 and (path[end - 1] == '/' or path[end - 1] == '\\')) end -= 1;
+    return path[0..end];
+}
+
+/// Resolves `path` to its canonical real path; if the leaf does not exist yet, resolves the
+/// deepest existing ancestor (bounded by `Profile.ANCESTORS_MAX`) and appends the suffix.
+fn resolve_path(
+    arena: Allocator,
+    io: std.Io,
+    path: []const u8,
+) Allocator.Error![]const u8 {
+    if (paths.real_path(arena, io, path)) |real| {
+        return real;
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    }
+    var cur = trim_trailing_slashes(path);
+    var suffix_parts: std.ArrayList([]const u8) = .empty;
+    for (0..Profile.ANCESTORS_MAX) |_| {
+        if (cur.len <= 1) break;
+        const base = std.fs.path.basename(cur);
+        const parent = std.fs.path.dirname(cur) orelse break;
+        try suffix_parts.append(arena, base);
+        cur = trim_trailing_slashes(parent);
+        if (paths.real_path(arena, io, cur)) |real_parent| {
+            var parts: std.ArrayList([]const u8) = .empty;
+            try parts.append(arena, real_parent);
+            var idx = suffix_parts.items.len;
+            while (idx > 0) {
+                idx -= 1;
+                try parts.append(arena, suffix_parts.items[idx]);
+            }
+            return std.fs.path.join(arena, parts.items);
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
+    }
+    return arena.dupe(u8, path);
+}
+
+/// Resolves symlinks in `path`'s parent folders while preserving the leaf name.
+fn resolve_parent_keep_leaf(
+    arena: Allocator,
+    io: std.Io,
+    path: []const u8,
+) Allocator.Error![]const u8 {
+    const trimmed = trim_trailing_slashes(path);
+    const parent = std.fs.path.dirname(trimmed) orelse return arena.dupe(u8, trimmed);
+    const base = std.fs.path.basename(trimmed);
+    const real_parent = try resolve_path(arena, io, parent);
+    return std.fs.path.join(arena, &.{ real_parent, base });
+}
+
+fn temp_base_of(
+    env: *const std.process.Environ.Map,
+    context: SandboxContext,
+) error{SpawnFailed}![]const u8 {
+    if (context.temp_base.len > 0) return context.temp_base;
+    if (env.get("TMPDIR")) |dir| {
+        if (dir.len > 0) return dir;
+    }
+    if (builtin.os.tag == .windows) {
+        if (env.get("TEMP")) |dir| {
+            if (dir.len > 0) return dir;
+        }
+        if (env.get("TMP")) |dir| {
+            if (dir.len > 0) return dir;
+        }
+        return error.SpawnFailed;
+    }
+    return "/tmp";
+}
+
+fn create_temp_dir(
+    arena: Allocator,
+    io: std.Io,
+    base_dir: []const u8,
+) error{ OutOfMemory, SpawnFailed }![]const u8 {
+    assert(base_dir.len > 0);
+    std.Io.Dir.cwd().createDirPath(io, base_dir) catch return error.SpawnFailed;
+    var random_bytes: [8]u8 = undefined;
+    io.random(&random_bytes);
+    const hex = std.fmt.bytesToHex(random_bytes, .lower);
+    const name = try arena.print("ymir-claude-catalog-{s}", .{hex});
+    const dir = try std.fs.path.join(arena, &.{ base_dir, name });
+    const perms: std.Io.Dir.Permissions = if (builtin.os.tag == .windows)
+        .default_dir
+    else
+        .fromMode(0o700);
+    std.Io.Dir.cwd().createDir(io, dir, perms) catch return error.SpawnFailed;
+    return dir;
+}
+
+fn delete_temp_dir(io: std.Io, dir: []const u8) void {
+    std.Io.Dir.cwd().deleteTree(io, dir) catch |err| {
+        std.log.debug("claude catalog: temp folder cleanup failed: {t}", .{err});
+    };
+}
 
 /// `model` (`claude-code/<id>`) can be sent: the route is Claude Code and the id passes the
 /// syntax check. The list never gates use (lesson 193): an unlisted id is sent and Claude
@@ -40,25 +446,42 @@ pub fn usable(model: []const u8) bool {
     return model_catalog.id_valid(model[prefix.len..]);
 }
 
-/// Runs `exe_path` once, sends the `initialize` request, and returns the parsed models of the
-/// reply. The child is ended when the reply is read, at the timeout, or at the byte limit.
+/// Runs `exe_path` once inside the OS sandbox, sends the `initialize` request, and returns the
+/// parsed models of the reply. The child is ended when the reply is read, at the timeout, or at
+/// the byte limit, and its private temp folder is deleted after exit.
 pub fn fetch(
     arena: Allocator,
     io: std.Io,
+    guard: *const Guard,
     exe_path: []const u8,
     env: *const std.process.Environ.Map,
-    cwd: []const u8,
+    context: SandboxContext,
     timeout_ms: u32,
 ) FetchError!model_catalog.Parsed {
     assert(exe_path.len > 0);
     assert(timeout_ms > 0);
-    var argv: [ARGS.len + 1][]const u8 = undefined;
-    argv[0] = exe_path;
-    @memcpy(argv[1..], &ARGS);
+    const base_dir = try temp_base_of(env, context);
+    const temp_dir = try create_temp_dir(arena, io, base_dir);
+    defer delete_temp_dir(io, temp_dir);
+
+    const prepared = prepare_spawn(
+        arena,
+        io,
+        guard,
+        exe_path,
+        env,
+        temp_dir,
+        context,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PathTooDeep, error.PathUnresolved, error.CapabilityMissing => {
+            return error.SpawnFailed;
+        },
+    };
     var child = std.process.spawn(io, .{
-        .argv = &argv,
-        .environ_map = env,
-        .cwd = if (cwd.len > 0) .{ .path = cwd } else .inherit,
+        .argv = prepared.argv,
+        .environ_map = &prepared.env,
+        .cwd = .{ .path = prepared.cwd },
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
@@ -128,7 +551,7 @@ pub const Cli = union(enum) {
         exe_path: []const u8,
         version: []const u8,
         env: *const std.process.Environ.Map,
-        cwd: []const u8,
+        sandbox: SandboxContext = .{},
     },
     unavailable: model_catalog.Failure,
 };
@@ -152,6 +575,7 @@ pub const RefreshOptions = struct {
 pub fn refresh(
     arena: Allocator,
     io: std.Io,
+    guard: *const Guard,
     cli: Cli,
     options: RefreshOptions,
 ) error{OutOfMemory}!Outcome {
@@ -195,9 +619,10 @@ pub fn refresh(
         .ready => |ready| if (fetch(
             arena,
             io,
+            guard,
             ready.exe_path,
             ready.env,
-            ready.cwd,
+            ready.sandbox,
             options.timeout_ms,
         )) |parsed| {
             if (parsed.efforts_dropped > 0) {
@@ -246,4 +671,385 @@ test "claude catalog: usable takes any valid claude-code id" {
     try testing.expect(!usable("claude-code/"));
     try testing.expect(!usable("claude-code/a b"));
     try testing.expect(!usable("antigravity/fable"));
+}
+
+const ListProbe = struct {
+    entries: []const []const u8,
+
+    fn probe(self: *ListProbe) bwrap.Probe {
+        return .{ .context = self, .kind_fn = kind_of };
+    }
+
+    fn kind_of(context: *anyopaque, path: []const u8) bwrap.Probe.Kind {
+        const self: *ListProbe = @ptrCast(@alignCast(context));
+        for (self.entries) |entry| {
+            if (std.mem.eql(u8, entry, path)) return .file;
+            if (entry.len == path.len + 1 and std.mem.startsWith(u8, entry, path) and
+                entry[path.len] == '/')
+            {
+                return .folder;
+            }
+        }
+        return .missing;
+    }
+};
+
+fn has_bwrap_pair(argv: []const []const u8, flag: []const u8, path: []const u8) bool {
+    var i: usize = 0;
+    while (i + 2 < argv.len) : (i += 1) {
+        if (std.mem.eql(u8, argv[i], flag) and
+            std.mem.eql(u8, argv[i + 1], path) and
+            std.mem.eql(u8, argv[i + 2], path))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn has_bwrap_arg2(argv: []const []const u8, flag: []const u8, value: []const u8) bool {
+    var i: usize = 0;
+    while (i + 1 < argv.len) : (i += 1) {
+        if (std.mem.eql(u8, argv[i], flag) and std.mem.eql(u8, argv[i + 1], value)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn has_arg(argv: []const []const u8, want: []const u8) bool {
+    for (argv) |arg| {
+        if (std.mem.eql(u8, arg, want)) return true;
+    }
+    return false;
+}
+
+test "claude catalog: seatbelt wraps spawn argv and confines reads, writes and sockets" {
+    if (builtin.os.tag == .windows) return;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const home = try std.fs.path.join(arena, &.{ root, "home" });
+    const project = try std.fs.path.join(arena, &.{ root, "project" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    const temp = try std.fs.path.join(arena, &.{ root, "refresh-tmp" });
+    const bin_dir = try std.fs.path.join(arena, &.{ home, ".local", "bin" });
+    const claude_dir = try std.fs.path.join(arena, &.{ home, ".claude" });
+    const cache_dir = try std.fs.path.join(arena, &.{ home, ".cache", "claude" });
+    const ssh_dir = try std.fs.path.join(arena, &.{ home, ".ssh" });
+    for ([_][]const u8{
+        home, project, state, temp, bin_dir, claude_dir, cache_dir, ssh_dir,
+    }) |dir| {
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+    }
+    const exe = try std.fs.path.join(arena, &.{ bin_dir, "claude" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = exe, .data = "#!/bin/sh\n" });
+    const claude_json = try std.fs.path.join(arena, &.{ home, ".claude.json" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = claude_json, .data = "{}" });
+    const agent_sock = try std.fs.path.join(arena, &.{ root, "agent.sock" });
+
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("HOME", home);
+    try env.put("SSH_AUTH_SOCK", agent_sock);
+    try env.put("CLAUDE_CODE_OAUTH_TOKEN", "test-token");
+
+    const guard: Guard = .{ .kind = .seatbelt, .available = true };
+    const prepared = try prepare_spawn(arena, io, &guard, exe, &env, temp, .{
+        .home = home,
+        .project = project,
+        .ymir_home = state,
+    });
+
+    try testing.expect(prepared.argv.len >= 3 + 1 + ARGS.len);
+    try testing.expectEqualStrings(seatbelt.SANDBOX_EXEC, prepared.argv[0]);
+    try testing.expectEqualStrings("-p", prepared.argv[1]);
+    const sbpl = prepared.argv[2];
+    try testing.expect(std.mem.find(u8, sbpl, "(deny file-write*)") != null);
+    try testing.expect(std.mem.find(u8, sbpl, "(deny file-read*)") != null);
+    try testing.expect(
+        std.mem.find(u8, sbpl, "(deny network-outbound (remote ip \"*:*\"))") == null,
+    );
+    const write_temp = try arena.print("(allow file-read* file-write* (subpath \"{s}\"))", .{temp});
+    const write_cache = try arena.print(
+        "(allow file-read* file-write* (subpath \"{s}\"))",
+        .{cache_dir},
+    );
+    const read_claude = try arena.print("(allow file-read* (subpath \"{s}\"))", .{claude_dir});
+    const read_json = try arena.print("(allow file-read* (subpath \"{s}\"))", .{claude_json});
+    const read_exe = try arena.print("(allow file-read* (subpath \"{s}\"))", .{exe});
+    const deny_agent = try arena.print(
+        "(deny network-outbound (literal \"{s}\"))",
+        .{agent_sock},
+    );
+    try testing.expect(std.mem.find(u8, sbpl, write_temp) != null);
+    try testing.expect(std.mem.find(u8, sbpl, write_cache) != null);
+    try testing.expect(std.mem.find(u8, sbpl, read_claude) != null);
+    try testing.expect(std.mem.find(u8, sbpl, read_json) != null);
+    try testing.expect(std.mem.find(u8, sbpl, read_exe) != null);
+    try testing.expect(std.mem.find(u8, sbpl, deny_agent) != null);
+    try testing.expect(std.mem.find(u8, sbpl, McpServer.SOCKET_FOLDER_PREFIX) != null);
+
+    // Profile permissions: only temp and cache are writable; config and project are not.
+    try testing.expect(!prepared.profile.writes_open);
+    try testing.expectEqual(@as(usize, 0), prepared.profile.own.len);
+    try testing.expectEqual(Profile.NetMode.on, prepared.profile.net.effective());
+    try testing.expect(prepared.profile.read_roots != null);
+    try testing.expect(prepared.profile.writable(temp));
+    try testing.expect(prepared.profile.writable(cache_dir));
+    try testing.expect(!prepared.profile.writable(claude_dir));
+    try testing.expect(!prepared.profile.writable(claude_json));
+    try testing.expect(!prepared.profile.writable(project));
+    try testing.expect(!prepared.profile.writable(state));
+
+    // Trailing argv is [exe] ++ ARGS.
+    const tail = prepared.argv[prepared.argv.len - (1 + ARGS.len) ..];
+    try testing.expectEqualStrings(exe, tail[0]);
+    for (ARGS, 0..) |arg, i| try testing.expectEqualStrings(arg, tail[1 + i]);
+
+    // Working directory and env: private temp dir as cwd/TMPDIR; SSH_AUTH_SOCK stripped.
+    try testing.expectEqualStrings(temp, prepared.cwd);
+    try testing.expectEqualStrings(temp, prepared.env.get("TMPDIR") orelse "");
+    try testing.expect(prepared.env.get("SSH_AUTH_SOCK") == null);
+    try testing.expectEqualStrings(
+        "test-token",
+        prepared.env.get("CLAUDE_CODE_OAUTH_TOKEN") orelse "",
+    );
+}
+
+test "claude catalog: bwrap wraps spawn argv with read-only config and writable cache and temp" {
+    if (builtin.os.tag == .windows) return;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const home = try std.fs.path.join(arena, &.{ root, "home" });
+    const project = try std.fs.path.join(arena, &.{ root, "project" });
+    const temp = try std.fs.path.join(arena, &.{ root, "refresh-tmp" });
+    const exe = try std.fs.path.join(arena, &.{ home, ".local", "bin", "claude" });
+    const claude_dir = try std.fs.path.join(arena, &.{ home, ".claude" });
+    const claude_json = try std.fs.path.join(arena, &.{ home, ".claude.json" });
+    const cache_dir = try std.fs.path.join(arena, &.{ home, ".cache", "claude" });
+    const ssh_dir = try std.fs.path.join(arena, &.{ home, ".ssh" });
+    const agent_sock = try std.fs.path.join(arena, &.{ root, "agent.sock" });
+
+    var probe_list: ListProbe = .{ .entries = &.{
+        "/usr/",
+        "/bin/",
+        try arena.print("{s}/", .{temp}),
+        try arena.print("{s}/", .{cache_dir}),
+        try arena.print("{s}/", .{claude_dir}),
+        claude_json,
+        exe,
+        try arena.print("{s}/", .{project}),
+        try arena.print("{s}/", .{ssh_dir}),
+        agent_sock,
+    } };
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("SSH_AUTH_SOCK", agent_sock);
+
+    const guard: Guard = .{
+        .kind = .bwrap,
+        .available = true,
+        .probe = probe_list.probe(),
+    };
+    const prepared = try prepare_spawn(arena, io, &guard, exe, &env, temp, .{
+        .home = home,
+        .project = project,
+    });
+
+    try testing.expectEqualStrings(bwrap.BWRAP, prepared.argv[0]);
+    try testing.expect(has_bwrap_pair(prepared.argv, "--ro-bind", "/usr"));
+    try testing.expect(has_bwrap_pair(prepared.argv, "--ro-bind", "/bin"));
+    try testing.expect(!has_bwrap_pair(prepared.argv, "--ro-bind", "/"));
+    try testing.expect(has_bwrap_pair(prepared.argv, "--bind", temp));
+    try testing.expect(has_bwrap_pair(prepared.argv, "--bind", cache_dir));
+    try testing.expect(has_bwrap_pair(prepared.argv, "--ro-bind", exe));
+    try testing.expect(has_bwrap_pair(prepared.argv, "--ro-bind", claude_dir));
+    try testing.expect(has_bwrap_pair(prepared.argv, "--ro-bind", claude_json));
+    try testing.expect(!has_bwrap_pair(prepared.argv, "--bind", claude_dir));
+    try testing.expect(!has_bwrap_pair(prepared.argv, "--bind", claude_json));
+    try testing.expect(has_bwrap_arg2(prepared.argv, "--unsetenv", "SSH_AUTH_SOCK"));
+    try testing.expect(!has_arg(prepared.argv, "--unshare-net"));
+    try testing.expect(has_arg(prepared.argv, "--unshare-pid"));
+    try testing.expect(has_arg(prepared.argv, "--die-with-parent"));
+
+    const tail = prepared.argv[prepared.argv.len - (1 + ARGS.len) ..];
+    try testing.expectEqualStrings(exe, tail[0]);
+    for (ARGS, 0..) |arg, i| try testing.expectEqualStrings(arg, tail[1 + i]);
+}
+
+test "claude catalog: passthrough and unavailable guard keep unwrapped argv" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const temp = try std.fs.path.join(arena, &.{ root, "refresh-tmp" });
+    try std.Io.Dir.cwd().createDirPath(io, temp);
+    const exe = try std.fs.path.join(arena, &.{ root, "claude" });
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("SSH_AUTH_SOCK", "/tmp/agent.sock");
+
+    for ([_]Guard{
+        .{ .kind = .passthrough, .available = true },
+        .{ .kind = .seatbelt, .available = false, .why = "nested" },
+    }) |guard| {
+        const prepared = try prepare_spawn(arena, io, &guard, exe, &env, temp, .{});
+        try testing.expectEqual(1 + ARGS.len, prepared.argv.len);
+        try testing.expectEqualStrings(exe, prepared.argv[0]);
+        for (ARGS, 0..) |arg, i| try testing.expectEqualStrings(arg, prepared.argv[1 + i]);
+        try testing.expectEqualStrings(temp, prepared.cwd);
+        try testing.expect(prepared.env.get("SSH_AUTH_SOCK") == null);
+    }
+}
+
+test "claude catalog: profile rejects paths deeper than ancestor limit" {
+    if (builtin.os.tag == .windows) return;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var deep: std.ArrayList(u8) = .empty;
+    for (0..Profile.ANCESTORS_MAX + 2) |_| try deep.appendSlice(arena, "/a");
+    var env: std.process.Environ.Map = .init(arena);
+    const guard: Guard = .{ .kind = .seatbelt, .available = true };
+    try testing.expectError(
+        error.PathTooDeep,
+        prepare_spawn(arena, testing.io, &guard, "/usr/bin/true", &env, deep.items, .{}),
+    );
+}
+
+test "claude catalog: profile handles missing paths, xdg cache and separate account home" {
+    if (builtin.os.tag == .windows) return;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const home = try std.fs.path.join(arena, &.{ root, "missing-home" });
+    const account_home = try std.fs.path.join(arena, &.{ root, "account-home" });
+    const xdg_cache = try std.fs.path.join(arena, &.{ root, "xdg-cache" });
+    const temp = try std.fs.path.join(arena, &.{ root, "tmp" });
+    try std.Io.Dir.cwd().createDirPath(io, temp);
+
+    const profile = try build_profile(
+        arena,
+        io,
+        "/usr/bin/true",
+        temp,
+        xdg_cache,
+        "",
+        .{ .home = home, .account_home = account_home },
+    );
+    const xdg_claude = try std.fs.path.join(arena, &.{ xdg_cache, "claude" });
+    try testing.expect(profile.writable(temp));
+    try testing.expect(profile.writable(xdg_claude));
+    const acct_creds = try std.fs.path.join(
+        arena,
+        &.{ account_home, ".claude", ".credentials.json" },
+    );
+    const home_creds = try std.fs.path.join(arena, &.{ home, ".claude", ".credentials.json" });
+    try testing.expect(hidden_by(profile.hide, acct_creds));
+    try testing.expect(!hidden_by(profile.hide, home_creds));
+
+    // Empty home still yields a valid profile covering temp and exe.
+    const no_home = try build_profile(arena, io, "/usr/bin/true", temp, "", "", .{});
+    try testing.expect(no_home.writable(temp));
+    try testing.expectEqual(@as(usize, 1), no_home.write_roots.len);
+}
+
+test "claude catalog: seatbelt enforces read-only config and denies project and secret access" {
+    if (builtin.os.tag != .macos) return;
+    const io = testing.io;
+    const guard = guard_module.detect(testing.allocator, io, .seatbelt);
+    if (!guard.available) return error.SkipZigTest;
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const home = try std.fs.path.join(arena, &.{ root, "home" });
+    const project = try std.fs.path.join(arena, &.{ root, "project" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    const temp_base = try std.fs.path.join(arena, &.{ root, "tmpbase" });
+    const bin_dir = try std.fs.path.join(arena, &.{ project, "bin" });
+    const claude_dir = try std.fs.path.join(arena, &.{ home, ".claude" });
+    const cache_dir = try std.fs.path.join(arena, &.{ home, ".cache", "claude" });
+    const ssh_dir = try std.fs.path.join(arena, &.{ home, ".ssh" });
+    for ([_][]const u8{
+        home, project, state, temp_base, bin_dir, claude_dir, cache_dir, ssh_dir,
+    }) |dir| {
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+    }
+    const settings_file = try std.fs.path.join(arena, &.{ claude_dir, "settings.json" });
+    const claude_json = try std.fs.path.join(arena, &.{ home, ".claude.json" });
+    const proj_secret = try std.fs.path.join(arena, &.{ project, "secret.txt" });
+    const ssh_key = try std.fs.path.join(arena, &.{ ssh_dir, "id_test" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = settings_file, .data = "ok-cfg" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = claude_json, .data = "ok-json" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = proj_secret, .data = "proj-secret" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ssh_key, .data = "ssh-secret" });
+
+    const script = try arena.print(
+        "#!/bin/sh\n" ++
+            "read _line\n" ++
+            "status='ok'\n" ++
+            "cat '{s}' >/dev/null 2>&1 || status=\"$status,no-read-cfg\"\n" ++
+            "cat '{s}' >/dev/null 2>&1 || status=\"$status,no-read-json\"\n" ++
+            "(echo x > '{s}/pwn') 2>/dev/null && status=\"$status,wrote-cfg\"\n" ++
+            "(echo x > '{s}') 2>/dev/null && status=\"$status,wrote-json\"\n" ++
+            "cat '{s}' >/dev/null 2>&1 && status=\"$status,read-proj\"\n" ++
+            "(echo x > '{s}/pwn') 2>/dev/null && status=\"$status,wrote-proj\"\n" ++
+            "cat '{s}' >/dev/null 2>&1 && status=\"$status,read-ssh\"\n" ++
+            "(echo x > \"$TMPDIR/ok.txt\") 2>/dev/null || status=\"$status,no-write-tmp\"\n" ++
+            "(echo x > '{s}/ok.txt') 2>/dev/null || status=\"$status,no-write-cache\"\n" ++
+            "printf '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\"," ++
+            "\"request_id\":\"ymir_models\",\"response\":{{\"claude_code_version\":\"%s\"," ++
+            "\"models\":[{{\"value\":\"fable\",\"displayName\":\"Fable\"}}]}}}}}}\\n'" ++
+            " \"$status\"\n",
+        .{
+            settings_file, claude_json, claude_dir, claude_json,
+            proj_secret,   project,     ssh_key,    cache_dir,
+        },
+    );
+    const real_exe = try std.fs.path.join(arena, &.{ bin_dir, "claude-real" });
+    const link_exe = try std.fs.path.join(arena, &.{ bin_dir, "claude" });
+    var file = try std.Io.Dir.cwd().createFile(io, real_exe, .{
+        .permissions = .fromMode(0o755),
+    });
+    defer file.close(io);
+    try file.writeStreamingAll(io, script);
+    try std.Io.Dir.cwd().symLink(io, real_exe, link_exe, .{});
+
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("HOME", home);
+    try env.put("PATH", "/usr/bin:/bin");
+
+    const parsed = try fetch(arena, io, &guard, link_exe, &env, .{
+        .home = home,
+        .project = project,
+        .ymir_home = state,
+        .temp_base = temp_base,
+    }, 10_000);
+    try testing.expectEqualStrings("ok", parsed.version);
+    try testing.expectEqual(@as(usize, 1), parsed.entries.len);
+    try testing.expectEqualStrings("fable", parsed.entries[0].id);
 }

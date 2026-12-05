@@ -358,9 +358,11 @@ const FAKE_CLAUDE_REPLY = "{\"type\":\"control_response\",\"response\":{\"subtyp
 const FakeClaude = struct {
     tmp: testing.TmpDir,
     root: []const u8,
+    home: []const u8,
     exe: []const u8,
     catalogs: []const u8,
     runs: []const u8,
+    runner_env: []const []const u8,
 
     fn init(arena: Allocator) !FakeClaude {
         // skip: requires POSIX (not supported on Windows).
@@ -368,7 +370,12 @@ const FakeClaude = struct {
         var tmp = testing.tmpDir(.{});
         errdefer tmp.cleanup();
         const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-        const runs = try std.fs.path.join(arena, &.{ root, "runs.log" });
+        const home = try std.fs.path.join(arena, &.{ root, "home" });
+        const cache_dir = try std.fs.path.join(arena, &.{ home, ".cache", "claude" });
+        const tmp_base = try std.fs.path.join(arena, &.{ root, "tmp" });
+        try std.Io.Dir.cwd().createDirPath(testing.io, cache_dir);
+        try std.Io.Dir.cwd().createDirPath(testing.io, tmp_base);
+        const runs = try std.fs.path.join(arena, &.{ cache_dir, "runs.log" });
         const script = try arena.print(
             "#!/bin/sh\n" ++
                 "if [ \"$1\" = \"--version\" ]; then echo '2.1.336 (Claude Code)'; exit 0; fi\n" ++
@@ -384,12 +391,17 @@ const FakeClaude = struct {
         });
         defer file.close(testing.io);
         try file.writeStreamingAll(testing.io, script);
+        const runner_env = try arena.dupe([]const u8, &.{
+            try arena.print("TMPDIR={s}", .{tmp_base}),
+        });
         return .{
             .tmp = tmp,
             .root = root,
+            .home = home,
             .exe = try std.fs.path.join(arena, &.{ root, "claude" }),
             .catalogs = try std.fs.path.join(arena, &.{ root, "catalogs" }),
             .runs = runs,
+            .runner_env = runner_env,
         };
     }
 
@@ -436,6 +448,8 @@ const FakeClaude = struct {
         return BackendDriver.init(testing.allocator, testing.io, clock, .{
             .product = .@"claude-code",
             .cwd = fake.root,
+            .home = fake.home,
+            .runner_env = fake.runner_env,
             .session_id = "s_catalog",
             .path_override = fake.exe,
             .catalogs_dir = fake.catalogs,
