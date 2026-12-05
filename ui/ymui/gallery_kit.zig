@@ -2443,7 +2443,6 @@ fn panels_settings(kit: *GalleryKit, ctx: *Context) Error!void {
             },
             .{
                 .title = "Workspace",
-                .variant = .surface,
                 .items = .{ .first = 2, .end = 3 },
             },
         },

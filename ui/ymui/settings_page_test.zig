@@ -25,7 +25,6 @@ const GROUPS: []const settings.Group = &.{
     .{
         .title = "Color",
         .items = .{ .first = 1, .end = 3 },
-        .variant = .surface,
     },
 };
 const ITEMS: [3]settings.Item = .{
