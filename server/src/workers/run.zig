@@ -557,6 +557,32 @@ pub const Drift = enum {
 /// The agent kind of a run.
 pub const Agent = enum { worker, reviewer, consultant };
 
+/// What a start asks for. It picks the default strategy; it grants nothing.
+pub const TaskKind = enum {
+    code,
+    fix,
+    review,
+    investigate,
+    design,
+    docs,
+    integrate,
+
+    /// The closed set of names, comma-separated, for refusal messages.
+    pub const NAMES = names: {
+        const fields = std.meta.fieldNames(TaskKind);
+        var text: []const u8 = "";
+        for (fields, 0..) |name, index| {
+            text = text ++ (if (index > 0) ", " else "") ++ name;
+        }
+        break :names text;
+    };
+
+    /// One table lookup from a request or row field; unknown text is an error.
+    pub fn parse(text: []const u8) error{UnknownTaskKind}!TaskKind {
+        return std.meta.stringToEnum(TaskKind, text) orelse error.UnknownTaskKind;
+    }
+};
+
 /// The role a start declares for its agent (`metadata.role`). Data only: it grants nothing.
 /// `unknown`: none declared.
 pub const Role = enum { unknown, worker, supervisor, oracle };
@@ -727,6 +753,8 @@ pub const Run = struct {
     lessons: []const u8 = "",
     scout_seed: []const u8 = "",
     agent: Agent = .worker,
+    /// What the start asked for; picks the default strategy and grants nothing.
+    kind: TaskKind = .code,
     /// The start's declared metadata; status shows each one that is known.
     role: Role = .unknown,
     specialty: Specialty = .unknown,
@@ -1065,4 +1093,30 @@ test "workers run: first line skips marks and blank lines, and cuts at a charact
     const cut = Run.first_line(&long);
     try testing.expect(cut.len <= RESULT_MAX);
     try testing.expect(std.unicode.utf8ValidateSlice(cut));
+}
+
+test "task kind: closed set parses at the edge and round-trips on Run" {
+    const gpa = testing.allocator;
+    try testing.expectEqualStrings(
+        "code, fix, review, investigate, design, docs, integrate",
+        TaskKind.NAMES,
+    );
+    for (std.enums.values(TaskKind)) |kind| {
+        try testing.expectEqual(kind, try TaskKind.parse(@tagName(kind)));
+    }
+    try testing.expectError(error.UnknownTaskKind, TaskKind.parse("bogus"));
+    try testing.expectError(error.UnknownTaskKind, TaskKind.parse(""));
+
+    var run: Run = .{ .kind = .fix };
+    const data = try run.encode(gpa);
+    defer gpa.free(data);
+    try testing.expect(std.mem.find(u8, data, "\"kind\":\"fix\"") != null);
+    var back = try Run.decode(gpa, data);
+    defer back.deinit(gpa);
+    try testing.expectEqual(TaskKind.fix, back.kind);
+
+    var old = try Run.decode(gpa, "{}");
+    defer old.deinit(gpa);
+    try testing.expectEqual(TaskKind.code, old.kind);
+    try testing.expectError(error.BadRow, Run.decode(gpa, "{\"kind\":\"bogus\"}"));
 }

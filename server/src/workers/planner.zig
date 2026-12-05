@@ -9,6 +9,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const sqlite = @import("../store/sqlite.zig");
 const quote_write = @import("link.zig").quote_write;
+pub const TaskKind = @import("run.zig").TaskKind;
 
 pub const Db = sqlite.Db;
 pub const Error = sqlite.Error || error{OutOfMemory};
@@ -57,6 +58,8 @@ pub const StepIn = struct {
     skills: []const u8 = "",
     /// A design step comes before this step, and this step needs it.
     design: bool = false,
+    /// Optional task kind; null keeps today's plan output and lets start{} pick its default.
+    kind: ?TaskKind = null,
 };
 
 /// The steps a plan of `steps` gets: each design step counts.
@@ -88,6 +91,8 @@ pub const Step = struct {
     needs: []u32,
     /// Steps (1-based) whose work this one builds on.
     uses: []u32,
+    /// Optional task kind; null when the step did not name one.
+    kind: ?TaskKind = null,
 };
 
 /// A plan read with every step. Its memory is the arena given to `load`.
@@ -243,7 +248,7 @@ pub fn create_noting(
     try exec_plan(db, "INSERT INTO plan_seq (k, last) VALUES (0, ?1) ON CONFLICT(k) DO UPDATE " ++
         "SET last = excluded.last", id);
     var step_insert = try db.prepare("INSERT INTO step (plan, n, title, summary, state, who, " ++
-        "updated, skills) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)");
+        "updated, skills, kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)");
     defer step_insert.finalize();
     var criterion_insert = try db.prepare(
         "INSERT INTO criterion (plan, n, k, text) VALUES (?1, ?2, ?3, ?4)",
@@ -291,6 +296,7 @@ pub fn create_noting(
         try step_insert.bind_text(6, step.who);
         try step_insert.bind_int(7, now_ms);
         try step_insert.bind_text(8, step.skills);
+        try step_insert.bind_text(9, if (step.kind) |kind| @tagName(kind) else "");
         _ = try step_insert.step();
         step_insert.reset();
         for (step.accept, 1..) |text, k| {
@@ -421,6 +427,14 @@ fn one_line(text: []const u8, max: usize) bool {
     return text.len > 0 and text.len <= max and std.mem.findAny(u8, text, "\r\n") == null;
 }
 
+fn step_has_kind(db: Db) Error!bool {
+    var statement = try db.prepare(
+        "SELECT 1 FROM pragma_table_info('step') WHERE name = 'kind' LIMIT 1",
+    );
+    defer statement.finalize();
+    return statement.step();
+}
+
 /// Reads plan `id` with its steps, criteria and needs into `arena`; null when there is none.
 pub fn load(db: Db, arena: std.mem.Allocator, id: i64) Error!?Plan {
     var plan: Plan = undefined;
@@ -443,16 +457,24 @@ pub fn load(db: Db, arena: std.mem.Allocator, id: i64) Error!?Plan {
             .steps = &.{},
         };
     }
+    const has_kind = try step_has_kind(db);
     var steps: std.ArrayList(Step) = .empty;
     {
-        var statement = try db.prepare(
+        var statement = try db.prepare(if (has_kind)
+            "SELECT n, title, state, who, brief, notes, skills, summary, kind FROM step " ++
+                "WHERE plan = ?1 ORDER BY n LIMIT ?2"
+        else
             "SELECT n, title, state, who, brief, notes, skills, summary FROM step " ++
-                "WHERE plan = ?1 ORDER BY n LIMIT ?2",
-        );
+                "WHERE plan = ?1 ORDER BY n LIMIT ?2");
         defer statement.finalize();
         try statement.bind_int(1, id);
         try statement.bind_int(2, PLAN_STEPS_MAX);
         while (try statement.step()) {
+            const kind: ?TaskKind = if (has_kind) kind: {
+                const raw = statement.column_text(8);
+                if (raw.len == 0) break :kind null;
+                break :kind TaskKind.parse(raw) catch return error.Mismatch;
+            } else null;
             try steps.append(arena, .{
                 .n = @intCast(statement.column_int(0)),
                 .title = try arena.dupe(u8, statement.column_text(1)),
@@ -468,6 +490,7 @@ pub fn load(db: Db, arena: std.mem.Allocator, id: i64) Error!?Plan {
                 .criteria = &.{},
                 .needs = &.{},
                 .uses = &.{},
+                .kind = kind,
             });
         }
     }
@@ -761,6 +784,7 @@ pub fn write_outline_of(out: *std.Io.Writer, plan: Plan, only: u32) std.Io.Write
             .blocked => '!',
         };
         try out.print("\n  [{c}] {d} {s}", .{ mark, step.n, step.title });
+        if (step.kind) |kind| try out.print(" · kind {t}", .{kind});
         if (step.who.len > 0) try out.print(" · {s}", .{step.who});
         if (step.needs.len + step.uses.len > 0) try out.writeAll(" · ");
         for (step.needs, 0..) |need, index| {
@@ -1298,4 +1322,77 @@ test "workers planner: reviews carry a verdict; decisions are one line with evid
         .{ .what = "a", .why = "w", .evidence = "e", .author = "m" },
         15,
     )).refused);
+}
+
+test "workers planner: step kind persists and a step without kind keeps today's outline" {
+    var t = try TestPlanner.init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const id = (try create(t.db, "/p", "s1", "Ship", "", &.{
+        .{ .title = "plain" },
+        .{ .title = "bug", .kind = .fix, .needs = &.{1} },
+    }, 10)).ok;
+    const plan = (try load(t.db, arena.allocator(), id)).?;
+    try testing.expectEqual(@as(?TaskKind, null), plan.steps[0].kind);
+    try testing.expectEqual(@as(?TaskKind, .fix), plan.steps[1].kind);
+
+    var out: std.Io.Writer.Allocating = .init(arena.allocator());
+    try write_outline(&out.writer, plan);
+    try testing.expectEqualStrings(
+        "P1 \"Ship\" (open, 0/2 done)\n" ++
+            "  [>] 1 plain\n" ++
+            "  [ ] 2 bug · kind fix · needs 1",
+        out.written(),
+    );
+
+    // An existing v3 planner.db without the kind column reads read-only and upgrades in place.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [256]u8 = undefined;
+    const path = try std.mem.printSentinel(
+        &buffer,
+        ".zig-cache/tmp/{s}/old_planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    {
+        var raw = try sqlite.Db.open(path, .read_write_create);
+        defer raw.close();
+        try raw.set_user_version(3);
+        try raw.exec(
+            \\CREATE TABLE plan (id INTEGER PRIMARY KEY, cwd TEXT NOT NULL,
+            \\ session TEXT NOT NULL DEFAULT '', title TEXT NOT NULL,
+            \\ summary TEXT NOT NULL DEFAULT '', state INTEGER NOT NULL DEFAULT 0,
+            \\ created INTEGER NOT NULL, updated INTEGER NOT NULL);
+            \\CREATE TABLE step (plan INTEGER NOT NULL, n INTEGER NOT NULL, title TEXT NOT NULL,
+            \\ summary TEXT NOT NULL DEFAULT '', state INTEGER NOT NULL DEFAULT 0,
+            \\ who TEXT NOT NULL DEFAULT '', brief TEXT NOT NULL DEFAULT '',
+            \\ updated INTEGER NOT NULL, notes TEXT NOT NULL DEFAULT '',
+            \\ skills TEXT NOT NULL DEFAULT '', PRIMARY KEY (plan, n));
+            \\CREATE TABLE link (plan INTEGER NOT NULL, a INTEGER NOT NULL, b INTEGER NOT NULL,
+            \\ kind INTEGER NOT NULL, PRIMARY KEY (plan, a, b, kind));
+            \\CREATE TABLE criterion (plan INTEGER NOT NULL, n INTEGER NOT NULL, k INTEGER NOT NULL,
+            \\ text TEXT NOT NULL, pass INTEGER, note TEXT NOT NULL DEFAULT '',
+            \\ PRIMARY KEY (plan, n, k));
+            \\INSERT INTO plan (id, cwd, session, title, created, updated)
+            \\ VALUES (1, '/p', 's1', 'Legacy', 1, 1);
+            \\INSERT INTO step (plan, n, title, updated) VALUES (1, 1, 'old', 1);
+        );
+    }
+    var refusal: store.Refusal = .{};
+    {
+        var ro = try store.open(.planner, path, .read_only, &refusal);
+        defer ro.close();
+        const legacy = (try load(ro, arena.allocator(), 1)).?;
+        try testing.expectEqual(@as(?TaskKind, null), legacy.steps[0].kind);
+    }
+    {
+        var rw = try store.open(.planner, path, .read_write, &refusal);
+        defer rw.close();
+        try testing.expectEqual(@as(u32, 3), try rw.user_version());
+        try testing.expect(try step_has_kind(rw));
+        const migrated = (try load(rw, arena.allocator(), 1)).?;
+        try testing.expectEqual(@as(?TaskKind, null), migrated.steps[0].kind);
+    }
 }

@@ -1057,6 +1057,7 @@ const ForwardArgs = union(enum) {
     },
     start: struct {
         task: []const u8,
+        kind: ?[]const u8 = null,
         step: u32,
         of: []const u8,
         scout: ?std.json.Value,
@@ -1382,6 +1383,7 @@ const REVIEWER_STARTS = "start refused: a reviewer starts no workers; it reviews
 
 const StartArgs = struct {
     task: ?[]const u8 = null,
+    kind: ?[]const u8 = null,
     step: u32 = 0,
     plan: i64 = 0,
     of: []const u8 = "",
@@ -1507,6 +1509,7 @@ fn start(
         coordination.use_plan(args.plan) catch |err| return failed(arena, "start", err);
     const result = try coordination.forward(arena, .{ .start = .{
         .task = task,
+        .kind = args.kind,
         .step = args.step,
         .of = args.of,
         .scout = args.scout,
@@ -1684,9 +1687,8 @@ fn worker_start(
     }
     var forwarded: std.json.ObjectMap = .empty;
     for ([_][]const u8{
-        "task",     "name",  "step",  "of",         "model",    "effort",
-        "worktree", "group", "scout", "scout_skip", "metadata", "policy",
-        "agent",
+        "task",     "kind",  "name",  "step",       "of",       "model",  "effort",
+        "worktree", "group", "scout", "scout_skip", "metadata", "policy", "agent",
     }) |key| {
         if (object.get(key)) |field| try forwarded.put(arena, key, field);
     }
@@ -1728,9 +1730,10 @@ const PLAN_LABEL_SHOWN_MAX = 60;
 fn worker_start_type_error(arena: Allocator, object: *const std.json.ObjectMap) !?[]const u8 {
     const FieldType = enum { string, int, bool };
     const types = std.StaticStringMap(FieldType).initComptime(.{
-        .{ "task", .string },  .{ "name", .string },    .{ "model", .string },    .{ "of", .string },
-        .{ "agent", .string }, .{ "group", .string },   .{ "strategy", .string }, .{ "priority", .int },
-        .{ "step", .int },     .{ "restart", .string }, .{ "worktree", .bool },
+        .{ "task", .string },  .{ "kind", .string },     .{ "name", .string },
+        .{ "model", .string }, .{ "of", .string },       .{ "agent", .string },
+        .{ "group", .string }, .{ "strategy", .string }, .{ "priority", .int },
+        .{ "step", .int },     .{ "restart", .string },  .{ "worktree", .bool },
     });
     var offset: usize = "{\"action\":\"start\"".len;
     for (object.keys(), object.values()) |key, field| {
@@ -1776,6 +1779,7 @@ fn worker_start_type_error(arena: Allocator, object: *const std.json.ObjectMap) 
 
 const StepIn = struct {
     title: []const u8 = "",
+    kind: ?[]const u8 = null,
     summary: []const u8 = "",
     who: []const u8 = "",
     design: bool = false,
@@ -1794,6 +1798,7 @@ const StepIn = struct {
 const StepOut =
     struct {
         title: []const u8,
+        kind: ?[]const u8 = null,
         summary: []const u8,
         who: []const u8,
         design: bool,
@@ -1926,6 +1931,7 @@ fn plan(
                 return bad_args(arena, .plan, err)) orelse return invalid_plan_step(arena, number);
             out.* = .{
                 .title = in.title,
+                .kind = in.kind,
                 .summary = in.summary,
                 .who = in.who,
                 .design = in.design,

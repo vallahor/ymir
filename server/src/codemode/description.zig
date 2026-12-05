@@ -135,9 +135,9 @@ pub const DELEGATE =
 pub const TAIL =
     "\n" ++
     "Coordination (implicit run, plan, step, parent; a refusal names the fix): " ++
-    "plan{title,steps={{title,accept?,needs?,task?,scout_skip?}}} creates and starts the " ++
-    "tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. " ++
-    "start{task,step?,of?,scout|scout_skip} -> {run,text}.\n" ++
+    "plan{title,steps={{title,kind?,accept?,needs?,task?,scout_skip?}}} creates and starts " ++
+    "the tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. " ++
+    "start{task,kind?,step?,of?,scout|scout_skip} -> {run,text}.\n" ++
     \\done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a step).
     \\close{step,checks="claimed"|{{n=1,pass=true},...}}: the owner closes a step (a check per criterion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.
     \\msg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}.
