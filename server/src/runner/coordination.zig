@@ -8966,8 +8966,8 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     try testing.expectEqual(.xhigh, run.thinking);
     try testing.expectEqual(.worker_start, run.thinking_from);
     const late = host.scheduler.actor.get(0);
-    try testing.expectEqual(.unset, late.thinking);
-    try testing.expectEqual(.unset, late.thinking_from);
+    try testing.expectEqual(.medium, late.thinking);
+    try testing.expectEqual(.workers, late.thinking_from);
     const default_run = host.scheduler.actor.get(2);
     try testing.expectEqual(.low, default_run.thinking);
     try testing.expectEqual(.workers, default_run.thinking_from);

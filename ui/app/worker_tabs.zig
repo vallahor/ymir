@@ -221,6 +221,7 @@ pub const Meta = struct {
         }
         if (data.agent.len > 0) meta.agent.set(data.agent);
         if (data.model.len > 0) meta.model.set(data.model);
+        if (data.effort) |effort| meta.thinking.set(@tagName(effort));
         if (data.of.len > 0) meta.of.set(data.of);
         if (data.parent_id.len > 0) meta.parent_id.set(data.parent_id);
         if (data.task.len > 0) meta.task.set(data.task);
@@ -342,6 +343,8 @@ pub const BackgroundMeta = struct {
     role: worker_activity.WorkerRole = .unknown,
     specialty: worker_activity.WorkerSpecialty = .unknown,
     agent: InlineText(AGENT_BYTES_MAX) = .{},
+    model: InlineText(MODEL_BYTES_MAX) = .{},
+    thinking: InlineText(THINKING_BYTES_MAX) = .{},
     needs_you: bool = false,
     paused: bool = false,
     diff_add: i32 = 0,
@@ -791,6 +794,8 @@ pub const Background = struct {
                 bg_meta.specialty = .review;
             }
             if (entry.agent.len > 0) bg_meta.agent.set(entry.agent);
+            if (entry.model.len > 0) bg_meta.model.set(entry.model);
+            if (entry.effort) |effort| bg_meta.thinking.set(@tagName(effort));
             if (entry.name.len > 0) bg_meta.name.set(entry.name);
             if (entry.of.len > 0) bg_meta.of.set(entry.of);
             if (entry.parent_id.len > 0) bg_meta.parent_id.set(entry.parent_id);

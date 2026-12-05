@@ -3321,3 +3321,54 @@ test "task kind: explicit, step, reviewer, specialty and bad step kind" {
     try testing.expect(ws_bad.failed);
     try testing.expectEqualStrings(Coordinator.KIND_ERROR, ws_bad.text);
 }
+
+test "start default effort: medium for workers, high for reviews, explicit and route win" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+
+    // Default worker without effort or route setting gets medium.
+    const w = try rig.go("return start{task='implement feature', scout_skip='no files'}.run");
+    try testing.expect(!w.failed);
+    const worker_run = rig.scheduler.actor.get(0);
+    try testing.expectEqual(run_module.Thinking.medium, worker_run.thinking);
+    try testing.expectEqual(run_module.ThinkingSource.workers, worker_run.thinking_from);
+
+    // Review via of= without effort gets high.
+    const rev_code = try std.fmt.allocPrint(
+        arena,
+        "return start{{task='review diff', of='{s}', worktree=false, scout_skip='no files'}}.run",
+        .{worker_run.id},
+    );
+    const rev = try rig.go(rev_code);
+    try testing.expect(!rev.failed);
+    const review_run = rig.scheduler.actor.get(1);
+    try testing.expectEqual(run_module.Thinking.high, review_run.thinking);
+    try testing.expectEqual(run_module.ThinkingSource.workers, review_run.thinking_from);
+
+    // Review via kind='review' without effort gets high.
+    const rev_kind = try rig.go(
+        "return start{task='review design', kind='review', " ++
+            "worktree=false, scout_skip='no files'}.run",
+    );
+    try testing.expect(!rev_kind.failed);
+    try testing.expectEqual(run_module.Thinking.high, rig.scheduler.actor.get(2).thinking);
+
+    // Explicit effort wins over default.
+    const explicit = try rig.go(
+        "return start{task='quick check', effort='low', scout_skip='no files'}.run",
+    );
+    try testing.expect(!explicit.failed);
+    const explicit_run = rig.scheduler.actor.get(3);
+    try testing.expectEqual(run_module.Thinking.low, explicit_run.thinking);
+    try testing.expectEqual(run_module.ThinkingSource.worker_start, explicit_run.thinking_from);
+
+    // Configured workers_routes thinking wins over default when start{} gives no effort.
+    try rig.coordinator.workers_routes(arena, "{\"worker\":{\"thinking\":\"xhigh\"}}");
+    const routed = try rig.go("return start{task='routed', scout_skip='no files'}.run");
+    try testing.expect(!routed.failed);
+    const routed_run = rig.scheduler.actor.get(4);
+    try testing.expectEqual(run_module.Thinking.xhigh, routed_run.thinking);
+    try testing.expectEqual(run_module.ThinkingSource.workers, routed_run.thinking_from);
+}

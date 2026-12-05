@@ -1751,6 +1751,9 @@ pub const WorkerPlanSummary = struct {
     steps_done: i64 = 0,
 };
 
+/// Thinking/effort level of a worker run on the wire.
+pub const WorkerEffort = enum { adaptive, off, low, medium, high, xhigh };
+
 /// One worker of `workers/list`, `worker.updated`, or a snapshot: its own session (the run id)
 /// and its run state plus optional S8 worker metadata, hierarchy, diff counts, timing and plan.
 pub const WorkerInfo = struct {
@@ -1759,6 +1762,7 @@ pub const WorkerInfo = struct {
     plan: ?i64 = null,
     step: ?i64 = null,
     model: []const u8 = "",
+    effort: ?WorkerEffort = null,
     /// The run's own usage; null: the host sent none.
     usage: ?Usage = null,
     name: []const u8 = "",
