@@ -8094,7 +8094,7 @@ fn draw_line(
         // reference: src/gui/app_layout.odin:717-725 (the dot, the verb, the title)
         .nested => {
             if (depth_of(row) > 0) try app_file.blank(ctx, @src(), indent(depth_of(row)));
-            try tree.lower(ctx, icon_text(.circle_dot).text_color(dot_color(row.state)));
+            try tree.lower(ctx, icon_text(.dot).text_color(dot_color(row.state)));
             var label_bytes: [tool_row.LABEL_BYTES_MAX]u8 = undefined;
             try tree.lower(ctx, small_text(elements.text(call_label(row, &label_bytes)), .muted));
             if (patch_label(row)) |caption| try tree.lower(ctx, muted_text(caption));

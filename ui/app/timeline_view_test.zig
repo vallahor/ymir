@@ -2618,7 +2618,7 @@ test "script card: code, then Executed calls (N) with a dot row per call, then O
     const copy = try text_at(open, "\"Copy\"");
     try testing.expect(code < calls and calls < first and first < second);
     try testing.expect(second < title and title < body and body < copy);
-    try testing.expectEqual(2, std.mem.count(u8, open, "icon=circle_dot"));
+    try testing.expectEqual(2, std.mem.count(u8, open, "icon=dot"));
     // A short output shows whole: no Show all.
     try testing.expect(std.mem.find(u8, open, "\"Show all\"") == null);
     try click(&f, try label_center(&try f.frame(), "Executed calls (2)"));
@@ -2649,7 +2649,7 @@ test "script card: the calls of a script that is not in a group stay under it" {
     try testing.expect(std.mem.find(u8, closed, "Show Work") == null);
     _ = try text_at(closed, "\"f1.zig\"");
     _ = try text_at(closed, "\"make\"");
-    try testing.expectEqual(2, std.mem.count(u8, closed, "icon=circle_dot"));
+    try testing.expectEqual(2, std.mem.count(u8, closed, "icon=dot"));
 }
 
 // reference: src/gui/app_layout.odin:710-716 (NESTED_SHOWN = 8, app_layout.odin:28; a closed row
@@ -2664,7 +2664,7 @@ test "script card: a closed script lists its newest 8 calls under the count of t
     try testing.expect(std.mem.find(u8, closed, "\"f2.zig\"") == null);
     _ = try text_at(closed, "\"f3.zig\"");
     _ = try text_at(closed, "\"f10.zig\"");
-    try testing.expectEqual(8, std.mem.count(u8, closed, "icon=circle_dot"));
+    try testing.expectEqual(8, std.mem.count(u8, closed, "icon=dot"));
     try testing.expect(std.mem.find(u8, closed, "Executed calls") == null);
 }
 
@@ -5566,4 +5566,25 @@ test "tool row: verb ink equals the theme tool token in two themes" {
         resolved[idx] = ink;
     }
     try testing.expect(!std.meta.eql(resolved[0], resolved[1]));
+}
+
+test "tool row marker: nested tool call draws Icon.dot, not circle_dot" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.load("{\"snapshot_seq\":1,\"session\":{\"id\":\"s\",\"status\":\"idle\"," ++
+        "\"last_seq\":1},\"items\":[{\"id\":\"t\",\"kind\":\"tool_call\",\"status\":\"failed\"," ++
+        "\"data\":{\"tool\":\"codemode\",\"args\":{\"code\":\"text(1)\"},\"output\":\"ok\"}}," ++
+        "{\"id\":\"r1\",\"kind\":\"tool_call\",\"status\":\"completed\",\"data\":{\"tool\":" ++
+        "\"read\",\"args\":{\"path\":\"/tmp/m-full122.log\"},\"parent\":\"t\"}}]}");
+    _ = try f.frame();
+    var saw_dot = false;
+    var saw_circle_dot = false;
+    for (f.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text or cmd.data == .none) continue;
+        const data = f.ctx.data.items[@backingInt(cmd.data)];
+        if (data.icon == .dot) saw_dot = true;
+        if (data.icon == .circle_dot) saw_circle_dot = true;
+    }
+    try testing.expect(saw_dot);
+    try testing.expect(!saw_circle_dot);
 }

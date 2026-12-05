@@ -3107,3 +3107,90 @@ test "file view find: Cmd+F opens Find in file, counts matches, and Esc closes" 
     try screen.settle();
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Find in file\"") == null);
 }
+
+test "chip icon size: every chip kind uses Tag.ICON_SIZE matching the image chip" {
+    const png_1x1 = "\x89PNG\r\n\x1a\n" ++
+        "\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde" ++
+        "\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef" ++
+        "\x00\x00\x00\x00IEND\xaeB`\x82";
+    const expected = ymui.Tag.ICON_SIZE.pixels(.file);
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1600, .height = 600 }, 1));
+    defer screen.deinit();
+    try add_test_worker(
+        &screen.app,
+        "{\"session\":\"yw_1111111111111111\",\"state\":\"running\",\"role\":\"supervisor\"," ++
+            "\"name\":\"Sup\"}",
+    );
+    try add_test_worker(
+        &screen.app,
+        "{\"session\":\"yw_2222222222222222\",\"state\":\"running\",\"role\":\"worker\"," ++
+            "\"name\":\"Wrk\"}",
+    );
+    _ = try screen.app.composer.append_cite(gpa, "> quoted\n\n", 0);
+    const diff_tok = (try screen.app.composer.tokens.add_diff(
+        gpa,
+        "a.rs L1",
+        "<diff-ref file=\"src/a.rs\" lines=\"1-1\">\n+a\n</diff-ref>",
+        "src/a.rs",
+        .{ .first = 1, .last = 1, .old = false },
+    )).?;
+    try testing.expect(try screen.app.composer.insert_at_caret(gpa, diff_tok, 0));
+    try testing.expect(try screen.app.composer.insert_at_caret(gpa, " ", 0));
+    const paste_tok = (try screen.app.composer.tokens.add_paste(gpa, "pasted body")).?;
+    try testing.expect(try screen.app.composer.insert_at_caret(gpa, paste_tok, 0));
+    try testing.expect(try screen.app.composer.insert_at_caret(gpa, " ", 0));
+    var img_buf: [256]u8 = undefined;
+    const img_tok = try screen.app.composer.images.insert(gpa, &img_buf, .{
+        .source = "shot.png",
+        .data = png_1x1,
+        .text = screen.app.composer.text(),
+        .caret = screen.app.composer.len,
+    });
+    try testing.expect(try screen.app.composer.insert_at_caret(gpa, img_tok, 0));
+    try testing.expect(try screen.app.composer.insert_at_caret(
+        gpa,
+        " @a.zig @b.zig:fn@ @worker:yw_1111111111111111 @worker:yw_2222222222222222 ",
+        0,
+    ));
+    try screen.settle();
+
+    var image_side: ?f32 = null;
+    var saw_file = false;
+    var saw_diff = false;
+    var saw_quote = false;
+    var saw_paste = false;
+    var saw_symbol = false;
+    var saw_supervisor = false;
+    var saw_worker = false;
+    for (screen.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text or cmd.data == .none) continue;
+        const data = screen.ctx.data.items[@backingInt(cmd.data)];
+        if (data.icon == .none or data.color != .accent) continue;
+        if (data.file_icon == .image) image_side = cmd.box.width;
+        if (data.file_icon == .zig) saw_file = true;
+        if (data.file_icon == .rust) saw_diff = true;
+        if (data.icon == .message_square and data.file_icon == null) saw_quote = true;
+        if (data.icon == .file and data.file_icon == null) saw_paste = true;
+        if (data.icon == .at_sign and data.file_icon == null) saw_symbol = true;
+        if (data.icon == .diamond and data.file_icon == null) saw_supervisor = true;
+        if (data.icon == .square and data.file_icon == null) saw_worker = true;
+        try testing.expectEqual(expected, cmd.box.width);
+        try testing.expectEqual(expected, cmd.box.height);
+    }
+    try testing.expect(image_side != null);
+    try testing.expect(saw_file);
+    try testing.expect(saw_diff);
+    try testing.expect(saw_quote);
+    try testing.expect(saw_paste);
+    try testing.expect(saw_symbol);
+    try testing.expect(saw_supervisor);
+    try testing.expect(saw_worker);
+    for (screen.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text or cmd.data == .none) continue;
+        const data = screen.ctx.data.items[@backingInt(cmd.data)];
+        if (data.icon == .none or data.color != .accent) continue;
+        try testing.expectEqual(image_side.?, cmd.box.width);
+        try testing.expectEqual(image_side.?, cmd.box.height);
+    }
+}

@@ -183,6 +183,7 @@ fn remove_action(ctx: *context.Context, options: AttachmentOptions) context.Erro
             .tag = "attachment_remove",
             .accessible_label = "Remove attachment",
             .size = .compact,
+            .icon_size = badge.CHIP_ICON_SIZE,
             .disabled = options.disabled,
             .tab_index = options.tab_index,
         });
@@ -248,6 +249,10 @@ fn draw_media(
     const icon = options.kind.icon();
     _ = try element.label(ctx, @src(), icon.glyph(), .{
         .icon = icon,
+        .icon_size = if (options.variant == .chip or compact_card(options))
+            badge.CHIP_ICON_SIZE
+        else
+            .normal,
         .color = color,
         .wrap = .none,
     });

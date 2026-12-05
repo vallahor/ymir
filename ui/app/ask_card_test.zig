@@ -785,3 +785,45 @@ test "ask card: ref file excerpt formats 2 bounded lines and appears in the file
     try screen.settle();
     try testing.expect(screen.shows("You · 15:32"));
 }
+
+test "chip icon size: ask card ref chips draw Tag.ICON_SIZE icons" {
+    const expected = ymui.Tag.ICON_SIZE.pixels(.file);
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.apply(SAID);
+    try screen.apply(REFS);
+    const quote_box = screen.ctx.box_of(screen.ctx.find_tag("ask_ref_quote") orelse
+        return error.MissingQuoteChip) orelse return error.MissingQuoteChip;
+    const file_box = screen.ctx.box_of(screen.ctx.find_tag("ask_ref_file") orelse
+        return error.MissingFileChip) orelse return error.MissingFileChip;
+    const image_box = screen.ctx.box_of(screen.ctx.find_tag("ask_ref_image") orelse
+        return error.MissingImageChip) orelse return error.MissingImageChip;
+    var saw_quote = false;
+    var saw_file = false;
+    var saw_image = false;
+    for (screen.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text or cmd.data == .none) continue;
+        const data = screen.ctx.data.items[@backingInt(cmd.data)];
+        if (data.icon == .none) continue;
+        const center = cmd.box.center();
+        if (quote_box.contains(center) and data.icon == .message_square) {
+            try testing.expectEqual(expected, cmd.box.width);
+            try testing.expectEqual(expected, cmd.box.height);
+            saw_quote = true;
+        }
+        if (file_box.contains(center) and data.file_icon == .zig) {
+            try testing.expectEqual(expected, cmd.box.width);
+            try testing.expectEqual(expected, cmd.box.height);
+            saw_file = true;
+        }
+        if (image_box.contains(center) and data.icon == .image) {
+            try testing.expectEqual(expected, cmd.box.width);
+            try testing.expectEqual(expected, cmd.box.height);
+            saw_image = true;
+        }
+    }
+    try testing.expect(saw_quote);
+    try testing.expect(saw_file);
+    try testing.expect(saw_image);
+}
