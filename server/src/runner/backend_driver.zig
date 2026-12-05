@@ -48,6 +48,7 @@ const agent_tools = @import("../agent/tools.zig");
 const codemode_module = @import("../codemode/codemode.zig");
 const codemode_tool_module = @import("../codemode/agent_tool.zig");
 const guard_module = @import("../sandbox/guard.zig");
+const secret_mask = @import("../agent/secret_mask.zig");
 const Loop = @import("../loop/loop.zig");
 const Clock = @import("../clock.zig").Clock;
 const FileLock = @import("../platform/file_lock.zig");
@@ -56,6 +57,8 @@ const claude_catalog = @import("claude_catalog.zig");
 
 pub const ANTIGRAVITY_PROVIDER = products.ANTIGRAVITY_ID;
 pub const ANTIGRAVITY_WINDOW: i64 = products.ANTIGRAVITY.window_default;
+/// The codemode results whose details wait for their tool end at one time.
+const CODEMODE_DETAILS_MAX: u32 = 64;
 /// Bounded timeout (ms) for serializing Antigravity spawn + ACP initialize across workers.
 pub const AGY_HANDSHAKE_LOCK_TIMEOUT_MS: u32 = 15_000;
 
@@ -401,6 +404,9 @@ turn_terminal_emitted: bool = false,
 runner_message_open: bool = false,
 /// Number of MCP `codemode` tool calls actively executing on the MCP server thread.
 mcp_calls_in_flight: u32 = 0,
+/// A codemode call's result details (`run_codemode_cb`) by its product call id, until its tool
+/// end carries them as the item's `result`: the script's patches are in its `nestedCalls`.
+codemode_details: std.StringHashMapUnmanaged([]u8) = .empty,
 prompt_seq: u64 = 0,
 next_approval_nonce: u64 = 1,
 pending_approval: ?PendingApproval = null,
@@ -639,6 +645,8 @@ pub fn deinit(self: *BackendDriver) void {
     var warned = self.catalog_warned.keyIterator();
     while (warned.next()) |key| self.gpa.free(key.*);
     self.catalog_warned.deinit(self.gpa);
+    self.clear_codemode_details_locked();
+    self.codemode_details.deinit(self.gpa);
     if (self.initialized) {
         self.fold_ctrl.deinit();
         self.session.deinit();
@@ -1221,6 +1229,7 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                 self.turn_terminal_emitted = false;
                 self.turn_usage_reported = false;
                 self.runner_message_open = false;
+                self.clear_codemode_details_locked();
             },
             .message_start => {
                 // Defer emitting `.message_start` to Runner until visible text arrives so
@@ -1295,12 +1304,17 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                 const a = arena_state.allocator();
                 const call_id = try a.dupe(u8, t.call_id);
                 const output_text = try a.dupe(u8, t.text);
+                const details = if (self.take_codemode_details_locked(t.call_id)) |kept| copy: {
+                    defer self.gpa.free(kept);
+                    break :copy try a.dupe(u8, kept);
+                } else "";
                 try self.outputs.append(self.gpa, .{
                     .arena = arena_state,
                     .output = .{ .tool_end = .{
                         .call_id = call_id,
                         .output = output_text,
                         .is_error = t.is_error,
+                        .details = details,
                     } },
                 });
                 emitted = true;
@@ -1647,10 +1661,52 @@ fn run_codemode_cb(
         .args_json = args_json,
         .approval = self.approval_wait(),
     }, abort);
+    // The details carry the script's patches; the native agent masks them the same way.
+    if (res.details.len > 0) {
+        const arena = arena_state.allocator();
+        const masked = try secret_mask.mask_json(arena, res.details, tool.secrets);
+        try self.keep_codemode_details(parent_call_id, masked.text);
+    }
     return .{
         .text = try gpa.dupe(u8, res.text),
         .is_error = res.is_error,
     };
+}
+
+/// Keeps `details` until the tool end of `call_id`; an empty call id has no tool end to match.
+fn keep_codemode_details(
+    self: *BackendDriver,
+    call_id: []const u8,
+    details: []const u8,
+) Allocator.Error!void {
+    assert(details.len > 0);
+    if (call_id.len == 0) return;
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    if (self.take_codemode_details_locked(call_id)) |old| self.gpa.free(old);
+    // At the limit the tool end has no details: the item shows no patch, as before.
+    if (self.codemode_details.count() >= CODEMODE_DETAILS_MAX) return;
+    const key = try self.gpa.dupe(u8, call_id);
+    errdefer self.gpa.free(key);
+    const value = try self.gpa.dupe(u8, details);
+    errdefer self.gpa.free(value);
+    try self.codemode_details.put(self.gpa, key, value);
+}
+
+/// The kept details of `call_id`, now owned by the caller; null: none.
+fn take_codemode_details_locked(self: *BackendDriver, call_id: []const u8) ?[]u8 {
+    const entry = self.codemode_details.fetchRemove(call_id) orelse return null;
+    self.gpa.free(entry.key);
+    return entry.value;
+}
+
+fn clear_codemode_details_locked(self: *BackendDriver) void {
+    var entries = self.codemode_details.iterator();
+    while (entries.next()) |entry| {
+        self.gpa.free(entry.key_ptr.*);
+        self.gpa.free(entry.value_ptr.*);
+    }
+    self.codemode_details.clearRetainingCapacity();
 }
 
 const MAX_PIGGYBACK_ENVELOPE_BYTES: usize = 1_500;

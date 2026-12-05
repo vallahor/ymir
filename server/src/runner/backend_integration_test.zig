@@ -832,6 +832,175 @@ test "backend_integration: codemode ask fires once from ymir, never from backend
     try testing.expect(saw_done);
 }
 
+// no reference test: the backend MCP route has no reference (port parity ended 2026-12-03).
+// The edit fixture and the expected record are the native route's test in agent.zig
+// ("a history copy failure keeps the nested edit patch in the End").
+test "backend_integration: a codemode edit over MCP keeps the nested patch in its tool end" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const Harness = @import("../harness/harness.zig");
+    const Script = @import("../codemode/catalog.zig");
+    const harness_catalog = @import("../harness/catalog.zig");
+    const AgentTool = @import("../codemode/agent_tool.zig");
+    const Edit = struct {
+        fn list(_: *anyopaque) []const Script.Tool {
+            const edit = harness_catalog.TOOLS[@backingInt(harness_catalog.Kind.edit)];
+            return &.{.{
+                .name = edit.name,
+                .description = edit.description,
+                .schema_json = edit.schema_json,
+                .effect = .write,
+                .fields = edit.fields,
+                .path_scoped = true,
+                .strict = true,
+            }};
+        }
+
+        fn start(
+            context: *anyopaque,
+            name: []const u8,
+            args: []const u8,
+            start_options: Script.StartOptions,
+            stop: *const std.atomic.Value(bool),
+        ) Script.StartError!Script.CallId {
+            const harness: *Harness = @ptrCast(@alignCast(context));
+            const tools = harness.tool_catalog();
+            const id = tools.start_with(name, args, start_options, stop) catch |err|
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.UnknownTool, error.TooManyCalls => return error.UnknownTool,
+                };
+            return @fromBackingInt(@backingInt(id));
+        }
+
+        fn wait(
+            context: *anyopaque,
+            id: Script.CallId,
+            arena: Allocator,
+        ) Allocator.Error!Script.Result {
+            const harness: *Harness = @ptrCast(@alignCast(context));
+            const result = try harness.tool_catalog().wait(@fromBackingInt(@backingInt(id)), arena);
+            return .{
+                .text = result.text,
+                .details_json = result.details_json,
+                .wire_details = result.wire_details,
+                .failed = result.failed,
+            };
+        }
+    };
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "owned.txt", .data = "old\n" });
+    var fake_clock: FakeClock = .{};
+    var shell: Harness = undefined;
+    try shell.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = fake_clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .spill_dir = try std.fs.path.join(arena, &.{ root, "spill" }),
+        .bash = "/bin/bash",
+    });
+    defer shell.deinit();
+    var script: AgentTool = .{
+        .gpa = gpa,
+        .io = io,
+        .catalog = .{ .context = &shell, .vtable = &.{
+            .list = Edit.list,
+            .start = Edit.start,
+            .wait = Edit.wait,
+        } },
+        .mode = .off,
+        .outcome = .{},
+    };
+    defer script.deinit();
+
+    var clock_state: SystemClock = .{ .io = io };
+    var fake_child = FakeChild.init(gpa);
+    defer fake_child.deinit();
+    var driver = BackendDriver.init(gpa, io, clock_state.clock(), .{
+        .product = .@"claude-code",
+        .cwd = root,
+        .test_child_ops = fake_child.ops(),
+        .codemode_tool = &script,
+    });
+    defer driver.deinit();
+    try driver.open();
+    const sock_path = try driver.start_mcp_for_test();
+
+    try driver.agent().prompt(.{ .text = "edit owned.txt" });
+    try driver.feed_line(
+        "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-edit\"," ++
+            "\"model\":\"claude-haiku-4-5\",\"tools\":[\"mcp__ymir__codemode\"]," ++
+            "\"mcp_servers\":[{\"name\":\"ymir\",\"status\":\"connected\"}]}",
+    );
+    try driver.feed_line(
+        "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\"," ++
+            "\"id\":\"call-1\",\"name\":\"mcp__ymir__codemode\",\"input\":{\"code\":" ++
+            "\"tools.edit{path='owned.txt', oldText='old', newText='new'}\"}}]," ++
+            "\"stop_reason\":\"tool_use\"}}",
+    );
+    while (driver.agent().next()) |ev| if (ev == .pending) break;
+
+    const reply = try send_mcp_request(
+        sock_path,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":" ++
+            "\"codemode\",\"arguments\":{\"code\":" ++
+            "\"tools.edit{path='owned.txt', oldText='old', newText='new'}\"}}}",
+        gpa,
+    );
+    defer gpa.free(reply);
+    try testing.expect(std.mem.find(u8, reply, "\"isError\":false") != null);
+    const file_bytes_max = 64;
+    try testing.expectEqualStrings("new\n", try tmp.dir.readFileAlloc(
+        io,
+        "owned.txt",
+        arena,
+        .limited(file_bytes_max),
+    ));
+
+    try driver.feed_line(
+        "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\"," ++
+            "\"tool_use_id\":\"call-1\",\"content\":\"product-summary\"," ++
+            "\"is_error\":false}]}}",
+    );
+    try driver.feed_line(
+        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false," ++
+            "\"usage\":{\"input_tokens\":100,\"output_tokens\":20}}",
+    );
+    // The runner stores `details` as the item's `result` (Runner.tool_ended); the app draws
+    // the script card's diff rows from its `nestedCalls`.
+    const details = while (driver.agent().next()) |ev| switch (ev) {
+        .tool_end => |end| {
+            try testing.expectEqualStrings("call-1", end.call_id);
+            try testing.expect(!end.is_error);
+            break try arena.dupe(u8, end.details);
+        },
+        .pending, .done => return error.TestUnexpectedResult,
+        else => {},
+    } else return error.TestUnexpectedResult;
+    const field = "\"nestedCalls\":";
+    const start = std.mem.find(u8, details, field) orelse return error.TestUnexpectedResult;
+    const expected =
+        \\{"calls":[{"arguments":{"path":"owned.txt"},
+    ++
+        \\"details":{"patch":"@@ -1,1 +1,1 @@\n-old\n+new\n"},
+    ++
+        \\"id":"call-1/1","name":"edit","status":"ok"}],
+    ++
+        \\"complete":true,"omitted":0}}
+    ;
+    try testing.expectEqualStrings(expected, details[start + field.len ..]);
+}
+
 // no reference test: grep for "worker steer" backend test in a0301b53d found none
 test "backend_integration: worker pushed mail delivers as steer on claude-code and antigravity" {
     const gpa = testing.allocator;
