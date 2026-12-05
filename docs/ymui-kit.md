@@ -76,8 +76,8 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `EmptyState` | kit/empty_state.zig | gallery_kit.zig:1575 | 12 |
 | `SettingsRow` | kit/settings_row.zig | gallery_kit.zig:290 | 182 |
 | `SettingsRow.child` | kit/settings_row.zig | gallery_kit.zig:306 | 2 |
-| `SettingsPage` | kit/settings_page.zig | none | 0 |
-| `PageColumn` | kit/page_column.zig | gallery_kit.zig:285 | 20 |
+| `SettingsPage` | kit/settings_page.zig | gallery_kit.zig:2427 | 1 |
+| `PageColumn` | kit/page_column.zig | gallery_kit.zig:285 | 18 |
 | `SectionHeader` | kit/section_header.zig | gallery_kit.zig:288 | 23 |
 | `FoldSummary` | kit/fold_summary.zig | ComponentsPage.zig:199, 218 | 2 |
 | `TextLink` | kit/text_link.zig | ComponentsPage.zig:220 | 3 |
@@ -91,7 +91,7 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `DialogHeader` | kit/dialog_header.zig | ComponentsPage.zig section_kit | 6 |
 | `EditMenu` | kit/edit_menu.zig | ComponentsPage.zig section_kit_status | 3 |
 
-`SettingsPage` and `ToastCard` have no gallery entry yet.
+`ToastCard` has no gallery entry yet.
 
 ## Controls
 
@@ -785,8 +785,10 @@ defer SettingsRow.end(ctx);
 ### SettingsPage
 
 Settings navigation and search: a rail of pages with a search field, and the groups of rows of
-the page. The caller draws the controls and owns their values. Begin/end only. No caller and no
-gallery entry yet.
+the page (`Card.variant(.group)`). The caller draws the controls and owns their values. A
+window with its own catalog composes the same parts: `rail_begin`/`rail_end`,
+`search_begin`/`search_input`/`search_end`, `list_begin`/`list_end`, `rail_heading`,
+`rail_row`, `hit_row`, and `body_begin`/`body_end`.
 
 ```zig
 // ui/ymui/kit/settings_page.zig:3
@@ -830,6 +832,7 @@ These are gone. Use the kit component in the right column.
 | `shimmer_label` | `ShimmerLabel` |
 | `settings_row.zig`, `card.zig`, `collapsible.zig`, `tabs.zig`, `empty_state.zig` (old files) | `SettingsRow`, `SectionHeader`, `PageColumn`, `Card`, `Collapsible`, `Tabs`, `EmptyState` |
 | `settings_controls.{stepper,text_button,select,select_placement}`, `FontSettings.draw_menu`, `WorkerProfiles.draw_menu`, `SettingsPages.text_stepper` | `NumberInput`, `Button`, `Select` |
+| `settings_window.{NavRow,search_box,look}` | `SettingsPage` |
 
 ## Old widgets that stay for now
 

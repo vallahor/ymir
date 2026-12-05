@@ -6,7 +6,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const index = @import("settings_index.zig");
 const controls = @import("settings_controls.zig");
-const PageColumn = ymui.components.PageColumn;
+const SettingsPage = ymui.components.SettingsPage;
 const SectionHeader = ymui.components.SectionHeader;
 const SettingsRow = ymui.components.SettingsRow;
 const Spacing = @import("spacing.zig");
@@ -137,7 +137,7 @@ pub const MODAL_DEFAULT_H: f32 = SettingsPages.SETTINGS_HEIGHT_DEFAULT;
 pub const MODAL_MIN_W: f32 = 480;
 pub const MODAL_MIN_H: f32 = 360;
 /// Content fills the modal width up to 2 x 720 logical px, then stops aligned left.
-pub const CONTENT_WIDTH_MAX: f32 = 2 * controls.PAGE_WIDTH_MAX;
+pub const CONTENT_WIDTH_MAX: f32 = SettingsPage.BODY_WIDTH_MAX;
 
 /// Leave more room for the page in a compact viewport.
 pub fn modal_inset(m: *const ymui.Metrics) ymui.metrics.Space {
@@ -188,11 +188,13 @@ const Sizes = struct {
             .panel = panel,
             .header = row + 2 * inset,
             .row = row,
-            .nav_row = if (pixel) 30 * scale else m.line,
+            .nav_row = if (pixel) SettingsPage.RAIL_ROW_HEIGHT * scale else m.line,
             .nav_gap = m.gap(.xs),
             .narrow = narrow,
             // The icons-only nav of the reference: 52 logical pixels.
-            .rail = if (pixel) (if (narrow) @as(f32, 52) else 208) * scale else if (narrow)
+            .rail = if (pixel)
+                (if (narrow) SettingsPage.RAIL_WIDTH_NARROW else SettingsPage.RAIL_WIDTH) * scale
+            else if (narrow)
                 row + inset
             else
                 m.side_panel_width,
@@ -667,7 +669,7 @@ pub const Window = struct {
             var search_tree = elements.open(ctx);
             const search_row = try search_tree.begin_free(ctx, div().at(@src()).w(.grow)
                 .h(.{ .fixed = sizes.search }).px(.sm).py(.xs).bg(.surface));
-            try window.search_field(ctx, palette, sizes, page_input_focused, popup_open);
+            try window.search_field(ctx, palette, page_input_focused, popup_open);
             search_row.end(ctx);
         }
         var body_tree = elements.open(ctx);
@@ -678,24 +680,23 @@ pub const Window = struct {
         // The reference's nav padding: the pages are inset cards, their icons inside them. The
         // terminal keeps a cell around the search field instead.
         const pixel = ctx.metrics.unit == .pixel;
-        var nav_tree = elements.open(ctx);
-        const nav = try nav_tree.begin_free(ctx, div().at(@src()).flex_col().tag("settings_nav")
-            .w(.{ .fixed = sizes.rail }).h(.grow).bg(.surface).overflow_hidden()
-            .px(if (pixel) .md else .none).pt(if (pixel) .md else .none)
-            .pb(if (pixel) .md else .none));
+        const nav = try SettingsPage.rail_begin(ctx, @src(), .{
+            .tag = "settings_nav",
+            .width = sizes.rail,
+        });
         if (!sizes.narrow) {
             var search_tree = elements.open(ctx);
             const search_row = try search_tree.begin_free(ctx, div().at(@src()).w(.grow)
                 .px(if (pixel) .none else .sm).pt(if (pixel) .none else .sm)
                 .pb(if (pixel) .toolbar_pad else .sm));
-            try window.search_field(ctx, palette, sizes, page_input_focused, popup_open);
+            try window.search_field(ctx, palette, page_input_focused, popup_open);
             search_row.end(ctx);
         }
         if (searching and !sizes.narrow) {
             const inner = if (pixel) sizes.rail - 2 * ctx.metrics.gap(.md) else sizes.rail;
             clipped = try window.results(ctx, palette, sizes, inner);
         } else try window.pages(ctx, sizes);
-        nav.end(ctx);
+        SettingsPage.rail_end(ctx, nav);
         var content_tree = elements.open(ctx);
         const reading = try content_tree.begin_free(ctx, div().at(@src()).flex_col()
             .tag("settings_content").w(.grow).h(.grow));
@@ -843,7 +844,6 @@ pub const Window = struct {
         window: *Window,
         ctx: *Context,
         palette: *Palette,
-        sizes: Sizes,
         page_input_focused: bool,
         popup_open: bool,
     ) Error!void {
@@ -894,51 +894,32 @@ pub const Window = struct {
             ctx.handle(event, @src());
             ctx.refresh(@src());
         }
-        try window.search_box(ctx, sizes, id != .none and ctx.focus == id);
+        try window.search_box(ctx, id != .none and ctx.focus == id);
     }
 
-    fn search_box(window: *Window, ctx: *Context, sizes: Sizes, focused: bool) Error!void {
-        const pixels = ctx.metrics.unit == .pixel;
-        const scale = ctx.metrics.line / 20;
-        var tree = elements.open(ctx);
-        const box = div().tag("settings_search").w(.grow)
-            .h(.{ .fixed = if (pixels) 32 * scale else sizes.row }).items_center()
-            .px(if (pixels) .md else .sm).gap(if (pixels) .xs else .none)
-            .bg(if (pixels) ctx.options.theme.title_fill else .surface).border(.thin)
-            .border_color(if (focused) .border_focus else .border).overflow_x_hidden()
-            .rounded(if (pixels) .group else .inner);
-        if (pixels) {
-            const icon: ymui.command.Icon = .search;
-            _ = box.overlay_border().child(div().w(.{ .fixed = 14 * scale }).items_center()
-                .child(elements.text(icon.glyph()).tag("settings_search_icon").icon(icon)
-                .icon_size(.small).text_color(.muted).whitespace_nowrap()));
-        }
-        const row = try tree.begin_free(ctx, box);
-        defer row.end(ctx);
+    fn search_box(window: *Window, ctx: *Context, focused: bool) Error!void {
+        const box = try SettingsPage.search_begin(ctx, .{
+            .tag = "settings_search",
+            .focused = focused,
+        });
         var buffer: ymui.text_input.TextBuffer = .{ .bytes = &window.bytes, .len = window.len };
-        const padding: f32 = @floatFromInt(ctx.metrics.space(.toolbar_pad));
-        const line = ctx.label_size(.{ .role = .ui }, " ").height;
-        const typed = try window.field_menu.draw(ctx, @src(), ymui.Input.new(.none).value(&buffer)
-            .tag("settings_search_input")
-            .undo(&window.search_undo)
-            .label("Search settings")
-            .placeholder("Search settings")
-            .placeholder_focused(pixels)
-            .embedded(true)
-            .embedded_padding(if (pixels) .toolbar_pad else .none)
-            .height(if (pixels) .{ .fixed = line + 2 * padding } else .grow), false);
+        const input = ymui.Input.new(.none).value(&buffer).tag("settings_search_input")
+            .undo(&window.search_undo);
+        const typed = try window.field_menu.draw(
+            ctx,
+            @src(),
+            SettingsPage.search_input(ctx, input),
+            false,
+        );
         window.len = buffer.len;
         if (typed.changed) {
             window.cursor = 0;
             ctx.refresh(@src());
         }
-        if (pixels and !typed.focused and window.len == 0) {
-            _ = try ymui.label(ctx, @src(), "/", .{
-                .tag = "settings_search_hint",
-                .color = .faint_text,
-                .wrap = .none,
-            });
-        }
+        try SettingsPage.search_end(ctx, box, .{
+            .tag = "settings_search",
+            .hint = !typed.focused and window.len == 0,
+        });
     }
 
     fn result_key(
@@ -983,34 +964,39 @@ pub const Window = struct {
         const reserve = if (m.unit == .pixel)
             m.gap(.sm) + m.gap(.md) + if (sizes.narrow) 0 else sizes.row + m.gap(.toolbar_pad)
         else if (sizes.narrow) 0 else sizes.row + 2 * m.gap(.sm);
-        const list = try ymui.scroll.scroll_list_begin(ctx, @src(), @intCast(lines.items.len), .{
+        const list = try SettingsPage.list_begin(ctx, @src(), @intCast(lines.items.len), .{
             .rows = sizes.rows(reserve, sizes.nav_row + sizes.nav_gap),
             .row_height = sizes.nav_row,
-            .gap = .menu_row_gap,
             .reveal = selected,
         });
-        defer ymui.scroll.scroll_list_end(ctx);
+        defer SettingsPage.list_end(ctx);
         for (lines.items[list.first..list.end]) |line| {
-            if (line == .group) {
-                // The heading starts where a page's icon starts.
-                var tree = elements.open(ctx);
-                defer tree.close();
-                const row = div().key(@backingInt(line.group)).w(.grow)
-                    .h(.{ .fixed = sizes.nav_row }).items_end()
-                    .px(if (m.unit == .pixel) .md else .sm);
-                if (line.group.heading()) |heading| _ = row.child(elements.text(heading)
-                    .text_role(.small).text_color(.muted).whitespace_nowrap());
-                try tree.lower(ctx, row);
-                continue;
+            switch (line) {
+                .group => |group| {
+                    var bytes: [32]u8 = undefined;
+                    const tag = std.mem.print(&bytes, "settings_heading_{d}", .{
+                        @backingInt(group),
+                    }) catch unreachable; // Four groups: two digits at most.
+                    try SettingsPage.rail_heading(ctx, .{
+                        .key = @backingInt(group),
+                        .tag = tag,
+                        .text = group.heading(),
+                        .height = sizes.nav_row,
+                    });
+                },
+                .page => |page| {
+                    const name = if (page) |p| @tagName(p) else "about";
+                    if (try SettingsPage.rail_row(ctx, .{
+                        .key = .{ .text = name },
+                        .tag = name,
+                        .title = if (page) |p| p.title() else "About",
+                        .icon = if (page) |p| p.icon() else index.ABOUT_ICON,
+                        .selected = window.schema_page == page,
+                        .narrow = sizes.narrow,
+                        .height = sizes.nav_row,
+                    })) window.open_nav(ctx, page);
+                },
             }
-            var row: NavRow = .{
-                .page = line.page,
-                .selected = window.schema_page == line.page,
-                .narrow = sizes.narrow,
-                .height = sizes.nav_row,
-            };
-            try elements.mount(ctx, NavRow, &row, NavRow.render);
-            if (row.clicked) window.open_nav(ctx, line.page);
         }
     }
 
@@ -1038,43 +1024,34 @@ pub const Window = struct {
         }
         const row_height = sizes.row + ctx.metrics.line;
         const rows = sizes.rows(if (sizes.narrow) row_height else 0, row_height);
-        const list = try ymui.scroll.scroll_list_begin(ctx, @src(), @intCast(hits.len), .{
+        const list = try SettingsPage.list_begin(ctx, @src(), @intCast(hits.len), .{
             .tag = "settings_hits",
             .rows = rows,
             .row_height = row_height,
-            .gap = .menu_row_gap,
             .reveal = window.cursor,
         });
-        defer ymui.scroll.scroll_list_end(ctx);
+        defer SettingsPage.list_end(ctx);
         var clipped: ?u32 = null;
         const inset: f32 = @floatFromInt(ctx.metrics.space(.sm));
         for (hits[list.first..list.end], list.first..) |at, ordinal| {
             const selected = window.cursor == ordinal;
             const item = catalog.items[at];
             const title = catalog.title(&palette.schema, item);
-            const id = try ctx.make_id(@src(), .{ .number = at });
-            const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab_index = 1 });
-            try ymui.element.box_open(ctx, id, .{
-                .direction = .column,
-                .width = .grow,
-                .height = .{ .fixed = row_height },
-                .tag = if (selected) "settings_hit_selected" else "settings_hit",
-                .semantic = .list_item,
-                .clip_x = true,
-                .padding_x = .md,
-                .align_y = .center,
-                .fill = look(hit, selected),
-                .radius = if (ctx.metrics.unit == .pixel) .round else .none,
+            var bytes: [32]u8 = undefined;
+            const tag = if (selected)
+                "settings_hit_selected"
+            else
+                std.mem.print(&bytes, "settings_hit_{d}", .{ordinal}) catch unreachable;
+            const hit = try SettingsPage.hit_row(ctx, .{
+                .key = at,
+                .tag = tag,
+                .title = title,
+                .detail = catalog.page_of(item).title(),
+                .selected = selected,
+                .height = row_height,
             });
-            _ = try ymui.label(ctx, @src(), title, .{ .wrap = .none });
-            _ = try ymui.label(ctx, @src(), catalog.page_of(item).title(), .{
-                .role = .small,
-                .color = .muted,
-                .wrap = .none,
-            });
-            ymui.box_end(ctx);
             if (hit.hovered and ctx.text_size(.ui, title).width > width - inset * 2) clipped = at;
-            if (hit.fired()) window.pick(ctx, catalog, at);
+            if (hit.fired) window.pick(ctx, catalog, at);
         }
         return clipped;
     }
@@ -1113,13 +1090,11 @@ pub const Window = struct {
     ) Error!?Action {
         const page = window.schema_page orelse {
             window.reveal = 0;
-            _ = try PageColumn.new()
-                .tag("settings_rows")
-                .content_tag("settings_column")
-                .max_width(CONTENT_WIDTH_MAX)
-                .align_x(.start)
-                .begin(ctx, @src());
-            defer PageColumn.end(ctx);
+            _ = try SettingsPage.body_begin(ctx, @src(), .{
+                .tag = "settings_rows",
+                .content_tag = "settings_column",
+            });
+            defer SettingsPage.body_end(ctx);
             // With no path from the arguments, the row shows the executable path that
             // `set_executable` kept (already shortened).
             var about = window.about;
@@ -1136,15 +1111,13 @@ pub const Window = struct {
             window.reveal -= 1;
             ctx.refresh(@src());
         }
-        _ = try PageColumn.new()
-            .key(.{ .number = @backingInt(page) })
-            .tag("settings_rows")
-            .content_tag("settings_column")
-            .max_width(CONTENT_WIDTH_MAX)
-            .align_x(.start)
-            .reveal(reveal)
-            .begin(ctx, @src());
-        defer PageColumn.end(ctx);
+        _ = try SettingsPage.body_begin(ctx, @src(), .{
+            .key = .{ .number = @backingInt(page) },
+            .tag = "settings_rows",
+            .content_tag = "settings_column",
+            .reveal = reveal,
+        });
+        defer SettingsPage.body_end(ctx);
         ctx.tab_group_begin(2, false);
         defer ctx.tab_group_end();
         const pixel = ctx.metrics.unit == .pixel;
@@ -2292,42 +2265,6 @@ fn value_field(ctx: *Context, tag: []const u8, value: []const u8) Error!bool {
     ymui.box_end(ctx);
     return hit.fired();
 }
-
-fn look(hit: ymui.element.Interaction, selected: bool) ymui.command.ColorToken {
-    if (hit.focused and hit.ring) return .hover;
-    if (selected) return .selection;
-    return if (hit.hovered) .hover else .none;
-}
-
-/// A page of the nav: its icon, and its title when wide. The chosen page keeps its fill under
-/// the pointer; the keyboard focus shows as the hover fill.
-const NavRow = struct {
-    page: ?Page,
-    selected: bool,
-    narrow: bool,
-    height: f32,
-    clicked: bool = false,
-
-    fn render(row: *NavRow, window: *elements.Window, cx: *elements.Cx(NavRow)) Element {
-        const tag = if (row.page) |p| @tagName(p) else "about";
-        const icon: ymui.command.Icon = if (row.page) |p| p.icon() else index.ABOUT_ICON;
-        const hover: elements.Refine = .{ .bg = .hover };
-        const pixel = window.context().metrics.unit == .pixel;
-        const box = div().id(tag).tag(tag).semantic(.button).focusable().tab_index(1).w_full()
-            .h(.{ .fixed = row.height }).items_center().gap(.md).px(.md).overflow_x_hidden()
-            .bg(if (row.selected) .selection else .none).hover(if (row.selected) .{} else hover)
-            .focus(hover).rounded(if (pixel) .round else .none).on_click(cx.listener(click))
-            .child(elements.text(icon.glyph()).icon(icon).whitespace_nowrap()
-            .text_color(if (row.selected) .strong else .muted));
-        if (row.narrow) return box;
-        const title = if (row.page) |p| p.title() else "About";
-        return box.child(elements.text(title).whitespace_nowrap());
-    }
-
-    fn click(row: *NavRow, _: *elements.Cx(NavRow)) void {
-        row.clicked = true;
-    }
-};
 
 fn disclosure(ctx: *Context, palette: *const Palette, at: u32) Error!void {
     const item = palette.catalog.items[at];
