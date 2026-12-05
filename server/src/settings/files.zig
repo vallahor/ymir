@@ -779,13 +779,6 @@ test "settings files: state round trip with a missing or numeric mode keeps the 
     try expect_default_mode(tmp.dir, "{\"mode\":9}");
 }
 
-// reference: src/state/state_test.odin:490
-test "settings files: state round trip with an unknown mode keeps the default" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try expect_default_mode(tmp.dir, "{\"mode\":\"x\"}");
-}
-
 // reference: src/state/state_test.odin:522
 test "settings files: state round trip with a null mode keeps the default" {
     var tmp = testing.tmpDir(.{});

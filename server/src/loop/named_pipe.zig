@@ -265,13 +265,14 @@ test "named pipe: the name holds the user SID and 16 hex digits of the state roo
     try std.testing.expectError(error.NameTooLong, format_name(&long, "/state"));
 }
 
-test "named pipe: the Windows code is analyzed by a Windows build" {
-    // Runtime tests need Windows and are deferred; this keeps the code type-checked.
-    if (builtin.os.tag != .windows) return error.SkipZigTest;
-    _ = &name_for;
-    _ = &listen;
-    _ = &accept_start;
-    _ = &client_is_same_user;
-    _ = &connect;
-    _ = &close;
+comptime {
+    // Runtime tests need Windows and are deferred; this keeps the code type-checked on Windows.
+    if (builtin.os.tag == .windows) {
+        _ = &name_for;
+        _ = &listen;
+        _ = &accept_start;
+        _ = &client_is_same_user;
+        _ = &connect;
+        _ = &close;
+    }
 }

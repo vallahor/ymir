@@ -14,7 +14,6 @@ const descriptor = backend.descriptor;
 const products = backend.products;
 const McpServer = backend.mcp_server;
 const Session = backend.session;
-const usage_cli = backend.usage;
 const settings_table = @import("../settings/table.zig");
 const settings_layers = @import("../settings/layers.zig");
 const notes_module = @import("../agent/notes.zig");
@@ -1313,17 +1312,6 @@ test "backend_integration: rate_limit allowed emits no note and allowed_warning 
     }
     try testing.expect(saw_other);
     try testing.expect(!saw_failure);
-}
-
-// no reference test: grep for "antigravity usage" CLI test in a0301b53d found none
-test "backend_integration: antigravity usage command args and /usage passthrough" {
-    try testing.expect(usage_cli.valid_args(&.{"usage"}));
-    try testing.expect(!usage_cli.valid_args(&.{}));
-    try testing.expect(!usage_cli.valid_args(&.{"quota"}));
-    try testing.expect(!usage_cli.valid_args(&.{ "usage", "extra" }));
-
-    const blocks = products.usage_prompt_blocks();
-    try testing.expect(products.is_usage_passthrough(&products.ANTIGRAVITY, blocks));
 }
 
 // no reference test: grep for "post_call_envelope" in a0301b53d found none

@@ -1001,20 +1001,6 @@ fn test_lines(
 }
 
 const testing = std.testing;
-
-test "explore pieces: the words of YMIR_EXPLORE in order" {
-    const all: Pieces = .full;
-    try testing.expect(pieces_of(null).eql(all));
-    try testing.expect(pieces_of(" ").eql(all));
-    try testing.expect(pieces_of("none").eql(.empty));
-    try testing.expect(pieces_of("-handoff").eql(.initOne(.first)));
-    try testing.expect(pieces_of("first").eql(.initOne(.first)));
-    try testing.expect(pieces_of("first,handoff").eql(all));
-    try testing.expect(pieces_of("all,-first").eql(.initOne(.handoff)));
-    try testing.expect(pieces_of("none,handoff").eql(.initOne(.handoff)));
-    try testing.expect(pieces_of("default").eql(all));
-    try testing.expect(pieces_of("nope").eql(.empty));
-}
 // reference: src/agent_core/explore_test.odin:20
 test "explore reference: parse the pieces in order" {
     const first: Pieces = .initOne(.first);

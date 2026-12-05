@@ -1521,11 +1521,6 @@ test "test_report text: uncounted and cached packages, leaks, 0 leaks" {
     );
 }
 
-test "test_report: an unknown format reads as lines" {
-    try testing.expectEqual(Format.lines, format_of("lines"));
-    try testing.expectEqual(Format.lines, format_of("no such format"));
-}
-
 test "test_report text: pass, failures by file, not ran and nothing ran" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

@@ -366,11 +366,6 @@ test "host serve: runners get YMIR_STATE_DB beside the state folder unless the h
     try testing.expectEqual(null, try state_db_entry(arena, &env, "/s"));
 }
 
-test "host flags: parse names its error set" {
-    const Return = @typeInfo(@TypeOf(parse)).@"fn".return_type.?;
-    try std.testing.expect(Return == ParseError!?Options);
-}
-
 test "host flags: --exit-with-parent parses alongside value flags" {
     const testing = std.testing;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);

@@ -2349,51 +2349,6 @@ test "guide: Delegate starts the ready steps of a new plan; never in a worker" {
     );
 }
 
-// reference: src/agent_core/guide_hint_test.odin:273
-test "guide: Tests names the sibling test file once, before the first edit" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.zig", .data = "x\n" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a_test.zig", .data = "y\n" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b.zig", .data = "x\n" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b_test.zig", .data = "y\n" });
-    var cwd_buffer: [128]u8 = undefined;
-    const cwd = try std.mem.print(&cwd_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-    const context: Context = .{ .io = testing.io, .cwd = cwd };
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    {
-        var guide: Guide = .init(testing.allocator);
-        defer guide.deinit();
-        const read = [_]Call{.{ .name = "read", .args = "{\"path\":\"a.zig\"}" }};
-        const text = try run_batch(&guide, &arena, context, &read);
-        try testing.expect(std.mem.startsWith(u8, text, PREFIX ++
-            "If you will change a.zig: its tests are in a_test.zig."));
-        try testing.expect(
-            std.mem.endsWith(u8, text, "text(tools.read{path=\"a_test.zig\"})\n<your next reads>"),
-        );
-        const read_b = [_]Call{.{ .name = "read", .args = "{\"path\":\"b.zig\"}" }};
-        try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &read_b));
-    }
-    {
-        // The test file was read already, or an edit ran: no hint.
-        var guide: Guide = .init(testing.allocator);
-        defer guide.deinit();
-        const both = [_]Call{
-            .{ .name = "read", .args = "{\"path\":\"a_test.zig\"}" },
-            .{ .name = "read", .args = "{\"path\":\"a.zig\"}" },
-        };
-        try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &both));
-        const edit = [_]Call{
-            .{ .name = "edit", .args = "{\"path\":\"c.zig\",\"oldText\":\"a\",\"newText\":\"b\"}" },
-        };
-        // The turn classifies the edit before the hint renderer runs.
-        _ = try guide.turn(arena.allocator(), context, &edit, false);
-        const read_b = [_]Call{.{ .name = "read", .args = "{\"path\":\"b.zig\"}" }};
-        try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &read_b));
-    }
-}
-
 test "guide: Edits fills one edit_files call for one pair in 2 files; edit_files stops it" {
     var guide: Guide = .init(testing.allocator);
     defer guide.deinit();

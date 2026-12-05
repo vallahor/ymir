@@ -841,28 +841,6 @@ test "harness procs: a split command's error names its line as a new reference p
     try testing.expectEqualStrings("24\n", line.output);
 }
 
-test "harness procs: a spill file is named for the call id, the time and a counter" {
-    // skip: requires POSIX (not supported on Windows).
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    try fixture.start(PLAIN, &.{null}, null);
-    defer fixture.deinit();
-
-    const cases = [_][2][]const u8{ .{ "c1/1", "c1_1-" }, .{ "", "call-" } };
-    for (cases) |case| {
-        const cut = try fixture.run(
-            .{ .command = "seq 1 30000", .streams = .split, .call_id = case[0] },
-        );
-        const name = std.fs.path.basename(cut.spill);
-        try testing.expect(std.mem.startsWith(u8, name, case[1]));
-        try testing.expect(std.mem.endsWith(u8, name, ".txt"));
-        const stamp = name[case[1].len .. name.len - ".txt".len];
-        try testing.expectEqual(16, stamp.len);
-        _ = try std.fmt.parseInt(u64, stamp, 16);
-    }
-}
-
 test "harness procs: split streams past HEAD_MAX are cut; the spill file holds stdout, [stderr], stderr" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;

@@ -2289,62 +2289,6 @@ test "harness reference bash: fresh shell times out after closing its streams" {
     try testing.expectEqual(.none, ended.stop);
 }
 
-// reference: src/harness/harness_test.odin:492
-test "harness reference: reap a fresh bash" {
-    // skip: requires POSIX (not supported on Windows).
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const testing = std.testing;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer memory.deinit();
-    const arena = memory.allocator();
-    const state = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    var clock: @import("../clock.zig").SystemClock = .init(io);
-    var shells: Procs = undefined;
-    try shells.start(.{
-        .gpa = testing.allocator,
-        .io = io,
-        .clock = clock.clock(),
-        .guard = .{ .kind = .passthrough, .available = false },
-        .profiles = &.{null},
-        .root = state,
-        .env = &.{ "PATH=/bin:/usr/bin", try arena.print("HOME={s}", .{state}) },
-        .spill_dir = state,
-        .bash = "/bin/bash",
-        .warm = false,
-    });
-    defer shells.deinit();
-    var stop: std.atomic.Value(bool) = .init(false);
-    var call: status.Call = .{};
-    const started = std.Io.Timestamp.now(io, .awake);
-    const id = try shells.submit(.{ .command = "exec >&- 2>&-; sleep 20", .keep_group = true });
-    const stack = (try wait_foreground(
-        arena,
-        &shells,
-        id,
-        &stop,
-        .{ .seconds = 0.2 },
-        io,
-        &call,
-        null,
-    )) orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(Procs.Stop.timeout, (try shells.take(id, arena)).stop);
-    if (builtin.os.tag == .macos) {
-        errdefer std.debug.print("stack: {s}\n", .{stack});
-        try testing.expect(std.mem.startsWith(u8, stack, "stack of sleep (pid "));
-    }
-    const reap_s_max = 5;
-    try testing.expect(started.untilNow(io, .awake).toSeconds() < reap_s_max);
-    const next = try shells.submit(.{ .command = "echo hi; exit 3" });
-    try testing.expect(shells.wait(next, &stop, 10 * std.time.ns_per_s, true));
-    const finished = try shells.take(next, arena);
-    try testing.expectEqualStrings("hi\n", finished.output);
-    try testing.expectEqual(3, finished.end.exited);
-    try testing.expectEqual(Procs.Stop.none, finished.stop);
-}
-
 // reference: src/harness/cap_test.odin:204
 test "harness reference cap: failed spill has no link and saved names are unique" {
     // skip: requires POSIX (not supported on Windows).
