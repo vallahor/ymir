@@ -74,6 +74,8 @@ ended: bool = false,
 cut: bool = false,
 /// The run thread returned.
 finished: bool = false,
+/// Set when `check_gate` parks on `!ended` so an approval stays held until the call ends.
+holding_gate: std.Io.Event = .unset,
 /// The run's texts, until `destroy`.
 run_memory: std.heap.ArenaAllocator,
 run: codemode.Streamed = undefined,
@@ -549,6 +551,7 @@ fn check_gate(
     }
     // A check that can ask must not block or publish an approval during the answer.
     stream.mutex.lockUncancelable(stream.io);
+    if (!stream.ended) stream.holding_gate.set(stream.io);
     while (!stream.ended) stream.changed.waitUncancelable(stream.io, &stream.mutex);
     stream.mutex.unlock(stream.io);
     if (stream.stop.load(.acquire)) return .{ .refused = "interrupted" };

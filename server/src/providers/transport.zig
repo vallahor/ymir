@@ -348,6 +348,8 @@ pub const Lookups = struct {
 /// The turn's abort flag and the socket that `set` shuts down. Not copied after the first call.
 pub const Abort = struct {
     event: std.Io.Event = .unset,
+    /// Set when `wait_ms` enters a backoff wait; tests wait on it before canceling.
+    waiting_started: std.Io.Event = .unset,
     /// Guards `stream`: `set` never shuts down a socket that the call already gave back.
     mutex: std.Io.Mutex = .init,
     /// The socket of the call's connection while a request is in flight.
@@ -372,6 +374,7 @@ pub const Abort = struct {
         assert(abort.stream == null);
         assert(abort.wake == null);
         abort.event.reset();
+        abort.waiting_started.reset();
     }
 
     pub fn is_set(abort: *const Abort) bool {
@@ -419,6 +422,7 @@ pub const Abort = struct {
 
     /// Waits `ms` or until the flag is set, whichever comes first.
     fn wait_ms(abort: *Abort, io: std.Io, ms: u32) error{Canceled}!void {
+        abort.waiting_started.set(io);
         abort.event.waitTimeout(
             io,
             .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } },

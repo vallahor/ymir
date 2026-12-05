@@ -157,6 +157,12 @@ pub const Server = struct {
     replies: []const Reply,
     /// Sleep between frames (a model's pace, for cancel tests).
     frame_delay_ms: u32 = 0,
+    /// Pause after flushing the first frame until `first_frame_release` is set.
+    hold_first_frame: bool = false,
+    first_frame_sent: std.Io.Event = .unset,
+    first_frame_release: std.Io.Event = .unset,
+    /// Set once the first reply finishes sending.
+    first_reply_done: std.Io.Event = .unset,
     /// Serve the replies again from the first one, until the process ends (the command line).
     forever: bool = false,
     /// False: the server closes each connection after its reply (an idle keep-alive timeout).
@@ -421,6 +427,7 @@ pub const Server = struct {
         defer server.mutex.unlock(io);
         assert(server.responding > 0);
         server.responding -= 1;
+        server.first_reply_done.set(io);
         if (!server.more() and server.responding == 0) server.finished.set(io);
     }
 
@@ -491,6 +498,18 @@ pub const Server = struct {
                     try out.writer.flush();
                     try out.flush();
                     rest = rest[end..];
+                    if (server.hold_first_frame and frames == 0 and rest.len > 0 and
+                        !server.first_frame_sent.isSet())
+                    {
+                        server.first_frame_sent.set(io);
+                        server.first_frame_release.waitTimeout(
+                            io,
+                            .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
+                        ) catch |err| switch (err) {
+                            error.Timeout => {},
+                            error.Canceled => return error.Canceled,
+                        };
+                    }
                     if (server.frame_delay_ms > 0 and rest.len > 0) {
                         try io.sleep(.fromMilliseconds(server.frame_delay_ms), .awake);
                     }
