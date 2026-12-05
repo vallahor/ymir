@@ -162,8 +162,6 @@ fn notice_indent(pixel_scale: f32) f32 {
     if (pixel_scale == 0) return 2;
     return (16 + 2) * pixel_scale;
 }
-/// Logical px of the sideways bar's track and of its thumb (src/gui/app_hscroll.odin:9-10).
-const HBAR_H: f32 = 12;
 /// Logical px that one notch of the sideways wheel moves a block (src/gui/app_input.odin:10).
 const WHEEL_PX: f32 = 40;
 
@@ -299,9 +297,6 @@ pub const Line = struct {
     table_lines: u16 = 0,
     /// Source offset of the opening fence or the table header.
     block_start: u32 = 0,
-    /// The last line of an unwrapped code block or output wider than its view: the block
-    /// keeps room for its sideways bar under it (`mark_sideways_room`).
-    hbar: bool = false,
     rich: union(enum) {
         none,
         block: struct { info: rich_block.Info, index: u8 },
@@ -2091,7 +2086,6 @@ pub const View = struct {
         if (view.cached.items.len - start > LINES_MAX) {
             view.cached.shrinkRetainingCapacity(start + LINES_MAX);
         }
-        if (layout.pixel_scale > 0) view.mark_sideways_room(timeline, start, layout);
         var entry = fresh_key;
         entry.rich_hash = view.rows.items[index].rich_hash;
         entry.user_cut = view.rows.items[index].user_cut;
@@ -2428,44 +2422,6 @@ pub const View = struct {
             return;
         }
         try view.add_output(gpa, row, layout);
-    }
-
-    /// Only code fences reserve room. Tool output paints its bar over the bottom inset.
-    fn mark_sideways_room(
-        view: *View,
-        timeline: *const Timeline,
-        first: u32,
-        layout: Layout,
-    ) void {
-        const view_w = layout.width - 2 * rich.FENCE_PAD_X * layout.pixel_scale;
-        const measure = layout.measure;
-        const cell_w = measure.function(measure.renderer, .mono, " ").width;
-        const lines = view.cached.items[first..];
-        var i: usize = 0;
-        while (i < lines.len) {
-            const head = lines[i];
-            if (head.kind != .code) {
-                i += 1;
-                continue;
-            }
-            const row = timeline.row(head.row);
-            const wraps = view.fence_wraps(.{
-                .row = head.row,
-                .start = head.block_start,
-            }, layout.wrap_lines or head.input);
-            var widest: f32 = 0;
-            var j = i;
-            while (j < lines.len) : (j += 1) {
-                const line = lines[j];
-                if (line.kind != head.kind or line.row != head.row) break;
-                if (line.block_start != head.block_start or line.input != head.input) break;
-                const part = clip(view_part_of(view, line, row));
-                const width = @as(f32, @floatFromInt(markdown.tab_fwd(part, part.len))) * cell_w;
-                widest = @max(widest, width);
-            }
-            if (!wraps and widest > view_w) lines[j - 1].hbar = true;
-            i = j;
-        }
     }
 
     /// The 'Output' section of script `row`: its title, and while it is open its output
@@ -4310,7 +4266,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
         if ((line.kind == .code or line.kind == .language) and
             (last or next.?.kind != .code))
         {
-            b.after += rich.FENCE_PAD_Y * scale + hbar_room(line, scale);
+            b.after += rich.FENCE_PAD_Y * scale;
         }
         // An input fence ends a tool row, not a message: no message footer under it.
         // reference: src/gui/app_thinking.odin:51 (an open thought: 8 px after, no footer)
@@ -5934,18 +5890,11 @@ fn draw_fence(
     return i - 1;
 }
 
-/// The gap under the last line of a code block or output, inside its card: the pad, and
-/// the room for its sideways bar.
+/// The gap under the last line of a code block or output, inside its card: the bottom pad,
+/// which the sideways bar overlays.
 fn fence_bottom(view: *const View, ctx: *const Context, index: u32) f32 {
     const scale = rich_scale(ctx);
-    const room = hbar_room(view.line_at(index), scale);
-    return @min(band(view, ctx, index).after, rich.FENCE_PAD_Y * scale + room);
-}
-
-/// The room under `line` for its block's sideways bar.
-/// reference: src/gui/app_markdown.odin:567 and src/gui/app_tools.odin:715
-fn hbar_room(line: Line, scale: f32) f32 {
-    return if (line.hbar) HBAR_H * scale else 0;
+    return @min(band(view, ctx, index).after, rich.FENCE_PAD_Y * scale);
 }
 
 /// Draw a tool's output lines inside one rounded card with inner padding matching the code block

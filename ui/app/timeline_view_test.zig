@@ -2899,9 +2899,7 @@ test "script card: a wide output has the same height as a narrow output" {
     try testing.expectEqual(short.height, (try tag_box(&f, "tool_output")).height);
 }
 
-// reference: src/gui/app_markdown.odin:567 (an unwrapped code block wider than its frame keeps
-// HBAR_H under its last line) and 1048-1054 (its bar while hovered)
-test "markdown code block: a wide block keeps room for its sideways bar and shows it" {
+test "markdown code block: a wide block keeps narrow height and overlays its bar" {
     var narrow = try MarkdownFrame.init("```\nshort\n```");
     defer narrow.deinit();
     _ = try narrow.record();
@@ -2910,11 +2908,132 @@ test "markdown code block: a wide block keeps room for its sideways bar and show
     var f = try MarkdownFrame.init("```\nBEGIN" ++ dashes ++ "END\n```");
     defer f.deinit();
     _ = try f.record();
-    const scale = f.ctx.metrics.line / 20;
-    try testing.expectEqual(short.height + 12 * scale, (try tag_box(&f, "markdown_fence")).height);
+    try testing.expectEqual(short.height, (try tag_box(&f, "markdown_fence")).height);
     try f.renderer.move_to(f.ctx, "markdown_fence");
     _ = try f.record();
     try testing.expect(f.ctx.find_tag("code_hbar") != null);
+}
+
+fn cmd_tag_box(result: *const ymui.Frame, tag: []const u8) !ymui.metrics.Rect {
+    for (result.commands) |*cmd| {
+        const data = result.user_data(cmd) orelse continue;
+        if (std.mem.eql(u8, result.bytes(data.tag), tag)) return cmd.box;
+    }
+    return error.TagNotFound;
+}
+
+fn text_prefix_box(result: *const ymui.Frame, prefix: []const u8) !ymui.metrics.Rect {
+    for (result.commands) |cmd| {
+        if (cmd.kind == .text and
+            std.mem.startsWith(u8, result.bytes(cmd.kind.text.text), prefix))
+        {
+            return cmd.box;
+        }
+    }
+    return error.LabelNotShown;
+}
+
+fn last_card_text_box(result: *const ymui.Frame, card: ymui.metrics.Rect) !ymui.metrics.Rect {
+    var found: ?ymui.metrics.Rect = null;
+    for (result.commands) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (cmd.box.y < card.y or cmd.box.y >= card.y + card.height) continue;
+        if (found == null or cmd.box.y > found.?.y) found = cmd.box;
+    }
+    return found orelse error.LabelNotShown;
+}
+
+test "sideways bar: code fence and output overlay the bottom pad at any scroll" {
+    const pitch = ymui.metrics.RichText.MONO_PITCH;
+    const pad_y = ymui.metrics.RichText.FENCE_PAD_Y;
+
+    // 1. Code fence: narrow vs wide have the same height; bar sits inside the bottom pad.
+    var narrow = try MarkdownFrame.init("```\n   1 | alpha\n   2 | short\n```");
+    defer narrow.deinit();
+    const narrow_res = try narrow.frame();
+    const narrow_card = try cmd_tag_box(&narrow_res, "markdown_fence");
+
+    const wide_chars: [160]u8 = @splat('x');
+    var fence = try MarkdownFrame.init("```\n   1 | alpha\n   2 | " ++ wide_chars ++ "\n```");
+    defer fence.deinit();
+    _ = try fence.record();
+    try fence.renderer.move_to(fence.ctx, "markdown_fence");
+    _ = try fence.record();
+    const fence_res = try fence.frame();
+    const scale = fence.ctx.metrics.line / 20;
+    const bar_h = ymui.components.OverlayBar.band_height(fence.ctx);
+    const fence_card = try cmd_tag_box(&fence_res, "markdown_fence");
+    const fence_thumb = try cmd_tag_box(&fence_res, "hbar_thumb");
+    const fence_bar = try tag_box(&fence, "code_hbar");
+    const fence_last = try text_prefix_box(&fence_res, "2 | ");
+    try testing.expectEqual(narrow_card.height, fence_card.height);
+    try testing.expectEqual(fence_card.y + fence_card.height - bar_h, fence_bar.y);
+    try testing.expectEqual(fence_last.y + pitch * scale, fence_bar.y);
+    try testing.expect(fence_bar.y >= fence_last.y + fence_last.height);
+    try testing.expectEqual(
+        fence_last.y + pitch * scale + (pad_y * scale - fence_thumb.height) / 2,
+        fence_thumb.y,
+    );
+    try testing.expect(fence_thumb.y > fence_last.y + fence_last.height);
+    try testing.expect(fence_thumb.y + fence_thumb.height < fence_card.y + fence_card.height);
+
+    // 2. Output card with line numbers: scrolled to the end vs scrolled to the middle.
+    var out_text: std.ArrayList(u8) = .empty;
+    defer out_text.deinit(gpa);
+    for (1..41) |n| {
+        try out_text.print(gpa, "{d: >3} | {s}\n", .{ n, &wide_chars });
+    }
+    var fields: std.ArrayList(u8) = .empty;
+    defer fields.deinit(gpa);
+    try fields.print(gpa, "\"args\":{{\"path\":\"src/wide.zig\"}},\"output\":{f}", .{
+        std.json.fmt(out_text.items, .{}),
+    });
+    var out = try MarkdownFrame.init_tool("read", fields.items, "completed");
+    defer out.deinit();
+    out.renderer.deinit();
+    out.renderer = .init(gpa, .pixels(.{ .width = 640, .height = 900 }, 1));
+    out.lines = 40;
+    try open_group(&out);
+    out.view.set_open(0, true);
+    _ = try out.record();
+    try out.renderer.move_to(out.ctx, "tool_output");
+    _ = try out.record();
+
+    const end_res = try out.frame();
+    const out_scale = out.ctx.metrics.line / 20;
+    const out_bar_h = ymui.components.OverlayBar.band_height(out.ctx);
+    const end_card = try cmd_tag_box(&end_res, "tool_output");
+    const end_thumb = try cmd_tag_box(&end_res, "hbar_thumb");
+    const end_bar = try tag_box(&out, "output_hbar");
+    const end_last = try text_prefix_box(&end_res, " 40 | ");
+    try testing.expectEqual(end_card.y + end_card.height - out_bar_h, end_bar.y);
+    try testing.expectEqual(end_last.y + pitch * out_scale, end_bar.y);
+    try testing.expect(end_bar.y >= end_last.y + end_last.height);
+    try testing.expectEqual(
+        end_last.y + pitch * out_scale + (pad_y * out_scale - end_thumb.height) / 2,
+        end_thumb.y,
+    );
+
+    // Scroll vertically to the middle of the output.
+    try out.renderer.push(.{
+        .wheel = .{ .position = end_card.center(), .delta = .{ .x = 0, .y = -6 } },
+    });
+    _ = try out.record();
+    const mid_res = try out.frame();
+    try testing.expectError(error.LabelNotShown, text_prefix_box(&mid_res, " 40 | "));
+    const mid_card = try cmd_tag_box(&mid_res, "tool_output");
+    const mid_thumb = try cmd_tag_box(&mid_res, "hbar_thumb");
+    const mid_bar = try tag_box(&out, "output_hbar");
+    const mid_last = try last_card_text_box(&mid_res, mid_card);
+    try testing.expectEqual(end_card.height, mid_card.height);
+    try testing.expectEqual(mid_card.y + mid_card.height - out_bar_h, mid_bar.y);
+    try testing.expectEqual(mid_last.y + pitch * out_scale, mid_bar.y);
+    try testing.expectEqual(end_bar.y, mid_bar.y);
+    try testing.expectEqual(end_thumb.y, mid_thumb.y);
+    try testing.expectEqual(
+        mid_last.y + pitch * out_scale + (pad_y * out_scale - mid_thumb.height) / 2,
+        mid_thumb.y,
+    );
 }
 
 // reference: src/gui/app_layout.odin:740-741 (every open tool draws tool_output_block),
