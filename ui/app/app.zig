@@ -109,6 +109,8 @@ pub const Intent = union(enum) {
     open: u32,
     /// Fetch the next server page of the open project.
     more_sessions,
+    /// Read the items before the first row of the open session (`session/items`).
+    older_items,
     /// Read the selected worker's identity without switching the root subscription.
     worker_read,
     /// Ask for the events of the worker on screen after its last one (`WorkerLoad.polled`).
@@ -5107,6 +5109,10 @@ pub const App = struct {
                 .images = &app.images,
                 .images_folded = app.client_settings.images_folded,
             });
+            if (app.view.older_wanted and app.intent == .none) {
+                app.view.older_wanted = false;
+                app.intent = .older_items;
+            }
             if (app.view.take_user_fold_clicked() and app.focus == .timeline) app.focus = .composer;
             if (app.view.take_source()) |target| app.open_source(ctx, target);
             if (app.view.take_open_diff()) |request| {

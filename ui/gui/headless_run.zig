@@ -2021,6 +2021,7 @@ const Runner = struct {
             .worker_read,
             .worker_poll,
             .more_sessions,
+            .older_items,
             .create,
             .start_chat,
             .start_worktree,
@@ -2244,6 +2245,7 @@ const Runner = struct {
             .remove_skill,
             .inject_skill,
             .more_sessions,
+            .older_items,
             .btw,
             => {},
             .rename_session => {

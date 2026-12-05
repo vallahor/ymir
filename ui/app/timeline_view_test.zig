@@ -187,6 +187,93 @@ test "timeline spacing: edit the drawn footer without changing the bubble or its
     try testing.expectEqual(reply, try label_box(&restored, "Answer 1"));
 }
 
+/// The JSON of user messages `first` to `end` - 1, each "Question N".
+fn questions(out: *std.Io.Writer, first: u32, end: u32) !void {
+    for (first..end) |index| {
+        if (index > first) try out.writeByte(',');
+        try out.print(
+            \\{{"id":"i_{d}","kind":"user_message","status":"completed",
+            \\ "data":{{"text":"Question {d}"}}}}
+        , .{ index, index });
+    }
+}
+
+// no reference test: git grep -n "history_cursor" a0301b53d -- src/gui (the reference reads
+// the whole history at once, app_hist.odin:14)
+test "timeline_view: the list asks for older items at its top and keeps its top row after them" {
+    try older_at_top(.cells(80, 24));
+    try older_at_top(.pixels(.{ .width = 640, .height = 480 }, 1));
+}
+
+fn older_at_top(size: ymui.Metrics) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    var json: std.Io.Writer.Allocating = .init(arena);
+    try json.writer.writeAll(
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+    );
+    try questions(&json.writer, 100, 140);
+    try json.writer.writeAll(
+        \\],"history_cursor":"100"}
+    );
+    const snapshot =
+        try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json.written(), options);
+    try timeline.load(arena, snapshot);
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, size);
+    defer t.deinit();
+    const probe: Probe = .{ .view = &view, .timeline = &timeline, .lines = 20 };
+
+    // At the end the list does not ask.
+    try frame(&t, ctx, probe);
+    try testing.expect(!view.older_wanted);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Question 139") != null);
+
+    // The wheel brings the first line into view: the list asks once.
+    const position = try Testing.center_of(ctx, "timeline");
+    try t.push(.{ .wheel = .{ .position = position, .delta = .{ .x = 0, .y = -1000 } } });
+    try frame(&t, ctx, probe);
+    try testing.expectEqual(0, view.last_first);
+    try testing.expect(view.older_wanted);
+    view.older_wanted = false;
+    try frame(&t, ctx, probe);
+    try testing.expect(!view.older_wanted);
+
+    // The page goes above: the row at the top stays at the top, and the list does not ask.
+    json.clearRetainingCapacity();
+    try json.writer.writeAll(
+        \\{"items":[
+    );
+    try questions(&json.writer, 60, 100);
+    try json.writer.writeAll(
+        \\],"next":"60"}
+    );
+    const page =
+        try std.json.parseFromSliceLeaky(wire.ItemsResult, arena, json.written(), options);
+    const added = try timeline.prepend(arena, page);
+    try testing.expectEqual(40, added);
+    try view.prepend_rows(gpa, added);
+    try frame(&t, ctx, probe);
+
+    try testing.expectEqual(added, view.line_at(view.last_first).row);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Question 100") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Question 99\"") == null);
+    try testing.expect(!view.older_wanted);
+
+    // Back at the top, the list asks for the next page.
+    try t.push(.{ .wheel = .{ .position = position, .delta = .{ .x = 0, .y = -1000 } } });
+    try frame(&t, ctx, probe);
+    try testing.expectEqual(0, view.last_first);
+    try testing.expect(view.older_wanted);
+}
+
 test "timeline spacing: update the measured offset without moving a wheeled viewport" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();

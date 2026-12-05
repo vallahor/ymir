@@ -684,6 +684,82 @@ fn snapshot(
 /// The bytes after the workers member: `,"history_cursor":"<seq>"` and the closing brace.
 const WORKERS_TAIL_BYTES = ",\"history_cursor\":\"\"}".len + 20;
 
+/// One `session/items` page.
+pub const ItemsPage = struct {
+    /// The stored item objects, oldest first.
+    items: []const []const u8,
+    /// The seq of the oldest item given when older items remain; 0: none remain.
+    next: i64,
+};
+
+/// The items before seq `before` (null: from the newest), of `kinds` when not empty: the
+/// newest `limit` that fit in SNAPSHOT_BYTES, given oldest first, as a cut snapshot gives
+/// them, so that `history_cursor` and `next` page back to the first item. Null when one item
+/// alone is over SNAPSHOT_FULL_BYTES.
+pub fn read_items(
+    arena: std.mem.Allocator,
+    db: Db,
+    before: ?i64,
+    limit: u32,
+    kinds: []const protocol.ItemKind,
+    highlighter: ?*highlight.Highlighter,
+) (sqlite.Error || std.mem.Allocator.Error)!?ItemsPage {
+    assert(limit > 0);
+    assert(limit <= SNAPSHOT_ITEMS);
+    var statement = if (kinds.len == 0)
+        try db.prepare("SELECT data, seq, length(CAST(data AS BLOB)) FROM item " ++
+            "WHERE seq < ? ORDER BY seq DESC LIMIT ?")
+    else
+        try db.prepare("SELECT data, seq, length(CAST(data AS BLOB)) FROM item " ++
+            "WHERE seq < ? AND kind IN (SELECT value FROM json_each(?)) " ++
+            "ORDER BY seq DESC LIMIT ?");
+    defer statement.finalize();
+    try statement.bind_int(1, before orelse std.math.maxInt(i64));
+    if (kinds.len == 0) {
+        try statement.bind_int(2, limit + 1);
+    } else {
+        var names: std.Io.Writer.Allocating = .init(arena);
+        names.writer.writeByte('[') catch return error.OutOfMemory;
+        for (kinds, 0..) |kind, index| {
+            if (index > 0) names.writer.writeByte(',') catch return error.OutOfMemory;
+            names.writer.print("\"{t}\"", .{kind}) catch return error.OutOfMemory;
+        }
+        names.writer.writeByte(']') catch return error.OutOfMemory;
+        try statement.bind_text(2, names.written());
+        try statement.bind_int(3, limit + 1);
+    }
+    var items: std.ArrayList([]const u8) = .empty;
+    var size: i64 = 0;
+    var oldest: i64 = 0;
+    var next: i64 = 0;
+    while (try statement.step()) {
+        const data_bytes = statement.column_int(2);
+        if (items.items.len > 0 and (size + data_bytes > SNAPSHOT_BYTES or
+            items.items.len == limit))
+        {
+            next = oldest;
+            break;
+        }
+        if (data_bytes > SNAPSHOT_FULL_BYTES) return null;
+        const raw_data = try arena.dupe(u8, statement.column_text(0));
+        const data = if (highlighter) |active|
+            try highlight.enrich_item_json(active, arena, raw_data)
+        else
+            raw_data;
+        if (items.items.len > 0 and size + @as(i64, @intCast(data.len)) > SNAPSHOT_BYTES) {
+            next = oldest;
+            break;
+        }
+        if (data.len > SNAPSHOT_FULL_BYTES) return null;
+        size += @intCast(data.len);
+        oldest = statement.column_int(1);
+        try items.append(arena, data);
+    }
+    std.mem.reverse([]const u8, items.items);
+    assert(items.items.len <= limit);
+    return .{ .items = items.items, .next = next };
+}
+
 /// Writes `,"workers":[...]` with the newest of `workers` (start order) whose member fits in
 /// `room` bytes; the oldest are cut, as `workers/list` cuts a list over the message limit.
 /// Nothing when none fits.

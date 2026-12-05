@@ -389,7 +389,9 @@ fn open_session(
         }
     }
     try app.reserve_session(id);
-    const subscribed = try client.subscribe(arena, .{ .session = id, .snapshot = .full });
+    // The tail opens the session; the older items come by page as the list reaches its top.
+    const mode: wire.SnapshotMode = if (client.serves(.@"session/items")) .auto else .full;
+    const subscribed = try client.subscribe(arena, .{ .session = id, .snapshot = mode });
     const snapshot = subscribed.snapshot orelse return error.NoSnapshot;
     if (app.queues.slot_for(id)) |slot| {
         if (slot.queue.needs_snapshot and snapshot.snapshot_seq < slot.last_seq) {
@@ -595,6 +597,17 @@ fn more_sessions(app: *App, client: *Client, arena: Allocator, project: Project)
     shown.* = @max(shown.*, sidebar.PROJECT_ROWS) + sidebar.PROJECT_MORE;
 }
 
+/// Puts the page of items before the first row of the open session above it.
+fn older_items(app: *App, client: *Client, arena: Allocator) Error!void {
+    const id = app.current() orelse return;
+    const cursor = app.timeline.history_cursor() orelse return;
+    if (!client.serves(.@"session/items")) return;
+    const params: wire.ItemsParams = .{ .session = id, .before = try arena.dupe(u8, cursor) };
+    const page = try client.call(arena, .@"session/items", params);
+    const added = try app.timeline.prepend(arena, page);
+    try app.view.prepend_rows(app.gpa, added);
+}
+
 /// True when a view queued a host call outside `app.intent` that `perform` will satisfy.
 pub fn has_pending_work(app: *const App) bool {
     return app.open_details != null or app.plan.read_pending or
@@ -724,6 +737,7 @@ fn perform_intent(
             };
         },
         .more_sessions => try more_sessions(app, client, arena, project),
+        .older_items => try older_items(app, client, arena),
         .create => try create(app, client, arena, project),
         .start_chat => try start_chat(app, client, arena, project),
         .start_worktree => try start_worktree(app, client, arena, project),

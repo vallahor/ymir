@@ -4168,6 +4168,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
     return switch (index) {
         .@"vcs/diff" => runner.vcs_diff(arena, message),
         .@"session/read" => runner.session_read(arena, message),
+        .@"session/items" => runner.session_items(arena, message),
         .@"session/export" => runner.session_export(arena, message, caller),
         .@"session/stats" => runner.session_stats(arena, message),
         .@"session/update" => runner.session_update(arena, message),
@@ -4724,6 +4725,47 @@ fn session_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mes
         .settings = settings[0..setting_count],
         .stats = runner.stats(),
     });
+}
+
+/// `session/items` as it goes out: each item is its stored object.
+const ItemsReply = struct {
+    items: []const codec.Raw = &.{},
+    next: ?[]const u8 = null,
+    pub const omit_empty = .{"items"};
+};
+
+/// `session/items`: the page of items before `before` (a snapshot's `history_cursor` or a
+/// page's `next`), so that a client that loaded a cut snapshot reads older items on demand.
+fn session_items(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.ItemsParams, arena, message) orelse return;
+    var before: ?i64 = null;
+    if (params.before) |text| {
+        const seq = std.fmt.parseInt(i64, text, 10) catch 0;
+        if (seq <= 0) {
+            const why = "before: a history_cursor or next value";
+            return runner.reply_path(message.id, "before", why);
+        }
+        before = seq;
+    }
+    const asked = params.limit orelse session.SNAPSHOT_ITEMS;
+    if (asked < 1 or asked > session.SNAPSHOT_ITEMS) {
+        return runner.reply_path(message.id, "limit", "limit: 1 to 200");
+    }
+    const page = session.read_items(
+        arena,
+        runner.writer.db,
+        before,
+        @intCast(asked),
+        params.kinds,
+        runner.highlighter,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return runner.reply_kind(message.id, .internal, "the session items did not read"),
+    } orelse return runner.reply_kind(message.id, .internal, "an item does not fit in one message");
+    const items = try arena.alloc(codec.Raw, page.items.len);
+    for (page.items, items) |data, *out| out.* = .{ .json = data };
+    const next: ?[]const u8 = if (page.next > 0) try arena.print("{d}", .{page.next}) else null;
+    try runner.reply(message.id, ItemsReply{ .items = items, .next = next });
 }
 
 /// What the last request sent, by segment (the app's Payload list).

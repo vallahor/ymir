@@ -983,3 +983,83 @@ test "session: a snapshot keeps the newest workers that fit in one message" {
     try testing.expect(std.mem.indexOf(u8, result.snapshot, "\"session\":\"yw_000000\"") == null);
     try testing.expect(std.mem.endsWith(u8, result.snapshot, "]}"));
 }
+
+fn append_items(writer: *session.Writer, count: u32) !void {
+    var index: u32 = 0;
+    while (index < count) : (index += 1) {
+        var id_buffer: [16]u8 = undefined;
+        const id = try std.mem.print(&id_buffer, "it_{d}", .{index + 1});
+        const item: protocol.Item = .{
+            .id = id,
+            .kind = if ((index + 1) % 10 == 0) .user_message else .agent_message,
+            .status = .completed,
+            .at = "A",
+            .data = .{ .json = "{}" },
+        };
+        var event = raw_event(.@"item.completed", "t_1", "{}");
+        event.item = id;
+        _ = try writer.append(T0, event, item);
+    }
+}
+
+fn first_id(page: session.ItemsPage) []const u8 {
+    const item = page.items[0];
+    const start = std.mem.find(u8, item, "\"id\":\"").? + "\"id\":\"".len;
+    const end = std.mem.findScalarPos(u8, item, start, '"').?;
+    return item[start..end];
+}
+
+// no reference test: git grep -n 'session/items' a0301b53d -- src (the reference does not serve it)
+test "session: items pages back from the snapshot cursor to the first item, by limit and kind" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.db("s_1");
+    defer testing.allocator.free(path);
+    var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+    defer writer.close();
+    try append_items(&writer, 250);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The newest page is the snapshot's items, and its next is the snapshot's cursor.
+    var snapshot = try session.read_subscribe(
+        testing.allocator,
+        .{ .db_path = path, .session = "s_1", .project_id = "p_1" },
+    );
+    defer snapshot.deinit(testing.allocator);
+    try testing.expect(std.mem.endsWith(u8, snapshot.snapshot, "\"history_cursor\":\"51\"}"));
+    const newest = (try session.read_items(arena, writer.db, null, 200, &.{}, null)).?;
+    try testing.expectEqual(200, newest.items.len);
+    try testing.expectEqualStrings("it_51", first_id(newest));
+    try testing.expectEqual(51, newest.next);
+
+    // The page before the cursor ends at the first item: no next.
+    const oldest = (try session.read_items(arena, writer.db, 51, 200, &.{}, null)).?;
+    try testing.expectEqual(50, oldest.items.len);
+    try testing.expectEqualStrings("it_1", first_id(oldest));
+    try testing.expectEqualStrings(
+        "{\"id\":\"it_50\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"at\":\"A\",\"data\":{}}",
+        oldest.items[49],
+    );
+    try testing.expectEqual(0, oldest.next);
+
+    // A limit cuts the page at its newest items.
+    const three = (try session.read_items(arena, writer.db, 51, 3, &.{}, null)).?;
+    try testing.expectEqual(3, three.items.len);
+    try testing.expectEqualStrings("it_48", first_id(three));
+    try testing.expectEqual(48, three.next);
+
+    // Kinds keep only the items of those kinds.
+    const kinds = [_]protocol.ItemKind{.user_message};
+    const users = (try session.read_items(arena, writer.db, null, 200, &kinds, null)).?;
+    try testing.expectEqual(25, users.items.len);
+    try testing.expectEqualStrings("it_10", first_id(users));
+    try testing.expectEqual(0, users.next);
+
+    // Before the first item: an empty page.
+    const none = (try session.read_items(arena, writer.db, 1, 200, &.{}, null)).?;
+    try testing.expectEqual(0, none.items.len);
+    try testing.expectEqual(0, none.next);
+}
