@@ -164,7 +164,7 @@ const TipControls = struct {
     inner: bool = true,
 
     pub fn run(screen: TipControls, ctx: *Context) Error!void {
-        const tips = @import("tooltip.zig");
+        const tips = @import("kit/tooltip.zig");
         const outer = try element.box_begin(ctx, @src(), .{ .padding = .md });
         try tips.Tooltip.new(outer).text("outer hint").side(.below).show(ctx);
         const inner = try element.box_begin(ctx, @src(), .{ .tag = "owner" });
@@ -212,6 +212,7 @@ test "ymui tooltip: the deadline shows the hint next to its owner" {
 }
 
 test "ymui tooltip: moving off the control hides the hint" {
+    const tips = @import("kit/tooltip.zig");
     var probe: Probe = try .init(pixels, .{});
     defer probe.deinit();
     try hover_tips(&probe);
@@ -219,6 +220,10 @@ test "ymui tooltip: moving off the control hides the hint" {
     try probe.frame(TipControls{});
     try std.testing.expect(shown(&probe, "inner hint") != null);
     try probe.t.push(.{ .motion = .{ .position = .{ .x = 180, .y = 150 } } });
+    try probe.frame(TipControls{});
+    try std.testing.expect(shown(&probe, "inner hint") != null);
+    try std.testing.expectEqual(500 + tips.CLOSE_MS, probe.ctx.wake_at_ms.?);
+    probe.t.clock_ms = 500 + tips.CLOSE_MS;
     try probe.frame(TipControls{});
     try std.testing.expect(shown(&probe, "inner hint") == null);
     try std.testing.expectEqual(null, probe.ctx.wake_at_ms);

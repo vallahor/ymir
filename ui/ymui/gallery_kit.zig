@@ -139,7 +139,7 @@ overlay_resizable_size: metrics.Size = .{ .width = 440, .height = 280 },
 overlay_dropdown_open: bool = false,
 overlay_checked: bool = true,
 overlay_radio: u8 = 0,
-overlay_toasts: @import("toast_host.zig").Toasts = .{},
+overlay_toasts: @import("kit/toast_host.zig").Toasts = .{},
 
 // chat: the demonstration log and attachment.
 chat_cache: @import("message_scroller.zig").Cache = .{},
@@ -1134,7 +1134,7 @@ fn theme_card(kit: *GalleryKit, ctx: *Context, id: theme_presets.ThemeId) Error!
 }
 fn overlays(kit: *GalleryKit, ctx: *Context) Error!void {
     const dialog = @import("kit/dialog.zig");
-    const toast = @import("toast_host.zig");
+    const toast = @import("kit/toast_host.zig");
     _ = try element.box_begin(ctx, @src(), .{ .gap = .sm });
     {
         defer ctx.close();
@@ -1238,7 +1238,7 @@ fn overlay_cards(kit: *GalleryKit, ctx: *Context) Error!void {
         defer popover.Popover.end(ctx);
         _ = try element.label(ctx, @src(), "Move onto the card to keep it open.", .{});
     }
-    const tooltip = @import("tooltip.zig");
+    const tooltip = @import("kit/tooltip.zig");
     const shortcut_anchor = try element.label(ctx, @src(), "Hover for a shortcut", .{
         .tag = "overlay_shortcut_anchor",
         .color = .accent,
@@ -1309,7 +1309,11 @@ fn overlay_notice_buttons(kit: *GalleryKit, ctx: *Context) Error!void {
     }
 }
 
-fn overlay_notice(kit: *GalleryKit, text: []const u8, tone: @import("toast_host.zig").Tone) void {
+fn overlay_notice(
+    kit: *GalleryKit,
+    text: []const u8,
+    tone: @import("kit/toast_host.zig").Tone,
+) void {
     kit.overlay_push_notice(.{
         .text = text,
         .tone = tone,
@@ -1317,7 +1321,7 @@ fn overlay_notice(kit: *GalleryKit, text: []const u8, tone: @import("toast_host.
     });
 }
 
-fn overlay_push_notice(kit: *GalleryKit, notice: @import("toast_host.zig").Notice) void {
+fn overlay_push_notice(kit: *GalleryKit, notice: @import("kit/toast_host.zig").Notice) void {
     _ = kit.overlay_toasts.push(notice) catch |err| switch (err) {
         error.ToastsFull, error.ToastIdsExhausted => return,
         error.TextTooLong => unreachable,

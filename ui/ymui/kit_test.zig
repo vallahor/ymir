@@ -1418,3 +1418,199 @@ test "kit markdown document: caches layout across steady frames and toggles cust
     _ = try t.settle(ctx, &probe);
     try expect(ctx.find_tag("custom_diag") != null);
 }
+
+// no reference test: git ls-tree -r --name-only a0301b53d src/ymui | grep -i dialog finds none.
+test "kit dialog: trap keeps Tab inside, Escape uses dismiss_outside and returns focus" {
+    const Button = components.Button;
+    const Dialog = components.Dialog;
+    const DialogProbe = struct {
+        open: bool = false,
+        closed: ?@import("kit/dialog.zig").CloseCause = null,
+        dismissed_cause: ?elements.DismissCause = null,
+
+        pub fn run(self: *@This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{ .direction = .column });
+            defer element.box_end(ctx);
+            if (try Button.wide(ctx, @src(), "Open", .{ .tag = "dlg_opener" })) self.open = true;
+            _ = try Button.wide(ctx, @src(), "Behind", .{ .tag = "dlg_behind" });
+            const modal = Dialog.new().tag("kit_dlg").title("Confirm");
+            const opened = try modal.begin(ctx, @src(), &self.open);
+            if (opened.closed) |cause| self.closed = cause;
+            const card = opened.card orelse return;
+            _ = try Button.wide(ctx, @src(), "First", .{ .tag = "dlg_a" });
+            _ = try Button.wide(ctx, @src(), "Second", .{ .tag = "dlg_b" });
+            modal.end(ctx);
+            if (elements.dismiss_cause(ctx, card)) |cause| self.dismissed_cause = cause;
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 480, .height = 240 }, 1));
+    defer t.deinit();
+    var screen: DialogProbe = .{};
+    _ = try t.settle(ctx, &screen);
+
+    try t.click_tag(ctx, "dlg_opener");
+    _ = try t.settle(ctx, &screen);
+    try expect(screen.open);
+
+    const a = ctx.find_tag("dlg_a") orelse return error.TagNotFound;
+    const b = ctx.find_tag("dlg_b") orelse return error.TagNotFound;
+    const opener = ctx.find_tag("dlg_opener") orelse return error.TagNotFound;
+    const behind = ctx.find_tag("dlg_behind") orelse return error.TagNotFound;
+
+    // Tab cycles inside the open dialog and never reaches the page behind.
+    try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(a, ctx.focus);
+    try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(b, ctx.focus);
+    try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(a, ctx.focus);
+    try t.press_key(.tab, .{ .shift = true });
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(b, ctx.focus);
+
+    // Escape closes through Element.dismiss_outside and returns focus to the opener.
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, &screen);
+    try expect(!screen.open);
+    try expect_equal(@as(?elements.DismissCause, .escape), screen.dismissed_cause);
+    try expect_equal(opener, ctx.focus);
+
+    // After closing, Tab reaches the page again.
+    try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(behind, ctx.focus);
+}
+
+// no reference test: src/ymui/tooltip_test.odin tests passive tooltips only (no hoverable tip).
+test "kit tooltip: pointer moving from trigger into tooltip keeps it open, delay in and out" {
+    const Tooltip = components.Tooltip;
+    const frame_run = @import("renderer.zig").run_frame;
+    const TooltipProbe = struct {
+        pub fn run(_: @This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{
+                .width = .grow,
+                .height = .grow,
+                .align_x = .center,
+                .align_y = .center,
+            });
+            defer element.box_end(ctx);
+            const id = try element.box_begin(ctx, @src(), .{
+                .tag = "tip_trigger",
+                .width = .{ .fixed = 60 },
+                .height = .{ .fixed = 20 },
+            });
+            defer element.box_end(ctx);
+            try Tooltip.new(id).text("Hoverable hint").side(.below).show(ctx);
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 400, .height = 200 }, 1));
+    defer t.deinit();
+    t.frame_ms = 0;
+    const screen: TooltipProbe = .{};
+    _ = try frame_run(ctx, &t, screen);
+
+    // Delay in: hidden at 499 ms, shown at 500 ms.
+    try t.move_to(ctx, "tip_trigger");
+    const wait_frame = try frame_run(ctx, &t, screen);
+    try expect_equal(@as(?u64, 500), wait_frame.wake_at_ms);
+    t.clock_ms = 499;
+    try expect_equal(@as(usize, 0), (try frame_run(ctx, &t, screen)).commands.len);
+    t.clock_ms = 500;
+    const open_frame = try frame_run(ctx, &t, screen);
+    var tip_box: ?metrics.Rect = null;
+    for (open_frame.commands) |cmd| {
+        if (cmd.kind == .rectangle) tip_box = cmd.box;
+    }
+    const rect = tip_box orelse return error.MissingTooltip;
+    const trigger = try box_of(ctx, "tip_trigger");
+
+    // Crossing the gap between trigger and tooltip keeps it open during delay-out.
+    const gap_point: metrics.Point = .{
+        .x = trigger.center().x,
+        .y = (trigger.y + trigger.height + rect.y) / 2,
+    };
+    t.clock_ms = 520;
+    try t.push(.{ .motion = .{ .position = gap_point } });
+    const in_gap = try frame_run(ctx, &t, screen);
+    try expect(in_gap.commands.len > 0);
+
+    // Entering the tooltip box cancels delay-out and keeps it open indefinitely.
+    t.clock_ms = 560;
+    try t.push(.{ .motion = .{ .position = rect.center() } });
+    const in_tip = try frame_run(ctx, &t, screen);
+    try expect(in_tip.commands.len > 0);
+    t.clock_ms = 2000;
+    const still_open = try frame_run(ctx, &t, screen);
+    try expect(still_open.commands.len > 0);
+    try expect_equal(@as(?u64, null), still_open.wake_at_ms);
+
+    // Leaving the tooltip starts delay-out, then closes after the delay.
+    t.clock_ms = 2010;
+    try t.push(.{ .motion = .{ .position = .{ .x = 2, .y = 2 } } });
+    const leaving = try frame_run(ctx, &t, screen);
+    try expect(leaving.commands.len > 0);
+    const close_at = leaving.wake_at_ms orelse return error.MissingCloseDelay;
+    try expect(close_at > 2010);
+    t.clock_ms = close_at - 1;
+    try expect((try frame_run(ctx, &t, screen)).commands.len > 0);
+    t.clock_ms = close_at;
+    try expect_equal(@as(usize, 0), (try frame_run(ctx, &t, screen)).commands.len);
+}
+
+// no reference test: git ls-tree -r --name-only a0301b53d src/ymui | grep -i toast_host finds none.
+test "kit toast_host: stacks notices with 24 px edge inset, pauses on hover and expires" {
+    const ToastHost = components.ToastHost;
+    const Toasts = components.Toasts;
+    const frame_run = @import("renderer.zig").run_frame;
+    const ToastHostProbe = struct {
+        toasts: Toasts = .{},
+        closed_count: u8 = 0,
+
+        pub fn run(self: *@This(), ctx: *Context) Error!void {
+            const host = ToastHost.new().placement(.bottom_right);
+            const res = try host.show(ctx, @src(), &self.toasts);
+            self.closed_count = @intCast(res.closed().len);
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 500, .height = 240 }, 1));
+    defer t.deinit();
+    t.frame_ms = 0;
+    var screen: ToastHostProbe = .{};
+    _ = try screen.toasts.push(.{ .text = "Older", .ms = 100 });
+    _ = try screen.toasts.push(.{ .text = "Newer", .ms = 200 });
+
+    t.clock_ms = 1000;
+    const f1 = try frame_run(ctx, &t, &screen);
+    try expect_equal(@as(?u64, 1100), f1.wake_at_ms);
+    const newest = try box_of(ctx, "toast");
+    // A7: 24 logical px from the window edges.
+    try expect_equal(@as(f32, 500 - 24 - newest.width), newest.x);
+    try expect_equal(@as(f32, 240 - 24 - newest.height), newest.y);
+
+    // Hovering the newest toast pauses its timer while the older one expires.
+    try t.move_to(ctx, "toast");
+    t.clock_ms = 1050;
+    _ = try frame_run(ctx, &t, &screen);
+    t.clock_ms = 1100;
+    _ = try frame_run(ctx, &t, &screen);
+    try expect_equal(@as(u8, 1), screen.closed_count);
+    try expect_equal(@as(u8, 1), screen.toasts.len());
+
+    // Moving away resumes the remaining 150 ms.
+    try t.push(.{ .motion = .{ .position = .{ .x = 4, .y = 4 } } });
+    t.clock_ms = 2000;
+    const resumed = try frame_run(ctx, &t, &screen);
+    try expect_equal(@as(?u64, 2150), resumed.wake_at_ms);
+    t.clock_ms = 2150;
+    _ = try frame_run(ctx, &t, &screen);
+    try expect_equal(@as(u8, 0), screen.toasts.len());
+}

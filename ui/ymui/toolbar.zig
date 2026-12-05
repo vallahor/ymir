@@ -9,7 +9,7 @@ const element = @import("element.zig");
 const id_file = @import("id.zig");
 const metrics = @import("metrics.zig");
 const radio = @import("radio.zig");
-const tooltip = @import("tooltip.zig");
+const tooltip = @import("kit/tooltip.zig");
 const Icon = @import("command.zig").Icon;
 
 const Context = context.Context;

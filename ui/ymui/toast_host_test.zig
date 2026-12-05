@@ -6,7 +6,7 @@ const context = @import("context.zig");
 const element = @import("element.zig");
 const metrics = @import("metrics.zig");
 const renderer = @import("renderer.zig");
-const host = @import("toast_host.zig");
+const host = @import("kit/toast_host.zig");
 const Testing = @import("testing.zig").Testing;
 
 const expect = std.testing.expect;

@@ -10,7 +10,7 @@ const element = @import("../element.zig");
 const event = @import("../event.zig");
 const id_file = @import("../id.zig");
 const metrics = @import("../metrics.zig");
-const tooltip = @import("../tooltip.zig");
+const tooltip = @import("tooltip.zig");
 
 const SettingsRow = @This();
 const assert = std.debug.assert;

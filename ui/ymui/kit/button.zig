@@ -15,7 +15,7 @@ const metrics = @import("../metrics.zig");
 const progress = @import("../progress.zig");
 const Spinner = @import("spinner.zig");
 const style_file = @import("../style.zig");
-const tooltip_file = @import("../tooltip.zig");
+const tooltip_file = @import("tooltip.zig");
 
 const assert = std.debug.assert;
 const Context = context.Context;

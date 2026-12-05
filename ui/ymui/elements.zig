@@ -28,7 +28,7 @@ const element = @import("element.zig");
 const style_file = @import("style.zig");
 const scroll = @import("scroll.zig");
 const button_kit = @import("kit/button.zig");
-const tooltip_file = @import("tooltip.zig");
+const tooltip_file = @import("kit/tooltip.zig");
 const view_file = @import("view.zig");
 const layer_file = @import("layer.zig");
 

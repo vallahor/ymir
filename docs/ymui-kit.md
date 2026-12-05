@@ -87,7 +87,9 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `OverlayBar` | kit/overlay_bar.zig | ComponentsPage.zig section_kit_status | 9 |
 | `Picker` | kit/picker.zig | ComponentsPage.zig:283 | 2 |
 | `ToastCard` | kit/toast_card.zig | none | 5 |
-| `Dialog` | kit/dialog.zig | ComponentsPage.zig section_overlays_tabs, gallery_kit.zig:1131 | 2 |
+| `ToastHost` | kit/toast_host.zig | ComponentsPage.zig section_overlays_tabs, gallery_kit.zig:1202 | 1 |
+| `Tooltip` | kit/tooltip.zig | ComponentsPage.zig section_icon_buttons, gallery_kit.zig:1248 | 51 |
+| `Dialog` | kit/dialog.zig | ComponentsPage.zig section_overlays_tabs, gallery_kit.zig:1131 | 5 |
 | `DialogHeader` | kit/dialog_header.zig | ComponentsPage.zig section_kit | 6 |
 | `EditMenu` | kit/edit_menu.zig | ComponentsPage.zig section_kit_status | 3 |
 
@@ -705,11 +707,42 @@ const box = ToastCard.new(ctx, border).key(card.at);
 _ = box.child(ToastCard.action(ctx, "toast_button", label).on_click(listener));
 ```
 
+### ToastHost
+
+Edge stacks of notices on `Layer.toast`, built on `ymui.elements`. Use `show(ctx, @src(), &toasts)`
+for the self-contained queue (8 placements, 24 px edge inset, hover pause, Escape dismiss), or
+`begin(ctx, @src())` / `ToastHost.end(ctx)` for custom-card stacks such as app toasts.
+
+- Chain: `ToastHost.new()`, `.key`, `.tag`, `.disabled`, `.placement`, `.padding`, then
+  `show(ctx, @src(), &toasts)` or `begin(ctx, @src())` / `ToastHost.end(ctx)`.
+
+```zig
+// ui/app/toasts.zig, ui/ymui/ComponentsPage.zig
+const stack = try ToastHost.new().tag("toasts").padding(.xl).begin(ctx, @src());
+defer ToastHost.end(ctx);
+```
+
+### Tooltip
+
+A hoverable window tooltip on `Layer.tooltip`, built on `ymui.elements`. Moving the pointer from
+the trigger into the tooltip keeps it open; delay-in (`COLD_MS`) and delay-out (`CLOSE_MS`) arm
+one wake on the renderer clock.
+
+- Chain: `Tooltip.new(owner).text("Copy").side(.above).appearance(.standard).shortcut(chord)`
+  then `.show(ctx)` (or `.tooltip(...)` / `.tooltip_with(...)` on any `Element`).
+
+```zig
+// ui/ymui/kit/tooltip.zig, ui/app/
+try Tooltip.new(id).text("Dismiss notice").side(.above).show(ctx);
+```
+
 ### Dialog
 
-A controlled modal (`begin` / `end`) with optional side sheet (`sheet`) and edge/corner resizing
-(`resizable(&size)`, `min_size`, `max_size`, `inset`). The caller owns `open` and `size`; `begin`
-returns the clamped `size` in `Result` so the body reads one computed size.
+A controlled modal (`begin` / `end`) built on `ymui.elements` with `Element.trap()` for Tab focus
+trapping, focus return to the opener on close, and `Element.dismiss_outside()` for Escape where
+allowed. Supports optional side sheets (`sheet`) and edge/corner resizing (`resizable(&size)`,
+`min_size`, `max_size`, `inset`). The caller owns `open` and `size`; `begin` returns the clamped
+`size` in `Result` so the body reads one computed size.
 
 ```zig
 // ui/ymui/ComponentsPage.zig, ui/app/app.zig
@@ -830,12 +863,13 @@ These are gone. Use the kit component in the right column.
 | `shimmer_label` | `ShimmerLabel` |
 | `settings_row.zig`, `card.zig`, `collapsible.zig`, `tabs.zig`, `empty_state.zig` (old files) | `SettingsRow`, `SectionHeader`, `PageColumn`, `Card`, `Collapsible`, `Tabs`, `EmptyState` |
 | `settings_controls.{stepper,text_button,select,select_placement}`, `FontSettings.draw_menu`, `WorkerProfiles.draw_menu`, `SettingsPages.text_stepper` | `NumberInput`, `Button`, `Select` |
+| `tooltip.zig`, `toast_host.zig` | `Tooltip`, `ToastHost` |
 
 ## Old widgets that stay for now
 
 These old files still draw with the begin/end API. Each gets one kit implementation later, and
 its callers move with it: `component.zig` (row, column, spacer, list_item, menu_item,
-segmented, divider), `tooltip.zig`, `layer.zig`, `text_input.zig`, `scroll.zig`,
+segmented, divider), `layer.zig`, `text_input.zig`, `scroll.zig`,
 `scroll_area.zig`, `canvas.zig`, `badge.zig`, `menu.zig`, `popover.zig`,
 `image.zig`, `editor.zig`, `alert.zig`, `progress.zig`, `toggle.zig`, `list.zig`,
 `measured_list.zig`, and the gallery-only files.

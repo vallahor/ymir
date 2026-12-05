@@ -16,7 +16,7 @@ const id_file = @import("id.zig");
 const state_file = @import("state.zig");
 const focus_file = @import("focus.zig");
 const zones_file = @import("zones.zig");
-const tips = @import("tooltip.zig");
+const tips = @import("kit/tooltip.zig");
 const Layer = @import("layer.zig").Layer;
 const view = @import("view.zig");
 const Canvas = @import("canvas.zig");
@@ -331,6 +331,7 @@ pub const Context = struct {
     window_focused: bool = true,
     support_hover: bool = false,
     tooltip_request: ?tips.Request = null,
+    tooltip_state: tips.State = .{},
     store: state_file.Store,
     tabs: focus_file.Tabs,
     pointer_focus: std.ArrayList(PointerFocus),

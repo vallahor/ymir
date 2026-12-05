@@ -6,6 +6,7 @@ const command = @import("../command.zig");
 const context = @import("../context.zig");
 const drag = @import("../drag.zig");
 const element = @import("../element.zig");
+const elements = @import("../elements.zig");
 const id_file = @import("../id.zig");
 const layer = @import("../layer.zig");
 const metrics = @import("../metrics.zig");
@@ -15,6 +16,9 @@ const Error = context.Error;
 const Id = id_file.Id;
 const SourceLocation = std.lang.SourceLocation;
 const assert = std.debug.assert;
+const div = elements.div;
+
+const OPEN_MAX = 4;
 
 pub const CloseCause = enum { escape, outside_press, programmatic, action, cancel };
 
@@ -222,9 +226,8 @@ pub const Dialog = struct {
         );
     }
 
-    pub fn end(dialog: Dialog, ctx: *Context) void {
-        if (dialog.side_sheet != null) ctx.close();
-        layer.Overlay.end(ctx);
+    pub fn end(_: Dialog, ctx: *Context) void {
+        modal_end(ctx);
     }
 };
 
@@ -340,20 +343,37 @@ const ModalState = struct {
     scrim_pressed: bool = false,
     was_open: bool = false,
     priority: layer.Layer = .modal,
+    pending_close: ?CloseCause = null,
     grab_size: metrics.Size = .{ .width = 0, .height = 0 },
 };
 
 const ResizeHandle = enum(u8) { corner, right, bottom };
+
+const OPEN_SLOT_BASE: u32 = 10;
+
+const OpenModal = struct {
+    id: Id = .none,
+    card_id: Id = .none,
+    card_layer: layer.Layer = .modal,
+    card_closes: u8 = 0,
+    holder_closes: u8 = 0,
+    card_trap: bool = true,
+    card_dismiss: bool = false,
+    close_on_escape: bool = true,
+    close_on_outside_press: bool = true,
+    is_inset: bool = false,
+};
 
 // Parent modals build first. Only the front modal from the last layout takes dismissals.
 const ModalOrder = struct {
     frame: u64 = std.math.maxInt(u64),
     previous: Id = .none,
     top: Id = .none,
+    open_len: u8 = 0,
 };
 
 fn alert_body(ctx: *Context, card: Id, options: AlertDialog) Error!?CloseCause {
-    defer layer.Overlay.end(ctx);
+    defer modal_end(ctx);
     _ = try element.box_begin(ctx, @src(), .{ .gap = .sm });
     {
         defer element.box_end(ctx);
@@ -408,22 +428,39 @@ fn modal_begin(
         restore(ctx, state, src);
         return .{ .closed = .programmatic };
     }
+    if (state.pending_close) |cause| {
+        open.* = false;
+        restore(ctx, state, src);
+        return .{ .closed = cause };
+    }
     const order = try ctx.state(ModalOrder, .none, 2, .{});
     if (order.frame != ctx.frame_index) {
         order.previous = if (order.frame +| 1 == ctx.frame_index) order.top else .none;
         order.frame = ctx.frame_index;
         order.top = .none;
+        order.open_len = 0;
     }
+    if (order.open_len >= OPEN_MAX) return error.TooDeep;
     var corner_highlighted = false;
+    const is_front = order.previous == .none or order.previous == id;
     if (state.was_open) {
-        if (order.previous == .none or order.previous == id) {
+        if (is_front) {
             if (sheet == null) if (resize_size) |size_ptr| {
                 corner_highlighted = try resize_input(ctx, src, id, state, options, size_ptr);
             };
-            if (dismiss(ctx, src, state, options)) |cause| {
-                open.* = false;
-                restore(ctx, state, src);
-                return .{ .closed = cause };
+            if (options.inset != null) {
+                if (inset_scrim_dismiss(ctx, src, state, options)) |cause| {
+                    open.* = false;
+                    restore(ctx, state, src);
+                    return .{ .closed = cause };
+                }
+            }
+            if (!options.close_on_escape) {
+                if (dismiss_without_escape(ctx, src, state, options)) |cause| {
+                    open.* = false;
+                    restore(ctx, state, src);
+                    return .{ .closed = cause };
+                }
             }
         }
     } else {
@@ -441,22 +478,11 @@ fn modal_begin(
         .tooltip, .drag_preview => .drag_preview,
     };
     const frame = ctx.metrics.size;
-    var card_options: element.BoxOptions = .{
-        .key = .{ .number = @backingInt(id) },
-        .tag = options.tag,
-        .semantic = .dialog,
-        .accessible_label = options.title,
-        .direction = .column,
-        .width = .{ .fixed = @min(width, frame.width) },
-        .height_max = frame.height,
-        .padding = options.padding,
-        .gap = .sm,
-        .fill = .raised,
-        .border = .thin,
-        .radius = .card,
-        .clip_x = true,
-        .clip_y = true,
-    };
+    var card_width: element.Sizing = .{ .fixed = @min(width, frame.width) };
+    var card_height: element.Sizing = .fit;
+    var clip = true;
+    var fill: command.ColorToken = .raised;
+    var gap: metrics.Space = .sm;
     var resolved_size: metrics.Size = .{ .width = 0, .height = 0 };
     if (sheet == null) {
         if (resize_size) |size_ptr| {
@@ -467,44 +493,115 @@ fn modal_begin(
                 options.min_size,
                 options.max_size,
             );
-            card_options.width = .{ .fixed = resolved_size.width };
-            card_options.height = .{ .fixed = resolved_size.height };
+            card_width = .{ .fixed = resolved_size.width };
+            card_height = .{ .fixed = resolved_size.height };
             if (options.inset != null) {
-                card_options.clip_x = false;
-                card_options.clip_y = false;
-                card_options.fill = .background;
-                card_options.gap = .none;
+                clip = false;
+                fill = .background;
+                gap = .none;
             }
         } else if (options.inset) |token| {
             resolved_size = Dialog.inset_size_capped(&ctx.metrics, token, options.max_size);
-            card_options.width = .{ .fixed = resolved_size.width };
-            card_options.height = .{ .fixed = resolved_size.height };
-            card_options.clip_x = false;
-            card_options.clip_y = false;
-            card_options.fill = .background;
-            card_options.gap = .none;
+            card_width = .{ .fixed = resolved_size.width };
+            card_height = .{ .fixed = resolved_size.height };
+            clip = false;
+            fill = .background;
+            gap = .none;
         }
     }
-    const outer = try layer.Overlay.new()
+    const backdrop_id = try ctx.make_id(src, .{ .text = "backdrop" });
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var backdrop = try tree.begin(ctx, div()
+        .with_id(backdrop_id)
+        .anchored()
+        .left(0)
+        .top(0)
         .layer(priority)
-        .placement(.center)
-        .backdrop()
-        .trap(true)
-        .shadow(sheet == null)
-        .card(if (sheet) |spec| sheet_holder(frame, spec.edge, id) else card_options)
-        .begin(ctx, src);
-    errdefer layer.Overlay.end(ctx);
-    const card = if (sheet) |spec| inner: {
+        .w(.{ .fixed = frame.width })
+        .h(.{ .fixed = frame.height })
+        .bg(.scrim)
+        .items_center()
+        .justify_center());
+    errdefer backdrop.end(ctx);
+    // Layer handles occlusion and z-stacking; Element.trap() owns the Tab focus trap.
+    try ctx.layer_push(priority, backdrop_id, 1, false, .block);
+    errdefer ctx.layer_pop();
+
+    var holder_tree: ?elements.Tree = null;
+    if (sheet) |spec| {
+        const holder_id = try ctx.make_id(src, .{ .number = @backingInt(id) });
+        var holder_div = div()
+            .with_id(holder_id)
+            .w(.{ .fixed = frame.width })
+            .h(.{ .fixed = frame.height });
+        if (spec.edge == .right) holder_div = holder_div.justify_end();
+        if (spec.edge == .bottom) holder_div = holder_div.items_end();
+        holder_tree = try backdrop.begin(ctx, holder_div);
+    }
+    errdefer if (holder_tree) |holder| holder.end(ctx);
+
+    const card_id = if (sheet != null)
+        try ctx.make_id(@src(), .{ .number = @backingInt(id) })
+    else
+        try ctx.make_id(src, .{ .number = @backingInt(id) });
+    var card_div = div()
+        .with_id(card_id)
+        .tag(options.tag)
+        .semantic(.dialog)
+        .accessible_label(options.title)
+        .flex_col()
+        .p(options.padding)
+        .gap(gap)
+        .bg(fill)
+        .border(.thin)
+        .border_color(.border)
+        .layer(priority)
+        .popup_shadow()
+        .trap();
+    if (sheet) |spec| {
         const across = spec.edge == .left or spec.edge == .right;
         const extent = if (across) frame.width else frame.height;
         const depth = sheet_depth(spec.size, extent);
-        card_options.width = .{ .fixed = if (across) depth else frame.width };
-        card_options.height = .{ .fixed = if (across) frame.height else depth };
-        card_options.radius = .none;
-        card_options.popup_shadow = true;
-        break :inner try element.box_begin(ctx, @src(), card_options);
-    } else outer;
-    errdefer if (sheet != null) ctx.close();
+        card_div = card_div
+            .w(.{ .fixed = if (across) depth else frame.width })
+            .h(.{ .fixed = if (across) frame.height else depth })
+            .rounded(.none)
+            .overflow_hidden();
+    } else {
+        card_div = card_div
+            .w(card_width)
+            .h(card_height)
+            .max_h(frame.height)
+            .rounded(.card);
+        if (clip) card_div = card_div.overflow_hidden();
+    }
+    // Escape closes through Element.dismiss_outside where the dialog allows it.
+    if (state.was_open and options.close_on_escape) {
+        card_div = card_div.dismiss_outside();
+    }
+    const card_tree = if (holder_tree) |*holder|
+        try holder.begin(ctx, card_div)
+    else
+        try backdrop.begin(ctx, card_div);
+    errdefer card_tree.end(ctx);
+
+    const card = card_tree.id;
+    const slot = try ctx.state(OpenModal, .none, OPEN_SLOT_BASE + order.open_len, .{});
+    slot.* = .{
+        .id = id,
+        .card_id = card_tree.id,
+        .card_layer = card_tree.layer,
+        .card_closes = card_tree.closes,
+        .holder_closes = if (holder_tree) |holder| holder.closes else 0,
+        .card_trap = card_tree.trap,
+        .card_dismiss = card_tree.dismiss_outside,
+        .close_on_escape = options.close_on_escape,
+        .close_on_outside_press = options.close_on_outside_press,
+        .is_inset = options.inset != null,
+    };
+    order.open_len += 1;
+
     if (sheet == null and resize_size != null) {
         try draw_resize_grip(ctx, priority, options.resize_tag, corner_highlighted);
     }
@@ -666,14 +763,47 @@ fn draw_resize_grip(
     }
 }
 
-fn sheet_holder(frame: metrics.Size, edge: Edge, id: Id) element.BoxOptions {
-    return .{
-        .key = .{ .number = @backingInt(id) },
-        .width = .{ .fixed = frame.width },
-        .height = .{ .fixed = frame.height },
-        .align_x = if (edge == .right) .end else .start,
-        .align_y = if (edge == .bottom) .end else .start,
+fn modal_end(ctx: *Context) void {
+    const order = (ctx.store.find(ModalOrder, .{ .id = .none, .slot = 2 }) catch null) orelse {
+        ctx.layer_pop();
+        return;
     };
+    assert(order.open_len > 0);
+    order.open_len -= 1;
+    const top = (ctx.store.find(OpenModal, .{
+        .id = .none,
+        .slot = OPEN_SLOT_BASE + order.open_len,
+    }) catch null) orelse {
+        ctx.layer_pop();
+        return;
+    };
+    const card_tree: elements.Tree = .{
+        .outer = false,
+        .closes = top.card_closes,
+        .id = top.card_id,
+        .trap = top.card_trap,
+        .dismiss_outside = top.card_dismiss,
+        .layer = top.card_layer,
+        .src = @src(),
+    };
+    card_tree.end(ctx);
+    for (0..top.holder_closes) |_| ctx.close();
+    ctx.layer_pop();
+    if (elements.dismiss_cause(ctx, top.card_id)) |cause| {
+        const should_close = switch (cause) {
+            .escape => top.close_on_escape,
+            .outside_press => top.close_on_outside_press and !top.is_inset,
+        };
+        if (should_close) {
+            if (ctx.store.find(ModalState, .{ .id = top.id, .slot = 0 }) catch null) |state| {
+                state.pending_close = switch (cause) {
+                    .escape => .escape,
+                    .outside_press => .outside_press,
+                };
+                ctx.redo_frame(@src());
+            }
+        }
+    }
 }
 
 fn sheet_depth(size: SheetSize, extent: f32) f32 {
@@ -697,7 +827,35 @@ fn restore(ctx: *Context, state: *ModalState, src: SourceLocation) void {
     ctx.refresh(src);
 }
 
-fn dismiss(
+fn inset_scrim_dismiss(
+    ctx: *Context,
+    src: SourceLocation,
+    state: *ModalState,
+    options: Options,
+) ?CloseCause {
+    const box = ctx.box_of(state.card) orelse return null;
+    const events = ctx.frame_events();
+    assert(events.len <= ctx.options.events_max);
+    for (events) |*event| {
+        if (event.handled) continue;
+        const mouse = switch (event.data) {
+            .mouse => |mouse| mouse,
+            else => continue,
+        };
+        if (mouse.button != .left) continue;
+        const outside = !box.contains(mouse.position) and
+            !above_modal(ctx, state.priority, mouse.position);
+        const armed = state.scrim_pressed;
+        state.scrim_pressed = mouse.action == .press and outside;
+        if (outside) ctx.handle(event, src);
+        if (armed and outside and mouse.action == .release and
+            options.close_on_outside_press) return .outside_press;
+    }
+    block_outside_focus(ctx, state, box);
+    return null;
+}
+
+fn dismiss_without_escape(
     ctx: *Context,
     src: SourceLocation,
     state: *ModalState,
@@ -712,22 +870,10 @@ fn dismiss(
             .key => |key| {
                 if (key.code != .escape or !key.mods.is_none()) continue;
                 if (above_modal(ctx, state.priority, null)) continue;
-                if (options.inset != null and !options.close_on_escape) continue;
+                if (options.inset != null) continue;
                 ctx.handle(event, src);
-                if (options.close_on_escape) return .escape;
             },
             .mouse => |mouse| {
-                if (options.inset != null and mouse.button == .left) {
-                    const bounds = box orelse continue;
-                    const outside = !bounds.contains(mouse.position) and
-                        !above_modal(ctx, state.priority, mouse.position);
-                    const armed = state.scrim_pressed;
-                    state.scrim_pressed = mouse.action == .press and outside;
-                    if (outside) ctx.handle(event, src);
-                    if (armed and outside and mouse.action == .release and
-                        options.close_on_outside_press) return .outside_press;
-                    continue;
-                }
                 if (options.inset != null or mouse.action != .press) continue;
                 if (above_modal(ctx, state.priority, mouse.position)) continue;
                 if (box) |bounds| {
@@ -742,6 +888,11 @@ fn dismiss(
             else => {},
         }
     }
+    block_outside_focus(ctx, state, box);
+    return null;
+}
+
+fn block_outside_focus(ctx: *Context, state: *const ModalState, box: ?metrics.Rect) void {
     // A blocked scrim press must not clear the current dialog focus.
     assert(ctx.pointer_focus.items.len <= ctx.options.events_max);
     for (ctx.pointer_focus.items) |*focus| {
@@ -751,7 +902,6 @@ fn dismiss(
         }
         focus.handled = true;
     }
-    return null;
 }
 
 fn above_modal(ctx: *const Context, priority: layer.Layer, point: ?metrics.Point) bool {

@@ -21,7 +21,7 @@ const progress = @import("progress.zig");
 const style_file = @import("style.zig");
 const styled_label = @import("styled_label.zig");
 const text_input = @import("text_input.zig");
-const tooltip_file = @import("tooltip.zig");
+const tooltip_file = @import("kit/tooltip.zig");
 
 const assert = std.debug.assert;
 const Context = context.Context;
@@ -259,8 +259,12 @@ pub const Tab = @import("kit/Tab.zig");
 pub const FoldEntry = @import("kit/fold_entry.zig");
 pub const ShimmerLabel = @import("kit/shimmer_label.zig");
 pub const Dialog = @import("kit/dialog.zig").Dialog;
+pub const AlertDialog = @import("kit/dialog.zig").AlertDialog;
 pub const DialogHeader = @import("kit/dialog_header.zig");
 pub const EditMenu = @import("kit/edit_menu.zig");
+pub const Tooltip = tooltip_file.Tooltip;
+pub const ToastHost = @import("kit/toast_host.zig").ToastHost;
+pub const Toasts = @import("kit/toast_host.zig").Toasts;
 
 pub const Input = @import("input.zig");
 
