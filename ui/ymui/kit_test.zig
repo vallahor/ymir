@@ -1418,3 +1418,192 @@ test "kit markdown document: caches layout across steady frames and toggles cust
     _ = try t.settle(ctx, &probe);
     try expect(ctx.find_tag("custom_diag") != null);
 }
+
+/// How many records of the frame hold `needle`.
+fn record_count(t: *Testing, needle: []const u8) usize {
+    return std.mem.count(u8, t.recorded(), needle);
+}
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "kit: a 1000-row List draws only its visible rows and the wheel clamps at both ends" {
+    const List = components.List;
+    const View = struct {
+        rows: [1000]List.Row = @splat(.{ .label = "row" }),
+        selection: List.Selection = .{},
+
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(v: *@This(), _: *Window, _: *Cx) Element {
+            return div().flex_col().size_full().child(
+                List.virtual(@This(), "big", &v.rows, &v.selection, .{ .rows = 6 }, v, row)
+                    .tag("big"),
+            );
+        }
+
+        fn row(_: *@This(), index: u32, _: List.RowSlot) Element {
+            return elements.fmt_text("row-{d}", .{index});
+        }
+    };
+    // 128 elements cannot hold 1000 rows: only a virtual list fits.
+    const ctx = try Context.create(gpa, .{ .elements_max = 128 });
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 320, .height = 400 }, 1));
+    defer t.deinit();
+    var view: View = .{};
+    const root: elements.Root(View) = .{ .view = &view };
+
+    _ = try t.settle(ctx, root);
+    try expect_equal(6, record_count(&t, "\"row-"));
+    const top = try text_box(&t, "\"row-0\"");
+    try expect(record_count(&t, "\"row-6\"") == 0);
+
+    // A wheel up at the first row keeps the first row in place.
+    const box = try box_of(ctx, "big");
+    try t.push(.{ .wheel = .{ .position = box.center(), .delta = .{ .x = 0, .y = -10 } } });
+    _ = try t.settle(ctx, root);
+    try expect_equal(top.y, (try text_box(&t, "\"row-0\"")).y);
+    try expect_equal(6, record_count(&t, "\"row-"));
+
+    // A wheel far down stops at the last row; a second one does not move it.
+    try t.push(.{ .wheel = .{ .position = box.center(), .delta = .{ .x = 0, .y = 100_000 } } });
+    _ = try t.settle(ctx, root);
+    const last = try text_box(&t, "\"row-999\"");
+    try expect_equal(6, record_count(&t, "\"row-"));
+    try expect(record_count(&t, "\"row-0\"") == 0);
+    try t.push(.{ .wheel = .{ .position = box.center(), .delta = .{ .x = 0, .y = 100_000 } } });
+    _ = try t.settle(ctx, root);
+    try expect_equal(last.y, (try text_box(&t, "\"row-999\"")).y);
+    try expect_equal(6, record_count(&t, "\"row-"));
+}
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "kit: MeasuredList keeps its anchor row in place when a row above it changes height" {
+    const MeasuredList = components.MeasuredList;
+    const Feed = struct {
+        state: MeasuredList.State = .{},
+        /// Rows 0 to 9 grow from 20 to 60 px.
+        tall: bool = false,
+
+        pub const Cx = elements.Cx(@This());
+
+        fn row_key(f: *const @This(), index: u32) u64 {
+            return if (f.tall and index < 10) index + 1_000_000 else index;
+        }
+
+        fn measure_row(f: *const @This(), _: *Context, index: u32, _: f32) f32 {
+            return if (f.tall and index < 10) 60 else 20;
+        }
+
+        fn build_row(_: *@This(), index: u32, height: f32) Element {
+            return div().w_full().h(.{ .fixed = height })
+                .child(elements.fmt_text("row-{d}", .{index}));
+        }
+
+        pub fn render(f: *@This(), _: *Window, _: *Cx) Element {
+            const list = MeasuredList.new(
+                @This(),
+                "feed",
+                &f.state,
+                200,
+                f,
+                row_key,
+                measure_row,
+                build_row,
+                .{ .height = 100 },
+            );
+            return div().flex_col().size_full().child(list.tag("feed"));
+        }
+    };
+    const ctx = try Context.create(gpa, .{ .elements_max = 128 });
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 320, .height = 200 }, 1));
+    defer t.deinit();
+    var feed: Feed = .{};
+    const root: elements.Root(Feed) = .{ .view = &feed };
+    _ = try t.settle(ctx, root);
+
+    // Scroll until the first drawn row is below the rows that grow.
+    const box = try box_of(ctx, "feed");
+    const WHEELS_MAX = 40;
+    for (0..WHEELS_MAX) |_| {
+        if (feed.state.last_first >= 20) break;
+        try t.push(.{ .wheel = .{ .position = box.center(), .delta = .{ .x = 0, .y = 10 } } });
+        _ = try t.settle(ctx, root);
+    } else return error.TestUnexpectedResult;
+    const anchor = feed.state.last_first;
+    var name_buffer: [16]u8 = undefined;
+    const name = try std.mem.print(&name_buffer, "\"row-{d}\"", .{anchor});
+    const before = try text_box(&t, name);
+
+    feed.tall = true;
+    _ = try t.settle(ctx, root);
+    try expect_equal(anchor, feed.state.last_first);
+    const after = try text_box(&t, name);
+    try expect_equal(before.y, after.y);
+    try expect_equal(before.x, after.x);
+}
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "kit: ScrollArea element clips its content and the wheel clamps at both ends" {
+    const ScrollArea = components.ScrollArea;
+    const View = struct {
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(_: *@This(), _: *Window, _: *Cx) Element {
+            const content = div().flex_col().w_full()
+                .child(elements.text("Top"))
+                .child(div().w_full().h(.{ .fixed = 360 }))
+                .child(elements.text("Bottom"));
+            return div().flex_col().size_full().child(ScrollArea.new(.{
+                .width = .{ .fixed = 120 },
+                .height = .{ .fixed = 80 },
+                .content_size = .{ .width = 100, .height = 400 },
+                .vertical_tag = "area_bar",
+            }).tag("area").child(content));
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 320, .height = 200 }, 1));
+    defer t.deinit();
+    var view: View = .{};
+    const root: elements.Root(View) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    const area = try box_of(ctx, "area");
+    try expect_equal(120, area.width);
+    try expect_equal(80, area.height);
+    try expect(ctx.find_tag("area_bar") != null);
+    const top = try text_box(&t, "\"Top\"");
+    try expect_equal(area.y, top.y);
+
+    // A wheel up at the start keeps the content in place.
+    try t.push(.{ .wheel = .{ .position = area.center(), .delta = .{ .x = 0, .y = -10 } } });
+    _ = try t.settle(ctx, root);
+    try expect_equal(top.y, (try text_box(&t, "\"Top\"")).y);
+
+    // A wheel far down ends the content at the bottom edge; a second one does not move it.
+    try t.push(.{ .wheel = .{ .position = area.center(), .delta = .{ .x = 0, .y = 100_000 } } });
+    _ = try t.settle(ctx, root);
+    const bottom = try text_box(&t, "\"Bottom\"");
+    try expect(bottom.y + bottom.height <= area.y + area.height);
+    try expect(bottom.y >= area.y);
+    try t.push(.{ .wheel = .{ .position = area.center(), .delta = .{ .x = 0, .y = 100_000 } } });
+    _ = try t.settle(ctx, root);
+    try expect_equal(bottom.y, (try text_box(&t, "\"Bottom\"")).y);
+
+    // Dragging the vertical scrollbar back to the top returns "Top" to the viewport edge.
+    const bar = try box_of(ctx, "area_bar");
+    const bar_x = bar.x + bar.width * 0.5;
+    const bar_bottom: metrics.Point = .{ .x = bar_x, .y = bar.y + bar.height - 2 };
+    const above_top: metrics.Point = .{ .x = bar_x, .y = bar.y - 20 };
+    try t.push(.{ .mouse = .{ .position = bar_bottom, .action = .press, .button = .left } });
+    _ = try t.settle(ctx, root);
+    try t.push(.{ .motion = .{ .position = above_top } });
+    _ = try t.settle(ctx, root);
+    try t.push(.{ .mouse = .{ .position = above_top, .action = .release, .button = .left } });
+    _ = try t.settle(ctx, root);
+    try expect_equal(top.y, (try text_box(&t, "\"Top\"")).y);
+}

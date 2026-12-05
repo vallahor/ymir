@@ -1,15 +1,19 @@
 //! A virtual list with caller-owned selection and caller-drawn row contents.
+//! Element forms: `List.new(name)` (a column of `ListItem`s) and `List.virtual(...)` (a scrolled
+//! window of rows). Begin/end form: `List.begin`, `row_begin`/`row_end` per row, `List.end`.
 const std = @import("std");
-const context = @import("context.zig");
-const element = @import("element.zig");
-const command = @import("command.zig");
-const event = @import("event.zig");
-const id_file = @import("id.zig");
-const metrics = @import("metrics.zig");
-const scroll = @import("scroll.zig");
-const measured = @import("measured_list.zig");
+const context = @import("../context.zig");
+const element = @import("../element.zig");
+const elements = @import("../elements.zig");
+const command = @import("../command.zig");
+const event = @import("../event.zig");
+const id_file = @import("../id.zig");
+const metrics = @import("../metrics.zig");
+const scroll = @import("../scroll.zig");
+const measured = @import("../measured_list.zig");
 
 const Context = context.Context;
+const Element = elements.Element;
 const SourceLocation = std.lang.SourceLocation;
 const Id = id_file.Id;
 const assert = std.debug.assert;
@@ -78,9 +82,9 @@ pub const Selection = struct {
         const command_key = mods.ctrl or mods.super;
         if (mode == .multiple and mods.shift) {
             const start = @min(index, anchor);
-            const end = @min(@max(index, anchor) +| 1, rows.len);
+            const stop = @min(@max(index, anchor) +| 1, rows.len);
             if (!command_key) selection.selected = .empty;
-            for (start..end) |at| {
+            for (start..stop) |at| {
                 if (rows[at].selectable()) selection.selected.set(at);
             }
             selection.anchor = @min(anchor, @as(u32, @intCast(rows.len - 1)));
@@ -171,8 +175,8 @@ const State = struct {
     typed_ms: u64 = 0,
 };
 
-/// Draw each row in `[first, end)` using `row_begin` / `row_end`, then call `list_end`.
-pub fn list_begin(
+/// Draw each row in `[first, end)` using `row_begin` / `row_end`, then call `end`.
+pub fn begin(
     ctx: *Context,
     src: SourceLocation,
     rows: []const Row,
@@ -289,9 +293,9 @@ fn measured_bounds(source: Measurement, count: u32, reveal: ?u32) measured.Error
 
 fn sticky_header(ctx: *Context, rows: []const Row, first: u32, height: f32) context.Error!void {
     assert(rows.len <= ROWS_MAX);
-    const end = @min(rows.len, @as(usize, first) + 1);
-    const heading = for (0..end) |offset| {
-        const index = end - 1 - offset;
+    const stop = @min(rows.len, @as(usize, first) + 1);
+    const heading = for (0..stop) |offset| {
+        const index = stop - 1 - offset;
         if (rows[index].kind == .section) break rows[index];
     } else null;
     const id = try ctx.make_id(@src(), .none);
@@ -321,7 +325,7 @@ fn section_open(ctx: *Context, id: Id, row: Row, height: f32) context.Error!void
     }
 }
 
-pub fn list_end(ctx: *Context) void {
+pub fn end(ctx: *Context) void {
     scroll.scroll_list_end(ctx);
     ctx.close();
 }
@@ -619,6 +623,95 @@ fn prefix_match(rows: []const Row, start: u32, prefix: []const u8) ?u32 {
     return null;
 }
 
-test {
-    _ = @import("list_test.zig");
+pub const VirtualOptions = struct {
+    rows: u16 = 6,
+    row_height: ?f32 = null,
+    width: element.Sizing = .grow,
+    mode: Mode = .single,
+    disabled: bool = false,
+    tab_index: u16 = 0,
+    type_ahead: bool = true,
+    row_semantic: command.Semantic = .list_item,
+};
+
+const VirtualSlot = struct {
+    rows: []const Row,
+    selection_ref: elements.ViewIndex,
+    ctx_ref: elements.ViewIndex,
+    options: VirtualOptions,
+};
+
+/// A column of `ListItem`s.
+pub fn new(name: []const u8) Element {
+    return elements.div().id(name).flex_col().w_full().semantic(.group);
+}
+
+/// A scrolled window of `rows`: `row_fn` builds the contents of each visible item row only.
+pub fn virtual(
+    comptime RowCtx: type,
+    name: []const u8,
+    rows: []const Row,
+    selection: *Selection,
+    options: VirtualOptions,
+    row_ctx: *RowCtx,
+    comptime row_fn: fn (ctx_ptr: *RowCtx, index: u32, slot: RowSlot) Element,
+) Element {
+    const Lower = struct {
+        fn call(ctx: *Context, window: *elements.Window, id: Id, node: Element) context.Error!void {
+            const meta = window.meta_of(node);
+            const data = window.get_slot(VirtualSlot, window.widget_of(node).data);
+            const sel = window.ref_of(Selection, data.selection_ref);
+            const user_ctx = window.ref_of(RowCtx, data.ctx_ref);
+            const o = data.options;
+            const list_opts: Options = .{
+                .key = .{ .number = @backingInt(id) },
+                .tag = meta.tag,
+                .disabled = o.disabled or meta.disabled,
+                .tab_index = if (meta.tab_index != 0) meta.tab_index else o.tab_index,
+                .width = if (meta.width != .fit) meta.width else o.width,
+                .rows = o.rows,
+                .row_height = o.row_height,
+                .mode = o.mode,
+                .type_ahead = o.type_ahead,
+                .row_semantic = o.row_semantic,
+            };
+            const opened = begin(ctx, @src(), data.rows, sel, list_opts);
+            const list_win = opened catch |err| switch (err) {
+                error.InvalidWidth, error.InvalidHeight, error.CacheFull, error.WindowFull => {
+                    return error.CommandsFull;
+                },
+                else => |ctx_err| return ctx_err,
+            };
+            defer end(ctx);
+            var changed = list_win.result.changed;
+            var picked: ?u32 = list_win.result.activated;
+            var idx = list_win.first;
+            while (idx < list_win.end) : (idx += 1) {
+                const row_slot = try row_begin(ctx, &list_win, data.rows, idx, sel, list_opts);
+                defer row_end(ctx);
+                if (row_slot.changed) changed = true;
+                if (row_slot.click != null) picked = idx;
+                if (data.rows[idx].kind != .section) {
+                    const content = row_fn(user_ctx, idx, row_slot);
+                    if (content != .none) _ = try window.lower(content);
+                }
+            }
+            if (changed and meta.change != .none) {
+                try window.queue(meta.change, .{ .changed = true });
+            }
+            if (picked) |row_idx| {
+                if (meta.pick != .none) try window.queue(meta.pick, .{ .picked = row_idx });
+            }
+        }
+    };
+    const window = elements.active_window();
+    const sel_ref = window.add_ref(selection) orelse return .none;
+    const ctx_ref = window.add_ref(row_ctx) orelse return .none;
+    const index = window.alloc_slot(VirtualSlot, .{
+        .rows = rows,
+        .selection_ref = sel_ref,
+        .ctx_ref = ctx_ref,
+        .options = options,
+    }) orelse return .none;
+    return elements.widget(.{ .lower = Lower.call, .data = index }).id(name);
 }

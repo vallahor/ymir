@@ -1,5 +1,5 @@
 const std = @import("std");
-const list = @import("list.zig");
+const list = @import("kit/List.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const measured = @import("measured_list.zig");
@@ -56,8 +56,8 @@ const Screen = struct {
         }
         defer if (screen.clip_height != null) ctx.close();
         const rows: []const list.Row = if (screen.actions) &ACTION_ROWS else ROWS;
-        const window = try list.list_begin(ctx, @src(), rows, &screen.selection, screen.options);
-        defer list.list_end(ctx);
+        const window = try list.begin(ctx, @src(), rows, &screen.selection, screen.options);
+        defer list.end(ctx);
         screen.first = window.first;
         screen.end = window.end;
         if (window.result.activated) |row| screen.activated = row;
