@@ -3315,7 +3315,8 @@ const Runner = struct {
                 if (item.has.len > 0) {
                     const has = runner.text(item.has);
                     const ok = switch (item.match) {
-                        .contains => std.mem.find(u8, line, has) != null,
+                        .contains => std.mem.find(u8, line, has) != null or
+                            try contains_json_escaped(runner.scratch(), line, has),
                         .equal => std.mem.eql(u8, line, has),
                     };
                     if (!ok) {
@@ -3810,9 +3811,38 @@ fn inject_item_at(arena: Allocator, lines: []const u8, epoch_s: i64) Allocator.E
     return out.items;
 }
 
+fn contains_json_escaped(
+    arena: Allocator,
+    line: []const u8,
+    needle: []const u8,
+) Allocator.Error!bool {
+    const quoted = std.json.Stringify.valueAlloc(arena, needle, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    if (quoted.len < 2) return false;
+    return std.mem.find(u8, line, quoted[1 .. quoted.len - 1]) != null;
+}
+
 fn report_views(out: *Writer, counts: ymui.view.Counts) Writer.Error!void {
     try out.print("views: {d} builds, {d} replays, {d} compares, {d} mismatches\n", .{
         counts.builds, counts.replays, counts.compares, counts.mismatches,
     });
     try out.flush();
+}
+
+test "headless run: contains_json_escaped matches decoded prompt text inside JSON wire line" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const wire_line = "{\"type\":\"prompt\",\"message\":\"<diff-ref file=\\\"src/main.txt\\\" " ++
+        "lines=\\\"3-7\\\">\\n line 3 of main\\n</diff-ref>\"}";
+    try std.testing.expect(try contains_json_escaped(
+        arena.allocator(),
+        wire_line,
+        "<diff-ref file=\"src/main.txt\" lines=\"3-7\">\n line 3 of main",
+    ));
+    try std.testing.expect(!try contains_json_escaped(
+        arena.allocator(),
+        wire_line,
+        "<diff-ref file=\"src/other.txt\" lines=\"3-7\">\n line 3 of main",
+    ));
 }
