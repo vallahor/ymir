@@ -36,6 +36,7 @@ const Markdown = components.Markdown;
 const Select = components.Select;
 const DialogHeader = components.DialogHeader;
 const Segmented = components.Segmented;
+const Popover = components.Popover;
 const div = elements.div;
 
 const gpa = std.testing.allocator;
@@ -1550,4 +1551,178 @@ test "kit: Segmented element picks an option and calls on_change with its index"
     _ = try t.settle(ctx, root);
     try expect_equal(@as(u32, 2), view.selected);
     try expect_equal(@as(?u32, 2), view.picked);
+}
+
+const PopoverKitView = struct {
+    open: bool = false,
+    closes: u32 = 0,
+    inside_clicks: u32 = 0,
+    after_clicks: u32 = 0,
+    align_x: element.Align = .start,
+    align_y: element.Align = .start,
+    pad_right: bool = false,
+    side: Popover.Side = .below,
+    align_to: Popover.Align = .start,
+
+    pub const Cx = elements.Cx(PopoverKitView);
+
+    pub fn render(view: *PopoverKitView, _: *Window, cx: *Cx) Element {
+        const trigger = components.Button.new("pop_trigger")
+            .tag("pop_trigger")
+            .label("Open")
+            .on_click(cx.listener(toggle));
+        const pop = Popover.new()
+            .tag("pop_card")
+            .side(view.side)
+            .align_to(view.align_to)
+            .width(140)
+            .height(80)
+            .element("kit_pop", &view.open, trigger)
+            .on_close(cx.listener(on_close))
+            .child(components.Button.new("pop_first")
+                .tag("pop_first")
+                .label("First")
+                .on_click(cx.listener(on_inside)))
+            .child(components.Button.new("pop_second")
+            .tag("pop_second")
+            .label("Second")
+            .on_click(cx.listener(on_inside)));
+        var row = div().flex_row().w_full().justify_start();
+        if (view.align_x == .end) row = row.justify_end();
+        if (view.pad_right) row = row.pr(.xxl);
+        row = row.child(pop);
+        var root = div().flex_col().size_full();
+        if (view.align_y == .end) root = root.justify_end();
+        root = root.child(row);
+        if (view.align_y == .start) root = root.child(div().flex_1());
+        return root
+            .child(components.Button.new("pop_after")
+            .tag("pop_after")
+            .label("After")
+            .on_click(cx.listener(on_after)));
+    }
+
+    fn toggle(view: *PopoverKitView, cx: *Cx) void {
+        view.open = !view.open;
+        cx.notify();
+    }
+
+    fn on_close(view: *PopoverKitView, cx: *Cx) void {
+        view.closes += 1;
+        cx.notify();
+    }
+
+    fn on_inside(view: *PopoverKitView, cx: *Cx) void {
+        view.inside_clicks += 1;
+        cx.notify();
+    }
+
+    fn on_after(view: *PopoverKitView, cx: *Cx) void {
+        view.after_clicks += 1;
+        cx.notify();
+    }
+};
+
+test "kit: popover outside press closes and drops the press" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 360, .height = 240 }, 1));
+    defer t.deinit();
+    var view: PopoverKitView = .{};
+    const root: elements.Root(PopoverKitView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+
+    try t.click_tag(ctx, "pop_trigger");
+    _ = try t.settle(ctx, root);
+    try expect(view.open);
+    try expect(ctx.find_tag("pop_card") != null);
+
+    // Click inside keeps it open and delivers the click to its child.
+    try t.click_tag(ctx, "pop_first");
+    _ = try t.settle(ctx, root);
+    try expect(view.open);
+    try expect_equal(@as(u32, 1), view.inside_clicks);
+
+    // Press outside closes the popover and drops the press from siblings after it.
+    const after = try box_of(ctx, "pop_after");
+    try t.click(after.center());
+    _ = try t.settle(ctx, root);
+    try expect(!view.open);
+    try expect_equal(@as(u32, 1), view.closes);
+    try expect_equal(@as(u32, 0), view.after_clicks);
+    try expect_equal(ctx.find_tag("pop_trigger").?, ctx.focus);
+}
+
+test "kit: popover Escape closes and returns focus to trigger" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 360, .height = 240 }, 1));
+    defer t.deinit();
+    var view: PopoverKitView = .{};
+    const root: elements.Root(PopoverKitView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+
+    try t.click_tag(ctx, "pop_trigger");
+    _ = try t.settle(ctx, root);
+    try expect(view.open);
+    try expect_equal(ctx.find_tag("pop_first").?, ctx.focus);
+
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, root);
+    try expect(!view.open);
+    try expect_equal(@as(u32, 1), view.closes);
+    try expect_equal(ctx.find_tag("pop_trigger").?, ctx.focus);
+}
+
+test "kit: popover moves focus in, traps Tab, and returns focus on close" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 360, .height = 240 }, 1));
+    defer t.deinit();
+    var view: PopoverKitView = .{};
+    const root: elements.Root(PopoverKitView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+
+    try t.click_tag(ctx, "pop_trigger");
+    _ = try t.settle(ctx, root);
+    const first = ctx.find_tag("pop_first").?;
+    const second = ctx.find_tag("pop_second").?;
+    try expect_equal(first, ctx.focus);
+
+    // Tab wraps within the popover without reaching outside controls.
+    try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, root);
+    try expect_equal(second, ctx.focus);
+    try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, root);
+    try expect_equal(first, ctx.focus);
+    try t.press_key(.tab, .{ .shift = true });
+    _ = try t.settle(ctx, root);
+    try expect_equal(second, ctx.focus);
+
+    // Programmatic close restores focus to the trigger.
+    view.open = false;
+    _ = try t.settle(ctx, root);
+    try expect_equal(ctx.find_tag("pop_trigger").?, ctx.focus);
+}
+
+test "kit: popover near bottom and right edges flips above and start to end" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 320, .height = 200 }, 1));
+    defer t.deinit();
+    var view: PopoverKitView = .{
+        .open = true,
+        .align_x = .end,
+        .align_y = .end,
+        .pad_right = true,
+    };
+    const root: elements.Root(PopoverKitView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+
+    const trigger = try box_of(ctx, "pop_trigger");
+    const card = try box_of(ctx, "pop_card");
+    try expect_equal(trigger.y, card.y + card.height);
+    try expect_equal(trigger.x + trigger.width, card.x + card.width);
+    try expect(card.x >= 0 and card.y >= 0);
 }
