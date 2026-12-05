@@ -3943,6 +3943,125 @@ test "timeline rail: a click on the first strip brings the first prompt to the t
     try testing.expect(y < 60);
 }
 
+fn recorded_text_y(output: []const u8, needle: []const u8) !f32 {
+    const body = if (std.mem.find(u8, output, "tag=rail")) |rail| output[0..rail] else output;
+    const at = std.mem.find(u8, body, needle) orelse return error.TextNotShown;
+    const line_start = if (std.mem.findLast(u8, body[0..at], "\n")) |nl| nl + 1 else 0;
+    var parts = std.mem.splitAny(u8, body[line_start..at], " ,");
+    _ = parts.next();
+    _ = parts.next();
+    return std.fmt.parseFloat(f32, parts.next() orelse return error.BadLine);
+}
+
+// reference: src/gui/app_rail.odin:200 (clamp target to max(content_h - view_h, 0)) and
+// src/ui/widgets.odin:222-227 (stuck turns on at scroll end)
+test "timeline rail: last and second-last of a short tail clamp to scroll_max and follow" {
+    var f = try rail_frame(12, 0);
+    defer f.deinit();
+    _ = try f.record();
+    const tail = try f.record();
+    const scroll_max = (f.ctx.scroll_viewport orelse return error.NoViewport).offset_y;
+    try testing.expect(scroll_max > 0);
+    try testing.expect(!f.view.away);
+    try testing.expect(std.mem.find(u8, tail, "\"Question 1\"") == null);
+    try testing.expect(std.mem.find(u8, tail, "\"Question 11\"") != null);
+    const tail_y = try recorded_text_y(tail, "\"Answer 12\"");
+    try testing.expect(tail_y > 360);
+
+    // 12 strips: h = 11 * 8 = 88, box.y = round((480 - 88) / 2) = 196.
+    // Clicking the last strip while already at the tail stays at scroll_max (no empty band).
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 20, .y = 284 } } });
+    _ = try f.record();
+    try testing.expectEqual(@as(u32, 12), f.view.rail.active);
+    try click(&f, .{ .x = 20, .y = 284 });
+    const stay_tail = try f.record();
+    const stay_scroll = (f.ctx.scroll_viewport orelse return error.NoViewport).offset_y;
+    try testing.expectEqual(scroll_max, stay_scroll);
+    try testing.expectEqual(tail_y, try recorded_text_y(stay_tail, "\"Answer 12\""));
+    try testing.expect(!f.view.away);
+
+    // Jump to the first message so the view is scrolled away from the tail.
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 20, .y = 196 } } });
+    _ = try f.record();
+    try click(&f, .{ .x = 20, .y = 196 });
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 600, .y = 470 } } });
+    _ = try f.record();
+    const at_top = try f.record();
+    try testing.expect(try recorded_text_y(at_top, "\"Question 1\"") < 60);
+    try testing.expect(f.view.away);
+    try testing.expect(std.mem.find(u8, at_top, "\"Scroll to end\"") != null);
+
+    // Click the last strip (strip 11, y = 196 + 11 * 8 = 284): clamps to scroll_max on the
+    // jump frame itself (the frame `ctx.refresh` renders, before any later pointer motion).
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 20, .y = 284 } } });
+    _ = try f.record();
+    try testing.expectEqual(@as(u32, 12), f.view.rail.active);
+    try click(&f, .{ .x = 20, .y = 284 });
+    const after_last = try f.record();
+    const last_scroll = (f.ctx.scroll_viewport orelse return error.NoViewport).offset_y;
+    try testing.expectEqual(scroll_max, last_scroll);
+    try testing.expectEqual(tail_y, try recorded_text_y(after_last, "\"Answer 12\""));
+    try testing.expect(!f.view.away);
+    try testing.expect(std.mem.find(u8, after_last, "\"Scroll to end\"") == null);
+    var lit: [12][]const u8 = undefined;
+    try testing.expect(tagged_lines(after_last, "tag=rail_lit", &lit) >= 2);
+
+    // Rail tick hit after the clamp: clicking strip 0 jumps back to Question 1.
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 20, .y = 196 } } });
+    _ = try f.record();
+    try testing.expectEqual(@as(u32, 1), f.view.rail.active);
+    try click(&f, .{ .x = 20, .y = 196 });
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 600, .y = 470 } } });
+    const back_top = try f.record();
+    try testing.expect(try recorded_text_y(back_top, "\"Question 1\"") < 60);
+    try testing.expect(f.view.away);
+
+    // Click the second-last strip (strip 10, y = 196 + 10 * 8 = 276): short tail also clamps.
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 20, .y = 276 } } });
+    _ = try f.record();
+    try testing.expectEqual(@as(u32, 11), f.view.rail.active);
+    try click(&f, .{ .x = 20, .y = 276 });
+    const after_prev = try f.record();
+    const prev_scroll = (f.ctx.scroll_viewport orelse return error.NoViewport).offset_y;
+    try testing.expectEqual(scroll_max, prev_scroll);
+    try testing.expectEqual(tail_y, try recorded_text_y(after_prev, "\"Answer 12\""));
+    try testing.expect(!f.view.away);
+    try testing.expect(std.mem.find(u8, after_prev, "\"Scroll to end\"") == null);
+
+    // Follow-tail is active: streamed text appended to the last reply stays visible at the end.
+    const arena = f.arena.allocator();
+    try apply(&f.timeline, arena, "{\"session\":\"s\",\"type\":\"item.delta\"," ++
+        "\"data\":{\"item\":\"a12\",\"field\":\"text\",\"offset\":9,\"text\":\" tail follow\"}}");
+    try testing.expect(try shows(&f, "Answer 12 tail follow"));
+    try testing.expect(!f.view.away);
+
+    // Rail tick hit still works after the second-last clamp and follow.
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 20, .y = 196 } } });
+    _ = try f.record();
+    try testing.expectEqual(@as(u32, 1), f.view.rail.active);
+    try click(&f, .{ .x = 20, .y = 196 });
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 600, .y = 470 } } });
+    _ = try f.record();
+    try testing.expect(try recorded_text_y(try f.record(), "\"Question 1\"") < 60);
+
+    // Short conversation (scroll_max == 0): clicking the last strip does not scroll past 0.
+    var short = try rail_frame(3, 0);
+    defer short.deinit();
+    _ = try short.record();
+    _ = try short.record();
+    const short_before = (short.ctx.scroll_viewport orelse return error.NoViewport).offset_y;
+    try testing.expectEqual(@as(f32, 0), short_before);
+    try short.renderer.push(.{ .motion = .{ .position = .{ .x = 20, .y = 248 } } });
+    _ = try short.record();
+    try testing.expectEqual(@as(u32, 3), short.view.rail.active);
+    try click(&short, .{ .x = 20, .y = 248 });
+    const short_after = try short.record();
+    const short_scroll = (short.ctx.scroll_viewport orelse return error.NoViewport).offset_y;
+    try testing.expectEqual(@as(f32, 0), short_scroll);
+    try testing.expect(try recorded_text_y(short_after, "\"Question 1\"") < 60);
+    try testing.expect(!short.view.away);
+}
+
 // no reference test: git grep -n -i retry a0301b53d -- src/gui (no failed-turn retry; user 12-02)
 test "failed turn retry: shown only on a failed last turn and clicking requests its prompt row" {
     // 1. Failed last turn: Retry shows without hover, stays next to actions on hover, and fires.
