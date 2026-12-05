@@ -304,6 +304,8 @@ pub const Icon = enum(u8) {
     triangle,
     /// Symbol mention icon (reference: src/ui/icons.odin:18, 151).
     at_sign,
+    /// A small filled dot (tool row and fold summary marker); added by `zig build lucide_glyphs`.
+    dot,
 
     /// The side of an icon cell at UI scale 1, in logical pixels.
     pub fn pixels(icon: Icon) f32 {
@@ -402,6 +404,7 @@ pub const Icon = enum(u8) {
             .brain => "◎",
             .triangle => "△",
             .at_sign => "@",
+            .dot => "●",
             .none => "",
             .close => "×",
             .menu => "≡",

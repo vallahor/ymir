@@ -254,13 +254,13 @@ test "kit: FoldSummary shows the dot only for a color and the count only above 0
     defer t.deinit();
     var screen: Screen = .{};
     _ = try t.settle(ctx, &screen);
-    try expect(line_has(&t, "role=small color=warning", "icon=circle_dot"));
+    try expect(line_has(&t, "role=small color=warning", "icon=dot"));
     try expect(line_has(&t, "role=small color=faint", "\"3\""));
     screen.dot = .none;
     screen.count = 0;
     ctx.refresh(@src());
     _ = try t.settle(ctx, &screen);
-    try expect(!line_has(&t, "icon=circle_dot", ""));
+    try expect(!line_has(&t, "icon=dot", ""));
     try expect(!line_has(&t, "color=faint \"", "role=small"));
 }
 

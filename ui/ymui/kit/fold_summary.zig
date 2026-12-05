@@ -42,8 +42,8 @@ fn lower(ctx: *Context, window: *Window, id: id_file.Id, node: Element) Error!vo
     _ = id;
     const slot = window.get_slot(Slot, window.widget_of(node).data);
     if (slot.dot != .none) {
-        _ = try element.label(ctx, @src(), command.Icon.circle_dot.glyph(), .{
-            .icon = .circle_dot,
+        _ = try element.label(ctx, @src(), command.Icon.dot.glyph(), .{
+            .icon = .dot,
             .role = .small,
             .color = slot.dot,
             .wrap = .none,

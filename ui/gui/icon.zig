@@ -103,5 +103,7 @@ pub fn codepoint(icon: Icon) u21 {
         .triangle => 0xe902,
         // reference: src/ui/icons.odin:151 (at-sign)
         .at_sign => 0xe04e,
+        // Not in the Lucide font: tools/lucide_glyphs.zig adds it at this private codepoint.
+        .dot => 0xe903,
     };
 }

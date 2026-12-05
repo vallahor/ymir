@@ -56,7 +56,7 @@ text 6,10 6x1 role=mono color=text "\"done\"" code=string
 text 12,10 1x1 role=mono color=text ")"
 text 4,11 1x1 role=ui color=muted "▾"
 text 6,11 18x1 role=ui color=muted "Executed calls (1)"
-text 4,12 1x1 role=ui color=faint "●" icon=circle_dot
+text 4,12 1x1 role=ui color=faint "●" icon=dot
 text 6,12 6x1 role=small color=muted "Edited"
 text 13,12 5x1 role=small color=faint_text "a.zig"
 rectangle 1,13 78x1 color=diff_remove radius=none
