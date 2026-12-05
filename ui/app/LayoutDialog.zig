@@ -1,7 +1,7 @@
 //! Modal dialog for saving the current dock tree under a user-chosen name.
 //! Uses the existing modal tokens from `QuitDialog.zig` (`ymui.Dialog`, `.compact_height`
 //! padding, `metrics.line / 20` width scaling, `.strong` title, `.warning` inline validation,
-//! and `ymui.Input` from `palette.zig`).
+//! and `ymui.TextField` from `palette.zig`).
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -94,7 +94,7 @@ pub fn draw(
         .close_tag = "layout_save_close",
     })) return dialog.close(ctx);
 
-    var text_buffer: ymui.text_input.TextBuffer = .{
+    var text_buffer: ymui.TextField.TextBuffer = .{
         .bytes = &dialog.name_bytes,
         .len = dialog.name_len,
         .caret_to = if (dialog.focus_input) dialog.name_len else null,
@@ -104,7 +104,7 @@ pub fn draw(
         const column = try elements.open(ctx).begin_and_close(ctx, DialogHeader.body(inner)
             .at(@src()));
         defer column.end(ctx);
-        const input = try ymui.Input.new(.none).value(&text_buffer)
+        const input = try ymui.TextField.new(.none).value(&text_buffer)
             .tag("layout_name_input")
             .label("Layout name")
             .placeholder("Layout name")

@@ -12,7 +12,7 @@ const controls = @import("settings_controls.zig");
 const SettingsRow = ymui.components.SettingsRow;
 
 const wire = ymir_client.wire;
-const TextBuffer = ymui.text_input.TextBuffer;
+const TextBuffer = ymui.TextField.TextBuffer;
 
 pub const Error = ymui.context.Error || std.mem.Allocator.Error;
 
@@ -382,7 +382,7 @@ fn install_row(ctx: *ymui.Context, plugins: *Plugins) Error!bool {
     _ = try SettingsRow.new(INSTALL_TITLE).description(INSTALL_NOTE).begin(ctx, @src());
     defer SettingsRow.end(ctx);
     var buffer: TextBuffer = .{ .bytes = &plugins.path_bytes, .len = plugins.path_len };
-    const typed = try ymui.Input.new(.none).value(&buffer)
+    const typed = try ymui.TextField.new(.none).value(&buffer)
         .tag("plugin_path")
         .placeholder("/path/to/plugin")
         .width(.{ .fixed = controls.px(ctx, PATH_FIELD_WIDTH, 34) })

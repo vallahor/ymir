@@ -14,7 +14,7 @@ const SettingsRow = ymui.components.SettingsRow;
 pub const settings_pool = @import("settings_pool.zig");
 
 const wire = ymir_client.wire;
-const TextBuffer = ymui.text_input.TextBuffer;
+const TextBuffer = ymui.TextField.TextBuffer;
 
 pub const native_subscription = @import("native_subscription").NATIVE_SUBSCRIPTION;
 
@@ -922,7 +922,7 @@ fn prov_field(
     _ = try SettingsRow.new(title).key(.{ .text = tag }).description(note).begin(ctx, @src());
     defer SettingsRow.end(ctx);
     var buffer: TextBuffer = .{ .bytes = bytes, .len = len.* };
-    const typed = try ymui.Input.new(.{ .text = tag }).value(&buffer)
+    const typed = try ymui.TextField.new(.{ .text = tag }).value(&buffer)
         .tag(tag)
         .placeholder(hint)
         .presentation(if (mask) .password else .plain)
@@ -1160,7 +1160,7 @@ fn key_form(ctx: *ymui.Context, providers: *Providers, index: u8, native: bool) 
 fn token_input(ctx: *ymui.Context, providers: *Providers) Error!bool {
     var empty: [0]u8 = .{};
     var buffer: TextBuffer = .init(&empty);
-    const input = try ymui.Input.new(.none).value(&buffer)
+    const input = try ymui.TextField.new(.none).value(&buffer)
         .tag("provider_key")
         .placeholder("Paste setup token")
         .placeholder_focused(true)

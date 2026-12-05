@@ -20,7 +20,7 @@ const Button = @import("button.zig");
 const IconButton = @import("icon_button.zig");
 const layer = @import("../layer.zig");
 const scroll = @import("../scroll.zig");
-const text_input = @import("../text_input.zig");
+const TextField = @import("text_field.zig");
 
 const Select = @This();
 const Context = context.Context;
@@ -98,7 +98,7 @@ pub const Result = struct {
 selection: Selection,
 items: []const []const u8,
 /// A combobox: the filter text of its list.
-filter_buffer: ?*text_input.TextBuffer = null,
+filter_buffer: ?*TextField.TextBuffer = null,
 options: Options = .{},
 
 /// Pick one of `items`. A `selected` out of range shows the placeholder; Clear sets it to
@@ -116,7 +116,7 @@ pub fn multiple(selected: *ChoiceSet, items: []const []const u8) Select {
 
 /// A filter input at the top of the open list: it keeps the items that match it (see
 /// `matches`), in their order; Enter picks the highlighted match.
-pub fn filter(select: Select, buffer: *text_input.TextBuffer) Select {
+pub fn filter(select: Select, buffer: *TextField.TextBuffer) Select {
     var next = select;
     next.filter_buffer = buffer;
     return next;
@@ -258,7 +258,7 @@ fn lower(ctx: *Context, window: *elements.Window, id: Id, node: elements.Element
         else => {},
     }
     const filter_buffer = if (slot.filter_ref) |ref|
-        window.ref_of(text_input.TextBuffer, ref)
+        window.ref_of(TextField.TextBuffer, ref)
     else
         null;
     const select: Select = .{
@@ -442,7 +442,7 @@ fn pick_list(
     src: SourceLocation,
     selection: Selection,
     items: []const []const u8,
-    filter_text: ?*text_input.TextBuffer,
+    filter_text: ?*TextField.TextBuffer,
     options: Options,
 ) Error!Result {
     assert(items.len <= std.math.maxInt(u32));
@@ -776,7 +776,7 @@ fn draw_list(
     state: *ListState,
     items: []const []const u8,
     rows: *Rows,
-    filter_text: ?*text_input.TextBuffer,
+    filter_text: ?*TextField.TextBuffer,
     frame: *PickFrame,
 ) Error!void {
     const options = frame.options;
@@ -825,7 +825,7 @@ fn draw_list(
         if (filter_placeholder.len == 0 and frame.selection == .multiple) {
             filter_placeholder = "Filter choices";
         }
-        const result = try @import("../input.zig").new(.none).value(buffer)
+        const result = try TextField.new(.none).value(buffer)
             .tag(tag_with(&filter_tag, options.tag, "filter", null))
             .focus(if (state.focus_filter) true else null)
             .width(.grow)

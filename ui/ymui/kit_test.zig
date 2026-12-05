@@ -37,6 +37,8 @@ const Select = components.Select;
 const DialogHeader = components.DialogHeader;
 const Segmented = components.Segmented;
 const Popover = components.Popover;
+const TextField = components.TextField;
+const Editor = components.Editor;
 const div = elements.div;
 
 const gpa = std.testing.allocator;
@@ -2135,4 +2137,415 @@ test "kit markdown: sibling Markdown elements lower with distinct ids" {
     const first = ctx.find_tag("md_first") orelse return error.TestUnexpectedResult;
     const second = ctx.find_tag("md_second") orelse return error.TestUnexpectedResult;
     try expect(first != second);
+}
+
+const TextFieldView = struct {
+    storage: [128]u8 = undefined,
+    buffer: TextField.TextBuffer = undefined,
+    undo: TextField.Undo = .{},
+    max_len: ?u32 = null,
+    placeholder: []const u8 = "Type here",
+    invalid: bool = false,
+    disabled: bool = false,
+    last: TextField.Result = .{},
+
+    fn setup(view: *TextFieldView, initial: []const u8) void {
+        view.buffer = .init(&view.storage);
+        view.buffer.set(initial) catch unreachable;
+    }
+
+    pub fn run(view: *TextFieldView, ctx: *Context) Error!void {
+        view.last = try TextField.new(.none)
+            .value(&view.buffer)
+            .tag("tf")
+            .placeholder(view.placeholder)
+            .undo(&view.undo)
+            .max_length(view.max_len)
+            .invalid(view.invalid)
+            .disabled(view.disabled)
+            .show(ctx, @src());
+    }
+};
+
+test "kit: TextField shift+Right selects one character" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: TextFieldView = .{};
+    view.setup("hello");
+    defer view.undo.deinit(gpa);
+    _ = try t.settle(ctx, &view);
+
+    try t.click_tag(ctx, "tf");
+    try t.press_key(.home, .{});
+    try t.press_key(.right, .{ .shift = true });
+    _ = try t.settle(ctx, &view);
+
+    try expect_equal(@as(u32, 0), view.last.anchor);
+    try expect_equal(@as(u32, 1), view.last.caret);
+    try expect(line_has(&t, "rectangle ", "color=text_selection"));
+}
+
+test "kit: TextField double-click selects a word" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: TextFieldView = .{};
+    view.setup("red green blue");
+    defer view.undo.deinit(gpa);
+    _ = try t.settle(ctx, &view);
+
+    const box = try box_of(ctx, "tf");
+    // In Testing pixels, each glyph is 8 px wide; inset_x is 6 px. "red " is 4*8 = 32 px.
+    // Byte 6 ('e' in "green") sits around x = box.x + 6 + 6*8 = box.x + 54.
+    const pos: metrics.Point = .{ .x = box.x + 54, .y = box.y + box.height / 2 };
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = pos, .clicks = 2 } });
+    try t.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = pos,
+        .clicks = 2,
+    } });
+    _ = try t.settle(ctx, &view);
+
+    try expect_equal(@as(u32, 4), view.last.anchor);
+    try expect_equal(@as(u32, 9), view.last.caret);
+    try t.write_text("GOLD");
+    _ = try t.settle(ctx, &view);
+    try std.testing.expectEqualStrings("red GOLD blue", view.buffer.text());
+}
+
+test "kit: TextField IME preedit shows and commit inserts" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: TextFieldView = .{};
+    view.setup("hi ");
+    defer view.undo.deinit(gpa);
+    _ = try t.settle(ctx, &view);
+
+    try t.click_tag(ctx, "tf");
+    try t.press_key(.end, .{});
+    _ = try t.settle(ctx, &view);
+
+    const preedit = try t.script.events.append_text(gpa, "nihon");
+    try t.push(.{ .compose = .{ .text = preedit, .cursor = 5 } });
+    _ = try t.settle(ctx, &view);
+    // Preedit renders underlined without mutating the committed buffer.
+    try std.testing.expectEqualStrings("hi ", view.buffer.text());
+    try expect(line_has(&t, "\"nihon\"", "underline"));
+
+    // End preedit and commit final text.
+    try t.push(.{ .compose = .{ .text = .empty, .cursor = 0 } });
+    try t.write_text("日本");
+    _ = try t.settle(ctx, &view);
+    try std.testing.expectEqualStrings("hi 日本", view.buffer.text());
+}
+
+test "kit: TextField undo restores the text before a paste" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: TextFieldView = .{};
+    view.setup("alpha");
+    try view.undo.reserve(gpa);
+    defer view.undo.deinit(gpa);
+    _ = try t.settle(ctx, &view);
+
+    try t.click_tag(ctx, "tf");
+    try t.press_key(.end, .{});
+    try t.paste(" beta");
+    _ = try t.settle(ctx, &view);
+    try std.testing.expectEqualStrings("alpha beta", view.buffer.text());
+
+    try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = .{ .ctrl = true } } });
+    _ = try t.settle(ctx, &view);
+    try std.testing.expectEqualStrings("alpha", view.buffer.text());
+}
+
+test "kit: TextField max length stops input" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: TextFieldView = .{};
+    view.setup("abc");
+    view.max_len = 5;
+    defer view.undo.deinit(gpa);
+    _ = try t.settle(ctx, &view);
+
+    try t.click_tag(ctx, "tf");
+    try t.press_key(.end, .{});
+    try t.write_text("defgh");
+    _ = try t.settle(ctx, &view);
+    try std.testing.expectEqualStrings("abcde", view.buffer.text());
+
+    // Paste also stops at max_length.
+    try t.paste("XYZ");
+    _ = try t.settle(ctx, &view);
+    try std.testing.expectEqualStrings("abcde", view.buffer.text());
+}
+
+test "kit: TextField mouse drag selection, clipboard copy/cut/paste, and redo" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: TextFieldView = .{};
+    view.setup("abcdef");
+    try view.undo.reserve(gpa);
+    defer view.undo.deinit(gpa);
+    _ = try t.settle(ctx, &view);
+
+    const box = try box_of(ctx, "tf");
+    // Drag across bytes 1..4 ("bcd"): inset_x is 6 px, 8 px per glyph.
+    const y = box.y + box.height / 2;
+    try t.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = .{ .x = box.x + 6 + 8, .y = y },
+    } });
+    try t.push(.{ .motion = .{
+        .position = .{ .x = box.x + 6 + 32, .y = y },
+        .button = .left,
+    } });
+    try t.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = box.x + 6 + 32, .y = y },
+    } });
+    _ = try t.settle(ctx, &view);
+    try expect_equal(@as(u32, 1), view.last.anchor);
+    try expect_equal(@as(u32, 4), view.last.caret);
+
+    // Copy and cut to clipboard, then undo and redo.
+    try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'c', .mods = .{ .ctrl = true } } });
+    _ = try t.settle(ctx, &view);
+    try std.testing.expectEqualStrings("bcd", t.clipboard_text());
+
+    try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'x', .mods = .{ .ctrl = true } } });
+    _ = try t.settle(ctx, &view);
+    try std.testing.expectEqualStrings("aef", view.buffer.text());
+
+    try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = .{ .ctrl = true } } });
+    _ = try t.settle(ctx, &view);
+    try std.testing.expectEqualStrings("abcdef", view.buffer.text());
+
+    try t.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'z',
+        .mods = .{ .ctrl = true, .shift = true },
+    } });
+    _ = try t.settle(ctx, &view);
+    try std.testing.expectEqualStrings("aef", view.buffer.text());
+}
+
+test "kit: TextField placeholder, disabled, invalid border, and Tab-only focus ring" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: TextFieldView = .{};
+    view.setup("");
+    defer view.undo.deinit(gpa);
+    _ = try t.settle(ctx, &view);
+    try expect(line_has(&t, "\"Type here\"", "color=faint_text"));
+    try expect(!line_has(&t, "border ", "color=focus"));
+
+    // Mouse click focuses the field for typing without drawing the Tab-only focus ring.
+    try t.click_tag(ctx, "tf");
+    _ = try t.settle(ctx, &view);
+    try expect(view.last.focused);
+    try expect(!line_has(&t, "border ", "color=focus"));
+    try expect(line_has(&t, "caret ", "shape=bar"));
+
+    // Tab focus shows the 2 px focus ring.
+    ctx.focus = .none;
+    try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, &view);
+    try expect(view.last.focused);
+    try expect(line_has(&t, "border ", "color=focus kind=focus"));
+
+    // Invalid border takes precedence with danger color.
+    view.invalid = true;
+    _ = try t.settle(ctx, &view);
+    try expect(line_has(&t, "border ", "color=danger"));
+
+    // Disabled blocks input and clears caret.
+    view.invalid = false;
+    view.disabled = true;
+    _ = try t.settle(ctx, &view);
+    try t.write_text("nope");
+    _ = try t.settle(ctx, &view);
+    try std.testing.expectEqualStrings("", view.buffer.text());
+    try expect(!line_has(&t, "caret ", "shape=bar"));
+}
+
+test "kit: TextField two stacked fields show one caret and Tab ring does not move text" {
+    const TwoFields = struct {
+        a_bytes: [32]u8 = undefined,
+        b_bytes: [32]u8 = undefined,
+        a: TextField.TextBuffer = undefined,
+        b: TextField.TextBuffer = undefined,
+
+        pub fn run(s: *@This(), ctx: *Context) Error!void {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            var col = try tree.begin(ctx, div().flex_col().w(.grow).gap(.sm).p(.sm));
+            defer col.end(ctx);
+            _ = try TextField.new(.{ .number = 1 }).value(&s.a).tag("first").show(ctx, @src());
+            _ = try TextField.new(.{ .number = 2 }).value(&s.b).tag("second").show(ctx, @src());
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var screen: TwoFields = .{};
+    screen.a = .init(&screen.a_bytes);
+    screen.b = .init(&screen.b_bytes);
+    try screen.a.set("one");
+    try screen.b.set("two");
+    _ = try t.settle(ctx, &screen);
+
+    const a_rest = try text_box(&t, "\"one\"");
+    const b_rest = try text_box(&t, "\"two\"");
+
+    // Tab to first field: one caret, text stays at exact same origin.
+    try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(ctx.find_tag("first").?, ctx.focus);
+    try expect_equal(a_rest, try text_box(&t, "\"one\""));
+    try expect_equal(b_rest, try text_box(&t, "\"two\""));
+    try expect_equal(@as(usize, 1), std.mem.count(u8, t.recorded(), "\ncaret "));
+
+    // Tab to second field: caret moves to second, still one caret, text unmoved.
+    try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(ctx.find_tag("second").?, ctx.focus);
+    try expect_equal(a_rest, try text_box(&t, "\"one\""));
+    try expect_equal(b_rest, try text_box(&t, "\"two\""));
+    try expect_equal(@as(usize, 1), std.mem.count(u8, t.recorded(), "\ncaret "));
+}
+
+test "kit: Editor multiline caret, selection, scroll, undo, max length, and Tab ring" {
+    const EditorView = struct {
+        storage: [256]u8 = undefined,
+        buffer: Editor.TextBuffer = undefined,
+        undo: Editor.Undo = .{},
+        max_len: ?u32 = null,
+        last: Editor.Result = .{},
+
+        pub fn run(v: *@This(), ctx: *Context) Error!void {
+            v.last = try Editor.new(.none)
+                .value(&v.buffer)
+                .tag("ed")
+                .lines(2)
+                .undo(&v.undo)
+                .max_length(v.max_len)
+                .show(ctx, @src());
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: EditorView = .{};
+    view.buffer = .init(&view.storage);
+    try view.buffer.set("line1\nline2\nline3");
+    try view.undo.reserve(gpa);
+    defer view.undo.deinit(gpa);
+    _ = try t.settle(ctx, &view);
+
+    // Click focuses without ring; Tab adds ring.
+    try t.click_tag(ctx, "ed");
+    _ = try t.settle(ctx, &view);
+    try expect(view.last.focused);
+    try expect(!line_has(&t, "border ", "color=focus"));
+
+    // Caret at end scrolls viewport so "line3" is visible and "line1" scrolled off.
+    try expect(line_has(&t, "\"line3\"", "color=text"));
+    try expect(!line_has(&t, "\"line1\"", "color=text"));
+
+    // Move up twice brings "line1" back into view, then Enter inserts a newline.
+    try t.press_key(.up, .{});
+    try t.press_key(.up, .{});
+    _ = try t.settle(ctx, &view);
+    try expect(line_has(&t, "\"line1\"", "color=text"));
+
+    try t.press_key(.end, .{});
+    try t.press_key(.enter, .{});
+    try t.write_text("mid");
+    _ = try t.settle(ctx, &view);
+    try std.testing.expectEqualStrings("line1\nmid\nline2\nline3", view.buffer.text());
+
+    // Undo restores before typed insertion, max_length stops further input.
+    try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = .{ .ctrl = true } } });
+    _ = try t.settle(ctx, &view);
+    try std.testing.expectEqualStrings("line1\nline2\nline3", view.buffer.text());
+
+    view.max_len = 18;
+    try t.write_text("XY");
+    _ = try t.settle(ctx, &view);
+    try std.testing.expectEqualStrings("line1X\nline2\nline3", view.buffer.text());
+
+    // Tab focus ring.
+    ctx.focus = .none;
+    try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, &view);
+    try expect(line_has(&t, "border ", "color=focus kind=focus"));
+}
+
+test "kit: Editor element() tree fires on_change and on_submit with zero leaks" {
+    const View = struct {
+        storage: [64]u8 = undefined,
+        buf: Editor.TextBuffer = undefined,
+        changes: u32 = 0,
+        submits: u32 = 0,
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(v: *@This(), _: *Window, cx: *Cx) Element {
+            return div().flex_col().w_full().p(.xs).child(
+                Editor.new(.none).value(&v.buf).lines(2).enter(.submit)
+                    .placeholder("Write here").element().id("notes")
+                    .tag("ed_el")
+                    .on_change(cx.listener(@This().on_change))
+                    .on_submit(cx.listener(@This().on_submit)),
+            );
+        }
+
+        fn on_change(v: *@This(), cx: *Cx) void {
+            if (cx.event() == .changed) v.changes += 1;
+            cx.notify();
+        }
+
+        fn on_submit(v: *@This(), cx: *Cx) void {
+            if (cx.event() == .submitted) v.submits += 1;
+            cx.notify();
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: View = .{};
+    view.buf = .init(&view.storage);
+    const root: elements.Root(View) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    try expect(line_has(&t, "\"Write here\"", "color=faint_text"));
+
+    try t.click_tag(ctx, "ed_el");
+    try t.write_text("hi");
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, root);
+    try std.testing.expectEqualStrings("hi", view.buf.text());
+    try expect(view.changes >= 1);
+    try expect_equal(@as(u32, 1), view.submits);
 }

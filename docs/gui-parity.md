@@ -338,7 +338,7 @@ with tokens up and down and cost, a quota, a diff file list and a toast.
 | 5a | Settings modal (revised user decision): nav with search, row kinds (switch, choice, number, text, ↺), Close, Esc, ⌘, | F100, `08` | new ui/app/settings_view.zig, `ui/app/schema.zig` | none | test modal insets, nav and rows; golden beside `08` | M |
 | 5b | Settings pages from the schema: General, Context, Security, Models, Chat, Status bar, Keyboard | F101 F103 F104 F105 F107 | ui/app/settings_view.zig | G24 for prices (late) | test "settings pages list their keys" | M |
 | 5c | Appearance: theme picker with preview, font sizes, spacing, reduce motion | F102 F120 | `ui/ymui/themes.zig`, `ui/gui/settings.zig` | none | test "appearance writes the display settings" | M |
-| 6a | Typing: per-session drafts, history, field menu, big paste token, IME, undo | F47 F52 F53 (paste) | `ui/app/composer.zig`, `ui/ymui/text_input.zig` | none | test "composer: drafts, field menu, paste token" | M |
+| 6a | Typing: per-session drafts, history, field menu, big paste token, IME, undo | F47 F52 F53 (paste) | `ui/app/composer.zig`, `ui/ymui/kit/text_field.zig` | none | test "composer: drafts, field menu, paste token" | M |
 | 6b | Focus and selection: Tab order through the new panes, focus ring, timeline drag selection, double and triple click, ⌘C, Cite | F118 F119 | `ui/app/app.zig`, `ui/ymui/focus.zig` | none | test "timeline selection and copy" | M |
 
 ### Then, by dependency

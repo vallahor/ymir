@@ -99,8 +99,8 @@ fn draw_field(setting: *Setting, ctx: *ymui.Context) ymui.context.Error!void {
         .items_center().child(elements.text("Default").whitespace_nowrap()));
     defer row.end(ctx);
     var next = setting.bytes;
-    var buffer: ymui.text_input.TextBuffer = .{ .bytes = &next, .len = setting.len };
-    const edited = try ymui.Input.new(.none).value(&buffer)
+    var buffer: ymui.TextField.TextBuffer = .{ .bytes = &next, .len = setting.len };
+    const edited = try ymui.TextField.new(.none).value(&buffer)
         .tag("settings_status_format")
         .label("Default status format")
         .show(ctx, @src());

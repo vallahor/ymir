@@ -15,7 +15,7 @@ const wire = ymir_client.wire;
 
 const Allocator = std.mem.Allocator;
 const Context = ymui.Context;
-const TextBuffer = ymui.text_input.TextBuffer;
+const TextBuffer = ymui.Editor.TextBuffer;
 const elements = ymui.elements;
 const div = elements.div;
 const RemoteError = ymir_client.client.RemoteError;
@@ -277,7 +277,7 @@ pub const Composer = struct {
     drafts: std.ArrayList(Draft) = .empty,
     draft_bytes: std.ArrayList(u8) = .empty,
     /// The undo steps of the text in the box; a text set from outside clears them.
-    undo: ymui.text_input.Undo = .{},
+    undo: ymui.Editor.Undo = .{},
     notice_bytes: [NOTICE_BYTES_MAX]u8 = undefined,
     notice_len: u32 = 0,
     notice_level: NoticeLevel = .info,
@@ -1493,7 +1493,7 @@ pub const Composer = struct {
         const minimum = 3 * metrics.line;
         const cap = @max(minimum, pane_height * 0.30);
         const lines_max: u16 = @intFromFloat(@min(@ceil(cap / pitch), std.math.maxInt(u16)));
-        const lines = ymui.text_input.desired_line_count(
+        const lines = ymui.Editor.desired_line_count(
             ctx,
             composer.text(),
             .ui,
@@ -1763,16 +1763,15 @@ pub const Composer = struct {
             .width = wrap_width(frame_metrics, options.width),
         };
         var chip_hook_ctx: ChipHookCtx = .{ .composer = composer, .gpa = gpa };
-        const input = try composer.field_menu.draw(
+        const input = try composer.field_menu.draw_editor(
             ctx,
             @src(),
-            ymui.Input.new(.none).value(&buffer)
+            ymui.Editor.new(.none).value(&buffer)
                 .tag("prompt")
                 .embedded(true)
                 .embedded_padding(if (pixels) .toolbar_pad else .none)
                 .type_style(if (pixels) .editor else .normal)
                 .height(if (pixels) .grow else null)
-                .multiline(true)
                 .wrap_width(if (pixels) wrap_width(frame_metrics, options.width) else null)
                 .enter(.submit)
                 .history_keys(true)

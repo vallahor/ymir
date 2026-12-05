@@ -1,12 +1,12 @@
 //! A text entry with removable chips. The caller owns the tags and the draft.
 const std = @import("std");
-const Input = @import("input.zig");
+
 const Tag = @import("kit/tag.zig");
 const badges = @import("badge.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const ids = @import("id.zig");
-const text_input = @import("text_input.zig");
+const TextField = @import("kit/text_field.zig");
 
 pub const Tags = @import("Tags.zig");
 const Context = context.Context;
@@ -39,7 +39,7 @@ pub fn tags_input(
     ctx: *Context,
     src: SourceLocation,
     tags: *Tags,
-    draft: *text_input.TextBuffer,
+    draft: *TextField.TextBuffer,
     options: Options,
 ) Error!Result {
     std.debug.assert(options.count_max <= Tags.COUNT_MAX);
@@ -84,7 +84,7 @@ pub fn tags_input(
             ctx.focus = input_id;
         }
     }
-    const entry = try Input.new(.none).value(draft)
+    const entry = try TextField.new(.none).value(draft)
         .tag(options.input_tag)
         .placeholder(options.placeholder)
         .placeholder_focused(true)
