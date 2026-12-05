@@ -127,8 +127,6 @@ pub const Toast = struct {
     index: u32 = 0,
     /// The frame clock's time at which it goes.
     until_ms: u64,
-    /// Copy was clicked: the button says "Copied".
-    copied: bool = false,
 
     pub fn text(toast: *const Toast) []const u8 {
         return toast.text_bytes[0..toast.text_len];
@@ -611,11 +609,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
             .none => {},
             .close => removed = at,
             .button => switch (toast.kind) {
-                .failure, .success => {
-                    try ctx.copy(toast.text());
-                    toast.copied = true;
-                    ctx.refresh(@src());
-                },
+                .failure, .success => unreachable, // Clipboard handles copy actions.
                 .disk => {
                     action = .open_storage;
                     removed = at;
@@ -656,25 +650,35 @@ const Card = struct {
             .success => .success,
             .info, .disk, .undo => .border_focus,
         };
-        const button_text: ?[]const u8 = switch (toast.kind) {
-            .failure => if (toast.copied) "Copied" else "Copy",
-            .success => if (toast.copied) "Copied" else "Copy path",
-            .disk => "See what takes it",
-            .undo => "Undo (⌘Z)",
-            .info => null,
-        };
         const box = ToastCard.new(ctx, border).key(card.at);
         if (ctx.metrics.unit == .pixel and toast.kind == .failure) {
             var height = ToastCard.height(ctx);
-            const column = error_card(ctx, card, &height, button_text.?).column();
+            const column = error_card(ctx, card, &height, "Copy").column();
             _ = box.child(column).h(.{ .fixed = height });
         } else _ = box.child(ToastCard.message(toast.text()));
         if (toast.kind == .failure or toast.kind == .info) {
             _ = box.tooltip_with(toast.text(), .{ .side = .above });
         }
-        if (button_text) |label| {
-            const listener = cx.listener_with(press, @backingInt(Press.button));
-            _ = box.child(ToastCard.action(ctx, "toast_button", label).on_click(listener));
+        switch (toast.kind) {
+            .failure => _ = box.child(
+                ymui.Clipboard.action(toast.text(), "Copy").tag("toast_button"),
+            ),
+            .success => _ = box.child(
+                ymui.Clipboard.action(toast.text(), "Copy path").tag("toast_button"),
+            ),
+            .disk => {
+                const listener = cx.listener_with(press, @backingInt(Press.button));
+                _ = box.child(
+                    ToastCard.action(ctx, "toast_button", "See what takes it").on_click(listener),
+                );
+            },
+            .undo => {
+                const listener = cx.listener_with(press, @backingInt(Press.button));
+                _ = box.child(
+                    ToastCard.action(ctx, "toast_button", "Undo (⌘Z)").on_click(listener),
+                );
+            },
+            .info => {},
         }
         const close = ToastCard.close(ctx, "toast_x").tooltip_with("Dismiss", .{ .side = .above });
         return box.child(close.on_click(cx.listener_with(press, @backingInt(Press.close))));
@@ -713,14 +717,11 @@ fn draw_recent_error_row(ctx: *Context, index: u32, err_text: []const u8) Error!
         .gap(.md).items_center().bg(.surface).border(.thin).border_color(.border).rounded(.round)
         .child(div().w(.grow).overflow_x_hidden().child(text)));
     defer row.end(ctx);
-    if (try ymui.Button.draw(ctx, @src(), "Copy", .{
+    _ = try ymui.Clipboard.draw(ctx, @src(), err_text, .{
         .key = .{ .number = index },
         .tag = "copy_err",
-        .variant = .subtle,
-        .size = .compact,
-    })) {
-        try ctx.copy(err_text);
-    }
+        .show_label = true,
+    });
 }
 
 // reference: src/gui/app_toasts.odin:216
@@ -744,9 +745,14 @@ test "toasts: a success action copies the full path" {
     _ = try testing.settle(ctx, &screen);
     try std.testing.expect(std.mem.find(u8, testing.recorded(), "Copy path") != null);
     try testing.click_tag(ctx, "toast_button");
+    const clicked_at = testing.clock_ms;
     const frame = try ymui.renderer.run_frame(ctx, &testing, &screen);
     try std.testing.expectEqualStrings(path, frame.bytes(frame.extras.clipboard.?));
-    try std.testing.expect(screen.toasts.items()[0].copied);
+    _ = try testing.settle(ctx, &screen);
+    try std.testing.expect(std.mem.find(u8, testing.recorded(), "\"Copied\"") != null);
+    testing.clock_ms = clicked_at + ymui.Clipboard.FEEDBACK_MS;
+    _ = try testing.settle(ctx, &screen);
+    try std.testing.expect(std.mem.find(u8, testing.recorded(), "\"Copy path\"") != null);
 }
 
 // no reference test: git grep -n retry_exhausted a0301b53d -- src/gui (none). The failed answer

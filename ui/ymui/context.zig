@@ -1090,6 +1090,11 @@ pub const Context = struct {
         return ctx.store.get(T, .{ .id = id, .slot = slot }, initial);
     }
 
+    /// Reads an existing retained value of `T` without allocating a slot.
+    pub fn peek_state(ctx: *const Context, comptime T: type, id: Id, slot: u32) ?*const T {
+        return ctx.store.peek(T, .{ .id = id, .slot = slot });
+    }
+
     fn span_of(ctx: *const Context, slice: clay.StringSlice) Span {
         if (slice.length == 0) return .empty;
         const base = @intFromPtr(ctx.text.items.ptr);

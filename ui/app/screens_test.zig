@@ -2419,6 +2419,7 @@ test "app Diff toolbar: a stale Git view says Changed until Refresh" {
         defer ctx.destroy(gpa);
         var t: Testing = .init(gpa, metrics);
         defer t.deinit();
+        app.diff_pending = false;
         app.diff.pick = .all;
         app.diff.stale = true;
         _ = try t.settle(ctx, &app);
@@ -3612,7 +3613,7 @@ test "app toasts: Copy, then Copied; the ✕ closes; the time runs out" {
     try t.click_tag(ctx, "toast_button");
     _ = try t.settle(ctx, &app);
     try testing.expectEqualStrings("model not found: foo", t.clipboard_text());
-    try testing.expect(app.toasts.items()[0].copied);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Copied\"") != null);
     try t.click_tag(ctx, "toast_x");
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(0, app.toasts.count);
@@ -3625,4 +3626,77 @@ test "app toasts: Copy, then Copied; the ✕ closes; the time runs out" {
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(0, app.toasts.count);
     try testing.expect(ctx.find_tag("toast") == null);
+}
+
+test "K4 clipboard: toast and code block share the clipboard tag and feedback time" {
+    const FenceScreen = struct {
+        timeline: ymir_client.timeline.Timeline,
+        view: timeline_view.View = .{},
+
+        pub fn run(screen: *@This(), ctx: *Context) app_file.Error!void {
+            try timeline_view.draw(&screen.view, gpa, &screen.timeline, ctx, .{
+                .lines = 20,
+                .focused = true,
+                .open = true,
+                .width = ctx.metrics.size.width,
+            });
+        }
+    };
+
+    // 1. Toast Copy action.
+    var app: App = undefined;
+    try diff_app(&app);
+    defer app.deinit();
+    const toast_ctx = try Context.create(gpa, .{});
+    defer toast_ctx.destroy(gpa);
+    var toast_t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer toast_t.deinit();
+    app.toasts.push_error("model not found: foo", toast_t.clock_ms);
+    _ = try toast_t.settle(toast_ctx, &app);
+    try testing.expect(toast_ctx.find_tag("clipboard") != null);
+    try toast_t.click_tag(toast_ctx, "toast_button");
+    const toast_clicked_at = toast_t.clock_ms;
+    _ = try toast_t.settle(toast_ctx, &app);
+    try testing.expectEqualStrings("model not found: foo", toast_t.clipboard_text());
+    try testing.expect(std.mem.find(u8, toast_t.recorded(), "\"Copied\"") != null);
+    const toast_deadline = toast_ctx.wake_at_ms orelse return error.MissingToastCopyDeadline;
+    const toast_feedback_ms = toast_deadline - toast_clicked_at;
+    toast_t.clock_ms = toast_deadline;
+    _ = try toast_t.settle(toast_ctx, &app);
+    try testing.expect(std.mem.find(u8, toast_t.recorded(), "\"Copied\"") == null);
+    try testing.expect(std.mem.find(u8, toast_t.recorded(), "\"Copy\"") != null);
+
+    // 2. Code block fence Copy action.
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var fence_screen: FenceScreen = .{ .timeline = .init(gpa) };
+    defer fence_screen.timeline.deinit();
+    defer fence_screen.view.deinit(gpa);
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(),
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+        \\{"id":"a","kind":"agent_message","status":"completed",
+        \\"data":{"text":"```zig\nconst x = 1;\n```\nafter"}}]}
+    , .{ .ignore_unknown_fields = true });
+    try fence_screen.timeline.load(arena.allocator(), snapshot);
+    const fence_ctx = try Context.create(gpa, .{});
+    defer fence_ctx.destroy(gpa);
+    var fence_t: Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 500 }, 1));
+    defer fence_t.deinit();
+    _ = try fence_t.settle(fence_ctx, &fence_screen);
+    try fence_t.move_to(fence_ctx, "markdown_fence");
+    _ = try fence_t.settle(fence_ctx, &fence_screen);
+    try testing.expect(fence_ctx.find_tag("clipboard") != null);
+    try fence_t.click_tag(fence_ctx, "copy_fence");
+    const fence_clicked_at = fence_t.clock_ms;
+    _ = try fence_t.settle(fence_ctx, &fence_screen);
+    try testing.expectEqualStrings("const x = 1;", fence_t.clipboard_text());
+    try testing.expect(std.mem.find(u8, fence_t.recorded(), "\"Copied\"") != null);
+    const fence_deadline = fence_ctx.wake_at_ms orelse return error.MissingFenceCopyDeadline;
+    const fence_feedback_ms = fence_deadline - fence_clicked_at;
+    fence_t.clock_ms = fence_deadline;
+    _ = try fence_t.settle(fence_ctx, &fence_screen);
+    try testing.expect(std.mem.find(u8, fence_t.recorded(), "\"Copied\"") == null);
+
+    // Both use the same feedback duration.
+    try testing.expectEqual(fence_feedback_ms, toast_feedback_ms);
 }
