@@ -83,7 +83,7 @@ pub const InkBand = struct { top: f32, bottom: f32 };
 /// context holds it from `begin` to `end` only.
 pub const MeasureText = struct {
     function: *const fn (renderer: *anyopaque, role: TextRole, text: []const u8) Size,
-    cap_function: ?*const fn (*anyopaque, TextRole, Rect) ?InkBand = null,
+    cap_function: ?*const fn (*anyopaque, metrics_file.LabelType, Rect) ?InkBand = null,
     label_function: ?*const fn (*anyopaque, metrics_file.LabelType, []const u8) Size = null,
     renderer: *anyopaque,
     /// Changes when the measure of a text changes (a new density, ui scale or font): a cache
@@ -100,9 +100,9 @@ pub const MeasureText = struct {
     pub fn of(renderer: anytype) MeasureText {
         const R = @TypeOf(renderer.*);
         const Adapter = struct {
-            fn cap(raw: *anyopaque, role: TextRole, slot: Rect) ?InkBand {
+            fn cap(raw: *anyopaque, kind: metrics_file.LabelType, slot: Rect) ?InkBand {
                 const typed: *R = @ptrCast(@alignCast(raw));
-                return typed.cap_ink(role, slot);
+                return typed.cap_ink(kind, slot);
             }
             fn label(
                 opaque_renderer: *anyopaque,
@@ -699,10 +699,15 @@ pub const Context = struct {
     /// A line box includes leading. Use its cap band to align gaps between visible text;
     /// a size-only renderer has no band and the caller can use the slot as a fallback.
     pub fn cap_ink(ctx: *const Context, role: TextRole, slot: Rect) ?InkBand {
+        return ctx.label_cap_ink(.{ .role = role }, slot);
+    }
+
+    /// `cap_ink` of a label type: a type style with its own em has its own capital band.
+    pub fn label_cap_ink(ctx: *const Context, kind: metrics_file.LabelType, slot: Rect) ?InkBand {
         assert(ctx.in_frame);
         const m = ctx.measure.?;
         const cap = m.cap_function orelse return null;
-        return cap(m.renderer, role, slot);
+        return cap(m.renderer, kind, slot);
     }
 
     /// The same type and advances as the corresponding label command.
