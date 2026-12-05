@@ -250,6 +250,22 @@ pub fn free(servers: *Servers, id: ServerId) void {
     servers.unlock();
 }
 
+/// Waits until no server holds a slot or `timeout` elapses.
+pub fn wait_empty(servers: *Servers, timeout: Io.Timeout) bool {
+    servers.lock();
+    defer servers.unlock();
+    const waits_max = 64;
+    for (0..waits_max) |_| {
+        var n: u32 = 0;
+        for (servers.slots) |slot| if (slot.phase != .free) {
+            n += 1;
+        };
+        if (n == 0) return true;
+        servers.ended.waitTimeout(servers.io, &servers.mutex, timeout) catch return false;
+    }
+    return false;
+}
+
 /// The servers that hold a slot, for tests and the status.
 pub fn count(servers: *Servers) u32 {
     servers.lock();
@@ -331,6 +347,7 @@ fn service(servers: *Servers) void {
             servers.release(index);
             servers.lock();
             servers.slots[index] = .{};
+            servers.ended.broadcast(servers.io);
             servers.unlock();
         }
         if (starts[index]) servers.start_server(index);

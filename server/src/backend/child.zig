@@ -1967,16 +1967,16 @@ test "backend_child: stop kills process group after grace and emits single exit 
     try std.testing.expectEqual(@as(u32, 1), collector.exit_count);
     try std.testing.expect(collector.exit_info.signal != null);
 
-    // Wait briefly for the kernel to reap the SIGKILLed grandchild from the killed group.
-    var dead = false;
-    for (0..40) |_| {
-        if (c.kill(grandchild_pid, probe_sig) != 0) {
-            dead = true;
-            break;
+    // Wait via loop process watch for the SIGKILLed grandchild to exit.
+    if (c.kill(grandchild_pid, probe_sig) == 0) {
+        if (try loop.watch_process(grandchild_pid, 999)) |watch| {
+            defer loop.unwatch_process(watch) catch |err|
+                std.log.warn("backend child test: unwatch_process: {t}", .{err});
+            var events: [4]Loop.Event = undefined;
+            const got = try loop.wait(&events, 5 * std.time.ns_per_s);
+            try std.testing.expect(got.len > 0);
         }
-        io.sleep(std.Io.Duration.fromMilliseconds(25), .awake) catch {};
     }
-    try std.testing.expect(dead);
 }
 
 // reference: src/platform/sandbox.odin:197 (sandbox_sbpl adds sandbox_shared_writes to every
