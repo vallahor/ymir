@@ -1199,3 +1199,90 @@ test "worker diff: a real host: the sidebar count of a vcs/diff read equals the 
     try testing.expectEqual(totals.add, @as(u64, @intCast(counts.added)));
     try testing.expectEqual(totals.del, @as(u64, @intCast(counts.deleted)));
 }
+
+test "app: a real host: running codemode carries lua_display before item.completed" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{
+        "--tool-name", "codemode",
+        "--tool-args", "{\"code\":\"local a=1;local b=2;text(a+b)\"}",
+        "--text",      "Done.",
+    });
+
+    var client: Client = try .init(gpa, io, .{ .name = "ldl-host", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(fixture.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const project: link.Project = .{ .id = hello.host.?.projects[0].id };
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try link.load_sessions(&app, &client, arena, project);
+    const created = try client.call(arena, .@"session/create", .{ .project = project.id });
+    try link.open(&app, &client, arena, created.session.id);
+    _ = try client.call(arena, .@"turn/start", .{
+        .session = created.session.id,
+        .input = .{ .text = "run script" },
+    });
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 900 }, 1));
+    defer t.deinit();
+
+    var saw_running_display = false;
+    var saw_completed = false;
+    for (0..MESSAGES_MAX) |_| {
+        const message = try client.next_message(arena);
+        try testing.expect(try link.apply(&app, arena, message) != .resync);
+        switch (message) {
+            .event => |ev| {
+                if (ev.type == .@"item.started") {
+                    if (ev.item) |id| if (app.timeline.find(id)) |idx| {
+                        const r = app.timeline.row(idx);
+                        if (r.kind == .tool_call) {
+                            try testing.expectEqual(.running, r.state);
+                            try testing.expect(r.lua_display.len > 0);
+                            app.view.set_open(idx, true);
+                            app.view.groups_open.set(idx);
+                            _ = try t.settle(ctx, &app);
+                            const shown = app.view.lua_displays.get(idx) orelse
+                                return error.TestExpectedLuaDisplay;
+                            try testing.expectEqualStrings(
+                                "local a = 1\nlocal b = 2\ntext(a + b)",
+                                shown.text,
+                            );
+                            var display_lines: u32 = 0;
+                            for (app.view.row_lines(idx)) |line| {
+                                if (line.kind == .code and line.input and line.display) {
+                                    display_lines += 1;
+                                }
+                            }
+                            try testing.expectEqual(@as(u32, 3), display_lines);
+                            const frame = t.recorded();
+                            try testing.expect(std.mem.find(u8, frame, "\"local\"") != null);
+                            try testing.expect(std.mem.find(u8, frame, "\"text\"") != null);
+                            saw_running_display = true;
+                        }
+                    };
+                } else if (ev.type == .@"item.completed") {
+                    if (ev.item) |id| if (app.timeline.find(id)) |idx| {
+                        if (app.timeline.row(idx).kind == .tool_call) saw_completed = true;
+                    };
+                } else if (ev.type == .@"turn.completed") {
+                    break;
+                }
+            },
+            .request, .unknown => {},
+        }
+    }
+    try testing.expect(saw_running_display);
+    try testing.expect(saw_completed);
+}
