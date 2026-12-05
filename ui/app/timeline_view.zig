@@ -604,6 +604,7 @@ pub const View = struct {
     /// The rows of the last frame: a new user message follows the end.
     rows_seen: u32 = 0,
     last_list: ymui.Id = .none,
+    last_outer: ymui.Id = .none,
     last_first: u32 = 0,
     drawn_origin: f32 = 0,
     // Sum of measured band heights before pixel_first. A wheel visits only crossed bands.
@@ -785,12 +786,26 @@ pub const View = struct {
             const first, const last = ends;
             const first_row = @backingInt(first.row);
             const last_row = @backingInt(last.row);
-            if (source == first.source and row.index >= first_row and row.index <= last_row) {
-                const lo = if (row.index == first_row) first.byte else 0;
-                const hi: u32 = if (row.index == last_row) last.byte else @intCast(body.len);
-                if (lo < hi and hi <= body.len) {
-                    marks.body = body;
-                    marks.selected = .{ .start = lo, .end = hi };
+            if (row.index >= first_row and row.index <= last_row) {
+                const want_src: ?Selection.Source = if (row.index == first_row)
+                    first.source
+                else if (row.index == last_row)
+                    last.source
+                else if (row.index < view.folds.items.len and view.folds.items[row.index].hidden)
+                    null
+                else switch (row.kind) {
+                    .user_message, .agent_message => .body,
+                    .reasoning => if (view.open.isSet(row.index)) .body else null,
+                    .tool_call, .command => if (view.open.isSet(row.index)) .output else null,
+                    else => null,
+                };
+                if (want_src != null and source == want_src.?) {
+                    const lo = if (row.index == first_row) first.byte else 0;
+                    const hi: u32 = if (row.index == last_row) last.byte else @intCast(body.len);
+                    if (lo < hi and hi <= body.len) {
+                        marks.body = body;
+                        marks.selected = .{ .start = lo, .end = hi };
+                    }
                 }
             }
         }
@@ -1247,6 +1262,7 @@ pub const View = struct {
     /// Drops the cached lines: each row lays out again.
     fn forget(view: *View) void {
         view.last_list = .none;
+        view.last_outer = .none;
         view.pixel_first = 0;
         view.pixel_offset = 0;
         view.rich_count = 0;
@@ -5111,7 +5127,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     if (shifted_rows) |content| content.end(ctx);
     if (window.end < count) {
-        if (try scroll_to_end(ctx, options.queued)) {
+        if (try scroll_to_end(view, ctx, options.queued)) {
             view.cursor = null;
             view.follow_requested = true;
             ctx.refresh(@src());
@@ -5173,6 +5189,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     view.at_top = at_top;
     view.last_list = window.id;
+    view.last_outer = outer;
     if (view.has_stale_width() and !width_changed) {
         ctx.refresh(@src());
     }
@@ -5183,7 +5200,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     if (ctx.target_of(window.id)) |target| {
         list_press(view, ctx, timeline, target, window.first, .rows);
-        if (!cells and view.selection.anchor != null and view.selection.end != null) {
+        if (!cells and view.selected != null) {
             for (ctx.frame_events()) |*event| {
                 if (event.handled) continue;
                 const mouse = switch (event.data) {
@@ -5455,7 +5472,7 @@ fn chevron_press(view: *View, ctx: *Context, chevron: ymui.Id, row: u32) void {
 
 /// The pill over the bottom of the list while the view is not at its end: an arrow down and
 /// "Scroll to end", with " · N queued" while prompts wait. True on a click.
-fn scroll_to_end(ctx: *Context, queued: u32) Error!bool {
+fn scroll_to_end(view: *View, ctx: *Context, queued: u32) Error!bool {
     var buffer: [64]u8 = undefined;
     const text = if (queued > 0)
         std.mem.print(&buffer, "Scroll to end · {d} queued", .{queued}) catch unreachable
@@ -5468,6 +5485,7 @@ fn scroll_to_end(ctx: *Context, queued: u32) Error!bool {
         .card(.{ .padding = .none, .padding_bottom = if (pixels) .md else .none })
         .begin(ctx, @src());
     const id = try ctx.make_id(@src(), .none);
+    view.selection.add_skip(id);
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
     {
         var tree = elements.open(ctx);
@@ -5594,6 +5612,7 @@ fn draw_fence(
         const height = band(view, ctx, i).body;
         const lane = try ctx.make_id(@src(), .{ .number = i });
         if (header) {
+            view.selection.add_skip(lane);
             const body = if (initial.input)
                 (if (initial.executed) row.executed else input_of(row))
             else
@@ -6055,16 +6074,8 @@ fn draw_fence_code(
         if (span) |s| stop = @min(stop, (if (inside) s.start + s.len else s.start) - offset);
         const start = at;
         if (bytes[at] == '\t' or bytes[at] == ' ') {
-            var columns: u32 = 0;
-            while (at < stop) : (at += 1) switch (bytes[at]) {
-                '\t' => columns += rich.TAB_COLUMNS,
-                ' ' => columns += 1,
-                else => break,
-            };
-            const blank = @as(f32, @floatFromInt(columns)) * ctx.text_advance(.mono, " ");
-            var tree = elements.open(ctx);
-            defer tree.close();
-            try tree.lower(ctx, div().key(start).w(.{ .fixed = blank }));
+            while (at < stop and (bytes[at] == '\t' or bytes[at] == ' ')) : (at += 1) {}
+            try draw_fence_blank(marks, ctx, bytes[start..at], start);
         } else {
             const tail = bytes[at..stop];
             at += @intCast(std.mem.findScalar(u8, tail, '\t') orelse tail.len);
@@ -6076,6 +6087,50 @@ fn draw_fence_code(
                 .text_width = .advance,
             });
         }
+    }
+}
+
+fn blank_columns(slice: []const u8) u32 {
+    var columns: u32 = 0;
+    for (slice) |c| columns += if (c == '\t') rich.TAB_COLUMNS else 1;
+    return columns;
+}
+
+fn draw_fence_blank(marks: Marks, ctx: *Context, slice: []const u8, key_base: u32) Error!void {
+    const cell_w = ctx.text_advance(.mono, " ");
+    var sel_lo: usize = 0;
+    var sel_hi: usize = 0;
+    if (marks.selected) |span| {
+        const body_lo = @intFromPtr(marks.body.ptr);
+        const body_hi = body_lo + marks.body.len;
+        const addr = @intFromPtr(slice.ptr);
+        if (addr >= body_lo and addr + slice.len <= body_hi) {
+            const base = addr - body_lo;
+            if (span.start < base + slice.len and span.end > base) {
+                sel_lo = @max(span.start, base) - base;
+                sel_hi = @min(span.end, base + slice.len) - base;
+            }
+        }
+    }
+    var tree = elements.open(ctx);
+    defer tree.close();
+    if (sel_lo >= sel_hi) {
+        const blank = @as(f32, @floatFromInt(blank_columns(slice))) * cell_w;
+        try tree.lower(ctx, div().key(key_base).w(.{ .fixed = blank }));
+        return;
+    }
+    if (sel_lo > 0) {
+        const w = @as(f32, @floatFromInt(blank_columns(slice[0..sel_lo]))) * cell_w;
+        try tree.lower(ctx, div().key(key_base).w(.{ .fixed = w }));
+    }
+    const sel_w = @as(f32, @floatFromInt(blank_columns(slice[sel_lo..sel_hi]))) * cell_w;
+    try tree.lower(
+        ctx,
+        div().key(key_base + 1).w(.{ .fixed = sel_w }).h(.grow).bg(.text_selection),
+    );
+    if (sel_hi < slice.len) {
+        const w = @as(f32, @floatFromInt(blank_columns(slice[sel_hi..]))) * cell_w;
+        try tree.lower(ctx, div().key(key_base + 2).w(.{ .fixed = w }));
     }
 }
 
@@ -6300,6 +6355,7 @@ fn draw_table_copy(
 ) Error!void {
     const scale = rich_scale(ctx);
     const bar_h = view.pixel_chat.body_line + 2 * rich.TABLE_PAD_Y * scale;
+    view.selection.add_skip(kit.Markdown.table_copy_bar_id(card));
     const action = try kit.Markdown.draw_table_copy_bar(ctx, card, card_hovered, bar_h);
     if (action == .none) return;
     const source = markdown.table_source(row.body, key.start);
@@ -7342,6 +7398,18 @@ fn draw_line(
     const thought_body = row.kind == .reasoning and line.kind != .note;
     if (thought_body) try kit.Gap.put_w(ctx, @src(), thought_indent(ctx));
     const body_color: ColorToken = if (thought_body) .muted else .text;
+    switch (line.kind) {
+        .work,
+        .turn_fold,
+        .tool,
+        .more,
+        .output_bar,
+        .input_toggle,
+        .user_fold,
+        .note,
+        => view.selection.add_skip(row_id),
+        else => {},
+    }
     switch (line.kind) {
         // `draw_card` draws the card.
         .blank, .card_head, .card_node => {},
@@ -8507,7 +8575,9 @@ fn draw_card(
     const scale = rich_scale(ctx);
     const pad = if (pixels) 12 * scale else 1;
     const open = view.card_fold(card.turn, turn_card.BODY, card.roots <= turn_card.OPEN_ROWS);
-    const card_tree = try elements.open(ctx).begin_and_close(ctx, div().key(first)
+    const card_id = try ctx.make_id(@src(), .{ .number = first });
+    view.selection.add_skip(card_id);
+    const card_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(card_id)
         .tag("turn_card").flex_col().w(.{ .percent = 1 }).bg(ctx.options.theme.title_fill)
         .border(if (pixels) .thin else .none).border_color(.border).rounded(.card)
         .overflow_x_hidden());

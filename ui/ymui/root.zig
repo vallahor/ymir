@@ -30,6 +30,7 @@ pub const text_edit = @import("text_edit.zig");
 pub const view = @import("view.zig");
 pub const measured_list = @import("measured_list.zig");
 pub const scroll = @import("scroll.zig");
+pub const selection = @import("selection.zig");
 pub const markdown = @import("markdown.zig");
 pub const text_wrap = @import("text_wrap.zig");
 pub const gallery = @import("gallery.zig");
@@ -284,5 +285,6 @@ test {
     _ = @import("kit/toast_host.zig");
     _ = @import("kit/overlay_bar.zig");
     _ = @import("kit/edit_menu.zig");
+    _ = @import("selection.zig");
     _ = @import("kit_test.zig");
 }
