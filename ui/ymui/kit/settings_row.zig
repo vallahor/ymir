@@ -24,13 +24,11 @@ pub const RESET_ICON: command.Icon = .rotate_ccw;
 pub const RESET_TIP = "Reset to default";
 /// The widest row in logical pixels, the width of the Settings page.
 pub const PAGE_WIDTH_MAX: f32 = 720;
-const CONTROL_GAP: f32 = 24;
-const STACK_GAP: f32 = 8;
 const ROW_HEIGHT_MIN: f32 = 36;
-const LINE_HEIGHT_MIN: f32 = 28;
 /// A row's text keeps this much beside its control, else the control goes under the text.
 const TEXT_WIDTH_MIN: f32 = 160;
 const CUT_BYTES_MAX = 512;
+const NESTED_ROWS_MAX: u8 = 16;
 
 options: Options,
 
@@ -43,6 +41,7 @@ const Options = struct {
     dirty: bool = false,
     control_width: ?f32 = null,
     control_below: bool = false,
+    child: bool = false,
     lit: bool = false,
     title_tag: []const u8 = "",
 };
@@ -106,11 +105,23 @@ pub fn lit(row: SettingsRow, value: bool) SettingsRow {
     return next;
 }
 
+/// Dependent row below its parent: text and hairline indent by `Space.xl` (2 cells),
+/// and the control keeps the same right edge.
+pub fn child(row: SettingsRow, value: bool) SettingsRow {
+    var next = row;
+    next.options.child = value;
+    return next;
+}
+
 /// The test tag of the title.
 pub fn title_tag(row: SettingsRow, value: []const u8) SettingsRow {
     var next = row;
     next.options.title_tag = value;
     return next;
+}
+
+fn row_src() Source {
+    return @src();
 }
 
 fn control_src() Source {
@@ -121,7 +132,11 @@ fn control_src() Source {
 pub fn begin(row: SettingsRow, ctx: *Context, src: Source) Error!Row {
     const options = row.options;
     const m = &ctx.metrics;
-    const id = try ctx.make_id(src, options.key);
+    if (ctx.settings_row_depth > 0 and ctx.nested_settings_row_source == null) {
+        ctx.nested_settings_row_source = src;
+    }
+    const outer_id = try ctx.make_id(src, options.key);
+    const id = if (options.child) id_file.make(outer_id, row_src(), .none) else outer_id;
     const control = id_file.make(id, control_src(), .none);
     const row_box = ctx.box_of(id);
     const row_width = if (row_box) |box| box.width else m.px(PAGE_WIDTH_MAX, 80);
@@ -137,10 +152,12 @@ pub fn begin(row: SettingsRow, ctx: *Context, src: Source) Error!Row {
             ctx.refresh(@src());
         }
     }
-    const room = m.px(CONTROL_GAP + TEXT_WIDTH_MIN, 20);
+    const control_gap: f32 = if (m.unit == .pixel) m.gap(.xxl) else 2;
+    const stack_gap: f32 = if (m.unit == .pixel) m.gap(.md) else 0;
+    const room = if (m.unit == .pixel) control_gap + m.px(TEXT_WIDTH_MIN, 0) else 20;
     const stacked = options.control_below or
         (options.title.len > 0 and measured + room > row_width);
-    const gap = m.px(if (stacked) STACK_GAP else CONTROL_GAP, if (stacked) 0 else 2);
+    const gap = if (stacked) stack_gap else control_gap;
     // A whole width for the text beside the control: Clay compresses a grow column that its
     // text overfills only to within its epsilon (0.01), and that fraction moves the control off
     // the cell grid, where a press on its first cell misses it. 0: no limit.
@@ -148,6 +165,17 @@ pub fn begin(row: SettingsRow, ctx: *Context, src: Source) Error!Row {
         @max(1, @floor(row_width - measured - gap))
     else
         0;
+    if (options.child) {
+        const indent: u16 = if (m.unit == .pixel) m.space(.xl) else 2;
+        try element.box_open_exact(ctx, outer_id, .{
+            .width = .grow,
+        }, .{ .left = indent });
+    }
+    errdefer if (options.child) ctx.close();
+    if (options.child) {
+        const made_row = try ctx.make_id(row_src(), .none);
+        assert(made_row == id);
+    }
     try element.box_open_exact(ctx, id, .{
         .tag = options.tag,
         .direction = if (stacked) .column else .row,
@@ -158,8 +186,8 @@ pub fn begin(row: SettingsRow, ctx: *Context, src: Source) Error!Row {
         .border_sides = .{ .left = false, .right = false, .top = false },
         .height_min = m.px(ROW_HEIGHT_MIN, 1),
     }, .{
-        .top = m.px_u16(10, 0),
-        .bottom = m.px_u16(10, 1),
+        .top = if (m.unit == .pixel) m.space(.row_gap) else 0,
+        .bottom = m.space(.row_gap),
         .gap = @intFromFloat(gap),
     });
     errdefer ctx.close();
@@ -169,11 +197,21 @@ pub fn begin(row: SettingsRow, ctx: *Context, src: Source) Error!Row {
         false;
     const made = try ctx.make_id(control_src(), .none);
     assert(made == control);
-    try element.box_open_exact(ctx, made, .{
+    try element.box_open(ctx, made, .{
         .width = if (options.title.len == 0) .grow else .fit,
         .align_y = .center,
-        .height_min = m.px(LINE_HEIGHT_MIN, 1),
-    }, .{ .gap = m.px_u16(8, 1) });
+        .height_min = m.control_height(.medium),
+        .gap = .md,
+    });
+    if (ctx.settings_row_depth < NESTED_ROWS_MAX) {
+        const bit: u16 = @as(u16, 1) << @intCast(ctx.settings_row_depth);
+        if (options.child) {
+            ctx.settings_row_child_mask |= bit;
+        } else {
+            ctx.settings_row_child_mask &= ~bit;
+        }
+    }
+    if (ctx.settings_row_depth < std.math.maxInt(u8)) ctx.settings_row_depth += 1;
     return .{ .id = id, .reset = reset, .stacked = stacked };
 }
 
@@ -181,6 +219,16 @@ pub fn begin(row: SettingsRow, ctx: *Context, src: Source) Error!Row {
 pub fn end(ctx: *Context) void {
     ctx.close();
     ctx.close();
+    if (ctx.settings_row_depth > 0) {
+        ctx.settings_row_depth -= 1;
+        if (ctx.settings_row_depth < NESTED_ROWS_MAX) {
+            const bit: u16 = @as(u16, 1) << @intCast(ctx.settings_row_depth);
+            if ((ctx.settings_row_child_mask & bit) != 0) {
+                ctx.settings_row_child_mask &= ~bit;
+                ctx.close();
+            }
+        }
+    }
 }
 
 /// The title line (with the reset icon) and the description. True: the reset fired.
@@ -194,18 +242,20 @@ fn text(
     const m = &ctx.metrics;
     const cut = m.unit == .pixel and laid_out;
     const text_id = try ctx.make_id(@src(), .none);
-    try element.box_open_exact(ctx, text_id, .{
+    try element.box_open(ctx, text_id, .{
         .direction = .column,
         .width = .grow,
         .width_max = text_width,
-    }, .{ .gap = m.px_u16(3, 0) });
+        .gap = .tab_gap,
+    });
     defer ctx.close();
     const line_id = try ctx.make_id(@src(), .none);
-    try element.box_open_exact(ctx, line_id, .{
+    try element.box_open(ctx, line_id, .{
         .width = .grow,
         .align_y = .center,
-        .height_min = m.px(LINE_HEIGHT_MIN, 1),
-    }, .{ .gap = m.px_u16(6, 1) });
+        .height_min = m.control_height(.medium),
+        .gap = .toolbar_pad,
+    });
     var title_buf: [CUT_BYTES_MAX]u8 = undefined;
     const shown_title: WordCut = if (cut)
         word_cut(ctx, .ui, options.title, row_width / 2, &title_buf)
@@ -237,7 +287,7 @@ fn text(
 fn reset_button(ctx: *Context) Error!bool {
     const id = try ctx.make_id(@src(), .none);
     const hit = try element.interact(ctx, @src(), id, .{});
-    const side = ctx.metrics.px(20, 2);
+    const side: f32 = if (ctx.metrics.unit == .pixel) ctx.metrics.line else 2;
     try element.box_open(ctx, id, .{
         .tag = "settings_reset",
         .semantic = .button,

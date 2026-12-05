@@ -226,3 +226,83 @@ test "kit settings: PageColumn centers the column, scrolls on the wheel and reve
     try probe.settle(&screen);
     try expect_equal((try probe.rect("page")).y, (try probe.rect("row")).y);
 }
+
+test "kit settings: SettingsRow.child indents text and hairline and aligns controls" {
+    const ChildScene = struct {
+        pub fn run(_: @This(), ctx: *Context) Error!void {
+            _ = try PageColumn.new().tag("page").begin(ctx, @src());
+            defer PageColumn.end(ctx);
+            {
+                _ = try SettingsRow.new("Parent")
+                    .tag("parent_row")
+                    .title_tag("parent_title")
+                    .begin(ctx, @src());
+                defer SettingsRow.end(ctx);
+                _ = try element.box_begin(ctx, @src(), .{
+                    .tag = "parent_ctrl",
+                    .width = .{ .fixed = if (ctx.metrics.unit == .pixel) 40 else 4 },
+                    .height = .{ .fixed = ctx.metrics.line },
+                    .fill = .surface,
+                });
+                element.box_end(ctx);
+            }
+            {
+                _ = try SettingsRow.new("Dependent")
+                    .tag("child_row")
+                    .title_tag("child_title")
+                    .child(true)
+                    .begin(ctx, @src());
+                defer SettingsRow.end(ctx);
+                _ = try element.box_begin(ctx, @src(), .{
+                    .tag = "child_ctrl",
+                    .width = .{ .fixed = if (ctx.metrics.unit == .pixel) 40 else 4 },
+                    .height = .{ .fixed = ctx.metrics.line },
+                    .fill = .surface,
+                });
+                element.box_end(ctx);
+            }
+        }
+    };
+    const cases = [_]struct { m: metrics.Metrics, indent: f32 }{
+        .{ .m = WIDE.with_density(1), .indent = 16 },
+        .{ .m = WIDE.with_density(2), .indent = 16 },
+        .{ .m = .cells(100, 30), .indent = 2 },
+    };
+    for (cases) |c| {
+        var probe: Probe = try .init(c.m);
+        defer probe.deinit();
+        _ = try probe.testing.settle(probe.ctx, ChildScene{});
+        const parent_row = try probe.rect("parent_row");
+        const child_row = try probe.rect("child_row");
+        const parent_title = try probe.rect("parent_title");
+        const child_title = try probe.rect("child_title");
+        const parent_ctrl = try probe.rect("parent_ctrl");
+        const child_ctrl = try probe.rect("child_ctrl");
+        try expect_equal(parent_title.x + c.indent, child_title.x);
+        try expect_equal(parent_row.x + c.indent, child_row.x);
+        try expect_equal(parent_row.x + parent_row.width, child_row.x + child_row.width);
+        try expect_equal(parent_ctrl.x + parent_ctrl.width, child_ctrl.x + child_ctrl.width);
+        try expect(child_row.y >= parent_row.y + parent_row.height);
+    }
+}
+
+test "kit settings: a SettingsRow opened inside a SettingsRow fails the frame" {
+    const NestedScene = struct {
+        pub fn run(_: @This(), ctx: *Context) Error!void {
+            _ = try PageColumn.new().begin(ctx, @src());
+            defer PageColumn.end(ctx);
+            _ = try SettingsRow.new("Outer").begin(ctx, @src());
+            defer SettingsRow.end(ctx);
+            _ = try SettingsRow.new("Inner").begin(ctx, @src());
+            defer SettingsRow.end(ctx);
+        }
+    };
+    var probe: Probe = try .init(WIDE);
+    defer probe.deinit();
+    probe.testing.log_nested_settings_row = false;
+    try std.testing.expectError(
+        error.NestedSettingsRow,
+        probe.testing.settle(probe.ctx, NestedScene{}),
+    );
+    try std.testing.expectEqualStrings("run", probe.ctx.nested_settings_row_source.?.fn_name);
+}

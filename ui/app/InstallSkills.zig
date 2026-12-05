@@ -465,13 +465,17 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
             if (install.open_group) |g| std.mem.eql(u8, g, src.name) else false;
         if (is_open) {
             for (src.subs, 0..) |sub, sub_idx| {
-                var sub_title_buf: [NAME_BYTES_MAX]u8 = undefined;
-                const sub_title = std.mem.print(
-                    &sub_title_buf,
+                var sub_key_buf: [NAME_BYTES_MAX]u8 = undefined;
+                const sub_key = std.mem.print(
+                    &sub_key_buf,
                     "{s}/{s}",
                     .{ src.name, sub },
                 ) catch sub;
-                _ = try SettingsRow.new(sub_title).key(.{ .text = sub_title }).begin(ctx, @src());
+                _ = try SettingsRow.new(sub)
+                    .key(.{ .text = sub_key })
+                    .child(true)
+                    .begin(ctx, @src());
+                defer SettingsRow.end(ctx);
                 if (idle) {
                     var sub_on = !src.is_sub_off(sub);
                     if (try ymui.Toggle.draw(ctx, @src(), "", &sub_on, .{
@@ -482,7 +486,6 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
                         ctx.refresh(@src());
                     }
                 }
-                SettingsRow.end(ctx);
             }
         }
     }
