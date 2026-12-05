@@ -3387,6 +3387,14 @@ pub const App = struct {
             if (app.palette.shown and !app.palette.from_footer) {
                 try app.palette_keys(ctx);
             } else {
+                if (!app.worker_view.ctx_menu.open) try app.worker_view.selection.input(
+                    ctx,
+                    app.worker_view.selection_sources(&app.worker_timeline),
+                    app.worker_view.last_list,
+                    &app.worker_view.cursor,
+                    &app.worker_view.cursor_pointed,
+                    !app.panel_maxed and !app.skills.shown and app.focus == .timeline,
+                );
                 try app.take_keys(ctx);
                 if (app.palette.shown and !app.palette.from_footer) try app.palette_keys(ctx);
             }
