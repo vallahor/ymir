@@ -11,7 +11,8 @@ click "Plum [p.json]"
 expect "Plum [p.json]"
 click "=Classic (default)"
 wait "Plum [p.json]" #2
-click "Plum [p.json]" #2
+# Kit Select shows 12 rows, so Overlay flips the Code theme menu above the field at 1100 px height.
+click "Plum [p.json]"
 expect "Plum [p.json]" #2
 click "=Reload themes"
 wait "=Reload themes"
