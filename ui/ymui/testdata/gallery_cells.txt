@@ -19,7 +19,7 @@ text 4,10 10x1 role=ui color=text "Wrap lines"
 rectangle 15,10 1x1 color=input radius=checkbox
 text 17,10 7x1 role=small color=muted "Compact"
 rectangle 1,12 14x3 color=input radius=group tag=mode
-rectangle 2,13 4x1 color=selection radius=inner
+rectangle 2,13 4x1 color=selection radius=inner tag=mode.0
 text 2,13 4x1 role=ui color=strong "List"
 text 6,13 4x1 role=ui color=muted "Grid"
 text 10,13 4x1 role=ui color=muted "Tree"

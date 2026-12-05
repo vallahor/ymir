@@ -4,7 +4,7 @@ const alert = @import("alert.zig");
 const dialog = @import("kit/dialog.zig");
 const id_file = @import("id.zig");
 const layer = @import("layer.zig");
-const popover = @import("popover.zig");
+const popover = @import("kit/popover.zig");
 const toast_host = @import("kit/toast_host.zig");
 const tooltip = @import("kit/tooltip.zig");
 

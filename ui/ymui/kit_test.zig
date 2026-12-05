@@ -35,6 +35,8 @@ const ShimmerLabel = components.ShimmerLabel;
 const Markdown = components.Markdown;
 const Select = components.Select;
 const DialogHeader = components.DialogHeader;
+const Segmented = components.Segmented;
+const Popover = components.Popover;
 const div = elements.div;
 
 const gpa = std.testing.allocator;
@@ -1417,6 +1419,501 @@ test "kit markdown document: caches layout across steady frames and toggles cust
     try t.click_tag(ctx, "diagram_mode");
     _ = try t.settle(ctx, &probe);
     try expect(ctx.find_tag("custom_diag") != null);
+}
+
+/// How many records of the frame hold `needle`.
+fn record_count(t: *Testing, needle: []const u8) usize {
+    return std.mem.count(u8, t.recorded(), needle);
+}
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "kit: a 1000-row List draws only its visible rows and the wheel clamps at both ends" {
+    const List = components.List;
+    const View = struct {
+        rows: [1000]List.Row = @splat(.{ .label = "row" }),
+        selection: List.Selection = .{},
+
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(v: *@This(), _: *Window, _: *Cx) Element {
+            return div().flex_col().size_full().child(
+                List.virtual(@This(), "big", &v.rows, &v.selection, .{ .rows = 6 }, v, row)
+                    .tag("big"),
+            );
+        }
+
+        fn row(_: *@This(), index: u32, _: List.RowSlot) Element {
+            return elements.fmt_text("row-{d}", .{index});
+        }
+    };
+    // 128 elements cannot hold 1000 rows: only a virtual list fits.
+    const ctx = try Context.create(gpa, .{ .elements_max = 128 });
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 320, .height = 400 }, 1));
+    defer t.deinit();
+    var view: View = .{};
+    const root: elements.Root(View) = .{ .view = &view };
+
+    _ = try t.settle(ctx, root);
+    try expect_equal(6, record_count(&t, "\"row-"));
+    const top = try text_box(&t, "\"row-0\"");
+    try expect(record_count(&t, "\"row-6\"") == 0);
+
+    // A wheel up at the first row keeps the first row in place.
+    const box = try box_of(ctx, "big");
+    try t.push(.{ .wheel = .{ .position = box.center(), .delta = .{ .x = 0, .y = -10 } } });
+    _ = try t.settle(ctx, root);
+    try expect_equal(top.y, (try text_box(&t, "\"row-0\"")).y);
+    try expect_equal(6, record_count(&t, "\"row-"));
+
+    // A wheel far down stops at the last row; a second one does not move it.
+    try t.push(.{ .wheel = .{ .position = box.center(), .delta = .{ .x = 0, .y = 100_000 } } });
+    _ = try t.settle(ctx, root);
+    const last = try text_box(&t, "\"row-999\"");
+    try expect_equal(6, record_count(&t, "\"row-"));
+    try expect(record_count(&t, "\"row-0\"") == 0);
+    try t.push(.{ .wheel = .{ .position = box.center(), .delta = .{ .x = 0, .y = 100_000 } } });
+    _ = try t.settle(ctx, root);
+    try expect_equal(last.y, (try text_box(&t, "\"row-999\"")).y);
+    try expect_equal(6, record_count(&t, "\"row-"));
+}
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "kit: MeasuredList keeps its anchor row in place when a row above it changes height" {
+    const MeasuredList = components.MeasuredList;
+    const Feed = struct {
+        state: MeasuredList.State = .{},
+        /// Rows 0 to 9 grow from 20 to 60 px.
+        tall: bool = false,
+
+        pub const Cx = elements.Cx(@This());
+
+        fn row_key(f: *const @This(), index: u32) u64 {
+            return if (f.tall and index < 10) index + 1_000_000 else index;
+        }
+
+        fn measure_row(f: *const @This(), _: *Context, index: u32, _: f32) f32 {
+            return if (f.tall and index < 10) 60 else 20;
+        }
+
+        fn build_row(_: *@This(), index: u32, height: f32) Element {
+            return div().w_full().h(.{ .fixed = height })
+                .child(elements.fmt_text("row-{d}", .{index}));
+        }
+
+        pub fn render(f: *@This(), _: *Window, _: *Cx) Element {
+            const list = MeasuredList.new(
+                @This(),
+                "feed",
+                &f.state,
+                200,
+                f,
+                row_key,
+                measure_row,
+                build_row,
+                .{ .height = 100 },
+            );
+            return div().flex_col().size_full().child(list.tag("feed"));
+        }
+    };
+    const ctx = try Context.create(gpa, .{ .elements_max = 128 });
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 320, .height = 200 }, 1));
+    defer t.deinit();
+    var feed: Feed = .{};
+    const root: elements.Root(Feed) = .{ .view = &feed };
+    _ = try t.settle(ctx, root);
+
+    // Scroll until the first drawn row is below the rows that grow.
+    const box = try box_of(ctx, "feed");
+    const WHEELS_MAX = 40;
+    for (0..WHEELS_MAX) |_| {
+        if (feed.state.last_first >= 20) break;
+        try t.push(.{ .wheel = .{ .position = box.center(), .delta = .{ .x = 0, .y = 10 } } });
+        _ = try t.settle(ctx, root);
+    } else return error.TestUnexpectedResult;
+    const anchor = feed.state.last_first;
+    var name_buffer: [16]u8 = undefined;
+    const name = try std.mem.print(&name_buffer, "\"row-{d}\"", .{anchor});
+    const before = try text_box(&t, name);
+
+    feed.tall = true;
+    _ = try t.settle(ctx, root);
+    try expect_equal(anchor, feed.state.last_first);
+    const after = try text_box(&t, name);
+    try expect_equal(before.y, after.y);
+    try expect_equal(before.x, after.x);
+}
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "kit: ScrollArea element clips its content and the wheel clamps at both ends" {
+    const ScrollArea = components.ScrollArea;
+    const View = struct {
+        pub const Cx = elements.Cx(@This());
+
+        pub fn render(_: *@This(), _: *Window, _: *Cx) Element {
+            const content = div().flex_col().w_full()
+                .child(elements.text("Top"))
+                .child(div().w_full().h(.{ .fixed = 360 }))
+                .child(elements.text("Bottom"));
+            return div().flex_col().size_full().child(ScrollArea.new(.{
+                .width = .{ .fixed = 120 },
+                .height = .{ .fixed = 80 },
+                .content_size = .{ .width = 100, .height = 400 },
+                .vertical_tag = "area_bar",
+            }).tag("area").child(content));
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 320, .height = 200 }, 1));
+    defer t.deinit();
+    var view: View = .{};
+    const root: elements.Root(View) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    const area = try box_of(ctx, "area");
+    try expect_equal(120, area.width);
+    try expect_equal(80, area.height);
+    try expect(ctx.find_tag("area_bar") != null);
+    const top = try text_box(&t, "\"Top\"");
+    try expect_equal(area.y, top.y);
+
+    // A wheel up at the start keeps the content in place.
+    try t.push(.{ .wheel = .{ .position = area.center(), .delta = .{ .x = 0, .y = -10 } } });
+    _ = try t.settle(ctx, root);
+    try expect_equal(top.y, (try text_box(&t, "\"Top\"")).y);
+
+    // A wheel far down ends the content at the bottom edge; a second one does not move it.
+    try t.push(.{ .wheel = .{ .position = area.center(), .delta = .{ .x = 0, .y = 100_000 } } });
+    _ = try t.settle(ctx, root);
+    const bottom = try text_box(&t, "\"Bottom\"");
+    try expect(bottom.y + bottom.height <= area.y + area.height);
+    try expect(bottom.y >= area.y);
+    try t.push(.{ .wheel = .{ .position = area.center(), .delta = .{ .x = 0, .y = 100_000 } } });
+    _ = try t.settle(ctx, root);
+    try expect_equal(bottom.y, (try text_box(&t, "\"Bottom\"")).y);
+
+    // Dragging the vertical scrollbar back to the top returns "Top" to the viewport edge.
+    const bar = try box_of(ctx, "area_bar");
+    const bar_x = bar.x + bar.width * 0.5;
+    const bar_bottom: metrics.Point = .{ .x = bar_x, .y = bar.y + bar.height - 2 };
+    const above_top: metrics.Point = .{ .x = bar_x, .y = bar.y - 20 };
+    try t.push(.{ .mouse = .{ .position = bar_bottom, .action = .press, .button = .left } });
+    _ = try t.settle(ctx, root);
+    try t.push(.{ .motion = .{ .position = above_top } });
+    _ = try t.settle(ctx, root);
+    try t.push(.{ .mouse = .{ .position = above_top, .action = .release, .button = .left } });
+    _ = try t.settle(ctx, root);
+    try expect_equal(top.y, (try text_box(&t, "\"Top\"")).y);
+}
+
+const SEGMENT_LABELS = [_][]const u8{ "Off", "Files", "Commands", "Bash" };
+const SEGMENT_OFF = [_]bool{ false, true, false, false };
+
+const SegmentedScreen = struct {
+    selected: u32 = 0,
+    disabled: bool = false,
+    changes: u32 = 0,
+
+    pub fn run(screen: *SegmentedScreen, ctx: *Context) Error!void {
+        if (try Segmented.new(&screen.selected, &SEGMENT_LABELS)
+            .tag("seg")
+            .accessible_label("Trigger action")
+            .disabled(screen.disabled)
+            .disabled_items(&SEGMENT_OFF)
+            .show(ctx, @src())) screen.changes += 1;
+    }
+};
+
+/// The semantic and the accessible name of the element with `tag` in the last frame.
+const SemanticName = struct { @import("command.zig").Semantic, []const u8 };
+
+fn semantic_of(ctx: *Context, tag: []const u8) !SemanticName {
+    const id = ctx.find_tag(tag) orelse return error.TagNotFound;
+    for (ctx.data.items) |data| {
+        if (data.id == id) return .{ data.semantic, ctx.event_text(data.label) };
+    }
+    return error.TagNotFound;
+}
+
+// no reference test: the reference (a0301b53d) is not in this checkout to search; the old
+// `component.segmented` moved the choice with Left and Right and clamped at the ends.
+test "kit: Segmented arrows move the choice, skip a disabled option and stop at the ends" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var screen: SegmentedScreen = .{};
+    _ = try t.settle(ctx, &screen);
+    // Each option has its own name; the frame has the name of the control.
+    const frame_semantic, const frame_name = try semantic_of(ctx, "seg");
+    try expect_equal(.segmented, frame_semantic);
+    try std.testing.expectEqualStrings("Trigger action", frame_name);
+    for (SEGMENT_LABELS, 0..) |label, index| {
+        var tag_bytes: [16]u8 = undefined;
+        const option_tag = try std.mem.print(&tag_bytes, "seg.{d}", .{index});
+        const semantic, const name = try semantic_of(ctx, option_tag);
+        try expect_equal(.choice, semantic);
+        try std.testing.expectEqualStrings(label, name);
+    }
+    // No focus: the arrows do nothing, and no ring shows.
+    try expect(!line_has(&t, "border ", "color=focus"));
+    try t.press_key(.right, .{});
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(@as(u32, 0), screen.selected);
+    // Tab gives the frame the focus and its ring.
+    try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(ctx.find_tag("seg").?, ctx.focus);
+    try expect(line_has(&t, "border ", "color=focus"));
+    // Right skips the disabled "Files" and stops at the last option.
+    try t.press_key(.right, .{});
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(@as(u32, 2), screen.selected);
+    try t.press_key(.right, .{});
+    try t.press_key(.right, .{});
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(@as(u32, 3), screen.selected);
+    // Left skips "Files" again and stops at the first option.
+    try t.press_key(.left, .{});
+    try t.press_key(.left, .{});
+    try t.press_key(.left, .{});
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(@as(u32, 0), screen.selected);
+    try expect_equal(@as(u32, 3), screen.changes);
+    // A click on the disabled option does not choose it; a click on an enabled one does.
+    try t.click_tag(ctx, "seg.1");
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(@as(u32, 0), screen.selected);
+    try t.click_tag(ctx, "seg.3");
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(@as(u32, 3), screen.selected);
+    try expect(line_has(&t, "color=faint", "\"Files\""));
+    // A disabled control takes no focus, no keys and no clicks.
+    screen.disabled = true;
+    _ = try t.settle(ctx, &screen);
+    try expect(ctx.focus != ctx.find_tag("seg").?);
+    try t.press_key(.left, .{});
+    try t.click_tag(ctx, "seg.0");
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(@as(u32, 3), screen.selected);
+}
+
+const SegmentedView = struct {
+    selected: u32 = 0,
+    picked: ?u32 = null,
+    pub const Cx = elements.Cx(@This());
+
+    pub fn render(view: *@This(), _: *Window, cx: *Cx) Element {
+        return div().flex_col().child(Segmented.new(&view.selected, &SEGMENT_LABELS)
+            .disabled_items(&SEGMENT_OFF).element()
+            .tag("seg").accessible_label("Mode").on_change(cx.listener(on_change)));
+    }
+
+    fn on_change(view: *@This(), cx: *Cx) void {
+        switch (cx.event()) {
+            .picked => |index| view.picked = index,
+            else => {},
+        }
+    }
+};
+
+// no reference test: the element form is new; it has no reference.
+test "kit: Segmented element picks an option and calls on_change with its index" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: SegmentedView = .{};
+    const root: elements.Root(SegmentedView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    _, const name = try semantic_of(ctx, "seg");
+    try std.testing.expectEqualStrings("Mode", name);
+    try t.click_tag(ctx, "seg.1");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 0), view.selected);
+    try expect_equal(@as(?u32, null), view.picked);
+    try t.click_tag(ctx, "seg.2");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 2), view.selected);
+    try expect_equal(@as(?u32, 2), view.picked);
+}
+
+const PopoverKitView = struct {
+    open: bool = false,
+    closes: u32 = 0,
+    inside_clicks: u32 = 0,
+    after_clicks: u32 = 0,
+    align_x: element.Align = .start,
+    align_y: element.Align = .start,
+    pad_right: bool = false,
+    side: Popover.Side = .below,
+    align_to: Popover.Align = .start,
+
+    pub const Cx = elements.Cx(PopoverKitView);
+
+    pub fn render(view: *PopoverKitView, _: *Window, cx: *Cx) Element {
+        const trigger = components.Button.new("pop_trigger")
+            .tag("pop_trigger")
+            .label("Open")
+            .on_click(cx.listener(toggle));
+        const pop = Popover.new()
+            .tag("pop_card")
+            .side(view.side)
+            .align_to(view.align_to)
+            .width(140)
+            .height(80)
+            .element("kit_pop", &view.open, trigger)
+            .on_close(cx.listener(on_close))
+            .child(components.Button.new("pop_first")
+                .tag("pop_first")
+                .label("First")
+                .on_click(cx.listener(on_inside)))
+            .child(components.Button.new("pop_second")
+            .tag("pop_second")
+            .label("Second")
+            .on_click(cx.listener(on_inside)));
+        var row = div().flex_row().w_full().justify_start();
+        if (view.align_x == .end) row = row.justify_end();
+        if (view.pad_right) row = row.pr(.xxl);
+        row = row.child(pop);
+        var root = div().flex_col().size_full();
+        if (view.align_y == .end) root = root.justify_end();
+        root = root.child(row);
+        if (view.align_y == .start) root = root.child(div().flex_1());
+        return root
+            .child(components.Button.new("pop_after")
+            .tag("pop_after")
+            .label("After")
+            .on_click(cx.listener(on_after)));
+    }
+
+    fn toggle(view: *PopoverKitView, cx: *Cx) void {
+        view.open = !view.open;
+        cx.notify();
+    }
+
+    fn on_close(view: *PopoverKitView, cx: *Cx) void {
+        view.closes += 1;
+        cx.notify();
+    }
+
+    fn on_inside(view: *PopoverKitView, cx: *Cx) void {
+        view.inside_clicks += 1;
+        cx.notify();
+    }
+
+    fn on_after(view: *PopoverKitView, cx: *Cx) void {
+        view.after_clicks += 1;
+        cx.notify();
+    }
+};
+
+test "kit: popover outside press closes and drops the press" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 360, .height = 240 }, 1));
+    defer t.deinit();
+    var view: PopoverKitView = .{};
+    const root: elements.Root(PopoverKitView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+
+    try t.click_tag(ctx, "pop_trigger");
+    _ = try t.settle(ctx, root);
+    try expect(view.open);
+    try expect(ctx.find_tag("pop_card") != null);
+
+    // Click inside keeps it open and delivers the click to its child.
+    try t.click_tag(ctx, "pop_first");
+    _ = try t.settle(ctx, root);
+    try expect(view.open);
+    try expect_equal(@as(u32, 1), view.inside_clicks);
+
+    // Press outside closes the popover and drops the press from siblings after it.
+    const after = try box_of(ctx, "pop_after");
+    try t.click(after.center());
+    _ = try t.settle(ctx, root);
+    try expect(!view.open);
+    try expect_equal(@as(u32, 1), view.closes);
+    try expect_equal(@as(u32, 0), view.after_clicks);
+    try expect_equal(ctx.find_tag("pop_trigger").?, ctx.focus);
+}
+
+test "kit: popover Escape closes and returns focus to trigger" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 360, .height = 240 }, 1));
+    defer t.deinit();
+    var view: PopoverKitView = .{};
+    const root: elements.Root(PopoverKitView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+
+    try t.click_tag(ctx, "pop_trigger");
+    _ = try t.settle(ctx, root);
+    try expect(view.open);
+    try expect_equal(ctx.find_tag("pop_first").?, ctx.focus);
+
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, root);
+    try expect(!view.open);
+    try expect_equal(@as(u32, 1), view.closes);
+    try expect_equal(ctx.find_tag("pop_trigger").?, ctx.focus);
+}
+
+test "kit: popover moves focus in, traps Tab, and returns focus on close" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 360, .height = 240 }, 1));
+    defer t.deinit();
+    var view: PopoverKitView = .{};
+    const root: elements.Root(PopoverKitView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+
+    try t.click_tag(ctx, "pop_trigger");
+    _ = try t.settle(ctx, root);
+    const first = ctx.find_tag("pop_first").?;
+    const second = ctx.find_tag("pop_second").?;
+    try expect_equal(first, ctx.focus);
+
+    // Tab wraps within the popover without reaching outside controls.
+    try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, root);
+    try expect_equal(second, ctx.focus);
+    try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, root);
+    try expect_equal(first, ctx.focus);
+    try t.press_key(.tab, .{ .shift = true });
+    _ = try t.settle(ctx, root);
+    try expect_equal(second, ctx.focus);
+
+    // Programmatic close restores focus to the trigger.
+    view.open = false;
+    _ = try t.settle(ctx, root);
+    try expect_equal(ctx.find_tag("pop_trigger").?, ctx.focus);
+}
+
+test "kit: popover near bottom and right edges flips above and start to end" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 320, .height = 200 }, 1));
+    defer t.deinit();
+    var view: PopoverKitView = .{
+        .open = true,
+        .align_x = .end,
+        .align_y = .end,
+        .pad_right = true,
+    };
+    const root: elements.Root(PopoverKitView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+
+    const trigger = try box_of(ctx, "pop_trigger");
+    const card = try box_of(ctx, "pop_card");
+    try expect_equal(trigger.y, card.y + card.height);
+    try expect_equal(trigger.x + trigger.width, card.x + card.width);
+    try expect(card.x >= 0 and card.y >= 0);
 }
 
 // no reference test: git ls-tree -r --name-only a0301b53d src/ymui | grep -i dialog finds none.

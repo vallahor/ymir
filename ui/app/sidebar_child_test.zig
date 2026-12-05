@@ -1492,3 +1492,48 @@ test "sidebar: running workers get rows before 70 ended ones; +N more counts the
     try s.frame();
     try T.expect(std.mem.find(u8, s.t.recorded(), "+12 more") != null);
 }
+
+test "sidebar dots: shows Awaiting, Failed, running statuses and folds to open session" {
+    var s = try Screen.init();
+    defer s.deinit();
+    s.app.panels.sidebar_w = 340;
+    try s.app.set_sessions(&.{
+        .{ .id = "a1", .title = "alpha one", .status = .idle },
+        .{ .id = "a2", .title = "alpha two", .status = .idle },
+        .{ .id = "a3", .title = "alpha three", .status = .idle },
+        .{ .id = "b1", .title = "beta one", .status = .idle },
+        .{ .id = "sc1", .title = "scratch one", .status = .idle },
+    });
+    try s.app.set_current("a1");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const sel_json =
+        \\{"session":"a1","seq":1,"type":"request.opened","data":{"request":"s1",
+        \\"session":"a1","kind":"select","title":"Pick a lockfile","options":["Allow","Block"]}}
+    ;
+    const sel_ev = try std.json.parseFromSliceLeaky(client.wire.Event, scratch, sel_json, .{});
+    try T.expectEqual(.applied, try link.apply(&s.app, scratch, .{ .event = sel_ev }));
+    try s.frame();
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Pick a lockfile") != null);
+
+    // alpha one awaits the lockfile pick, beta one fails with "boom", scratch one runs.
+    s.app.sessions.items[0].status = .running;
+    s.app.sessions.items[0].set_waiting_prompt("Pick a lockfile", false);
+    s.app.sessions.items[3].failed = true;
+    s.app.sessions.items[3].set_fail_msg("boom");
+    s.app.sessions.items[4].status = .running;
+    try s.app.set_current("a2");
+    try s.frame();
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Awaiting: Pick a lock") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Failed: boom") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "running") != null);
+
+    // Click the "Sessions" header to fold the list: only the open session stays visible.
+    try s.click("project_0");
+    try T.expect(std.mem.find(u8, s.t.recorded(), "alpha two") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "alpha one") == null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "alpha three") == null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "beta one") == null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "scratch one") == null);
+}

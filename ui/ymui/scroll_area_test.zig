@@ -1,5 +1,5 @@
 const std = @import("std");
-const area = @import("scroll_area.zig");
+const area = @import("kit/ScrollArea.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const Button = @import("kit/button.zig");
@@ -28,7 +28,7 @@ const Screen = struct {
             ctx.close();
         }
         defer if (screen.button != .none) ctx.close();
-        const result = try area.scroll_area_begin(ctx, @src(), .{
+        const result = try area.begin(ctx, @src(), .{
             .tag = "area",
             .horizontal_tag = "horizontal",
             .vertical_tag = "vertical",
@@ -53,7 +53,7 @@ const Screen = struct {
                 layer.Overlay.end(ctx);
             },
         }
-        area.scroll_area_end(ctx);
+        area.end(ctx);
     }
 
     fn draw_button(screen: *Screen, ctx: *context.Context) context.Error!void {

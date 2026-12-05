@@ -278,11 +278,11 @@ fn scope_row(ctx: *ymui.Context, plugins: *Plugins) Error!void {
         .global => 0,
         .project => 1,
     };
-    const changed = try ymui.segmented(ctx, @src(), &SCOPE_LABELS, &chosen, .{
-        .tag = "plugins_scope",
-        .accessible_label = SCOPE_TITLE,
-        .disabled = plugins.asked,
-    });
+    const changed = try ymui.Segmented.new(&chosen, &SCOPE_LABELS)
+        .tag("plugins_scope")
+        .accessible_label(SCOPE_TITLE)
+        .disabled(plugins.asked)
+        .show(ctx, @src());
     if (!changed) return;
     plugins.scope = if (chosen == 0) .global else .project;
     ctx.refresh(@src());

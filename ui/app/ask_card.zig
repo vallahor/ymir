@@ -891,7 +891,7 @@ pub const AskCard = struct {
             var wrap_tree = elements.open(ctx);
             const wrap = try wrap_tree.begin_free(ctx, div().key(card.cur).tag("ask_q_wrap")
                 .flex_col().w(.{ .fixed = width }).h(.{ .fixed = q_h }));
-            const q_view = try ymui.scroll_area.scroll_area_begin(ctx, @src(), .{
+            const q_view = try ymui.ScrollArea.begin(ctx, @src(), .{
                 .key = .{ .number = card.cur },
                 .tag = "ask_q",
                 .width = .{ .fixed = width },
@@ -902,7 +902,7 @@ pub const AskCard = struct {
                 .tag = "ask_question",
                 .wrap = .words,
             });
-            ymui.scroll_area.scroll_area_end(ctx);
+            ymui.ScrollArea.end(ctx);
             try draw_fades(ctx, q_view.offset.y, q_h, q_full, width, scale, cells);
             wrap.end(ctx);
         } else {

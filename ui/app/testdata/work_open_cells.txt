@@ -21,15 +21,15 @@ text 3,3 35x1 role=ui color=muted "Hide Work · 3 tools · ran 1 command"
 text 78,3 1x1 role=ui color=muted "▾" icon=chevron_down
 rectangle 1,4 78x1 color=selection radius=none
 text 1,4 1x1 role=ui color=muted "◉" icon=eye
-text 3,4 4x1 role=ui color=muted "Read"
+text 3,4 4x1 role=ui color=tool "Read"
 rectangle 8,4 13x1 color=raised radius=round
 text 8,4 1x1 role=ui color=muted "▯" icon=file
 text 9,4 12x1 role=ui color=text "src/main.zig"
 text 1,5 1x1 role=ui color=muted "⌕" icon=search
-text 3,5 6x1 role=ui color=muted "Listed"
+text 3,5 6x1 role=ui color=tool "Listed"
 text 10,5 6x1 role=mono color=text "ls -la"
 text 1,6 1x1 role=ui color=muted "ϟ" icon=zap
-text 3,6 6x1 role=ui color=muted "Script"
+text 3,6 6x1 role=ui color=tool "Script"
 scissor_start 10,6 60x1
 text 10,6 11x1 role=mono color=text "local a = 1"
 scissor_end 0,0 0x0

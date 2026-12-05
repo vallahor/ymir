@@ -512,6 +512,7 @@ fn modal_begin(
     const backdrop_id = try ctx.make_id(src, .{ .text = "backdrop" });
     var tree = elements.open(ctx);
     defer tree.close();
+    // Non-passthrough anchored layer pushes occlusion and z-stacking; Element.trap() traps Tab.
     var backdrop = try tree.begin(ctx, div()
         .with_id(backdrop_id)
         .anchored()
@@ -524,9 +525,6 @@ fn modal_begin(
         .items_center()
         .justify_center());
     errdefer backdrop.end(ctx);
-    // Layer handles occlusion and z-stacking; Element.trap() owns the Tab focus trap.
-    try ctx.layer_push(priority, backdrop_id, 1, false, .block);
-    errdefer ctx.layer_pop();
 
     var holder_tree: ?elements.Tree = null;
     if (sheet) |spec| {

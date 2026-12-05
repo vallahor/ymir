@@ -1,6 +1,6 @@
 const std = @import("std");
 const DataTable = @import("data_table.zig");
-const lists = @import("list.zig");
+const lists = @import("kit/List.zig");
 const context = @import("context.zig");
 const event = @import("event.zig");
 const metrics = @import("metrics.zig");

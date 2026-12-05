@@ -459,6 +459,7 @@ fn draw_card(
         .left(origin.x)
         .top(origin.y)
         .layer(.toast)
+        .pointer_passthrough()
         .w(.{ .fixed = spec.width })
         .h(.{ .fixed = spec.height })
         .px(if (cell) .sm else .xl)
@@ -473,8 +474,10 @@ fn draw_card(
         card = card.border_rgba(override).overlay_border().popup_shadow();
     }
     var card_tree = try tree.begin(ctx, card);
-    errdefer card_tree.end(ctx);
-    try ctx.layer_push(.toast, layout_id, 1, false, .except_scroll);
+    ctx.layer_push(.toast, layout_id, 1, false, .except_scroll) catch |err| {
+        card_tree.end(ctx);
+        return err;
+    };
     defer ctx.layer_pop();
 
     if (layout_id != entry.layout_id) ctx.refresh(@src());

@@ -58,6 +58,7 @@ pub const TOKYO_MOON: themes.Preset = .{
         .line_number_active = hex("#82aaff"),
         .line_active_bg = hex("#384161"),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .tool = hex("#86e1fc"), // type/info cyan
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.

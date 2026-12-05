@@ -4,7 +4,7 @@ const context = @import("context.zig");
 const element = @import("element.zig");
 const command = @import("command.zig");
 const id_file = @import("id.zig");
-const lists = @import("list.zig");
+const lists = @import("kit/List.zig");
 const Context = context.Context;
 const assert = std.debug.assert;
 
@@ -208,12 +208,12 @@ pub fn tree(
         .mode = options.mode,
         .row_semantic = .tree_item,
     };
-    const opened = lists.list_begin(ctx, src, rows, &selection, list_options);
+    const opened = lists.begin(ctx, src, rows, &selection, list_options);
     const window = opened catch |err| switch (err) {
         error.InvalidWidth, error.InvalidHeight, error.CacheFull, error.WindowFull => unreachable,
         else => |context_error| return context_error,
     };
-    defer lists.list_end(ctx);
+    defer lists.end(ctx);
     var result: Result = .{
         .activated = if (window.result.activated) |at| indices[at] else null,
     };

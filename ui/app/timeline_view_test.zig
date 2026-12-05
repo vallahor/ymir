@@ -1203,7 +1203,7 @@ test "timeline reasoning: a done row's colours and the gap before its preview" {
     defer f.deinit();
     const rest = try f.record();
     try testing.expect(std.mem.find(u8, rest, "color=faint \"◎\" icon=brain") != null);
-    try testing.expect(std.mem.find(u8, rest, "color=muted \"Thought\"") != null);
+    try testing.expect(std.mem.find(u8, rest, "color=tool \"Thought\"") != null);
     const closed = try f.frame();
     const head = try label_box(&closed, "Thought");
     const preview = try label_box(&closed, "Check the parser first.");
@@ -5482,4 +5482,34 @@ test "markdown: reply body draws through the kit markdown component at s1 and s2
         try testing.expect(table.y >= fence.y + fence.height);
         try testing.expect(table.y + table.height <= box.y + box.height);
     }
+}
+
+test "tool row: verb ink equals the theme tool token in two themes" {
+    const ids = [_]ymui.themes.ThemeId{ .targino, .catppuccin_mocha };
+    var resolved: [ids.len]ymui.command.Rgba = undefined;
+    for (ids, 0..) |id, idx| {
+        var f = try MarkdownFrame.init_tool(
+            "read",
+            "\"args\":{\"path\":\"src/main.zig\"}",
+            "completed",
+        );
+        defer f.deinit();
+        try open_group(&f);
+        const theme = ymui.themes.theme(id);
+        f.ctx.options.theme = theme;
+        _ = try f.frame();
+        var verb_ink: ?ymui.command.Rgba = null;
+        for (f.ctx.commands.items) |cmd| {
+            if (cmd.kind != .text) continue;
+            if (std.mem.eql(u8, "Read", f.ctx.event_text(cmd.kind.text.text))) {
+                verb_ink = cmd.kind.text.color;
+                break;
+            }
+        }
+        const ink = verb_ink orelse return error.MissingToolVerb;
+        try testing.expectEqual(theme.rgba(.tool), ink);
+        try testing.expect(!std.meta.eql(theme.rgba(.muted), ink));
+        resolved[idx] = ink;
+    }
+    try testing.expect(!std.meta.eql(resolved[0], resolved[1]));
 }
