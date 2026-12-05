@@ -2872,6 +2872,9 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     if (change == .applied and event.type == .@"turn.completed") {
         if (app.local_queue()) |q| q.due = true;
         app.paths.forget_misses();
+        if (decode(wire.TurnCompletedData, scratch, event.data)) |data| {
+            app.observe_turn_usage(id, data.usage);
+        }
     }
     if (change == .applied and event.type == .@"item.completed") {
         if (was_compacting and !app.timeline.busy()) {
@@ -3006,6 +3009,9 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
         .@"turn.completed" => {
             q.due = true;
             app.set_status(event.session, .idle);
+            if (decode(wire.TurnCompletedData, scratch, event.data)) |data| {
+                app.observe_turn_usage(event.session, data.usage);
+            }
         },
         .@"item.started", .@"item.completed" => {
             const item = event.item orelse return .ignored;

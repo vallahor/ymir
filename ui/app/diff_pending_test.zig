@@ -97,3 +97,44 @@ test "diff pending: a source or session switch rejects the previous Git reply" {
     try testing.expectEqual(0, app.diff.count);
     try testing.expect(app.diff.request == null);
 }
+
+test "diff pending: clicking Refresh sends a vcs/diff reload request" {
+    // skip: requires POSIX (not supported on Windows).
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var host = try FakeHost.init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{ .name = "click-refresh", .timeout_ms = 5000 });
+    defer client.deinit();
+    try client.connect(host.path());
+    const peer = try host.server.accept(io);
+    defer peer.close(io);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    app.panel_show();
+    try app.diff.load(&.{.{ .path = "prior.txt" }}, "main", "main");
+    app.diff.stale = true;
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var frames: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer frames.deinit();
+    app.diff_pending = false;
+    _ = try frames.settle(ctx, &app);
+    app.intent = .none;
+    try testing.expect(!app.diff_pending);
+    try frames.click_tag(ctx, "refresh");
+    _ = try ymui.renderer.run_frame(ctx, &frames, &app);
+    try testing.expect(app.diff_pending);
+    try testing.expect(!app.diff.stale);
+    try link.perform(&app, &client, arena.allocator(), project);
+    var buffer: [4096]u8 = undefined;
+    var reader = peer.reader(io, &buffer);
+    const request_line = try reader.interface.takeDelimiterExclusive('\n');
+    try testing.expect(std.mem.find(u8, request_line, "\"method\":\"vcs/diff\"") != null);
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(reply);
+    try testing.expect(try link.read_connected(&app, &client, arena.allocator(), project));
+    try testing.expectEqualStrings("late.txt", app.diff.path(0));
+}
