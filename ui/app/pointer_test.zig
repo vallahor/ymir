@@ -394,6 +394,35 @@ fn check_pixel_wheel(density: f32) !f32 {
     return movement;
 }
 
+/// A press, a frame, a release and a frame on the element with `tag`, at its center.
+fn click_held(screen: *Screen, tag: []const u8) !void {
+    const point = try Testing.center_of(screen.ctx, tag);
+    try screen.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
+    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    if (screen.ctx.find_tag(tag) == null) return error.ButtonGoneWhileHeld;
+    try screen.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = point } });
+    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+}
+
+test "app pointer: one click on a hover-only Copy icon copies once" {
+    var screen: Screen = undefined;
+    try screen.init(.pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer screen.deinit();
+    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const text = try label_box(&frame, "I run them:");
+    try screen.t.push(.{ .motion = .{ .position = text.center() } });
+    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    try click_held(&screen, "copy_message");
+    try testing.expectEqualStrings(
+        "I run them:\n```zig\nzig build test\n```\nDone.",
+        screen.t.clipboard_text(),
+    );
+    try screen.t.push(.{ .motion = .{ .position = (try screen.box("markdown_fence")).center() } });
+    _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    try click_held(&screen, "copy_fence");
+    try testing.expectEqualStrings("zig build test", screen.t.clipboard_text());
+}
+
 test "app pointer: the sideways wheel and Shift with the wheel move the selected row's code" {
     var screen: Screen = undefined;
     // A narrow frame: the code line "zig build test" is wider than the timeline.
