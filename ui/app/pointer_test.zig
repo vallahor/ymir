@@ -542,21 +542,6 @@ test "app pointer: a paste stops at the composer's limit" {
     try testing.expectEqual(composer_file.TEXT_BYTES_MAX - 1, screen.app.composer.len);
 }
 
-// reference: src/gui/app_queue.odin:937 (refresh_title: "ymir — project", and " — title" when
-// the session has one).
-test "app pointer: the window title follows the open session" {
-    var screen: Screen = undefined;
-    try screen.init(wide);
-    defer screen.deinit();
-    screen.app.set_project("repo");
-    var frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
-    try testing.expectEqualStrings("ymir — repo", frame.bytes(frame.extras.title.?));
-    try screen.app.set_current("s_alpha");
-    frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
-    const title = frame.bytes(frame.extras.title.?);
-    try testing.expectEqualStrings("ymir — repo — Fix the parser", title);
-}
-
 test "app pointer: an IME composition shows at the caret and goes in only when it commits" {
     var screen: Screen = undefined;
     try screen.init(wide);

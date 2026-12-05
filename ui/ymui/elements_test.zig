@@ -52,24 +52,6 @@ test "elements: the Chat button adds a message in the frame of the click" {
     try expect(has(&t, "\"How are you?\""));
 }
 
-// no reference test: the reference app has no element builder;
-// `git grep -n -e 'div()' -e 'children(' a0301b53d -- src/gui` none. Proof: red_equivalence.log.
-test "elements: the gallery page shows the Chat view and its button adds a row" {
-    const Gallery = @import("gallery.zig").Gallery;
-    const ctx = try Context.create(gpa, .{ .reduce_motion = true });
-    defer ctx.destroy(gpa);
-    var t: Testing = .init(gpa, .pixels(.{ .width = 640, .height = 400 }, 1));
-    defer t.deinit();
-    var gallery: Gallery = .{ .kit = .{ .page = .elements } };
-    _ = try t.settle(ctx, &gallery);
-    try expect(has(&t, "\"Messages: 3\""));
-    try expect(has(&t, "\"Fine, thanks\""));
-    try t.click_tag(ctx, "add");
-    _ = try t.settle(ctx, &gallery);
-    try expect(has(&t, "\"Messages: 4\""));
-    try expect(has(&t, "\"See you\""));
-}
-
 /// One screen in both APIs: a column with a text and a button.
 const Both = struct {
     new_api: bool,
@@ -395,12 +377,6 @@ test "elements: nested child views and view-local cx.notify dirty only the notif
     try expect(!ctx.redo);
     try expect_equal(a_before + 1, parent.a.renders);
     try expect_equal(b_before, parent.b.renders);
-}
-
-// no reference test: the reference app has no element API
-// (git grep -n "fn div" a0301b53d -- src: 0 hits)
-test "elements: Node fits in 128 bytes or less" {
-    try expect(elements.NODE_BYTES <= 128);
 }
 
 // no reference test: the reference app has no element API

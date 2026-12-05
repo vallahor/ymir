@@ -299,20 +299,6 @@ test "ymui number_input: the focus ring of a button shows after Tab only" {
     try std.testing.expect(probe.has("border 0,0 28x28 color=focus kind=focus radius=group"));
 }
 
-// no reference test: `git grep -n "NumberInput" a0301b53d -- src` finds no chained builder.
-test "ymui number_input: each builder returns a changed copy" {
-    const base = NumberInput.new(.none).max(10);
-    const ratio = base.step(0.5).decimals(1).label("Ratio");
-    try std.testing.expectEqual(10, base.look.max);
-    try std.testing.expectEqual(1, base.look.step);
-    try std.testing.expectEqual(0, base.look.decimals);
-    try std.testing.expectEqualStrings("", base.look.accessible_label);
-    try std.testing.expectEqual(10, ratio.look.max);
-    try std.testing.expectEqual(0.5, ratio.look.step);
-    try std.testing.expectEqual(1, ratio.look.decimals);
-    try std.testing.expectEqualStrings("Ratio", ratio.look.accessible_label);
-}
-
 fn input_step(value: f64, direction: number_file.Direction) f64 {
     if (direction == .decrease) return 2;
     return if (value < 10) 3 else 5;

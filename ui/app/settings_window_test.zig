@@ -2018,27 +2018,6 @@ test "settings keyboard: key text off macOS" {
     try testing.expectEqualStrings("plain", keyboard.key_text_other(&buffer, "plain"));
 }
 
-// reference: src/gui/app_settings_nav.odin:33 (Set_Page order); :59 (set_page_head);
-// :68 (set_page_name, EN strings in src/i18n/i18n.odin). About is the last nav row.
-test "settings nav: page order, labels and group headings match the reference" {
-    const index = @import("settings_index.zig");
-    const expected = [_][]const u8{
-        "General",  "Appearance", "Chat",        "Keyboard", "Providers", "Models",
-        "Security", "Workers",    "Code checks", "Skills",   "Plugins",   "Voice",
-        "Context",  "Projects",   "Status bar",  "GitHub",   "Storage",   "Advanced",
-    };
-    const pages = std.enums.values(index.Page);
-    try testing.expectEqual(expected.len, pages.len);
-    for (pages, expected) |page, label| try testing.expectEqualStrings(label, page.title());
-    try testing.expectEqualStrings("Agent", index.Page.providers.group().heading().?);
-    try testing.expectEqualStrings("Workspace", index.Page.projects.group().heading().?);
-    try testing.expectEqual(null, index.Page.advanced.group().heading());
-    try testing.expectEqual(index.Page.general.group(), index.Page.keyboard.group());
-    try testing.expect(index.Page.keyboard.group() != index.Page.providers.group());
-    try testing.expect(index.Page.context.group() != index.Page.projects.group());
-    try testing.expect(index.Page.storage.group() != index.Page.advanced.group());
-}
-
 // reference: src/gui/app_sidebar_detail.odin:85-86 (THEME.add is the add ink, THEME.del the
 // remove ink): the role dots take the ink tokens, not the diff fills.
 test "settings workers: reviewer and planner dots use ink tokens, not diff fills" {

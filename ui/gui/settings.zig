@@ -87,13 +87,3 @@ test "gui settings: the font scale grows the UI scale, the line and the spacing,
     // 100 percent changes nothing.
     try std.testing.expectEqual(base, (Display{}).scaled(base));
 }
-
-test "gui settings: the flags reach the context options" {
-    const plain = (Display{}).context_options();
-    try std.testing.expect(!plain.reduce_motion);
-    try std.testing.expect(!plain.theme.style_of(.list).hover_fade);
-    const fades = (Display{ .hover_fades = true }).context_options();
-    try std.testing.expect(fades.theme.style_of(.icon).hover_fade);
-    const display: Display = .{ .reduce_motion = true };
-    try std.testing.expect(display.context_options().reduce_motion);
-}

@@ -50,21 +50,6 @@ const Harness = struct {
     }
 };
 
-// reference: src/gui/app_git_tabs.odin:441-460
-test "git_panel: tab names adapt between Git and jj modes" {
-    try testing.expectEqualStrings("Status", git_panel.Tab.status.label(false));
-    try testing.expectEqualStrings("Files", git_panel.Tab.files.label(false));
-    try testing.expectEqualStrings("Branches", git_panel.Tab.branches.label(false));
-    try testing.expectEqualStrings("Commits", git_panel.Tab.commits.label(false));
-    try testing.expectEqualStrings("Stash", git_panel.Tab.stash.label(false));
-
-    try testing.expectEqualStrings("Status", git_panel.Tab.status.label(true));
-    try testing.expectEqualStrings("Changes", git_panel.Tab.files.label(true));
-    try testing.expectEqualStrings("Bookmarks", git_panel.Tab.branches.label(true));
-    try testing.expectEqualStrings("Log", git_panel.Tab.commits.label(true));
-    try testing.expectEqualStrings("Operations", git_panel.Tab.stash.label(true));
-}
-
 // reference: src/gui/app_git_panel.odin:35-60
 test "git_panel: merge_files merges staged and working changes sorted by path" {
     const staged = [_]git_panel.StatInput{

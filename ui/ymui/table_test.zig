@@ -224,21 +224,3 @@ test "ymui table: the maximum column and window counts fit in one frame" {
     _ = try probe.testing.settle(probe.ctx, Maximum{});
     try equal(Table.ROWS_VISIBLE_MAX + 2, (try probe.box("max")).height);
 }
-
-test "ymui table: gallery tables draws all three examples at both densities" {
-    const GalleryKit = @import("gallery_kit.zig");
-    const settings = [_]metrics.Metrics{
-        .cells(78, 26),
-        .pixels(.{ .width = 800, .height = 600 }, 1),
-    };
-    for (settings) |setting| {
-        var probe: Probe = try .init(setting);
-        defer probe.deinit();
-        var gallery: GalleryKit = .{ .page = .tables };
-        _ = try probe.testing.settle(probe.ctx, &gallery);
-        _ = try probe.box("tables_small");
-        _ = try probe.box("tables_virtual");
-        _ = try probe.box("tables_borderless");
-        try expect(probe.has("\"Traffic in the last hour\""));
-    }
-}

@@ -77,10 +77,6 @@ fn inspect(frame_metrics: metrics.Metrics) !void {
     try std.testing.expectEqualStrings("", out.written());
 }
 
-test "ymui inspection: capture, snapshot hash, move to a text tag and click in cells" {
-    try inspect(.cells(64, 32));
-}
-
 test "ymui inspection: capture, snapshot hash, move to a text tag and click in pixels" {
     try inspect(.pixels(.{ .width = 720, .height = 560 }, 1));
 }

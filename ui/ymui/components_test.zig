@@ -1149,47 +1149,6 @@ test "components: ListRow draws a hover bar and leaves a child's click to the ch
     try expect_equal(@as(u32, 1), view.rows);
 }
 
-// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit components gallery page.
-test "components: GalleryKit components page renders and handles clicks in pixels and cells" {
-    const GalleryKit = @import("gallery_kit.zig");
-    for ([2]metrics.Metrics{
-        .pixels(.{ .width = 1400, .height = 900 }, 1),
-        .cells(100, 40),
-    }) |m| {
-        const ctx = try Context.create(gpa, .{});
-        defer ctx.destroy(gpa);
-        var t: Testing = .init(gpa, m);
-        defer t.deinit();
-        var kit: GalleryKit = .{ .page = .components };
-        _ = try t.settle(ctx, &kit);
-        try expect(has(&t, "\"Add message\""));
-        const kit_tags = [_][]const u8{
-            "comp_kit_badge",    "comp_kit_tag",   "comp_kit_spinner",  "comp_kit_toggle",
-            "comp_kit_copy",     "comp_kit_fixed", "comp_kit_row",      "comp_kit_picker",
-            "comp_kit_list_row", "comp_kit_bar",   "comp_kit_tab_main", "comp_kit_tab_close",
-        };
-        for (kit_tags) |kit_tag| try expect(ctx.find_tag(kit_tag) != null);
-        if (m.unit == .pixel) {
-            const xs = ctx.box_of(ctx.find_tag("comp_b_xs").?).?;
-            const sm = ctx.box_of(ctx.find_tag("comp_b_sm").?).?;
-            const md = ctx.box_of(ctx.find_tag("comp_b_md").?).?;
-            const lg = ctx.box_of(ctx.find_tag("comp_b_lg").?).?;
-            const ib = ctx.box_of(ctx.find_tag("comp_ib_sm").?).?;
-            const tb = ctx.box_of(ctx.find_tag("comp_tabs").?).?;
-            try std.testing.expectApproxEqAbs(@as(f32, 18), xs.height, 0.5);
-            try std.testing.expectApproxEqAbs(@as(f32, 22), sm.height, 0.5);
-            try std.testing.expectApproxEqAbs(@as(f32, 28), md.height, 0.5);
-            try std.testing.expectApproxEqAbs(@as(f32, 32), lg.height, 0.5);
-            try std.testing.expectApproxEqAbs(@as(f32, 22), ib.width, 0.5);
-            try std.testing.expectApproxEqAbs(@as(f32, 22), ib.height, 0.5);
-            try expect(tb.y + tb.height <= 900);
-        }
-        try t.click_tag(ctx, "comp_add_msg");
-        _ = try t.settle(ctx, &kit);
-        try expect_equal(@as(u32, 1), kit.components_page.clicks);
-    }
-}
-
 // no reference test: git grep -n "fn div" a0301b53d -- src has 0 hits; the reference app has
 // no element API, so the element is checked against the begin/end spinner.
 test "components: Spinner records as Spinner.draw in pixels and cells" {

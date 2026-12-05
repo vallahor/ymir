@@ -61,8 +61,10 @@ pub const TEXT_BYTES_MAX = 64 * 1024;
 /// The most component payload slots and bytes that one `mount` can hold.
 pub const SLOTS_MAX: u32 = 512;
 pub const SLOT_BYTES_MAX: u32 = 64 * 1024;
-/// Size of one hot element node, locked to <= 128 bytes.
-pub const NODE_BYTES: usize = @sizeOf(Node);
+comptime {
+    // Size of one hot element node, locked to <= 128 bytes.
+    std.debug.assert(@sizeOf(Node) <= 128);
+}
 
 /// A node of the frame's tree; `.none` is the result of a builder after a full array.
 pub const Element = enum(u32) {

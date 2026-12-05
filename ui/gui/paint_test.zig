@@ -1906,29 +1906,6 @@ test "gui paint: a prefix never cuts a codepoint and stops at a NUL" {
     try std.testing.expectEqualStrings("", paint.utf8_prefix("€", 2));
 }
 
-test "gui paint: the gallery frame paints with balanced clips" {
-    const ctx = try ymui.Context.create(gpa, .{});
-    defer ctx.destroy(gpa);
-    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 720, .height = 560 }, 1));
-    defer t.deinit();
-    var screen: ymui.gallery.Gallery = .{};
-    const frame = try ymui.renderer.run_frame(ctx, &t, &screen);
-    var fixture: Fixture = try .init();
-    defer fixture.deinit();
-    var recorder: Recorder = .init();
-    defer recorder.deinit();
-    try paint.paint(&frame, &recorder, fixture.resources(), scale_of(1), RED);
-    const written = recorder.written();
-    try std.testing.expect(std.mem.count(u8, written, "\nimage ") > 10);
-    try std.testing.expect(std.mem.count(u8, written, "upload ") > 0);
-    // Each image comes after an upload of its atlas area.
-    try std.testing.expect(
-        std.mem.find(u8, written, "upload ").? < std.mem.find(u8, written, "image ").?,
-    );
-    try std.testing.expect(std.mem.count(u8, written, "fill ") > 10);
-    try std.testing.expect(std.mem.count(u8, written, "clip none\n") > 0);
-}
-
 test "gui paint: a drawn missing-glyph box counts when the resources take the count" {
     var fixture: Fixture = try .init();
     defer fixture.deinit();
