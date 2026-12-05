@@ -51,6 +51,7 @@ const look_module = @import("../workers/look.zig");
 const link_module = @import("../workers/link.zig");
 const resume_note = @import("../workers/resume_note.zig");
 const focus_age_text = @import("../agent/focus.zig").age_text;
+const nets = @import("../nets/root.zig");
 
 gpa: Allocator,
 io: std.Io,
@@ -2428,14 +2429,6 @@ fn wait_helper(
         }
         break :for_ids names;
     };
-    // A wait on a net run's end is not built yet; the end comes as mail (docs/workers.md).
-    for (targets) |name| if (std.mem.startsWith(u8, name, Coordinator.NET_PREFIX)) return .{
-        .text = try arena.print(
-            "wait: {s} is a net run; its end comes as mail: wait{{mail=true}}",
-            .{name},
-        ),
-        .failed = true,
-    };
     const resolved = coordination.wait_targets(arena, targets) catch |err|
         return failed(arena, "wait", err);
     const targets_json = try std.json.Stringify.valueAlloc(arena, typed_wait.Targets{
@@ -2455,6 +2448,47 @@ fn wait_helper(
         };
         // After mail woke a wait, the later runs give their status without a wait.
         const view: WorkerView = if (outcome.event == null) .wait else .status;
+        if (std.mem.startsWith(u8, id, Coordinator.NET_PREFIX)) {
+            const until_ms = if (view == .wait) deadline orelse admitted_ms +| wait_ms else 0;
+            const net = coordination.wait_net(arena, id, until_ms, stop) catch |err|
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return .{
+                        .text = try arena.print("wait failed: {t}", .{err}),
+                        .failed = true,
+                    },
+                };
+            const state = switch (net) {
+                .steered => return .{ .text = STEER_NOTE, .failed = true },
+                .missing => return .{
+                    .text = try arena.print("worker: no net run {s}", .{
+                        id[Coordinator.NET_PREFIX.len..],
+                    }),
+                    .failed = true,
+                },
+                .found => |state| state,
+            };
+            const receipt = try coordination.coordinator.net_worker(arena, id, false);
+            if (receipt.failed) return receipt;
+            const end = net_ended(state);
+            const shown = if (end) receipt.text else try arena.print(
+                "{s}\n\nNo end after {d} s: you get a message when it ends.",
+                .{ receipt.text, @divTrunc(wait_ms, 1000) },
+            );
+            const word: []const u8 = if (end) "ended" else "timeout";
+            if (index > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
+            std.json.Stringify.value(id, .{}, &out.writer) catch return error.OutOfMemory;
+            out.writer.writeByte(':') catch return error.OutOfMemory;
+            std.json.Stringify.value(.{
+                .id = id,
+                .state = word,
+                .status = word,
+                .net_state = @tagName(state),
+                .text = shown,
+            }, .{}, &out.writer) catch return error.OutOfMemory;
+            text.writer.print("{s}\n", .{shown}) catch return error.OutOfMemory;
+            continue;
+        }
         const ended = if (view == .status)
             coordination.run_state(arena, id) catch |err| return failed(arena, "wait", err)
         else
@@ -4833,7 +4867,18 @@ fn coordination_script_text(
     return result.text;
 }
 
-const NET_RUN_SCRIPT =
+const NET_RUN_SCRIPT = NET_INBOX_TEXT ++
+    \\local function t(v) if type(v) == "table" then return v.text end return v end
+    \\local r = start{net = net, tokens = {job = {"first"}}}
+    \\local out = {t(r), t(worker{id = r.run}), t(worker{id = r.run, cancel = true}),
+    \\  t(worker{id = r.run}), select(2, pcall(worker, {id = r.run, cancel = true})),
+    \\  select(2, pcall(worker, {id = "net_nr_none"}))}
+    \\local text = table.concat(out, "\n--\n")
+    \\return (text:gsub(r.run:sub(5), "RUN"):gsub("digest=%x+", "digest=D"))
+;
+
+/// A script prefix: `net` holds the text of a net with one inbox place.
+const NET_INBOX_TEXT =
     \\local net = [[
     \\# net inbox
     \\
@@ -4860,13 +4905,7 @@ const NET_RUN_SCRIPT =
     \\|---|---|---|---|---|
     \\| finish | job | done | lua | - |
     \\]]
-    \\local function t(v) if type(v) == "table" then return v.text end return v end
-    \\local r = start{net = net, tokens = {job = {"first"}}}
-    \\local out = {t(r), t(worker{id = r.run}), t(worker{id = r.run, cancel = true}),
-    \\  t(worker{id = r.run}), select(2, pcall(worker, {id = r.run, cancel = true})),
-    \\  select(2, pcall(worker, {id = "net_nr_none"}))}
-    \\local text = table.concat(out, "\n--\n")
-    \\return (text:gsub(r.run:sub(5), "RUN"):gsub("digest=%x+", "digest=D"))
+    \\
 ;
 
 // no reference test: a net run as an actor is new (docs/workers.md, "Nets")
@@ -4896,6 +4935,33 @@ test "runner coordination: a net run starts under the caller, shows status and c
     );
 }
 
+// no reference test: a wait on a net run is new (docs/workers.md, "Start, msg, wait and plan")
+test "runner coordination: wait on a net run gives its end, a timeout or no run" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const text = try coordination_script_text(testing.allocator, memory.allocator(), NET_INBOX_TEXT ++
+        \\local r = start{net = net, tokens = {job = {"first"}}}
+        \\local first = wait{ids = {r.run}, seconds = 0}[r.run]
+        \\worker{id = r.run, cancel = true}
+        \\local second = wait{ids = {r.run}}[r.run]
+        \\local out = {first.id, first.state, first.status, first.net_state, first.text,
+        \\  second.state, second.net_state, second.text,
+        \\  select(2, pcall(wait, {ids = {"net_nr_none"}}))}
+        \\local text = table.concat(out, "\n--\n")
+        \\return (text:gsub(r.run:sub(5), "RUN"):gsub("digest=%x+", "digest=D"))
+    );
+    try testing.expectEqualStrings(
+        "net_RUN\n--\ntimeout\n--\ntimeout\n--\nrunning\n--\n" ++
+            "net RUN (inbox) state=running digest=D places={job=1, done=0} open=0" ++
+            "\n\nNo end after 0 s: you get a message when it ends." ++
+            "\n--\nended\n--\nstopped\n--\n" ++
+            "net RUN (inbox) state=stopped digest=D places={job=1, done=0} open=0" ++
+            "\n--\n" ++
+            "worker: no net run nr_none",
+        text,
+    );
+}
+
 test "runner coordination: a net start refuses worker fields, a bad net and bad tokens" {
     try expect_coordination_refusal(.main,
         \\return select(2, pcall(start, {net = "x", task = "t"}))
@@ -4907,9 +4973,6 @@ test "runner coordination: a net start refuses worker fields, a bad net and bad 
         \\return select(2, pcall(start, {net = "x", tokens = {job = "a"}}))
     , "start: tokens is a table of place names, each a list of strings, numbers or " ++
         "booleans: tokens={job={\"first\"}}");
-    try expect_coordination_refusal(.main,
-        \\return select(2, pcall(wait, {ids = {"net_nr_1"}}))
-    , "wait: net_nr_1 is a net run; its end comes as mail: wait{mail=true}");
     try expect_coordination_refusal(.reviewer,
         \\return select(2, pcall(start, {net = "x"}))
     , "start refused: a reviewer starts no workers; it reviews and reports");
@@ -6400,6 +6463,49 @@ fn poll_run_wait(
         return try coordination.run_state(arena, waiting.name);
     }
     return null;
+}
+
+/// What a wait on a net run found: its state at its end or at the deadline, no such run,
+/// or a steer message that ends the wait.
+const NetWait = union(enum) { found: nets.store.RunState, missing, steered };
+
+/// The polls of one net wait at most: a bell ring can end a slice early, so the deadline
+/// alone does not bound the loop.
+const NET_WAIT_POLLS_MAX: u32 = 4 * (24 * 3600 * 1000 / WAIT_SLICE_MS);
+
+/// A failed, stopped or ended net run fires nothing more: its owner got the end notice.
+fn net_ended(state: nets.store.RunState) bool {
+    return switch (state) {
+        .failed, .stopped, .ended => true,
+        .running, .paused => false,
+    };
+}
+
+/// Waits until net run `address` ("net_<run>") ends, `until_ms` (wall clock) passes, the
+/// codemode run stops or a steer message comes. The host's net driver moves the run; the
+/// state is read again each slice.
+fn wait_net(
+    coordination: *Coordination,
+    arena: Allocator,
+    address: []const u8,
+    until_ms: i64,
+    stop: *const std.atomic.Value(bool),
+) (FailError || nets.store.Error)!NetWait {
+    std.debug.assert(std.mem.startsWith(u8, address, Coordinator.NET_PREFIX));
+    var scratch: std.heap.ArenaAllocator = .init(arena);
+    defer scratch.deinit();
+    var state: nets.store.RunState = .running;
+    for (0..NET_WAIT_POLLS_MAX) |_| {
+        _ = scratch.reset(.retain_capacity);
+        state = try coordination.coordinator.net_state(scratch.allocator(), address) orelse
+            return .missing;
+        if (net_ended(state)) return .{ .found = state };
+        if (try coordination.steer_pending()) return .steered;
+        const left = until_ms -| coordination.clock.wall_ms();
+        if (left <= 0 or stop.load(.acquire)) return .{ .found = state };
+        _ = coordination.bell.wait(coordination.io, @min(left, WAIT_SLICE_MS));
+    }
+    return .{ .found = state };
 }
 
 fn wait_notice(arena: Allocator, row: *const db_module.Mail) Allocator.Error![]const u8 {

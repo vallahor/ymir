@@ -28,7 +28,7 @@ firings. A net gives each step that needs judgment to a worker.
 | status | `worker{id = "yw_..."}` | `worker{id = "net_<run>"}` |
 | stop | `worker{id, cancel = true}` | `worker{id = "net_<run>", cancel = true}` |
 | message | `msg{to = ID, text}` | `msg{to = "net_<run>", place = INBOX, text}` (see "The inbox table") |
-| wait for the end | `wait{ids = {ID}}` | `wait{mail = true}`: the end notice is mail |
+| wait for the end | `wait{ids = {ID}}` | `wait{ids = {"net_<run>"}}`, or `wait{mail = true}` |
 | plan step | `plan{}` starts a step's worker | not yet: a net is not a plan step owner |
 
 - `start{net}` takes only the fields `net` and `tokens`. Other fields refuse:
@@ -41,8 +41,11 @@ firings. A net gives each step that needs judgment to a worker.
   and the last error.
 - `worker{id = "net_<run>", cancel = true}` checks that the caller owns the run, ends the run's
   open worker operations and stops the run. A run that already ended has nothing to cancel.
-- `wait{ids = {"net_<run>"}}` is not built: it refuses with
-  `wait: net_<run> is a net run; its end comes as mail: wait{mail=true}`.
+- `wait{ids = {"net_<run>"}, seconds?}` waits until the run fails, stops or ends, or the wait
+  times out. Its entry has the shape of a worker's: `id`, `state` and `status` (`ended` or
+  `timeout`), `net_state` (the run state) and `text` (the status line of `worker{id}`; on a
+  timeout, then `No end after N s: you get a message when it ends.`). An unknown run refuses with
+  `worker: no net run <run>`. The end notice mail still comes.
 - The end notice of a net run is one mail row from `ymir` to the owner:
   `net NAME (RUN) STATE`, with `: FAILURE` when the run failed. It wakes a sleeping worker like the
   end notice of a worker.

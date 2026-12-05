@@ -2881,6 +2881,18 @@ fn net_start_tokens(
     return list.items;
 }
 
+/// The state of net run `address` ("net_<run>"); null: no such run. wait{} reads it each slice.
+pub fn net_state(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    address: []const u8,
+) nets.store.Error!?nets.store.RunState {
+    assert(std.mem.startsWith(u8, address, NET_PREFIX));
+    const summary = try nets.store.get_run(coordinator.db, arena, address[NET_PREFIX.len..]) orelse
+        return null;
+    return summary.state;
+}
+
 /// worker{id="net_<run>", cancel?}: the status of a net run (places, open ops, last error),
 /// or with cancel its stop. Only the caller that started the run cancels it.
 pub fn net_worker(
