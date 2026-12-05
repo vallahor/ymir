@@ -32,10 +32,20 @@ pub const Policy = struct {
 };
 
 pub const OpenError = private.OpenError;
+pub const OpenReadOnlyError = private.OpenReadOnlyError;
 
 /// Opens `path` after the owner checks; a missing file is made private first.
 pub fn open_store(path: [:0]const u8, refusal: *store.Refusal) OpenError!sqlite.Db {
     return private.open_consent(.plugins, path, refusal);
+}
+
+/// Opens an existing consent store read-only after the owner checks, without creating or
+/// writing the file or changing its journal mode.
+pub fn open_read_only(
+    path: [:0]const u8,
+    refusal: *store.Refusal,
+) OpenReadOnlyError!sqlite.Db {
+    return private.open_consent_read_only(.plugins, path, refusal);
 }
 
 /// The policy of plugin `id` for `root`; the default (no consent) when there is no row or the

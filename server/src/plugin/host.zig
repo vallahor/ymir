@@ -51,7 +51,7 @@ pins: [NATIVE_PINS_MAX]Pin = undefined,
 pin_count: u32 = 0,
 
 pub const PLUGINS_FOLDER = "plugins";
-const NATIVE_FOLDER = "native";
+const NATIVE_FOLDER = manifest_module.NATIVE_FOLDER;
 const PLUGINS_MAX = Registry.PLUGINS_MAX;
 const DIR_ENTRIES_MAX = PLUGINS_MAX * 8;
 const Location = enum { flat, native };
@@ -60,11 +60,7 @@ pub const Fingerprint = Package.Fingerprint;
 /// The most native instances a host makes: a library may have run code when it loaded, so
 /// it is never unloaded, and a reload of the same content uses its instance again.
 const NATIVE_PINS_MAX: u32 = 16;
-/// The folder of the private copy of one loaded library, in the state folder: the prefix,
-/// then random letters.
-const SNAPSHOT_PREFIX = "plugin-load-";
-const SNAPSHOT_TAG_BYTES = 16;
-const SnapshotName = [SNAPSHOT_PREFIX.len + SNAPSHOT_TAG_BYTES]u8;
+const SnapshotName = Package.SnapshotName;
 
 /// The native instance of one package id and fingerprint, or the memory that its library
 /// loaded and then failed.
@@ -156,9 +152,6 @@ pub const ReloadError = error{
     RegisterRefused,
     NativeFailedBefore,
     NativePinsMax,
-    NativeSnapshotCreate,
-    NativeSnapshotMode,
-    NativeSnapshotWrite,
 } || Package.LoadError || Registry.PublishError;
 pub const Error = InstallError || ChangeError || ReloadError;
 
@@ -211,18 +204,6 @@ pub fn describe(arena: Allocator, err: Error, diagnostics: Diagnostics) Allocato
             "plugin {s}: native generation limit reached; restart required",
             .{d.subject},
         ),
-        error.NativeSnapshotCreate => arena.print(
-            "plugin {s}: cannot create private native snapshot",
-            .{d.subject},
-        ),
-        error.NativeSnapshotMode => arena.print(
-            "plugin {s}: cannot restrict native snapshot permissions",
-            .{d.subject},
-        ),
-        error.NativeSnapshotWrite => arena.print(
-            "plugin {s}: cannot write native snapshot",
-            .{d.subject},
-        ),
         error.PluginsMax,
         error.DescriptorsMax,
         error.PluginTwice,
@@ -267,14 +248,15 @@ pub fn init(gpa: Allocator, io: Io, options: Options) Allocator.Error!Host {
 }
 
 pub fn deinit(host: *Host) void {
-    unload(host.gpa, host.active);
+    unload(host.gpa, host.io, host.active);
+    const state_path = std.fs.path.dirname(host.plugins_dir);
     for (host.pins[0..host.pin_count]) |*pin| {
         switch (pin.state) {
             .ready => |*native| native.deinit(),
             .failed => {},
         }
         // The library is closed: its private copy goes.
-        host.remove_snapshot(&pin.snapshot);
+        if (state_path) |dir| Package.remove_snapshot(host.io, dir, &pin.snapshot);
     }
     host.registry.deinit();
     host.gpa.free(host.root);
@@ -302,14 +284,15 @@ pub fn install(
         error.SourceOpen,
     );
     defer source_dir.close(io);
-    const read = switch (try Package.read_manifest(
+    const read = switch (try Package.admit(
         scratch,
         scratch,
         io,
         source_dir,
         source,
+        .install,
     )) {
-        .manifest => |read| read,
+        .admitted => |admitted| admitted,
         .refused => |why| return refuse(
             InstallError,
             diagnostics,
@@ -318,23 +301,6 @@ pub fn install(
         ),
     };
     const id = read.manifest.id;
-    if (std.mem.eql(u8, id, NATIVE_FOLDER)) return refuse(
-        InstallError,
-        diagnostics,
-        .{ .cause = "native is reserved for the native plugin folder" },
-        error.SourceRefused,
-    );
-    // The id names the package folder: a device name such as `con` or `com1` is no folder on
-    // Windows.
-    switch (Package.NAME_RULES) {
-        .posix => {},
-        .windows => if (!Package.windows_name_valid(id)) return refuse(
-            InstallError,
-            diagnostics,
-            .{ .cause = try scratch.print("the id {s} is a reserved Windows name", .{id}) },
-            error.SourceRefused,
-        ),
-    }
     Io.Dir.cwd().createDirPath(io, host.plugins_dir) catch return error.FolderMake;
     const stat = Io.Dir.cwd().statFile(
         io,
@@ -555,16 +521,19 @@ fn scan(host: *Host, arena: Allocator, purpose: Purpose) Allocator.Error![]Found
     const found = try arena.alloc(Found, ids.items.len);
     var db: ?sqlite.Db = null;
     var store_error: []const u8 = "";
-    if (Io.Dir.cwd().access(io, host.store_path, .{})) |_| {
+    if (host.store_path.len > 0) {
         var refusal: store.Refusal = .{};
-        db = consent.open_store(host.store_path, &refusal) catch |err| blk: {
-            store_error = try arena.print(
-                "the plugin consent store is not used: {t}",
-                .{err},
-            );
-            break :blk null;
+        db = consent.open_read_only(host.store_path, &refusal) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => blk: {
+                store_error = try arena.print(
+                    "the plugin consent store is not used: {t}",
+                    .{err},
+                );
+                break :blk null;
+            },
         };
-    } else |_| {}
+    }
     defer if (db) |*open| open.close();
     for (ids.items, found) |id, *slot| {
         var policy: ?consent.Effective = null;
@@ -663,8 +632,8 @@ fn find_at(
     };
     defer dir.close(io);
     const path = try host.package_path(arena, id, location);
-    const read = switch (try Package.read_manifest(arena, arena, io, dir, path)) {
-        .manifest => |read| read,
+    const read = switch (try Package.admit(arena, arena, io, dir, path, .install)) {
+        .admitted => |admitted| admitted,
         .refused => |why| return .{ .id = id, .@"error" = why },
     };
     const manifest = read.manifest;
@@ -719,28 +688,11 @@ fn fingerprint_of(host: *Host, scratch: Allocator, found: Found) Allocator.Error
     const path = try host.package_path(scratch, found.id, found.location);
     var dir = host.open_package(found) catch return null;
     defer dir.close(io);
-    const read = switch (try Package.read_manifest(scratch, scratch, io, dir, path)) {
-        .manifest => |read| read,
+    const read = switch (try Package.admit(scratch, scratch, io, dir, path, .install)) {
+        .admitted => |admitted| admitted,
         .refused => return null,
     };
     return Package.content_fingerprint(io, dir, read.text, read.manifest, null);
-}
-
-/// The bytes of the file `path` of the package in `dir`, or null when it does not read.
-fn read_entry(
-    scratch: Allocator,
-    io: Io,
-    dir: Io.Dir,
-    path: []const u8,
-) Allocator.Error!?[]const u8 {
-    const file = Package.open_file(io, dir, path) catch return null;
-    defer file.close(io);
-    var reader = file.reader(io, &.{});
-    return reader.interface.allocRemaining(scratch, .limited(FILE_BYTES_MAX)) catch |err|
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.ReadFailed, error.StreamTooLong => return null,
-        };
 }
 
 /// Loads, registers and publishes every trusted and enabled server plugin as one set. On a
@@ -760,7 +712,7 @@ pub fn reload(
     const next = try host.gpa.alloc(Package, count);
     var loaded: usize = 0;
     errdefer {
-        for (next[0..loaded]) |*package| package.deinit();
+        for (next[0..loaded]) |*package| package.deinit(host.io);
         host.gpa.free(next);
     }
     const batches = try scratch.alloc(Registry.Batch, count);
@@ -774,14 +726,43 @@ pub fn reload(
             error.PluginFolderOpen,
         );
         defer dir.close(host.io);
+        const admitted = switch (try Package.admit(
+            scratch,
+            scratch,
+            host.io,
+            dir,
+            path,
+            .{ .execute = .{ .store_path = host.store_path, .root = host.root } },
+        )) {
+            .admitted => |admitted| admitted,
+            .refused => |why| return refuse(
+                ReloadError,
+                diagnostics,
+                .{ .subject = item.id, .package = .{ .manifest = why } },
+                error.ManifestRefused,
+            ),
+        };
+        const trust = admitted.trust.?;
+        if (!std.mem.eql(u8, trust.id, item.id) or
+            trust.runtime != item.runtime.? or
+            !std.mem.eql(u8, &trust.fingerprint, &item.fingerprint.?))
+        {
+            return refuse(
+                ReloadError,
+                diagnostics,
+                .{ .subject = item.id },
+                error.ContentChanged,
+            );
+        }
         const package_diagnostics = if (diagnostics) |out| &out.package else null;
-        const result: (ReloadError || Allocator.Error)!void = switch (item.runtime.?) {
+        const result: (ReloadError || Allocator.Error)!void = switch (trust.runtime) {
             .lua => host.load_lua(
                 &next[loaded],
                 scratch,
                 dir,
                 path,
                 item,
+                trust,
                 package_diagnostics,
             ),
             .native => host.load_native(
@@ -790,6 +771,7 @@ pub fn reload(
                 dir,
                 path,
                 item,
+                trust,
                 package_diagnostics,
             ),
         };
@@ -815,13 +797,12 @@ pub fn reload(
     assert(loaded == count);
     try host.registry.publish(scratch, batches, if (diagnostics) |out| &out.publish else null);
     errdefer comptime unreachable;
-    unload(host.gpa, host.active);
+    unload(host.gpa, host.io, host.active);
     host.active = next;
     host.revoked = .empty;
 }
 
-/// Loads the Lua package `item` in `dir` into `package`, only with the runtime and the
-/// content whose fingerprint the scan checked for its trust.
+/// Loads the Lua package `item` in `dir` into `package`, only with the admitted `trust`.
 fn load_lua(
     host: *Host,
     package: *Package,
@@ -829,10 +810,10 @@ fn load_lua(
     dir: Io.Dir,
     root: []const u8,
     item: Found,
+    trust: Package.Trust,
     diagnostics: ?*Package.Diagnostics,
 ) (ReloadError || Allocator.Error)!void {
-    // A selected package was hashed for its trust.
-    const trust: Package.Trust = .{ .runtime = .lua, .fingerprint = item.fingerprint.? };
+    assert(trust.runtime == .lua);
     return package.load(
         host.gpa,
         scratch,
@@ -842,13 +823,15 @@ fn load_lua(
         item.config,
         host.harness,
         trust,
+        "",
         diagnostics,
     );
 }
 
-/// Loads the native package `item` in `dir` into `package`. The instance of one id and
-/// fingerprint is made once and serves every later reload; a library that loaded and then
-/// failed does not load again. On a refusal `diagnostics` gets the detail.
+/// Loads the native package `item` in `dir` into `package`, only with the admitted `trust`.
+/// The instance of one id and fingerprint is made once and serves every later reload; a
+/// library that loaded and then failed does not load again. On a refusal `diagnostics` gets
+/// the detail.
 fn load_native(
     host: *Host,
     package: *Package,
@@ -856,30 +839,42 @@ fn load_native(
     dir: Io.Dir,
     root: []const u8,
     item: Found,
+    trust: Package.Trust,
     diagnostics: ?*Package.Diagnostics,
 ) (ReloadError || Allocator.Error)!void {
-    // A selected package was hashed for its trust.
-    const fingerprint = item.fingerprint.?;
+    assert(trust.runtime == .native);
     package.arena = .init(host.gpa);
     errdefer package.arena.deinit();
+    package.snapshot = null;
     const arena = package.arena.allocator();
-    const read = switch (try Package.read_manifest(arena, scratch, host.io, dir, root)) {
-        .manifest => |read| read,
+    const read = switch (try Package.admit(arena, scratch, host.io, dir, root, .install)) {
+        .admitted => |admitted| admitted,
         .refused => |why| {
             if (diagnostics) |out| out.* = .{ .manifest = why };
             return error.ManifestRefused;
         },
     };
     const manifest = read.manifest;
-    const index = host.pin_index(item.id, fingerprint) orelse index: {
+    if (!std.mem.eql(u8, manifest.id, trust.id) or manifest.runtime != trust.runtime) {
+        return error.ContentChanged;
+    }
+    const index = host.pin_index(trust.id, trust.fingerprint) orelse index: {
         // Only the bytes with the trusted fingerprint load: content that changed after the
-        // check of the scan is refused before any of its code runs.
-        const entry = try read_entry(scratch, host.io, dir, manifest.entry) orelse
+        // admission check is refused before any of its code runs.
+        const entry = try Package.read_entry(scratch, host.io, dir, manifest.entry) orelse
             return error.ContentChanged;
         const now = Package.content_fingerprint(host.io, dir, read.text, manifest, entry) orelse
             return error.ContentChanged;
-        if (!std.mem.eql(u8, &now, &fingerprint)) return error.ContentChanged;
-        break :index try host.make_pin(scratch, root, manifest.entry, entry, item, diagnostics);
+        if (!std.mem.eql(u8, &now, &trust.fingerprint)) return error.ContentChanged;
+        break :index try host.make_pin(
+            scratch,
+            root,
+            manifest.entry,
+            entry,
+            item.config,
+            trust,
+            diagnostics,
+        );
     };
     const native = switch (host.pins[index].state) {
         .ready => |*ready| ready,
@@ -897,7 +892,7 @@ fn pin_index(host: *const Host, id: []const u8, fingerprint: Fingerprint) ?u32 {
     return null;
 }
 
-/// Loads the library of `item` from a private copy of `bytes`, the hashed content of its
+/// Loads the library of `trust` from a private copy of `bytes`, the hashed content of its
 /// `entry`, and keeps its instance, or its failure once it loaded. The copy stays while the
 /// library is loaded, so the trusted fingerprint names the bytes that run.
 fn make_pin(
@@ -906,102 +901,58 @@ fn make_pin(
     root: []const u8,
     entry: []const u8,
     bytes: []const u8,
-    item: Found,
+    config: []const u8,
+    trust: Package.Trust,
     diagnostics: ?*Package.Diagnostics,
 ) (ReloadError || Allocator.Error)!u32 {
     if (host.pin_count == NATIVE_PINS_MAX) return error.NativePinsMax;
     assert(host.pin_count < NATIVE_PINS_MAX);
-    assert(item.id.len <= manifest_module.ID_BYTES_MAX);
+    assert(trust.id.len <= manifest_module.ID_BYTES_MAX);
     const slot = &host.pins[host.pin_count];
-    slot.id_len = @intCast(item.id.len);
-    @memcpy(slot.id[0..item.id.len], item.id);
-    slot.fingerprint = item.fingerprint.?;
+    slot.id_len = @intCast(trust.id.len);
+    @memcpy(slot.id[0..trust.id.len], trust.id);
+    slot.fingerprint = trust.fingerprint;
     const state_path = std.fs.path.dirname(host.plugins_dir) orelse
         return error.NativeSnapshotCreate;
-    const base = std.fs.path.basename(entry);
-    const installed = try std.fs.path.join(scratch, &.{ root, entry });
-    slot.snapshot = try host.write_snapshot(base, bytes);
-    const path = std.fs.path.join(scratch, &.{ state_path, &slot.snapshot, base }) catch |err| {
-        host.remove_snapshot(&slot.snapshot);
-        return err;
-    };
+    var snapshot: ?SnapshotName = null;
     var refused: NativePlugin.Diagnostics = .{};
     var native: NativePlugin = undefined;
-    native.load(host.gpa, scratch, path, item.config, &refused) catch |err| {
-        // A refusal names the installed file, not its private copy.
-        if (refused.path.len > 0) refused.path = installed;
-        switch (err) {
-            error.OutOfMemory => {
-                // No pin keeps the copy.
-                host.remove_snapshot(&slot.snapshot);
-                return error.OutOfMemory;
-            },
-            error.LibraryOpen => {
-                // The library did not load, so none of its code ran: a later reload tries
-                // again, and no pin keeps the copy.
-                host.remove_snapshot(&slot.snapshot);
-                if (diagnostics) |out| out.* = .{ .native = refused };
-                return error.LibraryOpen;
-            },
-            else => |failure| {
-                slot.state = .failed;
-                host.pin_count += 1;
-                if (diagnostics) |out| out.* = .{ .native = refused };
-                return failure;
-            },
-        }
+    Package.load_native_snapshot(
+        &native,
+        host.gpa,
+        scratch,
+        host.io,
+        state_path,
+        root,
+        entry,
+        bytes,
+        config,
+        &snapshot,
+        &refused,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.LibraryOpen,
+        error.NativeSnapshotCreate,
+        error.NativeSnapshotMode,
+        error.NativeSnapshotWrite,
+        => |open_err| {
+            // The library did not load, so none of its code ran: a later reload tries again,
+            // and no pin keeps the copy.
+            if (diagnostics) |out| out.* = .{ .native = refused };
+            return open_err;
+        },
+        else => |failure| {
+            slot.snapshot = snapshot.?;
+            slot.state = .failed;
+            host.pin_count += 1;
+            if (diagnostics) |out| out.* = .{ .native = refused };
+            return failure;
+        },
     };
+    slot.snapshot = snapshot.?;
     slot.state = .{ .ready = native };
     host.pin_count += 1;
     return host.pin_count - 1;
-}
-
-/// Writes `bytes` as the file `name` in a new folder of the state folder that only its owner
-/// opens, and gives the folder's name.
-fn write_snapshot(host: *Host, name: []const u8, bytes: []const u8) ReloadError!SnapshotName {
-    const io = host.io;
-    const windows = builtin.os.tag == .windows;
-    const state_path = std.fs.path.dirname(host.plugins_dir) orelse
-        return error.NativeSnapshotCreate;
-    var state = Io.Dir.cwd().openDir(io, state_path, .{}) catch
-        return error.NativeSnapshotCreate;
-    defer state.close(io);
-    var snapshot: SnapshotName = undefined;
-    @memcpy(snapshot[0..SNAPSHOT_PREFIX.len], SNAPSHOT_PREFIX);
-    const tag = snapshot[SNAPSHOT_PREFIX.len..];
-    io.random(tag);
-    for (tag) |*c| c.* = 'a' + c.* % 26;
-    const folder_mode: Io.File.Permissions = if (windows) .default_dir else .fromMode(0o700);
-    state.createDir(io, &snapshot, folder_mode) catch return error.NativeSnapshotCreate;
-    errdefer host.remove_snapshot(&snapshot);
-    var folder = Package.open_folder(io, state, &snapshot, .{}) catch
-        return error.NativeSnapshotCreate;
-    defer folder.close(io);
-    // The mode of a new folder passes through the umask: set it again, as a whole.
-    if (!windows) folder.setPermissions(io, .fromMode(0o700)) catch
-        return error.NativeSnapshotMode;
-    const file_mode: Io.File.Permissions = if (windows) .default_file else .fromMode(0o700);
-    folder.writeFile(io, .{
-        .sub_path = name,
-        .data = bytes,
-        .flags = .{ .exclusive = true, .permissions = file_mode },
-    }) catch return error.NativeSnapshotWrite;
-    return snapshot;
-}
-
-/// Removes the private copy folder `snapshot` from the state folder.
-fn remove_snapshot(host: *Host, snapshot: *const SnapshotName) void {
-    const io = host.io;
-    const state_path = std.fs.path.dirname(host.plugins_dir) orelse return;
-    var state = Io.Dir.cwd().openDir(io, state_path, .{}) catch |err| {
-        std.log.debug("plugins: the state folder does not open: {t}", .{err});
-        return;
-    };
-    defer state.close(io);
-    state.deleteTree(io, snapshot) catch |err| std.log.debug(
-        "plugins: the native snapshot {s} stays: {t}",
-        .{ snapshot, err },
-    );
 }
 
 /// The installed plugins and the published set as JSON:
@@ -1488,8 +1439,8 @@ fn active_index(host: *const Host, id: []const u8) ?usize {
     return null;
 }
 
-fn unload(gpa: Allocator, packages: []Package) void {
-    for (packages) |*package| package.deinit();
+fn unload(gpa: Allocator, io: Io, packages: []Package) void {
+    for (packages) |*package| package.deinit(io);
     gpa.free(packages);
 }
 
@@ -2356,10 +2307,15 @@ test "plugin host: a native library changed after its trust check does not load"
     const root = try host.package_path(arena, found[0].id, found[0].location);
     var dir = try host.open_package(found[0]);
     defer dir.close(testing.io);
+    const trust: Package.Trust = .{
+        .id = found[0].id,
+        .runtime = found[0].runtime.?,
+        .fingerprint = found[0].fingerprint.?,
+    };
     var package: Package = undefined;
     try testing.expectError(
         error.ContentChanged,
-        host.load_native(&package, arena, dir, root, found[0], null),
+        host.load_native(&package, arena, dir, root, found[0], trust, null),
     );
     try testing.expectEqual(0, host.pin_count);
 }
@@ -2388,10 +2344,15 @@ test "plugin host: a trusted Lua plugin whose manifest turns native after the ch
     const root = try host.package_path(arena, found[0].id, found[0].location);
     var dir = try host.open_package(found[0]);
     defer dir.close(testing.io);
+    const trust: Package.Trust = .{
+        .id = found[0].id,
+        .runtime = found[0].runtime.?,
+        .fingerprint = found[0].fingerprint.?,
+    };
     var package: Package = undefined;
     try testing.expectError(
         error.ContentChanged,
-        host.load_lua(&package, arena, dir, root, found[0], null),
+        host.load_lua(&package, arena, dir, root, found[0], trust, null),
     );
 }
 
@@ -2418,10 +2379,15 @@ test "plugin host: a trusted Lua plugin whose entry changed after the check does
     const root = try host.package_path(arena, found[0].id, found[0].location);
     var dir = try host.open_package(found[0]);
     defer dir.close(testing.io);
+    const trust: Package.Trust = .{
+        .id = found[0].id,
+        .runtime = found[0].runtime.?,
+        .fingerprint = found[0].fingerprint.?,
+    };
     var package: Package = undefined;
     try testing.expectError(
         error.ContentChanged,
-        host.load_lua(&package, arena, dir, root, found[0], null),
+        host.load_lua(&package, arena, dir, root, found[0], trust, null),
     );
 }
 
@@ -2981,6 +2947,66 @@ test "plugin host: a command call of a service plugin sends nothing" {
     try testing.expectEqual(@as(u32, 0), fake.sends);
 }
 
+test "plugin host: install and policy changes refuse reserved Windows ids and native" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    const arena = fixture.arena();
+    for ([_][]const u8{ "con", "CON", "nul", "com1", "lpt1", "aux", "prn", "native" }) |id| {
+        const manifest = try arena.print(
+            "{{\"id\":\"{s}\",\"version\":\"1\",\"contract\":1,\"experimental\":true," ++
+                "\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}}",
+            .{id},
+        );
+        try fixture.write_source(manifest, ENTRY);
+        try testing.expectError(
+            error.SourceRefused,
+            host.install(arena, try fixture.path("source"), null),
+        );
+        try testing.expectError(error.IdInvalid, host.set(arena, id, .trust, null));
+    }
+}
+
+test "plugin host: a pinned native plugin with a tampered manifest does not load" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    const arena = fixture.arena();
+    try write_native_fixture(&fixture, "state/plugins/hello-c");
+    try host.set(arena, "hello-c", .trust, null);
+    try host.set(arena, "hello-c", .enable, null);
+    try host.reload(arena, null);
+    try testing.expectEqual(1, host.pin_count);
+    const found = try host.scan(arena, .reload);
+    try testing.expectEqual(1, found.len);
+    const tampered = "{\"id\":\"other-id\",\"version\":\"1\",\"contract\":1," ++
+        "\"experimental\":true,\"runtime\":\"native\",\"entry\":\"plugin.so\"," ++
+        "\"roles\":\"server\"}";
+    try fixture.tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "state/plugins/hello-c/plugin.json", .data = tampered },
+    );
+    const root = try host.package_path(arena, found[0].id, found[0].location);
+    var dir = try host.open_package(found[0]);
+    defer dir.close(testing.io);
+    const trust: Package.Trust = .{
+        .id = found[0].id,
+        .runtime = found[0].runtime.?,
+        .fingerprint = found[0].fingerprint.?,
+    };
+    var package: Package = undefined;
+    try testing.expectError(
+        error.ContentChanged,
+        host.load_native(&package, arena, dir, root, found[0], trust, null),
+    );
+}
+
 test "plugin host: a service tool on a host with no service I/O fails" {
     try skip_on_windows();
     var fixture: Fixture = undefined;
@@ -3001,4 +3027,43 @@ test "plugin host: a service tool on a host with no service I/O fails" {
         "this server sends no service requests for plugin tools",
         outcome.text,
     );
+}
+
+test "plugin host: reload waits out a brief exclusive lock on plugins.db" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    const arena = fixture.arena();
+    try fixture.activate(&host);
+    try testing.expect(host.active_index("demo") != null);
+    var refusal: store.Refusal = .{};
+    var writer = try consent.open_store(host.store_path, &refusal);
+    defer writer.close();
+    // Hold an exclusive lock (blocking readers too) longer than the 50 ms read-only timeout.
+    try writer.exec("PRAGMA locking_mode = EXCLUSIVE");
+    try writer.exec("BEGIN EXCLUSIVE");
+    try writer.exec("DELETE FROM plugin_policy WHERE plugin_id = '__lock_test__'");
+    const Holder = struct {
+        db: *sqlite.Db,
+        fn release(self: *@This()) void {
+            testing.io.sleep(.fromMilliseconds(150), .awake) catch |err| {
+                std.log.warn("plugin lock sleep: {t}", .{err});
+                return;
+            };
+            self.db.exec("COMMIT") catch |err|
+                std.log.warn("plugin lock commit: {t}", .{err});
+            self.db.exec("PRAGMA locking_mode = NORMAL") catch |err|
+                std.log.warn("plugin lock mode: {t}", .{err});
+            self.db.exec("SELECT 1 FROM plugin_policy LIMIT 1") catch |err|
+                std.log.warn("plugin lock read: {t}", .{err});
+        }
+    };
+    var holder: Holder = .{ .db = &writer };
+    const thread = try std.Thread.spawn(.{}, Holder.release, .{&holder});
+    defer thread.join();
+    try host.reload(arena, null);
+    try testing.expect(host.active_index("demo") != null);
 }

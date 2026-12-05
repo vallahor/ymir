@@ -96,11 +96,260 @@ pub const Block = union(enum) {
 /// Skill text from a folded row, in its original order in the session.
 pub const FoldSkill = struct { row: i64, block: Block };
 
+/// The provider that produced an assistant message or receives a request.
+pub const Provider = enum(u8) {
+    /// Legacy message or fixture whose producing provider was not recorded.
+    unrecorded,
+    /// A custom or unrecognized provider id, disambiguated by `Producer.other_hash`.
+    other,
+    anthropic,
+    claude_subscription,
+    openai,
+    openai_chatgpt,
+    openai_codex,
+    antigravity,
+    openrouter,
+    google,
+    deepseek,
+    mistral,
+    groq,
+    cerebras,
+    fireworks,
+    together,
+    xai,
+    nvidia,
+    vercel_ai_gateway,
+    moonshotai,
+    zai,
+    zai_api,
+
+    const MAP = std.StaticStringMap(Provider).initComptime(.{
+        .{ "anthropic", .anthropic },
+        .{ "claude-subscription", .claude_subscription },
+        .{ "openai", .openai },
+        .{ "openai-chatgpt", .openai_chatgpt },
+        .{ "openai-codex", .openai_codex },
+        .{ "antigravity", .antigravity },
+        .{ "openrouter", .openrouter },
+        .{ "google", .google },
+        .{ "deepseek", .deepseek },
+        .{ "mistral", .mistral },
+        .{ "groq", .groq },
+        .{ "cerebras", .cerebras },
+        .{ "fireworks", .fireworks },
+        .{ "together", .together },
+        .{ "xai", .xai },
+        .{ "nvidia", .nvidia },
+        .{ "vercel-ai-gateway", .vercel_ai_gateway },
+        .{ "moonshotai", .moonshotai },
+        .{ "zai", .zai },
+        .{ "zai-api", .zai_api },
+    });
+
+    pub fn parse(id: []const u8) Provider {
+        if (id.len == 0) return .unrecorded;
+        return MAP.get(id) orelse .other;
+    }
+};
+
+/// The model family that produced a thinking block or receives a request.
+pub const ModelFamily = enum(u8) {
+    unrecorded,
+    other,
+    claude_opus_5_5,
+    claude_opus_5,
+    claude_opus_4_8,
+    claude_opus_4_7,
+    claude_opus_4_6,
+    claude_opus_4_5,
+    claude_opus_4,
+    claude_opus,
+    claude_sonnet_5_5,
+    claude_sonnet_5,
+    claude_sonnet_4_6,
+    claude_sonnet_4_5,
+    claude_sonnet_4,
+    claude_sonnet,
+    claude_haiku_5_5,
+    claude_haiku_5,
+    claude_haiku_4_5,
+    claude_haiku,
+    claude_fable_5_2,
+    claude_fable_5,
+    claude_fable,
+    claude_3_7_sonnet,
+    claude_3_5_sonnet,
+    claude_3_5_haiku,
+    claude_3,
+    gpt_6_2_astra,
+    gpt_6_2_sol,
+    gpt_6_2,
+    gpt_6,
+    gpt_5_4,
+    gpt_5_3,
+    gpt_5_2_codex,
+    gpt_5_2,
+    gpt_5_1_codex,
+    gpt_5_1,
+    gpt_5_codex,
+    gpt_5_mini,
+    gpt_5_nano,
+    gpt_5,
+    gpt_4,
+    codex,
+    o4_mini,
+    o4,
+    o3_pro,
+    o3_mini,
+    o3,
+    o1_pro,
+    o1_mini,
+    o1,
+    glm_5,
+    glm_4,
+    gemini_4,
+    gemini_3,
+    gemini_2,
+    deepseek,
+    kimi,
+    grok,
+    mistral,
+
+    const Prefix = struct { prefix: []const u8, family: ModelFamily };
+    // Ordered most-specific prefix first.
+    const PREFIXES = [_]Prefix{
+        .{ .prefix = "claude-opus-5-5", .family = .claude_opus_5_5 },
+        .{ .prefix = "claude-opus-5", .family = .claude_opus_5 },
+        .{ .prefix = "claude-opus-4-8", .family = .claude_opus_4_8 },
+        .{ .prefix = "claude-opus-4-7", .family = .claude_opus_4_7 },
+        .{ .prefix = "claude-opus-4-6", .family = .claude_opus_4_6 },
+        .{ .prefix = "claude-opus-4-5", .family = .claude_opus_4_5 },
+        .{ .prefix = "claude-opus-4", .family = .claude_opus_4 },
+        .{ .prefix = "claude-opus-", .family = .claude_opus },
+        .{ .prefix = "claude-sonnet-5-5", .family = .claude_sonnet_5_5 },
+        .{ .prefix = "claude-sonnet-5", .family = .claude_sonnet_5 },
+        .{ .prefix = "claude-sonnet-4-6", .family = .claude_sonnet_4_6 },
+        .{ .prefix = "claude-sonnet-4-5", .family = .claude_sonnet_4_5 },
+        .{ .prefix = "claude-sonnet-4", .family = .claude_sonnet_4 },
+        .{ .prefix = "claude-sonnet-", .family = .claude_sonnet },
+        .{ .prefix = "claude-haiku-5-5", .family = .claude_haiku_5_5 },
+        .{ .prefix = "claude-haiku-5", .family = .claude_haiku_5 },
+        .{ .prefix = "claude-haiku-4-5", .family = .claude_haiku_4_5 },
+        .{ .prefix = "claude-haiku-", .family = .claude_haiku },
+        .{ .prefix = "claude-fable-5-2", .family = .claude_fable_5_2 },
+        .{ .prefix = "claude-fable-5", .family = .claude_fable_5 },
+        .{ .prefix = "claude-fable-", .family = .claude_fable },
+        .{ .prefix = "claude-3-7-sonnet", .family = .claude_3_7_sonnet },
+        .{ .prefix = "claude-3-5-sonnet", .family = .claude_3_5_sonnet },
+        .{ .prefix = "claude-3-5-haiku", .family = .claude_3_5_haiku },
+        .{ .prefix = "claude-3-", .family = .claude_3 },
+        .{ .prefix = "gpt-6.2-astra", .family = .gpt_6_2_astra },
+        .{ .prefix = "gpt-6.2-sol", .family = .gpt_6_2_sol },
+        .{ .prefix = "gpt-6.2", .family = .gpt_6_2 },
+        .{ .prefix = "gpt-6", .family = .gpt_6 },
+        .{ .prefix = "gpt-5.4", .family = .gpt_5_4 },
+        .{ .prefix = "gpt-5.3", .family = .gpt_5_3 },
+        .{ .prefix = "gpt-5.2-codex", .family = .gpt_5_2_codex },
+        .{ .prefix = "gpt-5.2", .family = .gpt_5_2 },
+        .{ .prefix = "gpt-5.1-codex", .family = .gpt_5_1_codex },
+        .{ .prefix = "gpt-5.1", .family = .gpt_5_1 },
+        .{ .prefix = "gpt-5-codex", .family = .gpt_5_codex },
+        .{ .prefix = "gpt-5-mini", .family = .gpt_5_mini },
+        .{ .prefix = "gpt-5-nano", .family = .gpt_5_nano },
+        .{ .prefix = "gpt-5", .family = .gpt_5 },
+        .{ .prefix = "gpt-4", .family = .gpt_4 },
+        .{ .prefix = "codex-", .family = .codex },
+        .{ .prefix = "o4-mini", .family = .o4_mini },
+        .{ .prefix = "o4", .family = .o4 },
+        .{ .prefix = "o3-pro", .family = .o3_pro },
+        .{ .prefix = "o3-mini", .family = .o3_mini },
+        .{ .prefix = "o3", .family = .o3 },
+        .{ .prefix = "o1-pro", .family = .o1_pro },
+        .{ .prefix = "o1-mini", .family = .o1_mini },
+        .{ .prefix = "o1", .family = .o1 },
+        .{ .prefix = "glm-5", .family = .glm_5 },
+        .{ .prefix = "glm-4", .family = .glm_4 },
+        .{ .prefix = "gemini-4", .family = .gemini_4 },
+        .{ .prefix = "gemini-3", .family = .gemini_3 },
+        .{ .prefix = "gemini-2", .family = .gemini_2 },
+        .{ .prefix = "deepseek", .family = .deepseek },
+        .{ .prefix = "kimi", .family = .kimi },
+        .{ .prefix = "grok", .family = .grok },
+        .{ .prefix = "mistral", .family = .mistral },
+    };
+
+    pub fn parse(model_id: []const u8) ModelFamily {
+        if (model_id.len == 0) return .unrecorded;
+        // Router model ids may carry a vendor prefix such as `anthropic/claude-opus-4-7`.
+        const bare = if (std.mem.findLast(u8, model_id, "/")) |slash|
+            model_id[slash + 1 ..]
+        else
+            model_id;
+        if (bare.len == 0) return .unrecorded;
+        for (PREFIXES) |entry| {
+            if (std.ascii.startsWithIgnoreCase(bare, entry.prefix)) return entry.family;
+        }
+        return .other;
+    }
+};
+
+/// The provider and model family of an assistant message or request target.
+pub const Producer = struct {
+    provider: Provider = .unrecorded,
+    family: ModelFamily = .unrecorded,
+    /// Disambiguates `.other` custom provider or model ids without storing strings.
+    other_hash: u64 = 0,
+
+    pub const unrecorded: Producer = .{};
+
+    pub fn from_parts(provider_id: []const u8, model_id: []const u8) Producer {
+        const provider = Provider.parse(provider_id);
+        const family = ModelFamily.parse(model_id);
+        var hash: u64 = 0;
+        if (provider == .other or family == .other) {
+            const p_part = if (provider == .other) provider_id else "";
+            const m_part = if (family == .other) model_id else "";
+            const seed = std.hash.XxHash3.hash(p_part.len, p_part);
+            hash = std.hash.XxHash3.hash(seed ^ m_part.len, m_part);
+        }
+        return .{ .provider = provider, .family = family, .other_hash = hash };
+    }
+
+    /// Parses a transcript `"provider/model"` string; empty or without `/` is unrecorded.
+    pub fn from_model(full: []const u8) Producer {
+        const provider_id, const model_id = std.mem.cutScalar(u8, full, '/') orelse
+            return .unrecorded;
+        if (provider_id.len == 0 or model_id.len == 0) return .unrecorded;
+        return from_parts(provider_id, model_id);
+    }
+
+    /// Whether thinking produced by `producer` can be sent back to `target`.
+    /// Returns null when `producer` is unrecorded so the wire falls back to signature shape.
+    pub fn matches_target(producer: Producer, target: Producer) ?bool {
+        if (producer.provider == .unrecorded and producer.family == .unrecorded) return null;
+        if (producer.provider == .unrecorded or target.provider == .unrecorded) return false;
+        if (producer.family == .unrecorded or target.family == .unrecorded) return false;
+        if (producer.provider != target.provider) return false;
+        if (producer.family != target.family) return false;
+        if (producer.provider == .other or producer.family == .other) {
+            return producer.other_hash == target.other_hash;
+        }
+        return true;
+    }
+
+    /// True when `producer` matches `target`, or when `producer` was not recorded.
+    pub fn compatible_for(producer: Producer, target: Producer) bool {
+        return producer.matches_target(target) orelse true;
+    }
+};
+
 pub const Message = struct {
     role: Role,
     blocks: []const Block,
     /// The provider may cache through this message in the projected request.
     cache: bool = false,
+    /// The provider and model family that produced this assistant message.
+    producer: Producer = .unrecorded,
 };
 
 /// Thinking is adaptive (the model decides) or off. Side calls (fold summary, plugin model,
@@ -351,3 +600,33 @@ pub const Event = union(enum) {
 /// The events of one frame go into a list with a fixed capacity.
 pub const EVENTS_PER_FRAME_MAX: u32 = 64;
 pub const EventList = std.ArrayList(Event);
+
+const testing = std.testing;
+
+test "providers types: Producer distinguishes providers, model families and custom ids" {
+    const opus = Producer.from_model("anthropic/claude-opus-4-7");
+    const opus_dated = Producer.from_parts("anthropic", "claude-opus-4-7-20260401");
+    const sonnet = Producer.from_model("anthropic/claude-sonnet-4-6");
+    const claude_sub = Producer.from_model("claude-subscription/claude-opus-4-7");
+    const sol = Producer.from_model("openai-chatgpt/gpt-6.2-sol");
+    const astra = Producer.from_model("openai-chatgpt/gpt-6.2-astra");
+    const openai_sol = Producer.from_model("openai/gpt-6.2-sol");
+    const custom_a = Producer.from_model("custom-proxy-a/model-x");
+    const custom_a2 = Producer.from_parts("custom-proxy-a", "model-x");
+    const custom_b = Producer.from_model("custom-proxy-b/model-x");
+    const custom_a_other = Producer.from_model("custom-proxy-a/model-y");
+
+    try testing.expectEqual(Provider.anthropic, opus.provider);
+    try testing.expectEqual(ModelFamily.claude_opus_4_7, opus.family);
+    try testing.expectEqual(@as(?bool, true), opus.matches_target(opus_dated));
+    try testing.expectEqual(@as(?bool, false), opus.matches_target(sonnet));
+    try testing.expectEqual(@as(?bool, false), opus.matches_target(claude_sub));
+    try testing.expectEqual(@as(?bool, false), opus.matches_target(sol));
+    try testing.expectEqual(@as(?bool, false), sol.matches_target(astra));
+    try testing.expectEqual(@as(?bool, false), sol.matches_target(openai_sol));
+    try testing.expectEqual(@as(?bool, true), custom_a.matches_target(custom_a2));
+    try testing.expectEqual(@as(?bool, false), custom_a.matches_target(custom_b));
+    try testing.expectEqual(@as(?bool, false), custom_a.matches_target(custom_a_other));
+    try testing.expectEqual(@as(?bool, null), Producer.unrecorded.matches_target(opus));
+    try testing.expectEqual(Producer.unrecorded, Producer.from_model("no-slash"));
+}

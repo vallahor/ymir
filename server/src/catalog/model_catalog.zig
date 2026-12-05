@@ -5,6 +5,7 @@
 //! function over bytes, so each source is testable with a fixture.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
@@ -745,13 +746,18 @@ fn file_path(
 
 pub const WriteError = error{ OutOfMemory, NameTooLong, WriteFailed };
 
+const DIR_PERMISSIONS: std.Io.File.Permissions =
+    if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700);
+const FILE_PERMISSIONS: std.Io.File.Permissions =
+    if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
+
 /// Makes the cache folder (0700) and its parents.
 pub fn make_dir(io: std.Io, dir: []const u8) error{WriteFailed}!void {
     assert(dir.len > 0);
     if (std.fs.path.dirname(dir)) |parent| {
         std.Io.Dir.cwd().createDirPath(io, parent) catch return error.WriteFailed;
     }
-    std.Io.Dir.cwd().createDir(io, dir, .fromMode(0o700)) catch |err| switch (err) {
+    std.Io.Dir.cwd().createDir(io, dir, DIR_PERMISSIONS) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return error.WriteFailed,
     };
@@ -771,7 +777,7 @@ pub fn write(io: std.Io, scratch: Allocator, dir: []const u8, list: *const List)
     std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = temp,
         .data = bytes,
-        .flags = .{ .permissions = .fromMode(0o600) },
+        .flags = .{ .permissions = FILE_PERMISSIONS },
     }) catch return error.WriteFailed;
     std.Io.Dir.cwd().rename(temp, .cwd(), path, io) catch return error.WriteFailed;
 }
@@ -829,7 +835,7 @@ pub fn lock(io: std.Io, dir: []const u8, route: []const u8, now_ms: i64) bool {
     for (0..2) |attempt| {
         const file = std.Io.Dir.cwd().createFile(io, path, .{
             .exclusive = true,
-            .permissions = .fromMode(0o600),
+            .permissions = FILE_PERMISSIONS,
         }) catch |err| switch (err) {
             error.PathAlreadyExists => {
                 if (attempt > 0) return false;
@@ -1070,7 +1076,7 @@ test "model_catalog: the file holds no credential and is 0600 in a 0700 folder" 
     const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, arena, limit);
     try testing.expect(std.mem.find(u8, bytes, secret) == null);
     try testing.expect(std.mem.find(u8, bytes, "\"efforts\":[\"low\",\"max\"]") != null);
-    if (@import("builtin").os.tag != .windows) {
+    if (builtin.os.tag != .windows) {
         const file_stat = try std.Io.Dir.cwd().statFile(testing.io, path, .{});
         try testing.expectEqual(0o600, file_stat.permissions.toMode() & 0o777);
         const dir_stat = try std.Io.Dir.cwd().statFile(testing.io, dir, .{});

@@ -163,6 +163,8 @@ pub const Intent = union(enum) {
     read_path,
     /// The declarations for the selector of the `@` mention: `x-ymir/symbols/find`.
     find_symbols,
+    /// Resolve a clicked or focused symbol chip's definition line: `x-ymir/symbols/find`.
+    find_symbol_nav,
     /// The project's languages for the grammar card: `x-ymir/grammars/status`.
     grammars_status: grammar_card_file.Reason,
     /// The grammar card's queued grammars: `x-ymir/grammars/install`.
@@ -300,6 +302,75 @@ pub const AutoSkill = struct {
 
     pub fn text(skill: *const AutoSkill) []const u8 {
         return skill.bytes[0..skill.len];
+    }
+};
+
+pub const PendingSymbolNav = struct {
+    path_bytes: [mention_file.PATH_BYTES_MAX]u8 = undefined,
+    path_len: u16 = 0,
+    symbol_bytes: [mention_file.QUERY_BYTES_MAX]u8 = undefined,
+    symbol_len: u16 = 0,
+
+    pub fn path(nav: *const PendingSymbolNav) []const u8 {
+        return nav.path_bytes[0..nav.path_len];
+    }
+
+    pub fn symbol(nav: *const PendingSymbolNav) []const u8 {
+        return nav.symbol_bytes[0..nav.symbol_len];
+    }
+};
+
+const SYMBOL_LINES_MAX = 128;
+
+const SymbolLineEntry = struct {
+    path_bytes: [mention_file.PATH_BYTES_MAX]u8 = undefined,
+    path_len: u16 = 0,
+    symbol_bytes: [mention_file.QUERY_BYTES_MAX]u8 = undefined,
+    symbol_len: u16 = 0,
+    line: u32 = 0,
+};
+
+const SymbolLineCache = struct {
+    entries: [SYMBOL_LINES_MAX]SymbolLineEntry = undefined,
+    count: u16 = 0,
+    next_slot: u16 = 0,
+
+    fn put(cache: *SymbolLineCache, path_name: []const u8, sym_name: []const u8, line: u32) void {
+        if (line == 0 or path_name.len == 0 or sym_name.len == 0) return;
+        if (path_name.len > mention_file.PATH_BYTES_MAX or
+            sym_name.len > mention_file.QUERY_BYTES_MAX) return;
+        for (cache.entries[0..cache.count]) |*entry| {
+            if (entry.path_len == path_name.len and entry.symbol_len == sym_name.len and
+                std.mem.eql(u8, entry.path_bytes[0..entry.path_len], path_name) and
+                std.mem.eql(u8, entry.symbol_bytes[0..entry.symbol_len], sym_name))
+            {
+                entry.line = line;
+                return;
+            }
+        }
+        const slot = cache.next_slot;
+        var entry: SymbolLineEntry = .{ .line = line };
+        @memcpy(entry.path_bytes[0..path_name.len], path_name);
+        entry.path_len = @intCast(path_name.len);
+        @memcpy(entry.symbol_bytes[0..sym_name.len], sym_name);
+        entry.symbol_len = @intCast(sym_name.len);
+        cache.entries[slot] = entry;
+        if (cache.count < SYMBOL_LINES_MAX) cache.count += 1;
+        cache.next_slot = (slot + 1) % SYMBOL_LINES_MAX;
+    }
+
+    fn find(cache: *const SymbolLineCache, path_name: []const u8, sym_name: []const u8) ?u32 {
+        for (cache.entries[0..cache.count]) |*entry| {
+            if (entry.line == 0) continue;
+            if (entry.symbol_len != sym_name.len or
+                !std.mem.eql(u8, entry.symbol_bytes[0..entry.symbol_len], sym_name)) continue;
+            if (path_name.len == 0 or (entry.path_len == path_name.len and
+                std.mem.eql(u8, entry.path_bytes[0..entry.path_len], path_name)))
+            {
+                return entry.line;
+            }
+        }
+        return null;
     }
 };
 
@@ -520,12 +591,17 @@ pub const App = struct {
     turn_reveal_bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
     turn_reveal_len: u16 = 0,
     files: @import("files_view.zig") = .{},
+    /// Cached 1-based definition lines from `x-ymir/symbols/find` for symbol-chip jumps.
+    symbol_lines: SymbolLineCache = .{},
+    /// Pending symbol-chip navigation waiting on `x-ymir/symbols/find`.
+    pending_symbol_nav: ?PendingSymbolNav = null,
     /// Whether paths name files of the session's project (`x-ymir/fs/exists`).
     paths: @import("PathCache.zig") = .{},
     pulls: @import("PullRequests.zig") = .{},
     plan: plan_view_file.PlanView = .{},
     plan_popup: plan_popup_file.PopupState = .{},
     toasts: toasts_file.Toasts = .{},
+    cache_watch: toasts_file.CacheWatch = .{},
     spend: spend_watch.SpendWatch = .{},
     end_session: EndSession = .{},
     /// The session that the End session dialog chose, for the `end_session` intent.
@@ -1617,6 +1693,20 @@ pub const App = struct {
     pub fn set_session_title(app: *App, id: []const u8, title: []const u8) void {
         const index = app.find_session(id) orelse return;
         app.write_title(&app.sessions.items[index].title, title);
+    }
+
+    pub fn observe_turn_usage(app: *App, id: []const u8, usage: wire.Usage) void {
+        const rewrites = app.cache_watch.observe(
+            id,
+            usage.cache_read,
+            usage.cache_write,
+        ) orelse return;
+        const label = label: {
+            if (app.session_name(id)) |name| if (name.len > 0) break :label name;
+            if (app.find_session(id)) |index| break :label app.session_title(index);
+            break :label "";
+        };
+        app.toasts.push_cache_loss(label, rewrites, app.toasts.live_ms orelse 0);
     }
 
     pub fn set_status(app: *App, id: []const u8, status: wire.SessionStatus) void {
@@ -5479,6 +5569,7 @@ pub const App = struct {
                 }
             }
         }
+        app.sync_mention_workers();
         app.composer.triggers = app.client_settings.triggers;
         app.composer.mention_popup_start = if (app.mention.visible() or
             (app.mention.active and !app.mention.dismissed))
@@ -5545,6 +5636,7 @@ pub const App = struct {
                 ctx.refresh(@src());
             },
         }
+        if (typed.activated_chip) |chip| app.activate_composer_chip(ctx, chip);
         if (typed.focused) app.focus = .composer;
         if (typed.submitted) |mode| try app.ask_submit(ctx, mode);
         if (app.composer.editing == .none) {
@@ -6005,8 +6097,128 @@ pub const App = struct {
         return @intCast(ctx.frame_events().len);
     }
 
+    /// Syncs current-session worker display titles and role icons into the composer and `@`
+    /// popup (reference: src/gui/app_worker_refs.odin:61-100).
+    fn sync_mention_workers(app: *App) void {
+        var roster: mention_file.WorkerRoster = .{};
+        const count = @min(app.worker_count(), mention_file.WORKERS_MAX);
+        for (0..count) |i| {
+            const idx: u32 = @intCast(i);
+            var title_buf: [worker_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+            const title = app.worker_display_title(idx, &title_buf);
+            const meta = &app.workers.meta[idx];
+            const role_icon = worker_activity.worker_role_icon(meta.role, meta.specialty);
+            const role_tag: []const u8 = if (meta.specialty == .review)
+                "reviewer"
+            else if (meta.role != .unknown)
+                meta.role.tag()
+            else
+                "worker";
+            roster.add(app.workers.session_id(idx), title, role_tag, role_icon);
+        }
+        app.composer.workers = roster;
+        app.mention.workers = roster;
+    }
+
+    /// Records 1-based line numbers from a `x-ymir/symbols/find` answer.
+    pub fn record_symbols(app: *App, symbols: []const wire.Symbol) void {
+        for (symbols) |sym| {
+            if (sym.line <= 0 or sym.line > std.math.maxInt(u32)) continue;
+            app.symbol_lines.put(sym.path, sym.name, @intCast(sym.line));
+        }
+    }
+
+    fn lookup_symbol_line(app: *const App, path_name: []const u8, sym_name: []const u8) ?u32 {
+        if (app.mention.symbol_line(path_name, sym_name)) |line| return line;
+        return app.symbol_lines.find(path_name, sym_name);
+    }
+
+    /// Opens `raw_path` in the Files view, optionally revealing 1-based `line`.
+    pub fn open_chip_file(
+        app: *App,
+        ctx: ?*Context,
+        raw_path: []const u8,
+        line: ?u32,
+    ) void {
+        const rel = ymir_client.diff.relative_path(raw_path, app.project_root());
+        if (rel.len == 0 or rel.len > markdown.SourceTarget.PATH_BYTES_MAX) return;
+        if (app.files.open_path()) |open_p| {
+            if (std.mem.eql(u8, open_p, rel) and app.files.preview == .ready) {
+                app.files.reveal_line = line;
+                app.files.pulse_row = if (line) |l| if (l > 0) l - 1 else null else null;
+                app.files.active_line = app.files.pulse_row;
+                app.files.pulse_pending = line != null;
+                if (line != null) app.files.markdown.reset(.source);
+                app.show_file();
+                if (ctx) |c| c.refresh(@src());
+                return;
+            }
+        }
+        if (app.files.open(.{ .path = rel, .line = line })) {
+            app.show_file();
+            if (ctx) |c| c.refresh(@src());
+        }
+    }
+
+    /// Re-resolves and activates a composer file, symbol, or worker chip
+    /// (reference: src/gui/app_mention_chips.odin:142-150, app_worker_refs.odin:254-278).
+    fn activate_composer_chip(
+        app: *App,
+        ctx: *Context,
+        chip: composer_file.ActivatedChip,
+    ) void {
+        const draft = app.composer.text();
+        if (chip.start >= chip.end or chip.end > draft.len) return;
+        const tok = draft[chip.start..chip.end];
+        switch (chip.kind) {
+            .file => {
+                const path = mention_file.file_chip_path(tok, &app.composer.triggers) orelse return;
+                app.open_chip_file(ctx, path, null);
+            },
+            .symbol => {
+                const ref = mention_file.symbol_chip_ref(tok, &app.composer.triggers) orelse return;
+                const rel = ymir_client.diff.relative_path(ref.path, app.project_root());
+                if (app.lookup_symbol_line(rel, ref.symbol) orelse
+                    app.lookup_symbol_line(ref.path, ref.symbol)) |line|
+                {
+                    app.open_chip_file(ctx, ref.path, line);
+                    return;
+                }
+                if (app.current() != null and rel.len <= mention_file.PATH_BYTES_MAX and
+                    ref.symbol.len <= mention_file.QUERY_BYTES_MAX)
+                {
+                    var nav: PendingSymbolNav = .{};
+                    @memcpy(nav.path_bytes[0..rel.len], rel);
+                    nav.path_len = @intCast(rel.len);
+                    @memcpy(nav.symbol_bytes[0..ref.symbol.len], ref.symbol);
+                    nav.symbol_len = @intCast(ref.symbol.len);
+                    app.pending_symbol_nav = nav;
+                    app.ask(.find_symbol_nav);
+                    ctx.refresh(@src());
+                    return;
+                }
+                app.open_chip_file(ctx, ref.path, null);
+            },
+            .worker => {
+                const wid = mention_file.worker_chip_id(tok, &app.composer.triggers) orelse return;
+                var match_idx: ?u32 = null;
+                for (0..app.worker_count()) |i| {
+                    const idx: u32 = @intCast(i);
+                    if (!std.mem.eql(u8, app.workers.session_id(idx), wid)) continue;
+                    if (match_idx != null) return;
+                    match_idx = idx;
+                }
+                const target = match_idx orelse return;
+                app.open_worker(target);
+                ctx.refresh(@src());
+            },
+            else => {},
+        }
+    }
+
     /// The `@` popup's keys, before the composer's.
     fn mention_keys(app: *App, ctx: *Context) Error!void {
+        app.sync_mention_workers();
         app.mention.triggers = app.client_settings.triggers;
         const text_now = app.composer.text();
         const choice = app.mention.take_keys(ctx, text_now, app.composer.caret) orelse return;
@@ -6017,6 +6229,7 @@ pub const App = struct {
     /// new path asks the server for the files, a new selector for the declarations.
     fn follow_mention(app: *App, ctx: *Context) Error!void {
         const was_visible = app.mention.visible();
+        app.sync_mention_workers();
         app.mention.triggers = app.client_settings.triggers;
         const text_now = app.composer.text();
         const caret = app.composer.caret;
@@ -6996,6 +7209,8 @@ pub const App = struct {
                 }
             }
             if (key.code == .enter and ctx.tabs.visible and app.status.more.focused(ctx)) continue;
+            if ((key.code == .enter or (key.code == .codepoint and key.codepoint == ' ')) and
+                app.composer.chip_focused(ctx)) continue;
             if (blocked) {
                 if (session_jump.binding(key) != null) continue;
             } else if (session_jump.binding(key)) |jump| {
@@ -7022,12 +7237,21 @@ pub const App = struct {
                 },
                 .toggle_right => app.toggle_side(.right),
                 .switch_pane => {
-                    if (pane == .composer and app.composer.shell() != null and
+                    if (pane == .composer and !app.composer.exclude_focused(ctx) and
+                        app.composer.next_chip_focus(ctx.focus) != null)
+                    {
+                        ctx.focus_from_keyboard(
+                            app.composer.next_chip_focus(ctx.focus).?,
+                            @src(),
+                        );
+                    } else if (pane == .composer and app.composer.shell() != null and
                         app.composer.exclude_id != .none and !app.composer.exclude_focused(ctx))
                     {
                         ctx.focus_from_keyboard(app.composer.exclude_id, @src());
                     } else {
-                        if (app.composer.exclude_focused(ctx) or app.status.more.focused(ctx)) {
+                        if (app.composer.exclude_focused(ctx) or app.composer.chip_focused(ctx) or
+                            app.status.more.focused(ctx))
+                        {
                             ctx.focus = .none;
                         }
                         app.focus = next_pane(pane, show_sidebar);

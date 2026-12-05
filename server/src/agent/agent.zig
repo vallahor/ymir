@@ -1026,10 +1026,12 @@ pub fn set_model(
 /// Called on the agent thread at its request boundary, or with no task running.
 /// The pick's descriptor and strings must outlive all stats snapshots that use them.
 pub fn use_model(native: *Native, pick: ModelPick) void {
+    const previous = types.Producer.from_parts(native.config.descriptor.id, native.config.model);
+    const next = types.Producer.from_parts(pick.descriptor.id, pick.model);
     native.config.descriptor = pick.descriptor;
     native.config.credential = pick.credential;
     native.config.model = pick.model;
-    native.history.model_changed();
+    if (previous.matches_target(next) != true) native.history.model_changed();
     native.keepwarm = .{ .enabled = native.config.keepwarm and pick.descriptor.flags.keepwarm };
     native.effort.up = false;
     if (native.rewrite == .none) native.rewrite = .rewind;
@@ -2641,7 +2643,12 @@ fn request_answer(
                 }
             }
             const blocks = mapped_blocks orelse try collect.blocks(arena);
-            try native.history.append(.{ .role = .assistant, .blocks = blocks });
+            const producer = types.Producer.from_parts(native.config.descriptor.id, sent.model);
+            try native.history.append(.{
+                .role = .assistant,
+                .blocks = blocks,
+                .producer = producer,
+            });
             appended_answer = true;
             native.opens_tool_message = collect.call_count > 0 and !collect.started;
             if (collect.call_count == 0 and !collect.started) {
@@ -5974,7 +5981,8 @@ fn excerpt_request_body(native: *Native, arena: Allocator) ![]const u8 {
         .messages = try fold.pair_calls(arena, try native.context_view(arena, true)),
     };
     var out: std.Io.Writer.Allocating = .init(arena);
-    try anthropic_wire.build_body(&out.writer, arena, &sent, .claude_code, .offered);
+    const target = types.Producer.from_parts("claude-subscription", sent.model);
+    try anthropic_wire.build_body(&out.writer, arena, &sent, .claude_code, target, .offered);
     return out.written();
 }
 

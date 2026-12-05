@@ -704,6 +704,213 @@ test "providers golden 6: thinking goes back only to the wire that signed it" {
     try testing.expect(!contains(body, "Claude thought."));
 }
 
+test "providers golden 6: cross-provider thinking drops foreign producer and keeps own" {
+    const gpa = testing.allocator;
+    const redacted = "opaque-redacted-block";
+    const gemini_sig = "CiQBCmVtaW5pVGhvdWdodFNpZw==";
+    const anthropic_api = descriptor.find("anthropic") orelse return error.MissingProvider;
+    const openai_api = descriptor.find("openai") orelse return error.MissingProvider;
+    const zai = descriptor.find("zai") orelse return error.MissingProvider;
+    const zai_api = descriptor.find("zai-api") orelse return error.MissingProvider;
+    const claude_sub = &descriptor.test_claude_subscription;
+    const chatgpt = &descriptor.test_chatgpt_direct;
+
+    const anth_messages = [_]Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "Read a.txt." }} },
+        .{
+            .role = .assistant,
+            .producer = types.Producer.from_model("anthropic/claude-opus-4-7"),
+            .blocks = &.{
+                .{ .thinking = .{ .text = "Claude thought.", .signature = ANTHROPIC_SIGNATURE } },
+                .{ .redacted_thinking = redacted },
+                tool_call("call_1", "read", "{\"path\":\"a.txt\"}"),
+            },
+        },
+        .{ .role = .user, .blocks = &.{text_result("call_1", "a")} },
+    };
+
+    // Same provider + same model family keeps Anthropic thinking and redacted_thinking verbatim.
+    const anth_same = try body_of(
+        gpa,
+        .{ .model = "claude-opus-4-7", .messages = &anth_messages },
+        anthropic_api,
+    );
+    defer gpa.free(anth_same);
+    try testing.expect(contains(
+        anth_same,
+        "{\"type\":\"thinking\",\"thinking\":\"Claude thought.\"," ++
+            "\"signature\":\"" ++ ANTHROPIC_SIGNATURE ++ "\"}",
+    ));
+    try testing.expect(contains(
+        anth_same,
+        "{\"type\":\"redacted_thinking\",\"data\":\"" ++ redacted ++ "\"}",
+    ));
+
+    // Anthropic -> OpenAI Responses, OpenAI Chat, GLM, Claude Subscription, and Claude Sonnet.
+    const anth_to_chatgpt = try body_of(
+        gpa,
+        .{ .model = "gpt-6.2-sol", .messages = &anth_messages },
+        chatgpt,
+    );
+    defer gpa.free(anth_to_chatgpt);
+    try testing.expect(!contains(anth_to_chatgpt, ANTHROPIC_SIGNATURE));
+    try testing.expect(!contains(anth_to_chatgpt, "Claude thought."));
+    try testing.expect(!contains(anth_to_chatgpt, redacted));
+    try testing.expect(contains(anth_to_chatgpt, "call_1"));
+
+    const anth_to_chat = try body_of(
+        gpa,
+        .{ .model = "gpt-4.1", .messages = &anth_messages },
+        openai_api,
+    );
+    defer gpa.free(anth_to_chat);
+    try testing.expect(!contains(anth_to_chat, ANTHROPIC_SIGNATURE));
+    try testing.expect(!contains(anth_to_chat, "Claude thought."));
+    try testing.expect(contains(anth_to_chat, "call_1"));
+
+    const anth_to_glm = try body_of(
+        gpa,
+        .{ .model = "glm-5.3", .messages = &anth_messages },
+        zai,
+    );
+    defer gpa.free(anth_to_glm);
+    try testing.expect(!contains(anth_to_glm, "reasoning_content"));
+    try testing.expect(!contains(anth_to_glm, "Claude thought."));
+    try testing.expect(contains(anth_to_glm, "call_1"));
+
+    const anth_to_sub = try body_of(
+        gpa,
+        .{ .model = "claude-opus-4-7", .messages = &anth_messages },
+        claude_sub,
+    );
+    defer gpa.free(anth_to_sub);
+    try testing.expect(!contains(anth_to_sub, ANTHROPIC_SIGNATURE));
+    try testing.expect(!contains(anth_to_sub, redacted));
+    try testing.expect(contains(anth_to_sub, "call_1"));
+
+    const anth_to_sonnet = try body_of(
+        gpa,
+        .{ .model = "claude-sonnet-4-6", .messages = &anth_messages },
+        anthropic_api,
+    );
+    defer gpa.free(anth_to_sonnet);
+    try testing.expect(!contains(anth_to_sonnet, ANTHROPIC_SIGNATURE));
+    try testing.expect(!contains(anth_to_sonnet, redacted));
+    try testing.expect(contains(anth_to_sonnet, "call_1"));
+
+    // Reverse: OpenAI Responses encrypted reasoning.
+    const resp_messages = [_]Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "Read b.txt." }} },
+        .{
+            .role = .assistant,
+            .producer = types.Producer.from_model("openai-chatgpt/gpt-6.2-sol"),
+            .blocks = &.{
+                .{ .thinking = .{ .text = "OpenAI thought.", .signature = REASONING_ITEM } },
+                tool_call("call_2", "read", "{\"path\":\"b.txt\"}"),
+            },
+        },
+        .{ .role = .user, .blocks = &.{text_result("call_2", "b")} },
+    };
+
+    // Same provider + same model family keeps encrypted reasoning byte for byte.
+    const resp_same = try body_of(
+        gpa,
+        .{ .model = "gpt-6.2-sol", .messages = &resp_messages },
+        chatgpt,
+    );
+    defer gpa.free(resp_same);
+    try testing.expect(contains(resp_same, REASONING_ITEM));
+
+    // Responses -> Anthropic, OpenAI API Responses, ChatGPT different family, and GLM.
+    const resp_to_anth = try body_of(
+        gpa,
+        .{ .model = "claude-opus-4-7", .messages = &resp_messages },
+        anthropic_api,
+    );
+    defer gpa.free(resp_to_anth);
+    try testing.expect(!contains(resp_to_anth, "gAAAAB-x"));
+    try testing.expect(!contains(resp_to_anth, "OpenAI thought."));
+    try testing.expect(contains(resp_to_anth, "call_2"));
+
+    var openai_responses = openai_api.*;
+    openai_responses.wire = .responses;
+    const resp_to_openai = try body_of(
+        gpa,
+        .{ .model = "gpt-6.2-sol", .messages = &resp_messages },
+        &openai_responses,
+    );
+    defer gpa.free(resp_to_openai);
+    try testing.expect(!contains(resp_to_openai, "gAAAAB-x"));
+    try testing.expect(contains(resp_to_openai, "call_2"));
+
+    const resp_to_astra = try body_of(
+        gpa,
+        .{ .model = "gpt-6.2-astra", .messages = &resp_messages },
+        chatgpt,
+    );
+    defer gpa.free(resp_to_astra);
+    try testing.expect(!contains(resp_to_astra, "gAAAAB-x"));
+    try testing.expect(contains(resp_to_astra, "call_2"));
+
+    const resp_to_glm = try body_of(
+        gpa,
+        .{ .model = "glm-5.3", .messages = &resp_messages },
+        zai,
+    );
+    defer gpa.free(resp_to_glm);
+    try testing.expect(!contains(resp_to_glm, "reasoning_content"));
+    try testing.expect(contains(resp_to_glm, "call_2"));
+
+    // GLM same provider keeps reasoning_content; other GLM provider drops it.
+    const glm_messages = [_]Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "Check." }} },
+        .{
+            .role = .assistant,
+            .producer = types.Producer.from_model("zai/glm-5.3"),
+            .blocks = &.{
+                .{ .thinking = .{ .text = "GLM thought." } },
+                .{ .text = "GLM reply." },
+            },
+        },
+    };
+    const glm_same = try body_of(
+        gpa,
+        .{ .model = "glm-5.3", .messages = &glm_messages },
+        zai,
+    );
+    defer gpa.free(glm_same);
+    try testing.expect(contains(glm_same, "\"reasoning_content\":\"GLM thought.\""));
+    const glm_other = try body_of(
+        gpa,
+        .{ .model = "glm-5.3", .messages = &glm_messages },
+        zai_api,
+    );
+    defer gpa.free(glm_other);
+    try testing.expect(!contains(glm_other, "reasoning_content"));
+
+    // Foreign non-JSON signature (Google Gemini) is dropped on Anthropic.
+    const gem_messages = [_]Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "Check." }} },
+        .{
+            .role = .assistant,
+            .producer = types.Producer.from_model("google/gemini-3-pro"),
+            .blocks = &.{
+                .{ .thinking = .{ .text = "Gemini thought.", .signature = gemini_sig } },
+                .{ .text = "Gemini reply." },
+            },
+        },
+    };
+    const gem_to_anth = try body_of(
+        gpa,
+        .{ .model = "claude-opus-4-7", .messages = &gem_messages },
+        anthropic_api,
+    );
+    defer gpa.free(gem_to_anth);
+    try testing.expect(!contains(gem_to_anth, gemini_sig));
+    try testing.expect(!contains(gem_to_anth, "Gemini thought."));
+    try testing.expect(contains(gem_to_anth, "Gemini reply."));
+}
+
 test "providers golden 6: completion_tokens_field" {
     const gpa = testing.allocator;
     const openai = try fixture_body(gpa, descriptor.find("openai").?, 0, "gpt-4.1");
@@ -828,7 +1035,15 @@ fn anthropic_tools_body(
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     const request: Request = .{ .model = model, .tools = tools };
-    try anthropic.build_body(&out.writer, scratch.allocator(), &request, .api, strict_tools);
+    const target = types.Producer.from_parts("anthropic", request.model);
+    try anthropic.build_body(
+        &out.writer,
+        scratch.allocator(),
+        &request,
+        .api,
+        target,
+        strict_tools,
+    );
     return out.toOwnedSlice();
 }
 

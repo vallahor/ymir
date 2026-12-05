@@ -19,6 +19,8 @@ pub const Error = error{
     NameTooLong,
 };
 
+pub const CheckExistingError = Error || error{FileNotFound};
+
 const PATH_UNITS_MAX = 32767;
 const GENERIC_READ: DWORD = 0x8000_0000;
 const READ_CONTROL: DWORD = 0x0002_0000;
@@ -74,13 +76,40 @@ const AllowedAce = extern struct {
     SidStart: DWORD,
 };
 
+/// Checks the folder and an existing store without creating the file. Returns
+/// `error.FileNotFound` when the folder or the file does not exist.
+pub fn check_existing(folder: []const u8, path: []const u8) CheckExistingError!void {
+    var user: named_pipe.TokenUser = .{};
+    named_pipe.process_user(win32.GetCurrentProcess(), &user) catch return error.SystemResources;
+    var wide: [PATH_UNITS_MAX + 1]u16 = undefined;
+    const folder_handle = try open_handle(
+        &wide,
+        folder,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        null,
+    );
+    defer _ = win32.CloseHandle(folder_handle);
+    try check(folder_handle, &user, true);
+
+    const handle = try open_handle(&wide, path, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
+    defer _ = win32.CloseHandle(handle);
+    try check(handle, &user, false);
+}
+
 /// Checks the folder, then makes the store with the owner-only DACL when it is missing, then
 /// checks the store.
 pub fn check_or_create(folder: []const u8, path: []const u8) Error!void {
     var user: named_pipe.TokenUser = .{};
     named_pipe.process_user(win32.GetCurrentProcess(), &user) catch return error.SystemResources;
     var wide: [PATH_UNITS_MAX + 1]u16 = undefined;
-    const folder_handle = try open(&wide, folder, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, null);
+    const folder_handle = open_handle(
+        &wide,
+        folder,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        null,
+    ) catch |err| return map_open_error(err);
     defer _ = win32.CloseHandle(folder_handle);
     try check(folder_handle, &user, true);
 
@@ -110,18 +139,31 @@ pub fn check_or_create(folder: []const u8, path: []const u8) Error!void {
         .lpSecurityDescriptor = descriptor,
         .bInheritHandle = 0,
     };
-    const handle = try open(&wide, path, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, &attributes);
+    const handle = open_handle(
+        &wide,
+        path,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        &attributes,
+    ) catch |err| return map_open_error(err);
     defer _ = win32.CloseHandle(handle);
     try check(handle, &user, false);
 }
 
-fn open(
+fn map_open_error(err: CheckExistingError) Error {
+    return switch (err) {
+        error.FileNotFound => error.Unsafe,
+        error.Unsafe, error.SystemResources, error.NameTooLong => |e| e,
+    };
+}
+
+fn open_handle(
     wide: *[PATH_UNITS_MAX + 1]u16,
     path: []const u8,
     disposition: DWORD,
     flags: DWORD,
     attributes: ?*win32.SECURITY_ATTRIBUTES,
-) Error!HANDLE {
+) CheckExistingError!HANDLE {
     if (path.len > PATH_UNITS_MAX) return error.NameTooLong;
     const units = std.unicode.wtf8ToWtf16Le(
         wide[0..PATH_UNITS_MAX],
@@ -137,7 +179,12 @@ fn open(
         flags | FILE_FLAG_OPEN_REPARSE_POINT,
         null,
     );
-    if (handle == std.os.windows.INVALID_HANDLE_VALUE) return error.Unsafe;
+    if (handle == std.os.windows.INVALID_HANDLE_VALUE) {
+        return switch (win32.GetLastError()) {
+            win32.ERROR_FILE_NOT_FOUND, win32.ERROR_PATH_NOT_FOUND => error.FileNotFound,
+            else => error.Unsafe,
+        };
+    }
     return handle;
 }
 
