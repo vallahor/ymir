@@ -22,7 +22,7 @@ const Screen = struct {
         s.app.set_project("project");
         try s.app.set_sessions(&.{.{ .id = "root", .title = "Root title", .status = .idle }});
         try s.app.set_current("root");
-        try testing.expect(!s.app.workers.load(workers));
+        try testing.expect(!s.app.workers.load(workers, &.{}));
         s.ctx = try ymui.Context.create(gpa, .{});
         errdefer s.ctx.destroy(gpa);
         s.t = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
@@ -211,7 +211,7 @@ test "worker breadcrumb: a reordered roster does not give a captured press to an
     const point = try Testing.center_of(s.ctx, "crumb_pick_w_first");
     try s.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
     try s.settle();
-    try testing.expect(!s.app.workers.load(&.{ second, first }));
+    try testing.expect(!s.app.workers.load(&.{ second, first }, &.{}));
     try s.settle();
     try testing.expect((try s.box("crumb_pick_w_second")).contains(point));
     try s.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = point } });

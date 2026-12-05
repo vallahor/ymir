@@ -1117,11 +1117,11 @@ pub const App = struct {
     }
 
     pub fn load_workers(app: *App, rows: []const wire.WorkerInfo) bool {
-        const partial = app.workers.load(rows);
+        const dismissed = &app.views.items[0].dismissed;
+        const partial = app.workers.load(rows, dismissed);
         app.side.forest_cache.invalidate();
         app.restore_worker_order();
-        const dismissed = &app.views.items[0].dismissed;
-        dismissed.load(&app.workers, !partial);
+        dismissed.load(&app.workers, rows, !partial);
         return partial;
     }
 
