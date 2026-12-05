@@ -4,8 +4,8 @@ size 1400 900
 drag 260 300 640 300
 wait "split the cleanup"
 click "split the cleanup"
-wait "worker: Tune the parser" 8000
-click "worker: Tune the parser"
+wait "3 need you" 8000
+click "3 need you"
 wait "Keep files"
 shot build/headless-shots/w2-wcu.png 0 0 1400 900 scale 0.5
 move "=Keep files"

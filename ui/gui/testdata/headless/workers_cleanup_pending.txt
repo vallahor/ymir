@@ -2,9 +2,9 @@
 size 1400 900
 wait "split the cleanup"
 click "split the cleanup"
-# Expose the public cleanup title before waiting for its complete text.
+# Expose the sidebar rows and wait for the awaiting-cleanup count row.
 drag 260 300 480 300
-wait "Tune the parse" 8000
+wait "3 need you" 8000
 click "pending_review"
 expect-not "Keep files"
 key esc
@@ -25,9 +25,9 @@ key esc
 click "pending_running"
 expect-not "Keep files"
 key esc
-# Expose the unique actionable sidebar task, then restore the narrow width.
-wait "worker: Tune the parse" 5000
-click "worker: Tune the parse"
+# Enter the cleanup dialog through the count row, then restore the narrow width.
+wait "3 need you" 5000
+click "3 need you"
 wait "Keep files"
 expect "Retry cleanup"
 key esc

@@ -4,25 +4,25 @@ size 1400 900
 drag 260 300 640 300
 wait "split the cleanup"
 click "split the cleanup"
-wait "worker: Tune the parser" 8000
-click "worker: Tune the parser"
+wait "3 need you" 8000
+click "3 need you"
 wait "Keep files"
-move "worker: Drop the cache"
+move "3 need you"
 wait 900
 expect-not "Click to keep, retry or discard its files"
-wait "worker: Drop the cache" 5000
-click "worker: Drop the cache"
-# Clicking the backdrop dismisses only: it must not open the worker beneath it.
+wait "3 need you" 5000
+click "3 need you"
+# Clicking the backdrop dismisses only: it must not open the row beneath it.
 wait-gone "Keep files"
-expect "worker: Drop the cache"
-wait "worker: Tune the parser" 5000
-click "worker: Tune the parser"
+expect "3 need you"
+wait "3 need you" 5000
+click "3 need you"
 wait "Keep files"
 expect "and a second line of why"
 rclick 70 88
 expect-not "Clean up"
 key esc
 wait-gone "Keep files"
-move "worker: Drop the cache"
+move "3 need you"
 wait "Click to keep, retry or discard its files"
 quit
