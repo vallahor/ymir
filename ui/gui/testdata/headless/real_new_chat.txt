@@ -19,7 +19,7 @@ wait "=m"
 type "fake m"
 key enter
 wait "=m ▾"
-click "=m ▾"
+# The picker stays open after the model: its thinking column takes the level.
 wait "=adaptive"
 click "=adaptive"
 wait "m · adaptive · Project ▾"

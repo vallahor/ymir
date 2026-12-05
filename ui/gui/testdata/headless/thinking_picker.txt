@@ -15,7 +15,8 @@ expect "=Thinking"
 expect "=adaptive"
 expect "=off"
 expect "=xhigh"
-expect-y "xhigh" 1 "medium" 1
+# one row per value, in one column
+expect-x "xhigh" 1 "medium" 1
 click "=high"
 agent-expect set_thinking 3000 "high"
 wait "· high" 3000

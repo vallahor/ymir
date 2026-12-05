@@ -18,11 +18,13 @@ expect "=Codex B"
 expect-not "=Z.ai API"
 click "=Codex B"
 agent-expect set_model 2000 "gpt-codex-b"
+key escape
 key cmd+k
 type "model"
 wait "Actions"
 key enter
-# Search is retained; the other connected catalogs remain selectable.
+# The pick cleared the search; the other connected catalogs remain selectable.
+expect "=Z.ai API"
 key cmd+a
 type "Z.ai"
 expect "=Z.ai Coding Plan"
