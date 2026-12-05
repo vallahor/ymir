@@ -6,13 +6,9 @@ const ymui = @import("ymui");
 
 const Context = ymui.Context;
 const Error = ymui.context.Error;
-const Rect = ymui.metrics.Rect;
 const Point = ymui.metrics.Point;
 const assert = std.debug.assert;
 
-pub const CTX_ROW: f32 = 26;
-pub const CTX_W: f32 = 240;
-pub const MARGIN: f32 = 8;
 pub const ROWS_MAX: usize = 16;
 pub const TEXT_BYTES_MAX: usize = 256;
 pub const CITE_MAX: usize = 4000;
@@ -207,14 +203,9 @@ pub const CtxMenu = struct {
     kind: TargetKind = .none,
     at: Point = .{ .x = 0, .y = 0 },
     diff_sel: bool = false,
-    at_menu: bool = false,
-    shut: bool = false,
     held: bool = false,
     img_scope: u64 = 0,
     side_kind: SideKind = .none,
-    cursor: u8 = 0,
-    kb: bool = false,
-    card_id: ymui.Id = .none,
     path_bytes: [TEXT_BYTES_MAX]u8 = undefined,
     path_len: u16 = 0,
     cwd_bytes: [TEXT_BYTES_MAX]u8 = undefined,
@@ -231,8 +222,7 @@ pub const CtxMenu = struct {
     /// Closes the active context menu and clears its target.
     /// reference: src/gui/app_ctxmenu.odin:76 (ctxm_close).
     pub fn close(menu: *CtxMenu) void {
-        const was_shut = menu.shut;
-        menu.* = .{ .shut = was_shut };
+        menu.* = .{};
     }
 
     /// Disposes of context menu state.
@@ -305,30 +295,6 @@ pub const CtxMenu = struct {
         menu.side_kind = kind;
         menu.at = at;
         menu.path_len = copy_bounded(&menu.path_bytes, id);
-    }
-
-    /// Computes the menu popup rectangle clamped inside the viewport with an 8px margin.
-    /// reference: src/gui/app_ctxmenu.odin:213 (draw_ctx_menu).
-    pub fn popup_rect(
-        menu: *const CtxMenu,
-        row_count: usize,
-        viewport_w: f32,
-        viewport_h: f32,
-        scale: f32,
-    ) Rect {
-        const w = CTX_W * scale;
-        const gaps: f32 = @floatFromInt(row_count -| 1);
-        const h = @as(f32, @floatFromInt(row_count)) * CTX_ROW * scale +
-            gaps * 2 * scale + 8 * scale;
-        const pad = MARGIN * scale;
-        const max_x = @max(viewport_w - w - pad, pad);
-        const max_y = @max(viewport_h - h - pad, pad);
-        return .{
-            .x = std.math.clamp(menu.at.x, pad, max_x),
-            .y = std.math.clamp(menu.at.y, pad, max_y),
-            .width = w,
-            .height = h,
-        };
     }
 
     /// Builds rows for a session target.
@@ -531,142 +497,38 @@ pub const CtxMenu = struct {
         return out[0..n];
     }
 
-    /// Handles keyboard navigation (Up/Down/Enter/Escape) and press-outside dismissal.
-    /// reference: src/gui/app_ctxmenu.odin:216 (draw_ctx_menu).
-    pub fn take_input(
+    /// Draws the open menu at `at` with the kit `ContextMenu` and returns the picked action.
+    /// The kit keys, a press outside and a lost focus close it; a disabled row shows its
+    /// reason as a tooltip. Call it every frame, also when closed, so that a close returns
+    /// the focus.
+    pub fn show(
         menu: *CtxMenu,
         ctx: *Context,
         items: []const MenuItem,
         dialog_open: bool,
-    ) ?Action {
-        if (!menu.open) return null;
-        if (dialog_open or items.len == 0) {
-            menu.close();
-            return null;
-        }
-        const count: u8 = @intCast(items.len);
-        if (menu.cursor >= count) menu.cursor = count - 1;
-
-        for (ctx.frame_events()) |*event| {
-            if (event.handled) continue;
-            switch (event.data) {
-                .key => |key| {
-                    if (key.action != .press) continue;
-                    switch (key.code) {
-                        .escape => {
-                            ctx.handle(event, @src());
-                            menu.close();
-                            ctx.refresh(@src());
-                            return null;
-                        },
-                        .up => {
-                            ctx.handle(event, @src());
-                            menu.kb = true;
-                            menu.cursor = if (menu.cursor == 0) count - 1 else menu.cursor - 1;
-                            ctx.refresh(@src());
-                        },
-                        .down => {
-                            ctx.handle(event, @src());
-                            menu.kb = true;
-                            menu.cursor = if (menu.cursor + 1 >= count) 0 else menu.cursor + 1;
-                            ctx.refresh(@src());
-                        },
-                        .enter => {
-                            ctx.handle(event, @src());
-                            const chosen = items[menu.cursor];
-                            if (chosen.enabled) {
-                                menu.close();
-                                ctx.refresh(@src());
-                                return chosen.action;
-                            }
-                        },
-                        else => {},
-                    }
-                },
-                .mouse => |mouse| {
-                    if (mouse.action != .press) continue;
-                    const same_open_click = mouse.button == .right and
-                        mouse.position.x == menu.at.x and mouse.position.y == menu.at.y;
-                    if (same_open_click) continue;
-                    if (ctx.box_of(menu.card_id)) |box| {
-                        if (box.contains(mouse.position)) continue;
-                    }
-                    menu.shut = mouse.button == .left and menu.at_menu;
-                    menu.close();
-                    ctx.drop_presses(@src());
-                    ctx.refresh(@src());
-                    return null;
-                },
-                .focus_lost => {
-                    menu.close();
-                    return null;
-                },
-                else => {},
-            }
-        }
-        return null;
-    }
-
-    /// Draws the context menu popup clamped inside the viewport and dispatches clicks.
-    /// reference: src/gui/app_ctxmenu.odin:123 (draw_ctx_menu).
-    pub fn draw(
-        menu: *CtxMenu,
-        ctx: *Context,
-        items: []const MenuItem,
     ) Error!?Action {
-        if (!menu.open or items.len == 0) return null;
-        const scale = if (ctx.metrics.unit == .pixel) ctx.metrics.line / 20.0 else 1.0;
-        const pop = menu.popup_rect(
-            items.len,
-            ctx.metrics.size.width,
-            ctx.metrics.size.height,
-            scale,
-        );
-        menu.card_id = try ymui.Overlay.new()
-            .origin(.{ .x = pop.x, .y = pop.y })
-            .trap(true)
-            .card(.{
-                .tag = "ctx_menu",
-                .direction = .column,
-                .width = .{ .fixed = pop.width },
-                .padding = .menu_hover_inset,
-                .gap = .menu_row_gap,
-                .fill = .surface,
-                .border = .thin,
-                .radius = .round,
-            })
-            .begin(ctx, @src());
-        defer ymui.Overlay.end(ctx);
-
-        var picked: ?Action = null;
-        for (items, 0..) |item, i| {
-            const lit = menu.kb and menu.cursor == i;
-            const key: ymui.id.Key = .{ .number = @intCast(i) };
-            const opts: ymui.component.ListItemOptions = .{
-                .height = CTX_ROW,
-                .key = key,
+        assert(items.len <= ROWS_MAX);
+        if (menu.open and (dialog_open or items.len == 0)) menu.close();
+        var rows: [ROWS_MAX]ymui.Menu.Item = undefined;
+        for (items, rows[0..items.len]) |item, *row| {
+            row.* = .{
+                .label = item.label,
+                .shortcut = item.shortcut,
                 .tag = item.action.tag(),
-                .selected = lit,
                 .disabled = !item.enabled,
+                .tip = if (item.enabled) item.action.tip() else item.disabled_tip,
             };
-            const row_src = @src();
-            const clicked = if (item.shortcut.len > 0)
-                try ymui.component.menu_item(ctx, row_src, item.label, item.shortcut, opts)
-            else
-                try ymui.list_item(ctx, row_src, item.label, opts);
-            const row_id = ymui.id.make(menu.card_id, row_src, key);
-            const tip_text = if (!item.enabled) item.disabled_tip else item.action.tip();
-            if (tip_text.len > 0) {
-                try ymui.Tooltip.new(row_id).text(tip_text).side(.beside).show(ctx);
-            }
-            if (clicked and item.enabled) picked = item.action;
         }
-        if (picked) |act| {
-            menu.close();
-            ctx.refresh(@src());
-            return act;
+        var open = menu.open;
+        const result = try ymui.ContextMenu.new().tag("ctx_menu").at(menu.at)
+            .show(ctx, @src(), .none, &open, rows[0..items.len]);
+        if (menu.open and !open) {
+            // A pick keeps the target for the caller's action; the next open replaces it.
+            if (result.picked == null) menu.close() else menu.open = false;
         }
-        return null;
+        const index = result.picked orelse return null;
+        assert(index < items.len);
+        return items[index].action;
     }
 };
 
@@ -725,12 +587,14 @@ test "ctx menu: open, close and destroy manage session, commit and selection tar
     try testing.expectEqual(TargetKind.none, menu.kind);
     try testing.expectEqual(@as(usize, 0), menu.path().len);
 
+    menu.open_selection(true, .{ .x = 10, .y = 20 });
     menu.destroy();
-    try testing.expect(!menu.shut);
+    try testing.expect(!menu.open);
+    try testing.expect(!menu.diff_sel);
 }
 
 // reference: src/gui/app_ctxmenu.odin:123
-test "ctx menu: popup clamps to viewport and disabled reasons match reference" {
+test "ctx menu: disabled reasons match reference" {
     var menu: CtxMenu = .{};
     menu.open_selection(false, .{ .x = 950, .y = 780 });
     var buf: [ROWS_MAX]MenuItem = undefined;
@@ -740,16 +604,10 @@ test "ctx menu: popup clamps to viewport and disabled reasons match reference" {
     try testing.expectEqualStrings("Copy as Markdown", rows[1].label);
     try testing.expect(!rows[2].enabled);
     try testing.expectEqualStrings("Shorten selection", rows[2].disabled_tip);
-
-    const pop = menu.popup_rect(rows.len, 1000, 800, 1.0);
-    try testing.expect(pop.x + pop.width <= 1000 - MARGIN + 0.01);
-    try testing.expect(pop.y + pop.height <= 800 - MARGIN + 0.01);
-    try testing.expect(pop.x >= MARGIN);
-    try testing.expect(pop.y >= MARGIN);
 }
 
 // reference: src/gui/app_ctxmenu.odin:123
-test "ctx menu: keyboard Up/Down/Enter picks enabled action and Escape dismisses" {
+test "ctx menu: keys pick an enabled action, Escape dismisses, the card stays in the frame" {
     const gpa = testing.allocator;
     var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
     defer t.deinit();
@@ -769,23 +627,36 @@ test "ctx menu: keyboard Up/Down/Enter picks enabled action and Escape dismisses
         rows: []const MenuItem,
         picked: ?Action = null,
         pub fn run(h: *@This(), c: *Context) Error!void {
-            if (h.menu.take_input(c, h.rows, false)) |act| h.picked = act;
+            if (try h.menu.show(c, h.rows, false)) |act| h.picked = act;
         }
     };
+    // A pointer open lights no row: the first Down lights Cherry-pick, the second Copy hash.
     var h1: Harness = .{ .menu = &menu, .rows = rows };
+    _ = try t.settle(ctx, &h1);
+    try testing.expect(ctx.find_tag("ctx_menu") != null);
     try t.press_key(.down, .{});
+    _ = try t.settle(ctx, &h1);
+    try t.press_key(.down, .{});
+    _ = try t.settle(ctx, &h1);
     try t.press_key(.enter, .{});
     _ = try t.settle(ctx, &h1);
     try testing.expectEqual(Action.commit_copy_hash, h1.picked.?);
     try testing.expect(!menu.open);
 
-    menu.open_commit("abc123", .{ .x = 40, .y = 40 });
+    // Opened at the bottom right corner, the card moves into the frame.
+    menu.open_commit("abc123", .{ .x = 795, .y = 595 });
     var h2: Harness = .{ .menu = &menu, .rows = rows };
+    _ = try t.settle(ctx, &h2);
+    const card = ctx.box_of(ctx.find_tag("ctx_menu") orelse return error.MissingCard) orelse
+        return error.MissingCard;
+    try testing.expect(card.x >= 0 and card.x + card.width <= 800);
+    try testing.expect(card.y >= 0 and card.y + card.height <= 600);
     try t.press_key(.escape, .{});
     _ = try t.settle(ctx, &h2);
     const dismissed = h2.picked;
     try testing.expectEqual(@as(?Action, null), dismissed);
     try testing.expect(!menu.open);
+    try testing.expectEqual(null, ctx.find_tag("ctx_menu"));
 }
 
 // reference: testdata/headless/sidebar_menus.txt:1

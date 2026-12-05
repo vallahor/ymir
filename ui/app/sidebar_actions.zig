@@ -42,15 +42,12 @@ pub const TargetMenu = struct {
     open: bool = false,
     at: Point = .{ .x = 0, .y = 0 },
     target: SideTarget = .{},
-    /// The card of the last frame: a press outside it closes the menu.
-    card: ymui.Id = .none,
 
     /// Release the menu's target identity and close it.
     pub fn clear(menu: *TargetMenu) void {
         side_target_clear(&menu.target);
         menu.open = false;
         menu.at = .{ .x = 0, .y = 0 };
-        menu.card = .none;
     }
 };
 

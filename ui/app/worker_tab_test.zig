@@ -873,3 +873,35 @@ test "worker tab: net activity shows in sidebar and tabs and launcher drops Nets
     try T.expect(std.mem.find(u8, t.recorded(), "\"Files\"") != null);
     try T.expect(std.mem.find(u8, t.recorded(), "\"Nets\"") == null);
 }
+
+test "worker tab menu: Escape and a click outside close it" {
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
+    defer t.deinit();
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.update_worker(.{ .session = "w_a", .state = "running" });
+    app.open_worker(0);
+    _ = try t.settle(ctx, &app);
+
+    for ([_]bool{ false, true }) |outside| {
+        const tab = try Testing.center_of(ctx, "worker_tab_0");
+        try t.push(.{ .mouse = .{ .button = .right, .action = .press, .position = tab } });
+        _ = try t.settle(ctx, &app);
+        try T.expect(ctx.find_tag("view_menu") != null);
+        try T.expect(ctx.find_tag("worker_pin") != null);
+
+        if (outside) {
+            const card = ctx.box_of(ctx.find_tag("view_menu").?).?;
+            try t.click(.{ .x = card.x + card.width + 60, .y = card.y + card.height + 60 });
+        } else {
+            try t.press_key(.escape, .{});
+        }
+        _ = try t.settle(ctx, &app);
+        try T.expect(ctx.find_tag("view_menu") == null);
+        try T.expectEqual(.closed, app.diff.launcher);
+    }
+}

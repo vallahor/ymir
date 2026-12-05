@@ -10,7 +10,6 @@ const context = @import("context.zig");
 const element = @import("element.zig");
 const elements = @import("elements.zig");
 const list_file = @import("kit/List.zig");
-const menu_file = @import("menu.zig");
 const metrics = @import("metrics.zig");
 const renderer = @import("renderer.zig");
 const Testing = @import("testing.zig").Testing;
@@ -550,7 +549,7 @@ test "components: ListItem and virtual List handle selection, disabled, and keyb
 
 // no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit Popover or Menu builders.
 test "components: Popover and Menu anchor to trigger, pick items, and close on Escape" {
-    const MENU_ITEMS = [_]menu_file.Item{
+    const MENU_ITEMS = [_]Menu.Item{
         .{ .label = "Copy", .shortcut = "Cmd+C", .tag = "m_copy" },
         .{ .kind = .separator },
         .{ .label = "Delete", .tag = "m_del" },
@@ -578,7 +577,7 @@ test "components: Popover and Menu anchor to trigger, pick items, and close on E
                         .on_close(cx.listener(@This().on_pop_close)),
                 )
                 .child(
-                Menu.new(
+                Menu.new().tag("menu_popup").element(
                     "menu",
                     &v.menu_open,
                     Button.new("menu_btn")
@@ -586,7 +585,6 @@ test "components: Popover and Menu anchor to trigger, pick items, and close on E
                         .label("Actions")
                         .on_click(cx.listener(@This().toggle_menu)),
                     &MENU_ITEMS,
-                    .{ .tag = "menu_popup" },
                 )
                     .on_pick(cx.listener(@This().on_pick))
                     .on_close(cx.listener(@This().on_menu_close)),
