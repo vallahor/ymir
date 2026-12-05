@@ -55,6 +55,13 @@ pub fn read(
         } else if (credential.len > 0) {
             list.appendAssumeCapacity(.{ .name = "x-api-key", .value = credential });
         }
+    } else if (provider.credential_strategy == .@"codex-oauth") {
+        list.appendAssumeCapacity(.{ .name = "OpenAI-Beta", .value = "responses=experimental" });
+        list.appendAssumeCapacity(.{ .name = "originator", .value = "ymir" });
+        const account = try adapter.account_of(arena, credential);
+        if (account.len > 0) {
+            list.appendAssumeCapacity(.{ .name = "ChatGPT-Account-Id", .value = account });
+        }
     }
     const bearer = !api_key and credential.len > 0;
     const authorization = if (bearer) try arena.print("Bearer {s}", .{credential}) else "";
