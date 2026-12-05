@@ -1936,6 +1936,7 @@ fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Err
             .state = state,
             .role = bg.role,
             .specialty = bg.specialty,
+            .agent = bg.agent.get(),
             .needs_you = bg.needs_you,
             .paused = bg.paused,
         };
