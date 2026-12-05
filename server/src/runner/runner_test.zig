@@ -3690,15 +3690,14 @@ test "runner: highlight: a streaming message gets item.updated spans at most eve
     );
     try testing.expectEqual(@as(usize, 2), count(lines, "\"field\":\"args.code\""));
     try testing.expectEqual(@as(usize, 0), count(lines, "\"field\":\"output\""));
-    // The script's display: an update after its started item, and its completed item.
+    // The script's display: on both its started and completed items.
     const display = "\"x-ymir/lua_display\":{\"version\":1,\"source\":\"local x = 1\"," ++
         "\"text\":\"local x = 1\",\"map\":[[12,0,1]]," ++
         "\"colors\":[[0,5,1],[8,9,18],[10,11,10]]}";
     try testing.expectEqual(@as(usize, 2), count(lines, display));
     // Two updates while the message streams: after the first delta and after the fourth (120
     // ms later); the open block runs to the end of the text. The completed message has all.
-    // The third update is the script's display.
-    try testing.expectEqual(@as(usize, 3), count(lines, "\"type\":\"item.updated\""));
+    try testing.expectEqual(@as(usize, 2), count(lines, "\"type\":\"item.updated\""));
     try testing.expectEqual(
         @as(usize, 1),
         count(lines, "\"x-ymir/highlight\":[{\"field\":\"text\",\"spans\":[[7,5,1]]}]}}"),
@@ -3717,6 +3716,70 @@ test "runner: highlight: a streaming message gets item.updated spans at most eve
                 all ++ "}]",
         ),
     );
+}
+
+test "runner: lua display: running codemode carries lua_display in item.started and snapshot" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const outputs = [_]agent_seam.Output{
+        .{ .tool_start = .{
+            .call_id = "c1",
+            .name = "codemode",
+            .args = "{\"code\":\"local x=1;text(x)\"}",
+        } },
+        .{ .tool_end = .{ .call_id = "c1", .output = "1" } },
+    };
+    var script_agent: ScriptCallsAgent = .{
+        .fake = &fixture.fake,
+        .outputs = &outputs,
+    };
+    var highlighter: highlight.Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    var options = fixture.options(fixture.root, null);
+    options.agent = script_agent.agent();
+    options.highlighter = &highlighter;
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
+            "\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}",
+    );
+    // Step once: only `.tool_start` has run; the codemode call is still running.
+    try runner.step();
+    const started_lines = try fixture.take();
+    defer testing.allocator.free(started_lines);
+    const expected_text = "\"text\":\"local x = 1\\ntext(x)\"";
+    try testing.expect(std.mem.find(u8, started_lines, "\"type\":\"item.started\"") != null);
+    // The durable item.started line itself must carry x-ymir/lua_display so snapshots, replays
+    // and worker sessions (which discard non-durable runner stdout) show the formatted script
+    // while the call is still running.
+    var started_has_display = false;
+    var it = std.mem.splitScalar(u8, started_lines, '\n');
+    while (it.next()) |line| {
+        if (std.mem.find(u8, line, "\"type\":\"item.started\"") != null and
+            std.mem.find(u8, line, "\"tool\":\"codemode\"") != null and
+            std.mem.find(u8, line, expected_text) != null)
+        {
+            started_has_display = true;
+        }
+    }
+    try testing.expect(started_has_display);
+
+    // A snapshot read from session.db while the tool is still running must carry the display.
+    const db_path = try fixture.db_path();
+    defer testing.allocator.free(db_path);
+    var snap = try session.read_subscribe(testing.allocator, .{
+        .db_path = db_path,
+        .session = "s_1",
+        .project_id = "",
+    });
+    defer snap.deinit(testing.allocator);
+    try testing.expectEqual(session.Failure.none, snap.failure);
+    try testing.expect(std.mem.find(u8, snap.snapshot, "\"status\":\"running\"") != null);
+    try testing.expect(std.mem.find(u8, snap.snapshot, expected_text) != null);
+
+    // Finish the turn so teardown leaves no open tool.
+    try run_turn(&runner);
 }
 
 // no reference test: git grep -i 'tool.*patch' a0301b53d -- '*_test.odin'

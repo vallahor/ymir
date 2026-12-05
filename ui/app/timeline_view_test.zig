@@ -2428,6 +2428,44 @@ test "lua display: an open script shows the server's display and Copy keeps the 
     try testing.expectEqual(0, std.mem.count(u8, raw, "\"x = 1\""));
 }
 
+test "lua display: live running codemode row updates on item.updated before item.completed" {
+    const display = "\"x-ymir/lua_display\":{\"version\":1," ++
+        "\"source\":\"tools.bash{command=[=[a\\nb]=]}\"," ++
+        "\"text\":\"tools.bash {\\n  command = [=[a\\nb]=]\\n}\"," ++
+        "\"map\":[[11,0,1],[2,10,1],[3,11,0],[7,12,1],[2,18,1],[10,19,1],[2,28,1]]," ++
+        "\"colors\":[]}";
+    var f = try MarkdownFrame.init_tool(
+        "codemode",
+        "\"args\":{\"code\":\"tools.bash{command=[=[a\\nb]=]}\"}",
+        "running",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    f.view.set_open(0, true);
+    const before = try f.record();
+    try testing.expect(std.mem.find(u8, before, "tools.bash {") == null);
+    try testing.expect(std.mem.find(u8, before, "command = [=[a") == null);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const upd_json =
+        "{\"session\":\"s\",\"type\":\"item.updated\",\"data\":{\"item\":\"t\"," ++
+        display ++ "}}";
+    const upd = try std.json.parseFromSliceLeaky(
+        wire.Event,
+        arena,
+        upd_json,
+        .{ .ignore_unknown_fields = true },
+    );
+    try testing.expectEqual(.applied, try f.timeline.apply(arena, upd));
+    try testing.expectEqual(.running, f.timeline.row(0).state);
+    const after = try f.record();
+    try testing.expect(std.mem.find(u8, after, "tools.bash {") != null);
+    try testing.expect(std.mem.find(u8, after, "command = [=[a") != null);
+    try testing.expect(std.mem.find(u8, after, "b]=]") != null);
+}
+
 // no reference test: user report 2026-12-04, a two-line bash script card lost its second
 // line and its closing brace.
 test "lua display: a two-line bash script card shows both lines and the closing brace" {

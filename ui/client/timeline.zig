@@ -812,7 +812,8 @@ pub const Timeline = struct {
                 try timeline.set(&tool.call_id, fields.@"x-ymir/call_id");
                 try timeline.set(&tool.verb_text, fields.tool_verb);
                 try timeline.set(&tool.executed, fields.executed orelse "");
-                // A completed item carries the display; an item without one keeps the update's.
+                // Started and completed items carry the display; an item without one keeps any
+                // update's.
                 if (fields.@"x-ymir/lua_display") |display| {
                     if (display != .null) {
                         const json = try std.json.Stringify.valueAlloc(scratch, display, .{});
