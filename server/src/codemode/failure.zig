@@ -41,6 +41,7 @@ const READS: std.EnumSet(Helper) = .initMany(
         .tail,
         .wait_for,
         .procs,
+        .disk,
         .stacks,
         .git,
         .git_data,

@@ -1835,15 +1835,18 @@ fn runner_of(ev: *Eval) *Runner {
     return @ptrCast(@alignCast(ev.lib_ctx.?));
 }
 
-/// git{} and git_data{}: one gate check of tool git_state with the call's fields; the refusal
-/// text, or null when the call may go on.
-pub fn git_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
+/// One gate check of `tool_name` with `args_json`; the refusal text, or null when allowed.
+pub fn gate_check(
+    ev: *Eval,
+    tool_name: []const u8,
+    args_json: []const u8,
+) LuaFailure!?[]const u8 {
     const runner = runner_of(ev);
     try eval.check_stop(ev, 0);
     const gate = runner.options.gate orelse return null;
     // Time spent waiting for permission is not script execution time.
     const before = runner.clock.mark();
-    const checked = try gate.check(gate.context, ev.arena, "git_state", args_json, 0);
+    const checked = try gate.check(gate.context, ev.arena, tool_name, args_json, 0);
     runner.clock.add_gate_wait(before);
     if (checked.write_target) |target| if (runner.options.io) |io| {
         var copy = target;
@@ -1852,6 +1855,12 @@ pub fn git_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
     if (checked.refused.len == 0) return null;
     runner.gate_refused = true;
     return checked.refused;
+}
+
+/// git{} and git_data{}: one gate check of tool git_state with the call's fields; the refusal
+/// text, or null when the call may go on.
+pub fn git_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
+    return gate_check(ev, "git_state", args_json);
 }
 
 /// A coordination helper with effects meets the gate with its real arguments before it runs: the
