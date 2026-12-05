@@ -24,7 +24,7 @@ firings. A net gives each step that needs judgment to a worker.
 
 | Call | A worker | A net run |
 |---|---|---|
-| start | `start{task, name?, model?, ...}` | `start{net = TEXT, tokens? = {PLACE = {TOKEN, ...}}}` |
+| start | `start{task, name?, model?, ...}` | `start{net = TEXT, tokens? = {PLACE = {TOKEN, ...}}}`, or `start{net_strategy = NAME, tokens?}` |
 | status | `worker{id = "yw_..."}` | `worker{id = "net_<run>"}` |
 | stop | `worker{id, cancel = true}` | `worker{id = "net_<run>", cancel = true}` |
 | message | `msg{to = ID, text}` | `msg{to = "net_<run>", place = INBOX, text}` (see "The inbox table") |
@@ -66,16 +66,25 @@ while tests and the built-in nets depend on it; the workers API is the route for
 
 ## Strategies
 
-A strategy is a named net that a start can use instead of a net text. The resolution is not built
-yet. This is its design:
+A strategy is a named net that a start can use instead of a net text.
 
 - `strategy` already names the supervision strategy of a worker start (`one_for_all`,
   `rest_for_one`). A net strategy gets its own field, `start{net_strategy = NAME, tokens?}`, so
-  the two never clash.
+  the two never clash. It takes only the fields `net_strategy` and `tokens`:
+  `start: unknown field task; fields: net_strategy, tokens`.
 - A name resolves in this order, the first hit wins: the session, the project (a saved net file or
   a project.db row), a plugin, then the strategies baked into the binary. A name that the model or
   the user made overrides a baked one with the same name.
-- An unknown name refuses and lists the known names.
+- Built: the project's net files. The strategy NAME is the file `.ymir/nets/NAME.md` under the
+  caller's working folder; it starts as `start{net = TEXT}` with the same receipt and refusals.
+  The session, project.db, plugin and baked layers have no store yet.
+- A name is `a-z` first, then `a-z`, `0-9`, `_` and `-`, at most 64 bytes. Another name refuses
+  with `start: net_strategy is a name of a-z, 0-9, _ and -, at most 64 bytes:
+  start{net_strategy="lane"}`.
+- An unknown name refuses and lists the known names (at most 32, sorted):
+  `start: no net strategy "NAME"; known: a, b`, or
+  `known: none; a project strategy is .ymir/nets/NAME.md`.
+- Bad `tokens` refuse as for `start{net}`.
 - A later lookup can map a task kind to a default strategy (session, then project, then baked), or
   point to a strategies skill. It runs before the baked names, so the order above stays valid.
 - Nothing is baked yet. The first baked strategies are the built-in nets

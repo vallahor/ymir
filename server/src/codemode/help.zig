@@ -650,6 +650,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .fields = &.{ "net", "tokens" },
             .required = &.{"net"},
         },
+        .{
+            .fields = &.{ "net_strategy", "tokens" },
+            .required = &.{"net_strategy"},
+        },
     } } },
     .{ "step_done", Arguments{ .variants = &.{
         .{

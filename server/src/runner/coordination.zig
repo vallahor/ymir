@@ -1538,7 +1538,9 @@ fn start_net(
         else => return null,
     };
     if (fields != .object) return null;
-    const net = fields.object.get("net") orelse return null;
+    const net = fields.object.get("net");
+    const strategy = fields.object.get("net_strategy");
+    if (net == null and strategy == null) return null;
     switch (coordination.coordinator.caller.role) {
         .consultant => return .{
             .text = "worker start: a consultant starts and commands no workers",
@@ -1553,18 +1555,22 @@ fn start_net(
         .main, .worker => {},
     }
     const start_fields = @import("../codemode/start_fields.zig");
-    if (try start_fields.net_problem(arena, fields.object.keys())) |problem| {
+    const form: start_fields.NetForm = if (net != null) .net else .net_strategy;
+    if (try start_fields.net_problem(arena, form, fields.object.keys())) |problem| {
         return .{ .text = problem, .failed = true };
     }
-    if (net != .string) return .{
-        .text = "start: net is the markdown text of a net",
-        .failed = true,
+    const tokens = fields.object.get("tokens") orelse .null;
+    const result = switch (form) {
+        .net => if (net.? == .string)
+            try coordination.coordinator.net_start(arena, net.?.string, tokens)
+        else
+            return .{ .text = "start: net is the markdown text of a net", .failed = true },
+        .net_strategy => try coordination.coordinator.net_strategy_start(
+            arena,
+            strategy.?,
+            tokens,
+        ),
     };
-    const result = try coordination.coordinator.net_start(
-        arena,
-        net.string,
-        fields.object.get("tokens") orelse .null,
-    );
     if (result.failed) return result;
     coordination.ring_of(requests.SCHEDULER_BELL);
     const started = try read_details(Started, arena, result.details_json) orelse return result;
@@ -4846,12 +4852,22 @@ fn coordination_script_text(
     arena: Allocator,
     source: []const u8,
 ) ![]const u8 {
+    return coordination_script_text_in(gpa, arena, "/p", source);
+}
+
+/// `coordination_script_text` with the caller's working folder `cwd`.
+fn coordination_script_text_in(
+    gpa: Allocator,
+    arena: Allocator,
+    cwd: []const u8,
+    source: []const u8,
+) ![]const u8 {
     var clock: clock_module.FakeClock = .{};
     var coordination: Coordination = undefined;
     try coordination.open(gpa, testing.io, clock.clock(), .{
         .project_db = ":memory:",
         .planner_db = ":memory:",
-        .caller = .{ .id = "sup:test", .session = "test", .cwd = "/p" },
+        .caller = .{ .id = "sup:test", .session = "test", .cwd = cwd },
     });
     defer coordination.deinit();
     var empty: u8 = 0;
@@ -4878,8 +4894,10 @@ const NET_RUN_SCRIPT = NET_INBOX_TEXT ++
 ;
 
 /// A script prefix: `net` holds the text of a net with one inbox place.
-const NET_INBOX_TEXT =
-    \\local net = [[
+const NET_INBOX_TEXT = "local net = [[\n" ++ NET_INBOX_MD ++ "]]\n";
+
+/// The markdown text of a net with one inbox place.
+const NET_INBOX_MD =
     \\# net inbox
     \\
     \\## Purpose
@@ -4904,9 +4922,55 @@ const NET_INBOX_TEXT =
     \\| transition | in | out | handler | note |
     \\|---|---|---|---|---|
     \\| finish | job | done | lua | - |
-    \\]]
     \\
 ;
+
+// no reference test: a named net strategy is new (docs/workers.md, "Strategies")
+test "runner coordination: net_strategy starts a project net and refuses bad names and tokens" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".ymir/nets");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/nets/inbox.md", .data = NET_INBOX_MD });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/nets/other.md", .data = "x" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/nets/Not a name.md", .data = "x" });
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", memory.allocator());
+    const text = try coordination_script_text_in(gpa, memory.allocator(), root,
+        \\local function t(v) if type(v) == "table" then return v.text end return v end
+        \\local r = start{net_strategy = "inbox", tokens = {job = {"first"}}}
+        \\local out = {t(r), t(worker{id = r.run}),
+        \\  select(2, pcall(start, {net_strategy = "nope"})),
+        \\  select(2, pcall(start, {net_strategy = "../inbox"})),
+        \\  select(2, pcall(start, {net_strategy = 1})),
+        \\  select(2, pcall(start, {net_strategy = "inbox", tokens = {job = "a"}})),
+        \\  select(2, pcall(start, {net_strategy = "inbox", task = "t"}))}
+        \\local text = table.concat(out, "\n--\n")
+        \\return (text:gsub(r.run:sub(5), "RUN"):gsub("digest=%x+", "digest=D"))
+    );
+    const bad_name = "start: net_strategy is a name of a-z, 0-9, _ and -, at most 64 bytes: " ++
+        "start{net_strategy=\"lane\"}";
+    try testing.expectEqualStrings(
+        "Started net_RUN; its end comes as mail. worker{id=\"net_RUN\"}: status; " ++
+            "cancel=true: stop.\n" ++
+            "net RUN (inbox) state=running digest=D places={job=1, done=0} open=0" ++
+            "\n--\n" ++
+            "net RUN (inbox) state=running digest=D places={job=1, done=0} open=0" ++
+            "\n--\n" ++
+            "start: no net strategy \"nope\"; known: inbox, other" ++
+            "\n--\n" ++ bad_name ++ "\n--\n" ++ bad_name ++ "\n--\n" ++
+            "start: tokens is a table of place names, each a list of strings, numbers or " ++
+            "booleans: tokens={job={\"first\"}}" ++
+            "\n--\n" ++
+            "start: unknown field task; fields: net_strategy, tokens",
+        text,
+    );
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(start, {net_strategy = "lane"}))
+    , "start: no net strategy \"lane\"; known: none; a project strategy is " ++
+        ".ymir/nets/NAME.md");
+}
 
 // no reference test: a net run as an actor is new (docs/workers.md, "Nets")
 test "runner coordination: a net run starts under the caller, shows status and cancels" {

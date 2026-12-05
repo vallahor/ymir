@@ -421,7 +421,8 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .fields = &(@import("start_fields.zig").FIELDS ++ [_][]const u8{"policy"}),
         .usage = "start" ++
             "{task, step?, of?, scout or scout_skip, name (required without step), model?, " ++
-            "effort?, worktree?, policy?, lessons?} or start{net, tokens?} (a net run)",
+            "effort?, worktree?, policy?, lessons?} or start{net, tokens?} or " ++
+            "start{net_strategy, tokens?} (a net run)",
         .returns = "{run, text}",
     },
     .plan = .{
@@ -1057,6 +1058,15 @@ fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFai
             .fields = &.{ "net", "tokens" },
             .field_text = "net, tokens",
             .required = &.{.{ .field = "net" }},
+            .custom_fields = true,
+        });
+    }
+    // start{net_strategy=NAME, tokens?} starts a net run from a named net.
+    if (helper == .start and is_table(ev, t) and get(ev, t.u.t, "net_strategy").kind != .nil) {
+        return check_named_form(ev, helper, t, from_lua, .{
+            .fields = &.{ "net_strategy", "tokens" },
+            .field_text = "net_strategy, tokens",
+            .required = &.{.{ .field = "net_strategy" }},
             .custom_fields = true,
         });
     }
