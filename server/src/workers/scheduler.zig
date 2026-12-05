@@ -1689,6 +1689,7 @@ pub fn change_model(
     const person = std.mem.eql(u8, sender, cleanup_module.PERSON);
     if (!person and !try scheduler.commands(arena, sender, id))
         return "only the parent or a supervisor of the worker can change its model or effort";
+    if (try scheduler.slot_label_model_refusal(arena, change.model)) |why| return why;
     if (scheduler.actor.find(id)) |index| {
         const run = scheduler.actor.get(index);
         const next = try changed_run(run, scheduler.gpa, change);
@@ -1754,6 +1755,44 @@ pub fn rename(
         try db_module.run_put(scheduler.db, arena, &next, session, null);
     }
     return "";
+}
+
+fn slot_label_model_refusal(
+    scheduler: *const Scheduler,
+    arena: std.mem.Allocator,
+    model: []const u8,
+) error{OutOfMemory}!?[]const u8 {
+    if (model.len == 0) return null;
+    const slash = std.mem.findScalar(u8, model, '/') orelse return null;
+    const provider = model[0..slash];
+    const model_id = model[slash + 1 ..];
+    if (provider.len == 0 or model_id.len == 0) return null;
+
+    var hint: ?credential_pool.SlotProviderHint = null;
+    if (scheduler.options.failover) |fo| {
+        if (fo.pool.get_slot(arena, provider) catch null) |slot| {
+            hint = .{ .provider = slot.provider, .kind = slot.kind };
+        }
+    } else if (scheduler.options.state_root.len > 0) {
+        hint = try credential_pool.slot_provider_for_label(
+            arena,
+            scheduler.options.state_root,
+            provider,
+        );
+    }
+    const found = hint orelse return null;
+    const suggested = if (std.mem.eql(u8, found.provider, "anthropic") and found.kind == .oauth_sub)
+        "claude-subscription"
+    else
+        found.provider;
+    if (std.mem.eql(u8, provider, found.provider) or std.mem.eql(u8, provider, suggested)) {
+        return null;
+    }
+    return try std.fmt.allocPrint(
+        arena,
+        "\"{s}\" is a credential slot label, not a provider; use {s}/{s}",
+        .{ provider, suggested, model_id },
+    );
 }
 
 fn changed_run(
