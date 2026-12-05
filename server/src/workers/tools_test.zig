@@ -196,21 +196,75 @@ const Rig = struct {
     }
 };
 
-test "workers tools: start without a step needs a name; with a name it starts" {
+test "worker start: a standard name stays byte-identical" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    const refused = try rig.go("return start({task=\"build it\"}, {expect=\"fail\"})");
-    try testing.expect(std.mem.find(u8, refused.text, "without a step needs a name") != null);
-    try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
     const ok = try rig.go(
         "return start{task='build it', name='builder', scout_skip='no files'}.text",
     );
     try testing.expect(!ok.failed);
     try testing.expect(std.mem.find(u8, ok.text, "Scout skipped:") != null);
+    try testing.expect(std.mem.find(u8, ok.text, "needs a name") == null);
+    _ = try rig.go("start{task='a', name='NM3 fix names', scout_skip='no files'}");
+    _ = try rig.go("start{task='a', name='revisão rápida', scout_skip='no files'}");
     const run = rig.scheduler.actor.get(0);
     try testing.expectEqualStrings("builder", run.name);
     try testing.expectEqual(run_module.State.running, run.state);
+    try testing.expectEqualStrings("NM3 fix names", rig.scheduler.actor.get(1).name);
+    try testing.expectEqualStrings("revisão rápida", rig.scheduler.actor.get(2).name);
+}
+
+test "worker start: a name outside the standard form is normalized, not refused" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const started = try rig.go("return start{task='a', name='  NM3:  fix\\tworker\\n names ', " ++
+        "scout_skip='no files'}.text");
+    try testing.expect(!started.failed);
+    _ = try rig.go("start{task='a', name='WC2-split  rows', scout_skip='no files'}");
+    try testing.expectEqualStrings("NM3 fix worker names", rig.scheduler.actor.get(0).name);
+    try testing.expectEqualStrings("WC2 split rows", rig.scheduler.actor.get(1).name);
+}
+
+test "worker start: a missing or unusable name is inferred from the task" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const missing = try rig.go("return start{task='Fix the parser bug. Then run its tests.', " ++
+        "scout_skip='no files'}.text");
+    try testing.expect(!missing.failed);
+    try testing.expect(std.mem.find(u8, missing.text, "needs a name") == null);
+    _ = try rig.go("start{task='NM3: make worker names standard in every start path', " ++
+        "name=' ?!. ', scout_skip='no files'}");
+    _ = try rig.go("start{task='Trim the cache\\nsecond line', name=string.rep('x', 97), " ++
+        "scout_skip='no files'}");
+    // A plan step with an unusable name takes its standardized title.
+    _ = try rig.go("tools.plan{title='P', steps={{title='DX:  build  it', task='c', " ++
+        "name='   ', scout_skip='no files'}}}");
+    try testing.expectEqual(@as(usize, 4), rig.scheduler.actor.entries.items.len);
+    try testing.expectEqualStrings("Fix the parser bug", rig.scheduler.actor.get(0).name);
+    try testing.expectEqualStrings(
+        "NM3 make worker names standard in",
+        rig.scheduler.actor.get(1).name,
+    );
+    try testing.expectEqualStrings("Trim the cache", rig.scheduler.actor.get(2).name);
+    try testing.expectEqualStrings("DX build it", rig.scheduler.actor.get(3).name);
+}
+
+test "worker start: with nothing to infer it starts with a fallback name and a rename line" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const started = try rig.go("return start{task='?? !!', scout_skip='no files'}.text");
+    try testing.expect(!started.failed);
+    const run = rig.scheduler.actor.get(0);
+    try testing.expectEqualStrings("Unnamed worker", run.name);
+    const expected = try rig.arena.allocator().print("Started {s} (worker) in /p, with no " ++
+        "worktree of its own. You get a message when it ends; keep working meanwhile. " ++
+        "Scout skipped: \"no files\".\nIt needs a name: worker{{id=\"{s}\", name=\"...\"}} " ++
+        "renames it.", .{ run.id, run.id });
+    try testing.expectEqualStrings(expected, started.text);
 }
 
 // reference: src/worker_host/start_metadata.odin:68 (a named supervisor agent keeps its role

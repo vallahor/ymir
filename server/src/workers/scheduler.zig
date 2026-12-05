@@ -1716,6 +1716,46 @@ pub fn change_model(
     return "";
 }
 
+/// Gives run `id` the name `name`. "" when done, else why not. The sender is the user or a
+/// run that commands `id`, as for a model change.
+pub fn rename(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    sender: []const u8,
+    id: []const u8,
+    name: []const u8,
+) Error![]const u8 {
+    assert(name.len > 0);
+    const person = std.mem.eql(u8, sender, cleanup_module.PERSON);
+    if (!person and !try scheduler.commands(arena, sender, id))
+        return "only the parent or a supervisor of the worker can rename it";
+    if (scheduler.actor.find(id)) |index| {
+        const run = scheduler.actor.get(index);
+        const next = try scheduler.gpa.dupe(u8, name);
+        const old = run.name;
+        run.name = next;
+        scheduler.persist(index) catch |err| {
+            run.name = old;
+            scheduler.gpa.free(next);
+            return err;
+        };
+        scheduler.gpa.free(old);
+        if (scheduler.options.updated) |sink|
+            sink.publish(run, scheduler.actor.session_of(index));
+    } else {
+        // An ended run keeps its answer, tree and session; only its name changes.
+        var row = try scheduler.db.prepare("SELECT data, session FROM run WHERE id = ?1");
+        defer row.finalize();
+        try row.bind_text(1, id);
+        if (!try row.step()) return "no such run";
+        var next = try Run.decode(arena, row.column_text(0));
+        const session = try arena.dupe(u8, row.column_text(1));
+        next.name = name;
+        try db_module.run_put(scheduler.db, arena, &next, session, null);
+    }
+    return "";
+}
+
 fn changed_run(
     run: *const Run,
     gpa: std.mem.Allocator,

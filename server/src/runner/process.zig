@@ -11130,17 +11130,17 @@ test "runner process: plan{}, start{}, review{} and close{} in a worker's codemo
     const output = try rig.run(SCRIPT);
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
-    // A step start needs no name; a start without one does. A step closes with close{}, not a
-    // state. Approve does not close. Step 2 is the worker's own work. A failing command is no
-    // check: the refusal names the open criteria. A passing one checks the one open criterion.
+    // A start without a name is not refused for it; this one has no scout. A step closes with
+    // close{}, not a state. Approve does not close. Step 2 is the worker's own work. A failing
+    // command is no check: the refusal names the open criteria. A passing one checks the one
+    // open criterion.
     try testing.expectEqualStrings(
         \\1|P1 "ship" (open, 0/2 done)
         \\  [>] 1 build · 0/1 criteria passed
         \\  [ ] 2 test · 0/2 criteria passed|P1 "ship" (open, 0/2 done)
         \\  [>] 1 build · 0/1 criteria passed
-    ++ "\n  [ ] 2 test · 0/2 criteria passed|start: name is required without step=. Think " ++
-        "of a short name (2-5 words) that describes the task: start{task=\"...\", name=\"fix " ++
-        "login timeout\", scout_skip=\"...\"}|plan: a step closes with close{step=1, " ++
+    ++ "\n  [ ] 2 test · 0/2 criteria passed|worker: start requires receiver-local scout " ++
+        "recipes or a nonempty scout_skip reason|plan: a step closes with close{step=1, " ++
         "checks={{n=1, pass=true}}}, not state=\"done\".|approve P1.1 review saved as yw_1 " ++
         "(own review): no reviewer run (of=) recorded it.\nApprove records the verdict; it " ++
         "does not close the step: its owner closes it with close{step=1}.|close: step 2 is " ++
@@ -11447,9 +11447,11 @@ test "runner process: coordination refuses invalid close, worker and wait fields
         \\  assert(not ok and line == want, line)
         \\end
         \\refused(close, {step={}}, [[close: step= is required (close acts on one step): close{step=N, checks={{n=1, pass=true}}}]])
-        \\refused(worker, {}, 'worker: id is required; fields: id, cancel, model, effort, brief')
+        \\refused(worker, {}, 'worker: id is required; fields: id, cancel, model, effort, '
+        \\  .. 'brief, name')
         \\refused(worker, {id={}}, 'worker: id is required: worker{id="yw_...", cancel=true}')
-        \\refused(worker, {id='w0', zz=1}, 'worker: unknown field zz; fields: id, cancel, model, effort, brief')
+        \\refused(worker, {id='w0', zz=1}, 'worker: unknown field zz; fields: id, cancel, model, '
+        \\  .. 'effort, brief, name')
         \\refused(wait, {ids={'w0'}, zz=1}, 'wait_workers: unknown field zz; fields: ids, seconds')
         \\refused(wait, {ids='x'}, 'wait_workers{ids={"w1"}, seconds=30}: fields ids, seconds')
         \\refused(wait, {mail=true, zz=1}, 'wait: unknown field zz; fields: ids, mail, seconds, call, timeout')
@@ -11547,7 +11549,7 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
         "No branch of its own.|worker cancel: " ++
         "yw_o is not a run you started|worker: the session host's worker scheduler did not " ++
         "answer|worker: no worker yw_zz|worker: id is required; fields: " ++
-        "id, cancel, model, effort, brief|yw_c1 has ended: worker action=resume id=yw_c1 " ++
+        "id, cancel, model, effort, brief, name|yw_c1 has ended: worker action=resume id=yw_c1 " ++
         "text=... continues it with its context" ++ comptime trace_tail(
         7,
         "  1,worker,ok,-\n  2,worker,ok,-\n  3,worker,failed,-\n  4,worker,failed,-" ++

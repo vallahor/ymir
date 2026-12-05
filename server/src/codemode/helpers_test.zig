@@ -3309,7 +3309,7 @@ test "codemode helpers: report, worker and db take the reference forms and refus
         },
         .{
             .source = "return select(2, pcall(worker, {cancel=true}))",
-            .text = "worker: id is required; fields: id, cancel, model, effort, brief",
+            .text = "worker: id is required; fields: id, cancel, model, effort, brief, name",
             .seen = "",
         },
         .{

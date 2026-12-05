@@ -26,7 +26,17 @@ pub const SCHEDULER_BELL = "scheduler";
 /// Requests one serve call takes at most.
 pub const SERVE_MAX: u32 = 64;
 
-pub const Kind = enum { start, cancel, @"resume", cleanup, report, model, housekeep, limit };
+pub const Kind = enum {
+    start,
+    cancel,
+    @"resume",
+    cleanup,
+    report,
+    model,
+    housekeep,
+    limit,
+    rename,
+};
 
 pub const Limit = struct {
     max: u32 = 0,
@@ -75,6 +85,8 @@ pub const Request = struct {
     /// model: the new provider/id and effort; absent fields leave the run's picks alone.
     model: []const u8 = "",
     thinking: ?ThinkingLevel = null,
+    /// rename: the new name of run `id`, in the standard form.
+    name: []const u8 = "",
     housekeep: ?housekeeping.Delete = null,
     /// limit: the sender's tree runs at most `max` at once (0: back to Settings), bound to `plan`.
     limit: ?Limit = null,
@@ -287,6 +299,12 @@ fn handle(
                 .model = request.model,
                 .thinking = request.thinking,
             });
+            if (why.len > 0) return .{ .ok = false, .@"error" = why };
+            return .{ .ok = true, .id = request.id };
+        },
+        .rename => {
+            if (request.name.len == 0) return .{ .ok = false, .@"error" = "rename needs a name" };
+            const why = try scheduler.rename(arena, sender, request.id, request.name);
             if (why.len > 0) return .{ .ok = false, .@"error" = why };
             return .{ .ok = true, .id = request.id };
         },
@@ -521,6 +539,57 @@ test "worker model change: scheduler rejects another session and keeps the run" 
         arena,
         "yw_1",
     )).?);
+}
+
+test "worker start: a rename request renames the run of its parent only" {
+    const gpa = testing.allocator;
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var context: u8 = 0;
+    var scheduler: Scheduler = .init(gpa, t.db, fake.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
+        .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
+    });
+    defer scheduler.deinit();
+    const worker: Run = .{
+        .id = "yw_1",
+        .parent = "sup:s_1",
+        .name = "Unnamed worker",
+        .state = .running,
+    };
+    try scheduler.actor.entries.ensureUnusedCapacity(gpa, 1);
+    scheduler.actor.entries.appendAssumeCapacity(.{ .run = try worker.clone(gpa) });
+    try db_module.run_put(t.db, gpa, &worker, "s_1", null);
+    const rename = "{\"kind\":\"rename\",\"id\":\"yw_1\",\"name\":\"fix parser\"}";
+    const refused = (try dispatch(&scheduler, arena, .{
+        .event_kind = .call,
+        .sender = "sup:s_2",
+        .text = rename,
+    }, null)) orelse return error.NoReply;
+    try testing.expect(!refused.ok);
+    try testing.expectEqualStrings(
+        "only the parent or a supervisor of the worker can rename it",
+        refused.@"error",
+    );
+    try testing.expectEqualStrings("Unnamed worker", scheduler.actor.get(0).name);
+    const accepted = (try dispatch(&scheduler, arena, .{
+        .event_kind = .call,
+        .sender = "sup:s_1",
+        .text = rename,
+    }, null)) orelse return error.NoReply;
+    try testing.expect(accepted.ok);
+    try testing.expectEqualStrings("fix parser", scheduler.actor.get(0).name);
+    const rows = try db_module.run_load(t.db, arena, false);
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqualStrings("fix parser", rows[0].name);
+    try testing.expectEqual(.running, rows[0].state);
 }
 
 test "workers requests: a start request survives until served and gets a reply row" {

@@ -30,6 +30,22 @@ firings. A net gives each step that needs judgment to a worker.
 | message | `msg{to = ID, text}` | `msg{to = "net_<run>", place = INBOX, text}` (see "The inbox table") |
 | wait for the end | `wait{ids = {ID}}` | `wait{ids = {"net_<run>"}}`, or `wait{mail = true}` |
 | plan step | `plan{}` starts a step's worker | not yet: a net is not a plan step owner |
+| rename | `worker{id, name}` | no |
+
+### Worker names
+
+A start never refuses a worker because of its name (`start{}`, `worker{action = "start"}` and plan
+steps; `server/src/workers/worker_name.zig`):
+
+- The standard form: each run of blanks and controls is one space, the ends are trimmed, and a
+  leading lane code with `:` or `-` becomes `CODE topic` (`NM3: fix` gives `NM3 fix`), as the GUI
+  derives display titles. A name in the standard form stays byte-identical.
+- A missing or unusable name (empty, no letter or digit, more than 96 bytes) takes the step title
+  of a plan step, else the first words of the task's first line (at most 6 words and 48 bytes, up
+  to the end of its first sentence).
+- With no words to infer, the worker starts as `Unnamed worker`, and the start result ends with
+  `It needs a name: worker{id="yw_...", name="..."} renames it.`
+- `worker{id, name}` renames a run of the caller's tree: `Done: yw_... is now named NAME.`
 
 - `start{net}` takes only the fields `net` and `tokens`. Other fields refuse:
   `start: unknown field task; fields: net, tokens`. A consultant, a reviewer and an oracle start no
