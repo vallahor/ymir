@@ -3268,13 +3268,13 @@ fn net_worker_run(
         .text = try arena.print("worker: no net run {s}", .{id}),
         .failed = true,
     };
-    var run = try nets.engine.recover(arena, coordinator.db, id);
-    defer run.deinit(arena);
     if (cancel) {
         if (!std.mem.eql(u8, summary.owner, coordinator.caller.id)) return .{
             .text = try arena.print("worker cancel: {s} is not a run you started", .{address}),
             .failed = true,
         };
+        var run = try nets.engine.recover(arena, coordinator.db, id);
+        defer run.deinit(arena);
         try nets.handlers.cancel_open_workers(arena, coordinator, &run);
         const author = coordinator.caller.id;
         const now = coordinator.clock.wall_ms();
@@ -3287,6 +3287,9 @@ fn net_worker_run(
         };
         return .{ .text = try arena.print("Done: cancel {s}.", .{address}) };
     }
+    if (try coordinator.admit_peer_run(arena, address)) |denied| return denied;
+    var run = try nets.engine.recover(arena, coordinator.db, id);
+    defer run.deinit(arena);
     var receipt: std.Io.Writer.Allocating = .init(arena);
     try net_helper.format_run_receipt(&receipt.writer, &run, null, null);
     return .{ .text = receipt.written() };
@@ -3822,6 +3825,42 @@ pub fn query_place(coordinator: Coordinator) query_module.Place {
         .global_settings = coordinator.global_settings,
         .tree = coordinator.tree,
     };
+}
+
+/// Refuses a cross-session read of `run_id` (a worker run or `net_<id>`) when the target session
+/// is locked by `cross_read`. Returns null when the caller may read it.
+pub fn admit_peer_run(
+    coordinator: Coordinator,
+    arena: Allocator,
+    run_id: []const u8,
+) Allocator.Error!?Result {
+    const place = coordinator.query_place();
+    const own = query_module.tree_id(place, run_id) catch |err| return .{
+        .text = try arena.print("worker failed: {t}", .{err}),
+        .failed = true,
+    };
+    const access = query_module.check_peer_read(
+        place,
+        arena,
+        run_id,
+        own,
+    ) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        error.Canceled => return .{ .text = "worker: Canceled", .failed = true },
+        else => |e| return .{
+            .text = try arena.print("worker failed: {t}", .{e}),
+            .failed = true,
+        },
+    };
+    if (access == .locked) return .{
+        .text = try arena.print(
+            "worker: {s} is locked by its {s} settings (cross_read); " ++
+                "another session cannot read it",
+            .{ run_id, access.locked.name() },
+        ),
+        .failed = true,
+    };
+    return null;
 }
 
 const Call = struct { sender: []const u8, text: []const u8, kind: db_module.MailKind };

@@ -1161,16 +1161,58 @@ pub fn tree_root_sql(comptime database: []const u8) []const u8 {
         ".run WHERE id=?1),''),?1) END";
 }
 
-pub fn tree_id(place: Place, id: []const u8) sqlite.Error!bool {
-    if (std.mem.eql(u8, id, place.caller.session)) return true;
-    if (std.mem.eql(u8, id, place.caller.id)) return true;
+const NET_PREFIX = "net_";
+
+fn net_run_table_exists(project: sqlite.Db) sqlite.Error!bool {
+    var table = try project.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='net_run'",
+    );
+    defer table.finalize();
+    return table.step();
+}
+
+/// The owning actor id of a net run (`net_<id>`), or null when `net_run` has no such row.
+pub fn net_owner(
+    place: Place,
+    arena: Allocator,
+    address: []const u8,
+) (sqlite.Error || Allocator.Error)!?[]const u8 {
+    if (!std.mem.startsWith(u8, address, NET_PREFIX)) return null;
+    if (!try net_run_table_exists(place.project)) return null;
+    var statement = try place.project.prepare("SELECT owner FROM main.net_run WHERE id=?1 LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_text(1, address[NET_PREFIX.len..]);
+    if (!try statement.step()) return null;
+    return try arena.dupe(u8, statement.column_text(0));
+}
+
+fn tree_id_actor(place: Place, actor: []const u8) sqlite.Error!bool {
+    if (actor.len == 0) return false;
+    if (std.mem.eql(u8, actor, place.caller.session)) return true;
+    if (std.mem.eql(u8, actor, place.caller.id)) return true;
+    const bare = if (std.mem.startsWith(u8, actor, "sup:")) actor["sup:".len..] else actor;
+    if (bare.len != 0 and std.mem.eql(u8, bare, place.caller.session)) return true;
     var statement = try place.project.prepare("WITH root(id) AS (SELECT " ++
         (comptime tree_root_sql("main")) ++ ") SELECT 1 WHERE ?2 IN root OR " ++
         "EXISTS (SELECT 1 FROM main.run WHERE id=?2 AND supervisor IN root)");
     defer statement.finalize();
     try statement.bind_text(1, place.caller.id);
-    try statement.bind_text(2, id);
+    try statement.bind_text(2, bare);
     return statement.step();
+}
+
+pub fn tree_id(place: Place, id: []const u8) sqlite.Error!bool {
+    if (std.mem.startsWith(u8, id, NET_PREFIX)) {
+        if (!try net_run_table_exists(place.project)) return false;
+        var statement = try place.project.prepare(
+            "SELECT owner FROM main.net_run WHERE id=?1 LIMIT 1",
+        );
+        defer statement.finalize();
+        try statement.bind_text(1, id[NET_PREFIX.len..]);
+        if (!try statement.step()) return false;
+        return tree_id_actor(place, statement.column_text(0));
+    }
+    return tree_id_actor(place, id);
 }
 
 /// Project rows have a common supervisor. A worker's conversation grant follows parent
@@ -1225,18 +1267,27 @@ pub fn session_path(place: Place, arena: Allocator, id: []const u8) Allocator.Er
 }
 
 /// Resolves a session or run id to its owning session id; empty when a run has no owner row.
-pub fn session_of_id(place: Place, arena: Allocator, id: []const u8) ReadError![]const u8 {
-    if (std.mem.startsWith(u8, id, "s_")) return id;
+fn session_of_actor(place: Place, arena: Allocator, actor: []const u8) ReadError![]const u8 {
+    const bare = if (std.mem.startsWith(u8, actor, "sup:")) actor["sup:".len..] else actor;
+    if (std.mem.startsWith(u8, bare, "s_")) return arena.dupe(u8, bare);
     var statement = try place.project.prepare(
         "SELECT supervisor FROM main.run WHERE id=?1 LIMIT 1",
     );
     defer statement.finalize();
-    try statement.bind_text(1, id);
+    try statement.bind_text(1, bare);
     if (!try statement.step()) return "";
     const raw = statement.column_text(0);
     if (raw.len == 0) return "";
     const trimmed = if (std.mem.startsWith(u8, raw, "sup:")) raw["sup:".len..] else raw;
     return arena.dupe(u8, trimmed);
+}
+
+pub fn session_of_id(place: Place, arena: Allocator, id: []const u8) ReadError![]const u8 {
+    if (std.mem.startsWith(u8, id, NET_PREFIX)) {
+        const owner = (try net_owner(place, arena, id)) orelse return "";
+        return session_of_actor(place, arena, owner);
+    }
+    return session_of_actor(place, arena, id);
 }
 
 /// The project root of `place`: explicit `root`, or derived from `<root>/.ymir/local/project.db`,
