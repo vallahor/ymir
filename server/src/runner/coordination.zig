@@ -1462,8 +1462,8 @@ fn run_facts(
     };
 }
 
-/// start{task, step?, of?, scout or scout_skip, name?, ...}: starts a worker run; without a
-/// step it needs a name. details: {run, text}.
+/// start{task, step?, of?, scout or scout_skip, name?, ...}: starts a worker run; a missing or
+/// unusable name is inferred (workers/worker_name.zig). details: {run, text}.
 fn start(
     coordination: *Coordination,
     arena: Allocator,
@@ -1487,16 +1487,8 @@ fn start(
         .text = "start: task is required: start{task=\"...\", step=N, scout_skip=\"...\"}",
         .failed = true,
     };
-    // The task and the name are checked before the field types, as the reference does.
+    // The task is checked before the field types, as the reference does.
     if (!fields.object.contains("task")) return task_required;
-    const name: []const u8 = if (fields.object.get("name")) |field| switch (field) {
-        .string => |text| text,
-        else => "",
-    } else "";
-    if (!fields.object.contains("step") and std.mem.trim(u8, name, " \t\r\n").len == 0)
-        return .{ .text = "start: name is required without step=. Think of a short name (2-5 " ++
-            "words) that describes the task: " ++
-            "start{task=\"...\", name=\"fix login timeout\", scout_skip=\"...\"}", .failed = true };
     const lessons = start_lessons(fields.object.get("lessons")) catch |err|
         return lessons_refusal(arena, err);
     const args = std.json.parseFromValueLeaky(StartArgs, arena, fields, .{
@@ -3527,6 +3519,7 @@ const WorkerArgs = struct {
     model: ?[]const u8 = null,
     effort: ?[]const u8 = null,
     brief: bool = false,
+    name: ?[]const u8 = null,
 };
 
 fn worker_facts(
@@ -3580,9 +3573,10 @@ fn worker_facts(
     };
 }
 
-/// worker{id, cancel?|model?|brief?}: the status of run `id` (an id, or the name of the
+/// worker{id, cancel?|model?|brief?|name?}: the status of run `id` (an id, or the name of the
 /// caller's child) by default; cancel=true cancels a run the caller started; brief=true
-/// gives its task. Model or effort changes take effect at the next request boundary.
+/// gives its task; name renames it. Model or effort changes take effect at the next request
+/// boundary.
 fn worker(
     coordination: *Coordination,
     arena: Allocator,
@@ -3597,7 +3591,7 @@ fn worker(
     const id = if (args.id == .string) args.id.string else "";
     if (id.len == 0) return .{
         .text = if (args.id == .null)
-            "worker: id is required; fields: id, cancel, model, effort, brief"
+            "worker: id is required; fields: id, cancel, model, effort, brief, name"
         else
             "worker: id is required: worker{id=" ++ "\"yw_...\", cancel=true}",
         .failed = true,
@@ -3622,6 +3616,14 @@ fn worker(
         if (args.cancel and !result.failed) coordination.ring_of(requests.SCHEDULER_BELL);
         return result;
     }
+    const worker_name = @import("../workers/worker_name.zig");
+    const new_name: ?[]const u8 = if (args.cancel or act_model) null else if (args.name) |given|
+        try worker_name.standard(arena, given) orelse return .{
+            .text = "worker name: give a short name with a letter or digit, at most 96 bytes",
+            .failed = true,
+        }
+    else
+        null;
     var model: []const u8 = "";
     if (act_model) {
         switch (coordination.coordinator.caller.role) {
@@ -3707,6 +3709,25 @@ fn worker(
                 id, model, thinking,
             });
         } else try arena.print("Done: {s} now runs on {s}.", .{ id, model });
+        return with_text(arena, .{ .text = text }, .{ .text = .{ .text = text } });
+    }
+    if (new_name) |name| {
+        const reply = request(coordination, arena, .{
+            .kind = .rename,
+            .id = found.id,
+            .name = name,
+        }) catch |err| switch (err) {
+            error.NoReply => return .{
+                .text = "worker: the session host's worker scheduler did not answer",
+                .failed = true,
+            },
+            else => return failed(arena, "worker name", err),
+        };
+        if (!reply.ok) return .{
+            .text = try arena.print("worker name: {s}", .{reply.@"error"}),
+            .failed = true,
+        };
+        const text = try arena.print("Done: {s} is now named {s}.", .{ found.id, name });
         return with_text(arena, .{ .text = text }, .{ .text = .{ .text = text } });
     }
     if (args.brief) {
@@ -4939,7 +4960,7 @@ test "runner coordination: a refused start is a failed nested coord call" {
     };
     const stop: std.atomic.Value(bool) = .init(false);
     var capture: CoordCapture = .{};
-    const source = "start{task=\"Q7CHILDTASK: answer with done\", " ++
+    const source = "start{task=\"Q7CHILDTASK: answer with done\", model=\"bad\", " ++
         "scout_skip=\"probe: no source investigation needed\"}";
     const result = try codemode.run(gpa, memory.allocator(), catalog_under_test, source, .{
         .stop = &stop,
@@ -4947,9 +4968,7 @@ test "runner coordination: a refused start is a failed nested coord call" {
         .observer = capture.observer(),
         .files = .{ .context = &empty, .read = NoFiles.read, .display = NoFiles.display },
     });
-    const refusal = "start: name is required without step=. Think of a short name (2-5 words) " ++
-        "that describes the task: start{task=\"...\", name=\"fix login timeout\", " ++
-        "scout_skip=\"...\"}";
+    const refusal = "worker start: model: \"bad\" is not provider/id";
     try testing.expect(result.failed);
     try testing.expectEqualStrings("[tool error: coord]\n" ++ refusal ++
         "\nsummary: call 1 failed (line 1): coord; 0 ok; 0 not run\n\n" ++
@@ -5216,11 +5235,12 @@ test "runner coordination: reference plan_create takes a string step" {
     , "1");
 }
 
-test "runner coordination: reference start checks the name before the task type" {
+test "runner coordination: reference start with no name checks the task type" {
     try expect_coordination_refusal(.main,
         \\return select(2, pcall(start, {task = {}}))
-    , "start: name is required without step=. Think of a short name (2-5 words) that " ++
-        "describes the task: start{task=\"...\", name=\"fix login timeout\", scout_skip=\"...\"}");
+    , "start refused: bad arguments (UnexpectedToken); start{task, step?, of?, scout or " ++
+        "scout_skip, name?, model?, effort?, worktree?, policy?, lessons?} or start{net, " ++
+        "tokens?} or start{net_strategy, tokens?} (a net run)");
 }
 
 test "runner coordination: reference review checks the verdict before its type" {
@@ -7580,6 +7600,43 @@ test "worker model: validates provider/id format before worker lookup" {
     }
 }
 
+test "worker start: worker{id, name} takes a standard name before the worker lookup" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var clock: clock_module.FakeClock = .{ .wall = 61_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .root = root,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    });
+    defer coordination.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const cases = [_]struct { args: []const u8, message: []const u8 }{
+        .{
+            .args = "{\"id\":\"w0\",\"name\":\" ?! \"}",
+            .message = "worker name: give a short name with a letter or digit, at most 96 bytes",
+        },
+        .{
+            .args = "{\"id\":\"w0\",\"name\":\"NM3: fix parser\"}",
+            .message = "worker: no worker w0",
+        },
+    };
+    for (cases) |case| {
+        const result =
+            try Coordination.helper_call(&coordination, arena, .worker, case.args, &stop);
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings(case.message, result.text);
+    }
+}
+
 test "worker model: accepts openai-chatgpt models that start accepts" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -8129,7 +8186,7 @@ test "workers filters and bulk cleanup dry run keep rows, branches and files" {
         \\return tostring(ok) .. ' ' .. e
     , options);
     try testing.expectEqualStrings(
-        "false worker: unknown field action; fields: id, cancel, model, effort, brief",
+        "false worker: unknown field action; fields: id, cancel, model, effort, brief, name",
         helper.text,
     );
 

@@ -207,7 +207,7 @@ pub const PICK_USAGE = "pick(r, {\"path\",\"line\"}, max?): r is a structured re
     "item tables or one record";
 
 const DECISION_FIELDS = [_][]const u8{ "what", "why", "evidence", "result", "step", "plan" };
-const WORKER_FIELDS = [_][]const u8{ "id", "cancel", "model", "effort", "brief" };
+const WORKER_FIELDS = [_][]const u8{ "id", "cancel", "model", "effort", "brief", "name" };
 const WAIT_WORKERS_USAGE = "wait_workers{ids={\"w1\"}, seconds=30}: fields ids, seconds";
 
 pub const SPECS = std.EnumArray(Helper, Spec).init(.{
@@ -420,7 +420,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .start = .{
         .fields = &(@import("start_fields.zig").FIELDS ++ [_][]const u8{"policy"}),
         .usage = "start" ++
-            "{task, step?, of?, scout or scout_skip, name (required without step), model?, " ++
+            "{task, step?, of?, scout or scout_skip, name?, model?, " ++
             "effort?, worktree?, policy?, lessons?} or start{net, tokens?} or " ++
             "start{net_strategy, tokens?} (a net run)",
         .returns = "{run, text}",
@@ -515,7 +515,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .worker = .{
         .fields = &WORKER_FIELDS,
-        .usage = "worker{id, cancel?|model?|brief?, effort?}",
+        .usage = "worker{id, cancel?|model?|brief?|name?, effort?}",
         .returns = "{text}",
     },
     .done = .{
@@ -1491,7 +1491,7 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         false,
         .{
             .fields = &WORKER_FIELDS,
-            .field_text = "id, cancel, model, effort, brief",
+            .field_text = "id, cancel, model, effort, brief, name",
             .required = &.{.{ .field = "id" }},
             .custom_fields = true,
         },
