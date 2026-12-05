@@ -92,6 +92,7 @@ pub fn build_body(
         count += 1;
     }
     const images = takes_images(descriptor, request.model);
+    const target = types.Producer.from_parts(descriptor.id, request.model);
     var pending: std.ArrayList(Pending) = .empty;
     defer pending.deinit(scratch);
     for (request.messages, 0..) |message, message_index| {
@@ -99,7 +100,7 @@ pub fn build_body(
             .assistant => {
                 try flush_images(w, &count, request, &pending);
                 try separator(w, &count);
-                try write_assistant(w, message, glm);
+                try write_assistant(w, message, glm, target);
             },
             .user => {
                 var other = false;
@@ -200,7 +201,12 @@ fn write_user(w: *Writer, message: types.Message, images: bool) Writer.Error!voi
     try w.writeAll("]}");
 }
 
-fn write_assistant(w: *Writer, message: types.Message, glm: bool) Writer.Error!void {
+fn write_assistant(
+    w: *Writer,
+    message: types.Message,
+    glm: bool,
+    target: types.Producer,
+) Writer.Error!void {
     try w.writeAll("{\"role\":\"assistant\",\"content\":\"");
     for (message.blocks) |block| {
         switch (block) {
@@ -209,8 +215,8 @@ fn write_assistant(w: *Writer, message: types.Message, glm: bool) Writer.Error!v
         }
     }
     try w.writeByte('"');
-    if (glm) {
-        // GLM is the only chat provider that takes its thinking back.
+    if (glm and message.producer.compatible_for(target)) {
+        // GLM is the only chat provider that takes its own thinking back.
         var has_thinking = false;
         for (message.blocks) |block| {
             switch (block) {

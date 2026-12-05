@@ -50,6 +50,7 @@ pub fn build_body(
             scratch,
             request,
             if (descriptor.quirks.claude_code) .claude_code else .api,
+            types.Producer.from_parts(descriptor.id, request.model),
             if (refused.contains(.strict_tools)) .refused else .offered,
         ),
         .responses => {
