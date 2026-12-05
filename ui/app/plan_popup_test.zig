@@ -228,11 +228,12 @@ test "plan popup: measures rows, active y, width invalidation, and task page" {
     });
     try testing.expect(layout.height < h);
 
-    // Worker with no plan: title, run status, and task fill the page.
+    // Worker with no plan: title, run status, task brief, and last report fill the page.
     const w2: plan_popup.WorkerFacts = .{
         .id = "idle",
         .display_title = "Investigate cleanup",
         .brief = "Find why worktrees remain.",
+        .result = "Removed 2 stale worktrees.",
         .status = "Running",
         .plans_ready = true,
     };
@@ -245,9 +246,11 @@ test "plan popup: measures rows, active y, width invalidation, and task page" {
     });
     try testing.expectEqualStrings("Investigate cleanup", layout.title);
     try testing.expectEqualStrings("Running", layout.meta);
-    try testing.expect(std.mem.find(u8, layout.summary, "Task: Find why worktrees remain.") !=
-        null);
-    try testing.expect(std.mem.find(u8, layout.summary, "No plan: it works from") != null);
+    try testing.expectEqualStrings(
+        "Task: Find why worktrees remain.\n\nLast report: Removed 2 stale worktrees.",
+        layout.summary,
+    );
+    try testing.expect(std.mem.find(u8, layout.summary, "No plan: it works from") == null);
     try testing.expectEqual(@as(usize, 0), layout.rows.items.len);
 }
 
@@ -545,8 +548,9 @@ test "plan popup: distinguishes unknown planner from confirmed task-only absence
         .line_h = TEST_LINE_H,
         .worker = &w,
     });
-    try testing.expect(std.mem.find(u8, layout.summary, "No plan: it works from") != null);
-    try testing.expect(std.mem.find(u8, layout.summary, w.display_description) != null);
+    try testing.expect(std.mem.find(u8, layout.summary, "No plan: it works from") == null);
+    try testing.expect(std.mem.find(u8, layout.summary, "unavailable") == null);
+    try testing.expectEqualStrings(w.display_description, layout.summary);
     try testing.expectEqualStrings(w.display_title, layout.title);
 }
 
@@ -666,5 +670,80 @@ test "plan popup: worker bar button opens popup, navigates pages, and closes cle
     _ = try renderer.settle(ctx, &app);
     try testing.expect(!app.workers.plan_popups[0]);
     try testing.expect(!app.plan_popup.layout.valid);
+    try testing.expect(ctx.find_tag("worker_plan_popup") == null);
+}
+
+test "plan popup: worker without plan shows task brief and last report without nav arrows" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    var ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var renderer: ymui.testing.Testing = .init(
+        gpa,
+        .pixels(.{ .width = 1400, .height = 600 }, 1),
+    );
+    defer renderer.deinit();
+
+    app.set_project_root("/project");
+    try app.set_sessions(&.{.{ .id = "s_1", .title = "Main", .status = .idle }});
+    try app.set_current("s_1");
+    _ = app.load_workers(&.{.{
+        .session = "yw_task",
+        .state = "done",
+        .task = "Audit sidebar hover cards",
+        .result = "Removed placeholder text and checked both scales.",
+    }});
+    app.open_worker(0);
+    app.plan.plans_ready = true;
+
+    _ = try renderer.settle(ctx, &app);
+    try renderer.click_tag(ctx, "worker_planner");
+    _ = try renderer.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("worker_plan_popup") != null);
+    try testing.expect(ctx.find_tag("plan_popup_prev") == null);
+    try testing.expect(ctx.find_tag("plan_popup_next") == null);
+    try testing.expect(ctx.find_tag("worker_plan_close") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        app.plan_popup.layout.summary,
+        "Task: Audit sidebar hover cards",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        app.plan_popup.layout.summary,
+        "Last report: Removed placeholder text and checked both scales.",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        app.plan_popup.layout.summary,
+        "No plan: it works from",
+    ) == null);
+}
+
+test "plan popup: worker without plan or task brief does not open empty panel" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    var ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var renderer: ymui.testing.Testing = .init(
+        gpa,
+        .pixels(.{ .width = 1400, .height = 600 }, 1),
+    );
+    defer renderer.deinit();
+
+    app.set_project_root("/project");
+    try app.set_sessions(&.{.{ .id = "s_1", .title = "Main", .status = .idle }});
+    try app.set_current("s_1");
+    _ = app.load_workers(&.{.{
+        .session = "yw_empty",
+        .state = "running",
+    }});
+    app.open_worker(0);
+    app.plan.plans_ready = true;
+
+    _ = try renderer.settle(ctx, &app);
+    try renderer.click_tag(ctx, "worker_planner");
+    _ = try renderer.settle(ctx, &app);
+    try testing.expect(!app.workers.plan_popups[0]);
     try testing.expect(ctx.find_tag("worker_plan_popup") == null);
 }
