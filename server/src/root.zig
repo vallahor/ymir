@@ -356,6 +356,7 @@ test {
     _ = @import("runner/api_catalog.zig");
     _ = @import("runner/chatgpt_login.zig");
     _ = @import("runner/claude_login.zig");
+    _ = @import("runner/codex_login.zig");
     _ = @import("runner/chatgpt_signin.zig");
     _ = agent.history;
     _ = agent.fold;
