@@ -8,8 +8,8 @@ has one implementation and a bug has one place to fix. The element API under the
 
 - One file per component: `ui/ymui/kit/<name>.zig`. One re-export line in
   `ui/ymui/components.zig` (`pub const Gap = @import("kit/gap.zig");`). `ui/ymui/root.zig`
-  also exports `Badge`, `Button`, `Clipboard`, `IconButton`, `Spinner` and `Toggle` as
-  `ymui.<Name>`.
+  also exports `Badge`, `Button`, `Clipboard`, `IconButton`, `Markdown`, `Spinner` and
+  `Toggle` as `ymui.<Name>`.
 - An element component is a function that returns an `elements.Element`: a preset `div()`, or a
   `widget` with its own `lower`. Its chain is the `Element` chain, so layout, paint, `tag`,
   `tooltip` and `on_click` apply to it.
@@ -80,6 +80,7 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `TextLink` | kit/text_link.zig | ComponentsPage.zig:220 | 3 |
 | `DiffStat` | kit/diff_stat.zig | ComponentsPage.zig:266 | 20 |
 | `ListRow` | kit/list_row.zig | ComponentsPage.zig:286 | 1 |
+| `Markdown` | kit/markdown.zig | ComponentsPage.zig section_markdown | 1 |
 | `OverlayBar` | kit/overlay_bar.zig | ComponentsPage.zig section_kit_status | 9 |
 | `Picker` | kit/picker.zig | ComponentsPage.zig:283 | 2 |
 | `ToastCard` | kit/toast_card.zig | none | 5 |
@@ -163,6 +164,25 @@ A switch with a label. A click, Enter or Space flips it.
 .child(Toggle.new("comp_kit_toggle").label("Wrap").selected(true)
 // ui/app/CodeChecks.zig:304
 if (try ymui.Toggle.draw(ctx, @src(), "", &on, .{
+```
+
+### Markdown
+
+Shared Markdown renderer for chat replies, thinking bodies, documents and dialogs. Parses
+with `ymui.markdown` (single parser) and renders headings, paragraphs, inline spans (bold,
+italic, strikethrough, inline code chips, file path chips, links), lists (bullets, ordered,
+tasks), quotes, rules, code fences with kit `Clipboard`, and aligned tables.
+
+- Element: `Markdown.new(source)` or `Markdown.with_options(source, options)`.
+- Begin/end and virtualized blocks: `Markdown.draw`, `Markdown.begin_body`,
+  `Markdown.draw_heading`, `Markdown.draw_inline`, `Markdown.draw_quote`,
+  `Markdown.draw_list_item`, `Markdown.draw_rule`, `Markdown.draw_code_line`,
+  `Markdown.begin_fence_card`, `Markdown.draw_fence_header`, `Markdown.begin_table_card`,
+  `Markdown.draw_table_copy_bar`.
+- Modes: `.chat` (reply/thinking) and `.document` (page inset for file preview).
+
+```zig
+.child(Markdown.new(MARKDOWN_SAMPLE).tag("comp_kit_markdown"))
 ```
 
 ### Clipboard

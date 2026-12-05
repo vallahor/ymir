@@ -36,6 +36,7 @@ pub const IconButton = @import("kit/icon_button.zig");
 pub const Spinner = @import("kit/spinner.zig");
 pub const Toggle = @import("kit/toggle.zig");
 pub const ListRow = @import("kit/list_row.zig");
+pub const Markdown = @import("kit/markdown.zig");
 pub const OverlayBar = @import("kit/overlay_bar.zig");
 pub const Picker = @import("kit/picker.zig");
 pub const Select = @import("kit/select.zig");

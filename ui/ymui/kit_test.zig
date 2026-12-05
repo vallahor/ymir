@@ -32,6 +32,7 @@ const TextLine = components.TextLine;
 const TabBody = components.TabBody;
 const FoldEntry = components.FoldEntry;
 const ShimmerLabel = components.ShimmerLabel;
+const Markdown = components.Markdown;
 const Select = components.Select;
 const DialogHeader = components.DialogHeader;
 const div = elements.div;
@@ -1193,4 +1194,97 @@ test "kit: menu and list rows keep a gap between fills and an inset from the pop
             try expect(o1.radius != .none);
         }
     }
+}
+
+const KIT_MARKDOWN_SAMPLE =
+    "# Title\n" ++
+    "## Sub\n" ++
+    "Body with **bold**, *italic*, `code`, and [docs](https://ziglang.org).\n" ++
+    "- item\n" ++
+    "- [x] done\n" ++
+    "> quote\n" ++
+    "---\n" ++
+    "```zig\n" ++
+    "const x = 1;\n" ++
+    "```\n" ++
+    "| Col | Val |\n" ++
+    "| --- | --- |\n" ++
+    "| a | `b` |";
+
+const MarkdownKitScreen = struct {
+    mode: Markdown.Mode = .chat,
+    width: f32 = 420,
+    use_element: bool = true,
+
+    pub fn run(screen: *const MarkdownKitScreen, ctx: *Context) Error!void {
+        if (screen.use_element) {
+            try elements.mount(ctx, MarkdownKitScreen, @constCast(screen), render);
+        } else {
+            _ = try Markdown.draw(ctx, @src(), KIT_MARKDOWN_SAMPLE, .{
+                .mode = screen.mode,
+                .width = screen.width,
+            });
+        }
+    }
+
+    fn render(screen: *MarkdownKitScreen, _: *Window, _: *elements.Cx(MarkdownKitScreen)) Element {
+        return Markdown.with_options(KIT_MARKDOWN_SAMPLE, .{
+            .mode = screen.mode,
+            .width = screen.width,
+        });
+    }
+};
+
+test "kit markdown: blocks, inline spans, fence Clipboard copy, table and document mode" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 520, .height = 640 }, 1));
+    defer t.deinit();
+
+    // Narrow and wide chat mode via Element API.
+    for ([_]f32{ 260, 480 }) |w| {
+        const screen: MarkdownKitScreen = .{ .mode = .chat, .width = w, .use_element = true };
+        _ = try t.settle(ctx, &screen);
+        const rec = t.recorded();
+        try expect(std.mem.find(u8, rec, "\"Title\"") != null);
+        try expect(std.mem.find(u8, rec, "\"bold\"") != null);
+        try expect(std.mem.find(u8, rec, "\"code\"") != null);
+        try expect(std.mem.find(u8, rec, "\"docs\"") != null);
+        try expect(std.mem.find(u8, rec, "\"const x = 1;\"") != null);
+        try expect(std.mem.find(u8, rec, "\"Col\"") != null);
+        const root = try box_of(ctx, Markdown.DEFAULT_TAG);
+        const fence = try box_of(ctx, "markdown_fence");
+        const table = try box_of(ctx, "markdown_table");
+        try expect(fence.y >= root.y and table.y >= fence.y + fence.height);
+        try expect(table.y + table.height <= root.y + root.height);
+    }
+
+    // Hover fence reveals kit Clipboard copy button; click copies body and shows check.
+    const screen: MarkdownKitScreen = .{ .mode = .chat, .width = 480, .use_element = false };
+    _ = try t.settle(ctx, &screen);
+    try expect(ctx.find_tag("copy_fence") == null);
+    try t.move_to(ctx, "markdown_fence");
+    _ = try t.settle(ctx, &screen);
+    try expect(ctx.find_tag("copy_fence") != null);
+    try t.click_tag(ctx, "copy_fence");
+    _ = try t.settle(ctx, &screen);
+    try std.testing.expectEqualStrings("const x = 1;", t.clipboard_text());
+    try expect(std.mem.find(u8, t.recorded(), "icon=check") != null);
+
+    // Document mode applies xxl page inset around blocks.
+    const doc: MarkdownKitScreen = .{ .mode = .document, .width = 480, .use_element = false };
+    _ = try t.settle(ctx, &doc);
+    const doc_root = try box_of(ctx, Markdown.DEFAULT_TAG);
+    const doc_fence = try box_of(ctx, "markdown_fence");
+    try expect(doc_fence.x >= doc_root.x + ctx.metrics.gap(.xxl));
+
+    // Cells mode draws without crashing and keeps the component tag.
+    const cell_ctx = try Context.create(gpa, .{});
+    defer cell_ctx.destroy(gpa);
+    var ct: Testing = .init(gpa, .cells(60, 24));
+    defer ct.deinit();
+    const cell_screen: MarkdownKitScreen = .{ .mode = .chat, .width = 0, .use_element = true };
+    _ = try ct.settle(cell_ctx, &cell_screen);
+    try expect(cell_ctx.find_tag(Markdown.DEFAULT_TAG) != null);
+    try expect(std.mem.find(u8, ct.recorded(), "\"Title\"") != null);
 }

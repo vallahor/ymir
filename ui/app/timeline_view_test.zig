@@ -728,7 +728,7 @@ test "markdown: copy the fence source and show a timed check for that fence" {
     try testing.expect(std.mem.find(u8, copied, "\"Copied\"") != null);
     try testing.expect(std.mem.find(u8, copied, "\"after\"") != null);
     const deadline = f.ctx.wake_at_ms orelse return error.MissingCopyDeadline;
-    try testing.expectEqual(clicked_at + 1200, deadline);
+    try testing.expectEqual(clicked_at + ymui.Clipboard.FEEDBACK_MS, deadline);
     f.renderer.clock_ms = deadline;
     const expired = try f.record();
     try testing.expect(std.mem.find(u8, expired, "icon=check") == null);
@@ -5284,5 +5284,202 @@ test "timeline_view: width change anchor keeps top row across narrow and wide re
             _ = try ymui.renderer.run_frame(ctx, &t, probe);
             try testing.expectEqual(top_row, view.line_at(view.last_first).row);
         }
+    }
+}
+
+const LONG_REPLY_MARKDOWN =
+    "# Heading One\n" ++
+    "## Heading Two\n" ++
+    "### Heading Three\n" ++
+    "Intro with **bold**, *italic*, ~~strike~~, `inline`, and [docs](https://ziglang.org).\n" ++
+    "- bullet item\n" ++
+    "  * nested item\n" ++
+    "1. ordered item\n" ++
+    "- [x] done task\n" ++
+    "- [ ] open task\n" ++
+    "> quoted **note**\n" ++
+    "---\n" ++
+    "```zig\n" ++
+    "const answer = 42;\n" ++
+    "return answer;\n" ++
+    "```\n" ++
+    "| Name | Value |\n" ++
+    "| --- | --- |\n" ++
+    "| alpha | `code` |\n" ++
+    "| **beta** | two |";
+
+const LONG_REPLY_BASELINE_S1 =
+    \\frame pixel 640x960
+    \\scissor_start 24,16 592x1180
+    \\text 24,16 132x24 role=h1 color=strong "Heading One"
+    \\text 24,63 110x20 role=h2 color=strong "Heading Two"
+    \\text 24,106.5 117x18 role=h3 color=strong "Heading Three"
+    \\text 24,140.5 80x16 role=ui color=text "Intro with"
+    \\text 112,140.5 32x16 role=bold color=strong "bold"
+    \\text 144,140.5 8x16 role=ui color=text ","
+    \\text 160,140.5 48x16 role=ui color=text "italic"
+    \\text 208,140.5 8x16 role=ui color=text ","
+    \\text 224,140.5 48x16 role=ui color=text "strike"
+    \\text 272,140.5 8x16 role=ui color=text ","
+    \\rectangle 288,142.5 58x17.5 color=text radius=chip
+    \\text 293,143.25 48x16 role=mono color=text "inline"
+    \\text 346,140.5 40x16 role=ui color=text ", and"
+    \\text 394,140.5 32x16 role=ui color=accent "docs" underline link="https://ziglang.org"
+    \\text 426,140.5 8x16 role=ui color=text "."
+    \\text 28,174.75 8x16 role=ui color=muted "•"
+    \\text 48,172 88x16 role=ui color=text "bullet item"
+    \\text 44,200.25 8x16 role=ui color=muted "•"
+    \\text 64,197.5 88x16 role=ui color=text "nested item"
+    \\text 28,225.75 16x16 role=ui color=muted "1."
+    \\text 48,223 96x16 role=ui color=text "ordered item"
+    \\rectangle 28,251.25 16x16 color=accent radius=inner
+    \\text 28,251.25 16x16 role=ui color=background "✓" icon=check
+    \\text 48,248.5 72x16 role=ui color=muted "done task"
+    \\rectangle 28,276.75 16x16 color=surface radius=inner
+    \\border 28,276.75 16x16 color=muted kind=thin radius=inner width=1,1,1,1
+    \\text 48,274 72x16 role=ui color=text "open task"
+    \\text 24,305.5 16x16 role=ui color=faint "│ "
+    \\text 40,305.5 48x16 role=ui color=text "quoted"
+    \\text 96,305.5 32x16 role=bold color=strong "note"
+    \\border 24,347.25 592x1 color=border kind=thin radius=none width=0,0,1,0
+    \\scissor_start 24,368.5 592x79
+    \\rectangle 24,368.5 592x79 color=title_bar radius=card tag=markdown_fence
+    \\text 38,374.5 16x16 role=ui color=muted "▯" icon=file
+    \\text 38,396.5 144x16 role=mono color=text "const answer = 42;"
+    \\text 38,416 112x16 role=mono color=text "return answer;"
+    \\scissor_end 0,0 0x0
+    \\rectangle 24,457.5 164x100.5 color=surface radius=round
+    \\scissor_start 24,457.5 90x33.5
+    \\text 36,466.25 32x16 role=bold color=text "Name"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 114,457.5 74x33.5
+    \\text 126,466.25 40x16 role=bold color=text "Value"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 24,491 90x33.5
+    \\text 36,499.75 40x16 role=ui color=text "alpha"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 114,491 74x33.5
+    \\rectangle 126,499 42x17.5 color=text radius=chip
+    \\text 131,499.75 32x16 role=mono color=text "code"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 24,524.5 90x33.5
+    \\text 36,533.25 32x16 role=bold color=strong "beta"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 114,524.5 74x33.5
+    \\text 126,533.25 24x16 role=ui color=text "two"
+    \\scissor_end 0,0 0x0
+    \\border 24,457.5 164x100.5 color=border kind=thin radius=round width=1,1,1,1
+    \\scissor_end 0,0 0x0
+    \\scissor_start 24,16 592x1180
+    \\rectangle 114,457.5 1x100.5 color=border radius=none
+    \\scissor_end 0,0 0x0
+    \\scissor_start 24,16 592x1180
+    \\rectangle 24,491 164x1 color=border radius=none
+    \\scissor_end 0,0 0x0
+    \\scissor_start 24,16 592x1180
+    \\rectangle 24,524.5 164x1 color=border radius=none
+    \\scissor_end 0,0 0x0
+    \\
+;
+
+const LONG_REPLY_BASELINE_S2 =
+    \\frame pixel 1280x1920
+    \\scissor_start 48,32 1184x2360
+    \\text 48,32 132x24 role=h1 color=strong "Heading One"
+    \\text 48,126 110x20 role=h2 color=strong "Heading Two"
+    \\text 48,213 117x18 role=h3 color=strong "Heading Three"
+    \\text 48,281 80x16 role=ui color=text "Intro with"
+    \\text 136,281 32x16 role=bold color=strong "bold"
+    \\text 168,281 8x16 role=ui color=text ","
+    \\text 184,281 48x16 role=ui color=text "italic"
+    \\text 232,281 8x16 role=ui color=text ","
+    \\text 248,281 48x16 role=ui color=text "strike"
+    \\text 296,281 8x16 role=ui color=text ","
+    \\rectangle 312,285 68x35 color=text radius=chip
+    \\text 322,294.5 48x16 role=mono color=text "inline"
+    \\text 380,281 40x16 role=ui color=text ", and"
+    \\text 428,281 32x16 role=ui color=accent "docs" underline link="https://ziglang.org"
+    \\text 460,281 8x16 role=ui color=text "."
+    \\text 56,357.5 8x16 role=ui color=muted "•"
+    \\text 96,344 88x16 role=ui color=text "bullet item"
+    \\text 72,408.5 8x16 role=ui color=muted "•"
+    \\text 112,395 88x16 role=ui color=text "nested item"
+    \\text 56,459.5 16x16 role=ui color=muted "1."
+    \\text 96,446 96x16 role=ui color=text "ordered item"
+    \\rectangle 56,502.5 32x32 color=accent radius=inner
+    \\text 56,502.5 32x32 role=ui color=background "✓" icon=check
+    \\text 96,497 72x16 role=ui color=muted "done task"
+    \\rectangle 56,553.5 32x32 color=surface radius=inner
+    \\border 56,553.5 32x32 color=muted kind=thin radius=inner width=2,2,2,2
+    \\text 96,548 72x16 role=ui color=text "open task"
+    \\text 48,611 16x16 role=ui color=faint "│ "
+    \\text 64,611 48x16 role=ui color=text "quoted"
+    \\text 120,611 32x16 role=bold color=strong "note"
+    \\border 48,694.5 1184x2 color=border kind=thin radius=none width=0,0,2,0
+    \\scissor_start 48,737 1184x158
+    \\rectangle 48,737 1184x158 color=title_bar radius=card tag=markdown_fence
+    \\text 76,749 32x32 role=ui color=muted "▯" icon=file
+    \\text 76,793 144x16 role=mono color=text "const answer = 42;"
+    \\text 76,832 112x16 role=mono color=text "return answer;"
+    \\scissor_end 0,0 0x0
+    \\rectangle 48,915 216x201 color=surface radius=round
+    \\scissor_start 48,915 114x67
+    \\text 72,940.5 32x16 role=bold color=text "Name"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 162,915 102x67
+    \\text 186,940.5 40x16 role=bold color=text "Value"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 48,982 114x67
+    \\text 72,1007.5 40x16 role=ui color=text "alpha"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 162,982 102x67
+    \\rectangle 186,998 52x35 color=text radius=chip
+    \\text 196,1007.5 32x16 role=mono color=text "code"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 48,1049 114x67
+    \\text 72,1074.5 32x16 role=bold color=strong "beta"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 162,1049 102x67
+    \\text 186,1074.5 24x16 role=ui color=text "two"
+    \\scissor_end 0,0 0x0
+    \\border 48,915 216x201 color=border kind=thin radius=round width=2,2,2,2
+    \\scissor_end 0,0 0x0
+    \\scissor_start 48,32 1184x2360
+    \\rectangle 162,915 2x201 color=border radius=none
+    \\scissor_end 0,0 0x0
+    \\scissor_start 48,32 1184x2360
+    \\rectangle 48,982 216x2 color=border radius=none
+    \\scissor_end 0,0 0x0
+    \\scissor_start 48,32 1184x2360
+    \\rectangle 48,1049 216x2 color=border radius=none
+    \\scissor_end 0,0 0x0
+    \\
+;
+
+test "markdown: reply body draws through the kit markdown component at s1 and s2" {
+    const cases = [_]struct { scale: f32, expected: []const u8 }{
+        .{ .scale = 1, .expected = LONG_REPLY_BASELINE_S1 },
+        .{ .scale = 2, .expected = LONG_REPLY_BASELINE_S2 },
+    };
+    for (cases) |c| {
+        var f = try MarkdownFrame.init(LONG_REPLY_MARKDOWN);
+        defer f.deinit();
+        f.renderer.frame_metrics = .pixels(
+            .{ .width = 640 * c.scale, .height = 960 * c.scale },
+            c.scale,
+        );
+        f.lines = 60;
+        const record = try f.record();
+        try testing.expectEqualStrings(c.expected, record);
+        const tag_id = f.ctx.find_tag("kit_markdown") orelse return error.MissingKitMarkdownTag;
+        const box = f.ctx.box_of(tag_id) orelse return error.MissingKitMarkdownBox;
+        const fence_id = f.ctx.find_tag("markdown_fence") orelse return error.MissingFenceTag;
+        const table_id = f.ctx.find_tag("markdown_table") orelse return error.MissingTableTag;
+        const fence = f.ctx.box_of(fence_id) orelse return error.MissingFenceBox;
+        const table = f.ctx.box_of(table_id) orelse return error.MissingTableBox;
+        try testing.expect(box.width > 0 and box.height > 0);
+        try testing.expect(fence.y >= box.y and fence.y + fence.height <= box.y + box.height);
+        try testing.expect(table.y >= fence.y + fence.height);
+        try testing.expect(table.y + table.height <= box.y + box.height);
     }
 }

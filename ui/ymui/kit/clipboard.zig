@@ -8,12 +8,21 @@ const IconButton = @import("icon_button.zig");
 const Icon = @import("../command.zig").Icon;
 const context = @import("../context.zig");
 const element = @import("../element.zig");
-const Key = @import("../id.zig").Key;
+const id_file = @import("../id.zig");
+const Key = id_file.Key;
 const metrics = @import("../metrics.zig");
 const elements = @import("../elements.zig");
 
-const FEEDBACK_MS = 1_500;
+pub const FEEDBACK_MS = 1_500;
 const FEEDBACK_SLOT = 1;
+const BUTTON_KEY: Key = .{ .number = 1 };
+
+pub const Status = struct {
+    copied: bool = false,
+    held: bool = false,
+    focused: bool = false,
+    deadline: u64 = 0,
+};
 
 pub const Options = struct {
     key: Key = .none,
@@ -47,7 +56,25 @@ fn lower(
     });
 }
 
-/// Requests a clipboard write on activation, in begin/end code. A new copy restarts the feedback time.
+/// Reads feedback, pointer capture and focus for a hover-only `draw` under `parent`.
+pub fn status(
+    ctx: *context.Context,
+    parent: id_file.Id,
+    src: std.lang.SourceLocation,
+    key: Key,
+) context.Error!Status {
+    const box_id = id_file.make(parent, src, key);
+    const btn_id = id_file.make(box_id, src, BUTTON_KEY);
+    const deadline = try ctx.state(u64, box_id, FEEDBACK_SLOT, 0);
+    return .{
+        .copied = ctx.now_ms < deadline.*,
+        .held = ctx.capture != .none and ctx.capture == btn_id,
+        .focused = ctx.tabs.visible and ctx.focus != .none and ctx.focus == btn_id,
+        .deadline = deadline.*,
+    };
+}
+
+/// Requests a clipboard write on activation, in begin/end code. A new copy restarts the timer.
 pub fn draw(
     ctx: *context.Context,
     src: std.lang.SourceLocation,
@@ -60,9 +87,9 @@ pub fn draw(
     const copied = ctx.now_ms < deadline.*;
     const label = if (copied) options.copied_label else options.label;
     const icon: Icon = if (copied) .check else .copy;
-    const button_src = @src();
     const fired = if (options.show_label and label.len != 0)
-        try Button.draw(ctx, button_src, label, .{
+        try Button.draw(ctx, src, label, .{
+            .key = BUTTON_KEY,
             .tag = options.tag,
             .size = options.size,
             .variant = .subtle,
@@ -71,7 +98,8 @@ pub fn draw(
             .tab_index = options.tab_index,
         })
     else
-        try IconButton.button(ctx, button_src, icon, .{
+        try IconButton.button(ctx, src, icon, .{
+            .key = BUTTON_KEY,
             .tag = options.tag,
             .size = options.size,
             .accessible_label = label,
