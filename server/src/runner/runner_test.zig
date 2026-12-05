@@ -2913,11 +2913,11 @@ test "runner: Settings keys write and reset through the existing scopes" {
 
     const global = try send(fixture, &runner,
         \\{"jsonrpc":"2.0","id":4,"method":"settings/write","params":{"session":"s_1",
-        \\"scope":"global","values":{"driver":"claude-code","context":{"at":100000,"keep":30000}}}}
+        \\"scope":"global","values":{"keep_awake":"never","context":{"at":100000,"keep":30000}}}}
     );
     defer gpa.free(global);
     try testing.expectEqual(2, count(global, "\"type\":\"settings.updated\""));
-    try testing.expectEqualStrings("\"claude-code\"", layer_value(&runner, .global, "driver").?);
+    try testing.expectEqualStrings("\"never\"", layer_value(&runner, .global, "keep_awake").?);
     try testing.expectEqual(100_000, try layers.context_at(gpa, &runner.settings.stack));
     try testing.expectEqual(30_000, try layers.context_keep(gpa, &runner.settings.stack));
 
@@ -2932,11 +2932,11 @@ test "runner: Settings keys write and reset through the existing scopes" {
 
     const refused = try send(fixture, &runner,
         \\{"jsonrpc":"2.0","id":6,"method":"settings/write","params":{"session":"s_1",
-        \\"scope":"session","key":"driver","value":"ymir"}}
+        \\"scope":"session","key":"keep_awake","value":"when_working"}}
     );
     defer gpa.free(refused);
     try testing.expectEqual(1, count(refused, "\"error\":"));
-    try testing.expectEqual(null, layer_value(&runner, .session, "driver"));
+    try testing.expectEqual(null, layer_value(&runner, .session, "keep_awake"));
 
     const reset = try send(fixture, &runner,
         \\{"jsonrpc":"2.0","id":7,"method":"settings/write","params":{"session":"s_1",
@@ -2949,11 +2949,11 @@ test "runner: Settings keys write and reset through the existing scopes" {
 
     const reset_global = try send(fixture, &runner,
         \\{"jsonrpc":"2.0","id":8,"method":"settings/write","params":{"session":"s_1",
-        \\"scope":"global","values":{"driver":null,"context":{"keep":30000}}}}
+        \\"scope":"global","values":{"keep_awake":null,"context":{"keep":30000}}}}
     );
     defer gpa.free(reset_global);
     try testing.expectEqual(2, count(reset_global, "\"type\":\"settings.updated\""));
-    try testing.expectEqual(null, layer_value(&runner, .global, "driver"));
+    try testing.expectEqual(null, layer_value(&runner, .global, "keep_awake"));
     try testing.expectEqual(0, try layers.context_at(gpa, &runner.settings.stack));
     try testing.expectEqual(30_000, try layers.context_keep(gpa, &runner.settings.stack));
 }
