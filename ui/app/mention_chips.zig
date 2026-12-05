@@ -800,7 +800,7 @@ pub fn draw_nav_chooser(
     defer tree.close();
     var pop = try tree.begin(ctx, div().with_id(try ctx.make_id(src, .none)).flex_col()
         .tag("mention_nav_pop")
-        .w(.{ .fixed = 440 }).p(.sm).gap(.xs).bg(.surface).border(.thin)
+        .w(.{ .fixed = 440 }).p(.menu_hover_inset).gap(.menu_row_gap).bg(.surface).border(.thin)
         .border_color(.border_focus).rounded(.card));
     defer pop.end(ctx);
     try pop.lower(ctx, elements.text(nav.heading()).text_role(.small).text_color(.muted)

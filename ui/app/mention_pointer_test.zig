@@ -71,7 +71,8 @@ test "app mention pointer: hover keeps the scrolled window still and Enter takes
     try screen.init();
     defer screen.deinit();
     const last = try screen.selected();
-    const row: Point = .{ .x = last.x, .y = last.y - 6 * screen.ctx.metrics.line };
+    const pitch = screen.ctx.metrics.line + screen.ctx.metrics.gap(.menu_row_gap);
+    const row: Point = .{ .x = last.x, .y = last.y - 6 * pitch };
     try screen.renderer.push(.{ .motion = .{ .position = row } });
     try screen.settle();
     try testing.expectEqual(3, screen.app.mention.cursor);

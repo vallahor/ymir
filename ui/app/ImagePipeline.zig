@@ -15,6 +15,7 @@ const RowView = ymir_client.timeline.RowView;
 const assert = std.debug.assert;
 const elements = ymui.elements;
 const div = elements.div;
+const Gap = ymui.components.Gap;
 
 /// Textures kept in cache before unused entries are evicted at the next frame start.
 pub const CACHE_MAX: u32 = 24;
@@ -1021,16 +1022,29 @@ pub fn draw_thumb(
     const key_hash = std.hash.Wyhash.hash(scope, src);
     var tree = elements.open(ctx);
     defer tree.close();
-    const column_look = div().key(key_hash).flex_col().tag("img_thumb")
-        .w(.{ .fixed = @max(box_w, 220 * scale) }).py(.xs);
+    const col_w = if (named != null) @max(box_w, 220 * scale) else box_w;
+    const column_look = div().key(key_hash).flex_col().tag("img_thumb").w(.{ .fixed = col_w });
     var column = try tree.begin(ctx, if (right_aligned) column_look.items_end() else column_look);
     defer column.end(ctx);
 
-    const frame = try column.begin(ctx, div().key(key_hash ^ 1).tag("img_thumb_box")
+    try Gap.put_h(ctx, @src(), THUMB_GAP * scale);
+
+    // reference: a0301b53d:src/gui/app_images.odin:567-590 (hover thumbnail or hide button
+    // reveals the top-right × overlay; unreadable images keep it visible; "Hide from chat"
+    // tooltip opens above the top-right button so it does not overlap the thumbnail).
+    const frame_id = try ctx.make_id(@src(), .{ .number = key_hash ^ 1 });
+    const hide_id = try ctx.make_id(@src(), .{ .number = key_hash ^ 2 });
+    const hide_hit = try ymui.element.interact(ctx, @src(), hide_id, .{ .tab = null });
+    const frame_hot = if (ctx.target_of(frame_id)) |target| ctx.hovered(target) else false;
+    const hot = frame_hot or hide_hit.hovered;
+    const show_hide = !entry.loading and sz.known and (hot or entry.source == null);
+
+    var frame = try column.begin(ctx, div().with_id(frame_id).tag("img_thumb_box")
         .w(.{ .fixed = box_w }).h(.{ .fixed = box_h }).bg(.code)
         // A shown image is square: a rounded outline would leave its corners outside.
         .rounded(if (shown) .none else .card).border_1()
-        .border_color(.border).justify_center().items_center());
+        .border_color(if (shown and hot) .border_focus else .border)
+        .justify_center().items_center());
     if (entry.loading or !sz.known) {
         _ = try ymui.label(ctx, @src(), "Loading image", .{
             .role = .small,
@@ -1056,22 +1070,32 @@ pub fn draw_thumb(
             .wrap = .none,
         });
     }
-    frame.end(ctx);
-
-    if (!entry.loading and sz.known) {
-        const hide_id = try ctx.make_id(@src(), .{ .number = key_hash ^ 2 });
-        const hit = try ymui.element.interact(ctx, @src(), hide_id, .{ .tab = null });
-        try column.lower(ctx, div().with_id(hide_id).tag("img_hide").semantic(.button)
-            .accessible_label("Hide from chat").rounded(.inner)
-            .bg(if (hit.hovered) .hover else .none)
-            .child(elements.text(ymui.command.Icon.close.glyph()).icon(.close).icon_size(.small)
-            .text_color(if (hit.hovered) .strong else .muted).whitespace_nowrap()));
+    if (show_hide) {
+        const xs = 20 * scale;
+        const hide_x = box_w - xs - 4 * scale;
+        const hide_y = if (shown) 4 * scale else (box_h - xs) / 2;
+        const base = div().with_id(hide_id).tag("img_hide").semantic(.button)
+            .accessible_label("Hide from chat").attached().left(hide_x).top(hide_y).layer(.page)
+            .w(.{ .fixed = xs }).h(.{ .fixed = xs }).rounded(.round)
+            .justify_center().items_center();
+        const styled = if (shown)
+            base.bg(.background).fill_alpha_max(if (hide_hit.hovered) 200 else 140)
+        else
+            base.bg(if (hide_hit.hovered) .hover else .none);
+        const icon_color: ymui.command.ColorToken = if (hide_hit.hovered or shown)
+            .strong
+        else
+            .muted;
+        try frame.lower(ctx, styled.child(elements.text(ymui.command.Icon.close.glyph())
+            .icon(.close).icon_size(.small).text_color(icon_color).whitespace_nowrap()));
         try ymui.Tooltip.new(hide_id).text("Hide from chat").side(.above).show(ctx);
-        if (hit.fired()) {
+        if (hide_hit.fired()) {
             _ = try pipeline.toggle(gpa, false, scope, src);
             ctx.refresh(@src());
         }
     }
+    frame.end(ctx);
+
     try pipeline.draw_caption(
         ctx,
         src,

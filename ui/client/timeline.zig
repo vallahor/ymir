@@ -395,6 +395,23 @@ pub const Timeline = struct {
         timeline.forget_rows();
     }
 
+    /// Replaces the timeline with one completed agent message holding `body` and its `spans`.
+    pub fn set_document(
+        timeline: *Timeline,
+        body: []const u8,
+        spans: []const CodeSpan,
+    ) Error!void {
+        timeline.clear();
+        const index = try timeline.append_row("doc", .agent_message);
+        var data = timeline.rows.get(index);
+        try timeline.set(&data.body, body);
+        data.state = .completed;
+        data.detail = .text;
+        _ = try timeline.set_code(data.code.getPtr(.body), spans);
+        timeline.rows.set(index, data);
+        timeline.touch(index);
+    }
+
     /// Every row of a reader's cache is gone: a clear, or rows put before the first row.
     fn forget_rows(timeline: *Timeline) void {
         timeline.revision +%= 1;

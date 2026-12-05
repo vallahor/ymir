@@ -41,8 +41,8 @@ pub const TEXT_NEXT = "Next plan";
 pub const TEXT_NEWEST = "This is the newest plan";
 pub const TEXT_OLDEST = "This is the oldest plan";
 pub const TEXT_TASK = "Task";
+pub const TEXT_LAST_REPORT = "Last report";
 pub const TEXT_LOADING = "Loading plan…";
-pub const TEXT_UNTRACKED = "No plan: it works from the task above.";
 pub const TEXT_UNAVAILABLE = "Planner tracking is unavailable.";
 
 pub const Error = Allocator.Error;
@@ -56,6 +56,7 @@ pub const WorkerFacts = struct {
     display_description: []const u8 = "",
     brief: []const u8 = "",
     task: []const u8 = "",
+    result: []const u8 = "",
     status: []const u8 = "",
     own_plan: i64 = 0,
     plan: i64 = 0,
@@ -218,6 +219,33 @@ fn rect_eql(a: Rect, b: Rect) bool {
     return a.x == b.x and a.y == b.y and a.width == b.width and a.height == b.height;
 }
 
+fn trim_blank(text: []const u8) []const u8 {
+    return std.mem.trim(u8, text, " \t\r\n");
+}
+
+/// True when the task-only page has a description, brief, last report, or pending planner.
+pub fn task_has_content(w: *const WorkerFacts) bool {
+    return trim_blank(w.display_description).len > 0 or
+        trim_blank(w.brief).len > 0 or
+        trim_blank(w.task).len > 0 or
+        trim_blank(w.result).len > 0 or
+        !w.plans_ready;
+}
+
+/// True when the worker has at least one owned or assigned plan page.
+pub fn has_any_plan(w: *const WorkerFacts) bool {
+    const ids = plan_popup_ids(w);
+    for (ids.slice()) |id| {
+        if (id > 0) return true;
+    }
+    return false;
+}
+
+/// True when opening the worker plan popup has a plan or task content to show.
+pub fn can_open(w: *const WorkerFacts) bool {
+    return has_any_plan(w) or task_has_content(w);
+}
+
 /// Choose the worker's default plan or task page
 /// (reference: src/gui/app_plan_popup.odin:45).
 pub fn worker_plan_default(w: *const WorkerFacts) i64 {
@@ -286,6 +314,7 @@ pub fn plan_popup_facts(maybe_w: ?*const WorkerFacts, status: []const u8) u64 {
         w.display_description,
         w.brief,
         w.task,
+        w.result,
         status,
     };
     for (strings) |s| h.update(s);
@@ -515,23 +544,37 @@ pub fn plan_popup_measure(
             else if (worker.name.len > 0)
                 worker.name
             else
-                TEXT_NO_OWN_PLAN;
+                TEXT_TASK;
             c.title = try gpa.dupe(u8, title_src);
             c.meta = try gpa.dupe(u8, status);
             var sb: Writer.Allocating = .init(gpa);
             errdefer sb.deinit();
-            if (worker.display_description.len > 0) {
-                sb.writer.print("{s}\n\n", .{worker.display_description}) catch
-                    return error.OutOfMemory;
+            const desc = trim_blank(worker.display_description);
+            if (desc.len > 0) {
+                sb.writer.writeAll(desc) catch return error.OutOfMemory;
             }
-            const task = if (worker.brief.len > 0) worker.brief else worker.task;
+            const task = trim_blank(if (worker.brief.len > 0) worker.brief else worker.task);
             if (task.len > 0) {
-                sb.writer.print("{s}: {s}\n\n", .{ TEXT_TASK, task }) catch
+                if (sb.written().len > 0) {
+                    sb.writer.writeAll("\n\n") catch return error.OutOfMemory;
+                }
+                sb.writer.print("{s}: {s}", .{ TEXT_TASK, task }) catch
                     return error.OutOfMemory;
             }
-            sb.writer.writeAll(
-                if (worker.plans_ready) TEXT_UNTRACKED else TEXT_UNAVAILABLE,
-            ) catch return error.OutOfMemory;
+            const report = trim_blank(worker.result);
+            if (report.len > 0) {
+                if (sb.written().len > 0) {
+                    sb.writer.writeAll("\n\n") catch return error.OutOfMemory;
+                }
+                sb.writer.print("{s}: {s}", .{ TEXT_LAST_REPORT, report }) catch
+                    return error.OutOfMemory;
+            }
+            if (!worker.plans_ready) {
+                if (sb.written().len > 0) {
+                    sb.writer.writeAll("\n\n") catch return error.OutOfMemory;
+                }
+                sb.writer.writeAll(TEXT_UNAVAILABLE) catch return error.OutOfMemory;
+            }
             c.summary = try sb.toOwnedSlice();
         } else {
             c.title = try gpa.dupe(u8, TEXT_NO_OWN_PLAN);
@@ -636,7 +679,9 @@ pub fn plan_popup_geometry(
     font_gen: u64,
     line_h: LineHeights,
 ) Error!PlanFrame {
+    const ids = plan_popup_ids(w);
     const id = worker_plan_selected(w);
+    if (id == 0 and ids.n <= 1 and !task_has_content(w)) return .{};
     const maybe_plan = plans.cached(id);
     const loading = maybe_plan == null and id != 0;
     const page: Plan = maybe_plan orelse .{ .id = id };
@@ -646,9 +691,9 @@ pub fn plan_popup_geometry(
     const iw = pw - 2 * pad;
     const below = keep.y < tl.y + tl.height / 2;
     const available = if (below) tl.y + tl.height - keep.y - keep.height else keep.y - tl.y;
-    const ph = @min(PLAN_POP_H * scale, available - 16 * scale);
+    const max_ph = @min(PLAN_POP_H * scale, available - 16 * scale);
     const top = plan_popup_body_top(scale);
-    if (ph <= top + pad + 24 * scale) return .{};
+    if (max_ph <= top + pad + 24 * scale) return .{};
     try plan_popup_measure(gpa, &state.layout, ctx, page, .{
         .width = iw,
         .scale = scale,
@@ -658,6 +703,12 @@ pub fn plan_popup_geometry(
         .worker = w,
         .loading = loading,
     });
+    const ph = if (id == 0 and ids.n <= 1) blk: {
+        const lines = state.layout.summary_lines[1] - state.layout.summary_lines[0];
+        const gaps: f32 = if (lines > 1) @as(f32, @floatFromInt(lines - 1)) * 4 * scale else 0;
+        const body_h = @max(24 * scale, state.layout.height + gaps + 4 * scale);
+        break :blk @min(max_ph, top + pad + body_h);
+    } else max_ph;
     const min_x = tl.x + 8 * scale;
     const max_x = @max(min_x, tl.x + tl.width - pw - 8 * scale);
     const raw_x = keep.x + (keep.width - pw) / 2;
@@ -699,6 +750,7 @@ pub fn plan_popup_prepare(
     const anchor = state.anchor;
     const w = maybe_w orelse return;
     if (w.plan_popup and
+        can_open(w) and
         !settings_open and
         !panel_maxed and
         anchor.owner == plan_owner(w) and
@@ -765,6 +817,11 @@ pub fn worker_plan_popup(
 
     const w = maybe_w orelse return outcome;
     if (!w.plan_popup or keep.width <= 0) return outcome;
+    if (!can_open(w)) {
+        outcome.closed = true;
+        outcome.redo_frame = true;
+        return outcome;
+    }
 
     // Escape dismisses before drawing.
     for (ctx.frame_events()) |*ev| {
@@ -840,7 +897,7 @@ pub fn worker_plan_popup(
             .width = .{ .fixed = pop.width },
             .height = .{ .fixed = pop.height },
             .padding = .md,
-            .gap = .xs,
+            .gap = .menu_row_gap,
             .fill = .surface,
             .border = .thin,
             .border_color = .border_focus,
@@ -851,64 +908,102 @@ pub fn worker_plan_popup(
         .begin(ctx, @src());
     defer ymui.Overlay.end(ctx);
 
-    // Header row: [previous] {title} [next]
-    var header_tree = elements.open(ctx);
-    const header = try header_tree.begin_free(ctx, div().at(@src()).w(.grow).items_center()
-        .gap(.sm));
-    if (try plan_nav_button(
-        ctx,
-        "plan_popup_prev",
-        .chevron_left,
-        older,
-        if (older) TEXT_PREVIOUS else TEXT_OLDEST,
-    )) {
-        go_older = true;
-    }
-    var title_tree = elements.open(ctx);
-    const title_box = try title_tree.lower_id(ctx, div().at(@src()).tag("plan_popup_title")
-        .w(.grow).justify_center().overflow_x_hidden()
-        .child(elements.text(c.title).text_role(.h3).text_color(.strong).whitespace_nowrap()));
-    title_tree.close();
-    try ymui.Tooltip.new(title_box).text(c.title).side(.above).show(ctx);
-    if (try plan_nav_button(
-        ctx,
-        "plan_popup_next",
-        .chevron_right,
-        newer,
-        if (newer) TEXT_NEXT else TEXT_NEWEST,
-    )) {
-        go_newer = true;
-    }
-    header.end(ctx);
+    const show_nav = ids.n > 1;
+    if (show_nav) {
+        // Header row: [previous] {title} [next]
+        var header_tree = elements.open(ctx);
+        const header = try header_tree.begin_free(ctx, div().at(@src()).w(.grow).items_center()
+            .gap(.sm));
+        if (try plan_nav_button(
+            ctx,
+            "plan_popup_prev",
+            .chevron_left,
+            older,
+            if (older) TEXT_PREVIOUS else TEXT_OLDEST,
+        )) {
+            go_older = true;
+        }
+        var title_tree = elements.open(ctx);
+        const title_box = try title_tree.lower_id(ctx, div().at(@src()).tag("plan_popup_title")
+            .w(.grow).justify_center().overflow_x_hidden()
+            .child(elements.text(c.title).text_role(.h3).text_color(.strong)
+            .whitespace_nowrap()));
+        title_tree.close();
+        try ymui.Tooltip.new(title_box).text(c.title).side(.above).show(ctx);
+        if (try plan_nav_button(
+            ctx,
+            "plan_popup_next",
+            .chevron_right,
+            newer,
+            if (newer) TEXT_NEXT else TEXT_NEWEST,
+        )) {
+            go_newer = true;
+        }
+        header.end(ctx);
 
-    if ((go_older or go_newer) and at != null) {
-        const target = ids.v[if (go_older) at.? + 1 else at.? - 1];
-        const def = worker_plan_default(w);
-        outcome.new_pick = if (target == def)
-            0
-        else if (target != 0)
-            target
-        else
-            PLAN_TASK_PICK;
-        outcome.invalidate_plans = true;
-        outcome.redo_frame = true;
-    }
+        if ((go_older or go_newer) and at != null) {
+            const target = ids.v[if (go_older) at.? + 1 else at.? - 1];
+            const def = worker_plan_default(w);
+            outcome.new_pick = if (target == def)
+                0
+            else if (target != 0)
+                target
+            else
+                PLAN_TASK_PICK;
+            outcome.invalidate_plans = true;
+            outcome.redo_frame = true;
+        }
 
-    // Meta row: centered meta + Close at the right end.
-    var meta_tree = elements.open(ctx);
-    const meta_text = div().tag("plan_popup_meta").w(.grow).justify_center().overflow_x_hidden()
-        .child(elements.text(c.meta).text_role(.small).text_color(.muted).whitespace_nowrap());
-    const meta = try meta_tree.begin_free(ctx, div().at(@src()).w(.grow).items_center().gap(.sm)
-        .child(Gap.w(PLAN_NAV * scale)).child(meta_text));
-    if (try ymui.IconButton.button(ctx, @src(), .close, .{
-        .tag = "worker_plan_close",
-        .size = .compact,
-        .accessible_label = "Close",
-    })) {
-        outcome.closed = true;
-        outcome.redo_frame = true;
+        // Meta row: centered meta + Close at the right end.
+        var meta_tree = elements.open(ctx);
+        const meta_text = div().tag("plan_popup_meta").w(.grow).justify_center()
+            .overflow_x_hidden()
+            .child(elements.text(c.meta).text_role(.small).text_color(.muted)
+            .whitespace_nowrap());
+        const close_w = ctx.metrics.control_height(.compact);
+        const meta = try meta_tree.begin_free(ctx, div().at(@src()).w(.grow).items_center()
+            .gap(.sm).child(Gap.w(close_w)).child(meta_text));
+        if (try ymui.IconButton.button(ctx, @src(), .close, .{
+            .tag = "worker_plan_close",
+            .size = .compact,
+            .accessible_label = "Close",
+        })) {
+            outcome.closed = true;
+            outcome.redo_frame = true;
+        }
+        meta.end(ctx);
+    } else {
+        // Single page: centered title with Close at right and no nav arrows.
+        const close_w = ctx.metrics.control_height(.compact);
+        var header_tree = elements.open(ctx);
+        const header = try header_tree.begin_free(ctx, div().at(@src()).w(.grow).items_center()
+            .gap(.sm).child(Gap.w(close_w)));
+        var title_tree = elements.open(ctx);
+        const title_box = try title_tree.lower_id(ctx, div().at(@src()).tag("plan_popup_title")
+            .w(.grow).justify_center().overflow_x_hidden()
+            .child(elements.text(c.title).text_role(.h3).text_color(.strong)
+            .whitespace_nowrap()));
+        title_tree.close();
+        try ymui.Tooltip.new(title_box).text(c.title).side(.above).show(ctx);
+        if (try ymui.IconButton.button(ctx, @src(), .close, .{
+            .tag = "worker_plan_close",
+            .size = .compact,
+            .accessible_label = "Close",
+        })) {
+            outcome.closed = true;
+            outcome.redo_frame = true;
+        }
+        header.end(ctx);
+
+        if (c.meta.len > 0) {
+            var meta_tree = elements.open(ctx);
+            try meta_tree.lower(ctx, div().at(@src()).tag("plan_popup_meta").w(.grow)
+                .justify_center().overflow_x_hidden()
+                .child(elements.text(c.meta).text_role(.small).text_color(.muted)
+                .whitespace_nowrap()));
+            meta_tree.close();
+        }
     }
-    meta.end(ctx);
 
     // Auto-scroll to active step once per (owner, page).
     const pitch = plan_popup_pitch(c.line_h.ui, scale);
@@ -924,12 +1019,17 @@ pub fn worker_plan_popup(
     // Scrollable body: summary lines then step rows.
     const body_w = @max(1, view.width);
     const body_h = @max(1, view.height);
+    const summary_count = c.summary_lines[1] - c.summary_lines[0];
+    const summary_gaps: f32 = if (summary_count > 1)
+        @as(f32, @floatFromInt(summary_count - 1)) * 4 * scale
+    else
+        0;
     _ = try ymui.scroll_area.scroll_area_begin(ctx, @src(), .{
         .tag = "worker_plan_body",
         .key = .{ .text = c.popup_id },
         .width = .{ .fixed = body_w },
         .height = .{ .fixed = body_h },
-        .content_size = .{ .width = body_w, .height = @max(1, c.height) },
+        .content_size = .{ .width = body_w, .height = @max(1, c.height + summary_gaps) },
     });
     defer ymui.scroll_area.scroll_area_end(ctx);
 

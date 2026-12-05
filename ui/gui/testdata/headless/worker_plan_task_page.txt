@@ -8,8 +8,8 @@ wait "planner" 8000
 click "planner"
 wait "Running"
 # the task is the worker view's header line above the card
-expect "Count the stats"
-expect "No plan: it works from the task above."
+expect "Task: Count the stats"
+expect-not "No plan: it works from the task above."
 expect-not "P1 ·"
 shot build/headless-shots/worker_plan_task_page.png 290 40 540 330 scale 1
 key Escape

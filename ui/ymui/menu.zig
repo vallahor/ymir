@@ -22,7 +22,8 @@ const assert = std.debug.assert;
 
 pub const ITEMS_MAX = 256;
 pub const SUBMENU_DEPTH_MAX = 3;
-const CARD_INSET: metrics.Space = .sm;
+const CARD_INSET: metrics.Space = .menu_hover_inset;
+const ROW_GAP: metrics.Space = .menu_row_gap;
 const PANE_COUNT_MAX = SUBMENU_DEPTH_MAX + 1;
 const QUERY_BYTES_MAX = 16;
 const TYPE_TIMEOUT_MS = 600;
@@ -489,12 +490,16 @@ fn draw_pane(
     const frame = ctx.metrics.size;
     const width = style.options.width orelse natural_width(ctx, items, rows.list(), style.padding);
     assert(std.math.isFinite(width) and width > 0);
-    const available = @floor((frame.height - 2 * style.padding) / style.row_height);
+    const row_gap = ctx.metrics.gap(ROW_GAP);
+    const pitch = style.row_height + row_gap;
+    const available = @floor((frame.height - 2 * style.padding + row_gap) / pitch);
     const row_limit: u16 = @intFromFloat(@min(available, ITEMS_MAX));
     const visible: u16 = @intCast(@min(row_limit, @max(1, rows.len)));
+    const gaps: f32 = @floatFromInt(visible -| 1);
     const size: metrics.Size = .{
         .width = @min(frame.width, width),
-        .height = style.row_height * @as(f32, @floatFromInt(visible)) + 2 * style.padding,
+        .height = style.row_height * @as(f32, @floatFromInt(visible)) +
+            gaps * row_gap + 2 * style.padding,
     };
     const side: popover.Side = if (level == 0) style.options.side else .right;
     const origin = popover.position(frame, anchor, size, side);
@@ -527,6 +532,7 @@ fn draw_pane(
     const window = try scroll.scroll_list_begin(ctx, @src(), rows.len, .{
         .rows = visible,
         .row_height = style.row_height,
+        .gap = ROW_GAP,
         .reveal = rows.row_of(pane.active),
         .force_reveal = style.force_reveal,
     });
@@ -547,7 +553,7 @@ fn draw_pane(
             const offset: f32 = @floatFromInt(row - window.first);
             result.child_anchor = .{
                 .x = origin.x,
-                .y = origin.y + style.padding + offset * style.row_height,
+                .y = origin.y + style.padding + offset * pitch,
                 .width = size.width,
                 .height = style.row_height,
             };

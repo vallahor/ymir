@@ -436,7 +436,7 @@ fn list(
     var indices_buf: [LIST_ITEMS_MAX]u32 = undefined;
     const matched = collect_filtered(items, state.filter(), &indices_buf);
     const count: u32 = @intCast(matched.len);
-    const inset: f32 = @floatFromInt(ctx.metrics.space(.sm));
+    const inset = ctx.metrics.gap(.menu_hover_inset);
     var width = @max(px(ctx, select_width, 16), px(ctx, 200, 16));
     for (items) |item| width = @max(width, ctx.text_size(.ui, item).width + 4 * inset);
     const max_w = @max(px(ctx, 120, 16), ctx.metrics.size.width - px(ctx, 16, 2));
@@ -451,8 +451,8 @@ fn list(
         .card(.{
             .tag = "settings_select_list",
             .direction = .column,
-            .padding = .sm,
-            .gap = .xs,
+            .padding = .menu_hover_inset,
+            .gap = .menu_row_gap,
             .width = .{ .fixed = width },
             .fill = .surface,
             .border = .thin,
@@ -488,6 +488,7 @@ fn list(
     const window = try ymui.scroll.scroll_list_begin(ctx, @src(), count, .{
         .rows = @intCast(@min(count, LIST_ROWS_MAX)),
         .row_height = row_height,
+        .gap = .menu_row_gap,
         .reveal = state.cursor,
     });
     defer ymui.scroll.scroll_list_end(ctx);

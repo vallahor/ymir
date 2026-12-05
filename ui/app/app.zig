@@ -673,6 +673,112 @@ pub const App = struct {
         return "Unnamed worker";
     }
 
+    fn worker_raw_name(app: *const App, index: u32) []const u8 {
+        const identity = &app.workers.identities[index];
+        const id = app.workers.session_id(index);
+        const name = if (identity.name_len) |len| blk: {
+            if (len > 0) break :blk identity.name[0..len];
+            break :blk if (app.find_session(id)) |session| app.session_title(session) else "";
+        } else if (app.find_session(id)) |session|
+            app.session_title(session)
+        else
+            "";
+        return if (name.len > 0 and !std.mem.eql(u8, name, id)) name else "";
+    }
+
+    fn worker_target_title(app: *const App, index: u32) []const u8 {
+        const meta = &app.workers.meta[index];
+        const target_id = if (meta.of.len > 0)
+            meta.of.get()
+        else if (meta.parent_id.len > 0 and !std.mem.startsWith(u8, meta.parent_id.get(), "sup:"))
+            meta.parent_id.get()
+        else
+            "";
+        if (target_id.len == 0) return "";
+        if (app.workers.find(target_id)) |target| {
+            const idx = @backingInt(target);
+            const ident = &app.workers.identities[idx];
+            if (ident.display_len > 0) return ident.display[0..ident.display_len];
+            return app.worker_raw_name(idx);
+        }
+        if (app.find_session(target_id)) |session| return app.session_title(session);
+        return "";
+    }
+
+    /// Standardized GUI display title for current-session worker `index`.
+    pub fn worker_display_title(
+        app: *const App,
+        index: u32,
+        buffer: *[worker_activity.DISPLAY_TITLE_BUF_MAX]u8,
+    ) []const u8 {
+        std.debug.assert(index < app.worker_count());
+        const identity = &app.workers.identities[index];
+        const meta = &app.workers.meta[index];
+        const plan_len = app.workers.plan_lengths[index];
+        return worker_activity.derived_display_title(.{
+            .role = meta.role,
+            .specialty = meta.specialty,
+            .display_title = identity.display[0..identity.display_len],
+            .name = app.worker_raw_name(index),
+            .plan_label = if (plan_len > 0) app.workers.plan_labels[index][0..plan_len] else "",
+            .target_title = app.worker_target_title(index),
+        }, buffer);
+    }
+
+    /// Standardized GUI display title for open worker tab `index`.
+    pub fn worker_tab_display_title(
+        app: *const App,
+        index: u32,
+        buffer: *[worker_activity.DISPLAY_TITLE_BUF_MAX]u8,
+    ) []const u8 {
+        return app.worker_display_title(app.workers.index_at(index), buffer);
+    }
+
+    /// Standardized GUI display title for background-session worker `index`.
+    pub fn background_worker_display_title(
+        app: *const App,
+        index: u32,
+        buffer: *[worker_activity.DISPLAY_TITLE_BUF_MAX]u8,
+    ) []const u8 {
+        std.debug.assert(index < app.side.background.count);
+        const bg = &app.side.background;
+        const meta = &bg.meta[index];
+        const run_id = bg.ids[index].get();
+        const bg_name = meta.name.get();
+        const name = if (bg_name.len > 0)
+            bg_name
+        else if (app.find_session(run_id)) |session|
+            app.session_title(session)
+        else
+            "";
+        const target_id = if (meta.of.len > 0)
+            meta.of.get()
+        else if (meta.parent_id.len > 0 and !std.mem.startsWith(u8, meta.parent_id.get(), "sup:"))
+            meta.parent_id.get()
+        else
+            "";
+        var target_title: []const u8 = "";
+        if (target_id.len > 0) {
+            for (0..bg.count) |j| {
+                if (std.mem.eql(u8, bg.ids[j].get(), target_id)) {
+                    target_title = bg.meta[j].name.get();
+                    break;
+                }
+            }
+            if (target_title.len == 0) {
+                if (app.find_session(target_id)) |session| {
+                    target_title = app.session_title(session);
+                }
+            }
+        }
+        return worker_activity.derived_display_title(.{
+            .role = meta.role,
+            .specialty = meta.specialty,
+            .name = if (!std.mem.eql(u8, name, run_id)) name else "",
+            .target_title = target_title,
+        }, buffer);
+    }
+
     /// Expanded tool/thinking blocks for the active view (expanded, src/gui/app_workers.odin:449).
     pub fn expanded(app: *App) *worker_tabs.ExpandedSet {
         return worker_tabs.active_expanded(
@@ -2522,6 +2628,9 @@ pub const App = struct {
             .create,
             .worker_read,
             .worker_poll,
+            .palette_load,
+            .write_setting,
+            .set_worker_model,
             .list_paths,
             .read_path,
             .read_plan,
@@ -2615,6 +2724,8 @@ pub const App = struct {
             .name = if (ident.name_len) |l| ident.name[0..l] else "",
             .display_title = ident.display[0..ident.display_len],
             .display_description = ident.description[0..ident.description_len],
+            .task = app.workers.meta[idx].task.get(),
+            .result = app.workers.meta[idx].result.get(),
             .status = app.workers.status(idx),
             .own_plan = app.workers.own_plans[idx],
             .plan = app.workers.plans[idx],
@@ -3065,7 +3176,7 @@ pub const App = struct {
         const github_settings = app.settings_window.shown and
             app.settings_window.schema_page == .github;
         if (!github_settings) app.pulls.draft.clear();
-        if (app.settings_window.shown and !github_settings and (card_row != null or worker_view)) {
+        if (app.settings_window.shown and !github_settings and card_row != null) {
             app.settings_window.reset();
             app.palette.close();
             ctx.focus = .none;
@@ -3089,7 +3200,7 @@ pub const App = struct {
                 }
             }
             app.show_theme(ctx);
-            try app.draw_settings(ctx, worker_view);
+            try app.draw_settings(ctx);
         } else if (settings.closed == .outside_press) {
             app.palette.close();
             app.settings_window.select = .{};
@@ -3108,9 +3219,9 @@ pub const App = struct {
         const parent_info = app.lineage_parent();
         var owner_choice: ?crumb_menu_file.Choice = null;
         if (app.crumb_menu.anchor != .none) {
-            const modal_waits = !worker_view and app.popup_style == .modal and
-                (card_row != null or grammars_shown or (app.palette.shown and
-                    !app.palette.from_footer));
+            const modal_waits = app.popup_style == .modal and
+                ((!worker_view and (card_row != null or grammars_shown)) or
+                    (app.palette.shown and !app.palette.from_footer));
             if (modal_waits) {
                 // This input was sent to the visible menu, not to the incoming modal.
                 app.crumb_menu = .{};
@@ -3177,7 +3288,12 @@ pub const App = struct {
         if (blocking_modal or settings.card != null) {
             // Modal dialogs own keyboard and paste events when open.
         } else if (worker_view) {
-            try app.take_keys(ctx);
+            if (app.palette.shown and !app.palette.from_footer) {
+                try app.palette_keys(ctx);
+            } else {
+                try app.take_keys(ctx);
+                if (app.palette.shown and !app.palette.from_footer) try app.palette_keys(ctx);
+            }
         } else if (card_row) |row| {
             if (confirm_guarded) {
                 for (ctx.frame_events()) |*event| {
@@ -3246,8 +3362,10 @@ pub const App = struct {
         app.show_theme(ctx);
         // A key of this frame may have changed the card's mode.
         const notice = app.grammars.notice();
-        const popup: Popup = if (worker_view or settings.card != null)
+        const popup: Popup = if (settings.card != null)
             .none
+        else if (worker_view)
+            if (app.palette.shown and !app.palette.from_footer) .palette else .none
         else if (card_row != null)
             .card
         else if (app.grammars.visible() and !notice)
@@ -3855,7 +3973,8 @@ pub const App = struct {
             const answer_label = "Answer in session";
             const has_dialog = card_file.open_request(&app.timeline) != null;
             if (has_dialog) app.card.blur(ctx);
-            const title = app.worker_tab_label(tab);
+            var derived_title_buf: [worker_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+            const title = app.worker_tab_display_title(tab, &derived_title_buf);
             const pixel = ctx.metrics.unit == .pixel;
             const inset = ctx.metrics.gap(.sm);
             const wide_pad = if (pixel) ctx.metrics.gap(.lg) else ctx.metrics.gap(.xs);
@@ -3883,19 +4002,37 @@ pub const App = struct {
                 const planner_row = try bar.begin(ctx, div().at(@src()).w(.fit).min_w(left_w)
                     .justify_start().items_center());
                 defer planner_row.end(ctx);
-                const has_plan = app.workers.plan_lengths[worker_idx] > 0;
-                const planner_tip: []const u8 = if (has_plan) "planner" else "No current own plan";
+                var assigned_buf: [plan_popup_file.PLAN_IDS_MAX]i64 = undefined;
+                const maybe_facts = app.active_worker_facts(&assigned_buf);
+                const has_plan = if (maybe_facts) |*f|
+                    plan_popup_file.has_any_plan(f)
+                else
+                    app.workers.plan_lengths[worker_idx] > 0;
+                const can_open = if (maybe_facts) |*f| plan_popup_file.can_open(f) else false;
+                if (!can_open and app.workers.plan_popups[worker_idx]) {
+                    app.workers.plan_popups[worker_idx] = false;
+                    app.worker_plan_popup_open = false;
+                }
+                const planner_tip: []const u8 = if (has_plan)
+                    "planner"
+                else if (can_open)
+                    "Task and report"
+                else
+                    "No plan or task";
                 if (try ymui.Button.wide(ctx, @src(), planner_label, .{
                     .tag = "worker_planner",
                     .on = app.workers.plan_popups[worker_idx],
+                    .disabled = !can_open,
                 })) {
-                    app.workers.plan_popups[worker_idx] = !app.workers.plan_popups[worker_idx];
-                    app.worker_plan_popup_open = app.workers.plan_popups[worker_idx];
-                    if (app.workers.plan_popups[worker_idx]) {
-                        try app.plan.request_read(app.gpa, app.project_root(), true);
-                        app.ask(.read_plan);
+                    if (can_open) {
+                        app.workers.plan_popups[worker_idx] = !app.workers.plan_popups[worker_idx];
+                        app.worker_plan_popup_open = app.workers.plan_popups[worker_idx];
+                        if (app.workers.plan_popups[worker_idx]) {
+                            try app.plan.request_read(app.gpa, app.project_root(), true);
+                            app.ask(.read_plan);
+                        }
+                        ctx.refresh(@src());
                     }
-                    ctx.refresh(@src());
                 }
                 if (ctx.find_tag("worker_planner")) |pid| {
                     try ymui.Tooltip.new(pid).text(planner_tip).side(.above).show(ctx);
@@ -4079,11 +4216,17 @@ pub const App = struct {
             &app.files,
             &app.terminals,
         );
-        try app.files.draw(ctx, width, .{
+        try app.files.draw(app.gpa, ctx, width, .{
             .font = app.code_font,
             .focused = app.focus == .diff_view,
             .composer = ctx.find_tag("prompt_card") orelse .none,
+            .diff = &app.diff,
+            .paths = &app.paths,
+            .session = app.current(),
+            .root = app.project_root(),
+            .wrap_lines = app.client_settings.wrap_lines,
         });
+        if (app.files.markdown.take_source()) |target| app.open_source(ctx, target);
         if (app.files.take_mention()) |path| try app.add_file_mention(ctx, path);
         if (app.diff.surface == .files or app.diff.file_shown) {
             if (app.files.wanted_path() != null) {
@@ -4281,11 +4424,17 @@ pub const App = struct {
         }
         switch (item) {
             .files, .file => {
-                try app.files.draw(ctx, rect.width, .{
+                try app.files.draw(app.gpa, ctx, rect.width, .{
                     .font = app.code_font,
                     .focused = app.focus == .diff_view,
                     .composer = ctx.find_tag("prompt_card") orelse .none,
+                    .diff = &app.diff,
+                    .paths = &app.paths,
+                    .session = app.current(),
+                    .root = app.project_root(),
+                    .wrap_lines = app.client_settings.wrap_lines,
                 });
+                if (app.files.markdown.take_source()) |target| app.open_source(ctx, target);
                 if (app.files.take_mention()) |path| try app.add_file_mention(ctx, path);
                 if (app.files.wanted_path() != null) {
                     app.ask(.read_path);
@@ -4946,6 +5095,7 @@ pub const App = struct {
         // never Main's composer or request card. On return, input resumes next frame.
         if (app.active_worker_tab() != null or before != null) {
             if (app.active_worker_tab()) |tab| try app.draw_worker(ctx, tab, center);
+            if (popup != .none) try app.draw_popup(ctx, popup, card_row);
             if (flow) |box| {
                 box.end(ctx);
                 ymui.column_end(ctx);
@@ -5889,7 +6039,7 @@ pub const App = struct {
         if (app.settings_window.shown) app.settings_window.schema_page = previous;
     }
 
-    fn draw_settings(app: *App, ctx: *Context, worker_view: bool) Error!void {
+    fn draw_settings(app: *App, ctx: *Context) Error!void {
         const rich_before = app.view.chat_rich_blocks;
         var motion: settings_file.Motion = .{
             .enabled = ctx.reduce_motion,
@@ -5935,7 +6085,7 @@ pub const App = struct {
             &app.auto_skills,
             &app.auto_skills_project,
             &app.toasts,
-            app.current() != null and !worker_view,
+            app.current() != null,
         );
         app.worker_bar_bottom = app.client_settings.worker_bar_bottom;
         app.workers_max = worker_opts.workers_max;
@@ -5963,24 +6113,17 @@ pub const App = struct {
         ctx: *Context,
         page: ?@import("settings_index.zig").Page,
     ) void {
-        const workspace_page = page == .github or page == .appearance or
-            (page == .skills and app.install_skills.available);
-        if (!workspace_page and app.active_worker_tab() != null) {
-            app.composer.set_notice(.info, "Open a main session to change its settings", .{});
-        } else {
-            app.palette.close();
-            if (page) |target| {
-                app.settings_window.open_page(target);
-            } else app.settings_window.open();
-            if (app.current() != null and !app.palette.loaded) app.ask(.palette_load);
-            ctx.focus = .none;
-        }
+        app.palette.close();
+        if (page) |target| {
+            app.settings_window.open_page(target);
+        } else app.settings_window.open();
+        if (app.current() != null and !app.palette.loaded) app.ask(.palette_load);
+        ctx.focus = .none;
         ctx.refresh(@src());
     }
 
     /// ⌘K: workspace actions, plus session actions when Main is open.
     fn open_command_palette(app: *App, ctx: *Context) void {
-        if (app.active_worker_tab() != null) return;
         app.palette.open_command();
         app.palette.workspace_actions_only = app.current() == null;
         app.palette.can_copy_session_path = app.session_path_len != 0;

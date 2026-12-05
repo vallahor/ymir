@@ -1411,3 +1411,169 @@ test "queue controls: runner exit recovers once; switching does not mix session 
     try t.expectEqualStrings("steer text\n\nlocal", s.app.composer.text());
     try s.requests(&.{});
 }
+
+fn enqueue_ready_image(s: *Screen, width: u32, height: u32, text_fmt: []const u8) !void {
+    var buffer: [mention.CHIP_BYTES_MAX + 2]u8 = undefined;
+    const token = try s.app.composer.images.insert(gpa, &buffer, .{
+        .source = "dot.png",
+        .data = PNG_1X1,
+        .text = "",
+        .caret = 0,
+    });
+    var body: [512]u8 = undefined;
+    const sep = std.mem.find(u8, text_fmt, "{IMG}") orelse return error.MissingPlaceholder;
+    const prompt = try std.mem.print(&body, "{s}{s}{s}", .{
+        text_fmt[0..sep], token, text_fmt[sep + 5 ..],
+    });
+    try s.enqueue(prompt);
+    var src_buf: [24]u8 = undefined;
+    const src = try std.mem.print(&src_buf, "mem:{x}", .{std.hash.Fnv1a_64.hash(PNG_1X1)});
+    if (s.app.images.take_load_request()) |req| gpa.free(req);
+    try s.app.images.complete_load(gpa, src, .{ .ready = .{
+        .source = @fromBackingInt(@as(u32, 1)),
+        .width = width,
+        .height = height,
+    } }, 0);
+    try s.frame();
+}
+
+// reference: a0301b53d:src/gui/app_images.odin:567-590 (img_thumb: hide button only on hover,
+// top-right of thumbnail; "Hide from chat" tooltip sits above the thumbnail with no overlap)
+test "queue bubble: hide button does not overlap thumbnail and no stray x sits under it" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var s: Screen = undefined;
+        try s.init_at(density);
+        defer s.deinit();
+        try enqueue_ready_image(&s, 160, 96, "look at {IMG}please");
+        const thumb = (try recorded_box(&s, "rectangle ", "tag=img_thumb_box") orelse
+            return error.NoThumb).box;
+        // At rest: no hide button is drawn, no "Hide from chat" tooltip, and no stray x below.
+        try t.expectEqual(null, try recorded_box(&s, "rectangle ", "tag=img_hide"));
+        try t.expectEqual(null, try recorded_box(&s, "text ", "\"Hide from chat\""));
+        var closes: [8]Recorded = undefined;
+        const drawn_x = try recorded_boxes(&s, "text ", "\"×\"", &closes);
+        for (drawn_x) |item| {
+            const below_thumb = item.box.y >= thumb.y + thumb.height;
+            const above_actions = item.box.y < (try bubble_box(&s, "queue_send")).y;
+            try t.expect(!(below_thumb and above_actions));
+        }
+        // Hover thumbnail, then hover the revealed hide button and wait for tooltip delay.
+        try s.view.move_to(s.ctx, "img_thumb_box");
+        try s.frame();
+        const hide_box = try bubble_box(&s, "img_hide");
+        try s.view.push(.{ .motion = .{ .position = hide_box.center() } });
+        try s.frame();
+        s.view.clock_ms += 600;
+        try s.frame();
+        const tip = (try recorded_box(&s, "text ", "\"Hide from chat\"") orelse
+            return error.NoHideTooltip).box;
+        try t.expect(tip.y + tip.height <= thumb.y);
+    }
+}
+
+// reference: a0301b53d:src/gui/app_queue.odin:420-436 (Send now with Arrow_Up, Pencil, X)
+test "queue bubble: action row draws only the reference Send now, Edit and Remove buttons" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var s: Screen = undefined;
+        try s.init_at(density);
+        defer s.deinit();
+        try enqueue_ready_image(&s, 160, 96, "look at {IMG}please");
+        const list = try bubble_box(&s, "queue_list");
+        const send = try bubble_box(&s, "queue_send");
+        const edit = try bubble_box(&s, "queue_edit");
+        const remove = try bubble_box(&s, "queue_remove");
+        const arrow = (try recorded_box(&s, "text ", "\"↑\"") orelse
+            return error.NoSendArrow).box;
+        const label = (try recorded_box(&s, "text ", "\"Send now\"") orelse
+            return error.NoSendLabel).box;
+        try t.expect(arrow.x >= send.x and arrow.x + arrow.width <= label.x);
+        try t.expect(label.x + label.width <= send.x + send.width);
+        try t.expect(send.x + send.width < edit.x);
+        try t.expect(edit.x + edit.width < remove.x);
+        try t.expectApproxEqAbs(list.x + list.width, remove.x + remove.width, 0.5);
+        try t.expectEqual(send.height, edit.height);
+        try t.expectEqual(edit.height, remove.height);
+        // Only the Remove button draws an X inside the queue list at rest.
+        var closes: [8]Recorded = undefined;
+        const drawn_x = try recorded_boxes(&s, "text ", "\"×\"", &closes);
+        var queue_xs: usize = 0;
+        for (drawn_x) |item| {
+            if (item.box.y >= list.y and item.box.y <= list.y + list.height) queue_xs += 1;
+        }
+        try t.expectEqual(@as(usize, 1), queue_xs);
+    }
+}
+
+// reference: a0301b53d:src/gui/app_queue.odin:476-535 (80% max width, 12/8 padding, 16 radius,
+// dashed border on all four sides including right edge)
+test "queue bubble: dashed border keeps all four sides including right edge unclipped" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var s: Screen = undefined;
+        try s.init_at(density);
+        defer s.deinit();
+        var buf1: [mention.CHIP_BYTES_MAX + 2]u8 = undefined;
+        const tok1 = try s.app.composer.images.insert(gpa, &buf1, .{
+            .source = "a.png",
+            .data = PNG_1X1,
+            .text = "",
+            .caret = 0,
+        });
+        var buf2: [mention.CHIP_BYTES_MAX + 2]u8 = undefined;
+        const tok2 = try s.app.composer.images.insert(gpa, &buf2, .{
+            .source = "b.png",
+            .data = PNG_1X1,
+            .text = "",
+            .caret = 0,
+        });
+        var body: [512]u8 = undefined;
+        try s.enqueue(try std.mem.print(
+            &body,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa {s} {s}",
+            .{ tok1, tok2 },
+        ));
+        const list = try bubble_box(&s, "queue_list");
+        const edge = try recorded_box(&s, "border ", "tag=queue_bubble") orelse
+            return error.NoBubbleBorder;
+        var want: [32]u8 = undefined;
+        try t.expect(std.mem.find(u8, edge.line, try std.mem.print(
+            &want,
+            "width={d},{d},{d},{d}",
+            .{ density, density, density, density },
+        )) != null);
+        try t.expect(std.mem.find(u8, edge.line, try std.mem.print(
+            &want,
+            " dash={d},{d}",
+            .{ 4 * density, 4 * density },
+        )) != null);
+        try t.expect(std.mem.find(u8, edge.line, "radius=pill") != null);
+        try t.expect(edge.box.x >= list.x);
+        try t.expect(edge.box.x + edge.box.width <= list.x + list.width + 0.5);
+        try t.expect(edge.box.width <= list.width * 0.8 + 0.5);
+    }
+}
+
+// reference: a0301b53d:src/gui/app_queue.odin:457-466, app_images.odin:527-563 (thumbnail image
+// command drawn under the bubble with IMG_GAP above and 4*S below before the action row)
+test "queue bubble: queued image draws a thumbnail image command with reference gaps" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var s: Screen = undefined;
+        try s.init_at(density);
+        defer s.deinit();
+        try enqueue_ready_image(&s, 160, 96, "look at {IMG}please");
+        const bubble = (try recorded_box(&s, "border ", "tag=queue_bubble") orelse
+            return error.NoBubbleBorder).box;
+        const thumb = (try recorded_box(&s, "rectangle ", "tag=img_thumb_box") orelse
+            return error.NoThumb).box;
+        const img = (try recorded_box(&s, "image ", "") orelse return error.NoImage).box;
+        const send = try bubble_box(&s, "queue_send");
+        // Image command fills the interior of the thumbnail box.
+        try t.expectEqual(thumb.x + density, img.x);
+        try t.expectEqual(thumb.y + density, img.y);
+        try t.expectEqual(thumb.width - 2 * density, img.width);
+        try t.expectEqual(thumb.height - 2 * density, img.height);
+        // Exact IMG_GAP (6 * density) between bubble bottom and thumbnail top.
+        try t.expectApproxEqAbs(6 * density, thumb.y - (bubble.y + bubble.height), 0.5);
+        // Action row sits below the thumbnail with 4 * density row gap (no stray hide row).
+        try t.expectApproxEqAbs(4 * density, send.y - (thumb.y + thumb.height), 2 * density);
+    }
+}

@@ -238,10 +238,13 @@ pub const SlashMenu = struct {
         const owner = ctx.box_of(ctx.caret_owner) orelse return;
         const caret = (ctx.extras.caret orelse return).box;
         var buffer: [ROWS_MAX]Row = undefined;
-        const count: f32 = @floatFromInt(menu.rows(palette, status, &buffer).len);
+        const len = menu.rows(palette, status, &buffer).len;
+        const count: f32 = @floatFromInt(len);
+        const gaps: f32 = @floatFromInt(len -| 1);
         const scale = ctx.metrics.radius(.card) / 8;
         const width = std.math.clamp(card.width, 280 * scale, 560 * scale);
-        const height = count * 26 * scale + 8 * scale;
+        const height = count * 26 * scale + gaps * ctx.metrics.gap(.menu_row_gap) +
+            2 * ctx.metrics.gap(.menu_hover_inset);
         const y = owner.y + caret.y;
         const above = y - 4 * scale - height;
         const right = @max(card.x, card.x + card.width - width);
@@ -280,7 +283,7 @@ pub const SlashMenu = struct {
         const role: ymui.metrics.TextRole = if (pixel) .ui else .mono;
         var choice: ?Choice = null;
         const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("menu_body").w(.{ .fixed = width }));
+            .tag("menu_body").gap(.menu_row_gap).w(.{ .fixed = width }));
         for (listed, 0..) |row, index| {
             const selected = index == menu.cursor;
             const id = try ctx.make_id(@src(), .{ .number = index });

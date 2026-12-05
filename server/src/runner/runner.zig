@@ -5806,11 +5806,9 @@ fn fs_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message)
     if (std.unicode.utf8ValidateSlice(bytes)) {
         result.text = bytes;
         if (runner.highlighter) |highlighter| {
-            if (highlighter.grammar_of_path(params.path)) |grammar| {
-                var budget: highlight.Budget = .{};
-                const found = try highlighter.spans(arena, grammar, bytes, &budget);
-                result.spans = try highlight.wire_spans(arena, found);
-            }
+            var budget: highlight.Budget = .{};
+            const found = try highlighter.file_spans(arena, params.path, bytes, &budget);
+            if (found.len > 0) result.spans = try highlight.wire_spans(arena, found);
         }
     } else {
         const encoder = std.base64.standard.Encoder;

@@ -559,7 +559,7 @@ test "ask card: arrow reveals clipped option and SQL preview emits keyword token
     var screen: Screen = .{};
     try screen.init();
     defer screen.deinit();
-    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 600 }, 1);
+    screen.t.frame_metrics = .pixels(.{ .width = 900, .height = 640 }, 1);
     try screen.apply(LONG_SQL);
 
     try testing.expect(screen.shows("CREATE"));

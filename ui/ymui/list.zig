@@ -5,6 +5,7 @@ const element = @import("element.zig");
 const command = @import("command.zig");
 const event = @import("event.zig");
 const id_file = @import("id.zig");
+const metrics = @import("metrics.zig");
 const scroll = @import("scroll.zig");
 const measured = @import("measured_list.zig");
 
@@ -137,6 +138,7 @@ pub const Options = struct {
     keyboard_owner: ?Id = null,
     type_ahead: bool = true,
     row_semantic: command.Semantic = .list_item,
+    gap: metrics.Space = .menu_row_gap,
     force_reveal: bool = false,
 };
 
@@ -203,8 +205,11 @@ pub fn list_begin(
     defer if (source) |value| value.cache.end_frame();
     const bounds = if (source) |value| try measured_bounds(value, count, reveal) else null;
     const slots: f32 = @floatFromInt(options.rows);
+    const gap_space: metrics.Space = if (source != null) .none else options.gap;
+    const gap = ctx.metrics.gap(gap_space);
     const body = if (source) |value| value.height else height * slots;
-    const total = body + if (options.sticky_headers) height else @as(f32, 0);
+    const sticky_extra: f32 = if (options.sticky_headers) height + gap else 0;
+    const total = body + sticky_extra;
     const width: element.Sizing = if (source) |value| .{ .fixed = value.width } else options.width;
     try element.box_open(ctx, id, .{ .tag = options.tag, .width = width, .direction = .column });
     errdefer ctx.close();
@@ -213,10 +218,12 @@ pub fn list_begin(
         const scroll_id = try ctx.make_id(scroll_src, .none);
         const limit = if (bounds) |b| b.last_first else count -| options.rows;
         const first = @min(state.first, limit);
+        const gaps: f32 = @floatFromInt(options.rows -| 1);
         try element.box_open(ctx, scroll_id, .{
             .direction = .column,
             .width = width,
-            .height = .{ .fixed = total },
+            .height = .{ .fixed = total + gaps * gap },
+            .gap = gap_space,
             .clip_x = true,
             .clip_y = true,
         });
@@ -229,6 +236,7 @@ pub fn list_begin(
         .rows = options.rows,
         .row_height = total / slots,
         .width = width,
+        .gap = gap_space,
         .reveal = reveal,
         .force_reveal = options.force_reveal or result.changed,
         .measured = if (bounds) |b| .{
