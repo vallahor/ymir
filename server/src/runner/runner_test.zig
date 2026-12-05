@@ -4964,6 +4964,80 @@ test "public provider usage: Claude Code and the Claude subscription read the Cl
     try expect_public_usage(probe);
 }
 
+test "public provider usage: claude-code and claude-subscription keep windows on 429 hold" {
+    const FakeClaude = struct {
+        sends: u32 = 0,
+        last_timeout_ms: u32 = 0,
+        response: usage_http.Response = .{ .status = 200, .body = "" },
+
+        fn send_fn(
+            context: *anyopaque,
+            _: std.mem.Allocator,
+            request: usage_http.Send,
+        ) usage_http.Transport.Error!usage_http.Response {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.sends += 1;
+            self.last_timeout_ms = request.timeout_ms;
+            if (!usage_request_matches(request, "https://api.anthropic.com", "/api/oauth/usage"))
+                return error.Transport;
+            return self.response;
+        }
+    };
+    const first_body =
+        "{\"five_hour\":{\"utilization\":25,\"resets_at\":\"2027-01-15T05:00:00Z\"}," ++
+        "\"seven_day\":{\"utilization\":60,\"resets_at\":\"2027-01-20T00:00:00Z\"}}";
+    const first_windows =
+        "\"windows\":[{\"kind\":\"quota\",\"label\":\"5h\",\"used_fraction\":0.25," ++
+        "\"resets_at_ms\":1799989200000,\"period_ms\":18000000}," ++
+        "{\"kind\":\"quota\",\"label\":\"wk\",\"used_fraction\":0.6," ++
+        "\"resets_at_ms\":1800403200000,\"period_ms\":604800000}]";
+    const next_body =
+        "{\"five_hour\":{\"utilization\":30,\"resets_at\":\"2027-01-15T05:00:00Z\"}," ++
+        "\"seven_day\":{\"utilization\":65,\"resets_at\":\"2027-01-20T00:00:00Z\"}}";
+    for ([_][]const u8{ "claude-code/opus", "claude-subscription/claude-opus-5-5" }) |model| {
+        var http: FakeClaude = .{ .response = .{ .status = 200, .body = first_body } };
+        const transport: usage_http.Transport = .{
+            .context = &http,
+            .send_fn = FakeClaude.send_fn,
+            .exchange_fn = no_exchange,
+        };
+        const fixture = try UsageFixture.init(transport, model);
+        defer fixture.deinit();
+        var runner = try fixture.open();
+        defer runner.close();
+
+        const first = try fixture.pull(&runner);
+        try testing.expectEqual(1, count(first, "\"state\":\"fresh\""));
+        try testing.expectEqual(1, count(first, first_windows));
+        try testing.expect(http.last_timeout_ms >= 10_000);
+        try testing.expectEqual(@as(u32, 1), http.sends);
+
+        fixture.advance(UsageCache.TTL_MS);
+        http.response = .{ .status = 429, .body = "", .retry_after_ms = 120_000 };
+        const limited = try fixture.pull(&runner);
+        try testing.expectEqual(1, count(limited, "\"state\":\"stale\""));
+        try testing.expectEqual(1, count(limited, first_windows));
+        try testing.expectEqual(1, count(limited, "\"failure\":\"limited\""));
+        try testing.expectEqual(1, count(limited, "\"retry_in_ms\":120000"));
+        try testing.expectEqual(@as(u32, 2), http.sends);
+
+        fixture.advance(60_000);
+        const held = try fixture.pull(&runner);
+        try testing.expectEqual(1, count(held, "\"state\":\"stale\""));
+        try testing.expectEqual(1, count(held, first_windows));
+        try testing.expectEqual(1, count(held, "\"retry_in_ms\":60000"));
+        try testing.expectEqual(@as(u32, 2), http.sends);
+
+        fixture.advance(60_000);
+        http.response = .{ .status = 200, .body = next_body };
+        const recovered = try fixture.pull(&runner);
+        try testing.expectEqual(1, count(recovered, "\"state\":\"fresh\""));
+        try testing.expectEqual(1, count(recovered, "\"used_fraction\":0.3"));
+        try testing.expectEqual(1, count(recovered, "\"used_fraction\":0.65"));
+        try testing.expectEqual(@as(u32, 3), http.sends);
+    }
+}
+
 // no reference test: Antigravity quota comes from `agy usage --output-format json` (agy 1.5.22);
 // decision antigravity-terms-acp-only: ymir asks the official CLI and sends no HTTP itself.
 test "public provider usage: an Antigravity session reads the quota from the agy CLI" {

@@ -8,7 +8,9 @@ pub const PROVIDER_BYTES_MAX = 64;
 /// A read every 30 minutes; none while the last good or refused read is younger. The Claude
 /// endpoint answers 429 to bursts (reference: src/gui/app_usage.odin:22-29).
 pub const TTL_MS = 30 * 60_000;
-pub const READ_TIMEOUT_MS = 2_000;
+/// Match the 10 s read limit of the usage probe (reference: src/agent/usage_read.odin:130)
+/// and the Antigravity CLI probe so slow TLS and Keychain reads still land.
+pub const READ_TIMEOUT_MS = 10_000;
 /// After a 429, a 5xx or no answer: no read for the server's Retry-After, else for the
 /// backoff, doubling per failure in a row; each hold is cut to HOLD_MS_MIN..RETRY_MS_MAX
 /// (reference: src/gui/app_usage.odin:30-33, 252-256).
@@ -475,4 +477,13 @@ test "provider usage: a failed read says why, and how long its hold lasts" {
     const again = fake.pull_fake(&cache);
     try testing.expectEqual(State.fresh, again.state);
     try testing.expectEqual(Failure.none, again.failure);
+}
+
+test "provider usage: a read slower than 3 s still lands" {
+    var cache: UsageCache = .empty;
+    var fake: FakeReader = .{ .delay_ms = 4_000 };
+    const view_result = fake.pull_fake(&cache);
+    try testing.expectEqual(State.fresh, view_result.state);
+    try testing.expect(view_result.snapshot != null);
+    try testing.expectEqual(1, fake.calls);
 }

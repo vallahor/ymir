@@ -57,8 +57,8 @@ returns normalized fields only, never raw errors, response bodies or keys.
 
 Pull on open, on model or source change, and while the display is open. The
 session cache keeps one selected provider, credential generation and plugin
-generation, with one refresh in flight. Reads have a two-second deadline and
-a successful read is fresh for 30 seconds. Failures delay retries by at least
-one second, with exponential backoff and a five-minute cap that also applies
-to a Retry-After delay in seconds. A canceled read does not publish a result or set backoff. A
+generation, with one refresh in flight. Reads have a ten-second deadline and
+a successful read is fresh for 30 minutes. Failures delay retries with
+exponential backoff from 60 seconds to 10 minutes; a Retry-After delay is
+clamped to 10 seconds through one hour. A canceled read does not publish a result or set backoff. A
 source change or disable drops old data and invalidates an in-flight result.
