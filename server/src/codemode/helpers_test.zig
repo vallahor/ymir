@@ -3309,7 +3309,7 @@ test "codemode helpers: report, worker and db take the reference forms and refus
         },
         .{
             .source = "return select(2, pcall(worker, {cancel=true}))",
-            .text = "worker: id is required; fields: id, cancel, model, effort, brief",
+            .text = "worker: id is required; fields: id, cancel, model, effort, brief, name",
             .seen = "",
         },
         .{
@@ -5507,4 +5507,289 @@ test "codemode files: chunk and module loaders check each file before reading" {
     try testing.expectEqual(2, std.mem.count(u8, result.text, refusal));
     const tried = "no file '/fixture/.ssh/a'\n\tno file '/fixture/.ssh/a/init.lua'";
     try testing.expectEqual(2, std.mem.count(u8, result.text, tried));
+}
+
+/// Minimal catalog that runs bash commands in a fixture folder for end-to-end steps{} tests.
+const ShellFixtureCatalog = struct {
+    arena: Allocator,
+    cwd: []const u8,
+    result: Result = .{ .text = "" },
+    const TOOLS_LIST = [_]Tool{
+        .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
+    };
+    const VTABLE: catalog_module.Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
+
+    fn catalog(self: *ShellFixtureCatalog) catalog_module.Catalog {
+        return .{ .context = self, .vtable = &VTABLE };
+    }
+
+    fn list(_: *anyopaque) []const Tool {
+        return &TOOLS_LIST;
+    }
+
+    fn start(
+        context: *anyopaque,
+        name: []const u8,
+        args_json: []const u8,
+        _: catalog_module.StartOptions,
+        _: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!CallId {
+        const self: *ShellFixtureCatalog = @ptrCast(@alignCast(context));
+        if (!std.mem.eql(u8, name, "bash")) return error.UnknownTool;
+        const parsed = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            self.arena,
+            args_json,
+            .{},
+        ) catch return error.OutOfMemory;
+        const command = if (parsed == .object)
+            if (parsed.object.get("command")) |v| if (v == .string) v.string else "" else ""
+        else
+            "";
+        const proc = std.process.run(self.arena, testing.io, .{
+            .argv = &.{ "/bin/sh", "-c", command },
+            .cwd = .{ .path = self.cwd },
+            .stdout_limit = .limited(256 * 1024),
+            .stderr_limit = .limited(256 * 1024),
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                self.result = .{ .text = @errorName(err), .failed = true };
+                return @fromBackingInt(1);
+            },
+        };
+        const code: i64 = switch (proc.term) {
+            .exited => |c| c,
+            else => -1,
+        };
+        const combined = if (proc.stdout.len > 0 and proc.stderr.len > 0)
+            try std.mem.concat(self.arena, u8, &.{ proc.stdout, "\n", proc.stderr })
+        else if (proc.stdout.len > 0)
+            proc.stdout
+        else
+            proc.stderr;
+        const details = try std.json.Stringify.valueAlloc(self.arena, .{
+            .ok = code == 0,
+            .exit = code,
+            .text = combined,
+        }, .{});
+        self.result = .{
+            .text = combined,
+            .details_json = details,
+            .failed = code != 0,
+        };
+        return @fromBackingInt(1);
+    }
+
+    fn wait(context: *anyopaque, _: CallId, _: Allocator) error{OutOfMemory}!Result {
+        const self: *ShellFixtureCatalog = @ptrCast(@alignCast(context));
+        return self.result;
+    }
+};
+
+fn fixture_git(arena: Allocator, cwd: []const u8, args: []const []const u8) !void {
+    const argv = try arena.alloc([]const u8, args.len + 1);
+    argv[0] = "git";
+    @memcpy(argv[1..], args);
+    const out = try std.process.run(arena, testing.io, .{
+        .argv = argv,
+        .cwd = .{ .path = cwd },
+    });
+    if (!out.term.success()) return error.GitFailed;
+}
+
+test "codemode helpers: steps lane check runs check, fmt, filtered tests and stops on fail" {
+    // skip: requires POSIX /bin/sh (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.createDirPath(io, "repo/src");
+    try tmp.dir.createDirPath(io, "logs");
+    const repo = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    const logs = try tmp.dir.realPathFileAlloc(io, "logs", arena);
+
+    const build_zig =
+        \\const std = @import("std");
+        \\
+        \\pub fn build(b: *std.Build) void {
+        \\    const target = b.standardTargetOptions(.{});
+        \\    const filters = b.option([]const []const u8, "filter", "test filters") orelse &.{};
+        \\    const mod = b.createModule(.{
+        \\        .root_source_file = b.path("src/lib.zig"),
+        \\        .target = target,
+        \\    });
+        \\    const check_test = b.addTest(.{ .root_module = mod });
+        \\    b.step("check", "check").dependOn(&check_test.step);
+        \\    const t = b.addTest(.{ .root_module = mod, .filters = filters });
+        \\    const run = b.addRunArtifact(t);
+        \\    b.step("test", "test").dependOn(&run.step);
+        \\}
+        \\
+    ;
+    const base_lib =
+        \\const std = @import("std");
+        \\
+        \\test "pass_one" {
+        \\    try std.testing.expectEqual(@as(u32, 2), 1 + 1);
+        \\}
+        \\
+        \\test "fail_two" {
+        \\    try std.testing.expectEqual(@as(u32, 3), 1 + 1);
+        \\}
+        \\
+    ;
+    // An unchanged file with intentionally messy spacing: fmt must NOT check unchanged files.
+    const untouched = "pub const x:u32=1;\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/build.zig", .data = build_zig });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/lib.zig", .data = base_lib });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/untouched.zig", .data = untouched });
+    try fixture_git(arena, repo, &.{ "init", "-q", "-b", "main" });
+    try fixture_git(arena, repo, &.{ "add", "." });
+    try fixture_git(arena, repo, &.{
+        "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--no-gpg-sign", "-qm", "base",
+    });
+    try fixture_git(arena, repo, &.{ "checkout", "-q", "-b", "lane" });
+
+    var shell: ShellFixtureCatalog = .{ .arena = arena, .cwd = repo };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const checks_path = try std.fs.path.join(arena, &.{ repo, ".ymir", "checks.json" });
+    const opts: codemode.Options = .{
+        .stop = &stop,
+        .root = repo,
+        .log_dir = logs,
+        .checks = .{ .io = io, .files = &.{checks_path} },
+    };
+
+    // 1. Stop at check failure: fmt and tests do not run.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/src/lib.zig",
+        .data = "pub fn broken( { }\n",
+    });
+    {
+        const res = try codemode.run(testing.allocator, arena, shell.catalog(),
+            \\local r = steps{filters={"pass_one"}, base="main"}
+            \\assert(r.ok == false)
+            \\assert(r.failed == "check")
+            \\assert(#r.steps == 1)
+            \\assert(r.steps[1].cmd == "zig build check")
+            \\assert(r.steps[1].exit ~= 0)
+            \\assert(#r.steps[1].failure_lines > 0)
+            \\assert(type(r.steps[1].log) == "string" and #r.steps[1].log > 0)
+            \\assert(#r.not_run == 2 and r.not_run[1] == "fmt" and r.not_run[2] == "tests")
+            \\return "check_stopped"
+        , opts);
+        errdefer std.debug.print("case 1: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqualStrings("check_stopped", res.text);
+    }
+
+    // 2. Fix check, break fmt on changed file: stops at fmt, tests do not run.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/src/lib.zig",
+        .data =
+        \\const std = @import("std");
+        \\test "pass_one" { try std.testing.expectEqual(@as(u32,2),1+1); }
+        \\test "fail_two" { try std.testing.expectEqual(@as(u32,3),1+1); }
+        \\
+        ,
+    });
+    {
+        const res = try codemode.run(testing.allocator, arena, shell.catalog(),
+            \\local r = steps{filters={"pass_one"}, base="main"}
+            \\assert(r.ok == false)
+            \\assert(r.failed == "fmt")
+            \\assert(#r.steps == 2)
+            \\assert(r.steps[1].ok == true and r.steps[1].exit == 0)
+            \\assert(r.steps[2].ok == false and r.steps[2].exit ~= 0)
+            \\assert(r.steps[2].cmd:find("zig fmt --check", 1, true) ~= nil)
+            \\assert(r.steps[2].cmd:find("src/lib.zig", 1, true) ~= nil)
+            \\assert(r.steps[2].cmd:find("src/untouched.zig", 1, true) == nil)
+            \\assert(#r.steps[2].failure_lines > 0)
+            \\assert(#r.not_run == 1 and r.not_run[1] == "tests")
+            \\return "fmt_stopped"
+        , opts);
+        errdefer std.debug.print("case 2: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqualStrings("fmt_stopped", res.text);
+    }
+
+    // 3. Fix fmt, run failing filtered test: check and fmt pass, tests fails with counts.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/src/lib.zig",
+        .data =
+        \\const std = @import("std");
+        \\
+        \\test "pass_one" {
+        \\    try std.testing.expectEqual(@as(u32, 2), 1 + 1);
+        \\}
+        \\
+        \\test "fail_two" {
+        \\    try std.testing.expectEqual(@as(u32, 3), 1 + 1);
+        \\}
+        \\
+        \\pub const added: u32 = 42;
+        \\
+        ,
+    });
+    {
+        const res = try codemode.run(testing.allocator, arena, shell.catalog(),
+            \\local r = steps{filters={"fail_two"}, base="main"}
+            \\assert(r.ok == false)
+            \\assert(r.failed == "tests")
+            \\assert(#r.steps == 3)
+            \\assert(r.steps[1].ok == true and r.steps[2].ok == true and r.steps[3].ok == false)
+            \\assert(r.steps[3].exit ~= 0)
+            \\assert(r.steps[3].counts.failed >= 1)
+            \\assert(#r.steps[3].failure_lines > 0)
+            \\assert(type(r.steps[3].log) == "string" and #r.steps[3].log > 0)
+            \\assert(#r.not_run == 0)
+            \\return "tests_failed"
+        , opts);
+        errdefer std.debug.print("case 3: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqualStrings("tests_failed", res.text);
+    }
+
+    // 4. Passing filtered test: all 3 steps pass with structured counts and logs.
+    {
+        const res = try codemode.run(testing.allocator, arena, shell.catalog(),
+            \\local r = steps{filters={"pass_one"}, base="main"}
+            \\assert(r.ok == true)
+            \\assert(r.failed == nil)
+            \\assert(#r.steps == 3)
+            \\assert(r.steps[1].exit == 0 and r.steps[2].exit == 0 and r.steps[3].exit == 0)
+            \\assert(r.steps[3].counts.passed >= 1 and r.steps[3].counts.failed == 0)
+            \\assert(type(r.steps[3].log) == "string" and #r.steps[3].log > 0)
+            \\assert(#r.not_run == 0)
+            \\return "all_ok"
+        , opts);
+        errdefer std.debug.print("case 4: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqualStrings("all_ok", res.text);
+    }
+
+    // 5. Configured project check in .ymir/checks.json overrides default zig build check.
+    try tmp.dir.createDirPath(io, "repo/.ymir");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/checks.json",
+        .data = "{\"runners\":[{\"id\":\"check\"," ++
+            "\"run\":[\"sh\",\"-c\",\"echo custom-check-ok\"]}]}",
+    });
+    {
+        const res = try codemode.run(testing.allocator, arena, shell.catalog(),
+            \\local r = steps{filters={"pass_one"}, base="main"}
+            \\assert(r.ok == true)
+            \\assert(#r.steps == 3)
+            \\assert(r.steps[1].cmd:find("custom-check-ok", 1, true) ~= nil)
+            \\return "custom_ok"
+        , opts);
+        errdefer std.debug.print("case 5: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqualStrings("custom_ok", res.text);
+    }
 }

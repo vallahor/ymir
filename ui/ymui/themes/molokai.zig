@@ -58,6 +58,7 @@ pub const MOLOKAI_DARK: themes.Preset = .{
         .line_number_active = hex("#dc1860"),
         .line_active_bg = hex("#2a1e24"),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .tool = hex("#be9a52"), // attribute gold
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.
@@ -125,6 +126,7 @@ pub const MOLOKAI_LIGHT: themes.Preset = .{
         .line_number_active = hex("#e14774"),
         .line_active_bg = hex("#fceef0"),
         .danger_text = .{}, // themes.theme mixes it from muted and danger.
+        .tool = hex("#7058be"), // constant violet
     }),
     .code = themes.code_colors(.{
         .none = .{}, // Use the UI color token.

@@ -84,16 +84,125 @@ fn named(input: Value) ?Named {
     return .{ .@"test" = test_name, .package = package };
 }
 
+pub const Kind = enum { tests, headless, check, fmt, step };
+
 pub const Record = struct {
-    kind: enum { tests, headless },
-    items: []const []const u8,
-    names: []const []const u8,
+    kind: Kind,
+    cmd: []const u8 = "",
+    items: []const []const u8 = &.{},
+    names: []const []const u8 = &.{},
     state: []const u8 = "",
     ok: bool,
     exit: i64,
-    passed: u32,
-    failed: []const []const u8,
+    passed: u32 = 0,
+    failed: []const []const u8 = &.{},
+    /// False for steps skipped after an earlier step failed (`not_run`).
+    ran: bool = true,
+    /// True when recorded by `steps{}` so `done{}` verifies checks strictly.
+    from_steps: bool = false,
 };
+
+pub const RecordedCheck = struct {
+    kind: Kind,
+    cmd: []const u8,
+    exit: i64,
+    ok: bool,
+    ran: bool = true,
+};
+
+pub const RecordedChecks = struct {
+    ran: []const RecordedCheck = &.{},
+    not_run: []const RecordedCheck = &.{},
+    has_steps: bool = false,
+
+    pub fn matches_ran(self: RecordedChecks, cmd: []const u8, exit: i64) bool {
+        for (self.ran) |item| {
+            if (std.mem.eql(u8, item.cmd, cmd) and item.exit == exit) return true;
+        }
+        return false;
+    }
+
+    pub fn find_ran(self: RecordedChecks, cmd: []const u8) ?RecordedCheck {
+        for (self.ran) |item| {
+            if (std.mem.eql(u8, item.cmd, cmd)) return item;
+        }
+        return null;
+    }
+
+    pub fn find_not_run(self: RecordedChecks, cmd: []const u8) ?RecordedCheck {
+        for (self.not_run) |item| {
+            if (std.mem.eql(u8, item.cmd, cmd)) return item;
+        }
+        return null;
+    }
+};
+
+fn same_check_slot(a: RecordedCheck, b_kind: Kind, b_cmd: []const u8, from_steps: bool) bool {
+    if (std.mem.eql(u8, a.cmd, b_cmd)) return true;
+    if (from_steps and (b_kind == .check or b_kind == .fmt) and a.kind == b_kind) return true;
+    return false;
+}
+
+fn remove_matching(
+    list: *std.ArrayList(RecordedCheck),
+    kind: Kind,
+    cmd: []const u8,
+    from_steps: bool,
+) void {
+    var i: usize = 0;
+    while (i < list.items.len) {
+        if (same_check_slot(list.items[i], kind, cmd, from_steps)) {
+            _ = list.orderedRemove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn record_cmd(arena: Allocator, record: Record) Allocator.Error![]const u8 {
+    const trimmed = std.mem.trim(u8, record.cmd, SPACE);
+    if (trimmed.len > 0) return trimmed;
+    if (record.kind != .tests and record.kind != .headless) return "";
+    if (record.items.len == 0) return @tagName(record.kind);
+    return arena.print("{s} {s}", .{
+        @tagName(record.kind),
+        try std.mem.join(arena, " ", record.items),
+    });
+}
+
+/// Latest recorded check executions from chronological `records`, separating ran steps from
+/// skipped (`not_run`) steps that have not subsequently run.
+pub fn recorded_checks(arena: Allocator, records: []const Record) Allocator.Error!RecordedChecks {
+    var ran: std.ArrayList(RecordedCheck) = .empty;
+    var not_run: std.ArrayList(RecordedCheck) = .empty;
+    var has_steps = false;
+    for (records) |record| {
+        if (record.from_steps) has_steps = true;
+        const cmd = try record_cmd(arena, record);
+        if (cmd.len == 0) continue;
+        const entry: RecordedCheck = .{
+            .kind = record.kind,
+            .cmd = cmd,
+            .exit = record.exit,
+            .ok = record.ok,
+            .ran = record.ran,
+        };
+        if (record.ran) {
+            remove_matching(&not_run, record.kind, cmd, record.from_steps);
+            remove_matching(&ran, record.kind, cmd, record.from_steps);
+            try ran.append(arena, entry);
+        } else {
+            remove_matching(&ran, record.kind, cmd, record.from_steps);
+            remove_matching(&not_run, record.kind, cmd, record.from_steps);
+            try not_run.append(arena, entry);
+        }
+    }
+    return .{
+        .ran = ran.items,
+        .not_run = not_run.items,
+        .has_steps = has_steps,
+    };
+}
 
 fn ensure(db: store.Db) store.OpenError!void {
     var refusal: store.Refusal = .{};
@@ -175,6 +284,11 @@ pub fn whole(test_name: Named) bool {
 }
 
 fn covered(record: Record, test_name: Named) bool {
+    if (!record.ran) return false;
+    switch (record.kind) {
+        .tests, .headless => {},
+        .check, .fmt, .step => return false,
+    }
     if (record.names.len > 0) {
         if (whole(test_name)) return false;
         for (record.names) |name| if (matches(name, test_name.@"test")) return true;
@@ -255,4 +369,87 @@ pub fn write_notice(w: *std.Io.Writer, report: Report) std.Io.Writer.Error!void 
         if (item.detail.len > 0) try w.print(": {s}", .{item.detail});
         try w.writeByte(')');
     }
+}
+
+test "red green: recorded_checks keeps latest executions and excludes non-test steps from history" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const records_fail = [_]Record{
+        .{
+            .kind = .check,
+            .cmd = "zig build check",
+            .ok = true,
+            .exit = 0,
+            .state = "s1",
+            .from_steps = true,
+        },
+        .{
+            .kind = .fmt,
+            .cmd = "zig fmt --check a.zig",
+            .ok = false,
+            .exit = 1,
+            .state = "s1",
+            .from_steps = true,
+        },
+        .{
+            .kind = .tests,
+            .cmd = "zig build test -Dfilter=one",
+            .ok = false,
+            .exit = -1,
+            .state = "s1",
+            .ran = false,
+            .from_steps = true,
+        },
+    };
+    const r1 = try recorded_checks(arena, &records_fail);
+    try testing.expect(r1.has_steps);
+    try testing.expectEqual(@as(usize, 2), r1.ran.len);
+    try testing.expectEqual(@as(usize, 1), r1.not_run.len);
+    try testing.expect(r1.matches_ran("zig build check", 0));
+    try testing.expect(r1.matches_ran("zig fmt --check a.zig", 1));
+    try testing.expect(!r1.matches_ran("zig fmt --check a.zig", 0));
+    try testing.expect(!r1.matches_ran("zig build test -Dfilter=one", 0));
+    try testing.expect(r1.find_not_run("zig build test -Dfilter=one") != null);
+
+    // Non-test / not_run records do not count as red or green test history.
+    const hist = try history(arena, &records_fail, .{ .@"test" = "pk.one", .package = "pk" }, "s1");
+    try testing.expect(hist == .missing);
+
+    // After fix and re-run, newer fmt and tests supersede earlier failed/not_run entries.
+    const records_pass = records_fail ++ [_]Record{
+        .{
+            .kind = .check,
+            .cmd = "zig build check",
+            .ok = true,
+            .exit = 0,
+            .state = "s2",
+            .from_steps = true,
+        },
+        .{
+            .kind = .fmt,
+            .cmd = "zig fmt --check a.zig b.zig",
+            .ok = true,
+            .exit = 0,
+            .state = "s2",
+            .from_steps = true,
+        },
+        .{
+            .kind = .tests,
+            .cmd = "zig build test -Dfilter=one",
+            .ok = true,
+            .exit = 0,
+            .state = "s2",
+            .passed = 1,
+            .from_steps = true,
+        },
+    };
+    const r2 = try recorded_checks(arena, &records_pass);
+    try testing.expectEqual(@as(usize, 3), r2.ran.len);
+    try testing.expectEqual(@as(usize, 0), r2.not_run.len);
+    try testing.expect(r2.matches_ran("zig build check", 0));
+    try testing.expect(r2.matches_ran("zig fmt --check a.zig b.zig", 0));
+    try testing.expect(r2.matches_ran("zig build test -Dfilter=one", 0));
 }

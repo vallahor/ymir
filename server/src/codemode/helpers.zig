@@ -23,6 +23,8 @@ const test_context = @import("test_context.zig");
 const lua_parsers = @import("lua_parsers.zig");
 const regex_call = @import("../regex/call.zig");
 const net_helper = @import("net_helper.zig");
+const steps_lane = @import("steps_lane.zig");
+const red_green_mod = @import("../workers/red_green.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -207,7 +209,7 @@ pub const PICK_USAGE = "pick(r, {\"path\",\"line\"}, max?): r is a structured re
     "item tables or one record";
 
 const DECISION_FIELDS = [_][]const u8{ "what", "why", "evidence", "result", "step", "plan" };
-const WORKER_FIELDS = [_][]const u8{ "id", "cancel", "model", "effort", "brief" };
+const WORKER_FIELDS = [_][]const u8{ "id", "cancel", "model", "effort", "brief", "name" };
 const WAIT_WORKERS_USAGE = "wait_workers{ids={\"w1\"}, seconds=30}: fields ids, seconds";
 
 pub const SPECS = std.EnumArray(Helper, Spec).init(.{
@@ -420,7 +422,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .start = .{
         .fields = &(@import("start_fields.zig").FIELDS ++ [_][]const u8{"policy"}),
         .usage = "start" ++
-            "{task, step?, of?, scout or scout_skip, name (required without step), model?, " ++
+            "{task, step?, of?, scout or scout_skip, name?, model?, " ++
             "effort?, worktree?, policy?, lessons?} or start{net, tokens?} or " ++
             "start{net_strategy, tokens?} (a net run)",
         .returns = "{run, text}",
@@ -515,7 +517,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .worker = .{
         .fields = &WORKER_FIELDS,
-        .usage = "worker{id, cancel?|model?|brief?, effort?}",
+        .usage = "worker{id, cancel?|model?|brief?|name?, effort?}",
         .returns = "{text}",
     },
     .done = .{
@@ -611,6 +613,8 @@ pub const Coordination = struct {
     ) Allocator.Error!void = null,
     /// The caller's current absolute claim patterns; null result means the read failed.
     claims: ?*const fn (*anyopaque, Allocator) Allocator.Error!?[]const []const u8 = null,
+    /// The worker run's merge base (wt_base); empty when unknown.
+    base: ?*const fn (*anyopaque, Allocator) Allocator.Error![]const u8 = null,
 };
 
 // ---- the native helpers
@@ -1491,7 +1495,7 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         false,
         .{
             .fields = &WORKER_FIELDS,
-            .field_text = "id, cancel, model, effort, brief",
+            .field_text = "id, cancel, model, effort, brief, name",
             .required = &.{.{ .field = "id" }},
             .custom_fields = true,
         },
@@ -3677,6 +3681,7 @@ fn run_runner(
                         .tests => .tests,
                         .headless => .headless,
                     },
+                    .cmd = command,
                     .items = items_given,
                     .names = names,
                     .ok = ran.ok,
@@ -4845,12 +4850,574 @@ fn step_runner_of(ev: *Eval, runners: Value, command: []const u8) LuaFailure!?St
     return null;
 }
 
+const StepsField = enum { seconds, check, fmt, tests, filters, names, packages, base };
+
+/// Saves step output to the session log directory when bash did not spill it.
+fn save_step_log(c: Call, prefix: []const u8, output: []const u8) Allocator.Error![]const u8 {
+    const io = c.context.checks.io orelse return "";
+    if (c.context.log_dir.len == 0) return "";
+    var spill: @import("../harness/spill.zig").Spill = .{
+        .io = io,
+        .dir = c.context.log_dir,
+    };
+    return (try spill.write(c.ev.arena, prefix, output)) orelse "";
+}
+
+fn string_list_table(ev: *Eval, items: []const []const u8) LuaFailure!Value {
+    const list = try new_list(ev);
+    for (items, 1..) |item, idx| {
+        try set_at(ev, list, @intCast(idx), try value.str_copy(&ev.o, ev.arena, item));
+    }
+    return value.table_value(list);
+}
+
+fn record_step(c: Call, record: red_green_mod.Record) Allocator.Error!void {
+    const coordination = c.context.coordination orelse return;
+    const save = coordination.test_record orelse return;
+    try save(coordination.context, c.ev.arena, record);
+}
+
+fn row_exit_code(ev: *Eval, row: TableId) i64 {
+    const v = get(ev, row, "exit");
+    return if (v.kind == .int) v.u.i else -1;
+}
+
+fn put_runner_step_fields(
+    ev: *Eval,
+    row: TableId,
+    kind: checks_config.Kind,
+    t: TableId,
+) LuaFailure!void {
+    try put_text(ev, row, "runner", @tagName(kind));
+    const FIELDS = [_][2][]const u8{
+        .{ "ok", "ok" },
+        .{ "exit", "exit_code" },
+        .{ "ms", "ms" },
+        .{ "timed_out", "timed_out" },
+        .{ "failures", "failures" },
+        .{ "leaks", "leaks" },
+        .{ "results", "results" },
+        .{ "spill", "log" },
+        .{ "log", "log" },
+    };
+    for (FIELDS) |pair| try put(ev, row, pair[0], get(ev, t, pair[1]));
+    const counts = try new_table(ev);
+    try put(ev, counts, "passed", either(get(ev, t, "passed"), value.int_value(0)));
+    try put(ev, counts, "failed", either(get(ev, t, "failed"), value.int_value(0)));
+    try put(ev, counts, "ran", either(get(ev, t, "ran"), value.int_value(0)));
+    try put(ev, counts, "cached", either(get(ev, t, "cached"), value.int_value(0)));
+    const leaks_v = get(ev, t, "leaks");
+    const leaks_n: i64 = if (is_table(ev, leaks_v)) value.raw_len(&ev.o, leaks_v.u.t) else 0;
+    try put(ev, counts, "leaks", value.int_value(leaks_n));
+    try put(ev, row, "counts", value.table_value(counts));
+
+    var flines: std.ArrayList([]const u8) = .empty;
+    const failures_v = get(ev, t, "failures");
+    if (is_table(ev, failures_v)) {
+        const n = value.raw_len(&ev.o, failures_v.u.t);
+        var idx: i64 = 1;
+        while (idx <= n and flines.items.len < steps_lane.FAILURE_LINES_MAX) : (idx += 1) {
+            const item = at(ev, failures_v.u.t, idx);
+            if (!is_table(ev, item)) continue;
+            const name_s = try text_of(ev, get(ev, item.u.t, "name"));
+            const msg_s = try text_of(ev, get(ev, item.u.t, "message"));
+            const path_s = try text_of(ev, get(ev, item.u.t, "path"));
+            const line_v = get(ev, item.u.t, "line");
+            const line_n: i64 = if (line_v.kind == .int) line_v.u.i else 0;
+            const summary_line = if (path_s.len > 0 and line_n > 0 and msg_s.len > 0)
+                try ev.arena.print("{s}:{d}: {s}: {s}", .{ path_s, line_n, name_s, msg_s })
+            else if (msg_s.len > 0)
+                try ev.arena.print("{s}: {s}", .{ name_s, msg_s })
+            else
+                name_s;
+            if (summary_line.len > 0) try flines.append(ev.arena, summary_line);
+        }
+    }
+    if (!value.truthy(get(ev, t, "ok")) and flines.items.len == 0) {
+        const report_text = try text_of(ev, get(ev, t, "text"));
+        const extra = try steps_lane.failure_lines_of_text(ev.arena, report_text);
+        try flines.appendSlice(ev.arena, extra);
+    }
+    try put(ev, row, "failure_lines", try string_list_table(ev, flines.items));
+    try put_text(
+        ev,
+        row,
+        "tail",
+        try last_lines(ev.arena, try text_of(ev, get(ev, t, "text")), STEP_TAIL_LINES),
+    );
+    try put(ev, row, "text", get(ev, t, "text"));
+    try put(ev, row, "error", get(ev, t, "error"));
+}
+
+const BashStepResult = struct {
+    ok: bool,
+    exit: i64,
+    output: []const u8,
+    log: []const u8,
+};
+
+fn run_bash_step(
+    c: Call,
+    row: TableId,
+    name: []const u8,
+    command: []const u8,
+    seconds: Value,
+    purpose: catalog_module.BashPurpose,
+) LuaFailure!BashStepResult {
+    const ev = c.ev;
+    const bash_args = try new_table(ev);
+    try put_text(ev, bash_args, "command", command);
+    try put(ev, bash_args, "timeout", seconds);
+    const r = if (purpose == .test_runner)
+        try c.call_tool_with("bash", value.table_value(bash_args), .test_runner)
+    else
+        try c.call_tool("bash", value.table_value(bash_args), true);
+    const exit = try get_field(ev, r, "exit");
+    if (!value.truthy(try get_field(ev, r, "ok")) and exit.kind == .nil) {
+        // bash did not run it (a refusal, a busy shell): its text says why.
+        const why = try text_of(ev, try get_field(ev, r, "text"));
+        try put(ev, row, "ok", value.FALSE);
+        try put(ev, row, "exit", value.int_value(-1));
+        try put(ev, row, "timed_out", value.FALSE);
+        try put_text(ev, row, "error", why);
+        try put_text(ev, row, "tail", why);
+        const log_path = try save_step_log(c, name, why);
+        if (log_path.len > 0) try put_text(ev, row, "log", log_path);
+        const flines = try steps_lane.failure_lines_of_text(ev.arena, why);
+        try put(ev, row, "failure_lines", try string_list_table(ev, flines));
+        return .{ .ok = false, .exit = -1, .output = why, .log = log_path };
+    }
+    const killed = try text_of(ev, try get_field(ev, r, "killed"));
+    const timed_out = std.mem.eql(u8, killed, "timeout");
+    const ok = value.truthy(try get_field(ev, r, "ok"));
+    try put(ev, row, "ok", bool_value(ok));
+    const stopped = killed.len > 0;
+    const exit_v = if (stopped) value.int_value(-1) else either(exit, value.int_value(-1));
+    const exit_i: i64 = if (exit_v.kind == .int) exit_v.u.i else -1;
+    try put(ev, row, "exit", exit_v);
+    try put(ev, row, "ms", try get_field(ev, r, "ms"));
+    try put(ev, row, "timed_out", bool_value(timed_out));
+    const spill_v = try get_field(ev, r, "spill");
+    try put(ev, row, "spill", spill_v);
+    try put(ev, row, "lines", try get_field(ev, r, "lines"));
+    // The public run supplies an empty tail even when no tail was sampled.
+    const metadata = try get_field(ev, r, "metadata");
+    const tail = if (metadata.kind == .table) get(ev, metadata.u.t, "tail") else NIL;
+    const output_v = either(tail, try get_field(ev, r, "text"));
+    const output = try text_of(ev, output_v);
+    const full_text = try text_of(ev, try get_field(ev, r, "text"));
+    const log_source = if (full_text.len > 0) full_text else output;
+    const log_path = if (spill_v.kind == .string and value.as_str(&ev.o, spill_v).len > 0)
+        value.as_str(&ev.o, spill_v)
+    else
+        try save_step_log(c, name, log_source);
+    if (log_path.len > 0) try put_text(ev, row, "log", log_path);
+    try put_text(
+        ev,
+        row,
+        "tail",
+        try last_lines(ev.arena, output, STEP_TAIL_LINES),
+    );
+    if (timed_out and seconds.kind == .nil) try put_text(
+        ev,
+        row,
+        "note",
+        "timed out at the bash default limit: give the step seconds=N",
+    );
+    const flines = if (!ok) try steps_lane.failure_lines_of_text(ev.arena, log_source) else &.{};
+    try put(ev, row, "failure_lines", try string_list_table(ev, flines));
+    return .{ .ok = ok, .exit = exit_i, .output = log_source, .log = log_path };
+}
+
+const LaneStepKind = enum { check, fmt, tests };
+
+const LaneStep = struct {
+    kind: LaneStepKind,
+    name: []const u8,
+    cmd: []const u8,
+    clean_skip: bool = false,
+    tool_check: bool = false,
+    use_runner: bool = false,
+    files: u32 = 0,
+};
+
+fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
+    const ev = c.ev;
+    const arena = ev.arena;
+    c.context.checks = try c.context.checks.reread(arena);
+    const io = c.context.checks.io;
+    const root = c.context.root;
+    const default_seconds = get(ev, list_t, "seconds");
+
+    const check_v = get(ev, list_t, "check");
+    const want_check = check_v.kind == .nil or value.truthy(check_v);
+    const check_override: ?[]const u8 = if (check_v.kind == .string)
+        value.as_str(&ev.o, check_v)
+    else
+        null;
+
+    const fmt_v = get(ev, list_t, "fmt");
+    const want_fmt = fmt_v.kind == .nil or value.truthy(fmt_v);
+    const fmt_override: ?[]const u8 = if (fmt_v.kind == .string)
+        value.as_str(&ev.o, fmt_v)
+    else
+        null;
+
+    const tests_v = get(ev, list_t, "tests");
+    const want_tests = tests_v.kind == .nil or value.truthy(tests_v);
+
+    var filters: std.ArrayList([]const u8) = .empty;
+    try strings_into(ev, &filters, get(ev, list_t, "filters"));
+    try strings_into(ev, &filters, get(ev, list_t, "names"));
+    if (tests_v.kind == .string or is_table(ev, tests_v)) {
+        try strings_into(ev, &filters, tests_v);
+    }
+    var packages: std.ArrayList([]const u8) = .empty;
+    try strings_into(ev, &packages, get(ev, list_t, "packages"));
+
+    const base_v = get(ev, list_t, "base");
+    const base_override: []const u8 = if (base_v.kind == .string)
+        value.as_str(&ev.o, base_v)
+    else
+        "";
+    const worker_base: []const u8 = if (c.context.coordination) |coord|
+        if (coord.base) |read_base| try read_base(coord.context, arena) else ""
+    else
+        "";
+
+    var plan: std.ArrayList(LaneStep) = .empty;
+    if (want_check) {
+        const has_check_tool = get(ev, c.context.tools, "check").kind != .nil;
+        const resolved = try steps_lane.resolve_check(
+            arena,
+            io,
+            root,
+            c.context.checks,
+            check_override,
+            has_check_tool,
+        );
+        switch (resolved) {
+            .command => |cmd| try plan.append(arena, .{
+                .kind = .check,
+                .name = "check",
+                .cmd = cmd,
+            }),
+            .tool_check => try plan.append(arena, .{
+                .kind = .check,
+                .name = "check",
+                .cmd = "check",
+                .tool_check = true,
+            }),
+            .missing => |why| return c.fail(why),
+        }
+    }
+    if (want_fmt) {
+        const resolved = try steps_lane.resolve_fmt(
+            arena,
+            io,
+            root,
+            c.context.checks,
+            fmt_override,
+            base_override,
+            worker_base,
+        );
+        switch (resolved) {
+            .command => |info| try plan.append(arena, .{
+                .kind = .fmt,
+                .name = "fmt",
+                .cmd = info.cmd,
+                .files = info.files,
+            }),
+            .clean => |info| try plan.append(arena, .{
+                .kind = .fmt,
+                .name = "fmt",
+                .cmd = info.cmd,
+                .clean_skip = true,
+                .files = info.files,
+            }),
+            .err => |why| return c.fail(why),
+        }
+    }
+    if (want_tests) {
+        const resolved = try steps_lane.resolve_tests(
+            arena,
+            io,
+            root,
+            c.context.checks,
+            packages.items,
+            filters.items,
+        );
+        switch (resolved) {
+            .runner => |info| try plan.append(arena, .{
+                .kind = .tests,
+                .name = "tests",
+                .cmd = info.cmd,
+                .use_runner = true,
+            }),
+            .zig_command => |cmd| try plan.append(arena, .{
+                .kind = .tests,
+                .name = "tests",
+                .cmd = cmd,
+            }),
+            .missing => |why| return c.fail(why),
+        }
+    }
+    if (plan.items.len == 0) {
+        return c.fail("steps: nothing to run (check, fmt and tests are all false)");
+    }
+
+    const results = try new_list(ev);
+    const not_run = try new_list(ev);
+    var failed: ?[]const u8 = null;
+    var ran: i64 = 0;
+    var skipped: i64 = 0;
+    const has_test_run = get(ev, c.context.tools, "test_run").kind != .nil;
+
+    for (plan.items) |step| {
+        if (failed != null) {
+            skipped += 1;
+            try set_at(ev, not_run, skipped, try value.str_copy(&ev.o, arena, step.name));
+            try record_step(c, .{
+                .kind = switch (step.kind) {
+                    .check => .check,
+                    .fmt => .fmt,
+                    .tests => .tests,
+                },
+                .cmd = step.cmd,
+                .items = if (step.kind == .tests) packages.items else &.{},
+                .names = if (step.kind == .tests) filters.items else &.{},
+                .ok = false,
+                .exit = -1,
+                .ran = false,
+                .from_steps = true,
+            });
+            continue;
+        }
+
+        const row = try new_table(ev);
+        try put_text(ev, row, "name", step.name);
+        try put_text(ev, row, "command", step.cmd);
+        try put_text(ev, row, "cmd", step.cmd);
+
+        switch (step.kind) {
+            .check => {
+                if (step.tool_check) {
+                    const check_args = try paths_table(ev, value.table_value(try new_list(ev)));
+                    const r = try c.call_tool("check", check_args, true);
+                    const answered = value.truthy(try get_field(ev, r, "ok"));
+                    const report_text = try text_of(ev, try get_field(ev, r, "text"));
+                    const said = try get_field(ev, r, "outcome");
+                    const outcome = if (said.kind == .string)
+                        check_outcome.tag_from_wire(value.as_str(&ev.o, said))
+                    else
+                        null;
+                    const uncovered = std.mem.startsWith(u8, report_text, "no check for: ") and
+                        outcome != .diagnostics and
+                        std.mem.find(u8, report_text, "; not a clean result)") == null;
+                    const ok = answered and (outcome == .clean or uncovered);
+                    const exit_i: i64 = if (ok) 0 else 1;
+                    try put(ev, row, "ok", bool_value(ok));
+                    try put(ev, row, "exit", value.int_value(exit_i));
+                    try put(ev, row, "timed_out", value.FALSE);
+                    const tail_s = try last_lines(arena, report_text, STEP_TAIL_LINES);
+                    try put_text(ev, row, "tail", tail_s);
+                    const log_path = try save_step_log(c, "check", report_text);
+                    if (log_path.len > 0) try put_text(ev, row, "log", log_path);
+                    const flines = if (!ok)
+                        try steps_lane.failure_lines_of_text(arena, report_text)
+                    else
+                        &.{};
+                    try put(ev, row, "failure_lines", try string_list_table(ev, flines));
+                    const counts = try new_table(ev);
+                    try put(ev, counts, "errors", value.int_value(@intCast(flines.len)));
+                    try put(ev, row, "counts", value.table_value(counts));
+                    try record_step(c, .{
+                        .kind = .check,
+                        .cmd = step.cmd,
+                        .ok = ok,
+                        .exit = exit_i,
+                        .from_steps = true,
+                    });
+                } else {
+                    const res = try run_bash_step(
+                        c,
+                        row,
+                        "check",
+                        step.cmd,
+                        default_seconds,
+                        .tool,
+                    );
+                    const flines = if (!res.ok)
+                        try steps_lane.failure_lines_of_text(arena, res.output)
+                    else
+                        &.{};
+                    const counts = try new_table(ev);
+                    try put(ev, counts, "errors", value.int_value(@intCast(flines.len)));
+                    try put(ev, row, "counts", value.table_value(counts));
+                    try record_step(c, .{
+                        .kind = .check,
+                        .cmd = step.cmd,
+                        .ok = res.ok,
+                        .exit = res.exit,
+                        .from_steps = true,
+                    });
+                }
+            },
+            .fmt => {
+                if (step.clean_skip) {
+                    try put(ev, row, "ok", value.TRUE);
+                    try put(ev, row, "exit", value.int_value(0));
+                    try put(ev, row, "timed_out", value.FALSE);
+                    try put_text(ev, row, "tail", "");
+                    try put(ev, row, "failure_lines", try string_list_table(ev, &.{}));
+                    const counts = try new_table(ev);
+                    try put(ev, counts, "files", value.int_value(0));
+                    try put(ev, counts, "unformatted", value.int_value(0));
+                    try put(ev, row, "counts", value.table_value(counts));
+                    try record_step(c, .{
+                        .kind = .fmt,
+                        .cmd = step.cmd,
+                        .ok = true,
+                        .exit = 0,
+                        .from_steps = true,
+                    });
+                } else {
+                    const res = try run_bash_step(
+                        c,
+                        row,
+                        "fmt",
+                        step.cmd,
+                        default_seconds,
+                        .tool,
+                    );
+                    const flines = if (!res.ok)
+                        try steps_lane.failure_lines_of_text(arena, res.output)
+                    else
+                        &.{};
+                    const counts = try new_table(ev);
+                    try put(ev, counts, "files", value.int_value(@intCast(step.files)));
+                    try put(ev, counts, "unformatted", value.int_value(@intCast(flines.len)));
+                    try put(ev, row, "counts", value.table_value(counts));
+                    try record_step(c, .{
+                        .kind = .fmt,
+                        .cmd = step.cmd,
+                        .ok = res.ok,
+                        .exit = res.exit,
+                        .from_steps = true,
+                    });
+                }
+            },
+            .tests => {
+                if (step.use_runner) {
+                    const t = if (has_test_run) try test_run_route(
+                        c,
+                        .tests,
+                        packages.items,
+                        filters.items,
+                        default_seconds,
+                    ) else try run_runner(
+                        c,
+                        .tests,
+                        packages.items,
+                        filters.items,
+                        default_seconds,
+                    );
+                    try put_runner_step_fields(ev, row, .tests, t);
+                    try record_step(c, .{
+                        .kind = .step,
+                        .cmd = step.cmd,
+                        .ok = value.truthy(get(ev, row, "ok")),
+                        .exit = row_exit_code(ev, row),
+                        .from_steps = true,
+                    });
+                } else {
+                    const res = try run_bash_step(
+                        c,
+                        row,
+                        "tests",
+                        step.cmd,
+                        default_seconds,
+                        .test_runner,
+                    );
+                    const report = try test_report.parse(arena, .zig, res.output);
+                    const step_ok = res.ok and report.failed == 0 and report.leaks.len == 0;
+                    const failed_count: u32 = if (!step_ok and report.failed == 0)
+                        1
+                    else
+                        report.failed;
+                    const passed_count: u32 = if (step_ok and
+                        report.passed == 0 and
+                        report.ok_uncounted > 0)
+                        1
+                    else
+                        report.passed;
+                    try put(ev, row, "ok", bool_value(step_ok));
+                    const counts = try new_table(ev);
+                    const ran_count: i64 = @intCast(passed_count + failed_count);
+                    try put(ev, counts, "passed", value.int_value(@intCast(passed_count)));
+                    try put(ev, counts, "failed", value.int_value(@intCast(failed_count)));
+                    try put(ev, counts, "ran", value.int_value(ran_count));
+                    try put(ev, counts, "cached", value.int_value(@intCast(report.cached)));
+                    try put(ev, counts, "leaks", value.int_value(@intCast(report.leaks.len)));
+                    try put(ev, row, "counts", value.table_value(counts));
+                    const flines = if (!step_ok)
+                        try steps_lane.failure_lines_of_report(arena, report, res.output)
+                    else
+                        &.{};
+                    try put(ev, row, "failure_lines", try string_list_table(ev, flines));
+                    const failed_ids = try arena.alloc([]const u8, report.failures.len);
+                    for (report.failures, failed_ids) |item, *id| {
+                        id.* = try red_green_mod.failure_id(arena, item.pkg, item.name);
+                    }
+                    try record_step(c, .{
+                        .kind = .tests,
+                        .cmd = step.cmd,
+                        .names = filters.items,
+                        .ok = step_ok,
+                        .exit = res.exit,
+                        .passed = passed_count,
+                        .failed = failed_ids,
+                        .from_steps = true,
+                    });
+                }
+            },
+        }
+        ran += 1;
+        try set_at(ev, results, ran, value.table_value(row));
+        if (!value.truthy(get(ev, row, "ok"))) failed = step.name;
+    }
+
+    var not_run_names: std.ArrayList([]const u8) = .empty;
+    for (plan.items[@intCast(ran)..]) |step| try not_run_names.append(arena, step.name);
+    const text = try steps_text(
+        ev,
+        "steps",
+        failed == null,
+        failed,
+        results,
+        ran,
+        not_run_names.items,
+        plan.items.len,
+    );
+    const out = try new_table(ev);
+    try put(ev, out, "ok", bool_value(failed == null));
+    if (failed) |name| try put_text(ev, out, "failed", name);
+    try put(ev, out, "not_run", value.table_value(not_run));
+    try put(ev, out, "steps", value.table_value(results));
+    try put_text(ev, out, "text", text);
+    return lib.ret1(ev, text_result(ev, out));
+}
+
 /// steps{...}: runs each command in order until one fails; the others are not run.
+/// With lane-check fields (`filters`, `tests`, `check`, `fmt`, `packages`, `base`) and no
+/// positional commands, runs project check, changed-file fmt check, and filtered tests in order.
 fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const usage = comptime SPECS.get(.steps).usage ++ ": name and command per step";
     const list = lib.arg(args, 0);
-    if (!is_table(ev, list) or at(ev, list.u.t, 1).kind == .nil) return c.fail(usage);
+    if (!is_table(ev, list)) return c.fail(usage);
+    const has_positional = at(ev, list.u.t, 1).kind != .nil;
+    var has_lane_field = false;
     var key = NIL;
     // A table has fewer than 2^32 keys: the loop ends at its last one.
     while (value.table_next(&ev.o, list.u.t, key)) |next| {
@@ -4858,10 +5425,19 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         key = next.k;
         if (next.k.kind != .string) continue;
         const k = value.as_str(&ev.o, next.k);
-        if (!std.mem.eql(u8, k, "seconds")) return c.failf(
+        const field = std.meta.stringToEnum(StepsField, k) orelse return c.failf(
             "steps: unknown field {s}; {s}",
             .{ k, usage },
         );
+        if (has_positional) {
+            if (field != .seconds) return c.failf("steps: unknown field {s}; {s}", .{ k, usage });
+        } else if (field != .seconds) {
+            has_lane_field = true;
+        }
+    }
+    if (!has_positional) {
+        if (has_lane_field) return lua_steps_lane(c, list.u.t);
+        return c.fail(usage);
     }
     const default_seconds = get(ev, list.u.t, "seconds");
     var plan: std.ArrayList(Step) = .empty;
@@ -4890,80 +5466,42 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         if (failed != null) {
             skipped += 1;
             try set_at(ev, not_run, skipped, try value.str_copy(&ev.o, ev.arena, step.name));
+            try record_step(c, .{
+                .kind = .step,
+                .cmd = step.command,
+                .ok = false,
+                .exit = -1,
+                .ran = false,
+                .from_steps = true,
+            });
             continue;
         }
         const row = try new_table(ev);
         try put_text(ev, row, "name", step.name);
         try put_text(ev, row, "command", step.command);
+        try put_text(ev, row, "cmd", step.command);
         // A step whose command is the project's tests or headless runner runs as tests{} or
         // headless{}: its row has the parsed report.
         const runner = try step_runner_of(ev, runners, step.command);
         if (runner) |match| {
             const t = try test_run_route(c, match.kind, match.items, &.{}, step.seconds);
-            try put_text(ev, row, "runner", @tagName(match.kind));
-            const FIELDS = [_][2][]const u8{
-                .{ "ok", "ok" },
-                .{ "exit", "exit_code" },
-                .{ "ms", "ms" },
-                .{ "timed_out", "timed_out" },
-                .{ "failures", "failures" },
-                .{ "leaks", "leaks" },
-                .{ "results", "results" },
-                .{ "spill", "log" },
-            };
-            for (FIELDS) |pair| try put(ev, row, pair[0], get(ev, t, pair[1]));
-            try put_text(
-                ev,
-                row,
-                "tail",
-                try last_lines(ev.arena, try text_of(ev, get(ev, t, "text")), STEP_TAIL_LINES),
-            );
-            try put(ev, row, "text", get(ev, t, "text"));
-            try put(ev, row, "error", get(ev, t, "error"));
+            try put_runner_step_fields(ev, row, match.kind, t);
+            try record_step(c, .{
+                .kind = .step,
+                .cmd = step.command,
+                .ok = value.truthy(get(ev, row, "ok")),
+                .exit = row_exit_code(ev, row),
+                .from_steps = true,
+            });
         } else {
-            const bash_args = try new_table(ev);
-            try put_text(ev, bash_args, "command", step.command);
-            try put(ev, bash_args, "timeout", step.seconds);
-            const r = try c.call_tool("bash", value.table_value(bash_args), true);
-            const exit = try get_field(ev, r, "exit");
-            if (!value.truthy(try get_field(ev, r, "ok")) and exit.kind == .nil) {
-                // bash did not run it (a refusal, a busy shell): its text says why.
-                const why = try text_of(ev, try get_field(ev, r, "text"));
-                try put(ev, row, "ok", value.FALSE);
-                try put(ev, row, "exit", value.int_value(-1));
-                try put(ev, row, "timed_out", value.FALSE);
-                try put_text(ev, row, "error", why);
-                try put_text(ev, row, "tail", why);
-            } else {
-                const killed = try text_of(ev, try get_field(ev, r, "killed"));
-                const timed_out = std.mem.eql(u8, killed, "timeout");
-                try put(ev, row, "ok", try get_field(ev, r, "ok"));
-                const stopped = killed.len > 0;
-                try put(ev, row, "exit", if (stopped) value.int_value(-1) else either(
-                    exit,
-                    value.int_value(-1),
-                ));
-                try put(ev, row, "ms", try get_field(ev, r, "ms"));
-                try put(ev, row, "timed_out", bool_value(timed_out));
-                try put(ev, row, "spill", try get_field(ev, r, "spill"));
-                try put(ev, row, "lines", try get_field(ev, r, "lines"));
-                // The public run supplies an empty tail even when no tail was sampled.
-                const metadata = try get_field(ev, r, "metadata");
-                const tail = if (metadata.kind == .table) get(ev, metadata.u.t, "tail") else NIL;
-                const output = either(tail, try get_field(ev, r, "text"));
-                try put_text(
-                    ev,
-                    row,
-                    "tail",
-                    try last_lines(ev.arena, try text_of(ev, output), STEP_TAIL_LINES),
-                );
-                if (timed_out and step.seconds.kind == .nil) try put_text(
-                    ev,
-                    row,
-                    "note",
-                    "timed out at the bash default limit: give the step seconds=N",
-                );
-            }
+            const res = try run_bash_step(c, row, step.name, step.command, step.seconds, .tool);
+            try record_step(c, .{
+                .kind = .step,
+                .cmd = step.command,
+                .ok = res.ok,
+                .exit = res.exit,
+                .from_steps = true,
+            });
         }
         ran += 1;
         try set_at(ev, results, ran, value.table_value(row));

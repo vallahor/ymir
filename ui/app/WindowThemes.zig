@@ -360,8 +360,8 @@ fn adjust(theme: *Theme, percent: i32) void {
     const pct = std.math.clamp(percent, 50, 200);
     const surface = theme.rgba(.surface);
     for ([_]ymui.command.ColorToken{
-        .text,  .strong, .muted,    .faint_text,  .faint, .border, .border_focus,
-        .focus, .off,    .splitter, .pane_border,
+        .text,         .strong, .muted, .faint_text, .faint,    .border,
+        .border_focus, .focus,  .tool,  .off,        .splitter, .pane_border,
     }) |role| {
         const color = theme.colors.getPtr(role);
         if (color.a == 0) continue;
@@ -565,6 +565,7 @@ const LookFields = std.StaticStringMap(LookField).initEnum();
 const Tokens = std.StaticStringMap(ymui.command.ColorToken).initComptime(.{
     .{ "canvas", .background },
     .{ "accent", .accent },
+    .{ "tool", .tool },
     .{ "hover", .hover },
     .{ "text", .text },
     .{ "border", .border },

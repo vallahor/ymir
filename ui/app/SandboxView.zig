@@ -500,10 +500,11 @@ pub fn draw(
                 .session => "sandbox_1_0",
             };
             var picked = at;
-            if (try ymui.segmented(ctx, @src(), &opts, &picked, .{
-                .key = .{ .number = @as(u64, @backingInt(scope)) * 4 + 0 },
-                .tag = tag,
-            }) and picked != at and edit == null) {
+            if (try ymui.Segmented.new(&picked, &opts)
+                .key(.{ .number = @as(u64, @backingInt(scope)) * 4 + 0 })
+                .tag(tag)
+                .show(ctx, @src()) and picked != at and edit == null)
+            {
                 const val: Value = switch (picked) {
                     0 => .inherit,
                     1 => .{ .sandbox = .on },
@@ -543,10 +544,11 @@ pub fn draw(
                 .session => "sandbox_1_1",
             };
             var picked = at;
-            if (try ymui.segmented(ctx, @src(), opts, &picked, .{
-                .key = .{ .number = @as(u64, @backingInt(scope)) * 4 + 1 },
-                .tag = tag,
-            }) and picked != at and edit == null) {
+            if (try ymui.Segmented.new(&picked, opts)
+                .key(.{ .number = @as(u64, @backingInt(scope)) * 4 + 1 })
+                .tag(tag)
+                .show(ctx, @src()) and picked != at and edit == null)
+            {
                 const val: Value = switch (picked) {
                     0 => .inherit,
                     1 => .{ .net = .on },
@@ -584,10 +586,11 @@ pub fn draw(
                 .session => "sandbox_1_2",
             };
             var picked = at;
-            if (try ymui.segmented(ctx, @src(), &opts, &picked, .{
-                .key = .{ .number = @as(u64, @backingInt(scope)) * 4 + 2 },
-                .tag = tag,
-            }) and picked != at and edit == null) {
+            if (try ymui.Segmented.new(&picked, &opts)
+                .key(.{ .number = @as(u64, @backingInt(scope)) * 4 + 2 })
+                .tag(tag)
+                .show(ctx, @src()) and picked != at and edit == null)
+            {
                 const val: Value = switch (picked) {
                     0 => .inherit,
                     1 => .{ .bash = .ask },

@@ -4,12 +4,12 @@ const std = @import("std");
 const Input = @import("input.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
-const component = @import("component.zig");
+const Segmented = @import("kit/segmented.zig");
 const Slider = @import("slider.zig");
 const id_file = @import("id.zig");
 const command = @import("command.zig");
 const metrics = @import("metrics.zig");
-const popover = @import("popover.zig");
+const popover = @import("kit/popover.zig");
 const text_input = @import("text_input.zig");
 const Context = context.Context;
 const Error = context.Error;
@@ -203,7 +203,7 @@ pub fn color_picker(
         .begin(ctx, @src(), id, &state.open);
     var result: Result = .{ .opened = popup.opened, .closed = popup.closed != null };
     if (popup.card == null) return result;
-    defer popover.Popover.end(ctx);
+    defer popup.end(ctx);
     if (popup.opened or !std.meta.eql(state.last_color, value.*)) {
         sync_color(state, value.*);
         state.hsl = .from_rgb(value.*);
@@ -301,10 +301,10 @@ fn hex_input(
 
 fn mode_tabs(ctx: *Context, state: *State, options: *const ColorPickerOptions) Error!bool {
     var index: u32 = @backingInt(state.mode);
-    const changed = try component.segmented(ctx, @src(), &.{ "Palette", "RGB", "HSL" }, &index, .{
-        .tag = options.mode_tag,
-        .accessible_label = "Color mode",
-    });
+    const changed = try Segmented.new(&index, &.{ "Palette", "RGB", "HSL" })
+        .tag(options.mode_tag)
+        .accessible_label("Color mode")
+        .show(ctx, @src());
     state.mode = @fromBackingInt(@as(u8, @intCast(index)));
     return changed;
 }

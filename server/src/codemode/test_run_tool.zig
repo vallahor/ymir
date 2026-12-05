@@ -524,6 +524,7 @@ fn test_record(
             .tests => .tests,
             .headless => .headless,
         },
+        .cmd = args.command,
         .items = args.items,
         .names = args.names,
         .ok = ok,

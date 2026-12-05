@@ -22,6 +22,7 @@ const Scheduler = @import("scheduler.zig");
 const store = @import("../store/store.zig");
 const paths = @import("../platform/paths.zig");
 const start_scout = @import("start_scout.zig");
+const worker_name = @import("worker_name.zig");
 const git = @import("risk_review.zig").git;
 const query_module = @import("query.zig");
 const approval_module = @import("../policy/approval.zig");
@@ -118,8 +119,8 @@ const WORKER_SCHEMA =
     "{\"properties\":{\"action\":{\"enum\":[\"start\",\"status\"," ++
     "\"list\",\"wait\",\"steer\",\"cancel\",\"resume\",\"link\",\"monitor\"," ++
     "\"cleanup\",\"limit\",\"model\",\"activity\",\"brief\",\"find\"," ++
-    "\"delete\",\"orphans\"],\"type\":\"string\"},\"agent\":{\"description\":\"start: ag" ++
-    "ent kind (default worker)\"," ++
+    "\"delete\",\"orphans\",\"purge\"],\"type\":\"string\"},\"agent\":{\"description\":" ++
+    "\"start: agent kind (default worker)\"," ++
     "\"type\":\"string\"},\"display_description\":{\"description\":\"UI objective, ≤320 bytes\"," ++
     "\"type\":\"string\"},\"policy\":{\"description\":\"start only: the worker's own pol" ++
     "icy {\\\"rules\\\":[...]}; its deny and ask rules narrow your policy, allows are dr" ++
@@ -191,7 +192,7 @@ const WORKER_SCHEMA =
     "\"type\":\"boolean\"},\"leftovers\":{\"description\":\"find, delete, a main session" ++
     " only: the runs of ended sessions project-wide, minimal fields\"," ++
     "\"type\":\"boolean\"},\"dry\":{\"description\":\"delete: show what would go and wha" ++
-    "t is refused\"," ++
+    "t is refused; purge (main session: ended runs): count only, default true\"," ++
     "\"type\":\"boolean\"},\"discard\":{\"description\":\"delete: also unmerged commits " ++
     "and source changes; the answer gives the head commit to recover them\"," ++
     "\"type\":\"boolean\"},\"expect\":{\"description\":\"delete: the count that must go," ++
@@ -284,7 +285,7 @@ pub const TOOLS = [_]Tool{
     .{
         .name = "start",
         .listed = false,
-        .description = "Start a worker run. Without a step it needs a name.",
+        .description = "Start a worker run.",
         .schema_json = schema_of(Coordinator.StartArgs),
         .effect = .agents,
         .fields = &START_FIELDS,
@@ -1347,18 +1348,13 @@ fn start_with_options(
         );
         // The run row is the record of the first start: a repeat starts nothing.
         if (try db_module.run_get(coordinator.db, arena, request_run)) |first| {
-            return started_result(arena, first.id, first.agent, first.worktree, first.cwd, args);
+            // The row keeps no name source: a repeat gives no rename line.
+            return started_result(arena, &first, false, args);
         }
     }
     try coordinator.may_start(arena);
     if (blank_task(args.task))
         return coordinator.refuse(arena, "worker start: the task is empty", .{});
-    if (options == null and args.step == 0 and std.mem.trim(u8, args.name, " \t\r\n").len == 0)
-        return coordinator.refuse(
-            arena,
-            "start{{}} without a step needs a name: start{{task=..., name=\"...\"}}",
-            .{},
-        );
     if (options != null) if (args.scout) |given| {
         if (given != .array or given.array.items.len == 0 or given.array.items.len > 4)
             return .{ .text = "worker: scout must contain 1..4 selected slices", .failed = true };
@@ -1371,11 +1367,13 @@ fn start_with_options(
         args.task,
     );
     if (scout.failed) return coordinator.refuse(arena, "worker: {s}", .{scout.text});
-    var name = args.name;
+    // A name never refuses a start: an unusable one gives way to the step title or the task.
+    var name = try worker_name.standard(arena, args.name) orelse "";
     if (args.step != 0) {
         const message = try coordinator.check_start_step(arena, args.step, &name);
         if (message) |why| return coordinator.refuse(arena, "worker: not started: {s}", .{why});
     }
+    const named = try worker_name.resolve(arena, name, args.task);
     // The start's own policy: an object, or a string that holds one; any other value is none.
     const policy_text = if (args.policy) |value| switch (value) {
         .object => try std.json.Stringify.valueAlloc(arena, value, .{}),
@@ -1429,7 +1427,7 @@ fn start_with_options(
     const run: Run = .{
         .id = id,
         .parent = coordinator.caller.id,
-        .name = name,
+        .name = named.text,
         .cwd = coordinator.caller.cwd,
         .task = task,
         .lessons = args.lessons,
@@ -1468,7 +1466,7 @@ fn start_with_options(
             coordinator.clock.wall_ms(),
         );
     }
-    return started_result(arena, id, run.agent, run.worktree, run.cwd, args);
+    return started_result(arena, &run, named.source == .fallback, args);
 }
 
 /// The task of a worker started for step `n` of plan `plan_id`: its own task, the done contract,
@@ -1559,16 +1557,15 @@ fn reviewer_task(
 /// The result of a start of run `id`; a repeat of a request id gives it again from the row.
 fn started_result(
     arena: Allocator,
-    id: []const u8,
-    agent: run_module.Agent,
-    worktree: bool,
-    cwd: []const u8,
+    run: *const Run,
+    unnamed: bool,
     args: StartArgs,
 ) Allocator.Error!Result {
-    const tree = if (worktree)
+    const id = run.id;
+    const tree = if (run.worktree)
         try arena.print("in its own git worktree (branch ymir/{s}; status shows its path)", .{id})
     else
-        try arena.print("in {s}, with no worktree of its own", .{cwd});
+        try arena.print("in {s}, with no worktree of its own", .{run.cwd});
     const note = if (args.scout_skip) |reason|
         try arena.print(" Scout skipped: {s}.", .{try link.quote_alloc(arena, reason)})
     else if (args.scout == null)
@@ -1576,10 +1573,15 @@ fn started_result(
         " Scout derived from the files the task names."
     else
         "";
+    // A fallback name: one later call renames the worker.
+    const rename = if (unnamed)
+        try arena.print("\nIt needs a name: worker{{id=\"{s}\", name=\"...\"}} renames it.", .{id})
+    else
+        "";
     return .{
         .text = try arena.print(
-            "Started {s} ({t}) {s}. You get a message when it ends; keep working meanwhile.{s}",
-            .{ id, agent, tree, note },
+            "Started {s} ({t}) {s}. You get a message when it ends; keep working meanwhile.{s}{s}",
+            .{ id, run.agent, tree, note, rename },
         ),
         .details_json = try arena.print("{{\"run\":\"{s}\"}}", .{id}),
     };

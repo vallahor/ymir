@@ -21,7 +21,7 @@ text 3,3 18x1 role=ui color=muted "Hide Work · 1 tool"
 text 78,3 1x1 role=ui color=muted "▾" icon=chevron_down
 rectangle 1,4 78x1 color=selection radius=none
 text 1,4 1x1 role=ui color=muted "✎" icon=square_pen
-text 3,4 6x1 role=ui color=muted "Edited"
+text 3,4 6x1 role=ui color=tool "Edited"
 rectangle 10,4 6x1 color=raised radius=round
 text 10,4 1x1 role=ui color=muted "▯" icon=file
 text 11,4 5x1 role=ui color=text "a.zig"
@@ -58,7 +58,7 @@ rectangle 1,15 78x1 color=selection radius=none
 text 70,15 4x1 role=small color=faint_text "Wrap"
 text 75,15 4x1 role=small color=faint_text "Copy"
 text 1,16 1x1 role=ui color=danger "✎" icon=square_pen
-text 3,16 14x1 role=ui color=muted "Failed to edit"
+text 3,16 14x1 role=ui color=tool "Failed to edit"
 rectangle 18,16 6x1 color=raised radius=round
 text 18,16 1x1 role=ui color=muted "▯" icon=file
 text 19,16 5x1 role=ui color=text "b.zig"

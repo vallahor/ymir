@@ -310,7 +310,14 @@ pub fn helpers(coordination: *Coordination) helpers_module.Coordination {
         .call = owner_helper_call,
         .test_record = record_test,
         .claims = claims_of_caller,
+        .base = base_of_caller,
     };
+}
+
+fn base_of_caller(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    const checkout = try coordination.evidence_checkout(arena);
+    return checkout.base;
 }
 
 fn claims_of_caller(context: *anyopaque, arena: Allocator) Allocator.Error!?[]const []const u8 {
@@ -1462,8 +1469,8 @@ fn run_facts(
     };
 }
 
-/// start{task, step?, of?, scout or scout_skip, name?, ...}: starts a worker run; without a
-/// step it needs a name. details: {run, text}.
+/// start{task, step?, of?, scout or scout_skip, name?, ...}: starts a worker run; a missing or
+/// unusable name is inferred (workers/worker_name.zig). details: {run, text}.
 fn start(
     coordination: *Coordination,
     arena: Allocator,
@@ -1487,16 +1494,8 @@ fn start(
         .text = "start: task is required: start{task=\"...\", step=N, scout_skip=\"...\"}",
         .failed = true,
     };
-    // The task and the name are checked before the field types, as the reference does.
+    // The task is checked before the field types, as the reference does.
     if (!fields.object.contains("task")) return task_required;
-    const name: []const u8 = if (fields.object.get("name")) |field| switch (field) {
-        .string => |text| text,
-        else => "",
-    } else "";
-    if (!fields.object.contains("step") and std.mem.trim(u8, name, " \t\r\n").len == 0)
-        return .{ .text = "start: name is required without step=. Think of a short name (2-5 " ++
-            "words) that describes the task: " ++
-            "start{task=\"...\", name=\"fix login timeout\", scout_skip=\"...\"}", .failed = true };
     const lessons = start_lessons(fields.object.get("lessons")) catch |err|
         return lessons_refusal(arena, err);
     const args = std.json.parseFromValueLeaky(StartArgs, arena, fields, .{
@@ -3298,6 +3297,7 @@ fn native_worker(
         brief,
         activity,
         limit,
+        purge,
     };
     const NativeArgs = struct {
         action: []const u8,
@@ -3305,6 +3305,7 @@ fn native_worker(
         text: []const u8 = "",
         timeout: ?f64 = null,
         max: i64 = 0,
+        dry: bool = true,
     };
     const input = parse_args(std.json.Value, arena, args_json) catch |err|
         return bad_args(arena, .worker, err);
@@ -3377,7 +3378,31 @@ fn native_worker(
         },
         .activity => return coordination.worker_look(arena, .worker_activity, args_json),
         .limit => return coordination.worker_limit(arena, args.max),
+        .purge => return coordination.worker_purge(arena, args.dry),
     }
+}
+
+/// worker{action="purge", dry?}: the maintenance of ended runs; the host's scheduler counts
+/// (dry, the default) or removes them and answers with the counts.
+fn worker_purge(
+    coordination: *Coordination,
+    arena: Allocator,
+    dry: bool,
+) Allocator.Error!catalog_module.Result {
+    const reply = request(coordination, arena, .{ .kind = .purge, .dry = dry }) catch |err|
+        switch (err) {
+            error.NoReply => return .{
+                .text = "worker: the session host's worker scheduler did not answer",
+                .failed = true,
+            },
+            else => return failed(arena, "worker", err),
+        };
+    if (reply.housekeep) |result| return .{
+        .text = result.text,
+        .details_json = result.details_json,
+        .failed = !reply.ok,
+    };
+    return refused(arena, "worker: {s}", .{reply.@"error"});
 }
 
 /// The tree's own concurrency limit: at or below the user's Settings it holds at once; above
@@ -3527,6 +3552,7 @@ const WorkerArgs = struct {
     model: ?[]const u8 = null,
     effort: ?[]const u8 = null,
     brief: bool = false,
+    name: ?[]const u8 = null,
 };
 
 fn worker_facts(
@@ -3580,9 +3606,10 @@ fn worker_facts(
     };
 }
 
-/// worker{id, cancel?|model?|brief?}: the status of run `id` (an id, or the name of the
+/// worker{id, cancel?|model?|brief?|name?}: the status of run `id` (an id, or the name of the
 /// caller's child) by default; cancel=true cancels a run the caller started; brief=true
-/// gives its task. Model or effort changes take effect at the next request boundary.
+/// gives its task; name renames it. Model or effort changes take effect at the next request
+/// boundary.
 fn worker(
     coordination: *Coordination,
     arena: Allocator,
@@ -3597,7 +3624,7 @@ fn worker(
     const id = if (args.id == .string) args.id.string else "";
     if (id.len == 0) return .{
         .text = if (args.id == .null)
-            "worker: id is required; fields: id, cancel, model, effort, brief"
+            "worker: id is required; fields: id, cancel, model, effort, brief, name"
         else
             "worker: id is required: worker{id=" ++ "\"yw_...\", cancel=true}",
         .failed = true,
@@ -3622,6 +3649,14 @@ fn worker(
         if (args.cancel and !result.failed) coordination.ring_of(requests.SCHEDULER_BELL);
         return result;
     }
+    const worker_name = @import("../workers/worker_name.zig");
+    const new_name: ?[]const u8 = if (args.cancel or act_model) null else if (args.name) |given|
+        try worker_name.standard(arena, given) orelse return .{
+            .text = "worker name: give a short name with a letter or digit, at most 96 bytes",
+            .failed = true,
+        }
+    else
+        null;
     var model: []const u8 = "";
     if (act_model) {
         switch (coordination.coordinator.caller.role) {
@@ -3707,6 +3742,25 @@ fn worker(
                 id, model, thinking,
             });
         } else try arena.print("Done: {s} now runs on {s}.", .{ id, model });
+        return with_text(arena, .{ .text = text }, .{ .text = .{ .text = text } });
+    }
+    if (new_name) |name| {
+        const reply = request(coordination, arena, .{
+            .kind = .rename,
+            .id = found.id,
+            .name = name,
+        }) catch |err| switch (err) {
+            error.NoReply => return .{
+                .text = "worker: the session host's worker scheduler did not answer",
+                .failed = true,
+            },
+            else => return failed(arena, "worker name", err),
+        };
+        if (!reply.ok) return .{
+            .text = try arena.print("worker name: {s}", .{reply.@"error"}),
+            .failed = true,
+        };
+        const text = try arena.print("Done: {s} is now named {s}.", .{ found.id, name });
         return with_text(arena, .{ .text = text }, .{ .text = .{ .text = text } });
     }
     if (args.brief) {
@@ -3866,23 +3920,106 @@ fn done(
         );
     var summary = std.mem.trim(u8, args.summary, " \t\r\n");
     if (summary.len == 0) summary = std.mem.trim(u8, args.text, " \t\r\n");
+    const caller_id = coordination.coordinator.caller.id;
+    const raw_records = red_green.read(coordination.db, arena, caller_id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => &.{},
+    };
+    const recorded = try red_green.recorded_checks(arena, raw_records);
+    const ChecksKeyword = enum { from_run };
+    const ChecksMode = enum { none, from_run, steps_table, manual };
+    var checks_mode: ChecksMode = .none;
     var checks: std.ArrayList(ResultCheck) = .empty;
     var notes: std.ArrayList([]const u8) = .empty;
     var problem: ChecksDiagnostics = .{};
-    if (args.checks) |given| result_checks(
-        arena,
-        given,
-        &checks,
-        &notes,
-        &problem,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => |refusal| return refused(
+    if (args.checks) |given| {
+        const keyword: ?ChecksKeyword = if (given == .string)
+            std.meta.stringToEnum(ChecksKeyword, std.mem.trim(u8, given.string, " \t\r\n"))
+        else
+            null;
+        const steps_field = if (given == .object) given.object.get("steps") else null;
+        if (keyword == .from_run) {
+            checks_mode = .from_run;
+            if (recorded.ran.len == 0) return .{
+                .text = "report{}: checks=\"from_run\" has no recorded checks in this run; " ++
+                    "run steps{} or tests{} first.",
+                .failed = true,
+            };
+            for (recorded.ran) |item| {
+                try checks.append(arena, .{ .cmd = try clip(arena, item.cmd), .exit = item.exit });
+            }
+        } else if (steps_field) |steps_val| {
+            checks_mode = .steps_table;
+            result_checks(arena, steps_val, &checks, &notes, &problem) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => |refusal| return refused(
+                    arena,
+                    "{s} Form: {s}",
+                    .{ try problem.describe(arena, refusal), REPORT_FORM },
+                ),
+            };
+            if (status == .pass) {
+                if (given.object.get("not_run")) |nr| if (nr == .array and nr.array.items.len > 0) {
+                    const first = if (nr.array.items[0] == .string)
+                        nr.array.items[0].string
+                    else
+                        "step";
+                    return refused(
+                        arena,
+                        "report{{}}: step {s} did not run; " ++
+                            "fix the earlier failure and run steps{{}} again.",
+                        .{try link_module.quote_alloc(arena, first)},
+                    );
+                };
+            }
+        } else {
+            checks_mode = .manual;
+            result_checks(
+                arena,
+                given,
+                &checks,
+                &notes,
+                &problem,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => |refusal| return refused(
+                    arena,
+                    "{s} Form: {s}",
+                    .{ try problem.describe(arena, refusal), REPORT_FORM },
+                ),
+            };
+        }
+    }
+    if (checks_mode == .from_run and status == .pass and recorded.not_run.len > 0) {
+        return refused(
             arena,
-            "{s} Form: {s}",
-            .{ try problem.describe(arena, refusal), REPORT_FORM },
-        ),
-    };
+            "report{{}}: step {s} did not run; " ++
+                "fix the earlier failure and run steps{{}} again.",
+            .{try link_module.quote_alloc(arena, recorded.not_run[0].cmd)},
+        );
+    }
+    const verify_recorded = checks_mode == .steps_table or
+        (checks_mode == .manual and recorded.has_steps);
+    if (verify_recorded) {
+        for (checks.items) |check| {
+            if (recorded.matches_ran(check.cmd, check.exit)) continue;
+            if (recorded.find_ran(check.cmd)) |actual| {
+                return refused(
+                    arena,
+                    "report{{}}: check {s} exited {d} in this run, not {d}; " ++
+                        "pass checks=\"from_run\" or run it again.",
+                    .{ try link_module.quote_alloc(arena, check.cmd), actual.exit, check.exit },
+                );
+            }
+            return refused(
+                arena,
+                "report{{}}: check {s} did not run in this run " ++
+                    "(no hand-typed exit for a step that never ran); " ++
+                    "run steps{{}} or tests{{}} and pass checks=\"from_run\" or its result.",
+                .{try link_module.quote_alloc(arena, check.cmd)},
+            );
+        }
+    }
     if (notes.items.len > 0) summary = try arena.print(
         "{s}\nCheck notes: {s}",
         .{ summary, try std.mem.join(arena, "; ", notes.items) },
@@ -4939,7 +5076,7 @@ test "runner coordination: a refused start is a failed nested coord call" {
     };
     const stop: std.atomic.Value(bool) = .init(false);
     var capture: CoordCapture = .{};
-    const source = "start{task=\"Q7CHILDTASK: answer with done\", " ++
+    const source = "start{task=\"Q7CHILDTASK: answer with done\", model=\"bad\", " ++
         "scout_skip=\"probe: no source investigation needed\"}";
     const result = try codemode.run(gpa, memory.allocator(), catalog_under_test, source, .{
         .stop = &stop,
@@ -4947,9 +5084,7 @@ test "runner coordination: a refused start is a failed nested coord call" {
         .observer = capture.observer(),
         .files = .{ .context = &empty, .read = NoFiles.read, .display = NoFiles.display },
     });
-    const refusal = "start: name is required without step=. Think of a short name (2-5 words) " ++
-        "that describes the task: start{task=\"...\", name=\"fix login timeout\", " ++
-        "scout_skip=\"...\"}";
+    const refusal = "worker start: model: \"bad\" is not provider/id";
     try testing.expect(result.failed);
     try testing.expectEqualStrings("[tool error: coord]\n" ++ refusal ++
         "\nsummary: call 1 failed (line 1): coord; 0 ok; 0 not run\n\n" ++
@@ -5216,11 +5351,12 @@ test "runner coordination: reference plan_create takes a string step" {
     , "1");
 }
 
-test "runner coordination: reference start checks the name before the task type" {
+test "runner coordination: reference start with no name checks the task type" {
     try expect_coordination_refusal(.main,
         \\return select(2, pcall(start, {task = {}}))
-    , "start: name is required without step=. Think of a short name (2-5 words) that " ++
-        "describes the task: start{task=\"...\", name=\"fix login timeout\", scout_skip=\"...\"}");
+    , "start refused: bad arguments (UnexpectedToken); start{task, step?, of?, scout or " ++
+        "scout_skip, name?, model?, effort?, worktree?, policy?, lessons?} or start{net, " ++
+        "tokens?} or start{net_strategy, tokens?} (a net run)");
 }
 
 test "runner coordination: reference review checks the verdict before its type" {
@@ -7580,6 +7716,43 @@ test "worker model: validates provider/id format before worker lookup" {
     }
 }
 
+test "worker start: worker{id, name} takes a standard name before the worker lookup" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var clock: clock_module.FakeClock = .{ .wall = 61_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .root = root,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    });
+    defer coordination.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const cases = [_]struct { args: []const u8, message: []const u8 }{
+        .{
+            .args = "{\"id\":\"w0\",\"name\":\" ?! \"}",
+            .message = "worker name: give a short name with a letter or digit, at most 96 bytes",
+        },
+        .{
+            .args = "{\"id\":\"w0\",\"name\":\"NM3: fix parser\"}",
+            .message = "worker: no worker w0",
+        },
+    };
+    for (cases) |case| {
+        const result =
+            try Coordination.helper_call(&coordination, arena, .worker, case.args, &stop);
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings(case.message, result.text);
+    }
+}
+
 test "worker model: accepts openai-chatgpt models that start accepts" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -8129,7 +8302,7 @@ test "workers filters and bulk cleanup dry run keep rows, branches and files" {
         \\return tostring(ok) .. ' ' .. e
     , options);
     try testing.expectEqualStrings(
-        "false worker: unknown field action; fields: id, cancel, model, effort, brief",
+        "false worker: unknown field action; fields: id, cancel, model, effort, brief, name",
         helper.text,
     );
 
@@ -9661,6 +9834,177 @@ fn evidence_replay(tool: *ReportTool, arena: Allocator, stop: *const std.atomic.
     try testing.expect(std.mem.find(u8, fixed, "; passes at head (recorded run)") != null);
     try testing.expect(std.mem.endsWith(u8, summary, "red_green: 1 verified, 1 not" ++
         "_red_at_base, 1 could_not_run"));
+}
+
+test "runner coordination: done{} accepts recorded steps checks and refuses unrun checks" {
+    // skip: requires POSIX (not supported on Windows).
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "repo/.ymir");
+    try tmp.dir.createDirPath(io, "repo/src");
+    const tree = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/checks.json",
+        .data =
+        \\{"runners":[
+        \\  {"id":"check","run":["sh","check.sh"]},
+        \\  {"id":"fmt","run":["sh","fmt.sh","{args}"]},
+        \\  {"id":"tests","run":["sh","run_tests.sh","{names}"],"format":"tap"}
+        \\]}
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/check.sh",
+        .data = "echo check-ok\nexit 0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/fmt.sh",
+        .data =
+        \\for f in "$@"; do
+        \\  if grep -q "BADFMT" "$f" 2>/dev/null; then
+        \\    echo "$f"
+        \\    exit 1
+        \\  fi
+        \\done
+        \\exit 0
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/run_tests.sh",
+        .data = "echo \"ok 1 - $1\"\nexit 0\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/a.txt", .data = "base\n" });
+    _ = try evidence_git(arena, tree, &.{ "init", "-q", "-b", "main" });
+    try evidence_commit(arena, tree, "base");
+    _ = try evidence_git(arena, tree, &.{ "checkout", "-q", "-b", "ymir/w_p8" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/a.txt", .data = "BADFMT\n" });
+    try evidence_commit(arena, tree, "bad fmt");
+
+    const project_db = try arena.dupeSentinel(u8, try arena.print("{s}/../project.db", .{tree}), 0);
+    var clock: clock_module.SystemClock = .init(io);
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+    const draft: run_module.Run = draft: {
+        var run: run_module.Run = .{ .worktree = true };
+        errdefer run.deinit(gpa);
+        try run.set(gpa, "id", "w_p8");
+        try run.set(gpa, "parent", "sup:s_c");
+        try run.set(gpa, "task", "P8 test.");
+        try run.set(gpa, "wt_path", tree);
+        try run.set(gpa, "wt_branch", "ymir/w_p8");
+        try run.set(gpa, "wt_base", "main");
+        break :draft run;
+    };
+    const handle = try host.scheduler.start(draft);
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = ":memory:",
+        .caller = .{ .id = "w_p8", .session = "s_c", .cwd = tree, .role = .worker },
+        .reply_timeout_ms = 10_000,
+    });
+    defer coordination.deinit();
+    var shell: ReportHarness = undefined;
+    var catalog_under_test: ReportCatalog = undefined;
+    try test_report_catalog(&coordination, arena, &tmp, tree, &shell, &catalog_under_test);
+    defer shell.deinit();
+    defer catalog_under_test.deinit();
+    const checks_path = try arena.print("{s}/.ymir/checks.json", .{tree});
+    shell.checks = .{ .io = io, .files = &.{checks_path} };
+    const tool = &catalog_under_test.codemode;
+    tool.checks = shell.checks;
+    tool.outcome = .empty;
+    const stop: std.atomic.Value(bool) = .init(false);
+    const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        thread.join();
+    }
+
+    // 1. Before running any checks, from_run and forged result table are refused.
+    {
+        const r1 = try call_codemode(tool, arena, &stop,
+            \\done{status="pass", summary="none", checks="from_run"}
+        );
+        try testing.expect(r1.is_error);
+        const r2 = try call_codemode(tool, arena, &stop,
+            \\local s = {name="tests", cmd="sh run_tests.sh ok_test", exit=0}
+            \\done{status="pass", summary="forged", checks={ok=true, steps={s}}}
+        );
+        try testing.expect(r2.is_error);
+    }
+
+    // 2. Run steps{}: check passes, fmt fails, tests is not_run.
+    //    done{} refuses from_run pass, result-table pass, and hand-typed exits.
+    {
+        const out = try evidence_script(tool, arena, &stop,
+            \\local r = steps{filters={"ok_test"}, base="main"}
+            \\assert(r.ok == false and r.failed == "fmt")
+            \\assert(#r.steps == 2 and #r.not_run == 1 and r.not_run[1] == "tests")
+            \\local ok1, e1 = pcall(done, {status="pass", summary="s", checks="from_run"})
+            \\local ok2, e2 = pcall(done, {status="pass", summary="s", checks=r})
+            \\local unrun = {{cmd=r.steps[1].cmd, exit=0}, {cmd="sh run_tests.sh ok_test", exit=0}}
+            \\local ok3, e3 = pcall(done, {status="pass", summary="s", checks=unrun})
+            \\local fake = {{cmd=r.steps[1].cmd, exit=0}, {cmd=r.steps[2].cmd, exit=0}}
+            \\local ok4, e4 = pcall(done, {status="pass", summary="s", checks=fake})
+            \\assert(not ok1 and not ok2 and not ok3 and not ok4)
+            \\local iss = done{status="issues", summary="fmt failed", checks="from_run"}
+            \\assert(#iss.checks == 2 and iss.checks[1].exit == 0 and iss.checks[2].exit ~= 0)
+            \\text("refused_unrun_ok")
+        );
+        const prefix = "refused_unrun_ok\nreport filed: issues · ";
+        try testing.expect(std.mem.startsWith(u8, out, prefix));
+        try testing.expect(std.mem.find(u8, out, "2 checks, 1 failed") != null);
+    }
+
+    // 3. Fix fmt and run steps{} again: all 3 pass and are recorded.
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/a.txt", .data = "clean\n" });
+    {
+        const out = try evidence_script(tool, arena, &stop,
+            \\local r = steps{filters={"ok_test"}, base="main"}
+            \\assert(r.ok == true and #r.steps == 3 and #r.not_run == 0)
+            \\local extra = {{cmd=r.steps[1].cmd, exit=0}, {cmd="never-ran", exit=0}}
+            \\local bad_ok, _ = pcall(done, {status="pass", summary="s", checks=extra})
+            \\assert(not bad_ok)
+            \\local d1 = done{status="pass", summary="fixed via from_run", checks="from_run"}
+            \\assert(#d1.checks == 3)
+            \\local d2 = done{status="pass", summary="fixed via table", checks=r}
+            \\assert(#d2.checks == 3)
+            \\text(d1.line .. "|" .. d2.line)
+        );
+        try testing.expect(std.mem.find(u8, out, "3 checks ok") != null);
+    }
+
+    const Saved = struct { checks: []const ResultCheck };
+    const data = (try db_module.result_get(host.db, arena, host.scheduler.actor.get(handle))) orelse
+        return error.NoResult;
+    const loose: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const saved = try std.json.parseFromSliceLeaky(Saved, arena, data, loose);
+    try testing.expectEqual(3, saved.checks.len);
+    for (saved.checks) |c| try testing.expectEqual(@as(i64, 0), c.exit);
 }
 
 fn evidence_git(arena: Allocator, tree: []const u8, words: []const []const u8) ![]const u8 {

@@ -66,7 +66,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "changes a step (state=\"done\" is refused: close{}). plan{} -> {text}: shows it. " ++
         "plan=ID: another plan." },
     .{ "start", "start{task:string, step?:integer, of?:string, scout?|scout_skip?:string, plan?, " ++
-        "name?:string (2-5 words; required without step), model?, effort?, " ++
+        "name?:string (2-5 words), model?, effort?, " ++
         "worktree?:boolean, lessons?} -> {run:string, text}: starts a worker (tools.worker " ++
         "start); a refusal raises." },
     .{ "done", "done{status:\"pass\"|\"issues\"|\"blocked\", summary:string, checks?:({cmd, exit}|{n, " ++
@@ -710,7 +710,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "worker", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "id", "cancel", "model", "effort", "brief" },
+            .fields = &.{ "id", "cancel", "model", "effort", "brief", "name" },
             .required = &.{"id"},
         },
     } } },

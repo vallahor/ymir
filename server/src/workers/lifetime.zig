@@ -1,5 +1,6 @@
 //! The end of a worker run (docs/design/worker-lifetime.md): once its end notice reached its
-//! parent, its rows leave project.db, and the host trims its run folder to the final report.
+//! parent, its rows leave project.db and the host removes its session files from its run
+//! folder; a worker's own files there stay.
 //! A run whose cleanup still waits loses only its events, requests and search unit.
 
 const std = @import("std");
@@ -13,7 +14,6 @@ const run_module = @import("run.zig");
 const search = @import("../search/search.zig");
 
 const Db = db_module.Db;
-pub const RunFolder = @import("../settings/table.zig").WorkerRunFolder;
 
 /// A notice counts as settled this long after its delivery: the parent's transcript holds it.
 pub const GRACE_MS: i64 = 60 * std.time.ms_per_s;
@@ -23,13 +23,9 @@ pub const CHECK_MS: i64 = 60 * std.time.ms_per_s;
 pub const BATCH_MAX: u32 = 64;
 /// The batches one purge call runs at most per tier; past it `Outcome.truncated` says so.
 pub const BATCHES_MAX: u32 = 1024;
-/// The file a trimmed run folder keeps.
-pub const REPORT_FILE = "report.md";
 /// The open operations of the live nets that one purge reads at most. With more, no run goes
 /// and `Outcome.truncated` says so: a run that an operation names must not go unseen.
 pub const NET_OPS_MAX: u32 = 4096;
-/// The entries of one run folder that a trim deletes at most.
-pub const ENTRIES_MAX: u32 = 4096;
 
 pub const Error = db_module.Error;
 
@@ -63,7 +59,16 @@ pub const Options = struct {
     /// Count only; change nothing.
     dry: bool,
     now_ms: i64,
+    /// The project whose run folders go with the rows of a whole run; null: the folders stay.
+    folders: ?Folders = null,
 };
+
+/// The project root of the run folders `<root>/.ymir/local/runs/<id>`.
+pub const Folders = struct { io: Io, root: []const u8 };
+
+/// `folders`: run folders that went (or would go) because only server files were in them.
+/// `files` and `bytes`: the server files that went (or would go).
+pub const FolderCount = struct { folders: u32 = 0, files: u32 = 0, bytes: u64 = 0 };
 
 pub const Outcome = struct {
     whole: u32 = 0,
@@ -71,6 +76,8 @@ pub const Outcome = struct {
     counts: std.EnumArray(Table, Count) = .initFill(.{}),
     /// The runs that went whole (a real purge only), in `arena`.
     gone: []const Gone = &.{},
+    /// The server files and the emptied run folders of the whole runs (`SERVER_FILES`).
+    folders: FolderCount = .{},
     /// A tier stopped at `BATCHES_MAX`: more runs may wait.
     truncated: bool = false,
 };
@@ -217,7 +224,7 @@ fn select_sql(comptime scope: Scope, comptime tier: Tier) [:0]const u8 {
     };
 }
 
-/// The text a trimmed folder keeps: the last end notice, else the final answer.
+/// The report of a run that goes: the last end notice, else the final answer.
 const REPORT_SQL = "SELECT r.id, coalesce((SELECT m.text FROM mail m WHERE m.run = r.id AND " ++
     "m.kind = 'child_end' ORDER BY m.id DESC LIMIT 1), r.answer) FROM run r WHERE r.id IN " ++ IDS;
 
@@ -244,7 +251,14 @@ pub fn purge(db: Db, arena: Allocator, actor: *Actor, options: Options) Error!Ou
         const ids = try eligible(db, arena, actor, &nets, sql, cutoff, &outcome.truncated);
         var start: usize = 0;
         while (start < ids.len) : (start += BATCH_MAX) {
-            const batch = ids[start..@min(start + BATCH_MAX, ids.len)];
+            const listed = ids[start..@min(start + BATCH_MAX, ids.len)];
+            // The server files go before the rows: a crash between them leaves rows that the
+            // next purge takes again, never a session that no row names.
+            const batch = if (tier == .whole and options.folders != null)
+                try folders_cleared(options.folders.?, arena, listed, options.dry, &outcome.folders)
+            else
+                listed;
+            if (batch.len == 0) continue;
             const json = try ids_json(arena, batch);
             switch (tier) {
                 .whole => outcome.whole += @intCast(batch.len),
@@ -478,64 +492,184 @@ fn delete_one(db: Db, sql: [:0]const u8, json: []const u8) Error!void {
     _ = try statement.step();
 }
 
-/// Deletes every entry of the run folder of `id` under project `root`
-/// (`<root>/.ymir/local/runs/<id>`) except `REPORT_FILE`, then writes `report` there (empty:
-/// none). `all` keeps the whole folder; a missing folder is no error.
-///
-/// It acts in that one folder only. An `id` that is not a run id is `error.BadName`. A run
-/// folder that is a link, or a `REPORT_FILE` that is not a plain file, is `error.NotPlain`, and
-/// nothing changes. A link among the other entries is removed; its target is not touched.
-pub fn trim_folder(
+/// The files the server itself writes in a run folder. A purge removes only these; every
+/// other file (a worker's logs, reports, captures) stays, and so does its folder.
+const SERVER_FILES = [_][]const u8{
+    "session.db",
+    "session.db-wal",
+    "session.db-shm",
+    "session.db.writer-lock",
+    "settings.json",
+};
+
+/// `SERVER_FILES` as one lookup, for the names a folder scan reads.
+const SERVER_NAMES = std.StaticStringMap(void).initComptime(.{
+    .{"session.db"},
+    .{"session.db-wal"},
+    .{"session.db-shm"},
+    .{"session.db.writer-lock"},
+    .{"settings.json"},
+});
+
+comptime {
+    assert(SERVER_NAMES.keys().len == SERVER_FILES.len);
+    for (SERVER_FILES) |name| assert(SERVER_NAMES.has(name));
+}
+
+/// The ids of `listed` whose run folder holds no server file now (`dry`: would hold none).
+/// A run whose server files stay keeps its rows: the next purge tries again.
+fn folders_cleared(
+    folders: Folders,
+    arena: Allocator,
+    listed: []const []const u8,
+    dry: bool,
+    count: *FolderCount,
+) Allocator.Error![]const []const u8 {
+    var ids: std.ArrayList([]const u8) = try .initCapacity(arena, listed.len);
+    for (listed) |id| {
+        const cleared = clear_folder(folders.io, arena, folders.root, id, dry) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => |rest| {
+                    std.log.warn("workers: the run folder of {s} was not cleared: {t}", .{
+                        id,
+                        rest,
+                    });
+                    continue;
+                },
+            };
+        count.files += cleared.files;
+        count.bytes += cleared.bytes;
+        if (cleared.folder) count.folders += 1;
+        ids.appendAssumeCapacity(id);
+    }
+    return ids.items;
+}
+
+/// What a purge removed (or would remove) in one run folder.
+const Cleared = struct { files: u32 = 0, bytes: u64 = 0, folder: bool = false };
+
+/// Deletes the `SERVER_FILES` that are plain files in the run folder of `id` under project
+/// `root` (`<root>/.ymir/local/runs/<id>`), then the folder when nothing else is in it.
+/// `dry`: counts and deletes nothing. A missing folder, or a run folder that is a link, is no
+/// error and loses nothing: the open does not follow a link. An `id` that is not a run id is
+/// `error.BadName`.
+fn clear_folder(
     io: Io,
     arena: Allocator,
     root: []const u8,
     id: []const u8,
-    report: []const u8,
-    keep: RunFolder,
-) TrimError!void {
+    dry: bool,
+) ClearError!Cleared {
     if (!run_id_valid(id)) return error.BadName;
     const folder = try paths.run_file(arena, .native, root, .run, id);
-    switch (keep) {
-        .all => return,
-        .report => {},
-    }
-    // No follow: the open of a link fails (`SymLinkLoop`, or `NotDir` on some systems).
     const options: Io.Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
     var dir = Io.Dir.cwd().openDir(io, folder, options) catch |err| switch (err) {
-        error.FileNotFound => return,
-        error.SymLinkLoop, error.NotDir => return error.NotPlain,
+        error.FileNotFound, error.SymLinkLoop, error.NotDir => return .{},
         else => |rest| return rest,
     };
     defer dir.close(io);
-    // Before the first delete: a refusal changes nothing.
+    var cleared: Cleared = .{ .folder = try only_server_files(io, dir) };
     const no_follow: Io.Dir.StatFileOptions = .{ .follow_symlinks = false };
-    if (dir.statFile(io, REPORT_FILE, no_follow)) |stat| {
-        if (stat.kind != .file) return error.NotPlain;
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => |rest| return rest,
+    for (SERVER_FILES) |name| {
+        const stat = dir.statFile(io, name, no_follow) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => |rest| return rest,
+        };
+        if (stat.kind != .file) continue;
+        // A delete removes a name, never what a link names: a swap after the stat is safe.
+        if (!dry) dir.deleteFile(io, name) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => |rest| return rest,
+        };
+        cleared.files += 1;
+        cleared.bytes += stat.size;
     }
-    // Names first: a delete while the iterator reads the folder can skip entries.
-    var names: std.ArrayList([]const u8) = .empty;
-    var iterator = dir.iterate();
-    while (try iterator.next(io)) |entry| {
-        if (names.items.len >= ENTRIES_MAX) return error.TooManyEntries;
-        if (std.mem.eql(u8, entry.name, REPORT_FILE)) continue;
-        try names.append(arena, try arena.dupe(u8, entry.name));
-    }
-    // `deleteTree` removes a link itself and opens no folder through a link.
-    for (names.items) |name| try dir.deleteTree(io, name);
-    if (report.len == 0) return;
-    // A new file, never an open of the old name: a link put there after the check gets no text.
-    dir.deleteFile(io, REPORT_FILE) catch |err| switch (err) {
+    if (dry or !cleared.folder) return cleared;
+    // A file written since the scan keeps the folder.
+    Io.Dir.cwd().deleteDir(io, folder) catch |err| switch (err) {
+        error.DirNotEmpty => cleared.folder = false,
         error.FileNotFound => {},
         else => |rest| return rest,
     };
-    try dir.writeFile(io, .{
-        .sub_path = REPORT_FILE,
-        .data = report,
-        .flags = .{ .exclusive = true },
+    return cleared;
+}
+
+/// True when every entry of `dir` is a plain file named in `SERVER_FILES`. The scan stops
+/// at the first other entry, so it reads at most `SERVER_FILES.len + 1` entries.
+fn only_server_files(io: Io, dir: Io.Dir) Io.Dir.Iterator.Error!bool {
+    var iterator = dir.iterate();
+    while (try iterator.next(io)) |entry| {
+        if (entry.kind != .file or !SERVER_NAMES.has(entry.name)) return false;
+    }
+    return true;
+}
+
+const ClearError = error{BadName} || paths.Error || Io.Dir.OpenError ||
+    Io.Dir.Iterator.Error || Io.Dir.StatFileError || Io.Dir.DeleteFileError ||
+    Io.Dir.DeleteDirError;
+
+/// The answer of the maintenance.
+pub const Answer = struct { text: []const u8, details_json: []const u8 };
+
+/// The maintenance that a person runs (`worker{action="purge"}`): `Scope.legacy`, so the rows
+/// from before the told mark go too. `dry`: count only, change nothing. Texts go in `arena`.
+pub fn run_maintenance(
+    db: Db,
+    arena: Allocator,
+    actor: *Actor,
+    folders: ?Folders,
+    dry: bool,
+    now_ms: i64,
+) Error!Answer {
+    const outcome = try purge(db, arena, actor, .{
+        .scope = .legacy,
+        .dry = dry,
+        .now_ms = now_ms,
+        .folders = folders,
     });
+    const Detail = struct { table: Table, rows: u64, bytes: u64 };
+    var details: std.ArrayList(Detail) = .empty;
+    var rows: std.ArrayList(u8) = .empty;
+    for (std.enums.values(Table)) |table| {
+        const count = outcome.counts.get(table);
+        if (count.rows == 0) continue;
+        try details.append(arena, .{ .table = table, .rows = count.rows, .bytes = count.bytes });
+        if (rows.items.len != 0) try rows.appendSlice(arena, ", ");
+        try rows.appendSlice(arena, try arena.print("{t} {d}", .{ table, count.rows }));
+    }
+    const listed = if (rows.items.len == 0) "none" else rows.items;
+    const runs = if (outcome.whole == 1) "run" else "runs";
+    const kept = "only their cleanup data (run row, mail, run folder)";
+    const files = outcome.folders;
+    const head = if (dry)
+        try arena.print("dry run, nothing removed: {d} {s} would go, {d} would keep {s}.\n" ++
+            "rows: {s}.\nrun folders: {d} would go, {d} server files ({d} bytes) would go; " ++
+            "other files stay.\nworker{{action=\"purge\", dry=false}} removes them.", .{
+            outcome.whole, runs,        outcome.partial, kept, listed,
+            files.folders, files.files, files.bytes,
+        })
+    else
+        try arena.print("{d} {s} removed, {d} kept {s}.\nrows: {s}.\nrun folders: {d} removed, " ++
+            "{d} server files ({d} bytes) removed; other files stay.", .{
+            outcome.whole, runs,        outcome.partial, kept, listed,
+            files.folders, files.files, files.bytes,
+        });
+    const text = if (outcome.truncated)
+        try arena.print("{s}\nmore runs wait: run it again.", .{head})
+    else
+        head;
+    const details_json = try std.json.Stringify.valueAlloc(arena, .{
+        .dry = dry,
+        .whole = outcome.whole,
+        .partial = outcome.partial,
+        .truncated = outcome.truncated,
+        .tables = details.items,
+        .folders = outcome.folders.folders,
+        .files = outcome.folders.files,
+        .file_bytes = outcome.folders.bytes,
+    }, .{});
+    return .{ .text = text, .details_json = details_json };
 }
 
 /// A worker run id: `yw_` and letters, digits, `_` or `-`. No separator and no `..` can pass.
@@ -549,10 +683,6 @@ fn run_id_valid(id: []const u8) bool {
 }
 
 const RUN_ID_BYTES_MAX = 128;
-
-pub const TrimError = error{ TooManyEntries, NotPlain } || paths.Error || Io.Dir.OpenError ||
-    Io.Dir.StatFileError || Io.Dir.Iterator.Error || Io.Dir.DeleteTreeError ||
-    Io.Dir.DeleteFileError || Io.Dir.WriteFileError;
 
 // ---- tests -----------------------------------------------------------------------------
 
@@ -787,69 +917,8 @@ test "workers lifetime: a parent stays while a child can still report to it" {
     try testing.expectEqual(1, try rows_of(t.db, .run, "yw_p"));
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: a trimmed run folder keeps only its report" {
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try tmp.dir.createDirPath(io, RUNS ++ "yw_a/sub");
-    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_a/session.db", .data = "db" });
-    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_a/sub/log", .data = "log" });
-    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_a/" ++ REPORT_FILE, .data = "old" });
-    // A link among the entries goes; the folder it names stays whole.
-    try tmp.dir.createDirPath(io, "victim");
-    try tmp.dir.writeFile(io, .{ .sub_path = "victim/keep.txt", .data = "user data" });
-    try tmp.dir.symLink(io, "../../../../victim", RUNS ++ "yw_a/link", .{ .is_directory = true });
-    try tmp.dir.createDirPath(io, RUNS ++ "yw_k");
-    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_k/session.db", .data = "db" });
-    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
-    try trim_folder(io, arena, root, "yw_a", "the report", .report);
-    _ = try tmp.dir.statFile(io, "victim/keep.txt", .{});
-    var dir = try tmp.dir.openDir(io, RUNS ++ "yw_a", .{ .iterate = true });
-    defer dir.close(io);
-    var names: u32 = 0;
-    var iterator = dir.iterate();
-    while (try iterator.next(io)) |entry| {
-        try testing.expectEqualStrings(REPORT_FILE, entry.name);
-        names += 1;
-    }
-    try testing.expectEqual(1, names);
-    const report_path = RUNS ++ "yw_a/" ++ REPORT_FILE;
-    const kept = try tmp.dir.readFileAlloc(io, report_path, arena, .limited(64));
-    try testing.expectEqualStrings("the report", kept);
-    // `all` keeps the folder; a missing folder is no error.
-    try trim_folder(io, arena, root, "yw_k", "r", .all);
-    _ = try tmp.dir.statFile(io, RUNS ++ "yw_k/session.db", .{});
-    try trim_folder(io, arena, root, "yw_none", "r", .report);
-}
-
 /// The run folders under a test project root.
 const RUNS = ".ymir/local/runs/";
-
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: a trim acts only on the folder of a run id" {
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try tmp.dir.createDirPath(io, RUNS ++ "yw_k");
-    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_k/session.db", .data = "db" });
-    try tmp.dir.createDirPath(io, ".ymir/local/sessions/s_1");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/local/sessions/s_1/session.db", .data = "db" });
-    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
-    const bad = [_][]const u8{ "", ".", "..", "yw_", "yw_k/../yw_k", "../sessions/s_1", "s_1" };
-    for (bad) |id| {
-        try testing.expectError(error.BadName, trim_folder(io, arena, root, id, "r", .report));
-        try testing.expectError(error.BadName, trim_folder(io, arena, root, id, "r", .all));
-    }
-    _ = try tmp.dir.statFile(io, RUNS ++ "yw_k/session.db", .{});
-    _ = try tmp.dir.statFile(io, ".ymir/local/sessions/s_1/session.db", .{});
-}
 
 fn int_of(db: Db, sql: [:0]const u8) !i64 {
     var statement = try db.prepare(sql);
@@ -1025,52 +1094,309 @@ test "workers lifetime: a purge takes the runs its dry run counted; a parent fol
     try testing.expectEqualStrings("yw_z", second.gone[0].id);
 }
 
-// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: a trim refuses a run folder that is a link" {
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
-    try tmp.dir.createDirPath(io, "victim");
-    try tmp.dir.writeFile(io, .{ .sub_path = "victim/keep.txt", .data = "user data" });
-    try tmp.dir.createDirPath(io, RUNS);
-    try tmp.dir.symLink(io, "../../../victim", RUNS ++ "yw_s", .{ .is_directory = true });
-    // The link works: the file shows through it.
-    _ = try tmp.dir.statFile(io, RUNS ++ "yw_s/keep.txt", .{});
-    try testing.expectError(error.NotPlain, trim_folder(io, arena, root, "yw_s", "", .report));
-    try testing.expectError(error.NotPlain, trim_folder(io, arena, root, "yw_s", "r", .report));
-    _ = try tmp.dir.statFile(io, "victim/keep.txt", .{});
-    try testing.expectError(
-        error.FileNotFound,
-        tmp.dir.statFile(io, "victim/" ++ REPORT_FILE, .{}),
-    );
+/// A run folder with the files the server writes there, and no other file.
+fn put_folder(io: Io, dir: Io.Dir, id: []const u8) !void {
+    var buffer: [128]u8 = undefined;
+    try dir.createDirPath(io, try std.mem.print(&buffer, RUNS ++ "{s}", .{id}));
+    for ([_][]const u8{ "session.db", "session.db-wal", "settings.json" }) |name| {
+        const file = try std.mem.print(&buffer, RUNS ++ "{s}/{s}", .{ id, name });
+        try dir.writeFile(io, .{ .sub_path = file, .data = "db" });
+    }
+}
+
+fn has_folder(io: Io, dir: Io.Dir, id: []const u8) !bool {
+    var buffer: [128]u8 = undefined;
+    const folder = try std.mem.print(&buffer, RUNS ++ "{s}", .{id});
+    dir.access(io, folder, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => |rest| return rest,
+    };
+    return true;
+}
+
+fn live_folders(db: Db, arena: Allocator, actor: *Actor, folders: Folders) !Outcome {
+    return purge(db, arena, actor, .{
+        .scope = .live,
+        .dry = false,
+        .now_ms = NOW,
+        .folders = folders,
+    });
 }
 
 // no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
-test "workers lifetime: a trim never writes through a report that is a link" {
+test "workers lifetime: a delivered run with a merged branch leaves no rows and no run folder" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    // The cleanup removed the merged worktree and branch.
+    var run = ended_run("yw_a");
+    run.cleanup = .deleted;
+    try put_run(t.db, run);
+    try put_rows(t.db, "yw_a");
+    try put_notice(t.db, "yw_a", "sup:s1", ENDED_AT + 1);
+    try put_folder(io, tmp.dir, "yw_a");
     const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const outcome = try live_folders(t.db, arena, &actor, .{ .io = io, .root = root });
+    try testing.expectEqual(1, outcome.whole);
+    inline for (comptime std.enums.values(Table)) |table| {
+        try testing.expectEqual(0, try rows_of(t.db, table, "yw_a"));
+    }
+    try testing.expect(!try has_folder(io, tmp.dir, "yw_a"));
+    try testing.expectEqual(1, outcome.folders.folders);
+    try testing.expectEqual(3, outcome.folders.files);
+    try testing.expectEqual(3 * "db".len, outcome.folders.bytes);
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a purge removes only the server files of a run folder" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    for ([_][]const u8{ "yw_a", "yw_b", "yw_l", "yw_n" }) |id| {
+        var run = ended_run(id);
+        run.cleanup = .deleted;
+        try put_run(t.db, run);
+        try put_notice(t.db, id, "sup:s1", ENDED_AT + 1);
+    }
+    // yw_a: a worker's results beside the session data.
+    try tmp.dir.createDirPath(io, RUNS ++ "yw_a/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_a/session.db", .data = "db" });
+    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_a/red.log", .data = "red" });
+    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_a/sub/check.log", .data = "ok" });
+    // yw_b: only server files.
+    try put_folder(io, tmp.dir, "yw_b");
+    // yw_l: the run folder is a link; the folder it names is not opened.
+    try tmp.dir.createDirPath(io, "victim");
+    try tmp.dir.writeFile(io, .{ .sub_path = "victim/session.db", .data = "user data" });
+    try tmp.dir.symLink(io, "../../../victim", RUNS ++ "yw_l", .{ .is_directory = true });
+    // yw_n: a link named like a server file is no server file.
     try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "outside" });
-    try tmp.dir.createDirPath(io, RUNS ++ "yw_r");
-    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_r/session.db", .data = "db" });
-    const link = RUNS ++ "yw_r/" ++ REPORT_FILE;
-    try tmp.dir.symLink(io, "../../../../outside.txt", link, .{});
-    const shown = try tmp.dir.readFileAlloc(io, link, arena, .limited(64));
-    try testing.expectEqualStrings("outside", shown);
-    const trimmed = trim_folder(io, arena, root, "yw_r", "the report", .report);
-    try testing.expectError(error.NotPlain, trimmed);
-    const text = try tmp.dir.readFileAlloc(io, "outside.txt", arena, .limited(64));
-    try testing.expectEqualStrings("outside", text);
-    // The refusal came before the first delete.
-    _ = try tmp.dir.statFile(io, RUNS ++ "yw_r/session.db", .{});
-    const still = try tmp.dir.statFile(io, link, .{ .follow_symlinks = false });
-    try testing.expectEqual(.sym_link, still.kind);
+    try tmp.dir.createDirPath(io, RUNS ++ "yw_n");
+    try tmp.dir.symLink(io, "../../../../outside.txt", RUNS ++ "yw_n/session.db", .{});
+    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const folders: Folders = .{ .io = io, .root = root };
+
+    const dry = try purge(t.db, arena, &actor, .{
+        .scope = .live,
+        .dry = true,
+        .now_ms = NOW,
+        .folders = folders,
+    });
+    try testing.expectEqual(4, dry.whole);
+    try testing.expectEqual(1, dry.folders.folders);
+    try testing.expectEqual(4, dry.folders.files);
+    try testing.expectEqual(4 * "db".len, dry.folders.bytes);
+    _ = try tmp.dir.statFile(io, RUNS ++ "yw_a/session.db", .{});
+    try testing.expect(try has_folder(io, tmp.dir, "yw_b"));
+
+    const real = try live_folders(t.db, arena, &actor, folders);
+    try testing.expectEqual(4, real.whole);
+    try testing.expectEqual(1, real.folders.folders);
+    try testing.expectEqual(4, real.folders.files);
+    for ([_][]const u8{ "yw_a", "yw_b", "yw_l", "yw_n" }) |id| {
+        try testing.expectEqual(0, try rows_of(t.db, .run, id));
+    }
+    const session = tmp.dir.statFile(io, RUNS ++ "yw_a/session.db", .{});
+    try testing.expectError(error.FileNotFound, session);
+    const red = try tmp.dir.readFileAlloc(io, RUNS ++ "yw_a/red.log", arena, .limited(16));
+    try testing.expectEqualStrings("red", red);
+    _ = try tmp.dir.statFile(io, RUNS ++ "yw_a/sub/check.log", .{});
+    try testing.expect(!try has_folder(io, tmp.dir, "yw_b"));
+    const no_follow: Io.Dir.StatFileOptions = .{ .follow_symlinks = false };
+    const link = try tmp.dir.statFile(io, RUNS ++ "yw_l", no_follow);
+    try testing.expectEqual(.sym_link, link.kind);
+    _ = try tmp.dir.statFile(io, "victim/session.db", .{});
+    const named = try tmp.dir.statFile(io, RUNS ++ "yw_n/session.db", no_follow);
+    try testing.expectEqual(.sym_link, named.kind);
+    _ = try tmp.dir.statFile(io, "outside.txt", .{});
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: an unmerged or dirty run keeps its cleanup data and needs you" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    // Unmerged: the check waits for the merge.
+    var unmerged = ended_run("yw_u");
+    unmerged.wt_path = "/w/yw_u";
+    unmerged.wt_branch = "ymir/yw_u";
+    unmerged.cleanup = .waiting;
+    // Dirty: the tree holds files, a person decides.
+    var dirty = ended_run("yw_d");
+    dirty.wt_path = "/w/yw_d";
+    dirty.cleanup = .waiting;
+    dirty.cleanup_why = run_module.CleanupWhy.NEEDS_YOU ++ "uncommitted files";
+    for ([_]Run{ unmerged, dirty }) |run| {
+        try put_run(t.db, run);
+        try put_rows(t.db, run.id);
+        try put_notice(t.db, run.id, "sup:s1", ENDED_AT + 1);
+        try put_folder(io, tmp.dir, run.id);
+    }
+    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const folders: Folders = .{ .io = io, .root = root };
+    const outcome = try live_folders(t.db, arena, &actor, folders);
+    try testing.expectEqual(0, outcome.whole);
+    try testing.expectEqual(2, outcome.partial);
+    for ([_][]const u8{ "yw_u", "yw_d" }) |id| {
+        try testing.expectEqual(1, try rows_of(t.db, .run, id));
+        try testing.expectEqual(2, try rows_of(t.db, .mail, id));
+        try testing.expectEqual(0, try rows_of(t.db, .event, id));
+        try testing.expect(try has_folder(io, tmp.dir, id));
+    }
+    // The maintenance keeps them too.
+    _ = try run_maintenance(t.db, arena, &actor, folders, false, NOW);
+    try testing.expect(try has_folder(io, tmp.dir, "yw_d"));
+    const runs = try db_module.run_load_all(t.db, arena);
+    try testing.expectEqual(2, runs.len);
+    for (runs) |run| {
+        try testing.expectEqual(.waiting, run.cleanup);
+        try testing.expectEqual(std.mem.eql(u8, run.id, "yw_d"), run.needs_you());
+    }
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: an end notice not delivered keeps every row and the run folder" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    var run = ended_run("yw_w");
+    run.cleanup = .deleted;
+    try put_run(t.db, run);
+    try put_rows(t.db, "yw_w");
+    try put_notice(t.db, "yw_w", "sup:s1", 0);
+    try put_folder(io, tmp.dir, "yw_w");
+    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const folders: Folders = .{ .io = io, .root = root };
+    const outcome = try live_folders(t.db, arena, &actor, folders);
+    try testing.expectEqual(0, outcome.whole + outcome.partial);
+    _ = try run_maintenance(t.db, arena, &actor, folders, false, NOW);
+    inline for (comptime std.enums.values(Table)) |table| {
+        try testing.expectEqual(1, try rows_of(t.db, table, "yw_w"));
+    }
+    try testing.expect(try has_folder(io, tmp.dir, "yw_w"));
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: the maintenance dry run counts; the real run removes" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    try put_run(t.db, ended_run("yw_a"));
+    try put_rows(t.db, "yw_a");
+    try put_notice(t.db, "yw_a", "sup:s1", ENDED_AT + 1);
+    try put_folder(io, tmp.dir, "yw_a");
+    var waits = ended_run("yw_b");
+    waits.wt_path = "/w/yw_b";
+    waits.cleanup = .waiting;
+    try put_run(t.db, waits);
+    try put_rows(t.db, "yw_b");
+    try put_notice(t.db, "yw_b", "sup:s1", ENDED_AT + 1);
+    try put_folder(io, tmp.dir, "yw_b");
+    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const folders: Folders = .{ .io = io, .root = root };
+    const rows = "rows: event 2, request 2, search_doc 2, search_unit 2, mail 2, summary 1, " ++
+        "run_summary 1, session 1, link 1, run 1.";
+    const dry = try run_maintenance(t.db, arena, &actor, folders, true, NOW);
+    try testing.expectEqualStrings("dry run, nothing removed: 1 run would go, 1 would keep " ++
+        "only their cleanup data (run row, mail, run folder).\n" ++ rows ++
+        "\nrun folders: 1 would go, 3 server files (6 bytes) would go; other files stay." ++
+        "\nworker{action=\"purge\", dry=false} removes them.", dry.text);
+    try testing.expect(std.mem.startsWith(u8, dry.details_json, "{\"dry\":true,\"whole\":1," ++
+        "\"partial\":1,\"truncated\":false,\"tables\":[{\"table\":\"event\",\"rows\":2,"));
+    for ([_][]const u8{ "yw_a", "yw_b" }) |id| {
+        inline for (comptime std.enums.values(Table)) |table| {
+            const expected: i64 = if (table == .mail) 2 else 1;
+            try testing.expectEqual(expected, try rows_of(t.db, table, id));
+        }
+        try testing.expect(try has_folder(io, tmp.dir, id));
+    }
+    const real = try run_maintenance(t.db, arena, &actor, folders, false, NOW);
+    try testing.expectEqualStrings("1 run removed, 1 kept only their cleanup data (run row, " ++
+        "mail, run folder).\n" ++ rows ++ "\nrun folders: 1 removed, 3 server files (6 bytes) " ++
+        "removed; other files stay.", real.text);
+    inline for (comptime std.enums.values(Table)) |table| {
+        try testing.expectEqual(0, try rows_of(t.db, table, "yw_a"));
+    }
+    try testing.expect(!try has_folder(io, tmp.dir, "yw_a"));
+    try testing.expectEqual(1, try rows_of(t.db, .run, "yw_b"));
+    try testing.expectEqual(0, try rows_of(t.db, .event, "yw_b"));
+    try testing.expect(try has_folder(io, tmp.dir, "yw_b"));
+}
+
+// no reference test: worker lifetime is new (user decision 2026-12-04, lesson 194)
+test "workers lifetime: a running worker is never removed" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    // Resumed after a delivered end: its row runs again.
+    var running = ended_run("yw_r");
+    running.state = .running;
+    try put_run(t.db, running);
+    try put_rows(t.db, "yw_r");
+    try put_notice(t.db, "yw_r", "sup:s1", ENDED_AT + 1);
+    try put_folder(io, tmp.dir, "yw_r");
+    // Its row still says done; the actor already runs it again.
+    try put_run(t.db, ended_run("yw_s"));
+    try put_rows(t.db, "yw_s");
+    try put_notice(t.db, "yw_s", "sup:s1", ENDED_AT + 1);
+    try put_folder(io, tmp.dir, "yw_s");
+    var held = ended_run("yw_s");
+    held.state = .running;
+    try actor.entries.append(testing.allocator, .{ .run = try held.clone(testing.allocator) });
+    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const folders: Folders = .{ .io = io, .root = root };
+    const outcome = try live_folders(t.db, arena, &actor, folders);
+    try testing.expectEqual(0, outcome.whole + outcome.partial);
+    const real = try run_maintenance(t.db, arena, &actor, folders, false, NOW);
+    try testing.expect(std.mem.startsWith(u8, real.text, "0 runs removed, 0 kept"));
+    for ([_][]const u8{ "yw_r", "yw_s" }) |id| {
+        inline for (comptime std.enums.values(Table)) |table| {
+            const expected: i64 = if (table == .mail) 2 else 1;
+            try testing.expectEqual(expected, try rows_of(t.db, table, id));
+        }
+        try testing.expect(try has_folder(io, tmp.dir, id));
+    }
+    try testing.expect(actor.find("yw_s") != null);
 }
