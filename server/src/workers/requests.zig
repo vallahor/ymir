@@ -700,6 +700,7 @@ test "workers requests: purge counts by default, removes with dry=false and refu
     try testing.expect(dry.ok);
     try testing.expectEqualStrings("dry run, nothing removed: 1 run would go, 0 would keep " ++
         "only their cleanup data (run row, mail, run folder).\nrows: run 1.\n" ++
+        "run folders: 0 would go, 0 server files (0 bytes) would go; other files stay.\n" ++
         "worker{action=\"purge\", dry=false} removes them.", dry.housekeep.?.text);
     try testing.expectEqual(1, try run_rows(t.db, "yw_old"));
 
@@ -710,7 +711,8 @@ test "workers requests: purge counts by default, removes with dry=false and refu
     const real = try parse_reply(arena, removed_reply.text);
     try testing.expect(real.ok);
     try testing.expectEqualStrings("1 run removed, 0 kept only their cleanup data " ++
-        "(run row, mail, run folder).\nrows: run 1.", real.housekeep.?.text);
+        "(run row, mail, run folder).\nrows: run 1.\nrun folders: 0 removed, " ++
+        "0 server files (0 bytes) removed; other files stay.", real.housekeep.?.text);
     try testing.expectEqual(0, try run_rows(t.db, "yw_old"));
 }
 
