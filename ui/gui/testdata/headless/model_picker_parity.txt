@@ -16,13 +16,17 @@ expect "=Live Sonnet Reasoning"
 expect-not "=Live GLM One"
 key down enter
 agent-expect set_model 2000 "claude-sonnet-4-6"
-wait-gone "Filter models"
+# A model pick keeps the picker open for its thinking level; Escape closes it.
+expect "=Live Opus Reasoning"
+key escape
+wait-gone "=Live Opus Reasoning"
 fake-model anthropic claude-sonnet-4-6
 key cmd+k
 type "model"
 key enter
-# The previous model filter is retained, so the search placeholder is not drawn.
+# The pick cleared the model filter: the whole list shows again.
 wait "=Live Sonnet Reasoning"
+expect "=Live GLM One"
 expect "=Thinking"
 expect "=adaptive"
 expect "=off"
@@ -38,6 +42,7 @@ expect-not "=glm-first"
 # The search field also draws the name; the ID only appears in the result row.
 click "=glm-second"
 agent-expect set_model 2000 "glm-second"
+key escape
 
 # The viewport hides overflow; wheel and keyboard reveal it without moving either band.
 agent {"command":"get_available_models","data":{"models":[{"id":"cap-01","name":"Catalog row 01","provider":"zai"},{"id":"cap-02","name":"Catalog row 02","provider":"zai"},{"id":"cap-03","name":"Catalog row 03","provider":"zai"},{"id":"cap-04","name":"Catalog row 04","provider":"zai"},{"id":"cap-05","name":"Catalog row 05","provider":"zai"},{"id":"cap-06","name":"Catalog row 06","provider":"zai"},{"id":"cap-07","name":"Catalog row 07","provider":"zai"},{"id":"cap-08","name":"Catalog row 08","provider":"zai"},{"id":"cap-09","name":"Catalog row 09","provider":"zai"},{"id":"cap-10","name":"Catalog row 10","provider":"zai"},{"id":"cap-11","name":"Catalog row 11","provider":"zai"},{"id":"cap-12","name":"Catalog row 12","provider":"zai"},{"id":"cap-13","name":"Catalog row 13","provider":"zai"}]},"success":true,"type":"response"}

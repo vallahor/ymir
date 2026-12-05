@@ -27,6 +27,7 @@ key cmd+a
 key backspace
 # No prompt: selecting a native model must switch backend, not send set_model to Claude Code.
 click "Claude Sonnet 4.6"
+key escape
 wait-gone "Claude Subscription (native)"
 # The fake native backend reports its own default (it does not interpret --model).
 wait "Fake Model"
