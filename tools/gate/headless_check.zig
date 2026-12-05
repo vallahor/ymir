@@ -1761,8 +1761,8 @@ fn continue_setup(
         const script = try seed_script(ctx, seed[1]);
         try Launch.run_one(ctx, vars, work, file, socket, seed[0], &.{}, script, 0);
     }
-    try Launch.run_one(ctx, vars, work, file, socket, other, &.{"-c"}, "expect \"=Send a prompt " ++
-        "to start\"\nexpect-not \"=Recorded\"\n", 0);
+    try Launch.run_one(ctx, vars, work, file, socket, other, &.{"-c"}, "expect \"=Start chat\"\n" ++
+        "expect-not \"=Recorded\"\n", 0);
     try Launch.run_one(ctx, vars, work, file, socket, other, &.{}, try seed_script(
         ctx,
         "foreign zinc sample",
@@ -1781,7 +1781,8 @@ fn continue_setup(
 }
 
 fn seed_script(ctx: *Ctx, marker: []const u8) Fatal![]const u8 {
-    return ctx.arena.print("expect \"=Send a prompt to start\"\n" ++
+    return ctx.arena.print("expect \"=Start chat\"\nclick \"=Start chat\"\n" ++
+        "wait \"=Send a prompt to start\"\n" ++
         "type \"Record a sample\"\nkey enter\nwait \"=Recorded\" 20000\nidle 30000\n" ++
         "type \"{s}\"\nkey enter\nwait \"=Recorded\" #2 20000\nidle 30000\n", .{marker});
 }
@@ -1879,17 +1880,16 @@ fn real_setup(ctx: *Ctx, job: *Job, index: usize) Fatal!RealSetup {
     try ctx.out.print("private provider: {s} model=fake/m\n", .{url});
     vars.set("YMIR_HEADLESS_REAL", "1");
     var host_argv: std.ArrayList([]const u8) = .empty;
+    try host_argv.append(ctx.arena, ctx.server);
+    if (std.mem.eql(u8, job.name, "real_new_chat") or plain) {
+        try host_argv.appendSlice(ctx.arena, &.{ "--trust", project });
+    }
     try host_argv.appendSlice(ctx.arena, &.{
-        ctx.server, "--host", "--state", state, "--project", project,
+        "--host", "--state", state, "--project", project,
     });
     if (other) |o| try host_argv.appendSlice(ctx.arena, &.{ "--project", o });
     try guard_job(ctx, job, project, work, vars, &.{expected_socket});
     if (other) |o| try guard(ctx, o, work, vars, &.{expected_socket});
-    if (std.mem.eql(u8, job.name, "real_new_chat") or plain) {
-        const trust_argv = try clean(ctx, &.{ ctx.server, "--trust", project }, vars);
-        const trust = try run(ctx, trust_argv, work, 10);
-        try ctx.expect(trust.ok(), "trust the private project: {s}", .{stderr_of(trust)});
-    }
     if (std.mem.eql(u8, job.name, "real_plugins_scope")) {
         const package = try ctx.join(&.{ ctx.cwd, "examples/plugins/custom_wire_lua" });
         const installed = try run(ctx, try clean(ctx, &.{
