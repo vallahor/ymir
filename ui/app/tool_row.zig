@@ -4,7 +4,8 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
-const timeline_file = @import("ymir_client").timeline;
+const ymir_client = @import("ymir_client");
+const timeline_file = ymir_client.timeline;
 
 const Icon = ymui.command.Icon;
 const State = timeline_file.State;
@@ -606,9 +607,23 @@ pub const GroupSummary = struct {
     edits: u32 = 0,
     others: u32 = 0,
     failed: u32 = 0,
+    added: u32 = 0,
+    deleted: u32 = 0,
 
     /// Counts the tool `name` on `subject` (its path or command).
     pub fn add(s: *GroupSummary, name: []const u8, subject: []const u8, failed: bool) void {
+        s.add_with_patch(name, subject, failed, "");
+    }
+
+    /// Counts the tool `name` on `subject` and adds `patch` diff lines for successful edits.
+    /// reference: a0301b53d:src/gui/app_tool_groups.odin:83-105, app_tools.odin:437-441
+    pub fn add_with_patch(
+        s: *GroupSummary,
+        name: []const u8,
+        subject: []const u8,
+        failed: bool,
+        patch: []const u8,
+    ) void {
         if (failed) s.failed +|= 1;
         const shown = tool_as(name, subject);
         const Kind = enum { read, grep, ffgrep, find, fffind, ls, bash, edit, write };
@@ -628,7 +643,14 @@ pub const GroupSummary = struct {
             .edit, .write => {
                 s.edits +|= 1;
                 // A failed edit changed nothing.
-                if (!failed) s.edited.put(subject);
+                if (!failed) {
+                    s.edited.put(subject);
+                    if (patch.len > 0) {
+                        const counts = ymir_client.diff.patch_counts(patch);
+                        s.added +|= counts.add;
+                        s.deleted +|= counts.del;
+                    }
+                }
             },
         }
     }
