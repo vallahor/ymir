@@ -1,21 +1,22 @@
-//! Measured Markdown file preview reusing the shared chat Markdown renderer (`timeline_view.View`).
+//! Markdown file preview: Preview / Source toggle and scroll host over `kit.Markdown.Document`.
 const MarkdownPreview = @This();
 const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const markdown = ymui.markdown;
-const timeline_view = @import("timeline_view.zig");
+const mermaid = @import("mermaid.zig");
 const DiffView = @import("diff_view.zig").DiffView;
 const PathCache = @import("PathCache.zig");
-const Timeline = ymir_client.timeline.Timeline;
 const CodeSpan = ymir_client.timeline.CodeSpan;
+const HighlightRole = ymir_client.wire.HighlightRole;
+const CodeRole = ymui.command.CodeRole;
 const Context = ymui.Context;
 const elements = ymui.elements;
 const div = elements.div;
 const Error = ymui.context.Error;
+const KitMarkdown = ymui.Markdown;
 
 pub const BYTES_MAX = 128 << 10;
-const VISIBLE_LINES_MAX: u16 = 256;
 
 pub const Mode = enum { rendered, source };
 
@@ -30,19 +31,16 @@ pub const DrawOptions = struct {
 };
 
 mode: Mode = .rendered,
-doc: ?Timeline = null,
-view: timeline_view.View = .{},
+document: KitMarkdown.Document = .{},
 
 pub fn deinit(preview: *MarkdownPreview, gpa: std.mem.Allocator) void {
-    if (preview.doc) |*doc| doc.deinit();
-    preview.view.deinit(gpa);
+    preview.document.deinit(gpa);
     preview.* = undefined;
 }
 
 pub fn reset(preview: *MarkdownPreview, mode: Mode) void {
     preview.mode = mode;
-    if (preview.doc) |*doc| doc.clear();
-    preview.view.reset();
+    preview.document.reset();
 }
 
 pub fn set_source(
@@ -50,10 +48,17 @@ pub fn set_source(
     gpa: std.mem.Allocator,
     text: []const u8,
     spans: []const CodeSpan,
-) ymir_client.timeline.Error!void {
-    if (preview.doc == null) preview.doc = Timeline.init(gpa);
-    preview.view.reset();
-    try preview.doc.?.set_document(text, spans);
+) std.mem.Allocator.Error!void {
+    const converted = try gpa.alloc(KitMarkdown.CodeSpan, spans.len);
+    defer gpa.free(converted);
+    for (spans, 0..) |span, i| {
+        converted[i] = .{
+            .start = span.start,
+            .len = span.len,
+            .role = code_role(span.role),
+        };
+    }
+    try preview.document.set_source(gpa, text, converted);
 }
 
 pub fn supports(name: []const u8) bool {
@@ -63,11 +68,11 @@ pub fn supports(name: []const u8) bool {
 }
 
 pub fn take_web_url(preview: *MarkdownPreview) ?[:0]const u8 {
-    return preview.view.take_web_url();
+    return preview.document.take_web_url();
 }
 
 pub fn take_source(preview: *MarkdownPreview) ?markdown.SourceTarget {
-    return preview.view.take_source();
+    return preview.document.take_source();
 }
 
 /// True when the rendered body replaces the raw source list.
@@ -93,10 +98,10 @@ pub fn draw(
     }
     if (source) return false;
 
-    if (preview.doc == null or preview.doc.?.row_count() == 0 and text.len > 0) {
+    if (!preview.document.has_source() and text.len > 0) {
         preview.set_source(gpa, text, spans) catch return error.CommandsFull;
     }
-    const doc = &(preview.doc orelse return true);
+
     const body_id = try ctx.make_id(@src(), .none);
     const box = ctx.box_of(body_id);
     const body_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(body_id)
@@ -109,28 +114,67 @@ pub fn draw(
     else
         @max(ctx.metrics.line, ctx.metrics.size.height);
     if (!has_box) ctx.redo_frame(@src());
-    const line_h = @max(1, ctx.metrics.line);
-    const lines: u16 = @intFromFloat(@min(
-        @as(f32, @floatFromInt(VISIBLE_LINES_MAX)),
-        @max(1, @ceil(view_height / line_h)),
-    ));
-    timeline_view.draw(&preview.view, gpa, doc, ctx, .{
-        .lines = lines,
-        .height = view_height,
-        .width = view_width,
+
+    const paths: ?KitMarkdown.PathCheck = if (options.paths) |cache| .{
+        .ptr = cache,
+        .exists = path_exists,
+    } else null;
+
+    preview.document.draw(gpa, ctx, view_width, view_height, .{
+        .mode = .document,
+        .document_key = name,
+        .wheel_area = body_id,
         .focused = options.focused,
-        .open = true,
-        .diff = options.diff,
-        .paths = options.paths,
-        .session = options.session,
-        .root = options.root,
         .wrap_lines = options.wrap_lines,
         .has_dialog = options.has_dialog,
-        .document = true,
-        .document_key = name,
+        .paths = paths,
+        .fence_plugin = .{
+            .measure = measure_mermaid,
+            .draw = draw_mermaid,
+        },
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.CommandsFull,
+        else => |rest| return rest,
+    };
+    return true;
+}
+
+fn code_role(role: HighlightRole) CodeRole {
+    return switch (role) {
+        inline else => |tag| @field(CodeRole, @tagName(tag)),
+    };
+}
+
+fn path_exists(ptr: *const anyopaque, path: []const u8) bool {
+    const cache: *const PathCache = @ptrCast(@alignCast(ptr));
+    return cache.abs(path) != null;
+}
+
+fn measure_mermaid(ctx: *const Context, language: []const u8, body: []const u8) ?f32 {
+    if (!std.ascii.eqlIgnoreCase(language, "mermaid")) return null;
+    const size = mermaid.draw(ctx, body, .{}) catch return null;
+    return size.height;
+}
+
+fn draw_mermaid(
+    ctx: *Context,
+    _: []const u8,
+    body: []const u8,
+    width: f32,
+    height: f32,
+) Error!void {
+    const canvas = ymui.canvas_begin(ctx, @src(), .{
+        .tag = "markdown_diagram",
+        .label = "Mermaid diagram",
+        .height = .{ .fixed = height },
     }) catch |err| switch (err) {
         error.CanvasFull, error.InvalidGeometry, error.OutOfMemory => return error.CommandsFull,
         else => |rest| return rest,
     };
-    return true;
+    defer ymui.canvas_end(ctx);
+    _ = mermaid.draw(ctx, body, .{ .canvas = canvas, .width = width }) catch |err| switch (err) {
+        error.Unsupported, error.InvalidDiagram, error.DiagramTooLarge => unreachable,
+        error.CanvasFull, error.InvalidGeometry, error.OutOfMemory => return error.CommandsFull,
+        else => |rest| return rest,
+    };
 }

@@ -1345,3 +1345,76 @@ test "kit markdown: blocks, inline spans, fence Clipboard copy, table and docume
     try expect(cell_ctx.find_tag(Markdown.DEFAULT_TAG) != null);
     try expect(std.mem.find(u8, ct.recorded(), "\"Title\"") != null);
 }
+
+const DocPluginProbe = struct {
+    doc: *Markdown.Document,
+    width: f32 = 460,
+    height: f32 = 320,
+
+    fn measure(_: *const Context, language: []const u8, _: []const u8) ?f32 {
+        return if (std.ascii.eqlIgnoreCase(language, "diagram")) 60 else null;
+    }
+
+    fn draw_diagram(
+        ctx: *Context,
+        _: []const u8,
+        _: []const u8,
+        _: f32,
+        height: f32,
+    ) Error!void {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, div().tag("custom_diag").h(.{ .fixed = height })
+            .child(elements.text("Diagram body")));
+    }
+
+    pub fn run(self: *const @This(), ctx: *Context) Error!void {
+        self.doc.draw(gpa, ctx, self.width, self.height, .{
+            .mode = .document,
+            .document_key = "kit.md",
+            .fence_plugin = .{ .measure = measure, .draw = draw_diagram },
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.CommandsFull,
+            else => |rest| return rest,
+        };
+    }
+};
+
+test "kit markdown document: caches layout across steady frames and toggles custom fence plugin" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 520, .height = 400 }, 1));
+    defer t.deinit();
+
+    var doc: Markdown.Document = .{};
+    defer doc.deinit(gpa);
+    const md =
+        \\# Doc Title
+        \\
+        \\```diagram
+        \\raw source line
+        \\```
+        \\
+    ;
+    try doc.set_source(gpa, md, &.{});
+    const probe: DocPluginProbe = .{ .doc = &doc };
+    _ = try t.settle(ctx, &probe);
+    try expect(ctx.find_tag(Markdown.DEFAULT_TAG) != null);
+    try expect(ctx.find_tag("markdown_body") != null);
+    try expect(ctx.find_tag("custom_diag") != null);
+    try expect(std.mem.find(u8, t.recorded(), "\"Diagram body\"") != null);
+    try expect(std.mem.find(u8, t.recorded(), "raw source line") == null);
+
+    // Steady frame performs zero re-layouts.
+    _ = try @import("renderer.zig").run_frame(ctx, &t, &probe);
+    try expect_equal(@as(u32, 0), doc.laid_out);
+
+    // Toggle diagram mode to source and back.
+    try t.click_tag(ctx, "diagram_mode");
+    _ = try t.settle(ctx, &probe);
+    try expect(std.mem.find(u8, t.recorded(), "raw source line") != null);
+    try expect(ctx.find_tag("custom_diag") == null);
+    try t.click_tag(ctx, "diagram_mode");
+    _ = try t.settle(ctx, &probe);
+    try expect(ctx.find_tag("custom_diag") != null);
+}
