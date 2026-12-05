@@ -5,7 +5,8 @@ const client = @import("ymir_client");
 const wire = client.provider_usage;
 
 const FRESH_MS = 30_000;
-const REQUEST_MS_MAX = 3_000;
+/// Strictly longer than the server's 10 s read deadline so a slow server read still lands.
+const REQUEST_MS_MAX = 15_000;
 const RETRY_MS_MIN = 1_000;
 const RETRY_MS_MAX = 300_000;
 const TICK_MS = 1_000;
@@ -154,6 +155,7 @@ pub fn advance(
     if (usage.snapshot) |*snapshot| {
         if (snapshot.state == .fresh and now >= usage.fresh_until_ms) {
             snapshot.state = .stale;
+            usage.due = true;
             changed = true;
         }
     }
@@ -178,10 +180,15 @@ pub fn sent(usage: *ProviderUsage, clock: Clock) void {
 
 fn publish(usage: *ProviderUsage, reply: wire.Outcome, now: i64) void {
     switch (reply) {
-        .refused => usage.connected(false),
-        .failed => usage.keep_stale(now),
+        // Keep the last windows stale and retry later instead of turning usage off for
+        // the whole connection (reference: src/gui/app_usage.odin:222-260).
+        .refused, .failed => usage.keep_stale(now, null),
         .snapshot => |snapshot| {
-            // An unavailable reply is authoritative. Do not show a prior account.
+            if (snapshot.state == .unavailable and keep_same_provider(usage, &snapshot)) {
+                usage.keep_stale(now, snapshot.retry_in_ms);
+                return;
+            }
+            // An unavailable reply with no provider or another provider is authoritative.
             usage.snapshot = snapshot;
             if (snapshot.state == .fresh) usage.watch_burn(&snapshot);
             switch (snapshot.state) {
@@ -190,10 +197,16 @@ fn publish(usage: *ProviderUsage, reply: wire.Outcome, now: i64) void {
                     usage.next_ms = usage.fresh_until_ms;
                     usage.retry_ms = RETRY_MS_MIN;
                 },
-                .stale, .unavailable => usage.defer_retry(now),
+                .stale, .unavailable => usage.defer_retry(now, snapshot.retry_in_ms),
             }
         },
     }
+}
+
+fn keep_same_provider(usage: *const ProviderUsage, next: *const wire.Snapshot) bool {
+    const previous = &(usage.snapshot orelse return false);
+    if (previous.count == 0 or next.provider.len == 0) return false;
+    return std.mem.eql(u8, previous.provider.slice(), next.provider.slice());
 }
 
 /// Hours until a window at `percent` since its start runs out at the rate so far. Null: it
@@ -243,15 +256,20 @@ pub fn take_burn_alert(usage: *ProviderUsage) ?f64 {
     return hours;
 }
 
-fn keep_stale(usage: *ProviderUsage, now: i64) void {
+fn keep_stale(usage: *ProviderUsage, now: i64, hint_ms: ?u32) void {
     if (usage.snapshot) |*previous| {
         if (previous.state == .fresh) previous.state = .stale;
     }
-    usage.defer_retry(now);
+    usage.defer_retry(now, hint_ms);
 }
 
-fn defer_retry(usage: *ProviderUsage, now: i64) void {
-    usage.next_ms = now + usage.retry_ms;
+fn defer_retry(usage: *ProviderUsage, now: i64, hint_ms: ?u32) void {
+    const delay_ms: i64 = if (hint_ms) |wait|
+        @max(RETRY_MS_MIN, @min(wait, wire.RETRY_IN_MS_MAX))
+    else
+        usage.retry_ms;
+    usage.due = true;
+    usage.next_ms = now + delay_ms;
     usage.open_ms = usage.next_ms;
     usage.retry_ms = @min(usage.retry_ms * 2, RETRY_MS_MAX);
 }
@@ -485,4 +503,170 @@ test "ProviderUsage: title formats antigravity and claude-code providers" {
     snap.provider.len = "claude-code".len;
     usage.snapshot = snap;
     try std.testing.expectEqualStrings("Claude usage", usage.title(&buf));
+}
+
+fn deliver_reply(
+    usage: *ProviderUsage,
+    request: *wire.Request,
+    id: i64,
+    clock: Clock,
+    reply: []const u8,
+) !Advance {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expect(request.receive(id, arena.allocator(), reply));
+    return usage.advance(request, clock, true);
+}
+
+test "ProviderUsage: refused once keeps usage enabled and retries until ok" {
+    const refused =
+        \\{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"no such session",
+        \\"data":{"kind":"not_found"}}}
+    ;
+    const ok =
+        \\{"jsonrpc":"2.0","id":3,"result":{"value":{"version":1,"state":"fresh",
+        \\"provider":"claude-subscription","updated_at_ms":1795435200000,"windows":[
+        \\{"kind":"quota","label":"5h","used_fraction":0.25},
+        \\{"kind":"quota","label":"wk","used_fraction":0.60}]}}}
+    ;
+    const refused_later =
+        \\{"jsonrpc":"2.0","id":4,"error":{"code":-32000,"message":"forbidden",
+        \\"data":{"kind":"forbidden"}}}
+    ;
+    var usage: ProviderUsage = .{};
+    var request: wire.Request = .{};
+    var clock: Clock = .{ .elapsed_ms = 0, .unix_ms = 1_795_435_200_000 };
+    usage.connected(true);
+    try std.testing.expect(usage.advance(&request, clock, true).start);
+    request.begin(2);
+    usage.sent(clock);
+
+    clock.elapsed_ms = 100;
+    const after_refused = try deliver_reply(&usage, &request, 2, clock, refused);
+    try std.testing.expect(after_refused.changed);
+    try std.testing.expect(usage.enabled);
+    try std.testing.expect(usage.available());
+    try std.testing.expectEqual(@as(?u32, RETRY_MS_MIN), usage.wait_ms(clock));
+
+    clock.elapsed_ms = 100 + RETRY_MS_MIN;
+    try std.testing.expect(usage.advance(&request, clock, true).start);
+    request.begin(3);
+    usage.sent(clock);
+
+    clock.elapsed_ms += 50;
+    _ = try deliver_reply(&usage, &request, 3, clock, ok);
+    try std.testing.expectEqual(wire.State.fresh, usage.snapshot.?.state);
+    try std.testing.expectEqual(@as(u8, 2), usage.snapshot.?.count);
+
+    // A later refusal keeps the last windows stale and schedules another retry.
+    clock.elapsed_ms += FRESH_MS;
+    try std.testing.expect(usage.advance(&request, clock, true).start);
+    request.begin(4);
+    usage.sent(clock);
+    clock.elapsed_ms += 50;
+    _ = try deliver_reply(&usage, &request, 4, clock, refused_later);
+    try std.testing.expect(usage.enabled);
+    try std.testing.expectEqual(wire.State.stale, usage.snapshot.?.state);
+    try std.testing.expectEqual(@as(u8, 2), usage.snapshot.?.count);
+    try std.testing.expectEqual(@as(?u32, RETRY_MS_MIN), usage.wait_ms(clock));
+}
+
+test "ProviderUsage: 429 hold keeps last windows and retries after hold" {
+    const fresh =
+        \\{"jsonrpc":"2.0","id":2,"result":{"value":{"version":1,"state":"fresh",
+        \\"provider":"claude-code","updated_at_ms":1795435200000,"windows":[
+        \\{"kind":"quota","label":"5h","used_fraction":0.25},
+        \\{"kind":"quota","label":"wk","used_fraction":0.60}]}}}
+    ;
+    const stale_hold =
+        \\{"jsonrpc":"2.0","id":3,"result":{"value":{"version":1,"state":"stale",
+        \\"provider":"claude-code","updated_at_ms":1795435200000,"retry_in_ms":60000,
+        \\"windows":[{"kind":"quota","label":"5h","used_fraction":0.25},
+        \\{"kind":"quota","label":"wk","used_fraction":0.60}]}}}
+    ;
+    const same_unavail =
+        \\{"jsonrpc":"2.0","id":4,"result":{"value":{"version":1,"state":"unavailable",
+        \\"provider":"claude-code","retry_in_ms":60000}}}
+    ;
+    const no_provider =
+        \\{"jsonrpc":"2.0","id":5,"result":{"value":{"version":1,"state":"unavailable"}}}
+    ;
+    var usage: ProviderUsage = .{};
+    var request: wire.Request = .{};
+    var clock: Clock = .{ .elapsed_ms = 0, .unix_ms = 1_795_435_200_000 };
+    usage.connected(true);
+    try std.testing.expect(usage.advance(&request, clock, true).start);
+    request.begin(2);
+    usage.sent(clock);
+    _ = try deliver_reply(&usage, &request, 2, clock, fresh);
+    try std.testing.expectEqual(@as(u8, 2), usage.snapshot.?.count);
+
+    clock.elapsed_ms = FRESH_MS;
+    try std.testing.expect(usage.advance(&request, clock, true).start);
+    request.begin(3);
+    usage.sent(clock);
+    _ = try deliver_reply(&usage, &request, 3, clock, stale_hold);
+    try std.testing.expectEqual(wire.State.stale, usage.snapshot.?.state);
+    try std.testing.expectEqual(@as(u8, 2), usage.snapshot.?.count);
+    try std.testing.expectEqual(@as(?u32, 60_000), usage.wait_ms(clock));
+
+    // Wait until the hold expires; the next read starts even with the popover closed.
+    clock.elapsed_ms += 59_999;
+    try std.testing.expect(!usage.advance(&request, clock, true).start);
+    clock.elapsed_ms += 1;
+    try std.testing.expect(usage.advance(&request, clock, true).start);
+    request.begin(4);
+    usage.sent(clock);
+
+    // An unavailable reply for the same authorized provider keeps the last windows stale.
+    _ = try deliver_reply(&usage, &request, 4, clock, same_unavail);
+    try std.testing.expectEqual(wire.State.stale, usage.snapshot.?.state);
+    try std.testing.expectEqual(@as(u8, 2), usage.snapshot.?.count);
+    clock.elapsed_ms += 60_000;
+    try std.testing.expect(usage.advance(&request, clock, true).start);
+    request.begin(5);
+    usage.sent(clock);
+
+    // An unavailable reply with no provider clears prior windows (authoritative logout/none).
+    _ = try deliver_reply(&usage, &request, 5, clock, no_provider);
+    try std.testing.expectEqual(wire.State.unavailable, usage.snapshot.?.state);
+    try std.testing.expectEqual(@as(u8, 0), usage.snapshot.?.count);
+}
+
+test "ProviderUsage: a read slower than 3 s still lands" {
+    const ok =
+        \\{"jsonrpc":"2.0","id":2,"result":{"value":{"version":1,"state":"fresh",
+        \\"provider":"claude-subscription","updated_at_ms":1795435200000,"windows":[
+        \\{"kind":"quota","label":"5h","used_fraction":0.30},
+        \\{"kind":"quota","label":"wk","used_fraction":0.65}]}}}
+    ;
+    var usage: ProviderUsage = .{};
+    var request: wire.Request = .{};
+    var clock: Clock = .{ .elapsed_ms = 0, .unix_ms = 1_795_435_200_000 };
+    usage.connected(true);
+    try std.testing.expect(usage.advance(&request, clock, true).start);
+    request.begin(2);
+    usage.sent(clock);
+
+    clock.elapsed_ms = 4_000;
+    try std.testing.expect(!usage.advance(&request, clock, true).start);
+    try std.testing.expectEqual(@as(?i64, 2), request.id);
+
+    clock.elapsed_ms = 4_500;
+    _ = try deliver_reply(&usage, &request, 2, clock, ok);
+    try std.testing.expectEqual(wire.State.fresh, usage.snapshot.?.state);
+    try std.testing.expectEqual(@as(u8, 2), usage.snapshot.?.count);
+
+    // A hung read past REQUEST_MS_MAX still times out, keeps stale windows, and retries.
+    clock.elapsed_ms += FRESH_MS;
+    try std.testing.expect(usage.advance(&request, clock, true).start);
+    request.begin(3);
+    usage.sent(clock);
+    clock.elapsed_ms += REQUEST_MS_MAX;
+    try std.testing.expect(usage.advance(&request, clock, true).changed);
+    try std.testing.expectEqual(@as(?i64, null), request.id);
+    try std.testing.expectEqual(wire.State.stale, usage.snapshot.?.state);
+    try std.testing.expectEqual(@as(u8, 2), usage.snapshot.?.count);
+    clock.elapsed_ms += RETRY_MS_MIN;
+    try std.testing.expect(usage.advance(&request, clock, true).start);
 }
