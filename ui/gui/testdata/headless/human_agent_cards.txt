@@ -21,10 +21,11 @@ wait 800
 move 120 144
 wait "=legacy-review-slug" 3000
 expect "=supervisor"
-wait "Description: No description" 3000
+wait "Task: Tally the rest" 3000
+expect-not "Description: No description"
 expect-not "Description: Tally"
 expect-not "Description: Preserve saved entries"
-dump "Description:"
+dump "Task:"
 shot build/headless-shots/human_agent_cards-legacy-supervisor.png 285 60 470 500 scale 1
 # Opening the worker still selects its unchanged execution transcript.
 click 380 48
