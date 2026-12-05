@@ -50,7 +50,6 @@ pub const TemplateId = enum {
     system_md,
     agy_agent_md,
     agy_mcp_config_json,
-    codex_config_toml,
 };
 
 /// Closed set of argv template placeholders (`{name}`).

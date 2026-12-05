@@ -3274,29 +3274,41 @@ test "backend_integration: codex route, discovery, config deny, usage and resume
     try testing.expect(has_agents_off);
     try testing.expect(has_multi_off);
 
-    // Fake CLI finishes thread/start -> driver sends turn/start.
+    // Fake CLI finishes thread/start -> driver verifies mcpServerStatus/list before turn/start.
     try driver.feed_line(
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":" ++
             "{\"thread\":{\"id\":\"thr-fake-1\"},\"model\":\"gpt-6-luna\"}}",
     );
     try testing.expectEqual(@as(usize, 4), fake_child.written.items.len);
+    const mcp_list_line = fake_child.written.items[3];
     try testing.expect(
-        std.mem.find(u8, fake_child.written.items[3], "\"method\":\"turn/start\"") != null,
+        std.mem.find(u8, mcp_list_line, "\"method\":\"mcpServerStatus/list\"") != null,
+    );
+
+    // Fake CLI reports only ymir -> driver sends turn/start.
+    try driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"data\":[" ++
+            "{\"name\":\"ymir\",\"authStatus\":\"unsupported\",\"tools\":{}," ++
+            "\"resources\":[],\"resourceTemplates\":[]}]}}",
+    );
+    try testing.expectEqual(@as(usize, 5), fake_child.written.items.len);
+    try testing.expect(
+        std.mem.find(u8, fake_child.written.items[4], "\"method\":\"turn/start\"") != null,
     );
 
     // Fake CLI accepts turn/start, sends native approval request, echoes config, usage, and done.
     try driver.feed_line(
-        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":" ++
             "{\"turn\":{\"id\":\"turn-1\",\"status\":\"inProgress\",\"items\":[]}}}",
     );
     try driver.feed_line(
         "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":" ++
             "\"item/commandExecution/requestApproval\",\"params\":{\"command\":\"pwd\"}}",
     );
-    try testing.expectEqual(@as(usize, 5), fake_child.written.items.len);
+    try testing.expectEqual(@as(usize, 6), fake_child.written.items.len);
     try testing.expectEqualStrings(
         "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"decision\":\"decline\"}}",
-        fake_child.written.items[4],
+        fake_child.written.items[5],
     );
 
     // Fake CLI echoes the config it received before the first turn.
@@ -3354,21 +3366,76 @@ test "backend_integration: codex route, discovery, config deny, usage and resume
     try testing.expectEqual(@as(i64, 40), stats.output);
     try testing.expectEqual(@as(i64, 272_000), stats.context_window);
 
-    // 4. Simulated crash + next prompt resumes stored threadId with the same tool restrictions.
+    // 4. Simulated crash + next prompt re-initializes the new child and resumes stored threadId.
     try driver.feed_exit(.{ .code = 1 });
     try driver.agent().prompt(.{ .text = "after restart" });
-    try driver.feed_line(
-        "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"userAgent\":\"fake-codex/0.174.0\"}}",
+    try testing.expectEqual(@as(usize, 7), fake_child.written.items.len);
+    try testing.expect(
+        std.mem.find(u8, fake_child.written.items[6], "\"method\":\"initialize\"") != null,
     );
-    // Find the thread/resume request carrying thr-fake-1 and agents.enabled=false.
+    try driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"userAgent\":\"fake-codex/0.174.0\"}}",
+    );
+    // Find the thread/resume request carrying thr-fake-1 and all tool/reviewer restrictions.
     var saw_resume = false;
     for (fake_child.written.items) |line| {
         if (std.mem.find(u8, line, "\"method\":\"thread/resume\"") != null and
             std.mem.find(u8, line, "\"threadId\":\"thr-fake-1\"") != null and
-            std.mem.find(u8, line, "\"agents\":{\"enabled\":false}") != null)
+            std.mem.find(u8, line, "\"agents\":{\"enabled\":false}") != null and
+            std.mem.find(u8, line, "\"view_image\":false") != null and
+            std.mem.find(u8, line, "\"plugins\":false") != null and
+            std.mem.find(u8, line, "\"approvalsReviewer\":\"user\"") != null)
         {
             saw_resume = true;
         }
     }
     try testing.expect(saw_resume);
+}
+
+test "backend_integration: codex refuses session and kills child on extra MCP server" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fake_clock: FakeClock = .{};
+    var fake_child = FakeChild.init(gpa);
+    defer fake_child.deinit();
+
+    var driver = BackendDriver.init(gpa, io, fake_clock.clock(), .{
+        .product = .codex,
+        .cwd = "/workspace",
+        .default_model = "codex/gpt-6-luna",
+        .test_child_ops = fake_child.ops(),
+    });
+    defer driver.deinit();
+
+    try driver.open();
+    try driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"fake-codex/0.174.0\"}}",
+    );
+    try driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":" ++
+            "{\"thread\":{\"id\":\"thr-1\"},\"model\":\"gpt-6-luna\"}}",
+    );
+    try testing.expectEqual(@as(usize, 4), fake_child.written.items.len);
+    const mcp_list_line = fake_child.written.items[3];
+    try testing.expect(
+        std.mem.find(u8, mcp_list_line, "\"method\":\"mcpServerStatus/list\"") != null,
+    );
+
+    // Extra MCP server "other" -> driver must refuse session and kill child.
+    try driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"data\":[" ++
+            "{\"name\":\"ymir\",\"authStatus\":\"unsupported\",\"tools\":{}," ++
+            "\"resources\":[],\"resourceTemplates\":[]}," ++
+            "{\"name\":\"other\",\"authStatus\":\"unsupported\",\"tools\":{}," ++
+            "\"resources\":[],\"resourceTemplates\":[]}" ++
+            "]}}",
+    );
+    try testing.expect(fake_child.stop_count >= 1);
+    var saw_refusal = false;
+    while (driver.agent().next()) |ev| {
+        if (ev == .note and std.mem.find(u8, ev.note.text, "other") != null) {
+            saw_refusal = true;
+        }
+    }
+    try testing.expect(saw_refusal);
 }

@@ -13,10 +13,14 @@ thread and turn; map `item/agentMessage/delta` to text and `turn/completed` to t
 Use `thread/tokenUsage/updated` counters without summing repeated thread totals or charging prior
 turns on resume. Keep cached input and reasoning output as breakdowns, not extra tokens.
 
-Store generated config and thread state under `.ymir/backends/codex/<session>/`. Restart with the
-stored thread ID, never the CLI's most recent thread. Apply the same tool restrictions on resume.
-Strip API keys and provider overrides. Isolate config from user and project hooks, MCP servers,
-and plugins without changing the user's login or copying credentials into the worktree.
+Store generated `system.md` under `.ymir/backends/codex/<session>/` (no unused `config.toml` is
+written because Codex does not read `CODEX_HOME` from the session folder; all Codex config
+overrides and MCP wiring are passed inline via `-c` flags and JSON-RPC thread/turn params).
+Restart with the stored thread ID, never the CLI's most recent thread, and re-run `initialize` on
+each new child process. Apply the same tool restrictions on resume. Strip `OPENAI_*` and `CODEX_*`
+env overrides by prefix. Because `CODEX_HOME` is stripped and non-ephemeral threads are needed for
+`thread/resume`, the Codex child keeps its own state and thread rollouts (sqlite state, logs,
+memories, shell snapshots, and rollouts) under `~/.codex`; ymir itself writes nothing there.
 
 ## Tool boundary and release condition
 
@@ -86,16 +90,22 @@ empty directory confirms:
 - Passing `-c agents.enabled=false -c features.multi_agent=false -c features.multi_agent_v2=false`
   removes the entire `collaboration` namespace and `<multi_agent_role>` from the model-visible
   tool catalog.
-- Disabling `features.apps`, `features.hooks`, `features.shell_tool`, `features.sleep_tool`,
-  `features.browser_use`, `features.computer_use`, `features.image_generation`, `features.goals`,
-  `features.tool_suggest`, setting `web_search=disabled`, `sandbox_mode=read-only`,
-  `approval_policy=on-request`, `plugins={}`, `model_instructions_file`, and
+- Disabling `features.plugins`, `features.view_image`, `features.apps`, `features.hooks`,
+  `features.shell_tool`, `features.sleep_tool`, `features.browser_use`, `features.computer_use`,
+  `features.image_generation`, `features.goals`, `features.tool_suggest`, setting
+  `web_search=disabled`, `sandbox_mode=read-only`, `approval_policy=on-request`,
+  `approvals_reviewer=user`, `plugins={}`, `model_instructions_file`, and
   `mcp_servers={ymir={...,enabled_tools=["codemode"]}}` passes
-  `codex app-server --strict-config --print-startup-config` and leaves only Ymir's `codemode`
-  MCP tool and inert `functions` helpers.
+  `codex app-server --strict-config --print-startup-config` and removes `view_image` and all
+  native collaboration tools from the catalog.
+- Because `-c mcp_servers={...}` deep-merges into user/project `config.toml` rather than replacing
+  it, `wire_codex` fails closed: after every `thread/start` and `thread/resume`, it calls
+  `mcpServerStatus/list` (paginating through `nextCursor` if present) and refuses the session
+  (fatal error, killing the child) if any MCP server other than `ymir` is present or if the status
+  query fails.
 
 The backend (`server/src/backend/wire_codex.zig`, `products.CODEX`, `BackendDriver`) sets these
-restrictions on both CLI argv (`--strict-config`) and every `thread/start` and `thread/resume`
-request, denies every native approval/tool server request, rejects unknown server requests with
-JSON-RPC `-32601`, and strips `OPENAI_*` and `CODEX_*` env overrides. Pending independent policy
-review.
+restrictions on CLI argv (`--strict-config`), sends `"approvalsReviewer":"user"` on every
+`thread/start`, `thread/resume`, and `turn/start`, denies every native approval/tool server
+request, rejects unknown server requests with JSON-RPC `-32601`, resets adapter state on `.close`
+and child restart, and strips `OPENAI_*` and `CODEX_*` env vars by prefix.

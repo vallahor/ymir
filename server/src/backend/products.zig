@@ -239,7 +239,6 @@ pub const CODEX: Descriptor = .{
     .wire = .codex_app_server,
     .files = &.{
         .{ .path = "system.md", .template = .system_md },
-        .{ .path = "config.toml", .template = .codex_config_toml },
     },
     .argv = &.{
         .{ .tokens = &.{
@@ -252,6 +251,10 @@ pub const CODEX: Descriptor = .{
             "features.multi_agent=false",
             "-c",
             "features.multi_agent_v2=false",
+            "-c",
+            "features.plugins=false",
+            "-c",
+            "features.view_image=false",
             "-c",
             "features.apps=false",
             "-c",
@@ -277,6 +280,8 @@ pub const CODEX: Descriptor = .{
             "-c",
             "approval_policy=on-request",
             "-c",
+            "approvals_reviewer=user",
+            "-c",
             "model_instructions_file=\"{system_file}\"",
             "-c",
             "{mcp_config}",
@@ -288,12 +293,8 @@ pub const CODEX: Descriptor = .{
         "OPENAI_ORG_ID",
         "OPENAI_PROJECT",
         "OPENAI_ORGANIZATION",
-        "CODEX_API_KEY",
-        "CODEX_HOME",
-        "CODEX_MODEL",
-        "CODEX_PROVIDER",
     },
-    .env_drop_prefix = &.{"OPENAI_"},
+    .env_drop_prefix = &.{ "OPENAI_", "CODEX_" },
     .env_set = &.{},
     .tool_name = "mcp__ymir__codemode",
     .inert_tools = &.{},
@@ -391,11 +392,6 @@ pub fn render_template(
             ctx.ymir_server_exe,
             ctx.mcp_socket,
         ),
-        .codex_config_toml => render_codex_config_toml(
-            arena,
-            ctx.ymir_server_exe,
-            ctx.mcp_socket,
-        ),
     };
 }
 
@@ -469,43 +465,6 @@ fn render_agy_mcp_config_json(
     return out.toOwnedSlice(arena);
 }
 
-fn render_codex_config_toml(
-    arena: Allocator,
-    ymir_server_exe: []const u8,
-    mcp_socket: []const u8,
-) Allocator.Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(
-        arena,
-        "sandbox_mode = \"read-only\"\n" ++
-            "approval_policy = \"on-request\"\n" ++
-            "web_search = \"disabled\"\n\n" ++
-            "[agents]\n" ++
-            "enabled = false\n\n" ++
-            "[features]\n" ++
-            "multi_agent = false\n" ++
-            "multi_agent_v2 = false\n" ++
-            "apps = false\n" ++
-            "hooks = false\n" ++
-            "shell_tool = false\n" ++
-            "sleep_tool = false\n" ++
-            "browser_use = false\n" ++
-            "computer_use = false\n" ++
-            "image_generation = false\n" ++
-            "goals = false\n" ++
-            "tool_suggest = false\n\n" ++
-            "[plugins]\n",
-    );
-    if (ymir_server_exe.len > 0 and mcp_socket.len > 0) {
-        try out.appendSlice(arena, "\n[mcp_servers.ymir]\ncommand = ");
-        try wire.append_json_string(&out, arena, ymir_server_exe);
-        try out.appendSlice(arena, "\nargs = [\"--mcp-stdio\", ");
-        try wire.append_json_string(&out, arena, mcp_socket);
-        try out.appendSlice(arena, "]\nenabled_tools = [\"codemode\"]\n");
-    }
-    return out.toOwnedSlice(arena);
-}
-
 fn format_codex_mcp_inline(
     arena: Allocator,
     ymir_server_exe: []const u8,
@@ -564,14 +523,14 @@ pub fn build_placeholder_values(
             .system_md, .agy_agent_md => {
                 system_file = try std.fs.path.join(arena, &.{ launch.folder, f.path });
             },
-            .codex_config_toml => {
-                mcp_config = try format_codex_mcp_inline(
-                    arena,
-                    launch.ymir_server_exe,
-                    launch.mcp_socket,
-                );
-            },
         }
+    }
+    if (desc.wire == .codex_app_server) {
+        mcp_config = try format_codex_mcp_inline(
+            arena,
+            launch.ymir_server_exe,
+            launch.mcp_socket,
+        );
     }
 
     var autocompact: []const u8 = "";
@@ -1074,12 +1033,9 @@ test "backend_products: codex descriptor disables native collaboration and valid
         .system_prompt = "You are Ymir.",
         .rules_block = "<rules/>",
     });
-    try testing.expectEqual(@as(usize, 2), files.len);
-    try testing.expectEqualStrings("config.toml", files[1].path);
-    try testing.expect(std.mem.find(u8, files[1].content, "[agents]\nenabled = false") != null);
-    try testing.expect(
-        std.mem.find(u8, files[1].content, "enabled_tools = [\"codemode\"]") != null,
-    );
+    try testing.expectEqual(@as(usize, 1), files.len);
+    try testing.expectEqualStrings("system.md", files[0].path);
+    try testing.expect(std.mem.find(u8, files[0].content, "You are Ymir.") != null);
 
     const values = try build_placeholder_values(arena, desc, .{
         .folder = "/Users/alice/.ymir/backends/codex/s1",
@@ -1099,4 +1055,60 @@ test "backend_products: codex descriptor disables native collaboration and valid
     try testing.expect(saw_agents_off);
     try testing.expect(saw_multi_off);
     try testing.expect(saw_mcp);
+}
+
+test "backend_products: codex review hardening (plugins, view_image, auto_review, CODEX_*, files)" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const desc = descriptor_by_id("codex") orelse return error.TestUnexpectedResult;
+
+    // N3: only system.md is rendered (no unused config.toml).
+    const files = try render_files(arena, desc, .{
+        .ymir_server_exe = "/usr/local/bin/ymir-server",
+        .mcp_socket = "/tmp/ymir/mcp.sock",
+        .system_prompt = "You are Ymir.",
+        .rules_block = "<rules/>",
+    });
+    try testing.expectEqual(@as(usize, 1), files.len);
+    try testing.expectEqualStrings("system.md", files[0].path);
+
+    // B1, B2, B3: argv disables plugins, view_image, and forces approvals_reviewer=user.
+    const values = try build_placeholder_values(arena, desc, .{
+        .folder = "/Users/alice/.ymir/backends/codex/s1",
+        .home = "/Users/alice",
+        .ymir_server_exe = "/usr/local/bin/ymir-server",
+        .mcp_socket = "/tmp/ymir/mcp.sock",
+    });
+    const argv = try descriptor.resolve_argv(arena, "/opt/homebrew/bin/codex", desc, values);
+    var saw_plugins_off = false;
+    var saw_view_image_off = false;
+    var saw_reviewer_user = false;
+    var saw_mcp = false;
+    for (argv) |tok| {
+        if (std.mem.find(u8, tok, "features.plugins=false") != null) saw_plugins_off = true;
+        if (std.mem.find(u8, tok, "features.view_image=false") != null) saw_view_image_off = true;
+        if (std.mem.find(u8, tok, "approvals_reviewer=user") != null) saw_reviewer_user = true;
+        if (std.mem.find(u8, tok, "mcp_servers={ymir={") != null) saw_mcp = true;
+    }
+    try testing.expect(saw_plugins_off);
+    try testing.expect(saw_view_image_off);
+    try testing.expect(saw_reviewer_user);
+    try testing.expect(saw_mcp);
+
+    // N1: every CODEX_* env var is dropped by prefix.
+    var runner_env: std.process.Environ.Map = .init(arena);
+    try runner_env.put("CODEX_CUSTOM_OVERRIDE", "1");
+    try runner_env.put("CODEX_HOME", "/tmp/custom");
+    try runner_env.put("OPENAI_EXTRA", "secret");
+    try runner_env.put("PATH", "/usr/bin");
+    const env = try BackendChild.build_env(arena, &runner_env, desc, "/tmp/t", &.{});
+    var saw_path = false;
+    for (env) |entry| {
+        try testing.expect(!std.mem.startsWith(u8, entry, "CODEX_"));
+        try testing.expect(!std.mem.startsWith(u8, entry, "OPENAI_"));
+        if (std.mem.startsWith(u8, entry, "PATH=")) saw_path = true;
+    }
+    try testing.expect(saw_path);
 }

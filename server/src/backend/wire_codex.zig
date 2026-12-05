@@ -13,12 +13,15 @@ pub const DEFAULT_TOOL_NAME = "mcp__ymir__codemode";
 pub const DEFAULT_LOGIN_HINT = "codex login";
 
 const METHOD_NOT_FOUND_CODE: i64 = -32601;
+const ALLOWED_MCP_SERVER_NAME = "ymir";
+const MAX_MCP_STATUS_PAGES: u8 = 32;
 
 /// Closed set of outbound JSON-RPC call kinds tracked by numeric `id`.
 const PendingCall = enum {
     initialize,
     thread_start,
     thread_resume,
+    mcp_server_status_list,
     turn_start,
     turn_interrupt,
 };
@@ -75,6 +78,8 @@ cwd: []u8 = &.{},
 model: []u8 = &.{},
 level: []u8 = &.{},
 resume_thread_id: []u8 = &.{},
+pending_ready_model: []u8 = &.{},
+mcp_status_pages: u8 = 0,
 prev_total: TokenTotals = .{},
 resume_baseline_pending: bool = false,
 denied_approvals: u32 = 0,
@@ -100,6 +105,7 @@ pub fn deinit(self: *CodexAdapter) void {
     free_slice(self.gpa, self.model);
     free_slice(self.gpa, self.level);
     free_slice(self.gpa, self.resume_thread_id);
+    free_slice(self.gpa, self.pending_ready_model);
 }
 
 /// Encodes one normalized layer 3 command into outbound JSON-RPC lines and/or events.
@@ -155,7 +161,19 @@ pub fn encode(
             try replace_owned(self.gpa, &self.level, l.level);
         },
         .permission_answer => {},
-        .close => {},
+        .close => {
+            self.initialized = false;
+            self.pending.clearRetainingCapacity();
+            free_slice(self.gpa, self.thread_id);
+            self.thread_id = &.{};
+            free_slice(self.gpa, self.active_turn_id);
+            self.active_turn_id = &.{};
+            free_slice(self.gpa, self.pending_ready_model);
+            self.pending_ready_model = &.{};
+            self.mcp_status_pages = 0;
+            self.prev_total = .{};
+            self.resume_baseline_pending = false;
+        },
     }
 
     return .{
@@ -259,7 +277,7 @@ fn handle_response(
         else
             "Codex app-server request failed";
         switch (kind) {
-            .initialize, .thread_start => {
+            .initialize, .thread_start, .mcp_server_status_list => {
                 try events.append(arena, .{ .err = .{ .class = .fatal, .message = text } });
             },
             .thread_resume => {
@@ -299,12 +317,16 @@ fn handle_response(
             self.resume_baseline_pending = (kind == .thread_resume);
             const reported_model = wire.json_str(result, "model");
             const active_model = if (reported_model.len > 0) reported_model else self.model;
-            try events.append(arena, .{
-                .ready = .{
-                    .session_id = try arena.dupe(u8, self.thread_id),
-                    .model = try arena.dupe(u8, active_model),
-                },
-            });
+            try replace_owned(self.gpa, &self.pending_ready_model, active_model);
+            self.mcp_status_pages = 0;
+            const req_id_mcp = try self.alloc_call(.mcp_server_status_list);
+            try lines.append(
+                arena,
+                try format_mcp_server_status_list(arena, req_id_mcp, self.thread_id, ""),
+            );
+        },
+        .mcp_server_status_list => {
+            try self.handle_mcp_server_status_list(arena, result, lines, events);
         },
         .turn_start => {
             const turn_obj = wire.json_field(result, "turn");
@@ -315,6 +337,84 @@ fn handle_response(
         },
         .turn_interrupt => {},
     }
+}
+
+fn handle_mcp_server_status_list(
+    self: *CodexAdapter,
+    arena: Allocator,
+    result: std.json.Value,
+    lines: *std.ArrayList([]const u8),
+    events: *std.ArrayList(wire.Event),
+) Allocator.Error!void {
+    const data_val = wire.json_field(result, "data") orelse {
+        try events.append(arena, .{
+            .err = .{
+                .class = .fatal,
+                .message = "Codex mcpServerStatus/list returned invalid response; refusing session",
+            },
+        });
+        return;
+    };
+    if (data_val != .array) {
+        try events.append(arena, .{
+            .err = .{
+                .class = .fatal,
+                .message = "Codex mcpServerStatus/list returned invalid response; refusing session",
+            },
+        });
+        return;
+    }
+
+    var extra: std.ArrayList([]const u8) = .empty;
+    for (data_val.array.items) |item| {
+        const name = wire.json_str(item, "name");
+        if (name.len == 0) {
+            try extra.append(arena, "<unnamed>");
+        } else if (!std.mem.eql(u8, name, ALLOWED_MCP_SERVER_NAME)) {
+            try extra.append(arena, name);
+        }
+    }
+    if (extra.items.len > 0) {
+        const joined = try std.mem.join(arena, ", ", extra.items);
+        const msg = try std.fmt.allocPrint(
+            arena,
+            "Codex exposed MCP servers other than ymir ({s}); refusing session",
+            .{joined},
+        );
+        try events.append(arena, .{ .err = .{ .class = .fatal, .message = msg } });
+        return;
+    }
+
+    const next_cursor = wire.json_str(result, "nextCursor");
+    if (next_cursor.len > 0) {
+        if (self.mcp_status_pages >= MAX_MCP_STATUS_PAGES) {
+            try events.append(arena, .{
+                .err = .{
+                    .class = .fatal,
+                    .message = "Codex mcpServerStatus/list exceeded page limit; refusing session",
+                },
+            });
+            return;
+        }
+        self.mcp_status_pages += 1;
+        const req_id_mcp = try self.alloc_call(.mcp_server_status_list);
+        try lines.append(
+            arena,
+            try format_mcp_server_status_list(arena, req_id_mcp, self.thread_id, next_cursor),
+        );
+        return;
+    }
+
+    const active_model = if (self.pending_ready_model.len > 0)
+        self.pending_ready_model
+    else
+        self.model;
+    try events.append(arena, .{
+        .ready = .{
+            .session_id = try arena.dupe(u8, self.thread_id),
+            .model = try arena.dupe(u8, active_model),
+        },
+    });
 }
 
 fn handle_server_request(
@@ -551,9 +651,12 @@ fn diff_totals(curr: TokenTotals, prev: TokenTotals) TokenTotals {
 /// collaboration, shell, apps, hooks, browser, computer use, and web search stay disabled.
 pub const THREAD_RESTRICTIONS_CONFIG_JSON =
     "{\"agents\":{\"enabled\":false}," ++
+    "\"approvals_reviewer\":\"user\"," ++
     "\"features\":{" ++
     "\"multi_agent\":false," ++
     "\"multi_agent_v2\":false," ++
+    "\"plugins\":false," ++
+    "\"view_image\":false," ++
     "\"apps\":false," ++
     "\"hooks\":false," ++
     "\"shell_tool\":false," ++
@@ -599,7 +702,7 @@ fn format_thread_start(
         arena,
         "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"thread/start\"," ++
             "\"params\":{{\"sandbox\":\"read-only\",\"approvalPolicy\":\"on-request\"," ++
-            "\"config\":{s}",
+            "\"approvalsReviewer\":\"user\",\"config\":{s}",
         .{ req_id, THREAD_RESTRICTIONS_CONFIG_JSON },
     );
     if (cwd.len > 0) {
@@ -630,7 +733,8 @@ fn format_thread_resume(
     try wire.append_json_string(&out, arena, thread_id);
     try out.appendSlice(
         arena,
-        ",\"sandbox\":\"read-only\",\"approvalPolicy\":\"on-request\",\"config\":" ++
+        ",\"sandbox\":\"read-only\",\"approvalPolicy\":\"on-request\"," ++
+            "\"approvalsReviewer\":\"user\",\"config\":" ++
             THREAD_RESTRICTIONS_CONFIG_JSON,
     );
     if (cwd.len > 0) {
@@ -681,7 +785,8 @@ fn format_turn_start(
     }
     try out.appendSlice(
         arena,
-        "],\"approvalPolicy\":\"on-request\",\"sandboxPolicy\":{\"type\":\"readOnly\"}",
+        "],\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"user\"," ++
+            "\"sandboxPolicy\":{\"type\":\"readOnly\"}",
     );
     if (self.model.len > 0) {
         try out.appendSlice(arena, ",\"model\":");
@@ -690,6 +795,31 @@ fn format_turn_start(
     if (self.level.len > 0) {
         try out.appendSlice(arena, ",\"effort\":");
         try wire.append_json_string(&out, arena, self.level);
+    }
+    try out.appendSlice(arena, "}}");
+    return out.toOwnedSlice(arena);
+}
+
+fn format_mcp_server_status_list(
+    arena: Allocator,
+    req_id: i64,
+    thread_id: []const u8,
+    cursor: []const u8,
+) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(
+        arena,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"mcpServerStatus/list\"," ++
+            "\"params\":{{\"detail\":\"toolsAndAuthOnly\"",
+        .{req_id},
+    );
+    if (thread_id.len > 0) {
+        try out.appendSlice(arena, ",\"threadId\":");
+        try wire.append_json_string(&out, arena, thread_id);
+    }
+    if (cursor.len > 0) {
+        try out.appendSlice(arena, ",\"cursor\":");
+        try wire.append_json_string(&out, arena, cursor);
     }
     try out.appendSlice(arena, "}}");
     return out.toOwnedSlice(arena);
@@ -816,15 +946,27 @@ test "wire_codex: handshake sets agents.enabled=false before first turn and stre
         std.mem.find(u8, init_out.lines[1], "\"approvalPolicy\":\"on-request\"") != null,
     );
 
-    // Response to thread/start -> ready with thread id.
+    // Response to thread/start -> mcpServerStatus/list check before ready.
     const thread_out = try adapter.decode(
         arena,
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":" ++
             "{\"thread\":{\"id\":\"thr-1\"},\"model\":\"gpt-6-luna\"}}",
     );
-    try testing.expectEqual(@as(usize, 1), thread_out.events.len);
-    try testing.expectEqualStrings("thr-1", thread_out.events[0].ready.session_id);
-    try testing.expectEqualStrings("gpt-6-luna", thread_out.events[0].ready.model);
+    try testing.expectEqual(@as(usize, 0), thread_out.events.len);
+    try testing.expectEqual(@as(usize, 1), thread_out.lines.len);
+    try testing.expect(
+        std.mem.find(u8, thread_out.lines[0], "\"method\":\"mcpServerStatus/list\"") != null,
+    );
+
+    const status_out = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"data\":[" ++
+            "{\"name\":\"ymir\",\"authStatus\":\"unsupported\",\"tools\":{}," ++
+            "\"resources\":[],\"resourceTemplates\":[]}]}}",
+    );
+    try testing.expectEqual(@as(usize, 1), status_out.events.len);
+    try testing.expectEqualStrings("thr-1", status_out.events[0].ready.session_id);
+    try testing.expectEqualStrings("gpt-6-luna", status_out.events[0].ready.model);
 
     // Prompt -> turn/start.
     const prompt_out = try adapter.encode(arena, .{
@@ -838,7 +980,7 @@ test "wire_codex: handshake sets agents.enabled=false before first turn and stre
     // turn/start response binds turn id.
     _ = try adapter.decode(
         arena,
-        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":" ++
             "{\"turn\":{\"id\":\"turn-1\",\"status\":\"inProgress\",\"items\":[]}}}",
     );
 
@@ -978,12 +1120,18 @@ test "wire_codex: token usage avoids double-counting and skips prior turns on re
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":" ++
             "{\"thread\":{\"id\":\"thr-prev\"},\"model\":\"gpt-6-luna\"}}",
     );
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"data\":[" ++
+            "{\"name\":\"ymir\",\"authStatus\":\"unsupported\",\"tools\":{}," ++
+            "\"resources\":[],\"resourceTemplates\":[]}]}}",
+    );
 
     // Start new turn on resumed thread.
     _ = try adapter.encode(arena, .{ .prompt = .{ .blocks = &.{.{ .text = "next" }} } });
     _ = try adapter.decode(
         arena,
-        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":" ++
             "{\"turn\":{\"id\":\"turn-2\",\"status\":\"inProgress\",\"items\":[]}}}",
     );
 
@@ -1012,4 +1160,108 @@ test "wire_codex: token usage avoids double-counting and skips prior turns on re
     const u_dup = try adapter.decode(arena, usage_frame);
     try testing.expectEqual(@as(usize, 1), u_dup.events.len);
     try testing.expect(u_dup.events[0] == .context);
+}
+
+test "wire_codex: fails closed when mcpServerStatus/list reports extra MCP server" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var adapter = try CodexAdapter.init(testing.allocator, DEFAULT_TOOL_NAME);
+    defer adapter.deinit();
+
+    _ = try adapter.encode(arena, .{
+        .start = .{ .cwd = "/workspace", .model = "gpt-6-luna" },
+    });
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"codex/0.174.0\"}}",
+    );
+
+    // thread/start must trigger mcpServerStatus/list and must NOT emit ready yet.
+    const thread_out = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":" ++
+            "{\"thread\":{\"id\":\"thr-1\"},\"model\":\"gpt-6-luna\"}}",
+    );
+    try testing.expectEqual(@as(usize, 0), thread_out.events.len);
+    try testing.expectEqual(@as(usize, 1), thread_out.lines.len);
+    try testing.expect(
+        std.mem.find(u8, thread_out.lines[0], "\"method\":\"mcpServerStatus/list\"") != null,
+    );
+
+    // Extra server "other" alongside "ymir" must emit a fatal error (no ready).
+    const status_out = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"data\":[" ++
+            "{\"name\":\"ymir\",\"authStatus\":\"unsupported\",\"tools\":{}," ++
+            "\"resources\":[],\"resourceTemplates\":[]}," ++
+            "{\"name\":\"other\",\"authStatus\":\"unsupported\",\"tools\":{}," ++
+            "\"resources\":[],\"resourceTemplates\":[]}" ++
+            "]}}",
+    );
+    try testing.expectEqual(@as(usize, 1), status_out.events.len);
+    try testing.expectEqual(wire.ErrorClass.fatal, status_out.events[0].err.class);
+    try testing.expect(std.mem.find(u8, status_out.events[0].err.message, "other") != null);
+}
+
+test "wire_codex: enforces view_image=false, plugins=false, and approvalsReviewer=user" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var adapter = try CodexAdapter.init(testing.allocator, DEFAULT_TOOL_NAME);
+    defer adapter.deinit();
+
+    _ = try adapter.encode(arena, .{
+        .start = .{ .cwd = "/workspace", .model = "gpt-6-luna" },
+    });
+    const init_out = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"codex/0.174.0\"}}",
+    );
+    const ts_line = init_out.lines[1];
+    try testing.expect(std.mem.find(u8, ts_line, "\"view_image\":false") != null);
+    try testing.expect(std.mem.find(u8, ts_line, "\"plugins\":false") != null);
+    try testing.expect(std.mem.find(u8, ts_line, "\"approvalsReviewer\":\"user\"") != null);
+
+    // Complete thread/start and mcpServerStatus/list (ymir only) -> ready.
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":" ++
+            "{\"thread\":{\"id\":\"thr-1\"},\"model\":\"gpt-6-luna\"}}",
+    );
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"data\":[" ++
+            "{\"name\":\"ymir\",\"authStatus\":\"unsupported\",\"tools\":{}," ++
+            "\"resources\":[],\"resourceTemplates\":[]}]}}",
+    );
+
+    // turn/start must also send approvalsReviewer=user.
+    const turn_out = try adapter.encode(arena, .{
+        .prompt = .{ .blocks = &.{.{ .text = "hi" }} },
+    });
+    try testing.expect(
+        std.mem.find(u8, turn_out.lines[0], "\"approvalsReviewer\":\"user\"") != null,
+    );
+
+    // Close + restart with resume must re-send initialize and then thread/resume with restrictions.
+    _ = try adapter.encode(arena, .close);
+    const restart_out = try adapter.encode(arena, .{
+        .start = .{ .cwd = "/workspace", .model = "gpt-6-luna", .@"resume" = "thr-1" },
+    });
+    try testing.expectEqual(@as(usize, 1), restart_out.lines.len);
+    try testing.expect(
+        std.mem.find(u8, restart_out.lines[0], "\"method\":\"initialize\"") != null,
+    );
+    const reinit_out = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"userAgent\":\"codex/0.174.0\"}}",
+    );
+    const resume_line = reinit_out.lines[1];
+    try testing.expect(std.mem.find(u8, resume_line, "\"method\":\"thread/resume\"") != null);
+    try testing.expect(std.mem.find(u8, resume_line, "\"view_image\":false") != null);
+    try testing.expect(std.mem.find(u8, resume_line, "\"plugins\":false") != null);
+    try testing.expect(std.mem.find(u8, resume_line, "\"approvalsReviewer\":\"user\"") != null);
 }

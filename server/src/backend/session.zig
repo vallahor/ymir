@@ -1114,7 +1114,11 @@ fn start_child(self: *Session, fresh_session: bool) Allocator.Error!void {
             self.state = .starting;
             var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
             defer arena_state.deinit();
-            const out = try self.adapter.encode(arena_state.allocator(), .{
+            const arena = arena_state.allocator();
+            if (self.desc.wire == .codex_app_server) {
+                _ = try self.adapter.encode(arena, .close);
+            }
+            const out = try self.adapter.encode(arena, .{
                 .start = .{
                     .cwd = self.cwd,
                     .model = self.model,
