@@ -9917,11 +9917,13 @@ test "harness files: refused FIFO read neither opens nor releases a blocked writ
 
     const Writer = struct {
         path: [std.posix.PATH_MAX - 1:0]u8,
+        ready: std.Io.Event = .unset,
         opened: std.atomic.Value(bool) = .init(false),
         cancel: std.atomic.Value(bool) = .init(false),
         wrote: std.atomic.Value(isize) = .init(-99),
 
         fn run(w: *@This()) void {
+            w.ready.set(testing.io);
             const fd = std.c.open(&w.path, .{ .ACCMODE = .WRONLY });
             w.opened.store(true, .release);
             if (fd < 0) return;
@@ -9944,7 +9946,9 @@ test "harness files: refused FIFO read neither opens nor releases a blocked writ
         thread.join();
     }
 
-    try testing.io.sleep(.fromMilliseconds(50), .awake);
+    try writer.ready.waitTimeout(testing.io, .{
+        .duration = .{ .clock = .awake, .raw = .fromSeconds(5) },
+    });
     try testing.expect(!writer.opened.load(.acquire));
 
     const context: Context = .{ .io = io, .root = root };
@@ -9952,8 +9956,6 @@ test "harness files: refused FIFO read neither opens nor releases a blocked writ
     try testing.expect(res.failed);
     try testing.expect(std.mem.find(u8, res.text, "not a regular file") != null);
     try testing.expectEqual(@as(usize, 0), Probe.opens);
-
-    try testing.io.sleep(.fromMilliseconds(50), .awake);
     try testing.expect(!writer.opened.load(.acquire));
 
     const rd = std.c.open(&full_z, .{ .ACCMODE = .RDONLY });

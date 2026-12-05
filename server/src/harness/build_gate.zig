@@ -344,12 +344,17 @@ const Waiter = struct {
     config: Config,
     stop: std.atomic.Value(bool) = .init(false),
     taken: std.atomic.Value(bool) = .init(false),
+    waiting: Io.Event = .unset,
+    done: ?*Io.Event = null,
     result: Taken = .unlimited,
     lines: u32 = 0,
 
     fn publish(context: *anyopaque, line: []const u8) void {
         const waiter: *Waiter = @ptrCast(@alignCast(context));
-        if (std.mem.eql(u8, line, "waiting: build (2/2 held)")) waiter.lines += 1;
+        if (std.mem.eql(u8, line, "waiting: build (2/2 held)")) {
+            waiter.lines += 1;
+            waiter.waiting.set(testing.io);
+        }
     }
 
     fn run(waiter: *Waiter) void {
@@ -358,6 +363,7 @@ const Waiter = struct {
             .publish = publish,
         });
         waiter.taken.store(true, .release);
+        if (waiter.done) |ev| ev.set(testing.io);
     }
 };
 
@@ -376,7 +382,9 @@ test "build gate: a third build waits while two hold the slots, then takes the f
     try testing.expect(take(io, config, &never, 0, null) == .timed_out);
     var waiter: Waiter = .{ .config = config };
     const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
-    try io.sleep(.fromMilliseconds(3 * POLL_MS), .awake);
+    try waiter.waiting.waitTimeout(io, .{
+        .duration = .{ .clock = .awake, .raw = .fromSeconds(5) },
+    });
     try testing.expect(!waiter.taken.load(.acquire));
     first.release(io);
     thread.join();
@@ -400,20 +408,26 @@ test "build gate: waiters hold no slot, a stop ends a wait, no folder means no l
     var first = take(io, config, &never, 0, null).slot;
     var second = take(io, config, &never, 0, null).slot;
     // Two waiters while all slots are held (lesson 130): one release lets one in, not none.
-    var waiters: [2]Waiter = .{ .{ .config = config }, .{ .config = config } };
+    var any_taken: Io.Event = .unset;
+    var waiters: [2]Waiter = .{
+        .{ .config = config, .done = &any_taken },
+        .{ .config = config, .done = &any_taken },
+    };
     var threads: [2]std.Thread = undefined;
     for (&threads, &waiters) |*thread, *waiter| {
         thread.* = try std.Thread.spawn(.{}, Waiter.run, .{waiter});
     }
-    first.release(io);
-    var taken_count: u32 = 0;
-    // Each pass waits one poll; the bound is the waiters' own time limit.
-    for (0..150) |_| {
-        taken_count = @intFromBool(waiters[0].taken.load(.acquire)) +
-            @intFromBool(waiters[1].taken.load(.acquire));
-        if (taken_count > 0) break;
-        try io.sleep(.fromMilliseconds(POLL_MS), .awake);
+    for (&waiters) |*waiter| {
+        try waiter.waiting.waitTimeout(io, .{
+            .duration = .{ .clock = .awake, .raw = .fromSeconds(5) },
+        });
     }
+    first.release(io);
+    try any_taken.waitTimeout(io, .{
+        .duration = .{ .clock = .awake, .raw = .fromSeconds(30) },
+    });
+    const taken_count: u32 = @intFromBool(waiters[0].taken.load(.acquire)) +
+        @intFromBool(waiters[1].taken.load(.acquire));
     try testing.expectEqual(1, taken_count);
     const late: u32 = if (waiters[0].taken.load(.acquire)) 1 else 0;
     waiters[late].stop.store(true, .release);

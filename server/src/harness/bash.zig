@@ -1410,11 +1410,25 @@ test "harness bash: timeout ends the slot if stack allocation fails" {
     defer shells.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
     var call: status.Call = .{};
-    const id = try shells.submit(.{ .command = "exec sleep 300", .keep_group = true });
-    for (0..500) |_| {
-        if (shells.shell_pid(id) > 1) break;
-        try io.sleep(.fromMilliseconds(10), .awake);
-    } else return error.TestUnexpectedResult;
+    const fifo_path = try arena.printSentinel("{s}/ready.fifo", .{root}, 0);
+    const mkfifo_fn = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    }.mkfifo;
+    try testing.expectEqual(@as(c_int, 0), mkfifo_fn(fifo_path, 0o600));
+    const ready_fd = std.c.open(fifo_path, .{
+        .ACCMODE = .RDWR,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+    });
+    try testing.expect(ready_fd >= 0);
+    defer _ = std.c.close(ready_fd);
+    const id = try shells.submit(.{
+        .command = "echo ok > ready.fifo; exec sleep 300",
+        .keep_group = true,
+    });
+    var pfd = [1]std.c.pollfd{.{ .fd = ready_fd, .events = std.c.POLL.IN, .revents = 0 }};
+    try testing.expect(std.c.poll(&pfd, 1, 5_000) > 0);
+    try testing.expect(shells.shell_pid(id) > 1);
     const stack = try wait_foreground(
         testing.failing_allocator,
         &shells,

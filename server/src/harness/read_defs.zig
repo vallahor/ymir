@@ -4560,11 +4560,11 @@ test "read defs: bounded_read defaults, errors, direct cancel ignored, batch can
 
     const PreCancel = struct {
         native: *Native,
-        triggered: std.atomic.Value(bool) = .init(false),
+        triggered: std.Io.Event = .unset,
         fn cancel(ctx: ?*anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.native.stop.store(true, .release);
-            self.triggered.store(true, .release);
+            self.triggered.set(testing.io);
         }
     };
     const replies = [_]fake.Reply{
@@ -4616,11 +4616,9 @@ test "read defs: bounded_read defaults, errors, direct cancel ignored, batch can
     native.tools = agent_tools.of(&harness);
     const batch_agent = native.agent();
     try batch_agent.prompt(.{ .text = "read absent" });
-    var waited: u32 = 0;
-    while (waited < 5_000 and !pre_cancel.triggered.load(.acquire)) : (waited += 1) {
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
-    }
-    try testing.expect(pre_cancel.triggered.load(.acquire));
+    try pre_cancel.triggered.waitTimeout(testing.io, .{
+        .duration = .{ .clock = .awake, .raw = .fromSeconds(5) },
+    });
     try testing.expect(batch_agent.abort());
     try testing.expect(batch_agent.next() == null);
     const messages = native.history.items();
