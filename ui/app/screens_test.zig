@@ -3252,6 +3252,58 @@ test "app right pane: an untrusted tree reads its diff at once; Trust stays one 
     try testing.expect(!app.status.untrusted);
 }
 
+fn set_trust(app: *App, arena: std.mem.Allocator, state_text: []const u8) !void {
+    const state = try std.json.parseFromSliceLeaky(wire.Value, arena, state_text, .{});
+    app.status.set_setting(.{ .key = "x-ymir/state", .value = state });
+}
+
+// Trust sits in the status row's gap left of "…": src/gui/app_trust.odin:13-31 (a0301b53d);
+// the tip is its i18n trust_tip, src/i18n/i18n.odin:794.
+// no reference test: git grep -n -i trust a0301b53d -- 'src/gui/*_test.odin' (none)
+test "app status: Trust draws only for an untrusted tree; its tip names ymir --trust DIR" {
+    var app: App = undefined;
+    try diff_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const trusted = "{\"workspaceTrust\":{\"root\":\"\",\"trusted\":true}}";
+    const untrusted = "{\"workspaceTrust\":{\"root\":\"/work/p\",\"trusted\":false}}";
+    // No trust state and a trusted state: the button is never drawn.
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("status_trust") == null);
+    try set_trust(&app, arena, trusted);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("status_trust") == null);
+    // Untrusted: a visible button left of "…" in the window.
+    try set_trust(&app, arena, untrusted);
+    _ = try t.settle(ctx, &app);
+    const button = ctx.box_of(ctx.find_tag("status_trust") orelse
+        return error.TrustMissing) orelse return error.TrustMissing;
+    const more = ctx.box_of(ctx.find_tag("status_more") orelse
+        return error.MoreMissing) orelse return error.MoreMissing;
+    try testing.expect(button.width > 0 and button.height > 0);
+    try testing.expect(button.x >= 0 and button.y >= 0);
+    try testing.expect(button.x + button.width <= more.x);
+    try testing.expect(button.y + button.height <= 900);
+    const tip = "/work/p is not trusted yet: its AGENTS.md, skills, .ymir/checks.json, " ++
+        ".ymir/roots.json and shared settings do not reach the agent.\nTrust it only if you " ++
+        "know where it comes from (also /ymir-trust or ymir --trust DIR)";
+    try testing.expectEqualStrings(tip, try toolbar_tip(&t, ctx, &app, "status_trust"));
+    // A click sends the trust turn and hides the button; the trusted state keeps it hidden.
+    try t.click_tag(ctx, "status_trust");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(app_file.Intent.trust, app.take_intent());
+    try testing.expect(ctx.find_tag("status_trust") == null);
+    try set_trust(&app, arena, trusted);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("status_trust") == null);
+}
+
 const ToastScreen = union(enum) {
     app: *App,
     gallery: *ymui.gallery.Gallery,
