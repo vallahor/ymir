@@ -61,6 +61,7 @@ const PathCache = @import("PathCache.zig");
 const rich_block = @import("rich_block.zig");
 const rich_view = @import("rich_block_view.zig");
 const ask = @import("ask.zig");
+const prompt_footer = @import("prompt_footer.zig");
 const turn_card = @import("turn_card.zig");
 const turn_fold = @import("turn_fold.zig");
 const tool_row = @import("tool_row.zig");
@@ -663,9 +664,10 @@ pub const View = struct {
     /// Pending image path to open in panel when requested from image context menu.
     open_image_bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
     open_image_len: u16 = 0,
-    /// Pending blockquote citation text from clicking "Cite" on a timeline selection.
+    /// Pending blockquote citation text from the selection toolbar.
     cite_bytes: [8192]u8 = undefined,
     cite_len: u16 = 0,
+    cite_action: CiteAction = .cite,
     /// Recently cited timeline rows keyed by Wyhash of the trimmed blockquote body.
     cite_sources: [16]CiteSource = @splat(.{}),
     cite_source_next: u8 = 0,
@@ -973,11 +975,20 @@ pub const View = struct {
         view.run_len = @intCast(writer.buffered().len);
     }
 
-    pub fn take_cite(view: *View) ?[]const u8 {
+    pub const CiteAction = enum(u8) { cite, reply, reply_voice };
+
+    pub const CiteRequest = struct {
+        body: []const u8,
+        action: CiteAction,
+    };
+
+    pub fn take_cite(view: *View) ?CiteRequest {
         if (view.cite_len == 0) return null;
         const len = view.cite_len;
+        const action = view.cite_action;
         view.cite_len = 0;
-        return view.cite_bytes[0..len];
+        view.cite_action = .cite;
+        return .{ .body = view.cite_bytes[0..len], .action = action };
     }
 
     fn fence_wraps(view: *const View, block: BlockKey, wrap_lines: bool) bool {
@@ -1143,6 +1154,7 @@ pub const View = struct {
         view.output_scrolls.clearRetainingCapacity();
         view.output_box_count = 0;
         view.cite_len = 0;
+        view.cite_action = .cite;
         view.open = .empty;
         view.groups_open = .empty;
         view.groups_touched = .empty;
@@ -3940,6 +3952,8 @@ pub const DrawOptions = struct {
     rail_hidden: bool = false,
     /// A fixed time zone offset for the notice times; null: the local offset.
     tz_offset_s: ?i64 = null,
+    /// Current composer voice state: Reply with voice shows only when idle.
+    voice: prompt_footer.Voice = .off,
     /// The image loader and cache: the sent images of the user messages show under their
     /// bubbles; null: no images.
     images: ?*ImagePipeline = null,
@@ -5279,7 +5293,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     if (!cells and !view.ctx_menu.open and view.selection.is_citable(sources)) {
         if (ctx.target_of(window.id)) |target| {
-            try draw_cite_button(view, timeline, ctx, target.box);
+            try draw_selection_toolbar(view, timeline, ctx, target.box, options.voice);
         }
     }
     if (ctx.target_of(window.id)) |target| {
@@ -5302,16 +5316,14 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if (!cells) {
         var menu_items: [ctx_menu.ROWS_MAX]ctx_menu.MenuItem = undefined;
         const items: []const ctx_menu.MenuItem = switch (view.ctx_menu.kind) {
-            .selection => view.ctx_menu.selection_rows(.{}, &menu_items),
+            .selection => view.ctx_menu.selection_rows(&menu_items),
             .image => ctx_menu.CtxMenu.image_rows(.{}, &menu_items),
             else => &.{},
         };
         const chosen = try view.ctx_menu.show(ctx, items, options.has_dialog);
         if (chosen) |action| switch (action) {
-            .copy_selection, .copy_selection_markdown => {
-                const format: @import("timeline_selection.zig").Format =
-                    if (action == .copy_selection) .plain else .markdown;
-                _ = try view.selection.copy_selected(ctx, sources, format);
+            .copy_selection => {
+                _ = try view.selection.copy_selected(ctx, sources, .plain);
             },
             .open_image_panel => {
                 if (view.ctx_menu.path().len > 0) view.request_open_image(view.ctx_menu.path());
@@ -5321,62 +5333,114 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
 }
 
-/// Floating "Cite" pill shown below an assistant-message selection (`app_select.odin:426-437`).
-/// The Cite button by the selection's end, inside the list box `list`: under the end, or over
-/// it when it does not fit under it.
-/// reference: src/gui/app_select.odin:425-432
-fn draw_cite_button(
+/// Floating icon toolbar shown by an assistant-message selection end inside `list`:
+/// Cite, Reply, and (when voice is idle) Reply with voice.
+fn draw_selection_toolbar(
     view: *View,
     timeline: *const Timeline,
     ctx: *Context,
     list: ymui.metrics.Rect,
+    voice: prompt_footer.Voice,
 ) Error!void {
     const sources = view.selection_sources(timeline);
     const end_b = view.selection.end_box(ctx, sources) orelse return;
-    const scale = rich_scale(ctx);
-    const pad_y = 6 * scale;
-    const inset = 4 * scale;
-    const width = ctx.text_advance(.small, "Cite") + 40 * scale;
-    const height = 26 * scale;
+    const fits = view.selection.cite_fits(sources, ctx_menu.CITE_MAX);
+    const show_voice = voice == .idle;
+    const pad_y = ctx.metrics.gap(.toolbar_pad);
+    const inset = ctx.metrics.gap(.sm);
+    const side = ctx.metrics.control_height(.default);
+    const pad: f32 = @floatFromInt(ctx.metrics.space(.menu_hover_inset) +
+        ctx.metrics.border(.thin));
+    const btn_gap = ctx.metrics.gap(.xs);
+    const count: f32 = if (show_voice) 3 else 2;
+    const width = count * side + (count - 1) * btn_gap + 2 * pad;
+    const height = side + 2 * pad;
     const x = std.math.clamp(
         end_b.x - width / 2,
         list.x + inset,
         @max(list.x + inset, list.x + list.width - width - inset),
     );
     var y = end_b.y + end_b.height + pad_y;
-    if (y + height > list.y + list.height) y = end_b.y - pad_y - height;
-    _ = try ymui.Overlay.new()
+    const above = y + height > list.y + list.height;
+    if (above) y = end_b.y - pad_y - height;
+    const bar_id = try ymui.Overlay.new()
         .layer(.menu)
         .origin(.{ .x = x, .y = y })
         .occlusion(.except_scroll)
-        .shadow(false)
+        .shadow(true)
         .card(.{
+            .tag = "selection_toolbar",
             .direction = .row,
-            .padding = .none,
-            .fill = .none,
-            .border = .none,
-            .radius = .none,
+            .padding = .menu_hover_inset,
+            .gap = .xs,
+            .fill = .surface,
+            .border = .thin,
+            .border_color = .border_focus,
+            .radius = .card,
+            .align_y = .center,
         })
         .begin(ctx, @src());
     defer ymui.Overlay.end(ctx);
-    const btn_id = try ctx.make_id(@src(), .none);
-    view.selection.add_skip(btn_id);
-    const hit = try ymui.element.interact(ctx, @src(), btn_id, .{});
-    {
-        var tree = elements.open(ctx);
-        defer tree.close();
-        try tree.lower(ctx, div().with_id(btn_id).semantic(.button).tag("cite_selection")
-            .w(.{ .fixed = width }).h(.{ .fixed = height }).bg(.surface).border(.thin)
-            .border_color(.border_focus).rounded(.card).popup_shadow().gap(.xs)
-            .justify_center().items_center()
-            .child(icon_text(.message_square).icon_size(.small))
-            .child(small_text(elements.text("Cite"), .text)));
+    view.selection.add_skip(bar_id);
+    const tip_side: ymui.tooltip.Side = if (above) .above else .below;
+
+    const cite_id = try ctx.make_id(@src(), .none);
+    view.selection.add_skip(cite_id);
+    const cite_hit = try kit.IconButton.draw(ctx, cite_id, .message_square, .{
+        .tag = "selection_cite",
+        .accessible_label = "Cite",
+        .size = .default,
+        .radius = .inner,
+        .tooltip_text = if (fits) "Cite" else "Shorten selection",
+        .tooltip_options = .{ .side = tip_side },
+        .tab = false,
+        .disabled = !fits,
+    });
+
+    const reply_id = try ctx.make_id(@src(), .none);
+    view.selection.add_skip(reply_id);
+    const reply_hit = try kit.IconButton.draw(ctx, reply_id, .corner_down_right, .{
+        .tag = "selection_reply",
+        .accessible_label = "Reply",
+        .size = .default,
+        .radius = .inner,
+        .tooltip_text = if (fits) "Reply" else "Shorten selection",
+        .tooltip_options = .{ .side = tip_side },
+        .tab = false,
+        .disabled = !fits,
+    });
+
+    var voice_fired = false;
+    if (show_voice) {
+        const voice_id = try ctx.make_id(@src(), .none);
+        view.selection.add_skip(voice_id);
+        const voice_hit = try kit.IconButton.draw(ctx, voice_id, .mic, .{
+            .tag = "selection_reply_voice",
+            .accessible_label = "Reply with voice",
+            .size = .default,
+            .radius = .inner,
+            .tooltip_text = if (fits) "Reply with voice" else "Shorten selection",
+            .tooltip_options = .{ .side = tip_side },
+            .tab = false,
+            .disabled = !fits,
+        });
+        voice_fired = voice_hit.fired();
     }
-    if (hit.fired()) {
+
+    const chosen: ?View.CiteAction = if (cite_hit.fired())
+        .cite
+    else if (reply_hit.fired())
+        .reply
+    else if (voice_fired)
+        .reply_voice
+    else
+        null;
+    if (chosen) |action| {
         var w: std.Io.Writer = .fixed(&view.cite_bytes);
         if (view.selection.write_cite_body(sources, &w) catch false) {
             const cited = w.buffered();
             view.cite_len = @intCast(cited.len);
+            view.cite_action = action;
             if (view.selection.anchor) |a| {
                 const b = view.selection.end orelse a;
                 record_cite_source(view, cited, @min(@backingInt(a.row), @backingInt(b.row)));

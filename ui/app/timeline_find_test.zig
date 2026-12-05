@@ -196,7 +196,8 @@ test "timeline selection: Cite at the end of the chat moves over the selection e
     try s.frame();
     try s.frame();
     const list = (s.ctx.target_of(s.app.view.last_list) orelse return error.NoList).box;
-    const cite = try text_box(&s, "Cite");
+    const bar_id = s.ctx.find_tag("selection_toolbar") orelse return error.NoToolbar;
+    const cite = s.ctx.box_of(bar_id) orelse return error.NoToolbar;
     try t.expect(end_line.y + end_line.height <= list.y + list.height);
     try t.expect(cite.y >= list.y);
     try t.expect(cite.y + cite.height <= end_line.y);
@@ -526,4 +527,162 @@ test "timeline find: Enter then Escape stays at the matched line instead of rest
     try s.frame();
     try t.expect(s.ctx.find_tag("timeline_find") == null);
     try t.expectEqual(0, s.app.view.last_first);
+}
+
+fn select_agent_span(s: *Screen, line: []const u8, from_x: f32, to_x: f32) !void {
+    const from = try text_point(s, line, from_x);
+    const to = try text_point(s, line, to_x);
+    try s.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = from } });
+    try s.frame();
+    try s.renderer.push(.{ .motion = .{ .button = .left, .position = to } });
+    try s.frame();
+    try s.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = to } });
+    try s.frame();
+    try s.frame();
+}
+
+fn expect_toolbar_tip(s: *Screen, tag: []const u8, want: []const u8) !void {
+    try s.renderer.move_to(s.ctx, "prompt");
+    try s.frame();
+    try s.renderer.move_to(s.ctx, tag);
+    try s.frame();
+    s.renderer.clock_ms += 500;
+    try s.frame();
+    for (s.ctx.commands.items) |cmd| {
+        if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+        try t.expectEqualStrings(want, s.ctx.event_text(cmd.kind.text.text));
+        return;
+    }
+    return error.MissingTooltip;
+}
+
+test "selection: toolbar Cite keeps focus and Reply focuses composer with caret at end" {
+    const rows =
+        \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"explain"}},
+        \\{"id":"a","kind":"agent_message","status":"completed","data":{"text":"Alpha beta gamma"}}
+    ;
+    var s: Screen = undefined;
+    try s.init(pixels, prefix ++ rows ++ "]}");
+    defer s.deinit();
+    s.app.focus = .timeline;
+    try s.frame();
+    try select_agent_span(&s, "Alpha beta gamma", 2, 60);
+    try t.expect(s.ctx.find_tag("selection_toolbar") != null);
+    try expect_toolbar_tip(&s, "selection_cite", "Cite");
+    try expect_toolbar_tip(&s, "selection_reply", "Reply");
+    try expect_toolbar_tip(&s, "selection_reply_voice", "Reply with voice");
+
+    // Cite attaches the quote chip, clears selection, and keeps focus on timeline.
+    try s.click("selection_cite");
+    try t.expectEqual(.timeline, s.app.focus);
+    try t.expectEqual(@as(usize, 1), s.app.composer.tokens.entries.items.len);
+    try t.expect(s.app.view.selection.anchor == null);
+
+    // Add draft text with caret at start, select again, then Reply focuses composer at end.
+    s.app.composer.caret = 0;
+    s.app.composer.caret_to = 0;
+    s.app.focus = .timeline;
+    try s.frame();
+    try select_agent_span(&s, "Alpha beta gamma", 2, 60);
+    try s.click("selection_reply");
+    try t.expectEqual(.composer, s.app.focus);
+    try t.expectEqual(s.app.composer.len, s.app.composer.caret);
+    try t.expect(s.app.view.selection.anchor == null);
+}
+
+test "selection: toolbar Reply with voice starts voice and hides when voice is off" {
+    const rows =
+        \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"explain"}},
+        \\{"id":"a","kind":"agent_message","status":"completed","data":{"text":"Alpha beta gamma"}}
+    ;
+    var s: Screen = undefined;
+    try s.init(pixels, prefix ++ rows ++ "]}");
+    defer s.deinit();
+
+    // Voice off: third button is absent.
+    s.app.composer.voice = .off;
+    try s.frame();
+    try select_agent_span(&s, "Alpha beta gamma", 2, 60);
+    try t.expect(s.ctx.find_tag("selection_cite") != null);
+    try t.expect(s.ctx.find_tag("selection_reply") != null);
+    try t.expect(s.ctx.find_tag("selection_reply_voice") == null);
+
+    // Voice on: Reply with voice attaches, focuses composer at end, and triggers mic.
+    s.app.composer.voice = .idle;
+    s.app.focus = .timeline;
+    try s.frame();
+    try t.expect(s.ctx.find_tag("selection_reply_voice") != null);
+    try s.click("selection_reply_voice");
+    try t.expectEqual(.composer, s.app.focus);
+    try t.expectEqual(s.app.composer.len, s.app.composer.caret);
+    try t.expectEqual(@as(usize, 1), s.app.composer.tokens.entries.items.len);
+    try t.expect(s.app.composer.mic_clicked);
+    try t.expect(s.app.view.selection.anchor == null);
+}
+
+test "selection: toolbar over CITE_MAX disables buttons and clicks start no selection" {
+    const rows =
+        \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"explain"}},
+        \\{"id":"a","kind":"agent_message","status":"completed","data":{"text":"
+    ++ repeat("Some earlier paragraph.\\n\\n", 180) ++ "Final words here\"}}";
+    var s: Screen = undefined;
+    try s.init(pixels, prefix ++ rows ++ "]}");
+    defer s.deinit();
+    s.app.focus = .timeline;
+    const body = s.app.timeline.row(1).body;
+    s.app.view.selection.anchor = .{
+        .row = .of(1),
+        .revision = s.app.timeline.row_revision(1),
+        .byte = 0,
+    };
+    s.app.view.selection.end = .{
+        .row = .of(1),
+        .revision = s.app.timeline.row_revision(1),
+        .byte = @intCast(body.len),
+    };
+    try s.frame();
+    try s.frame();
+    const tags = [_][]const u8{ "selection_cite", "selection_reply", "selection_reply_voice" };
+    for (tags) |tag| {
+        try expect_toolbar_tip(&s, tag, "Shorten selection");
+        const before_anchor = s.app.view.selection.anchor;
+        const before_end = s.app.view.selection.end;
+        try s.click(tag);
+        // Disabled: does not cite, does not start a new selection.
+        try t.expectEqual(@as(usize, 0), s.app.composer.tokens.entries.items.len);
+        try t.expectEqual(before_anchor, s.app.view.selection.anchor);
+        try t.expectEqual(before_end, s.app.view.selection.end);
+    }
+}
+
+test "selection: toolbar aligns icon buttons symmetrically at narrow and wide widths" {
+    const rows =
+        \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"explain"}},
+        \\{"id":"a","kind":"agent_message","status":"completed","data":{"text":"Alpha beta gamma"}}
+    ;
+    for ([_]f32{ 480, 1280 }) |width| {
+        var s: Screen = undefined;
+        try s.init(.pixels(.{ .width = width, .height = 560 }, 1), prefix ++ rows ++ "]}");
+        defer s.deinit();
+        try select_agent_span(&s, "Alpha beta gamma", 2, 60);
+        const bar = s.ctx.box_of(s.ctx.find_tag("selection_toolbar") orelse return error.NoBar).?;
+        const b0 = s.ctx.box_of(s.ctx.find_tag("selection_cite") orelse return error.NoBtn).?;
+        const b1 = s.ctx.box_of(s.ctx.find_tag("selection_reply") orelse return error.NoBtn).?;
+        const b2 = s.ctx.box_of(
+            s.ctx.find_tag("selection_reply_voice") orelse return error.NoBtn,
+        ).?;
+        // Single row, equal button boxes, symmetric insets inside the toolbar card.
+        try t.expectApproxEqAbs(b0.y, b1.y, 0.5);
+        try t.expectApproxEqAbs(b1.y, b2.y, 0.5);
+        try t.expectApproxEqAbs(b0.width, b1.width, 0.5);
+        try t.expectApproxEqAbs(b1.width, b2.width, 0.5);
+        try t.expectApproxEqAbs(b0.height, b1.height, 0.5);
+        const left_inset = b0.x - bar.x;
+        const right_inset = (bar.x + bar.width) - (b2.x + b2.width);
+        const top_inset = b0.y - bar.y;
+        const bottom_inset = (bar.y + bar.height) - (b0.y + b0.height);
+        try t.expectApproxEqAbs(left_inset, right_inset, 1.0);
+        try t.expectApproxEqAbs(top_inset, bottom_inset, 1.0);
+        try t.expectApproxEqAbs(b1.x - (b0.x + b0.width), b2.x - (b1.x + b1.width), 0.5);
+    }
 }
