@@ -502,7 +502,15 @@ pub fn write_cite_body(
     return true;
 }
 
-fn hits_skip(s: *const Selection, ctx: *const Context, p: Point) bool {
+fn hits_skip(
+    s: *const Selection,
+    ctx: *const Context,
+    p: Point,
+    skip_rects: []const Rect,
+) bool {
+    for (skip_rects) |rect| {
+        if (rect.contains(p)) return true;
+    }
     for (s.skips[0..s.skip_count]) |skip_id| {
         if (ctx.target_of(skip_id)) |target| {
             if (target.box.contains(p)) return true;
@@ -520,6 +528,20 @@ pub fn input(
     cursor: *?u32,
     cursor_pointed: *bool,
     enabled: bool,
+) Error!void {
+    return s.input_with_skips(ctx, sources, list, cursor, cursor_pointed, enabled, &.{});
+}
+
+/// Same as `input`, skipping presses inside `skip_rects` (such as pane-edge splitters).
+pub fn input_with_skips(
+    s: *Selection,
+    ctx: *Context,
+    sources: Sources,
+    list: ymui.Id,
+    cursor: *?u32,
+    cursor_pointed: *bool,
+    enabled: bool,
+    skip_rects: []const Rect,
 ) Error!void {
     s.edge = 0;
     if (s.anchor == null and s.capture != .none) s.clear(ctx);
@@ -551,7 +573,7 @@ pub fn input(
             .mouse => |mouse| {
                 if (mouse.button != .left) continue;
                 if (mouse.action == .press) {
-                    if (s.skips_full or s.hits_skip(ctx, mouse.position)) continue;
+                    if (s.skips_full or s.hits_skip(ctx, mouse.position, skip_rects)) continue;
                     s.clear(ctx);
                     if (ctx.match(event, pane, @src()) != .yes) continue;
                     const at = s.hit(ctx, sources, lane.box, mouse.position) orelse continue;

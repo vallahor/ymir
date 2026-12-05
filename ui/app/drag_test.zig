@@ -1,5 +1,6 @@
 const std = @import("std");
 const ui = @import("ymui");
+const ymir_client = @import("ymir_client");
 const App = @import("app.zig").App;
 const Testing = ui.testing.Testing;
 const gpa = std.testing.allocator;
@@ -137,4 +138,59 @@ test "popup drag: pixel splitters grow the sidebar and shrink the right pane" {
     try std.testing.expectEqual(panel.width - 40, right_width);
     try std.testing.expectEqual(right_width, app.panels.right_w);
     try std.testing.expectEqual(ui.Id.none, ctx.capture);
+}
+
+test "popup drag: pixel splitters win over timeline selection on shared card edges" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const snapshot = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Snapshot,
+        arena,
+        \\{"snapshot_seq":1,"session":{"id":"main","status":"idle","last_seq":1},
+        \\"items":[{"id":"u1","kind":"user_message","status":"completed",
+        \\"data":{"text":"Split the work"}}]}
+    ,
+        .{ .ignore_unknown_fields = true },
+    );
+    try app.set_current("main");
+    try app.timeline.load(arena, snapshot);
+    _ = try t.settle(ctx, &app);
+
+    const sidebar = ctx.box_of(ctx.find_tag("sidebar_card").?).?;
+    // x = 260 sits on the right half of the left splitter grip and the timeline card's left edge.
+    const left_edge: ui.event.Point = .{ .x = sidebar.x + sidebar.width + 2, .y = 300 };
+    try t.push(.{ .motion = .{ .position = left_edge } });
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = left_edge } });
+    _ = try t.settle(ctx, &app);
+    try t.push(.{ .motion = .{
+        .button = .left,
+        .position = .{ .x = left_edge.x + 220, .y = left_edge.y },
+    } });
+    _ = try t.settle(ctx, &app);
+    try t.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = left_edge.x + 220, .y = left_edge.y },
+    } });
+    _ = try t.settle(ctx, &app);
+    const widened = ctx.box_of(ctx.find_tag("sidebar_card").?).?;
+    try std.testing.expectEqual(sidebar.width + 220, widened.width);
+    try std.testing.expectEqual(widened.width, app.panels.sidebar_w);
+    try std.testing.expectEqual(null, app.view.selection.anchor);
+
+    const panel = ctx.box_of(ctx.find_tag("right_card").?).?;
+    // The left half of the right splitter grip overlaps the timeline card's right edge.
+    const right_edge: ui.event.Point = .{ .x = panel.x - 3, .y = 300 };
+    try gesture(&t, right_edge, .{ .x = right_edge.x - 40, .y = right_edge.y });
+    _ = try t.settle(ctx, &app);
+    const right_width = ctx.box_of(ctx.find_tag("right_card").?).?.width;
+    try std.testing.expectEqual(panel.width + 40, right_width);
+    try std.testing.expectEqual(null, app.view.selection.anchor);
 }
