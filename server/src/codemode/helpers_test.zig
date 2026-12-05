@@ -6414,6 +6414,8 @@ test "steps: program not found names the program and PATH folders" {
 }
 
 test "bash: dir that is no folder is an error before the run" {
+    // skip: requires POSIX /bin/sh (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6424,21 +6426,40 @@ test "bash: dir that is no folder is an error before the run" {
     try tmp.dir.writeFile(io, .{ .sub_path = "a_file.txt", .data = "hi\n" });
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
 
-    var cat: StepsPolicyCatalog = .{ .arena = arena };
-    var stop: std.atomic.Value(bool) = .init(false);
+    // Empty dir is rejected syntactically before bash runs (no filesystem probe).
+    {
+        var cat: StepsPolicyCatalog = .{ .arena = arena };
+        var stop: std.atomic.Value(bool) = .init(false);
+        const res = try codemode.run(testing.allocator, arena, cat.catalog(),
+            \\local ok0, e0 = pcall(tools.bash, {command = "echo RAN_EMPTY", dir = ""})
+            \\assert(not ok0)
+            \\return tostring(e0)
+        , .{ .stop = &stop, .io = io, .root = root });
+        errdefer std.debug.print("empty dir: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqual(@as(usize, 0), cat.commands.items.len);
+        try testing.expect(std.mem.find(u8, res.text, "bash: dir \"\" is not a folder") != null);
+    }
 
-    const res = try codemode.run(testing.allocator, arena, cat.catalog(),
-        \\local ok1, e1 = pcall(tools.bash, {command = "echo hi", dir = "no-such-folder"})
-        \\local ok2, e2 = pcall(tools.bash, {command = "echo hi", dir = "a_file.txt"})
-        \\assert(not ok1 and not ok2)
-        \\return tostring(e1) .. "\n" .. tostring(e2)
-    , .{ .stop = &stop, .io = io, .root = root });
-    errdefer std.debug.print("got: {s}\n", .{res.text});
-    try testing.expect(!res.failed);
-    // Neither call ran bash.
-    try testing.expectEqual(@as(usize, 0), cat.commands.items.len);
-    try testing.expect(std.mem.find(u8, res.text, "bash: dir \"no-such-folder\" is not a folder") != null);
-    try testing.expect(std.mem.find(u8, res.text, "bash: dir \"a_file.txt\" is not a folder") != null);
+    // Missing folder and file path: shell `cd` fails before the command after `&&` runs.
+    {
+        var shell: ShellFixtureCatalog = .{ .arena = arena, .cwd = root };
+        var stop: std.atomic.Value(bool) = .init(false);
+        const res = try codemode.run(testing.allocator, arena, shell.catalog(),
+            \\local ok1, e1 = pcall(
+            \\  tools.bash, {command = "echo RAN_AFTER_CD", dir = "no-such-folder"}
+            \\)
+            \\local ok2, e2 = pcall(tools.bash, {command = "echo RAN_AFTER_CD", dir = "a_file.txt"})
+            \\assert(not ok1 and not ok2)
+            \\return tostring(e1) .. "\n---\n" .. tostring(e2)
+        , .{ .stop = &stop, .io = io, .root = root });
+        errdefer std.debug.print("got: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "RAN_AFTER_CD") == null);
+        try testing.expect(std.mem.find(u8, res.text, "no-such-folder") != null);
+        try testing.expect(std.mem.find(u8, res.text, "a_file.txt") != null);
+        try testing.expect(std.mem.find(u8, res.text, "cd:") != null);
+    }
 }
 
 test "bash: dir, env, unknown-field list, literal value, and policy admission" {
@@ -6614,4 +6635,124 @@ test "bash: dir, env, unknown-field list, literal value, and policy admission" {
         try testing.expectEqualStrings("cd '.ssh/keys' && K='v' ls", pr.seen.items[0]);
         try testing.expect(std.mem.find(u8, r_pre.text, ".ssh") != null);
     }
+}
+
+test "bash: denied dir gives the same policy refusal whether it exists or not" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Only `.ssh/exists` is created; `.ssh/absent` and `~/.ssh/keys` do not exist here.
+    try tmp.dir.createDirPath(io, ".ssh/exists");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    const policy_bash = @import("../policy/bash.zig");
+    const GateCheck = struct {
+        seen: std.ArrayList([]const u8) = .empty,
+        arena: Allocator,
+        fn check(
+            ctx: *anyopaque,
+            a: Allocator,
+            name: []const u8,
+            args_json: []const u8,
+            _: u32,
+        ) Allocator.Error!codemode.GateCheck {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.eql(u8, name, "bash")) {
+                const parsed = std.json.parseFromSliceLeaky(
+                    std.json.Value,
+                    a,
+                    args_json,
+                    .{},
+                ) catch return .{};
+                if (parsed == .object) {
+                    if (parsed.object.get("command")) |c| {
+                        if (c == .string) {
+                            try self.seen.append(self.arena, try self.arena.dupe(u8, c.string));
+                            const pb = try policy_bash.parse(a, c.string, .{
+                                .cwd = "/work",
+                                .home = "/home/u",
+                            });
+                            if (pb.hard_lock) |why| return .{ .refused = why };
+                        }
+                    }
+                }
+            }
+            return .{};
+        }
+    };
+    var rec: GateCheck = .{ .arena = arena };
+    var cat: StepsPolicyCatalog = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const gate: codemode.Gate = .{ .context = &rec, .check = GateCheck.check };
+
+    // 1. tools.bash{}: existing vs absent denied dir give the same policy refusal, no probe text.
+    const r_bash_exists = try codemode.run(testing.allocator, arena, cat.catalog(),
+        \\local ok, err = pcall(tools.bash, {command = "true", dir = ".ssh/exists"})
+        \\assert(not ok)
+        \\return tostring(err)
+    , .{ .stop = &stop, .io = io, .root = root, .gate = gate });
+    try testing.expect(!r_bash_exists.failed);
+
+    const r_bash_absent = try codemode.run(testing.allocator, arena, cat.catalog(),
+        \\local ok, err = pcall(tools.bash, {command = "true", dir = ".ssh/absent"})
+        \\assert(not ok)
+        \\return tostring(err)
+    , .{ .stop = &stop, .io = io, .root = root, .gate = gate });
+    try testing.expect(!r_bash_absent.failed);
+
+    const r_bash_tilde = try codemode.run(testing.allocator, arena, cat.catalog(),
+        \\local ok, err = pcall(tools.bash, {command = "true", dir = "~/.ssh/keys"})
+        \\assert(not ok)
+        \\return tostring(err)
+    , .{ .stop = &stop, .io = io, .root = root, .gate = gate });
+    try testing.expect(!r_bash_tilde.failed);
+
+    try testing.expectEqual(@as(usize, 0), cat.commands.items.len);
+    try testing.expectEqual(@as(usize, 3), rec.seen.items.len);
+    try testing.expectEqualStrings("cd '.ssh/exists' && true", rec.seen.items[0]);
+    try testing.expectEqualStrings("cd '.ssh/absent' && true", rec.seen.items[1]);
+    try testing.expectEqualStrings("cd '~/.ssh/keys' && true", rec.seen.items[2]);
+    try testing.expect(std.mem.find(u8, r_bash_exists.text, "is not a folder") == null);
+    try testing.expect(std.mem.find(u8, r_bash_absent.text, "is not a folder") == null);
+    try testing.expect(std.mem.find(u8, r_bash_tilde.text, "is not a folder") == null);
+    try testing.expect(std.mem.find(u8, r_bash_exists.text, ".ssh") != null);
+    try testing.expectEqualStrings(r_bash_exists.text, r_bash_absent.text);
+    try testing.expectEqualStrings(r_bash_exists.text, r_bash_tilde.text);
+
+    // 2. steps{} sync and wait/background: existing vs absent denied dir give the same refusal.
+    rec.seen.clearRetainingCapacity();
+    const r_steps_exists = try codemode.run(testing.allocator, arena, cat.catalog(),
+        \\local r = steps{{"peek", "true"}, dir = ".ssh/exists"}
+        \\assert(r.ok == false and r.failed == "peek")
+        \\return r.steps[1].error .. "\n---\n" .. r.text
+    , .{ .stop = &stop, .io = io, .root = root, .gate = gate });
+    try testing.expect(!r_steps_exists.failed);
+
+    const r_steps_absent = try codemode.run(testing.allocator, arena, cat.catalog(),
+        \\local r = steps{{"peek", "true"}, dir = ".ssh/absent"}
+        \\assert(r.ok == false and r.failed == "peek")
+        \\return r.steps[1].error .. "\n---\n" .. r.text
+    , .{ .stop = &stop, .io = io, .root = root, .gate = gate });
+    try testing.expect(!r_steps_absent.failed);
+
+    const r_steps_bg_absent = try codemode.run(testing.allocator, arena, cat.catalog(),
+        \\local r = steps{{"peek", "true"}, dir = "~/.ssh/keys", wait = 10}
+        \\assert(r.ok == false and r.failed == "peek")
+        \\return r.steps[1].error .. "\n---\n" .. r.text
+    , .{ .stop = &stop, .io = io, .root = root, .gate = gate });
+    try testing.expect(!r_steps_bg_absent.failed);
+
+    try testing.expectEqual(@as(usize, 0), cat.commands.items.len);
+    try testing.expectEqual(@as(usize, 3), rec.seen.items.len);
+    try testing.expectEqualStrings("cd '.ssh/exists' && true", rec.seen.items[0]);
+    try testing.expectEqualStrings("cd '.ssh/absent' && true", rec.seen.items[1]);
+    try testing.expectEqualStrings("cd '~/.ssh/keys' && true", rec.seen.items[2]);
+    try testing.expect(std.mem.find(u8, r_steps_absent.text, "is not a folder") == null);
+    try testing.expect(std.mem.find(u8, r_steps_bg_absent.text, "is not a folder") == null);
+    try testing.expectEqualStrings(r_steps_exists.text, r_steps_absent.text);
+    try testing.expectEqualStrings(r_steps_exists.text, r_steps_bg_absent.text);
 }

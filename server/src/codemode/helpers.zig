@@ -4927,7 +4927,6 @@ fn steps_compact_text(
     rows: TableId,
     count: i64,
     not_run: []const []const u8,
-    dir_opt: ?[]const u8,
 ) LuaFailure![]const u8 {
     var lines: std.ArrayList(u8) = .empty;
     var i: i64 = 1;
@@ -4993,12 +4992,8 @@ fn steps_compact_text(
         if (lines.items.len > 0) try lines.append(ev.arena, '\n');
         try lines.print(ev.arena, "not run: {s}", .{try std.mem.join(ev.arena, ", ", not_run)});
     }
-    const disk_path: []const u8 = if (dir_opt) |d|
-        (if (std.fs.path.isAbsolute(d)) d else c.context.root)
-    else
-        c.context.root;
-    if (disk_path.len > 0) {
-        if (try steps_lane.disk_warn_line(ev.arena, build_gate.free_bytes(disk_path))) |warn| {
+    if (c.context.root.len > 0) {
+        if (try steps_lane.disk_warn_line(ev.arena, build_gate.free_bytes(c.context.root))) |warn| {
             if (lines.items.len > 0) try lines.append(ev.arena, '\n');
             try lines.appendSlice(ev.arena, warn);
         }
@@ -5071,11 +5066,6 @@ fn parse_steps_dir(c: Call, list_t: TableId) LuaFailure!?[]const u8 {
     if (dir_v.kind != .string) return c.fail("steps: dir must be a string");
     const dir_str = value.as_str(&ev.o, dir_v);
     if (dir_str.len == 0) return c.fail("steps: dir \"\" is not a folder");
-    if (c.context.io orelse c.context.checks.io) |io| {
-        if (!try steps_lane.dir_exists(ev.arena, io, c.context.root, dir_str)) {
-            return c.failf("steps: dir \"{s}\" is not a folder", .{dir_str});
-        }
-    }
     return dir_str;
 }
 
@@ -5307,7 +5297,6 @@ fn steps_job(
     wait_value: Value,
     list: []const StepsBgItem,
     path_env: []const u8,
-    dir_opt: ?[]const u8,
 ) LuaFailure![]const Value {
     const ev = c.ev;
     const wait = number_of(value.to_number(&ev.o, wait_value) orelse NIL) orelse
@@ -5392,7 +5381,7 @@ fn steps_job(
             try value.str_copy(&ev.o, ev.arena, pname),
         );
     }
-    const text = try steps_compact_text(ev, c, rows, count, not_run_names.items, dir_opt);
+    const text = try steps_compact_text(ev, c, rows, count, not_run_names.items);
     try put(ev, out, "ok", bool_value(ok));
     if (failed) |name| try put_text(ev, out, "failed", name);
     try put_text(ev, out, "text", text);
@@ -5483,7 +5472,7 @@ fn steps_bg_start(
             try not_run_names.append(ev.arena, step.name);
             try set_at(ev, not_run, @intCast(idx), try value.str_copy(&ev.o, ev.arena, step.name));
         }
-        const text = try steps_compact_text(ev, c, results, ran, not_run_names.items, dir_opt);
+        const text = try steps_compact_text(ev, c, results, ran, not_run_names.items);
         const out = try new_table(ev);
         try put(ev, out, "ok", value.FALSE);
         if (failed) |name| try put_text(ev, out, "failed", name);
@@ -5503,7 +5492,7 @@ fn steps_bg_start(
         "steps: the background job did not start: {s}",
         .{try text_of(ev, try get_field(ev, b, "text"))},
     );
-    return steps_job(c, id, wait_v, items.items, path_env, dir_opt);
+    return steps_job(c, id, wait_v, items.items, path_env);
 }
 
 /// Saves step output to the session log directory when bash did not spill it.
@@ -6114,7 +6103,6 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
         results,
         ran,
         not_run_names.items,
-        dir_opt,
     );
     const out = try new_table(ev);
     try put(ev, out, "ok", bool_value(failed == null));
@@ -6165,7 +6153,7 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     if (has_job) {
         if (has_positional) return c.fail("steps: job takes only wait");
         const wait_v = either(get(ev, list.u.t, "wait"), value.int_value(STEPS_WAIT_SECONDS));
-        return steps_job(c, job_v, wait_v, &.{}, effective_path_env(c, null), null);
+        return steps_job(c, job_v, wait_v, &.{}, effective_path_env(c, null));
     }
     if (!has_positional) {
         if (has_lane_field) return lua_steps_lane(c, list.u.t);
@@ -6281,7 +6269,6 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         results,
         ran,
         not_run_names.items,
-        dir_opt,
     );
     const out = try new_table(ev);
     try put(ev, out, "ok", bool_value(failed == null));

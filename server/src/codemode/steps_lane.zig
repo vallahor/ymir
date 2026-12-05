@@ -421,23 +421,6 @@ pub fn compose_bash_command(
     return out.items;
 }
 
-/// True when `dir` (absolute, or relative to `root`) exists on disk and is a directory.
-pub fn dir_exists(
-    arena: Allocator,
-    io: Io,
-    root: []const u8,
-    dir: []const u8,
-) Allocator.Error!bool {
-    if (dir.len == 0) return false;
-    const full = if (std.fs.path.isAbsolute(dir) or root.len == 0)
-        dir
-    else
-        try std.fs.path.join(arena, &.{ root, dir });
-    var opened = Io.Dir.cwd().openDir(io, full, .{}) catch return false;
-    opened.close(io);
-    return true;
-}
-
 /// True when `line` is a shell `command not found` / `: not found` diagnostic.
 pub fn is_not_found_line(line: []const u8) bool {
     return std.mem.find(u8, line, ": command not found") != null or

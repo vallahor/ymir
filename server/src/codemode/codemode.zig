@@ -2970,7 +2970,7 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
     }
     const bash_command: ?[]const u8 = if (fields.kind == .table and
         std.mem.eql(u8, tool.name, "bash"))
-        try compose_bash_tool_command(ev, runner, fields.u.t)
+        try compose_bash_tool_command(ev, fields.u.t)
     else
         null;
     // The check helper forwards a non-table argument unchanged (reference tools.odin:946).
@@ -5445,7 +5445,6 @@ fn read_expect(ev: *Eval, name: []const u8, e: Value, form: *CallForm) LuaFailur
 /// `cd 'DIR' && K='V' ... COMMAND` string, or null when neither field is set.
 fn compose_bash_tool_command(
     ev: *Eval,
-    runner: *Runner,
     t: TableId,
 ) LuaFailure!?[]const u8 {
     const dir_v = value.raw_get_str(&ev.o, t, "dir");
@@ -5460,14 +5459,6 @@ fn compose_bash_tool_command(
         if (dir_v.kind != .string) return eval.throw(ev, "bash: dir must be a string");
         const dir_str = value.as_str(&ev.o, dir_v);
         if (dir_str.len == 0) return eval.throw(ev, "bash: dir \"\" is not a folder");
-        if (runner.options.io) |io| {
-            if (!try steps_lane.dir_exists(ev.arena, io, runner.options.root, dir_str)) {
-                return eval.throw(ev, try ev.arena.print(
-                    "bash: dir \"{s}\" is not a folder",
-                    .{dir_str},
-                ));
-            }
-        }
         dir_opt = dir_str;
     }
     var env_entries: std.ArrayList(steps_lane.EnvEntry) = .empty;
