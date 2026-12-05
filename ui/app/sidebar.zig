@@ -3312,6 +3312,12 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
     const look: kit.SideRow.Look = .{ .height = sizes.row, .hot = hit.hovered };
     var line = try tree.begin(ctx, kit.SideRow.new(id, hit, look)
         .tag(if (btw.oracle) "oracle_row" else "btw_row").semantic(.button).overflow_x_hidden());
+    var btw_buf: [6 + @import("Btw.zig").ASKED_BYTES_MAX]u8 = undefined;
+    const asked = if (!btw.oracle) app.btw.asked_of(session_id) else "";
+    const btw_label: []const u8 = if (asked.len > 0)
+        std.mem.print(&btw_buf, "/btw: {s}", .{asked}) catch "/btw"
+    else
+        "/btw";
     if (!btw.oracle and sizes.tree_line > 0) {
         // A tree row at level 0: its line takes the arrow's place (lesson 205).
         const center_x = tree_trunk_x(sizes, card) + sizes.worker_indent;
@@ -3324,14 +3330,17 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
         // A side conversation, not a worker: the square names a worker (lesson 205).
         try line.lower(ctx, kit.IconTile.new(.message_square, sizes.icon_tile).text_color(color));
         try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
-        try line.lower(ctx, kit.SideRow.meta("/btw", ink));
+        try line.lower(ctx, kit.SideRow.meta(btw_label, ink));
     } else if (!btw.oracle) {
         try line.lower(ctx, kit.Gap.w(indent));
         const arrow = try worker_arrow_icon(ctx, sizes, .corner_down_right, .faint);
         // A side conversation, not a worker: the square names a worker (lesson 205).
         try line.lower(ctx, kit.IconTile.new(.message_square, sizes.icon_tile).text_color(color));
         try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
-        ctx.align_icon_to_capital(arrow, try line.lower_id(ctx, kit.SideRow.meta("/btw", ink)));
+        ctx.align_icon_to_capital(
+            arrow,
+            try line.lower_id(ctx, kit.SideRow.meta(btw_label, ink)),
+        );
     } else {
         const entry = &app.sessions.items[owner];
         const oracle_st = if (entry.oracle_status != .idle)
