@@ -12,6 +12,8 @@ const cleanup = @import("cleanup.zig");
 const risk_review = @import("risk_review.zig");
 const git_facts = @import("git_facts.zig");
 const red_green = @import("red_green.zig");
+const actor_module = @import("actor.zig");
+const limits_module = @import("limits.zig");
 
 const Run = run_module.Run;
 const Db = db_module.Db;
@@ -24,7 +26,12 @@ pub const SCHEDULER_BELL = "scheduler";
 /// Requests one serve call takes at most.
 pub const SERVE_MAX: u32 = 64;
 
-pub const Kind = enum { start, cancel, @"resume", cleanup, report, model, housekeep };
+pub const Kind = enum { start, cancel, @"resume", cleanup, report, model, housekeep, limit };
+
+pub const Limit = struct {
+    max: u32 = 0,
+    plan: i64 = 0,
+};
 const housekeeping = @import("housekeeping.zig");
 const ThinkingLevel = @import("../agent/thinking.zig").Level;
 
@@ -69,6 +76,8 @@ pub const Request = struct {
     model: []const u8 = "",
     thinking: ?ThinkingLevel = null,
     housekeep: ?housekeeping.Delete = null,
+    /// limit: the sender's tree runs at most `max` at once (0: back to Settings), bound to `plan`.
+    limit: ?Limit = null,
 };
 
 pub const Reply = struct {
@@ -328,6 +337,34 @@ fn handle(
             } });
             return .{ .ok = true, .id = sender };
         },
+        .limit => {
+            const lim = request.limit orelse return .{
+                .ok = false,
+                .@"error" = "bad limit request",
+            };
+            // Only a main session: a worker must not undo the raise the user allowed its tree.
+            if (!std.mem.startsWith(u8, sender, actor_module.SESSION_PREFIX)) return .{
+                .ok = false,
+                .@"error" = "only the main session sets its tree's limit",
+            };
+            const root = try limits_module.tree_root(scheduler.db, arena, sender);
+            const now = scheduler.clock.wall_ms();
+            limits_module.tree_set(scheduler.db, arena, root, lim.max, lim.plan, now) catch |err|
+                switch (err) {
+                    error.Constraint => return .{
+                        .ok = false,
+                        .@"error" = "too many tree limits",
+                    },
+                    else => |e| return e,
+                };
+            db_module.event_add(scheduler.db, now, "", .limit, root) catch |err|
+                std.log.warn("workers: the limit event of {s} was not written: {t}", .{
+                    root,
+                    err,
+                });
+            try scheduler.refresh_limits();
+            return .{ .ok = true };
+        },
     }
 }
 
@@ -530,4 +567,63 @@ test "workers requests: a start request survives until served and gets a reply r
     var unknown = (try db_module.reply_take(t.db, gpa, stranger)).?;
     defer unknown.deinit(gpa);
     try testing.expect(std.mem.find(u8, unknown.text, "no such run") != null);
+}
+
+test "workers requests: limit sets tree slots, unblocks queued runs and refuses workers" {
+    const gpa = testing.allocator;
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var context: u8 = 0;
+    try limits_module.write(t.db, .{ .global = 1, .session = 1 });
+    var s: Scheduler = .init(gpa, t.db, fake.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
+        .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
+    });
+    defer s.deinit();
+
+    var r1: Run = .{};
+    defer r1.deinit(gpa);
+    try r1.set(gpa, "id", "yw_1");
+    try r1.set(gpa, "parent", "sup:s1");
+    try r1.set(gpa, "task", "first");
+    var r2: Run = .{};
+    defer r2.deinit(gpa);
+    try r2.set(gpa, "id", "yw_2");
+    try r2.set(gpa, "parent", "sup:s1");
+    try r2.set(gpa, "task", "second");
+    _ = try send(t.db, gpa, "sup:s1", .{ .kind = .start, .run = r1 }, 1);
+    _ = try send(t.db, gpa, "sup:s1", .{ .kind = .start, .run = r2 }, 2);
+    try testing.expectEqual(@as(u32, 2), try serve(&s));
+    try testing.expectEqual(run_module.State.running, s.actor.get(s.actor.find("yw_1").?).state);
+    try testing.expectEqual(run_module.State.queued, s.actor.get(s.actor.find("yw_2").?).state);
+
+    // A worker sender is refused by the scheduler.
+    const denied = try send(t.db, gpa, "yw_1", .{
+        .kind = .limit,
+        .limit = .{ .max = 2, .plan = 0 },
+    }, 3);
+    try testing.expectEqual(@as(u32, 1), try serve(&s));
+    var denied_reply = (try db_module.reply_take(t.db, gpa, denied)).?;
+    defer denied_reply.deinit(gpa);
+    try testing.expect(std.mem.find(
+        u8,
+        denied_reply.text,
+        "only the main session sets its tree's limit",
+    ) != null);
+    try testing.expectEqual(run_module.State.queued, s.actor.get(s.actor.find("yw_2").?).state);
+
+    // The main session raises the tree limit to 2: the queued run starts right away.
+    const raised = try send(t.db, gpa, "sup:s1", .{
+        .kind = .limit,
+        .limit = .{ .max = 2, .plan = 0 },
+    }, 4);
+    try testing.expectEqual(@as(u32, 1), try serve(&s));
+    var raised_reply = (try db_module.reply_take(t.db, gpa, raised)).?;
+    defer raised_reply.deinit(gpa);
+    try testing.expectEqualStrings("{\"ok\":true,\"id\":\"\",\"error\":\"\"}", raised_reply.text);
+    try testing.expectEqual(run_module.State.running, s.actor.get(s.actor.find("yw_2").?).state);
 }

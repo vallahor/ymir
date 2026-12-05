@@ -24,6 +24,8 @@ pub const LIMIT_MAX: u32 = 64;
 pub const TREES_MAX = 64;
 /// A tree limit that nothing ran under goes after this.
 pub const TREE_UNUSED_MS: i64 = 10 * 60 * 1000;
+/// Tree limits' plans are checked at most this often.
+pub const PLAN_CHECK_MS: i64 = 10_000;
 
 const KEY_LIMITS = "limits";
 const KEY_TREES = "trees";
@@ -124,6 +126,34 @@ pub fn trees_read(db: Db, arena: std.mem.Allocator) Error![]TreeLimit {
 fn trees_write(db: Db, arena: std.mem.Allocator, trees: []const TreeLimit) Error!void {
     const text = try std.json.Stringify.valueAlloc(arena, trees, .{});
     try kv_put(db, KEY_TREES, text);
+}
+
+/// The key of `who`'s tree: the session at its top (`who`: a run id, parent or `sup:<session>`).
+pub fn tree_root(db: Db, arena: std.mem.Allocator, who: []const u8) Error![]const u8 {
+    var cur = strip_session_prefix(who);
+    var depth: u32 = 0;
+    while (depth < actor_module.DEPTH_MAX) : (depth += 1) {
+        const parent = (try db_module.run_parent(db, arena, cur)) orelse return cur;
+        if (parent.len == 0) return cur;
+        cur = strip_session_prefix(parent);
+    }
+    return cur;
+}
+
+fn strip_session_prefix(who: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, who, actor_module.SESSION_PREFIX)) {
+        return who[actor_module.SESSION_PREFIX.len..];
+    }
+    return who;
+}
+
+/// The tree limit of `who`'s tree (0: none, the Settings hold).
+pub fn tree_limit(db: Db, arena: std.mem.Allocator, who: []const u8) Error!u32 {
+    const root = try tree_root(db, arena, who);
+    for (try trees_read(db, arena)) |tree| {
+        if (std.mem.eql(u8, tree.root, root)) return tree.max;
+    }
+    return 0;
 }
 
 /// Sets the limit of the tree under session `root` (0: back to the settings).
@@ -269,6 +299,30 @@ test "workers limits: a tree limit goes when its tree ends, when unused, or when
     try tree_set(t.db, a, "s4", 2, 0, 0);
     try tree_set(t.db, a, "s4", 0, 0, 0);
     try testing.expectEqual(@as(usize, 0), (try trees_read(t.db, a)).len);
+}
+
+test "workers limits: tree_root and tree_limit resolve session and nested runs" {
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run_module = @import("run.zig");
+    try db_module.run_put(t.db, testing.allocator, &run_module.Run{
+        .id = "yw_parent",
+        .parent = "sup:s1",
+    }, "s1", null);
+    try db_module.run_put(t.db, testing.allocator, &run_module.Run{
+        .id = "yw_child",
+        .parent = "yw_parent",
+    }, "s1", null);
+    try testing.expectEqualStrings("s1", try tree_root(t.db, a, "sup:s1"));
+    try testing.expectEqualStrings("s1", try tree_root(t.db, a, "yw_parent"));
+    try testing.expectEqualStrings("s1", try tree_root(t.db, a, "yw_child"));
+    try testing.expectEqual(@as(u32, 0), try tree_limit(t.db, a, "sup:s1"));
+    try tree_set(t.db, a, "s1", 6, 0, 0);
+    try testing.expectEqual(@as(u32, 6), try tree_limit(t.db, a, "sup:s1"));
+    try testing.expectEqual(@as(u32, 6), try tree_limit(t.db, a, "yw_child"));
 }
 
 test "workers limits: the persisted limit round trip (Debug timing)" {
