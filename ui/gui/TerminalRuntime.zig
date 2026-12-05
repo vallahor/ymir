@@ -209,6 +209,7 @@ fn expect_reaped(pid: std.posix.pid_t) !void {
 }
 
 test "Terminal runtime: show the real exit status and reap closed shells" {
+    // skip: PTY terminal runtime unsupported on this OS.
     if (!supported) return error.SkipZigTest;
     const gpa = testing.allocator;
     var folder = testing.tmpDir(.{});
@@ -253,6 +254,7 @@ test "Terminal runtime: show the real exit status and reap closed shells" {
 
 // no reference test: git grep -n '1034' a0301b53d -- src finds none for terminal mode 1034.
 test "Terminal runtime: mode 1034 emits no stream warning and interactive echo prints output" {
+    // skip: PTY terminal runtime unsupported on this OS.
     if (!supported) return error.SkipZigTest;
     const gpa = testing.allocator;
     var folder = testing.tmpDir(.{});

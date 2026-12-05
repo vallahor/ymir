@@ -89,6 +89,7 @@ test "path cache: a batch holds at most 256 paths; the rest go in the next one" 
 // no reference test: the reference checks os.is_file on its own disk (app_markdown.odin:925);
 // the wire call is new (user decision 2026-11-30, x-ymir/fs/exists).
 test "path cache: the link asks the host in one batch and keeps its answers" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var fixture: ymir_client.fixture.Fixture = .{};
