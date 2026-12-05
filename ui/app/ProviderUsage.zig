@@ -16,6 +16,7 @@ pub const WEBSITE_NOTE = "This sign-in shows plan usage in your browser.";
 const CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage";
 
 source: Source = .quota,
+model_group: ModelGroup = .any,
 open_website: bool = false,
 snapshot: ?wire.Snapshot = null,
 enabled: bool = false,
@@ -57,6 +58,25 @@ pub const Source = enum {
         };
     }
 };
+
+pub const ModelGroup = enum {
+    any,
+    gemini,
+    claude_gpt,
+
+    pub fn from_model(model: []const u8) ModelGroup {
+        const provider, const name = std.mem.cutScalar(u8, model, '/') orelse return .any;
+        _ = provider;
+        if (std.ascii.startsWithIgnoreCase(name, "gemini")) return .gemini;
+        if (std.ascii.startsWithIgnoreCase(name, "claude") or
+            std.ascii.startsWithIgnoreCase(name, "gpt")) return .claude_gpt;
+        return .any;
+    }
+};
+
+pub fn set_model(usage: *ProviderUsage, model: []const u8) void {
+    usage.model_group = ModelGroup.from_model(model);
+}
 
 pub fn select(usage: *ProviderUsage, source: Source) void {
     if (usage.source != source) usage.shown = false;
@@ -204,6 +224,7 @@ fn publish(usage: *ProviderUsage, reply: wire.Outcome, now: i64) void {
 }
 
 fn keep_same_provider(usage: *const ProviderUsage, next: *const wire.Snapshot) bool {
+    if (next.failure == .no_login or next.failure == .login_expired) return false;
     const previous = &(usage.snapshot orelse return false);
     if (previous.count == 0 or next.provider.len == 0) return false;
     return std.mem.eql(u8, previous.provider.slice(), next.provider.slice());
@@ -354,10 +375,125 @@ fn balance_text(buffer: *[TEXT_BYTES_MAX]u8, balance: *const wire.Balance) []con
     return std.mem.print(buffer, "{d:.2} {s}", .{ amount, unit }) catch unreachable;
 }
 
+pub const CompactEntry = struct {
+    row_index: u8,
+    label_override: ?[]const u8 = null,
+};
+
+pub const CompactSelection = struct {
+    storage: [8]CompactEntry = undefined,
+    count: u8 = 0,
+
+    pub fn items(selection: *const CompactSelection) []const CompactEntry {
+        return selection.storage[0..selection.count];
+    }
+
+    fn append(selection: *CompactSelection, entry: CompactEntry) void {
+        if (selection.count >= selection.storage.len) return;
+        selection.storage[selection.count] = entry;
+        selection.count += 1;
+    }
+};
+
+fn is_five_hour(row: *const wire.Row) bool {
+    if (row.name == .@"5h") return true;
+    const label = row.label.slice();
+    if (std.mem.endsWith(u8, label, " 5h")) return true;
+    return switch (row.data) {
+        .quota => |quota| quota.period == 5 * std.time.ms_per_hour,
+        .balance => false,
+    };
+}
+
+fn is_weekly(row: *const wire.Row) bool {
+    if (row.name == .wk) return true;
+    const label = row.label.slice();
+    if (std.mem.endsWith(u8, label, " weekly") or std.mem.endsWith(u8, label, " wk")) return true;
+    return switch (row.data) {
+        .quota => |quota| if (quota.period) |period| period >= WEEK_MS else false,
+        .balance => false,
+    };
+}
+
+fn matches_group(row: *const wire.Row, group: ModelGroup) bool {
+    const label = row.label.slice();
+    return switch (group) {
+        .gemini => std.ascii.startsWithIgnoreCase(label, "gemini"),
+        .claude_gpt => std.ascii.startsWithIgnoreCase(label, "claude") or
+            std.ascii.startsWithIgnoreCase(label, "gpt"),
+        .any => true,
+    };
+}
+
+/// Picks the compact status-row meters: 5h and weekly for the active model group, or all balance
+/// rows. The popover still shows every row from the snapshot.
+pub fn compact_selection(usage: *const ProviderUsage) CompactSelection {
+    var out: CompactSelection = .{};
+    const snapshot = &(usage.snapshot orelse return out);
+    const rows = snapshot.rows();
+    if (rows.len == 0) return out;
+    var has_quota = false;
+    for (rows) |*row| {
+        if (row.data == .quota) {
+            has_quota = true;
+            break;
+        }
+    }
+    if (!has_quota) {
+        for (0..rows.len) |i| out.append(.{ .row_index = @intCast(i) });
+        return out;
+    }
+    // Prefer explicit `5h` and `wk` rows first.
+    var five_h: ?u8 = null;
+    var weekly: ?u8 = null;
+    for (rows, 0..) |*row, i| {
+        if (row.data != .quota) continue;
+        if (row.name == .@"5h" and five_h == null) five_h = @intCast(i);
+        if (row.name == .wk and weekly == null) weekly = @intCast(i);
+    }
+    if (five_h != null or weekly != null) {
+        if (five_h) |idx| out.append(.{ .row_index = idx, .label_override = "5h" });
+        if (weekly) |idx| out.append(.{ .row_index = idx, .label_override = "wk" });
+        return out;
+    }
+    // Grouped quota rows (such as Antigravity): pick the active model group's 5h and weekly rows.
+    for (rows, 0..) |*row, i| {
+        if (row.data != .quota or !matches_group(row, usage.model_group)) continue;
+        if (is_five_hour(row) and five_h == null) five_h = @intCast(i);
+        if (is_weekly(row) and weekly == null) weekly = @intCast(i);
+    }
+    if (five_h == null and weekly == null and usage.model_group != .any) {
+        for (rows, 0..) |*row, i| {
+            if (row.data != .quota) continue;
+            if (is_five_hour(row) and five_h == null) five_h = @intCast(i);
+            if (is_weekly(row) and weekly == null) weekly = @intCast(i);
+        }
+    }
+    if (five_h != null or weekly != null) {
+        if (five_h) |idx| out.append(.{ .row_index = idx, .label_override = "5h" });
+        if (weekly) |idx| out.append(.{ .row_index = idx, .label_override = "wk" });
+        return out;
+    }
+    for (rows, 0..) |_, i| {
+        out.append(.{ .row_index = @intCast(i) });
+        if (out.count == 2) break;
+    }
+    return out;
+}
+
 pub fn compact(usage: *const ProviderUsage, row: *const wire.Row, buf: *[TEXT_BYTES_MAX]u8) Line {
+    return usage.compact_labeled(row, null, buf);
+}
+
+pub fn compact_labeled(
+    usage: *const ProviderUsage,
+    row: *const wire.Row,
+    label_override: ?[]const u8,
+    buf: *[TEXT_BYTES_MAX]u8,
+) Line {
     return switch (row.data) {
         .quota => |quota| .{
-            .label = row.label.slice(),
+            .label = label_override orelse row.label.slice(),
             .value = percent_text(buf, quota.fraction, false),
             .meter = .{
                 .fraction = @floatCast(quota.fraction),
@@ -387,11 +523,40 @@ pub fn title(usage: *const ProviderUsage, buf: *[TEXT_BYTES_MAX]u8) []const u8 {
     return std.mem.print(buf, "{s} usage", .{name}) catch unreachable;
 }
 
-pub fn notice(usage: *const ProviderUsage) ?[]const u8 {
+pub fn failure_label(usage: *const ProviderUsage) ?[]const u8 {
+    if (usage.source != .quota) return null;
+    const snapshot = &(usage.snapshot orelse return null);
+    if (snapshot.state != .unavailable or snapshot.count != 0) return null;
+    return switch (snapshot.failure) {
+        .none => null,
+        .limited => "Usage limited",
+        .refused => "Usage refused",
+        .no_answer => "Usage offline",
+        .no_login => "Usage: sign in",
+        .login_expired => "Usage: login expired",
+    };
+}
+
+pub fn notice(usage: *const ProviderUsage, buf: *[TEXT_BYTES_MAX]u8) ?[]const u8 {
     if (usage.source == .chatgpt_website) return WEBSITE_NOTE;
-    const snapshot = usage.snapshot orelse return "Usage unavailable";
+    const snapshot = &(usage.snapshot orelse return "Usage unavailable");
     return switch (snapshot.state) {
-        .unavailable => "Usage unavailable",
+        .unavailable => switch (snapshot.failure) {
+            .none => "Usage unavailable",
+            .limited => if (snapshot.err.len > 0)
+                std.mem.print(buf, "Usage rate limited ({s})", .{snapshot.err.slice()}) catch
+                    "Usage rate limited"
+            else
+                "Usage rate limited",
+            .refused => if (snapshot.err.len > 0)
+                std.mem.print(buf, "Usage refused ({s})", .{snapshot.err.slice()}) catch
+                    "Usage request refused"
+            else
+                "Usage request refused",
+            .no_answer => "Usage endpoint unreachable",
+            .no_login => "Sign in with Claude Code to show plan usage",
+            .login_expired => "Claude Code login expired; open Claude Code to renew",
+        },
         .stale => "Stale usage",
         .fresh => if (snapshot.count == 0) "No usage rows" else null,
     };

@@ -608,6 +608,7 @@ pub const Status = struct {
             };
             if (!std.mem.eql(u8, status.model(), name)) {
                 status.model_label_len = 0;
+                status.usage.set_model(name);
                 status.usage.select(.from_model(name, !status.no_key));
             }
             @memcpy(status.model_bytes[0..name.len], name);

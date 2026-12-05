@@ -357,7 +357,7 @@ fn layout_usage(lines: *Lines, usage: *const ProviderUsage) UsageError!void {
     try usage_line(lines, usage.title(&buffer), .bold);
     try usage_line(lines, "Esc: close", .dim);
     if (usage.age(&buffer)) |text| try usage_line(lines, text, .dim);
-    if (usage.notice()) |text| try usage_line(lines, text, .dim);
+    if (usage.notice(&buffer)) |text| try usage_line(lines, text, .dim);
     if (usage.website()) |url| try usage_line(lines, url, .normal);
     if (usage.snapshot) |*snapshot| {
         for (snapshot.rows()) |*row| {

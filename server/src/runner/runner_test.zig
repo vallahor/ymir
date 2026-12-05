@@ -5207,6 +5207,47 @@ test "public provider usage: with no Claude Code login, a token variable reads n
     }
 }
 
+test "public provider usage: missing or expired Claude Code login reports failure reason" {
+    const body = "{\"five_hour\":{\"utilization\":25,\"resets_at\":\"2027-01-15T05:00:00Z\"}}";
+    const model = "claude-subscription/claude-opus-5-5";
+    {
+        var loop = try LoopbackUsage.init("https://api.anthropic.com", "/api/oauth/usage", body);
+        defer loop.deinit();
+        const fixture = try UsageFixture.init(loop.transport(), model);
+        defer fixture.deinit();
+        fixture.usage.claude_login = null;
+        var runner = try fixture.open();
+        defer runner.close();
+        const reply = try fixture.pull(&runner);
+        try testing.expect(count(reply, "\"state\":\"unavailable\"") == 1);
+        try testing.expect(count(reply, "\"provider\":\"claude-subscription\"") == 1);
+        try testing.expect(count(reply, "\"failure\":\"no_login\"") == 1);
+        try testing.expectEqual(@as(?u16, null), loop.received_status);
+    }
+    {
+        var loop = try LoopbackUsage.init("https://api.anthropic.com", "/api/oauth/usage", body);
+        defer loop.deinit();
+        const fixture = try UsageFixture.init(loop.transport(), model);
+        defer fixture.deinit();
+        const creds_path = try std.fs.path.join(
+            fixture.memory.allocator(),
+            &.{ fixture.claude.source.config_dir, ".credentials.json" },
+        );
+        try std.Io.Dir.cwd().writeFile(testing.io, .{
+            .sub_path = creds_path,
+            .data = "{\"claudeAiOauth\":{\"accessToken\":\"expired-tok\",\"expiresAt\":1000}}",
+        });
+        var runner = try fixture.open();
+        defer runner.close();
+        const reply = try fixture.pull(&runner);
+        try testing.expect(count(reply, "\"state\":\"unavailable\"") == 1);
+        try testing.expect(count(reply, "\"provider\":\"claude-subscription\"") == 1);
+        try testing.expect(count(reply, "\"failure\":\"login_expired\"") == 1);
+        try testing.expectEqual(0, count(reply, "expired-tok"));
+        try testing.expectEqual(@as(?u16, null), loop.received_status);
+    }
+}
+
 test "public provider usage: Moonshot reports available balance and omits unknown amounts" {
     var probe: PublicUsageCase = .{
         .model = "moonshotai/model",

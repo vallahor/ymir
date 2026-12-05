@@ -4827,7 +4827,7 @@ fn provider_usage(
     }, runner.clock, arena);
     var value: ProviderUsageReply = .{
         .state = view.state,
-        .provider = if (view.authorized) provider else null,
+        .provider = if (view.authorized or view.failure != .none) provider else null,
         .failure = if (view.failure == .none) null else view.failure,
         .retry_in_ms = if (view.retry_in_ms == 0) null else view.retry_in_ms,
     };
