@@ -2782,6 +2782,7 @@ test "app Diff pixels: a sideways wheel scrolls the code of its file and the gut
         .{ .path = "src/x.lua", .add = 1, .del = 1, .patch = patch },
         .{ .path = "notes.txt", .add = 1, .patch = "--- /dev/null\n@@ -0,0 +1 @@\n+Note\n" },
     }, "feat", "main");
+    app.diff.wrap = false;
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
@@ -2825,6 +2826,7 @@ test "app Diff pixels: the sideways bar shows over the list and the bar, and fad
     try app.diff.load_ordered(&.{
         .{ .path = "src/x.lua", .add = 1, .del = 1, .patch = patch },
     }, "feat", "main");
+    app.diff.wrap = false;
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
@@ -2871,6 +2873,7 @@ test "app Diff pixels: the sideways bar does not cover the text of the last row"
     try app.diff.load_ordered(&.{
         .{ .path = "src/x.lua", .add = 1, .del = 1, .patch = patch },
     }, "feat", "main");
+    app.diff.wrap = false;
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
