@@ -935,16 +935,14 @@ const TabStrip = struct {
         const tags = [_][]const u8{ "tab_a", "tab_b" };
         const closes = [_][]const u8{ "close_a", "close_b" };
         for (names, tags, closes, 0..) |name, tag, close, index| {
-            const tab = try components.Tab.begin(ctx, .{
-                .id = try ctx.make_id(@src(), .{ .number = index }),
-                .tag = tag,
-                .label = name,
+            const tab_id = try ctx.make_id(@src(), .{ .number = index });
+            try row.lower(ctx, components.Tab.new(name, .{
                 .active = index == 0,
                 .icon = .file,
                 .close_tag = close,
                 .join = if (index == 0) .flush_left else .curved,
-            });
-            switch (tab.end(ctx)) {
+            }).with_id(tab_id).tag(tag));
+            switch (components.Tab.action(ctx, tab_id)) {
                 .none => {},
                 .select => strip.selected += 1,
                 .close => strip.closed += 1,
@@ -1007,6 +1005,65 @@ test "kit: Tab fills its pill around the icon, the label and the × under the po
     _ = try t.settle(ctx, &strip);
     try expect_equal(@as(u32, 1), strip.closed);
     try expect_equal(@as(u32, 1), strip.selected);
+}
+
+const TabElementView = struct {
+    selected: u32 = 0,
+    closed: u32 = 0,
+
+    const Cx = elements.Cx(TabElementView);
+
+    pub fn render(_: *TabElementView, _: *elements.Window, cx: *Cx) Element {
+        return div().flex_row().w(.grow).h(.{ .fixed = 30 }).gap(.tab_gap)
+            .child(components.Tab.new("Main", .{
+                .active = true,
+                .icon = .file,
+                .close_tag = "el_close_a",
+                .join = .flush_left,
+            }).id("el_tab_a").tag("el_tab_a")
+                .on_click(cx.listener(on_select))
+                .on_close(cx.listener(on_close))
+                .child(div().id("el_extra").tag("el_extra").w(.{ .fixed = 4 }).h(.{ .fixed = 4 })))
+            .child(components.Tab.new("Notes", .{
+            .active = false,
+            .icon = .file,
+            .close_tag = "el_close_b",
+            .join = .curved,
+        }).id("el_tab_b").tag("el_tab_b")
+            .on_click(cx.listener(on_select))
+            .on_close(cx.listener(on_close)));
+    }
+
+    fn on_select(view: *TabElementView, cx: *Cx) void {
+        view.selected += 1;
+        cx.notify();
+    }
+
+    fn on_close(view: *TabElementView, cx: *Cx) void {
+        view.closed += 1;
+        cx.notify();
+    }
+};
+
+test "kit: Tab element fires on_click, on_close and lowers child inside the tab" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: TabElementView = .{};
+    const root: elements.Root(TabElementView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    try expect(line_has(&t, "color=tab_active", "tag=el_tab_a"));
+    try expect(ctx.find_tag("el_extra") != null);
+
+    try t.click_tag(ctx, "el_tab_b");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 1), view.selected);
+
+    try t.click_tag(ctx, "el_close_b");
+    _ = try t.settle(ctx, root);
+    try expect_equal(@as(u32, 1), view.closed);
+    try expect_equal(@as(u32, 1), view.selected);
 }
 
 const PaintedFill = struct {
