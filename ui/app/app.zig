@@ -2675,6 +2675,11 @@ pub const App = struct {
         const key = setting.key;
         const value = setting.value;
         app.status.set_setting(setting);
+        if (app.current()) |cur| {
+            if (app.status.current[status_file.MODE_SETTING]) |idx| {
+                app.btw.set_mode(cur, @fromBackingInt(@intCast(idx)));
+            }
+        }
         app.palette.schema.take_layer(key, value, setting.scope);
         app.sandbox_view.take_setting(setting);
         const Setting = enum { worker_bar_bottom, theme };
@@ -4376,7 +4381,7 @@ pub const App = struct {
                     changes.changed_turns(app.diff_timeline(), &turn_buffer)
                 else
                     &.{};
-                break :diff try diff_view.draw(&app.diff, ctx, app.panel_maxed, .{
+                break :diff try diff_view.draw(&app.diff, ctx, app.panel_maxed, app, .{
                     .width = width,
                     .code_font = app.code_font,
                     .project_open = app.project_root_len > 0,
@@ -4424,6 +4429,7 @@ pub const App = struct {
             ctx,
             .of(&ctx.metrics),
             app.panel_maxed,
+            app,
             &app.files,
             &app.terminals,
         );
@@ -6799,6 +6805,7 @@ pub const App = struct {
             ctx,
             .of(&ctx.metrics),
             app.panel_maxed,
+            app,
             &app.files,
             &app.terminals,
         );
@@ -6824,6 +6831,7 @@ pub const App = struct {
             ctx,
             .of(&ctx.metrics),
             app.panel_maxed,
+            app,
             null,
             &app.terminals,
         );
@@ -6882,6 +6890,7 @@ pub const App = struct {
             ctx,
             .of(&ctx.metrics),
             app.panel_maxed,
+            app,
             null,
             &app.terminals,
         );
@@ -6965,6 +6974,7 @@ pub const App = struct {
             ctx,
             .of(&ctx.metrics),
             app.panel_maxed,
+            app,
             null,
             &app.terminals,
         );
