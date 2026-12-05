@@ -25,6 +25,7 @@ const regex_call = @import("../regex/call.zig");
 const net_helper = @import("net_helper.zig");
 const steps_lane = @import("steps_lane.zig");
 const build_gate = @import("../harness/build_gate.zig");
+const platform_paths = @import("../platform/paths.zig");
 const red_green_mod = @import("../workers/red_green.zig");
 
 const Eval = eval.Eval;
@@ -60,6 +61,8 @@ pub const Helper = enum {
     tail,
     wait_for,
     procs,
+    disk,
+    remove,
     headless,
     stacks,
     // the repository and the project's knowledge
@@ -338,6 +341,16 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .fields = &.{ "match", "regex" },
         .usage = "procs{match=\"X\"}",
         .returns = "{items={{pid, ppid, etime, rss_kb, command}}, text}",
+    },
+    .disk = .{
+        .fields = &.{ "dir", "floor" },
+        .usage = "disk{dir?, floor?}",
+        .returns = "{free_gib, cache_kib?, ok, text}",
+    },
+    .remove = .{
+        .fields = &.{ "caches", "dir" },
+        .usage = "remove{caches={\"zig-cache\", \"zig-out\"}, dir?}",
+        .returns = "{removed, free_gib?, job?, state?, ok?, text}",
     },
     .headless = .{
         .fields = &.{ "scripts", "seconds" },
@@ -834,6 +847,8 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .tail = lua_tail,
     .wait_for = lua_wait_for,
     .procs = lua_procs,
+    .disk = lua_disk,
+    .remove = lua_remove,
     .headless = lua_headless,
     .stacks = lua_stacks,
     .git = lua_git,
@@ -7010,6 +7025,363 @@ fn lua_procs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     } else {
         try put_text(ev, out, "text", rows.items);
     }
+    return lib.ret1(ev, text_result(ev, out));
+}
+
+/// Bounded wait before remove{} hands a long removal back as a running bash job.
+const REMOVE_WAIT_SECONDS: i64 = 30;
+/// Bounded git worktree list output limits for remove{} target directory validation.
+const WORKTREE_LIST_BYTES_MAX: usize = 256 * 1024;
+const WORKTREE_LIST_LINES_MAX: u32 = 4096;
+const WORKTREE_GIT_TIMEOUT_MS: i64 = 10_000;
+/// Bounded cache name list length accepted by remove{caches=...}.
+const REMOVE_CACHES_INPUT_MAX: i64 = 16;
+
+fn lua_disk(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c: Call = .of(ev, f);
+    const given = lib.arg(args, 0);
+    var dir_str: []const u8 = "";
+    var floor_bytes_opt: ?u64 = null;
+    if (given.kind != .nil) {
+        const t = try c.named(given);
+        const dir_v = get(ev, t, "dir");
+        if (dir_v.kind != .nil) {
+            if (dir_v.kind != .string) return c.fail("disk: dir must be a string");
+            dir_str = value.as_str(&ev.o, dir_v);
+        }
+        const floor_v = get(ev, t, "floor");
+        if (floor_v.kind != .nil) {
+            floor_bytes_opt = switch (floor_v.kind) {
+                .int => blk: {
+                    if (floor_v.u.i < 0) return c.fail("disk: floor must be >= 0");
+                    const n: u64 = @intCast(floor_v.u.i);
+                    break :blk std.math.mul(u64, n, build_gate.GIB) catch std.math.maxInt(u64);
+                },
+                .float => blk: {
+                    if (!std.math.isFinite(floor_v.u.f) or floor_v.u.f < 0) {
+                        return c.fail("disk: floor must be >= 0");
+                    }
+                    const scaled = floor_v.u.f * @as(f64, @floatFromInt(build_gate.GIB));
+                    if (scaled >= @as(f64, @floatFromInt(std.math.maxInt(u64)))) {
+                        break :blk std.math.maxInt(u64);
+                    }
+                    break :blk @intFromFloat(scaled);
+                },
+                else => return c.fail("disk: floor must be a number"),
+            };
+        }
+    }
+    if (dir_str.len == 0 and c.context.root.len == 0) {
+        return c.fail("disk: workspace root is unavailable");
+    }
+    // Enforce tools.ls read scope on dir BEFORE any statfs or cache walk.
+    const gate_path = if (dir_str.len > 0) dir_str else ".";
+    const gate_args = try ev.arena.print("{{\"path\":{f}}}", .{std.json.fmt(gate_path, .{})});
+    if (try codemode.gate_check(ev, "ls", gate_args)) |why| return eval.throw(ev, why);
+
+    const resolved = if (dir_str.len == 0)
+        c.context.root
+    else if (std.fs.path.isAbsolute(dir_str))
+        dir_str
+    else if (c.context.root.len > 0)
+        try std.fs.path.join(ev.arena, &.{ c.context.root, dir_str })
+    else
+        dir_str;
+    const free = build_gate.free_bytes(resolved) orelse
+        return c.failf("disk: cannot stat {s}", .{if (dir_str.len > 0) dir_str else resolved});
+    const build_floor = build_gate.FLOOR_BYTES_DEFAULT;
+    if (floor_bytes_opt) |floor_bytes| {
+        if (try build_gate.disk_floor_error(ev.arena, free, floor_bytes, build_floor)) |why| {
+            return c.fail(why);
+        }
+    }
+    const free_gib: i64 = @intCast(free / build_gate.GIB);
+    const effective_floor = floor_bytes_opt orelse build_floor;
+    const ok = free >= effective_floor;
+
+    var cache_size: ?build_gate.DirSize = null;
+    if (c.context.io) |io| {
+        const cache_path = try std.fs.path.join(
+            ev.arena,
+            &.{ resolved, build_gate.CacheDir.zig_cache.dir_name() },
+        );
+        cache_size = build_gate.dir_size_bytes(io, cache_path, c.context.stop);
+    }
+
+    const out = try new_table(ev);
+    try put(ev, out, "free_gib", value.int_value(free_gib));
+    try put(ev, out, "ok", bool_value(ok));
+    if (cache_size) |sz| {
+        const kib: i64 = @intCast(std.math.divCeil(u64, sz.bytes, build_gate.KIB) catch 0);
+        try put(ev, out, "cache_kib", value.int_value(kib));
+        const human = try build_gate.format_bytes(ev.arena, sz.bytes);
+        const msg = try ev.arena.print("{d} GiB free; .zig-cache {s}", .{ free_gib, human });
+        try put_text(ev, out, "text", msg);
+    } else {
+        const msg = try ev.arena.print("{d} GiB free", .{free_gib});
+        try put_text(ev, out, "text", msg);
+    }
+    return lib.ret1(ev, text_result(ev, out));
+}
+
+const RemoveTarget = struct {
+    cache: build_gate.CacheDir,
+    path: []const u8,
+    bytes: u64 = 0,
+};
+
+fn is_listed_worktree(
+    io: std.Io,
+    arena: Allocator,
+    root_real: []const u8,
+    dir_real: []const u8,
+) Allocator.Error!bool {
+    const timeout: std.Io.Timeout = .{ .duration = .{
+        .raw = .fromMilliseconds(WORKTREE_GIT_TIMEOUT_MS),
+        .clock = .awake,
+    } };
+    const res = std.process.run(arena, io, .{
+        .argv = &.{ "git", "-C", root_real, "worktree", "list", "--porcelain" },
+        .stdout_limit = .limited(WORKTREE_LIST_BYTES_MAX),
+        .stderr_limit = .limited(16 * 1024),
+        .timeout = timeout.toDeadline(io),
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    if (!res.term.success()) return false;
+    var lines = std.mem.splitScalar(u8, res.stdout, '\n');
+    var count: u32 = 0;
+    while (lines.next()) |raw| : (count += 1) {
+        if (count >= WORKTREE_LIST_LINES_MAX) break;
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (!std.mem.startsWith(u8, line, "worktree ")) continue;
+        const wt_raw = line["worktree ".len..];
+        if (wt_raw.len == 0) continue;
+        const wt_real = std.Io.Dir.cwd().realPathFileAlloc(io, wt_raw, arena) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+        if (platform_paths.equal(.native, dir_real, wt_real)) return true;
+    }
+    return false;
+}
+
+fn format_remove_cmd(
+    arena: Allocator,
+    target_paths: []const []const u8,
+) Allocator.Error![]const u8 {
+    var cmd: std.ArrayList(u8) = .empty;
+    try cmd.appendSlice(arena, "rm -rf --");
+    for (target_paths) |p| {
+        try cmd.append(arena, ' ');
+        try cmd.appendSlice(arena, try quote(arena, p));
+    }
+    return cmd.items;
+}
+
+fn lua_remove(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c: Call = .of(ev, f);
+    const given = lib.arg(args, 0);
+    var dir_str: []const u8 = "";
+    var requested: [3]build_gate.CacheDir = .{ .zig_cache, .zig_out, .zig_pkg };
+    var req_len: usize = 2;
+
+    if (given.kind != .nil) {
+        const t = try c.named(given);
+        const dir_v = get(ev, t, "dir");
+        if (dir_v.kind != .nil) {
+            if (dir_v.kind != .string) return c.fail("remove: dir must be a string");
+            dir_str = value.as_str(&ev.o, dir_v);
+        }
+        const caches_v = get(ev, t, "caches");
+        if (caches_v.kind != .nil) {
+            if (!is_table(ev, caches_v)) {
+                return c.fail("remove: caches must be a list of .zig-cache, zig-out or zig-pkg");
+            }
+            const n = value.raw_len(&ev.o, caches_v.u.t);
+            if (n < 1 or n > REMOVE_CACHES_INPUT_MAX) {
+                return c.fail(
+                    "remove: caches must be a non-empty list of .zig-cache, zig-out or zig-pkg",
+                );
+            }
+            var seen: std.EnumSet(build_gate.CacheDir) = .empty;
+            req_len = 0;
+            var i: i64 = 1;
+            while (i <= n) : (i += 1) {
+                const item = at(ev, caches_v.u.t, i);
+                if (item.kind != .string) return c.fail("remove: cache name must be a string");
+                const raw_name = value.as_str(&ev.o, item);
+                const parsed = build_gate.CacheDir.parse(raw_name) orelse return c.failf(
+                    "remove: unknown cache \"{s}\" (expected .zig-cache, zig-out or zig-pkg)",
+                    .{raw_name},
+                );
+                if (!seen.contains(parsed)) {
+                    seen.insert(parsed);
+                    requested[req_len] = parsed;
+                    req_len += 1;
+                }
+            }
+        }
+    }
+
+    if (c.context.root.len == 0) return c.fail("remove: workspace root is unavailable");
+    const io = c.context.io orelse return c.fail("remove: filesystem access is unavailable");
+
+    // 1. Validate dir against project root or git worktree list (by real path).
+    const root_real = std.Io.Dir.cwd().realPathFileAlloc(io, c.context.root, ev.arena) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return c.fail("remove: workspace root is unavailable"),
+        };
+    const dir_display = if (dir_str.len > 0) dir_str else root_real;
+    const dir_real = if (dir_str.len == 0) root_real else blk: {
+        const candidate = if (std.fs.path.isAbsolute(dir_str))
+            dir_str
+        else
+            try std.fs.path.join(ev.arena, &.{ root_real, dir_str });
+        const real = std.Io.Dir.cwd().realPathFileAlloc(io, candidate, ev.arena) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return c.failf(
+                    "remove: {s} is not the project or one of its worktrees",
+                    .{dir_display},
+                ),
+            };
+        const st = std.Io.Dir.cwd().statFile(io, real, .{}) catch
+            return c.failf(
+                "remove: {s} is not the project or one of its worktrees",
+                .{dir_display},
+            );
+        if (st.kind != .directory) return c.failf(
+            "remove: {s} is not the project or one of its worktrees",
+            .{dir_display},
+        );
+        if (!platform_paths.equal(.native, real, root_real)) {
+            if (!try is_listed_worktree(io, ev.arena, root_real, real)) {
+                return c.failf(
+                    "remove: {s} is not the project or one of its worktrees",
+                    .{dir_display},
+                );
+            }
+        }
+        break :blk real;
+    };
+
+    // Read-scope admission on dir before inspecting or walking targets.
+    const ls_args = try ev.arena.print("{{\"path\":{f}}}", .{std.json.fmt(dir_real, .{})});
+    if (try codemode.gate_check(ev, "ls", ls_args)) |why| return eval.throw(ev, why);
+
+    // 2. lstat each target: a symlink or non-folder is refused, never followed.
+    var existing: [3]RemoveTarget = undefined;
+    var ex_len: usize = 0;
+    var all_paths: [3][]const u8 = undefined;
+    for (requested[0..req_len], 0..) |cache, idx| {
+        const target_path = try std.fs.path.join(ev.arena, &.{ dir_real, cache.dir_name() });
+        all_paths[idx] = target_path;
+        const st = std.Io.Dir.cwd().statFile(
+            io,
+            target_path,
+            .{ .follow_symlinks = false },
+        ) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return c.failf("remove: cannot inspect {s}: {t}", .{ cache.dir_name(), err }),
+        };
+        if (st.kind == .sym_link) {
+            return c.failf("remove: {s} is a symbolic link, not a folder", .{cache.dir_name()});
+        }
+        if (st.kind != .directory) {
+            return c.failf("remove: {s} is not a folder", .{cache.dir_name()});
+        }
+        existing[ex_len] = .{ .cache = cache, .path = target_path };
+        ex_len += 1;
+    }
+
+    // 3 & 4. Admission through bash policy on the equivalent `rm -rf -- ...` command.
+    if (ex_len == 0) {
+        const rm_cmd = try format_remove_cmd(ev.arena, all_paths[0..req_len]);
+        const bash_json = try ev.arena.print("{{\"command\":{f}}}", .{std.json.fmt(rm_cmd, .{})});
+        if (try codemode.gate_check(ev, "bash", bash_json)) |why| return eval.throw(ev, why);
+
+        const out = try new_table(ev);
+        try put(ev, out, "removed", value.table_value(try new_list(ev)));
+        try put(ev, out, "ok", value.TRUE);
+        if (build_gate.free_bytes(dir_real)) |free| {
+            try put(ev, out, "free_gib", value.int_value(@intCast(free / build_gate.GIB)));
+        }
+        try put_text(ev, out, "text", "nothing to remove");
+        return lib.ret1(ev, text_result(ev, out));
+    }
+
+    var ex_paths: [3][]const u8 = undefined;
+    for (existing[0..ex_len], 0..) |*item, idx| {
+        ex_paths[idx] = item.path;
+        if (build_gate.dir_size_bytes(io, item.path, c.context.stop)) |sz| {
+            item.bytes = sz.bytes;
+        }
+    }
+    const rm_cmd = try format_remove_cmd(ev.arena, ex_paths[0..ex_len]);
+
+    // Execute via tools.bash (background=true, then wait up to 30 s) so admission,
+    // policy/bash.zig file_actions + rm_lock, role rules, sandbox and job promotion apply.
+    const bash_args = try new_table(ev);
+    try put_text(ev, bash_args, "command", rm_cmd);
+    try put(ev, bash_args, "background", value.TRUE);
+    const b = try c.call_tool("bash", value.table_value(bash_args), true);
+    const job_id = try get_field(ev, b, "job");
+    if (!value.truthy(job_id)) {
+        const why = try text_of(ev, try get_field(ev, b, "text"));
+        return eval.throw(ev, why);
+    }
+    const poll_args = try new_table(ev);
+    try put(ev, poll_args, "job", job_id);
+    try put(ev, poll_args, "wait", value.int_value(REMOVE_WAIT_SECONDS));
+    const w = try c.call_tool("bash", value.table_value(poll_args), true);
+    const state_s = try text_of(ev, try get_field(ev, w, "state"));
+    if (run_state(state_s) == .running) {
+        var names: std.ArrayList(u8) = .empty;
+        for (existing[0..ex_len], 0..) |item, idx| {
+            if (idx > 0) try names.appendSlice(ev.arena, ", ");
+            try names.appendSlice(ev.arena, item.cache.dir_name());
+        }
+        const id_text = try tostring(ev, job_id);
+        const msg = try ev.arena.print("removing {s}: job {s}", .{ names.items, id_text });
+        const out = try new_table(ev);
+        try put(ev, out, "removed", value.table_value(try new_list(ev)));
+        try put(ev, out, "job", job_id);
+        try put_text(ev, out, "state", "running");
+        try put_text(ev, out, "text", msg);
+        return lib.ret1(ev, text_result(ev, out));
+    }
+    if (!value.truthy(try get_field(ev, w, "ok"))) {
+        const why = try text_of(ev, try get_field(ev, w, "text"));
+        return c.failf("remove: {s}", .{why});
+    }
+
+    const removed_list = try new_list(ev);
+    var summary: std.ArrayList(u8) = .empty;
+    try summary.appendSlice(ev.arena, "removed ");
+    for (existing[0..ex_len], 0..) |item, idx| {
+        try set_at(
+            ev,
+            removed_list,
+            @intCast(idx + 1),
+            try value.str_copy(&ev.o, ev.arena, item.cache.dir_name()),
+        );
+        if (idx > 0) try summary.appendSlice(ev.arena, ", ");
+        const human = try build_gate.format_bytes(ev.arena, item.bytes);
+        try summary.print(ev.arena, "{s} ({s})", .{ item.cache.dir_name(), human });
+    }
+    const out = try new_table(ev);
+    try put(ev, out, "removed", value.table_value(removed_list));
+    try put(ev, out, "ok", value.TRUE);
+    if (build_gate.free_bytes(dir_real)) |free| {
+        const free_gib: i64 = @intCast(free / build_gate.GIB);
+        try put(ev, out, "free_gib", value.int_value(free_gib));
+        try summary.print(ev.arena, "; {d} GiB free", .{free_gib});
+    }
+    try put_text(ev, out, "text", summary.items);
     return lib.ret1(ev, text_result(ev, out));
 }
 

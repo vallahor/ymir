@@ -508,11 +508,9 @@ pub fn failure_lines_with_not_found(
     return out.items;
 }
 
-/// Returns `"disk N GiB free"` only when free disk is below `build_gate.WARN_BYTES_DEFAULT` (16 GiB).
+/// Returns `"disk N GiB free"` only when free disk is below `build_gate.WARN_BYTES_DEFAULT`.
 pub fn disk_warn_line(arena: Allocator, free_bytes_opt: ?u64) Allocator.Error!?[]const u8 {
-    const free = free_bytes_opt orelse return null;
-    if (free >= build_gate.WARN_BYTES_DEFAULT) return null;
-    return try arena.print("disk {d} GiB free", .{free / build_gate.GIB});
+    return build_gate.warn_line(arena, free_bytes_opt);
 }
 
 test "steps_lane: disk warning shows only below 16 GiB warn level" {
