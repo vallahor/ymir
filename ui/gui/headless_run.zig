@@ -1243,14 +1243,15 @@ const Runner = struct {
                 break :turn null;
             },
         };
-        const recorded = if (turn) |id| try changes.recorded_turn_files(
+        const recorded: changes.DiffFiles = if (turn) |id| try changes.recorded_turn_files(
             arena,
             app.diff_timeline(),
             app.project_root(),
             ymir_app.diff_view.FILES_MAX,
             id,
-        ) else &.{};
-        try app.diff.load_ordered(recorded, "", "");
+        ) else .{ .files = &.{} };
+        try app.diff.load_ordered(recorded.files, "", "");
+        app.diff.truncated = recorded.truncated;
         app.diff.source = .recorded;
         app.put_diff_keep();
         app.use_recorded_source();
