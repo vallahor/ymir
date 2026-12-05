@@ -4657,23 +4657,18 @@ pub const App = struct {
         // A label keeps at least its "…".
         const chrome = ymui.components.Tab.chrome(.of(&ctx.metrics));
         const room = @max(ctx.text_size(.small, "…").width, share - chrome);
+        var tree = ymui.elements.open(ctx);
+        defer tree.close();
         var picked: ?u8 = null;
         for (stack.slice(), 0..) |item, slot| {
             const id = try ctx.make_id(@src(), .{ .number = @backingInt(item) });
             app.dock_handles.set(item, id);
             var label_buffer: [64]u8 = undefined;
-            const tab = try ymui.components.Tab.begin(ctx, .{
-                .id = id,
-                .tag = switch (item) {
-                    inline else => |each| "dock_tab_" ++ @tagName(each),
-                },
-                .label = sidebar.fit_text(
-                    ctx,
-                    .small,
-                    item.label(),
-                    room,
-                    &label_buffer,
-                ),
+            const label = sidebar.fit_text(ctx, .small, item.label(), room, &label_buffer);
+            const tag = switch (item) {
+                inline else => |each| "dock_tab_" ++ @tagName(each),
+            };
+            try tree.lower(ctx, ymui.components.Tab.new(label, .{
                 .icon = dock_icon(item),
                 // The views tab closes as the Changes tab does (reference:
                 // src/gui/app_panel.odin:84-86): its × hides the panel and keeps it docked.
@@ -4683,8 +4678,8 @@ pub const App = struct {
                 .active = slot == stack.active,
                 .join = if (slot == 0) .flush_left else .curved,
                 .drag = .both,
-            });
-            switch (tab.end(ctx)) {
+            }).with_id(id).tag(tag));
+            switch (ymui.components.Tab.action(ctx, id)) {
                 .none => {},
                 .select => {
                     // The strip's tab names the panel: the active Files tab leaves an open

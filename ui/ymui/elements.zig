@@ -347,6 +347,38 @@ pub const Element = enum(u32) {
         if (extra_of(e)) |x| x.inset_y = value;
         return e;
     }
+    /// Exact per-side padding in layout units (top, right, bottom, left), in place of token
+    /// padding and border room. Screen code in `ui/app/` is checked by `ui_lint`.
+    pub fn pad_exact(
+        e: Element,
+        top_pad: f32,
+        right_pad: f32,
+        bottom_pad: f32,
+        left_pad: f32,
+    ) Element {
+        assert(std.math.isFinite(top_pad) and top_pad >= 0);
+        assert(std.math.isFinite(right_pad) and right_pad >= 0);
+        assert(std.math.isFinite(bottom_pad) and bottom_pad >= 0);
+        assert(std.math.isFinite(left_pad) and left_pad >= 0);
+        if (extra_of(e)) |x| x.pad_exact = .{
+            .top = top_pad,
+            .right = right_pad,
+            .bottom = bottom_pad,
+            .left = left_pad,
+        };
+        return e;
+    }
+    /// Dismisses the element on an unhandled press outside its last rect or an unhandled
+    /// unmodified Escape. Read with `elements.dismissed(ctx, id)` or `on_close`.
+    pub fn dismiss_outside(e: Element) Element {
+        if (node_of(e)) |n| n.flags.dismiss_outside = true;
+        return e;
+    }
+    /// Keeps Tab and Shift+Tab focus inside this element while it is open.
+    pub fn trap(e: Element) Element {
+        if (node_of(e)) |n| n.flags.trap = true;
+        return e;
+    }
     /// Moves the children by (`x`, `y`) inside a clip box (`overflow_hidden`): the scroll
     /// offset that the caller keeps; the element keeps no scroll state.
     pub fn child_offset(e: Element, x: f32, y: f32) Element {
@@ -725,6 +757,23 @@ pub const Refine = struct {
     }
 };
 
+/// Why a `.dismiss_outside()` element dismissed in this frame.
+pub const DismissCause = enum(u8) { outside_press, escape };
+
+/// The dismiss cause recorded for `id` in the current frame, or null.
+pub fn dismiss_cause(ctx: *const Context, id: Id) ?DismissCause {
+    if (id == .none) return null;
+    for (ctx.window.dismissed_items[0..ctx.window.dismissed_len]) |item| {
+        if (item.id == id) return item.cause;
+    }
+    return null;
+}
+
+/// True when `id` dismissed via `.dismiss_outside()` in the current frame.
+pub fn dismissed(ctx: *const Context, id: Id) bool {
+    return dismiss_cause(ctx, id) != null;
+}
+
 /// What a listener is called for.
 pub const Detail = union(enum) {
     none,
@@ -875,7 +924,9 @@ const Flags = packed struct(u32) {
     pre_hit: bool = false,
     snap_fill_origin: bool = false,
     square_bottom: bool = false,
-    _pad: u8 = 0,
+    dismiss_outside: bool = false,
+    trap: bool = false,
+    _pad: u6 = 0,
 };
 
 const Kind = enum(u8) { div, text, widget, view };
@@ -936,6 +987,8 @@ const Extra = struct {
     /// The states from `Element.hit`.
     pre_states: style_file.States = .{},
     float: Float = .{},
+    /// Exact per-side padding from `pad_exact`; null: the token padding.
+    pad_exact: ?PadExact = null,
     /// The insets from `inset_x` and `inset_y`; null: the token padding.
     inset_x: ?f32 = null,
     inset_y: ?f32 = null,
@@ -948,6 +1001,9 @@ const Extra = struct {
     /// The fill alpha cap from `fill_alpha_max`.
     fill_alpha_max: u8 = 255,
 };
+
+/// Exact per-side padding in layout units (`pad_exact`).
+const PadExact = struct { top: f32, right: f32, bottom: f32, left: f32 };
 
 /// Where a floating box attaches (`anchored`), its offset and its layer.
 const Float = struct {
@@ -1037,6 +1093,8 @@ pub const NodeMeta = struct {
 };
 
 const Fired = struct { listener: ListenerIndex, detail: Detail };
+const DISMISSED_MAX = 32;
+const Dismissed = struct { id: Id = .none, cause: DismissCause = .outside_press };
 const VIEW_EPOCHS_MAX = 64;
 const ViewEpoch = struct { ptr: usize = 0, epoch: u64 = 0 };
 
@@ -1052,6 +1110,9 @@ pub const Window = struct {
     /// The views of the current `mount`, by `ViewIndex`; reset by each `mount`.
     views: std.ArrayList(*anyopaque),
     fired: std.ArrayList(Fired),
+    /// Dismissals recorded for `.dismiss_outside()` elements during the current frame.
+    dismissed_items: [DISMISSED_MAX]Dismissed = @splat(.{}),
+    dismissed_len: u8 = 0,
     /// Per-view dirty epochs preserved across frames so `cx.notify()` invalidates only that view.
     view_epochs: [VIEW_EPOCHS_MAX]ViewEpoch = @splat(.{}),
     view_epoch_next: u8 = 0,
@@ -1108,6 +1169,18 @@ pub const Window = struct {
 
     pub fn metrics_of(window: *Window) *const metrics.Metrics {
         return &window.context().metrics;
+    }
+
+    /// Clears per-frame element records at the start of a new frame.
+    pub fn begin_frame(window: *Window) void {
+        window.dismissed_len = 0;
+    }
+
+    fn record_dismiss(window: *Window, id: Id, cause: DismissCause) Error!void {
+        assert(id != .none);
+        if (window.dismissed_len >= DISMISSED_MAX) return error.LayersFull;
+        window.dismissed_items[window.dismissed_len] = .{ .id = id, .cause = cause };
+        window.dismissed_len += 1;
     }
 
     fn reset(window: *Window) void {
@@ -1555,6 +1628,12 @@ pub const Tree = struct {
     direction: Direction = .row,
     /// The frame elements that `begin` opened and `end` closes.
     closes: u8 = 0,
+    id: Id = .none,
+    trap: bool = false,
+    dismiss_outside: bool = false,
+    close_listener: ListenerIndex = .none,
+    layer: Layer = .page,
+    src: SourceLocation = POSITION_SRC,
 
     pub fn lower(tree: *Tree, ctx: *Context, root: Element) Error!void {
         _ = try tree.lower_id(ctx, root);
@@ -1588,6 +1667,12 @@ pub const Tree = struct {
             .inherit = opened.inherit,
             .direction = node.direction,
             .closes = opened.closes,
+            .id = opened.id,
+            .trap = opened.trap,
+            .dismiss_outside = opened.dismiss_outside,
+            .close_listener = opened.close_listener,
+            .layer = opened.layer,
+            .src = opened.src,
         };
         var child = node.first;
         while (child != .none) : (child = window.nodes.items[@backingInt(child)].next) {
@@ -1618,6 +1703,17 @@ pub const Tree = struct {
 
     pub fn end(tree: Tree, ctx: *Context) void {
         assert(!tree.outer);
+        if (tree.trap) ctx.tab_group_end();
+        if (tree.dismiss_outside) {
+            check_dismiss(
+                ctx,
+                &ctx.window,
+                tree.id,
+                tree.layer,
+                tree.close_listener,
+                tree.src,
+            ) catch |err| ctx.window.fail(err);
+        }
         for (0..tree.closes) |_| ctx.close();
     }
 
@@ -1679,14 +1775,20 @@ const Inherit = struct {
 
 const Open = struct {
     node: Element,
+    id: Id,
     inherit: Inherit,
     direction: Direction,
-    /// The children lowered so far: the place of the next one.
+    /// Children visited so far, for the sibling position key of the next child.
     count: u32 = 0,
-    /// The Clay elements that the node opened.
+    /// The frame elements that `open_div` opened and closing this div closes.
     closes: u8,
-    /// True when this element opened a `view.begin` recording that `view.end` must close.
+    /// True when a `cached` div opened a view cache entry that must end on pop.
     view_active: bool = false,
+    trap: bool = false,
+    dismiss_outside: bool = false,
+    close_listener: ListenerIndex = .none,
+    layer: Layer = .page,
+    src: SourceLocation = POSITION_SRC,
 };
 
 /// The id of `node` at `position` among its siblings, in the open scope.
@@ -1768,7 +1870,7 @@ fn lower_tree_at(ctx: *Context, window: *Window, root: Element, start: Start) Er
                         if (child_root != .none) _ = try lower_tree(ctx, window, child_root);
                         view_file.end(ctx);
                     }
-                    for (0..opened.closes) |_| ctx.close();
+                    try close_opened(ctx, window, opened);
                 } else {
                     const child_root = cv.render(window, cv.view);
                     if (window.failure) |err| return err;
@@ -1786,7 +1888,7 @@ fn lower_tree_at(ctx: *Context, window: *Window, root: Element, start: Start) Er
                 if (node.flags.cached) {
                     const src, _ = src_and_key(node, position);
                     if (!try view_file.begin(ctx, src, read_extra(window, node).cache_key)) {
-                        for (0..opened.closes) |_| ctx.close();
+                        try close_opened(ctx, window, opened);
                         // Skip lowering cached children; fall through to sibling advance.
                         while (true) {
                             if (stack.items.len == 0) return root_id;
@@ -1800,7 +1902,7 @@ fn lower_tree_at(ctx: *Context, window: *Window, root: Element, start: Start) Er
                             }
                             const done = stack.pop().?;
                             if (done.view_active) view_file.end(ctx);
-                            for (0..done.closes) |_| ctx.close();
+                            try close_frame(ctx, window, done);
                             inherit = done.inherit;
                             direction = done.direction;
                             current = done.node;
@@ -1812,10 +1914,16 @@ fn lower_tree_at(ctx: *Context, window: *Window, root: Element, start: Start) Er
                 if (node.first != .none) {
                     stack.appendAssumeCapacity(.{
                         .node = current,
+                        .id = opened.id,
                         .inherit = inherit,
                         .direction = direction,
                         .closes = opened.closes,
                         .view_active = view_active,
+                        .trap = opened.trap,
+                        .dismiss_outside = opened.dismiss_outside,
+                        .close_listener = opened.close_listener,
+                        .layer = opened.layer,
+                        .src = opened.src,
                     });
                     inherit = opened.inherit;
                     direction = node.direction;
@@ -1824,7 +1932,7 @@ fn lower_tree_at(ctx: *Context, window: *Window, root: Element, start: Start) Er
                     continue;
                 }
                 if (view_active) view_file.end(ctx);
-                for (0..opened.closes) |_| ctx.close();
+                try close_opened(ctx, window, opened);
             },
         }
         // Go to the next sibling, closing the parents that have no more children.
@@ -1840,7 +1948,7 @@ fn lower_tree_at(ctx: *Context, window: *Window, root: Element, start: Start) Er
             }
             const done = stack.pop().?;
             if (done.view_active) view_file.end(ctx);
-            for (0..done.closes) |_| ctx.close();
+            try close_frame(ctx, window, done);
             inherit = done.inherit;
             direction = done.direction;
             current = done.node;
@@ -1899,7 +2007,81 @@ fn lower_text(
     return id;
 }
 
-const Opened = struct { id: Id, inherit: Inherit, closes: u8 };
+const Opened = struct {
+    id: Id,
+    inherit: Inherit,
+    closes: u8,
+    trap: bool = false,
+    dismiss_outside: bool = false,
+    close_listener: ListenerIndex = .none,
+    layer: Layer = .page,
+    src: SourceLocation = POSITION_SRC,
+};
+
+fn close_opened(ctx: *Context, window: *Window, opened: Opened) Error!void {
+    if (opened.trap) ctx.tab_group_end();
+    if (opened.dismiss_outside) {
+        try check_dismiss(ctx, window, opened.id, opened.layer, opened.close_listener, opened.src);
+    }
+    for (0..opened.closes) |_| ctx.close();
+}
+
+fn close_frame(ctx: *Context, window: *Window, frame: Open) Error!void {
+    if (frame.trap) ctx.tab_group_end();
+    if (frame.dismiss_outside) {
+        try check_dismiss(ctx, window, frame.id, frame.layer, frame.close_listener, frame.src);
+    }
+    for (0..frame.closes) |_| ctx.close();
+}
+
+fn above_layer(ctx: *const Context, element_layer: Layer, point: ?metrics.Point) bool {
+    assert(ctx.occluders.items.len <= ctx.options.layers_max);
+    for (ctx.occluders.items) |cover| {
+        if (cover.layer.z() <= element_layer.z()) continue;
+        if (point) |position| {
+            if (!cover.box.contains(position)) continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+fn check_dismiss(
+    ctx: *Context,
+    window: *Window,
+    id: Id,
+    element_layer: Layer,
+    close_listener: ListenerIndex,
+    src: SourceLocation,
+) Error!void {
+    const box = ctx.box_of(id);
+    const events = ctx.frame_events();
+    assert(events.len <= ctx.options.events_max);
+    for (events) |*event| {
+        if (event.handled) continue;
+        const cause: DismissCause = switch (event.data) {
+            .key => |key| blk: {
+                if (key.code != .escape or !key.mods.is_none()) continue;
+                if (above_layer(ctx, element_layer, null)) continue;
+                ctx.handle(event, src);
+                break :blk .escape;
+            },
+            .mouse => |mouse| blk: {
+                if (mouse.action != .press) continue;
+                const bounds = box orelse continue;
+                if (bounds.contains(mouse.position)) continue;
+                if (above_layer(ctx, element_layer, mouse.position)) continue;
+                ctx.drop_presses(src);
+                break :blk .outside_press;
+            },
+            else => continue,
+        };
+        try window.record_dismiss(id, cause);
+        if (close_listener != .none) try window.queue(close_listener, .{ .closed = null });
+        ctx.refresh(src);
+        return;
+    }
+}
 
 fn open_div(
     ctx: *Context,
@@ -1933,6 +2115,8 @@ fn open_div(
         closes += 1;
     }
     const id = try make_node_id(ctx, node, position);
+    if (node.flags.trap) ctx.tab_group_begin(0, true);
+    errdefer if (node.flags.trap) ctx.tab_group_end();
     var inherit = parent_inherit;
     if (node.flags.role_set) inherit.role = node.role;
     if (node.text_color != .none) inherit.color = node.text_color;
@@ -2012,7 +2196,16 @@ fn open_div(
         options.border_color = look.border_color;
         options.radius = look.radius;
         try open_scroll(ctx, node, id, options);
-        return .{ .id = id, .inherit = inherit, .closes = closes + 2 };
+        return .{
+            .id = id,
+            .inherit = inherit,
+            .closes = closes + 2,
+            .trap = node.flags.trap,
+            .dismiss_outside = node.flags.dismiss_outside,
+            .close_listener = x.close,
+            .layer = x.float.layer,
+            .src = src,
+        };
     }
     // The box goes straight to the frame, with the declaration that `element.box_open` makes
     // from the same options (the test "elements: the same record as begin/end" holds them equal).
@@ -2038,7 +2231,20 @@ fn open_div(
     if (x.tooltip_text.len > 0) {
         try tooltip_file.Tooltip.new(id).text(x.tooltip_text).with(x.tooltip_options).show(ctx);
     }
-    return .{ .id = id, .inherit = inherit, .closes = closes + 1 };
+    return .{
+        .id = id,
+        .inherit = inherit,
+        .closes = closes + 1,
+        .trap = node.flags.trap,
+        .dismiss_outside = node.flags.dismiss_outside,
+        .close_listener = x.close,
+        .layer = x.float.layer,
+        .src = src,
+    };
+}
+
+fn pad_u16(value: f32) u16 {
+    return @intFromFloat(@max(0, @min(65535, @round(value))));
 }
 
 /// The border of one side: none where the side draws no border.
@@ -2093,6 +2299,12 @@ fn div_declaration(
             element.box_padding(frame_metrics, node.padding.bottom, side(sides.bottom, border)),
         };
     }
+    if (extra.pad_exact) |exact| padding = .{
+        pad_u16(exact.left),
+        pad_u16(exact.right),
+        pad_u16(exact.top),
+        pad_u16(exact.bottom),
+    };
     if (extra.inset_x) |inset| padding[0..2].* = @splat(@intFromFloat(inset));
     if (extra.inset_y) |inset| padding[2..4].* = @splat(@intFromFloat(inset));
     const float = extra.float;

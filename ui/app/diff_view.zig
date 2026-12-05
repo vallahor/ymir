@@ -986,10 +986,9 @@ fn worker_menu(
     view: *DiffView,
     ctx: *Context,
     id: ymui.Id,
-    hit: ymui.element.Interaction,
     pinned: bool,
 ) Error!bool {
-    if (hit.target) |target| for (ctx.frame_events()) |*event| {
+    if (ctx.target_of(id)) |target| for (ctx.frame_events()) |*event| {
         if (event.data != .mouse or ctx.match(event, target, @src()) != .yes) continue;
         const mouse = event.data.mouse;
         if (mouse.button != .right or mouse.action != .press) continue;
@@ -999,8 +998,14 @@ fn worker_menu(
         ctx.refresh(@src());
     };
     if (view.launcher != .worker or view.worker_menu_owner != id) return false;
+    const box = ctx.box_of(id) orelse return false;
+    const menu_w = if (ctx.find_tag("view_menu")) |mid|
+        (if (ctx.box_of(mid)) |r| r.width else 0)
+    else
+        0;
+    const x = std.math.clamp(box.x, 0, @max(0, ctx.metrics.size.width - menu_w));
     _ = try ymui.Overlay.new()
-        .placement(.below)
+        .origin(.{ .x = x, .y = box.y + box.height })
         .trap(true)
         .card(.{
             .tag = "view_menu",
@@ -1036,17 +1041,18 @@ pub fn main_strip(
     try strip_begin(ctx, sizes, "center_tabs");
     const active = app.active_worker_tab();
     view.dock_main = try ctx.make_id(@src(), .none);
-    const main = try Tab.begin(ctx, .{
-        .id = view.dock_main,
-        .tag = "main_tab",
-        .label = "Main",
-        .active = active == null,
-        .underlined = underlined,
-        .join = .flush_left,
-        // Main drags the chat panel anywhere; a worker tab moves along its strip.
-        .drag = .both,
-    });
-    if (main.end(ctx) == .select and active != null) {
+    {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, Tab.new("Main", .{
+            .active = active == null,
+            .underlined = underlined,
+            .join = .flush_left,
+            // Main drags the chat panel anywhere; a worker tab moves along its strip.
+            .drag = .both,
+        }).with_id(view.dock_main).tag("main_tab"));
+    }
+    if (Tab.action(ctx, view.dock_main) == .select and active != null) {
         app.activate_worker_tab(null);
         ctx.refresh(@src());
     }
@@ -1064,23 +1070,25 @@ pub fn main_strip(
         var title_buf: [worker_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
         var label_buf: [WORKER_TAB_BYTES_MAX]u8 = undefined;
         const pinned = app.worker_tab_pinned(worker);
-        const tab = try Tab.begin(ctx, .{
-            .id = ids[i],
-            .tag = std.mem.print(&buf, "worker_tab_{d}", .{worker}) catch unreachable,
-            .label = worker_tab_caption(
+        const pin = try worker_menu(view, ctx, ids[i], pinned);
+        {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            const caption = worker_tab_caption(
                 app.worker_tab_display_title(worker, &title_buf),
                 &label_buf,
-            ),
-            .active = active == worker,
-            .role_icon = app.workers.role_icon(worker),
-            .role_color = app.workers.icon_color(worker),
-            .pinned = pinned,
-            .close_tag = "worker_close",
-            .drag = .horizontal,
-        });
-        const pin = try worker_menu(view, ctx, ids[i], tab.hit, pinned);
-        const ended = tab.end(ctx);
-        const result: TabAction = if (pin) .pin else switch (ended) {
+            );
+            const tag = std.mem.print(&buf, "worker_tab_{d}", .{worker}) catch unreachable;
+            try tree.lower(ctx, Tab.new(caption, .{
+                .active = active == worker,
+                .role_icon = app.workers.role_icon(worker),
+                .role_color = app.workers.icon_color(worker),
+                .pinned = pinned,
+                .close_tag = "worker_close",
+                .drag = .horizontal,
+            }).with_id(ids[i]).tag(tag));
+        }
+        const result: TabAction = if (pin) .pin else switch (Tab.action(ctx, ids[i])) {
             .none => .none,
             .select => .select,
             .close => .close,
@@ -1187,19 +1195,20 @@ pub fn panel_strip(
         .pulls => "Pull requests",
     };
     // The panel tab drags the views panel; a click on it leaves a terminal for the surface.
-    const base = try Tab.begin(ctx, .{
-        .id = try ctx.make_id(@src(), .none),
-        .tag = "panel_tab",
-        .label = title,
-        .active = !terminal_on and !(beside_diff and view.file_shown),
-        .icon = icon,
-        .close_tag = "tab_close",
-        .join = .flush_left,
-        .drag = .both,
-        .tab_stop = true,
-    });
-    view.dock_views = base.id;
-    switch (base.end(ctx)) {
+    view.dock_views = try ctx.make_id(@src(), .none);
+    {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(ctx, Tab.new(title, .{
+            .active = !terminal_on and !(beside_diff and view.file_shown),
+            .icon = icon,
+            .close_tag = "tab_close",
+            .join = .flush_left,
+            .drag = .both,
+            .tab_stop = true,
+        }).with_id(view.dock_views).tag("panel_tab"));
+    }
+    switch (Tab.action(ctx, view.dock_views)) {
         .none => {},
         .close => action = .close,
         .select => {
@@ -1218,15 +1227,17 @@ pub fn panel_strip(
         // reference: src/gui/app_panel.odin:98 and app_surfaces.odin:132-135,163: the File
         // tab shows the .File icon, the base name and an x that closes the file.
         const file_on = !beside_diff or view.file_shown;
-        const file_tab = try Tab.begin(ctx, .{
-            .id = try ctx.make_id(@src(), .none),
-            .tag = "open_file_tab",
-            .label = std.fs.path.basenamePosix(name),
-            .active = file_on and !terminal_on,
-            .icon = .file,
-            .close_tag = "file_tab_close",
-        });
-        switch (file_tab.end(ctx)) {
+        const file_id = try ctx.make_id(@src(), .none);
+        {
+            var tree = elements.open(ctx);
+            defer tree.close();
+            try tree.lower(ctx, Tab.new(std.fs.path.basenamePosix(name), .{
+                .active = file_on and !terminal_on,
+                .icon = .file,
+                .close_tag = "file_tab_close",
+            }).with_id(file_id).tag("open_file_tab"));
+        }
+        switch (Tab.action(ctx, file_id)) {
             .none => {},
             .close => {
                 if (files) |state| state.close();
@@ -1262,19 +1273,20 @@ pub fn panel_strip(
 }
 
 fn terminal_tabs(ctx: *Context, tabs: *TerminalTabs) Error!Action {
+    var tree = elements.open(ctx);
+    defer tree.close();
     var action: Action = .none;
     for (tabs.slots) |slot| {
         const terminal = slot orelse continue;
         const number = @backingInt(terminal.id);
         var title: [24]u8 = undefined;
-        const tab = try Tab.begin(ctx, .{
-            .id = try ctx.make_id(@src(), .{ .number = number }),
-            .tag = "terminal_tab",
-            .label = std.mem.print(&title, "Terminal {d}", .{number}) catch unreachable,
+        const tab_id = try ctx.make_id(@src(), .{ .number = number });
+        const label = std.mem.print(&title, "Terminal {d}", .{number}) catch unreachable;
+        try tree.lower(ctx, Tab.new(label, .{
             .active = terminal.id == tabs.selected,
             .close_tag = "terminal_close",
-        });
-        switch (tab.end(ctx)) {
+        }).with_id(tab_id).tag("terminal_tab"));
+        switch (Tab.action(ctx, tab_id)) {
             .none => {},
             .select => {
                 tabs.selected = terminal.id;

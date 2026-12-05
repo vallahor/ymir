@@ -24,6 +24,7 @@ const List = components.List;
 const ListItem = components.ListItem;
 const Popover = components.Popover;
 const Menu = components.Menu;
+const Tab = components.Tab;
 const Tabs = components.Tabs;
 const Gap = components.Gap;
 const IconTile = components.IconTile;
@@ -246,7 +247,17 @@ fn section_kit(window: *Window) Element {
         }).child(DialogHeader.close("comp_kit_dialog_close").tag("comp_kit_dialog_close")))
         .child(Label.small("Tab:").text_color(.muted))
         .child(div().tag("comp_kit_tabs").h(.{ .fixed = 30 }).gap(.tab_gap).bg(.tab_bar)
-        .child(elements.widget(.{ .lower = lower_tabs, .data = 0 }))));
+        .child(Tab.new("Main", .{
+            .active = true,
+            .icon = .file,
+            .close_tag = "comp_kit_tab_close",
+            .join = .flush_left,
+        }).tag("comp_kit_tab_main"))
+        .child(Tab.new("Notes", .{
+        .icon = .file,
+        .close_tag = "comp_kit_tab_close_notes",
+        .join = .curved,
+    }).tag("comp_kit_tab_notes"))));
     const head_id = ctx.make_id(@src(), .none) catch return .none;
     const hot_id = ctx.make_id(@src(), .none) catch return .none;
     const picked_id = ctx.make_id(@src(), .none) catch return .none;
@@ -310,23 +321,6 @@ fn section_kit(window: *Window) Element {
             .child(Label.small("ShimmerLabel:").text_color(.muted))
             .child(ShimmerLabel.new("Running", .{ .phase = 0.4, .width = 72 })),
     );
-}
-
-/// Tab: an active tab and an idle tab with an icon and a ×, as a tab strip draws them.
-fn lower_tabs(ctx: *Context, _: *Window, _: @import("id.zig").Id, _: Element) Error!void {
-    const labels = [_][]const u8{ "Main", "Notes" };
-    for (labels, 0..) |label, index| {
-        const tab = try components.Tab.begin(ctx, .{
-            .id = try ctx.make_id(@src(), .{ .number = index }),
-            .tag = if (index == 0) "comp_kit_tab_main" else "comp_kit_tab_notes",
-            .label = label,
-            .active = index == 0,
-            .icon = .file,
-            .close_tag = if (index == 0) "comp_kit_tab_close" else "comp_kit_tab_close_notes",
-            .join = if (index == 0) .flush_left else .curved,
-        });
-        _ = tab.end(ctx);
-    }
 }
 
 /// The kit of status marks and small controls: counts, chips, the spinner, the switch, the

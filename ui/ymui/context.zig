@@ -1212,6 +1212,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.clay_error = null;
     ctx.clay_error_count = 0;
     ctx.tabs.begin_frame();
+    ctx.window.begin_frame();
     ctx.pointer_focus.clearRetainingCapacity();
     ctx.tags.clearRetainingCapacity();
     ctx.layer = .page;
