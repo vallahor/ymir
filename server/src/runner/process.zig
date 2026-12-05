@@ -10708,7 +10708,7 @@ test "runner process: native worker and msg report intent and field errors" {
     const expected =
         "false worker: unknown field taks (did you mean task? it is given too); fields" ++
         ": action, agent, discard, display_description, display_title, dry, effort, ex" ++
-        "pect, group, has_branch, has_worktree, id, ids, leftovers, lessons, match, ma" ++
+        "pect, group, has_branch, has_worktree, id, ids, kind, leftovers, lessons, match, ma" ++
         "x, merged, metadata, minutes, model, name, of, older_than, orphans, plan, pol" ++
         "icy, priority, restart, scout, scout_skip, skills, state, step, strategy, tas" ++
         "k, text, timeout, tree, worktree | {\"action\":\"start\",\"taks\":\"y\",\"tas" ++
@@ -10717,14 +10717,14 @@ test "runner process: native worker and msg report intent and field errors" {
         "\":\"y\"}\nfalse worker: start requires receiver-local scout recipes or a non" ++
         "empty scout_skip reason\n(ignored unknown field zzz; fields: action, agent, d" ++
         "iscard, display_description, display_title, dry, effort, expect, group, has_b" ++
-        "ranch, has_worktree, id, ids, leftovers, lessons, match, max, merged, metadat" ++
+        "ranch, has_worktree, id, ids, kind, leftovers, lessons, match, max, merged, metadat" ++
         "a, minutes, model, name, of, older_than, orphans, plan, policy, priority, res" ++
         "tart, scout, scout_skip, skills, state, step, strategy, task, text, timeout, " ++
         "tree, worktree) | {\"action\":\"start\",\"task\":\"x\",\"zzz\":1}\nfalse no w" ++
         "orker \"w1\" | {\"action\":\"steer\",\"id\":\"w1\",\"text\":\"go\"}\nfalse wo" ++
         "rker: resume needs text: tools.worker{action=\"resume\", id=w2, text=\"what t" ++
         "o do now\"}; fields: action, agent, discard, display_description, display_tit" ++
-        "le, dry, effort, expect, group, has_branch, has_worktree, id, ids, leftovers," ++
+        "le, dry, effort, expect, group, has_branch, has_worktree, id, ids, kind, leftovers," ++
         " lessons, match, max, merged, metadata, minutes, model, name, of, older_than," ++
         " orphans, plan, policy, priority, restart, scout, scout_skip, skills, state, " ++
         "step, strategy, task, text, timeout, tree, worktree | {\"action\":\"resume\"," ++
