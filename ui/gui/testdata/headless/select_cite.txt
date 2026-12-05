@@ -16,10 +16,10 @@ wait "Second paragraph"
 drag 285 164 450 195
 key cmd+c
 expect-clip "=Alpha beta gamma delta.\n\nSecond paragraph here."
-expect "Cite"
-click "Cite"
+expect "<Corner_Down_Right>"
+click "<Corner_Down_Right>"
 expect "Quote"
-expect-not "=Cite"
+expect-not "<Corner_Down_Right>"
 key enter
 agent-expect prompt 5000 "Alpha beta gamma delta."
 agent {"type":"agent_start"}
@@ -33,10 +33,11 @@ click "Quote"
 expect "Alpha beta gamma delta."
 dclick 365 164
 rclick 365 164
+expect-not "Copy as Markdown"
 click "=Copy"
 expect-clip "=gamma"
 key escape
-expect-not "=Cite"
+expect-not "<Corner_Down_Right>"
 dclick "=explain" #2
 key cmd+c
 expect-clip "=explain"

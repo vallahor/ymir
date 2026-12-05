@@ -5497,6 +5497,10 @@ pub const App = struct {
                 .tz_offset_s = app.tz_offset_s,
                 .images = &app.images,
                 .images_folded = app.client_settings.images_folded,
+                .voice = if (pixels and app.client_settings.mic_enabled)
+                    app.composer.voice
+                else
+                    .off,
             });
             if (app.view.older_wanted) {
                 if (app.intent == .none) {
@@ -5520,9 +5524,22 @@ pub const App = struct {
                     ctx.refresh(@src());
                 }
             }
-            if (app.view.take_cite()) |body| {
-                if (try app.composer.append_cite(app.gpa, body, ctx.now_ms)) {
-                    app.focus = .composer;
+            if (app.view.take_cite()) |cite| {
+                if (try app.composer.append_cite(app.gpa, cite.body, ctx.now_ms)) {
+                    switch (cite.action) {
+                        .cite => {},
+                        .reply => {
+                            app.focus = .composer;
+                            app.composer.caret_to = app.composer.len;
+                        },
+                        .reply_voice => {
+                            app.focus = .composer;
+                            app.composer.caret_to = app.composer.len;
+                            if (app.composer.voice == .idle) {
+                                app.composer.mic_clicked = true;
+                            }
+                        },
+                    }
                     ctx.refresh(@src());
                 }
             }
