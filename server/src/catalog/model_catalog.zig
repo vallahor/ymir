@@ -358,6 +358,247 @@ fn claude_entries(arena: Allocator, init: ClaudeInit) error{OutOfMemory}!Parsed 
     };
 }
 
+pub const CodexInitReply = enum { ignore, ok };
+
+pub const CodexPage = struct {
+    entries: []const Entry = &.{},
+    next_cursor: ?[]const u8 = null,
+    efforts_dropped: u32 = 0,
+};
+
+const CodexIdProbe = struct {
+    id: ?i64 = null,
+    @"error": ?std.json.Value = null,
+};
+
+const CodexEffortRow = struct {
+    reasoningEffort: ?[]const u8 = null,
+};
+
+const CodexRow = struct {
+    id: ?[]const u8 = null,
+    displayName: ?[]const u8 = null,
+    hidden: bool = false,
+    isDefault: bool = false,
+    defaultReasoningEffort: ?[]const u8 = null,
+    supportedReasoningEfforts: []const CodexEffortRow = &.{},
+};
+
+const CodexListResult = struct {
+    nextCursor: ?[]const u8 = null,
+    data: ?[]const CodexRow = null,
+};
+
+const CodexListLine = struct {
+    id: ?i64 = null,
+    result: ?CodexListResult = null,
+    @"error": ?std.json.Value = null,
+};
+
+/// Reads one stdout line of `codex app-server` waiting for the `initialize` reply with
+/// `request_id`. Notifications and other ids are ignored; a JSON-RPC error is `BadOutput`.
+pub fn parse_codex_init_line(
+    arena: Allocator,
+    line: []const u8,
+    request_id: u32,
+) ParseError!CodexInitReply {
+    if (line.len > BODY_BYTES_MAX) return error.BadOutput;
+    const probe = std.json.parseFromSliceLeaky(CodexIdProbe, arena, line, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .ignore,
+    };
+    const id = probe.id orelse return .ignore;
+    if (id != request_id) return .ignore;
+    if (probe.@"error") |err_val| {
+        if (err_val != .null) return error.BadOutput;
+    }
+    return .ok;
+}
+
+/// Reads one stdout line of `codex app-server` waiting for the `model/list` reply with
+/// `request_id`. Notifications (no `id`) and other ids return null; a JSON-RPC error or a
+/// reply without `result.data` is `BadOutput`.
+pub fn parse_codex_line(
+    arena: Allocator,
+    line: []const u8,
+    request_id: u32,
+) ParseError!?CodexPage {
+    if (line.len > BODY_BYTES_MAX) return error.BadOutput;
+    const probe = std.json.parseFromSliceLeaky(CodexIdProbe, arena, line, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const id = probe.id orelse return null;
+    if (id != request_id) return null;
+    if (probe.@"error") |err_val| {
+        if (err_val != .null) return error.BadOutput;
+    }
+    const parsed = std.json.parseFromSliceLeaky(CodexListLine, arena, line, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BadOutput,
+    };
+    const result = parsed.result orelse return error.BadOutput;
+    const data = result.data orelse return error.BadOutput;
+    return try codex_page(arena, data, result.nextCursor);
+}
+
+/// The `model/list` reply for `request_id` in `bytes`, skipping notifications before it.
+pub fn parse_codex_model_list(
+    arena: Allocator,
+    bytes: []const u8,
+    request_id: u32,
+) ParseError!CodexPage {
+    if (bytes.len > BODY_BYTES_MAX) return error.BadOutput;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len == 0) continue;
+        if (try parse_codex_line(arena, trimmed, request_id)) |page| return page;
+    }
+    return error.BadOutput;
+}
+
+fn codex_page(
+    arena: Allocator,
+    rows: []const CodexRow,
+    next_cursor: ?[]const u8,
+) error{OutOfMemory}!CodexPage {
+    var entries: std.ArrayList(Entry) = .empty;
+    var dropped: u32 = 0;
+    for (rows) |row| {
+        if (entries.items.len >= LISTED_MAX) break;
+        const id = row.id orelse continue;
+        if (!id_valid(id)) continue;
+        const exists = for (entries.items) |prior| {
+            if (std.mem.eql(u8, prior.id, id)) break true;
+        } else false;
+        if (exists) continue;
+        var efforts: Efforts = .empty;
+        for (row.supportedReasoningEfforts) |item| {
+            const label = item.reasoningEffort orelse continue;
+            if (std.meta.stringToEnum(Effort, label)) |effort| {
+                efforts.insert(effort);
+            } else dropped += 1;
+        }
+        var default_effort: ?Effort = null;
+        if (row.defaultReasoningEffort) |label| {
+            if (label.len > 0) {
+                if (std.meta.stringToEnum(Effort, label)) |effort| {
+                    default_effort = effort;
+                } else dropped += 1;
+            }
+        }
+        const name = if (row.displayName) |label|
+            (if (label.len > 0) label else id)
+        else
+            id;
+        try entries.append(arena, .{
+            .id = id,
+            .name = name,
+            .window = 0,
+            .efforts = efforts,
+            .default_effort = default_effort,
+            .hidden = row.hidden,
+            .is_default = row.isDefault,
+        });
+    }
+    const cursor = if (next_cursor) |value|
+        (if (value.len > 0) value else null)
+    else
+        null;
+    return .{
+        .entries = entries.items,
+        .next_cursor = cursor,
+        .efforts_dropped = dropped,
+    };
+}
+
+const CodexHttpVisibility = enum { list, hide };
+
+const CodexHttpRow = struct {
+    slug: ?[]const u8 = null,
+    id: ?[]const u8 = null,
+    display_name: ?[]const u8 = null,
+    context_window: ?i64 = null,
+    visibility: ?[]const u8 = null,
+};
+
+const CodexHttpBody = struct {
+    models: ?[]const CodexHttpRow = null,
+};
+
+fn openai_chat_id(id: []const u8) bool {
+    const prefixes = [_][]const u8{ "gpt-", "chatgpt-", "codex-", "o1", "o3", "o4" };
+    const chat = for (prefixes) |prefix| {
+        if (std.mem.startsWith(u8, id, prefix)) break true;
+    } else false;
+    if (!chat) return false;
+    const other = [_][]const u8{
+        "audio", "realtime", "transcribe", "tts", "image", "search", "deep-research",
+    };
+    for (other) |word| {
+        if (std.mem.find(u8, id, word) != null) return false;
+    }
+    return true;
+}
+
+/// Parses `GET https://chatgpt.com/backend-api/codex/models` (`models[]{slug, display_name,
+/// context_window, visibility}`). Hidden rows (`visibility: "hide"`), non-chat ids and bad ids
+/// are dropped; at most `LISTED_MAX` unique rows.
+pub fn parse_codex_http(
+    arena: Allocator,
+    body: []const u8,
+) ParseError!Parsed {
+    if (body.len > BODY_BYTES_MAX) return error.BadOutput;
+    const parsed = std.json.parseFromSliceLeaky(CodexHttpBody, arena, body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BadOutput,
+    };
+    const rows = parsed.models orelse return error.BadOutput;
+    var entries: std.ArrayList(Entry) = .empty;
+    for (rows) |row| {
+        if (entries.items.len >= LISTED_MAX) break;
+        const raw_id = if (row.slug) |slug|
+            (if (slug.len > 0) slug else (row.id orelse ""))
+        else
+            (row.id orelse "");
+        if (!id_valid(raw_id) or !openai_chat_id(raw_id)) continue;
+        if (row.visibility) |vis| {
+            if (std.meta.stringToEnum(CodexHttpVisibility, vis) == .hide) continue;
+        }
+        const exists = for (entries.items) |prior| {
+            if (std.mem.eql(u8, prior.id, raw_id)) break true;
+        } else false;
+        if (exists) continue;
+        const name = if (row.display_name) |label|
+            (if (label.len > 0) label else raw_id)
+        else
+            raw_id;
+        const window: u32 = if (row.context_window) |w|
+            std.math.cast(u32, w) orelse 0
+        else
+            0;
+        try entries.append(arena, .{
+            .id = raw_id,
+            .name = name,
+            .window = window,
+        });
+    }
+    return .{ .entries = entries.items };
+}
+
 // ---------------------------------------------------------------------------
 // The cache file: `<catalogs>/<route>.json`, folder 0700, file 0600.
 // ---------------------------------------------------------------------------
