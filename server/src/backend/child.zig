@@ -395,8 +395,9 @@ const LOGIN_KEYCHAIN: ?[]const u8 = if (IS_MACOS) "Library/Keychains/login.keych
 /// connect): the project with its git top and main checkout, also when it holds `home`,
 /// ymir's state and the floor's `@ymir_state` and `@secrets` paths of `home`. After the hides,
 /// the session folder and `sandbox_trees` (read and write), the binaries and the login
-/// keychain file (read) are revealed again. The network stays open, but for the ssh agent socket and the MCP sockets of
-/// other sessions. A path too deep for the profile gives `error.PathTooDeep`.
+/// keychain file (read) are revealed again. The network stays open, but for the ssh agent
+/// socket and the MCP sockets of other sessions. A path too deep for the profile gives
+/// `error.PathTooDeep`.
 pub fn model_proxy_profile(
     arena: Allocator,
     io: std.Io,
@@ -2348,7 +2349,8 @@ test "backend_child: a model proxy profile path past the ancestor limit is refus
     }, 0, &err_buf, &err_msg);
     try std.testing.expectError(error.SandboxMissing, started);
     try std.testing.expectEqualStrings("TestBackend runs only inside ymir's OS sandbox, and the " ++
-        "sandbox does not work here: a path of its sandbox profile is more than 64 folders deep", err_msg);
+        "sandbox does not work here: a path of its sandbox profile is more than 64 folders " ++
+        "deep", err_msg);
     try std.testing.expectEqual(@as(u32, 0), collector.exit_count);
 }
 
@@ -2371,7 +2373,8 @@ test "backend_child: a model proxy runs in its profile with the process sandbox 
     io.random(&tag_bytes);
     const temp = if (IS_MACOS) "/private/tmp" else "/tmp";
     const tmp_root = try arena.print("{s}/ymir-agg-read-{x}", .{ temp, &tag_bytes });
-    defer std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_root) catch |err|
+        std.log.warn("cannot remove the read probe folder: {t}", .{err});
 
     const home = try std.fs.path.join(arena, &.{ tmp_root, "home" });
     const project = try std.fs.path.join(arena, &.{ tmp_root, "project" });
@@ -2477,7 +2480,8 @@ test "backend_child: a model proxy connects to its own MCP socket only" {
     const other_folder =
         try arena.print("{s}t{s}-other", .{ McpServer.SOCKET_FOLDER_PREFIX, tag });
     const folders = [_][]const u8{ root, own_folder, other_folder };
-    defer for (folders) |dir| std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer for (folders) |dir| std.Io.Dir.cwd().deleteTree(io, dir) catch |err|
+        std.log.warn("cannot remove the socket probe folder: {t}", .{err});
 
     const home = try std.fs.path.join(arena, &.{ root, "home" });
     const project = try std.fs.path.join(arena, &.{ root, "project" });
