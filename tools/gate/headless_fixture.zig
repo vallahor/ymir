@@ -34,6 +34,7 @@ const Builder = enum {
     worker_menu,
     sidebar_menus,
     btw,
+    btw_mode,
     view_keep,
     memory_release,
     panel_keep,
@@ -96,9 +97,9 @@ const USES = [_]Uses{
         "audit_menu_inset",
     } },
     .{ .builder = .btw, .scripts = &.{
-        "btw",              "btw_mode",              "oracle", "tabs_follow",
-        "queue_images_btw", "queue_images_sessions",
+        "btw", "oracle", "tabs_follow", "queue_images_btw", "queue_images_sessions",
     } },
+    .{ .builder = .btw_mode, .scripts = &.{"btw_mode"} },
     .{ .builder = .view_keep, .scripts = &.{"draft_image_deleted"} },
     .{ .builder = .memory_release, .scripts = &.{"memory_release"} },
     .{ .builder = .panel_keep, .scripts = &.{"panel_keep_worker"} },
@@ -1111,6 +1112,17 @@ const builders = struct {
     fn btw(fx: *Fixture, _: []const u8) Error!void {
         try fx.session("main", "2026-01-01T10:00:00.000Z", &.{
             "user", "refactor the parser", "agent", "Parser refactored.",
+        });
+        try fx.set_args(&.{ "--session", "main" });
+    }
+
+    /// The `btw` session started in Full access mode.
+    fn btw_mode(fx: *Fixture, _: []const u8) Error!void {
+        try fx.session("main", "2026-01-01T10:00:00.000Z", &.{
+            "user",     "refactor the parser",
+            "agent",    "Parser refactored.",
+            "setting",  "mode",
+            "\"full\"",
         });
         try fx.set_args(&.{ "--session", "main" });
     }

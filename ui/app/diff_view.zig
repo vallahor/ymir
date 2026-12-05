@@ -931,7 +931,13 @@ pub const DrawOptions = struct {
 
 /// The pane: the tab strip, then the Changes view. `maxed`: the pane covers the frame, and the
 /// strip offers "Restore layout" in place of the expand button.
-pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) Error!Action {
+pub fn draw(
+    view: *DiffView,
+    ctx: *Context,
+    maxed: bool,
+    app: ?*App,
+    options: DrawOptions,
+) Error!Action {
     const width = options.width;
     const sizes: Sizes = .of(&ctx.metrics);
     view.loading = options.loading or view.request != null;
@@ -945,7 +951,7 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
         break :blk 0;
     } else 0;
     const pane_width = @max(width - cell_border, 0);
-    const action = try panel_strip(view, ctx, sizes, maxed, options.files, options.terminals);
+    const action = try panel_strip(view, ctx, sizes, maxed, app, options.files, options.terminals);
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     if (try draw_toolbar(view, ctx, sizes, pane_width, width)) ctx.refresh(@src());
     if (view.worker.active) try draw_worker_source_context(view, ctx, sizes, pane_width);
@@ -1212,6 +1218,7 @@ pub fn panel_strip(
     ctx: *Context,
     sizes: Sizes,
     maxed: bool,
+    app: ?*App,
     files: ?*@import("files_view.zig"),
     terminals: ?*TerminalTabs,
 ) Error!Action {
@@ -1298,7 +1305,7 @@ pub fn panel_strip(
         if (action == .none) action = tab_action;
     }
     try ymui.spacer(ctx, @src(), .none);
-    _ = try view_launcher(view, ctx, sizes, .right, null, terminals);
+    _ = try view_launcher(view, ctx, sizes, .right, app, terminals);
     if (maxed) {
         if (try ymui.Button.wide(ctx, @src(), "Restore layout", .{
             .tag = "panel_restore",
@@ -1432,6 +1439,7 @@ fn view_launcher(
         }) and entry.kind == .btw) {
             if (app) |current| {
                 current.ask(.{ .btw = .side });
+                current.focus = .composer;
                 view.launcher = .closed;
                 ctx.refresh(@src());
             }
@@ -3604,7 +3612,7 @@ test "diff view: omitted files draw rows with counts, note, and aligned columns"
     const Screen = struct {
         v: *DiffView,
         pub fn run(self: *@This(), ctx: *Context) !void {
-            _ = try draw(self.v, ctx, false, .{
+            _ = try draw(self.v, ctx, false, null, .{
                 .width = ctx.metrics.size.width,
                 .code_font = 13,
             });
@@ -3657,7 +3665,7 @@ test "diff view: file header controls keep clicks while code drags still cross t
         v: *DiffView,
         opened: ?FileIndex = null,
         pub fn run(self: *@This(), c: *Context) Error!void {
-            const action = try draw(self.v, c, false, .{
+            const action = try draw(self.v, c, false, null, .{
                 .width = c.metrics.size.width,
                 .code_font = @import("spacing.zig").CODE_FONT_DEFAULT,
             });
