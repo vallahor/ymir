@@ -3,5 +3,7 @@ size 1100 620
 wait "Compare role icons" 5000
 wait "Role supervisor" 8000
 wait "Role worker" 8000
+wait "Role reviewer" 8000
+wait "Role oracle" 8000
 shot build/headless-shots/worker_role_icons.png 0 70 350 310 scale 1
 quit

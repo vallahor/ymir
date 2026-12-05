@@ -308,7 +308,7 @@ pub const IconId = enum(u8) {
     pyramid_live,
     pyramid_waiting,
     pyramid_failed,
-    glasses,
+    triangle,
 
     /// `<Name>` with each word capitalized, as a script writes it: `<Oct_Gear>`.
     pub fn format(icon: IconId, w: *std.Io.Writer) std.Io.Writer.Error!void {

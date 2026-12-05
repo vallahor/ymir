@@ -1125,19 +1125,21 @@ test "sidebar worker tree: lines run from each parent's icon into each child's i
     const child = try line_at(lead_lines, lead_x, lead_row.y + lead_row.height - 0.5);
     try T.expect(child.y > lead_middle + 4);
     try T.expect(child.y < lead.y + lead.height);
-    try T.expectApproxEqAbs(lead_row.y + lead_row.height, child.y + child.height, 0.01);
+    // The line runs on through the worker gap to the next row (user decision 2026-12-05).
+    const sub_row = s.ctx.box_of(s.ctx.find_tag("child_0_1").?).?;
+    try T.expect(sub_row.y > lead_row.y + lead_row.height);
+    try T.expectApproxEqAbs(sub_row.y, child.y + child.height, 0.01);
     // The first child: one indent right; its parent's line goes on to the second child.
     const sub = try row_icon_box(&s, "child_0_1", .square);
     try T.expectApproxEqAbs(lead_x + 14, sub.x + sub.width / 2, 0.01);
-    const sub_row = s.ctx.box_of(s.ctx.find_tag("child_0_1").?).?;
     const sub_lines = try tree_lines(&s, "child_0_1", &buffer);
     try T.expectEqual(3, sub_lines.len);
     const on = try line_at(sub_lines, lead_x, sub_row.y + sub_row.height - 0.5);
-    try T.expectApproxEqAbs(sub_row.y + sub_row.height, on.y + on.height, 0.01);
+    const last_row = s.ctx.box_of(s.ctx.find_tag("child_0_2").?).?;
+    try T.expectApproxEqAbs(last_row.y, on.y + on.height, 0.01);
     // The last child: an elbow only, the trunk ends at its middle.
     const last_lines = try tree_lines(&s, "child_0_2", &buffer);
     try T.expectEqual(2, last_lines.len);
-    const last_row = s.ctx.box_of(s.ctx.find_tag("child_0_2").?).?;
     try T.expectError(error.LineNotFound, line_at(last_lines, lead_x, last_row.y +
         last_row.height - 0.5));
 }
