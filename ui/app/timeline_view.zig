@@ -385,6 +385,55 @@ pub const FrameStats = struct {
 /// No row checks its cache in the next frame.
 const CHECK_NONE: u32 = std.math.maxInt(u32);
 
+/// A choice per row of the timeline, by row index.
+const RowSet = std.bit_set.Static(timeline_file.ROWS_MAX);
+
+/// Moves each row of `set` down by `added` rows (`View.prepend_rows`).
+fn shift_set(set: *RowSet, added: u32) void {
+    var moved: RowSet = .empty;
+    var rows = set.iterator(.{});
+    while (rows.next()) |row| {
+        if (row + added < timeline_file.ROWS_MAX) moved.set(row + added);
+    }
+    set.* = moved;
+}
+
+/// Moves each row key of `map` down by `added` rows (`View.prepend_rows`).
+fn shift_map(
+    comptime K: type,
+    comptime V: type,
+    gpa: Allocator,
+    map: *std.AutoHashMapUnmanaged(K, V),
+    added: u32,
+) Allocator.Error!void {
+    var moved: std.AutoHashMapUnmanaged(K, V) = .empty;
+    try moved.ensureTotalCapacity(gpa, map.count());
+    var entries = map.iterator();
+    while (entries.next()) |entry| {
+        moved.putAssumeCapacityNoClobber(entry.key_ptr.* + added, entry.value_ptr.*);
+    }
+    map.deinit(gpa);
+    map.* = moved;
+}
+
+/// Moves the row of each block key of `map` down by `added` rows (`View.prepend_rows`).
+fn shift_blocks(
+    comptime V: type,
+    gpa: Allocator,
+    map: *std.AutoHashMapUnmanaged(BlockKey, V),
+    added: u32,
+) Allocator.Error!void {
+    var moved: std.AutoHashMapUnmanaged(BlockKey, V) = .empty;
+    try moved.ensureTotalCapacity(gpa, map.count());
+    var entries = map.iterator();
+    while (entries.next()) |entry| {
+        const key: BlockKey = .{ .row = entry.key_ptr.row + added, .start = entry.key_ptr.start };
+        moved.putAssumeCapacityNoClobber(key, entry.value_ptr.*);
+    }
+    map.deinit(gpa);
+    map.* = moved;
+}
+
 /// User choices only. Never retain a transcript or a layout cache with a closed tab.
 pub const Choices = struct {
     query: @FieldType(Find, "query") = undefined,
@@ -524,6 +573,15 @@ pub const View = struct {
     /// The `Timeline.retry_rev` that `retry_until_ms` counts down.
     retry_seen: u32 = 0,
     restore_top: bool = false,
+    /// Rows `prepend_rows` put before the first row since the last frame: the next frame
+    /// keeps the line at the top of the view on its row.
+    prepended: u32 = 0,
+    /// The last frame showed the first line.
+    at_top: bool = false,
+    /// The list came to its first line and the timeline has older items: the app reads the
+    /// page before its first row and clears it. Set once per arrival, so a failed read does
+    /// not repeat each frame.
+    older_wanted: bool = false,
     follow_requested: bool = false,
     run_bytes: [RUN_BYTES_MAX]u8 = undefined,
     run_len: u32 = 0,
@@ -1071,6 +1129,8 @@ pub const View = struct {
         view.retry_until_ms = null;
         view.follow_requested = false;
         view.away = false;
+        view.at_top = false;
+        view.older_wanted = false;
         view.rows_seen = 0;
         view.copy_pending = false;
         view.copied_fence = null;
@@ -1088,6 +1148,50 @@ pub const View = struct {
         view.rail.reset();
         view.rail_go = null;
         view.forget();
+    }
+
+    /// `added` rows came before the first row (`Timeline.prepend`): the choices of each row
+    /// move with it, every row lays out again, and the next frame keeps the line at the top
+    /// of the view on its row. The turn folds the user opened close: they are keyed by a
+    /// turn's place, which the new rows change.
+    pub fn prepend_rows(view: *View, gpa: Allocator, added: u32) Allocator.Error!void {
+        if (added == 0) return;
+        assert(added <= timeline_file.ROWS_MAX);
+        try shift_map(u32, u32, gpa, &view.notice_open, added);
+        try shift_map(u32, OutputScroll, gpa, &view.output_scrolls, added);
+        try shift_map(u32, LuaShown, gpa, &view.lua_displays, added);
+        try shift_map(u32, f32, gpa, &view.user_images_heights, added);
+        try shift_map(usize, u8, gpa, &view.user_folds.steps, added);
+        try shift_map(usize, void, gpa, &view.user_folds.opened, added);
+        try shift_blocks(bool, gpa, &view.fence_wrap, added);
+        try shift_blocks(markdown.CodeScroll, gpa, &view.code_scrolls, added);
+        const sets = [_]*RowSet{
+            &view.open,                &view.groups_open,    &view.calls_closed,
+            &view.output_closed,       &view.output_full,    &view.output_wrap,
+            &view.output_wrap_set,     &view.input_executed, &view.diff_full,
+            &view.notice_details_open,
+        };
+        for (sets) |set| shift_set(set, added);
+        view.turn_folds_open = .empty;
+        if (view.cursor) |row| view.cursor = row + added;
+        if (view.retry_row) |row| view.retry_row = row + added;
+        if (view.unseen_at) |at| view.unseen_at = at + added;
+        for (&view.cite_sources) |*source| source.row += added;
+        view.rows_seen += added;
+        view.copied_msg = null;
+        view.pulse = null;
+        view.goto_pending = null;
+        view.goto_target = null;
+        view.rail_go = null;
+        view.output_box_count = 0;
+        view.selection.reset();
+        view.tool_outs_reset = true;
+        view.rich_reset = true;
+        // The list stays: the next frame moves its offset by the lines of the new rows.
+        const list = view.last_list;
+        view.forget();
+        view.last_list = list;
+        view.prepended += added;
     }
 
     /// Drops the cached lines: each row lays out again.
@@ -3924,6 +4028,19 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             width * (1 - BUBBLE_FRACTION) + bubble_padding(ctx),
     };
     try view.build(gpa, timeline, layout);
+    if (view.prepended > 0) {
+        // The rows put before the first row push the line at the top down by their lines:
+        // the list offset moves by as many, so the same row stays at the top.
+        if (view.prepended < view.line_starts.items.len and view.last_list != .none) {
+            const lines = view.line_starts.items[view.prepended];
+            var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, view.last_list);
+            bookmark.state.offset +|= lines;
+            try bookmark.restore(ctx, view.last_list);
+
+            view.last_first +|= lines;
+        }
+        view.prepended = 0;
+    }
     const sources = view.selection_sources(timeline);
     view.selected = if (cells) null else view.selection.ordered(sources);
     if (view.copy_pending) {
@@ -4515,6 +4632,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         view.last_first = window.first;
         view.restore_top = false;
     }
+    // The first line came into view: the page before the first row comes in a later frame.
+    const at_top = window.first == 0;
+    if (at_top and !view.at_top and timeline.history_cursor() != null) view.older_wanted = true;
+    view.at_top = at_top;
     view.last_list = window.id;
     if (!cells and !view.ctx_menu.open and view.selection.is_citable(sources)) {
         if (ctx.target_of(window.id)) |target| {
