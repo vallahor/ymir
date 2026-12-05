@@ -150,6 +150,11 @@ test "Pull requests: fake replies, loading, filters, empty, error, retry and ref
     defer s.deinit();
     try s.open_pulls();
     try testing.expect(s.shows("Loading…"));
+    try testing.expect(s.ctx.find_tag("pr_loading") != null);
+    try testing.expect(s.shows("icon=loader_circle"));
+    s.renderer.clock_ms += 250;
+    try s.draw();
+    try testing.expect(s.ctx.wake_at_ms != null);
     try testing.expect(try s.answer());
     try testing.expect(s.shows("A GitHub token is needed"));
     try s.authenticate();

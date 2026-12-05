@@ -5710,11 +5710,6 @@ fn draw_fence(
         if (card_target) |target| drag_sideways_bar(view, ctx, bar_id, target.box, gop.value_ptr);
         scroll = gop.value_ptr.*;
     }
-    const feedback = view.copied_fence;
-    const copied = if (feedback) |f|
-        std.meta.eql(f.key, key) and ctx.now_ms < f.until_ms
-    else
-        false;
     const copy_src = @src();
     const wrap_src = @src();
     const run_src = @src();
@@ -5744,9 +5739,10 @@ fn draw_fence(
             }
             // A press can hold a button while the card itself is not hovered.
             const held = ctx.capture != .none and
-                (ctx.capture == ymui.id.make(lane, copy_src, .none) or
+                (ctx.capture == ymui.Clipboard.button_id(lane, copy_src, .none) or
                     ctx.capture == ymui.id.make(lane, wrap_src, .none) or
                     ctx.capture == ymui.id.make(lane, run_src, .none));
+            const copied = ymui.Clipboard.is_copied(ctx, lane, copy_src, .none);
             const language = if (initial.input)
                 input_language(row)
             else
@@ -5788,24 +5784,15 @@ fn draw_fence(
                         ctx.refresh(@src());
                     }
                 }
-                if (copied) {
-                    var tree = elements.open(ctx);
-                    defer tree.close();
-                    try tree.lower(ctx, elements.text("Copied").text_role(.small)
-                        .whitespace_nowrap());
-                    ctx.wake_at(feedback.?.until_ms, @src());
-                }
                 if (btns.show_copy) {
-                    const icon: ymui.command.Icon = if (copied) .check else .copy;
-                    if (try ymui.IconButton.button(ctx, copy_src, icon, .{
+                    _ = try ymui.Clipboard.draw(ctx, copy_src, body, .{
                         .size = .medium,
                         .tag = "copy_fence",
-                        .tooltip_text = if (copied) "" else "Copy code",
-                    })) {
-                        try ctx.copy(body);
-                        view.copied_fence = .{ .key = key, .until_ms = ctx.now_ms +| COPIED_MS };
-                        ctx.refresh(@src());
-                    }
+                        .tooltip_text = "Copy code",
+                        .copied_tooltip = "",
+                        .feedback = .beside_before,
+                        .gap = .none,
+                    });
                 }
             }
         } else {
@@ -6507,20 +6494,17 @@ fn draw_table_copy(
     card: ymui.Id,
     card_hovered: bool,
 ) Error!void {
-    const feedback = view.copied_table;
-    const copied: ?TableCopy = if (feedback) |f|
-        (if (std.meta.eql(f.key, key) and ctx.now_ms < f.until_ms) f.format else null)
-    else
-        null;
     const bar_src = @src();
     const csv_src = @src();
     const markdown_src = @src();
     const bar = ymui.id.make(card, bar_src, .none);
+    const copied = ymui.Clipboard.is_copied(ctx, bar, csv_src, .none) or
+        ymui.Clipboard.is_copied(ctx, bar, markdown_src, .none);
     const bar_hovered = if (ctx.target_of(bar)) |target| ctx.hovered(target) else false;
     const held = ctx.capture != .none and
-        (ctx.capture == ymui.id.make(bar, csv_src, .none) or
-            ctx.capture == ymui.id.make(bar, markdown_src, .none));
-    if (!card_hovered and !bar_hovered and !held and copied == null) return;
+        (ctx.capture == ymui.Clipboard.button_id(bar, csv_src, .none) or
+            ctx.capture == ymui.Clipboard.button_id(bar, markdown_src, .none));
+    if (!card_hovered and !bar_hovered and !held and !copied) return;
     const scale = rich_scale(ctx);
     const gap = ctx.metrics.gap(.sm);
     // The bar is as tall as a one-line header row and covers the header text under it.
@@ -6538,39 +6522,29 @@ fn draw_table_copy(
     };
     try ctx.open(try ctx.make_id(bar_src, .none), declaration, .{ .color = .surface });
     defer ctx.close();
-    if (copied != null) {
-        var tree = elements.open(ctx);
-        defer tree.close();
-        try tree.lower(ctx, elements.text("Copied").text_role(.small).whitespace_nowrap());
-        ctx.wake_at(feedback.?.until_ms, @src());
-    }
     const source = markdown.table_source(row.body, key.start);
-    if (try ymui.IconButton.button(ctx, csv_src, if (copied == .csv) .check else .file, .{
+    if (try ymui.Clipboard.draw(ctx, csv_src, null, .{
         .size = .medium,
         .tag = "copy_table_csv",
-        .tooltip_text = if (copied == .csv) "" else "Copy as CSV",
+        .icon = .file,
+        .tooltip_text = "Copy as CSV",
+        .copied_tooltip = "",
+        .feedback = .beside_before,
+        .gap = .none,
     })) {
         var csv: std.Io.Writer.Allocating = .init(gpa);
         defer csv.deinit();
         markdown.write_table_csv(source, &csv.writer) catch return error.OutOfMemory;
         try ctx.copy(csv.written());
-        view.copied_table = .{ .key = key, .format = .csv, .until_ms = ctx.now_ms +| COPIED_MS };
-        ctx.refresh(@src());
     }
-    const markdown_icon: ymui.command.Icon = if (copied == .markdown) .check else .copy;
-    if (try ymui.IconButton.button(ctx, markdown_src, markdown_icon, .{
+    _ = try ymui.Clipboard.draw(ctx, markdown_src, source, .{
         .size = .medium,
         .tag = "copy_table_md",
-        .tooltip_text = if (copied == .markdown) "" else "Copy as Markdown",
-    })) {
-        try ctx.copy(source);
-        view.copied_table = .{
-            .key = key,
-            .format = .markdown,
-            .until_ms = ctx.now_ms +| COPIED_MS,
-        };
-        ctx.refresh(@src());
-    }
+        .tooltip_text = "Copy as Markdown",
+        .copied_tooltip = "",
+        .feedback = .beside_before,
+        .gap = .none,
+    });
 }
 
 fn fill_of(kind: LineKind, ctx: *const Context) ColorToken {
@@ -7134,61 +7108,52 @@ fn message_footer(
             ctx.refresh(@src());
         }
     }
-    const copy = try ctx.make_id(@src(), .none);
-    const layers = try ctx.make_id(@src(), .none);
+    const copy_src = @src();
+    const layers_src = @src();
     const group_hit = try ctx.tab_stop(group, .field, 0);
     const over = if (ctx.target_of(group)) |target| ctx.hovered(target) else false;
-    const feedback = view.copied_msg;
-    const copied_active = if (feedback) |f|
-        f.row == row.index and ctx.now_ms < f.until_ms
-    else
-        false;
-    const held = ctx.capture == copy or ctx.capture == layers;
+    const held = ctx.capture != .none and
+        (ctx.capture == ymui.Clipboard.button_id(footer_id, copy_src, .none) or
+            ctx.capture == ymui.Clipboard.button_id(footer_id, layers_src, .none));
     if (!over and !group_hit.ring and !held) return;
     const user = row.kind == .user_message;
     if (user) try footer.lower(ctx, message_time(row.at_s, tz_offset_s));
-    const hit = try ymui.element.interact(ctx, @src(), copy, .{});
-    const copied_copy = copied_active and feedback.?.kind == .copy;
-    const copy_icon: ymui.command.Icon = if (copied_copy) .check else .copy;
-    try footer.lower(ctx, icon_button_face(copy, height, copy_icon).tag("copy_message"));
-    if (hit.fired()) {
-        // The reference trims the outer spaces first (app_msg_actions.odin:81-82).
-        try ctx.copy(std.mem.trim(u8, copy_text(row), " \t\r\n\x0b\x0c"));
-        view.copied_msg = .{ .row = row.index, .kind = .copy, .until_ms = ctx.now_ms +| COPIED_MS };
-        ctx.refresh(@src());
-    }
+    // The reference trims the outer spaces first (app_msg_actions.odin:81-82).
+    const trimmed = std.mem.trim(u8, copy_text(row), " \t\r\n\x0b\x0c");
+    _ = try ymui.Clipboard.draw(ctx, copy_src, trimmed, .{
+        .tag = "copy_message",
+        .look = .plain_icon,
+        .side = height,
+        .icon_size = .medium,
+        .feedback = .beside_after,
+        .gap = .md,
+        .tab = false,
+    });
     if (!user) {
         if (timeline) |tl| {
             const span = turn_span(tl, row.index);
             if (span.last) {
-                const layers_hit = try ymui.element.interact(ctx, @src(), layers, .{});
-                const copied_turn = copied_active and feedback.?.kind == .turn_md;
-                const layers_icon: ymui.command.Icon = if (copied_turn) .check else .layers;
-                const face = icon_button_face(layers, height, layers_icon).tag("copy_turn_md");
-                try footer.lower(ctx, face);
-                try ymui.Tooltip.new(layers).text("Copy turn as Markdown").side(.above).show(ctx);
-                if (layers_hit.fired()) {
+                if (try ymui.Clipboard.draw(ctx, layers_src, null, .{
+                    .tag = "copy_turn_md",
+                    .look = .plain_icon,
+                    .side = height,
+                    .icon = .layers,
+                    .icon_size = .medium,
+                    .tooltip_text = "Copy turn as Markdown",
+                    .tooltip_options = .{ .side = .above },
+                    .feedback = .beside_after,
+                    .gap = .md,
+                    .tab = false,
+                })) {
                     var buf: [COPY_BYTES_MAX]u8 = undefined;
                     var w: std.Io.Writer = .fixed(&buf);
                     write_turn_markdown(tl, span.start, span.end, &w) catch |err| switch (err) {
                         error.WriteFailed => {},
                     };
-                    if (w.buffered().len > 0) {
-                        try ctx.copy(w.buffered());
-                        view.copied_msg = .{
-                            .row = row.index,
-                            .kind = .turn_md,
-                            .until_ms = ctx.now_ms +| COPIED_MS,
-                        };
-                        ctx.refresh(@src());
-                    }
+                    if (w.buffered().len > 0) try ctx.copy(w.buffered());
                 }
             }
         }
-    }
-    if (copied_active) {
-        try footer.lower(ctx, small_text(elements.text("Copied"), .text));
-        ctx.wake_at(feedback.?.until_ms, @src());
     }
     if (!user) try footer.lower(ctx, message_time(row.at_s, tz_offset_s));
 }
@@ -8399,16 +8364,12 @@ fn draw_line(
                     ctx.refresh(@src());
                 }
             }
-            const key: BlockKey = .{ .row = line.row, .start = OUTPUT_COPY_START };
-            const feedback = view.copied_fence;
-            const copied = if (feedback) |f| std.meta.eql(f.key, key) and
-                ctx.now_ms < f.until_ms else false;
-            if (copied) ctx.wake_at(feedback.?.until_ms, @src());
-            if (try text_button(ctx, @src(), if (copied) "Copied" else "Copy", "output_copy")) {
-                try ctx.copy(view.out_text(line.row, row));
-                view.copied_fence = .{ .key = key, .until_ms = ctx.now_ms +| COPIED_MS };
-                ctx.refresh(@src());
-            }
+            _ = try ymui.Clipboard.draw(ctx, @src(), view.out_text(line.row, row), .{
+                .key = .{ .number = line.row },
+                .tag = "output_copy",
+                .look = .inline_text,
+                .tab = false,
+            });
         },
         // reference: src/gui/app_layout.odin:702 (Mono_Sm in faint_text, cut at the edge)
         .last_line => {

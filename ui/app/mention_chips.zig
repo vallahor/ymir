@@ -480,19 +480,16 @@ pub fn draw_chip(
     key: ymui.id.Key,
 ) Error!ChipResult {
     if (span.mention_text.len == 0 or label.len == 0) return .{};
-    const chip_id = try ctx.make_id(src, key);
-    const hit = try ymui.element.interact(ctx, src, chip_id, .{});
-    if (span.tip.len > 0) {
-        try ymui.Tooltip.new(chip_id).text(span.tip).side(.above).show(ctx);
-    }
-    const clicked = try ymui.Button.draw(ctx, src, label, .{
+    const res = try ymui.Tag.draw(ctx, src, label, .{
         .key = key,
         .tag = "mention_chip",
-        .variant = .subtle,
-        .size = .compact,
-        .interaction = hit,
+        .style = .subtle,
+        .clickable = true,
+        .removable = false,
+        .tooltip_text = span.tip,
+        .tooltip_options = .{ .side = .above },
     });
-    return .{ .id = chip_id, .activated = clicked };
+    return .{ .id = res.id, .activated = res.clicked };
 }
 
 fn dup_unchanged(

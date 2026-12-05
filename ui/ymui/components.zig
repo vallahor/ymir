@@ -34,6 +34,7 @@ pub const Clipboard = @import("kit/clipboard.zig");
 pub const DiffStat = @import("kit/diff_stat.zig");
 pub const IconButton = @import("kit/icon_button.zig");
 pub const Spinner = @import("kit/spinner.zig");
+pub const Tag = @import("kit/tag.zig");
 pub const Toggle = @import("kit/toggle.zig");
 pub const ListRow = @import("kit/list_row.zig");
 pub const OverlayBar = @import("kit/overlay_bar.zig");
