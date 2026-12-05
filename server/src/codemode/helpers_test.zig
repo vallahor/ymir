@@ -5546,9 +5546,32 @@ const ShellFixtureCatalog = struct {
             if (parsed.object.get("command")) |v| if (v == .string) v.string else "" else ""
         else
             "";
+        // Put this build's zig folder first on PATH: a zig shim on PATH (e.g. asdf) fails
+        // silently when the gate overrides HOME to a private directory.
+        var env_map = testing.environ.createMap(self.arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                self.result = .{ .text = @errorName(err), .failed = true };
+                return @fromBackingInt(1);
+            },
+        };
+        _ = env_map.swapRemove("ZIG_LOCAL_CACHE_DIR");
+        _ = env_map.swapRemove("ZIG_PROGRESS");
+        if (std.fs.path.dirname(@import("build_options").zig_exe)) |zig_dir| {
+            if (zig_dir.len > 0) {
+                const old_path = env_map.get("PATH") orelse "";
+                const sep = [_]u8{std.fs.path.delimiter};
+                const next_path = if (old_path.len > 0)
+                    try std.fmt.allocPrint(self.arena, "{s}{s}{s}", .{ zig_dir, sep, old_path })
+                else
+                    zig_dir;
+                try env_map.put("PATH", next_path);
+            }
+        }
         const proc = std.process.run(self.arena, testing.io, .{
             .argv = &.{ "/bin/sh", "-c", command },
             .cwd = .{ .path = self.cwd },
+            .environ_map = &env_map,
             .stdout_limit = .limited(256 * 1024),
             .stderr_limit = .limited(256 * 1024),
         }) catch |err| switch (err) {
@@ -5676,7 +5699,8 @@ test "codemode helpers: steps lane check runs check, fmt, filtered tests and sto
             \\assert(r.ok == false)
             \\assert(r.failed == "check")
             \\assert(#r.steps == 1)
-            \\assert(r.steps[1].cmd == "zig build check")
+            \\assert(r.steps[1].command == "zig build check")
+            \\assert(r.steps[1].cmd == nil and r.steps[1].spill == nil)
             \\assert(r.steps[1].exit ~= 0)
             \\assert(#r.steps[1].failure_lines > 0)
             \\assert(type(r.steps[1].log) == "string" and #r.steps[1].log > 0)
@@ -5705,10 +5729,12 @@ test "codemode helpers: steps lane check runs check, fmt, filtered tests and sto
             \\assert(r.failed == "fmt")
             \\assert(#r.steps == 2)
             \\assert(r.steps[1].ok == true and r.steps[1].exit == 0)
+            \\assert(r.steps[1].failure_lines == nil)
             \\assert(r.steps[2].ok == false and r.steps[2].exit ~= 0)
-            \\assert(r.steps[2].cmd:find("zig fmt --check", 1, true) ~= nil)
-            \\assert(r.steps[2].cmd:find("src/lib.zig", 1, true) ~= nil)
-            \\assert(r.steps[2].cmd:find("src/untouched.zig", 1, true) == nil)
+            \\assert(r.steps[2].command:find("zig fmt --check", 1, true) ~= nil)
+            \\assert(r.steps[2].command:find("src/lib.zig", 1, true) ~= nil)
+            \\assert(r.steps[2].command:find("src/untouched.zig", 1, true) == nil)
+            \\assert(r.steps[2].cmd == nil)
             \\assert(#r.steps[2].failure_lines > 0)
             \\assert(#r.not_run == 1 and r.not_run[1] == "tests")
             \\return "fmt_stopped"
@@ -5763,6 +5789,7 @@ test "codemode helpers: steps lane check runs check, fmt, filtered tests and sto
             \\assert(r.failed == nil)
             \\assert(#r.steps == 3)
             \\assert(r.steps[1].exit == 0 and r.steps[2].exit == 0 and r.steps[3].exit == 0)
+            \\for i = 1, 3 do assert(r.steps[i].failure_lines == nil) end
             \\assert(r.steps[3].counts.passed >= 1 and r.steps[3].counts.failed == 0)
             \\assert(type(r.steps[3].log) == "string" and #r.steps[3].log > 0)
             \\assert(#r.not_run == 0)
@@ -5785,7 +5812,8 @@ test "codemode helpers: steps lane check runs check, fmt, filtered tests and sto
             \\local r = steps{filters={"pass_one"}, base="main"}
             \\assert(r.ok == true)
             \\assert(#r.steps == 3)
-            \\assert(r.steps[1].cmd:find("custom-check-ok", 1, true) ~= nil)
+            \\assert(r.steps[1].command:find("custom-check-ok", 1, true) ~= nil)
+            \\assert(r.steps[1].cmd == nil and r.steps[1].failure_lines == nil)
             \\return "custom_ok"
         , opts);
         errdefer std.debug.print("case 5: {s}\n", .{res.text});
