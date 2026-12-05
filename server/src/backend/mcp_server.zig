@@ -145,6 +145,10 @@ clients_mu: std.Io.Mutex = .init,
 clients: std.ArrayList(*Client) = .empty,
 closed: bool = true,
 
+/// The start of every session's MCP socket folder (`<prefix><pid>-<16 hex>`): a model proxy
+/// may connect to its own socket only, not to another session's.
+pub const SOCKET_FOLDER_PREFIX = if (IS_MACOS) "/private/tmp/ymir-mcp-" else "/tmp/ymir-mcp-";
+
 /// Starts the private Unix socket MCP listener in a freshly created mode-0700 random-named folder.
 /// The `McpServer` struct must not move in memory until `deinit`.
 pub fn start(
@@ -163,14 +167,13 @@ pub fn start(
     };
     errdefer self.closed = true;
 
-    const base = if (IS_MACOS) "/private/tmp" else "/tmp";
     var rand_bytes: [8]u8 = undefined;
     io.random(&rand_bytes);
     const dir_path = try std.fmt.allocPrint(
         gpa,
-        "{s}/ymir-mcp-{d}-{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}",
+        "{s}{d}-{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}",
         .{
-            base,
+            SOCKET_FOLDER_PREFIX,
             c.getpid(),
             rand_bytes[0],
             rand_bytes[1],

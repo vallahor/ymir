@@ -117,19 +117,31 @@ codemode. Done:
 - **OS sandbox before the effect.** The descriptor field `confinement = .model_proxy`
   (`descriptor.zig`, set in `products.zig` for `antigravity`) makes `child.start` wrap agy in
   `model_proxy_profile` (`child.zig`) whatever `sandbox_enabled` says. Writes: the session
-  folder (`--gemini-dir`) and the agy trees only. Hidden (no read, no write): the project
-  folder, its git top and main checkout, ymir's state folder, and the floor's `@ymir_state` and
-  `@secrets` paths of HOME (`policy/layers.zig` `floor_paths`). The ssh agent socket is denied,
-  and `SSH_AUTH_SOCK` is dropped from agy's environment. The session folder and the
-  `ymir-server` bridge binary are revealed again after the hides (`Profile.reveal`, written by
-  `seatbelt.zig` and `bwrap.zig`). The network is open. A tree that holds HOME is never hidden.
-  agy starts in its session folder, and ACP `session/new` gets that folder as `cwd`
+  folder (`--gemini-dir`) and the agy trees only. Reads (user decision #9770, 2026-12-05: agy
+  is only a proxy and gets no more than ymir's own runs): only `Profile.SYSTEM_READS` (system
+  programs, libraries, configuration, devices), the session folder, the agy trees and the two
+  binaries it runs (`Profile.read_roots`). Hidden (no read, no write, no socket connect): the
+  project folder, its git top and main checkout, also when they hold HOME, ymir's state folder,
+  and the floor's `@ymir_state` and `@secrets` paths of HOME (`policy/layers.zig`
+  `floor_paths`). The ssh agent socket is denied, and `SSH_AUTH_SOCK` is dropped from agy's
+  environment. The session folder, the agy trees, the agy binary and the `ymir-server` bridge
+  binary are revealed again after the hides (`Profile.reveal`, written by `seatbelt.zig` and
+  `bwrap.zig`). The network is open, but agy connects to no `ymir-mcp-*` socket other than its
+  own session's (`socket_prefixes_deny`, `sockets_allow`). A profile path more than 64 folders
+  deep refuses the start (`Profile.check_depth`, why: `a path of its sandbox profile is more
+  than 64 folders deep`). agy starts in its session folder, and ACP `session/new` gets that
+  folder as `cwd`
   (`backend_driver.zig` `session_folder`). A missing capability is never accepted for agy.
 - **No OS sandbox: no start.** Where the guard is not available (or passthrough), `child.start`
   returns `error.SandboxMissing` before any folder or process, with the model-visible text
   `Antigravity runs only inside ymir's OS sandbox, and the sandbox does not work here: <why>`
   (`format_sandbox_refusal`). A model proxy without its built profile is refused the same way
   (`spawn_profile`, why: `no sandbox profile was built`), never spawned bare.
+- **Sockets in hidden trees (AGG review B1).** Seatbelt checks a Unix socket `connect` as
+  `network-outbound`, not as a file read or write, so a hide alone left the host socket in the
+  state folder open. `seatbelt.zig` now writes a `network-outbound` deny for every hidden tree
+  and read denial, for ymir's own commands too. bwrap needs none: a hidden folder is an empty
+  tmpfs, and with read roots a path outside them is not in the sandbox at all.
 - **Nameless `tool_call`.** `decode_update` opens a tool for every `tool_call`, also with no
   name and no title (it maps to `tool`, so the session stops the child). With no name, only an
   exact codemode title passes: the tool name or `Run <tool name>` (`map_tool_name`). The old
@@ -145,13 +157,19 @@ The profile that the code writes for agy (HOME, the worktree as project, a stand
 folder) is in `.ymir/local/runs/yw_6ec0dd9bd009df7c/agy-profile-code.sb`. agy 1.5.24 answers
 ACP `initialize` and `session/new` under it.
 
+Tests (`child.zig`): `a model proxy runs in its profile with the process sandbox off` (a sibling
+folder of the project and a HOME file are refused, also for a session started in HOME; the agy
+tree opens), `a model proxy connects to its own MCP socket only` (sockets in the hidden state and
+project and another session's MCP socket are refused; the own socket connects), and `a model
+proxy profile path past the ancestor limit is refused`. Their red runs are in
+`.ymir/local/runs/yw_6ec0dd9bd009df7c/red-*.log` of the lane worktree.
+
 Open:
 
-- The bwrap reveal binds have no Linux run here.
-- Reads are a deny list: agy can still read user folders that are not the project, ymir's state
-  or a floor secret (for example another checkout under `~/projects`).
-- The MCP sockets of all ymir sessions are in `/private/tmp/ymir-mcp-*`, outside the hides: agy
-  can connect to another session's socket (same user; that session's policy still applies).
+- The bwrap read roots, reveal binds and own socket bind have no Linux run here. On Linux,
+  `/bin` and `/lib` may be links into `/usr`; bwrap binds the folder they name.
+- Unix sockets outside the hides and the `ymir-mcp-*` folders (for example a Docker socket)
+  stay reachable, as for ymir's own commands.
 
 ## Lane (the plan before the status above)
 

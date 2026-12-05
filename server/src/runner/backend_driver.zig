@@ -2083,6 +2083,7 @@ const ChildThreadState = struct {
                 .extra_env_set = extra_env,
                 .files = files,
                 .bridge_exe = self.driver.config.ymir_server_exe,
+                .mcp_socket = mcp_sock,
                 .guard = self.driver.config.sandbox_guard orelse &fallback_guard,
                 .sandbox_enabled = self.driver.config.sandbox_enabled,
                 .max_children_override = self.driver.config.max_children_override,
