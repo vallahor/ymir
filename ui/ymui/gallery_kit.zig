@@ -7,6 +7,7 @@ const Input = @import("input.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
+const Segmented = @import("kit/segmented.zig");
 const Toggle = @import("kit/toggle.zig");
 const PageColumn = @import("kit/page_column.zig");
 const SectionHeader = @import("kit/section_header.zig");
@@ -156,7 +157,7 @@ content_addon_submitted: bool = false,
 content_saved: bool = false,
 content_tag: bool = true,
 content_toggle: bool = false,
-content_modes: @import("toggle.zig").Selection = .{ .single = 0 },
+content_modes: u32 = 0,
 
 // structure: the page owns its selections, open flags, visibility and split ratio.
 structure_tab: u32 = 0,
@@ -339,10 +340,10 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
         const densities: []const []const u8 = &.{ "Compact", "Default", "Spacious" };
-        _ = try component.segmented(ctx, @src(), densities, &kit.forms_density, .{
-            .tag = "forms_density",
-            .accessible_label = "Density",
-        });
+        _ = try Segmented.new(&kit.forms_density, densities)
+            .tag("forms_density")
+            .accessible_label("Density")
+            .show(ctx, @src());
     }
 
     try kit.forms_password_field(ctx);
@@ -1542,10 +1543,8 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
     _ = try toggle.toggle_button(ctx, @src(), .{ .text = "Pinned" }, &kit.content_toggle, .{
         .tag = "content_toggle",
     });
-    _ = try toggle.toggle_group(ctx, @src(), &kit.content_modes, &.{
-        .{ .face = .{ .text = "List" } },
-        .{ .face = .{ .text = "Grid" } },
-    }, .{});
+    _ = try Segmented.new(&kit.content_modes, &.{ "List", "Grid" })
+        .accessible_label("View").show(ctx, @src());
     if (kit.content_tag and (try Tag.draw(ctx, @src(), "Zig", .{
         .tone = .accent,
         .remove_tag = "content_remove",
