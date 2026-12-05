@@ -30,6 +30,10 @@ const STRIP_W: f32 = 24;
 const HIT_MAX: f32 = 40;
 /// The pointer area's width while a card shows: the pointer can travel to the card.
 const HIT_OPEN: f32 = 352;
+/// Narrower pointer area: no previous / next turn buttons (app_rail.odin:20).
+const NAV_REACH: f32 = 14;
+/// Side of the previous / next turn chevron buttons (app_rail.odin:21).
+const NAV: f32 = 20;
 /// The card's left edge, from the strip box's.
 const CARD_X: f32 = 32;
 const CARD_W: f32 = 320;
@@ -43,6 +47,9 @@ pub const PREVIEW_BYTES: u32 = 1500;
 const REPLY_LINES_MAX: u32 = 3;
 /// The card text when a prompt has no plain text (i18n.odin:1809).
 const USER_LABEL = "User message";
+/// Tooltips and accessible labels for the turn chevrons (i18n.odin:1807-1808).
+const PREV_LABEL = "Previous turn";
+const NEXT_LABEL = "Next turn";
 
 pub const Rail = struct {
     /// The message + 1 under the pointer (its card shows); 0: none.
@@ -108,6 +115,21 @@ pub fn draw(rail: *Rail, gpa: Allocator, ctx: *Context, input: Input) Error!?u32
         .height = h,
     };
     const m = strips(n, h, MIN_GAP * scale);
+    const nav_side = NAV * scale;
+    const nav_x = @round(box.x + 4 * scale - nav_side / 2);
+    const show_nav = hit_w >= NAV_REACH * scale;
+    const prev_box: Rect = .{
+        .x = nav_x,
+        .y = @round(box.y - 2 * scale - nav_side),
+        .width = nav_side,
+        .height = nav_side,
+    };
+    const next_box: Rect = .{
+        .x = nav_x,
+        .y = @round(box.y + h + 2 * scale),
+        .width = nav_side,
+        .height = nav_side,
+    };
     const hit: Rect = .{
         .x = box.x,
         .y = box.y - 4 * scale,
@@ -125,7 +147,9 @@ pub fn draw(rail: *Rail, gpa: Allocator, ctx: *Context, input: Input) Error!?u32
     const free = ctx.capture == .none or ctx.capture == id;
     const over_card = free and rail.active > 0 and rail.active <= n and
         if (rail.card) |card| card.contains(ctx.pointer) else false;
-    const in_hit = free and !over_card and hit.contains(ctx.pointer);
+    const over_nav = show_nav and
+        (prev_box.contains(ctx.pointer) or next_box.contains(ctx.pointer));
+    const in_hit = free and !over_card and !over_nav and hit.contains(ctx.pointer);
     const act: ?u32 = if (over_card)
         rail.active - 1
     else if (in_hit)
@@ -173,10 +197,78 @@ pub fn draw(rail: *Rail, gpa: Allocator, ctx: *Context, input: Input) Error!?u32
     if (interaction.fired() and in_hit) {
         if (act) |a| go = users[a];
     }
+    // Prev / next turn chevrons centred 4 px right of box.x, 2 px above / below the strip box
+    // (app_rail.odin:117-137).
+    if (show_nav) {
+        const prev_row: ?u32 = if (current_message) |cur|
+            (if (cur > 0) users[cur - 1] else null)
+        else
+            null;
+        const next_row: ?u32 = if (current_message) |cur|
+            (if (cur + 1 < n) users[cur + 1] else null)
+        else
+            null;
+        if (try draw_nav_button(
+            ctx,
+            0,
+            prev_box,
+            .chevron_up,
+            "rail_prev",
+            PREV_LABEL,
+            prev_row != null,
+        )) go = prev_row;
+        if (try draw_nav_button(
+            ctx,
+            1,
+            next_box,
+            .chevron_down,
+            "rail_next",
+            NEXT_LABEL,
+            next_row != null,
+        )) go = next_row;
+    }
     rail.active = if (act) |a| a + 1 else 0;
     rail.card = null;
     if (act) |a| rail.card = try draw_card(ctx, input.timeline, users, a, box, area, m);
     return go;
+}
+
+/// One previous/next turn chevron button floating at `rect` (`app_rail.odin:118-136`).
+fn draw_nav_button(
+    ctx: *Context,
+    key: u32,
+    rect: Rect,
+    icon: ymui.command.Icon,
+    tag: []const u8,
+    label: []const u8,
+    enabled: bool,
+) Error!bool {
+    _ = try ymui.Overlay.new()
+        .layer(.menu)
+        .origin(.{ .x = rect.x, .y = rect.y })
+        .shadow(false)
+        .card(.{
+            .key = .{ .number = key },
+            .padding = .none,
+            .fill = .none,
+            .border = .none,
+            .radius = .none,
+        })
+        .begin(ctx, @src());
+    defer ymui.Overlay.end(ctx);
+    return ymui.IconButton.button(ctx, @src(), icon, .{
+        .key = .{ .number = key },
+        .tag = tag,
+        .accessible_label = label,
+        .shape = .fixed,
+        .side = rect.width,
+        .radius = .chip,
+        .icon_size = .normal,
+        .tooltip_text = label,
+        .tab = false,
+        .disabled = !enabled,
+        .hover_reveal = true,
+    });
 }
 
 /// The card for user message `u`: the prompt on one line, the turn's last reply in up to three
@@ -269,9 +361,10 @@ fn draw_card(
 
 /// An empty box `height` high in a column.
 fn spacer(ctx: *Context, key: u32, height: f32) Error!void {
-    const id = try ctx.make_id(@src(), .{ .number = key });
-    try ctx.open(id, ymui.element.box_declaration(ctx, .{ .height = .{ .fixed = height } }), .{});
-    ctx.close();
+    if (height <= 0) return;
+    var tree = ymui.elements.open(ctx);
+    defer tree.close();
+    try tree.lower(ctx, ymui.elements.div().key(key).h(.{ .fixed = height }));
 }
 
 /// A 2 px strip of `place`'s size in `color`; a lit strip has `lit_color` over it.
