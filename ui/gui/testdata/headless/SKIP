@@ -89,7 +89,6 @@ tabs_scroll: a worker tab opens on a click and can be pinned, but the tab strip 
 tabs_scroll_reverse: workers fixture runs; fails at line 8: not drawn: "Reverse tab scrolling" #1
 terminal_select: word and drag copy pass; wheel scrollback leaves "=200" visible (line 21)
 themes_targino_source: expect-fill runs; fails at line 15: pixel (1640,1470) #121112, want #191319 (Appearance Interface theme menu draws around x=923..1026 y=436..685, not 820 735); right pane also has no Files view (line 24)
-themes_workers: the Interface theme control reads "Server theme", the reference "Classic (default)" (line 11); open user question
 tool_output: drawn 1 times, want none (line 16)
 tooltip: sidebar: the session … menu: does not draw "<Ellipsis>" (line 6)
 usage_gpt: needs host state: usage
