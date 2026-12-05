@@ -821,9 +821,14 @@ fn confine_error(err: confine.OpenError) LoadError {
     };
 }
 
-/// Opens `full` and rejects folders, FIFOs and special devices. A native stat before the open
-/// keeps a FIFO from blocking the open; the open goes through `io`, so its admission applies.
-/// The native stats keep the file cost of a plain read at one `io` open.
+/// Opens `full` and rejects folders, FIFOs, sockets and special devices without opening special
+/// files seen at stat time. Every open goes through `io` so its admission applies. When the
+/// pre-open stat sees a non-regular path, `Io.Dir.access` asks `io` before returning
+/// `error.NotRegularFile`, so an `io`-denied special file gets the `io` refusal and is never
+/// opened. A path swapped from a regular file to a FIFO between the pre-open stat and the open
+/// is a known, data-safe window: Zig 0.17.1 `Io.Dir.OpenFileOptions` has no lock-free
+/// non-blocking open flag, and `fstat` on the opened handle still rejects non-regular kinds.
+/// Native `fstat` keeps the file cost of a plain read at one `io` open.
 fn open_regular_file(io: Io, full: []const u8) LoadError!Io.File {
     assert(full.len > 0);
     if (builtin.os.tag == .windows) {
@@ -842,7 +847,10 @@ fn open_regular_file(io: Io, full: []const u8) LoadError!Io.File {
     // A failed probe falls through: the open reports the error after its admission.
     if (posix_path_mode(&path_z)) |mode| switch (mode & c.S.IFMT) {
         c.S.IFREG, c.S.IFDIR => {},
-        else => return error.NotRegularFile,
+        else => {
+            try Io.Dir.cwd().access(io, full, .{ .read = true });
+            return error.NotRegularFile;
+        },
     };
     const file = try Io.Dir.cwd().openFile(io, full, .{});
     errdefer file.close(io);
@@ -9873,4 +9881,233 @@ test "harness files: whole-file bytes read refuses a FIFO without blocking" {
     try testing.expect(!watch.timed_out.load(.acquire));
     try testing.expect(res.failed);
     try testing.expect(std.mem.find(u8, res.text, "not a regular file") != null);
+}
+
+test "harness files: refused FIFO read neither opens nor releases a blocked writer" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const full = try arena.print("{s}/w.fifo", .{root});
+    const full_z = try std.posix.toPosixPath(full);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(&full_z, 0o600));
+
+    const Probe = struct {
+        var opens: usize = 0;
+
+        fn open(
+            ctx: ?*anyopaque,
+            dir: Io.Dir,
+            path: []const u8,
+            opts: Io.Dir.OpenFileOptions,
+        ) Io.File.OpenError!Io.File {
+            if (std.mem.endsWith(u8, path, "/w.fifo")) opens += 1;
+            return testing.io.vtable.dirOpenFile(ctx, dir, path, opts);
+        }
+    };
+    Probe.opens = 0;
+    var io = testing.io;
+    var vtable = io.vtable.*;
+    vtable.dirOpenFile = Probe.open;
+    io.vtable = &vtable;
+
+    const Writer = struct {
+        path: [std.posix.PATH_MAX - 1:0]u8,
+        opened: std.atomic.Value(bool) = .init(false),
+        cancel: std.atomic.Value(bool) = .init(false),
+        wrote: std.atomic.Value(isize) = .init(-99),
+
+        fn run(w: *@This()) void {
+            const fd = std.c.open(&w.path, .{ .ACCMODE = .WRONLY });
+            w.opened.store(true, .release);
+            if (fd < 0) return;
+            defer _ = std.c.close(fd);
+            if (w.cancel.load(.acquire)) return;
+            w.wrote.store(std.c.write(fd, "data\n", 5), .release);
+        }
+    };
+    var writer: Writer = .{ .path = full_z };
+    const thread = try std.Thread.spawn(.{}, Writer.run, .{&writer});
+    var reader_done = false;
+    defer {
+        if (!reader_done) {
+            writer.cancel.store(true, .release);
+            if (!writer.opened.load(.acquire)) {
+                const fd = std.c.open(&full_z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true });
+                if (fd >= 0) _ = std.c.close(fd);
+            }
+        }
+        thread.join();
+    }
+
+    try testing.io.sleep(.fromMilliseconds(50), .awake);
+    try testing.expect(!writer.opened.load(.acquire));
+
+    const context: Context = .{ .io = io, .root = root };
+    const res = try read(arena, &context, Args.parse(arena, "{\"path\":\"w.fifo\"}"), false);
+    try testing.expect(res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "not a regular file") != null);
+    try testing.expectEqual(@as(usize, 0), Probe.opens);
+
+    try testing.io.sleep(.fromMilliseconds(50), .awake);
+    try testing.expect(!writer.opened.load(.acquire));
+
+    const rd = std.c.open(&full_z, .{ .ACCMODE = .RDONLY });
+    try testing.expect(rd >= 0);
+    defer _ = std.c.close(rd);
+    var got: [16]u8 = undefined;
+    const got_len = std.c.read(rd, &got, got.len);
+    reader_done = true;
+    try testing.expectEqual(@as(isize, 5), got_len);
+    try testing.expectEqualStrings("data\n", got[0..5]);
+    try testing.expect(writer.opened.load(.acquire));
+    try testing.expectEqual(@as(isize, 5), writer.wrote.load(.acquire));
+}
+
+test "harness files: unix socket and device reads refuse without opening" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var sock_buf: [128]u8 = undefined;
+    const sock_rel = try std.mem.print(&sock_buf, ".zig-cache/tmp/{s}/s.sock", .{tmp.sub_path});
+    var addr: std.c.sockaddr.un = .{ .path = @splat(0) };
+    @memcpy(addr.path[0..sock_rel.len], sock_rel);
+    const sock = std.c.socket(std.c.AF.UNIX, std.c.SOCK.STREAM, 0);
+    try testing.expect(sock >= 0);
+    defer _ = std.c.close(sock);
+    const bound = std.c.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un));
+    try testing.expectEqual(@as(c_int, 0), bound);
+
+    const Probe = struct {
+        var opens: usize = 0;
+
+        fn open(
+            ctx: ?*anyopaque,
+            dir: Io.Dir,
+            path: []const u8,
+            opts: Io.Dir.OpenFileOptions,
+        ) Io.File.OpenError!Io.File {
+            if (std.mem.endsWith(u8, path, "/s.sock") or std.mem.eql(u8, path, "/dev/null"))
+                opens += 1;
+            return testing.io.vtable.dirOpenFile(ctx, dir, path, opts);
+        }
+    };
+    Probe.opens = 0;
+    var io = testing.io;
+    var vtable = io.vtable.*;
+    vtable.dirOpenFile = Probe.open;
+    io.vtable = &vtable;
+
+    const context: Context = .{ .io = io, .root = root };
+    const res = try read(arena, &context, Args.parse(arena, "{\"path\":\"s.sock\"}"), false);
+    try testing.expect(res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "not a regular file") != null);
+    try testing.expectEqual(@as(usize, 0), Probe.opens);
+    try testing.expectError(error.NotRegularFile, open_regular_file(io, "/dev/null"));
+    try testing.expectEqual(@as(usize, 0), Probe.opens);
+}
+
+test "harness files: denied FIFO gets io refusal without opening; 0444 and locked read" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const fifo_full = try arena.print("{s}/denied.fifo", .{root});
+    const fifo_z = try std.posix.toPosixPath(fifo_full);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(&fifo_z, 0o600));
+
+    const Deny = struct {
+        var opens: usize = 0;
+        var accesses: usize = 0;
+
+        fn access(
+            ctx: ?*anyopaque,
+            dir: Io.Dir,
+            path: []const u8,
+            opts: Io.Dir.AccessOptions,
+        ) Io.Dir.AccessError!void {
+            if (std.mem.endsWith(u8, path, "/denied.fifo")) {
+                accesses += 1;
+                return error.AccessDenied;
+            }
+            return testing.io.vtable.dirAccess(ctx, dir, path, opts);
+        }
+
+        fn open(
+            ctx: ?*anyopaque,
+            dir: Io.Dir,
+            path: []const u8,
+            opts: Io.Dir.OpenFileOptions,
+        ) Io.File.OpenError!Io.File {
+            if (std.mem.endsWith(u8, path, "/denied.fifo")) {
+                opens += 1;
+                return error.AccessDenied;
+            }
+            return testing.io.vtable.dirOpenFile(ctx, dir, path, opts);
+        }
+    };
+    Deny.opens = 0;
+    Deny.accesses = 0;
+    var io = testing.io;
+    var vtable = io.vtable.*;
+    vtable.dirAccess = Deny.access;
+    vtable.dirOpenFile = Deny.open;
+    io.vtable = &vtable;
+
+    const denied_ctx: Context = .{ .io = io, .root = root };
+    const denied_args = Args.parse(arena, "{\"path\":\"denied.fifo\"}");
+    const denied = try read(arena, &denied_ctx, denied_args, false);
+    try testing.expect(denied.failed);
+    try testing.expect(std.mem.find(u8, denied.text, "Permission_Denied") != null);
+    try testing.expect(std.mem.find(u8, denied.text, "not a regular file") == null);
+    try testing.expectEqual(@as(usize, 0), Deny.opens);
+    try testing.expectEqual(@as(usize, 1), Deny.accesses);
+
+    // A read-only (0444) file and an exclusively locked file both read without holding a lock.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "ro.txt", .data = "readonly\n" });
+    const ro_full = try arena.print("{s}/ro.txt", .{root});
+    const ro_z = try std.posix.toPosixPath(ro_full);
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(&ro_z, 0o444));
+    defer _ = std.c.chmod(&ro_z, 0o600);
+
+    const normal_ctx: Context = .{ .io = testing.io, .root = root };
+    const ro_res = try read(arena, &normal_ctx, Args.parse(arena, "{\"path\":\"ro.txt\"}"), false);
+    try testing.expect(!ro_res.failed);
+    try testing.expect(std.mem.find(u8, ro_res.text, "readonly") != null);
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "locked.txt", .data = "locked\n" });
+    const held = try tmp.dir.openFile(testing.io, "locked.txt", .{
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    });
+    defer held.close(testing.io);
+    const lock_res = try read(
+        arena,
+        &normal_ctx,
+        Args.parse(arena, "{\"path\":\"locked.txt\"}"),
+        false,
+    );
+    try testing.expect(!lock_res.failed);
+    try testing.expect(std.mem.find(u8, lock_res.text, "locked") != null);
+
+    const opened = try open_regular_file(testing.io, ro_full);
+    defer opened.close(testing.io);
+    const exclusive = try tmp.dir.openFile(testing.io, "ro.txt", .{
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    });
+    exclusive.close(testing.io);
 }
