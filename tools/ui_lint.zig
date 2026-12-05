@@ -25,6 +25,7 @@ const Word = enum {
     equal,
     scale,
     fixed,
+    pad_exact,
     ctx,
     open,
     close,
@@ -101,7 +102,9 @@ fn is_raw_scale(prev: [4]Word, current: Word) bool {
 }
 
 fn is_raw_fixed(prev: [4]Word, current: Word) bool {
-    return prev[1] == .period and prev[2] == .fixed and prev[3] == .equal and current == .number;
+    return (prev[1] == .period and prev[2] == .fixed and
+        prev[3] == .equal and current == .number) or
+        (prev[2] == .period and prev[3] == .pad_exact and current == .paren);
 }
 
 fn scan(path: []const u8, src: [:0]const u8) Result {
@@ -332,4 +335,15 @@ test "ui lint: raw size counts accept exact match, reject lower count and ignore
     const clean = scan("app/clean.zig", non_code);
     try std.testing.expectEqual(@as(u32, 0), clean.raw_scale);
     try std.testing.expectEqual(@as(u32, 0), clean.raw_fixed);
+}
+
+test "ui lint: pad_exact in app screens counts as raw size, kit and tests allow it" {
+    const src =
+        \\const box = div().pad_exact(3, 5, 7, 11);
+        \\// .pad_exact(1, 2, 3, 4)
+        \\const note = ".pad_exact(1, 2, 3, 4)";
+    ;
+    try std.testing.expectEqual(@as(u32, 1), scan("app/new.zig", src).raw_fixed);
+    try std.testing.expectEqual(@as(u32, 0), scan("ymui/kit/new.zig", src).raw_fixed);
+    try std.testing.expectEqual(@as(u32, 0), scan("app/new_test.zig", src).raw_fixed);
 }
