@@ -895,6 +895,46 @@ test "sidebar: workers whose cleanup needs you take no slot and show as one coun
     try T.expectEqual(2, s.app.cleanup.run_count);
 }
 
+test "sidebar: clicking the need-you row opens the cleanup dialog with its workers" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    try s.load_workers(&.{
+        .{
+            .session = "w_wait_1",
+            .name = "lane-one",
+            .state = "done",
+            .needs_you = true,
+            .result = "dirty tree",
+        },
+        .{ .session = "w_run_1", .state = "running" },
+        .{
+            .session = "w_wait_2",
+            .name = "lane-two",
+            .state = "failed",
+            .needs_you = true,
+            .result = "unmerged branch",
+        },
+    });
+    try T.expect(s.shown("worker_need_you_0"));
+    const pos = try Testing.center_of(s.ctx, "worker_need_you_0");
+    try s.t.push(.{ .motion = .{ .position = pos } });
+    try s.frame();
+    try T.expectEqual(ymui.command.PointerShape.hand, s.ctx.extras.pointer);
+
+    try s.click("worker_need_you_0");
+    try T.expect(s.app.cleanup.open);
+    try T.expect(s.app.cleanup.project);
+    try T.expectEqual(2, s.app.cleanup.run_count);
+    const frame = s.t.recorded();
+    try T.expect(std.mem.find(u8, frame, "\"Clean up workers\"") != null);
+    try T.expect(std.mem.find(u8, frame, "\"Keep all\"") != null);
+    try T.expect(std.mem.find(u8, frame, "\"Retry all\"") != null);
+    try T.expect(std.mem.find(u8, frame, "\"dirty tree\"") != null);
+    try T.expect(std.mem.find(u8, frame, "\"unmerged branch\"") != null);
+}
+
 // no reference test: the reference cut the roster at its slots with no row (user decision
 // 2026-12-04: a visible "+N more" row).
 test "sidebar: live workers past the slots show as a +N more row" {

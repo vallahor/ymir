@@ -2170,14 +2170,7 @@ fn draw_line(
         .session => |session| try draw_session(app, ctx, sizes, session, item.card, frame),
         .child => |child| try draw_child(app, ctx, sizes, frame.width, child, item.card),
         .btw => |btw| try draw_btw(app, ctx, sizes, btw, item.card),
-        .rest => |rest| {
-            var line: PlainLine = .{
-                .sizes = sizes,
-                .line = .{ .rest = .{ .rest = rest, .card = item.card } },
-                .at = at,
-            };
-            try elements.mount(ctx, PlainLine, &line, PlainLine.render);
-        },
+        .rest => |rest| try draw_rest(app, ctx, sizes, rest, item.card, at),
         .more => |more| try draw_more(app, ctx, sizes, more, item.card, at),
         .gap => {
             var tree = elements.open(ctx);
@@ -2204,7 +2197,7 @@ const PlainLine = struct {
         more: struct { more: More, card: bool, less: bool },
     },
     at: usize,
-    picked: enum { none, more, less } = .none,
+    picked: enum { none, more, less, need_you } = .none,
     name: [TAG_BYTES_MAX]u8 = undefined,
     tag: [TAG_BYTES_MAX]u8 = undefined,
 
@@ -2233,6 +2226,13 @@ const PlainLine = struct {
                     .more => elements.fmt_text("+{d} more", .{count}),
                     .need_you => elements.fmt_text("{d} need you", .{count}),
                 };
+                if (line.rest.kind == .need_you) {
+                    const link = kit.TextLink.new(text).tag(tag)
+                        .on_click(cx.listener(pick_need_you));
+                    return row.h(.{ .fixed = s.more })
+                        .child(kit.Gap.w(s.more_left + if (line.card) s.card_indent else 0))
+                        .child(link);
+                }
                 return row.tag(tag).h(.{ .fixed = s.more })
                     .child(kit.Gap.w(s.more_left + if (line.card) s.card_indent else 0))
                     .child(text.text_role(.small).text_color(.muted).whitespace_nowrap());
@@ -2261,6 +2261,10 @@ const PlainLine = struct {
 
     fn pick_less(plain: *PlainLine, _: *Cx) void {
         plain.picked = .less;
+    }
+
+    fn pick_need_you(plain: *PlainLine, _: *Cx) void {
+        plain.picked = .need_you;
     }
 };
 
@@ -3709,6 +3713,37 @@ pub fn draw_session_menu_card(
     }
 }
 
+/// An owner's worker count row: "+N more" (plain) or "N need you" (opens project cleanup).
+fn draw_rest(
+    app: *App,
+    ctx: *Context,
+    sizes: Sizes,
+    rest: WorkerRest,
+    card: bool,
+    at: usize,
+) Error!void {
+    var line: PlainLine = .{
+        .sizes = sizes,
+        .line = .{ .rest = .{ .rest = rest, .card = card } },
+        .at = at,
+    };
+    try elements.mount(ctx, PlainLine, &line, PlainLine.render);
+    if (rest.kind != .need_you) return;
+    var tag_buf: [TAG_BYTES_MAX]u8 = undefined;
+    const tag = std.mem.print(&tag_buf, "worker_need_you_{d}", .{rest.owner}) catch unreachable;
+    if (ctx.find_tag(tag)) |id| {
+        if (ctx.target_of(id)) |target| {
+            if (ctx.hovered(target)) ctx.extras.pointer = .hand;
+        }
+    }
+    if (line.picked != .need_you) return;
+    assert(rest.owner < app.sessions.items.len);
+    const project = app.sessions.items[rest.owner].project;
+    var waiting_buf: [CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput = undefined;
+    app.cleanup.open_project(cleanup_waiting_in(app, project, &waiting_buf), "");
+    ctx.refresh(@src());
+}
+
 /// "Show N more" under a project's rows, and "Show less" once it shows more.
 fn draw_more(app: *App, ctx: *Context, sizes: Sizes, more: More, card: bool, at: usize) Error!void {
     const shown_ptr: *u32 = if (more.loose)
@@ -3722,7 +3757,7 @@ fn draw_more(app: *App, ctx: *Context, sizes: Sizes, more: More, card: bool, at:
     };
     try elements.mount(ctx, PlainLine, &line, PlainLine.render);
     switch (line.picked) {
-        .none => {},
+        .none, .need_you => {},
         .more => if (more.count > 0) {
             shown_ptr.* = (if (shown_ptr.* > 0) shown_ptr.* else PROJECT_ROWS) +| PROJECT_MORE;
             ctx.refresh(@src());
