@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const client = @import("ymir_client");
 const app_file = @import("app.zig");
 const CleanupDialog = @import("CleanupDialog.zig");
 
@@ -400,4 +401,173 @@ test "cleanup dialog: per-worker discard confirms and targets that worker only" 
     try testing.expectEqual(CleanupDialog.Action.discard, discard_req.action);
     try testing.expectEqual(@as(u32, 1), discard_req.count);
     try testing.expectEqualStrings("yr_1", discard_req.id_at(0));
+}
+
+test "cleanup dialog: pending workers do not open cleanup while need-you row does" {
+    const gpa = testing.allocator;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    app.panels.sidebar_w = 480;
+    try app.set_sessions(&.{
+        .{ .id = "lll", .title = "split the cleanup", .status = .idle },
+        .{ .id = "mmm", .title = "bring it back", .status = .idle },
+    });
+    try app.set_current("lll");
+    const lll_workers = [_]client.wire.WorkerInfo{
+        .{ .session = "yr_3", .state = "done", .phase = "cleanup_waiting", .needs_you = true },
+        .{ .session = "yr_2", .state = "done", .phase = "cleanup_waiting", .needs_you = true },
+        .{ .session = "yr_1", .state = "done", .phase = "cleanup_waiting", .needs_you = true },
+        .{ .session = "w_review", .name = "pending_review", .state = "done" },
+        .{ .session = "w_reviewer", .name = "reviewer", .state = "sleeping", .of = "w_review" },
+        .{ .session = "w_running", .name = "pending_running", .state = "running" },
+        .{ .session = "w_child_p", .name = "pending_child", .state = "done" },
+        .{
+            .session = "w_child",
+            .name = "child",
+            .state = "queued",
+            .parent_id = "w_child_p",
+        },
+        .{
+            .session = "w_parent_c",
+            .name = "pending_parent",
+            .state = "done",
+            .parent_id = "w_parent_a",
+        },
+        .{ .session = "w_parent_a", .name = "active_parent", .state = "sleeping" },
+    };
+    const mmm_workers = [_]client.wire.WorkerInfo{
+        .{
+            .session = "w_bring",
+            .name = "pending_bring",
+            .state = "done",
+            .phase = "cleanup_waiting",
+            .needs_you = false,
+        },
+    };
+    _ = app.load_workers(&lll_workers);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "3 need you") != null);
+
+    // Clicking pending workers must not open cleanup.
+    for ([_][]const u8{
+        "w_review",
+        "w_child_p",
+        "w_parent_c",
+        "w_running",
+    }) |name| {
+        const idx = app.workers.find(name) orelse return error.TestUnexpectedResult;
+        app.open_worker(@backingInt(idx));
+        _ = try t.settle(ctx, &app);
+        try testing.expect(!app.cleanup.open);
+        try testing.expect(std.mem.find(u8, t.recorded(), "Keep files") == null);
+        try t.press_key(.escape, .{});
+        _ = try t.settle(ctx, &app);
+    }
+
+    // In the other session, pending_bring (cleanup_waiting, needs_you=false) stays closed.
+    try app.set_current("mmm");
+    _ = app.load_workers(&mmm_workers);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "pending_bring") != null);
+    app.open_worker(0);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!app.cleanup.open);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Keep files") == null);
+
+    // Back in lll, clicking the 3 need you count row opens the cleanup modal.
+    try app.set_current("lll");
+    _ = app.load_workers(&lll_workers);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "3 need you") != null);
+    try t.click_tag(ctx, "worker_need_you_0");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.cleanup.open);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Keep files") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Retry cleanup") != null);
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!app.cleanup.open);
+}
+
+test "cleanup dialog: modal backdrop blocks hover, click-through, and right-click" {
+    const gpa = testing.allocator;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    app.panels.sidebar_w = 640;
+    try app.set_sessions(&.{
+        .{ .id = "lll", .title = "split the cleanup", .status = .idle },
+    });
+    try app.set_current("lll");
+    _ = app.load_workers(&.{
+        .{
+            .session = "yr_3",
+            .state = "done",
+            .phase = "cleanup_waiting",
+            .needs_you = true,
+            .held_by = "user",
+            .held_reason = "- /wt/yr-3 (branch b3) has uncommitted changes",
+        },
+        .{
+            .session = "yr_2",
+            .state = "done",
+            .phase = "cleanup_waiting",
+            .needs_you = true,
+            .held_by = "user",
+            .held_reason = "- /nowhere/yr-2 has uncommitted changes",
+        },
+        .{
+            .session = "yr_1",
+            .state = "done",
+            .phase = "cleanup_waiting",
+            .needs_you = true,
+            .held_by = "user",
+            .held_reason = "- /nowhere/yr-1 has uncommitted changes\n- and a second line of why",
+        },
+    });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "3 need you") != null);
+    const need_pos = try ymui.testing.Testing.center_of(ctx, "worker_need_you_0");
+    const sess_pos = try ymui.testing.Testing.center_of(ctx, "session_0");
+
+    // Open modal from count row; hovering behind backdrop must not draw the hover tooltip.
+    try t.click(need_pos);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Keep files") != null);
+    try t.push(.{ .motion = .{ .position = need_pos } });
+    t.clock_ms += 900;
+    _ = try t.settle(ctx, &app);
+    const hint = "Click to keep, retry or discard its files";
+    try testing.expect(std.mem.find(u8, t.recorded(), hint) == null);
+
+    // Clicking the backdrop over the count row dismisses without re-opening the row beneath.
+    try t.click(need_pos);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!app.cleanup.open);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Keep files") == null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "3 need you") != null);
+
+    // Re-open, verify multi-line reason, and right-clicking behind backdrop does not open menu.
+    try t.click(need_pos);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Keep files") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "and a second line of why") != null);
+    try t.push(.{ .mouse = .{ .button = .right, .action = .press, .position = sess_pos } });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Clean up") == null);
+
+    // Escape closes the modal and hovering the count row restores its tooltip.
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Keep files") == null);
+    try t.push(.{ .motion = .{ .position = need_pos } });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), hint) != null);
 }

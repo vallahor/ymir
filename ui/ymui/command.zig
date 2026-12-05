@@ -83,6 +83,8 @@ pub const ColorToken = enum(u8) {
     /// The body text of a failed tool's output: muted text with some danger, softer than danger
     /// (user decision 12-02). `themes.danger_text` makes it.
     danger_text,
+    /// Tool row ink in the timeline (tool verb, plan summary, thinking label).
+    tool,
 };
 
 /// The colors of code. A text with a code role takes the theme's color of the role; its

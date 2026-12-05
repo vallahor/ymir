@@ -2789,3 +2789,88 @@ test "palette actions: folder picker, plugins, copy path, layout and compact emi
     try testing.expectEqual(Intent.compact, app.take_intent());
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "Compacting context") != null);
 }
+
+test "skills popover: keyboard opens submenu, inserts skills, Settings, and Esc closes" {
+    const skills_list: wire.CommandsListResult = .{ .skills = &.{
+        .{ .name = "pdf", .description = "Read PDF files", .path = "/tmp/skills/pdf/SKILL.md" },
+        .{
+            .name = "odin",
+            .description = "Odin language help",
+            .path = "/tmp/skills/odin/SKILL.md",
+            .on = true,
+        },
+    } };
+    var screen: Screen = .{};
+    try more_screen(&screen, .pixels(.{ .width = 1050, .height = 900 }, 1), &skills_list);
+    defer screen.deinit();
+    const app = &screen.app;
+    app.install_skills.available = true;
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Send a prompt to start") != null);
+
+    // Cmd+K -> "skills" -> Enter opens popover; Down Right opens submenu, Left closes it.
+    try screen.t.push(.{
+        .key = .{ .code = .codepoint, .codepoint = 'k', .mods = .{ .super = true } },
+    });
+    try screen.settle();
+    try screen.t.write_text("skills");
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Actions") != null);
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Manage skills…") != null);
+    try screen.t.press_key(.down, .{});
+    try screen.t.press_key(.right, .{});
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"pdf\"") != null);
+    try screen.t.press_key(.left, .{});
+    try screen.settle();
+    screen.t.clock_ms += 300;
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"pdf\"") == null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Manage skills…") != null);
+
+    // Right then Enter picks pdf -> /skill:pdf in prompt and closes popover.
+    try screen.t.press_key(.right, .{});
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "/skill:pdf") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Manage skills…") == null);
+
+    // Reopen via Cmd+K -> Enter on loaded skill puts /skill:odin in prompt.
+    try run_palette_action(&screen, "skills");
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Manage skills…") != null);
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "/skill:odin") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Manage skills…") == null);
+
+    // End is Manage skills… -> Enter opens Settings -> Skills ("Install skills"), Esc closes.
+    try run_palette_action(&screen, "skills");
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Manage skills…") != null);
+    try screen.t.press_key(.end, .{});
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Manage skills…") == null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Install skills") != null);
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Install skills") == null);
+
+    // Esc closes submenu first, then the popover.
+    try run_palette_action(&screen, "skills");
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Manage skills…") != null);
+    try screen.t.press_key(.down, .{});
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"pdf\"") != null);
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    screen.t.clock_ms += 300;
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"pdf\"") == null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Manage skills…") != null);
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Manage skills…") == null);
+}

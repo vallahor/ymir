@@ -5,7 +5,7 @@ const command = @import("command.zig");
 const components = @import("components.zig");
 const context = @import("context.zig");
 const elements = @import("elements.zig");
-const list_file = @import("list.zig");
+const list_file = @import("kit/List.zig");
 const menu_file = @import("menu.zig");
 const metrics = @import("metrics.zig");
 const text_input = @import("text_input.zig");
@@ -21,6 +21,7 @@ const Icon = components.Icon;
 const IconButton = components.IconButton;
 const Input = components.Input;
 const List = components.List;
+const ScrollArea = components.ScrollArea;
 const ListItem = components.ListItem;
 const Popover = components.Popover;
 const Menu = components.Menu;
@@ -53,6 +54,7 @@ const TabBody = components.TabBody;
 const FoldEntry = components.FoldEntry;
 const ShimmerLabel = components.ShimmerLabel;
 const Select = components.Select;
+const Segmented = components.Segmented;
 const DialogHeader = components.DialogHeader;
 const div = elements.div;
 
@@ -70,6 +72,8 @@ const TAB_DISABLED = [_]bool{ false, false, true, false };
 const TAB_CLOSABLE = [_]bool{ false, false, false, true };
 const PILL_LABELS = [_][]const u8{ "All", "Active", "Archived" };
 const SELECT_LABELS = [_][]const u8{ "Targino", "Light", "Dim" };
+const SEGMENT_LABELS = [_][]const u8{ "Compact", "Default", "Roomy" };
+const SEGMENT_OFF = [_]bool{ false, false, true };
 const EDIT_ROWS = [_]components.EditMenu.Row{
     .{ .label = "Cut", .tag = "comp_edit_cut", .enabled = false },
     .{ .label = "Copy", .tag = "comp_edit_copy" },
@@ -111,6 +115,7 @@ last_menu_pick: ?u32 = null,
 tab_selected: u32 = 0,
 pill_selected: u32 = 0,
 kit_select: u32 = 0,
+kit_segmented: u32 = 1,
 edit_menu: components.EditMenu = .{},
 last_edit_pick: ?u32 = null,
 toasts: components.Toasts = .{},
@@ -361,6 +366,10 @@ fn section_kit_status(page: *Page) Element {
             .child(Select.new(&page.kit_select, &SELECT_LABELS).element().tag("comp_kit_select")
                 .accessible_label("Theme"))
             .child(Gap.w(16))
+            .child(Segmented.new(&page.kit_segmented, &SEGMENT_LABELS)
+                .disabled_items(&SEGMENT_OFF).element().tag("comp_kit_segmented")
+                .accessible_label("Density"))
+            .child(Gap.w(16))
             .child(elements.widget(.{ .lower = lower_number_input, .data = 0 }))
             .child(Gap.w(16))
             .child(
@@ -515,13 +524,27 @@ fn section_lists(page: *Page, cx: *Cx) Element {
             ),
         )
         .child(
+            div().flex_col().flex_1().gap(.xs).p(.md).bg(.surface).rounded(.card).border_1()
+                .child(Label.h3("Virtual List"))
+                .child(
+                List.virtual(Page, "vlist", &VIRTUAL_ROWS, &page.virtual_selection, .{
+                    .rows = 3,
+                }, page, render_virtual_row).tag("comp_vlist"),
+            ),
+        )
+        .child(
         div().flex_col().flex_1().gap(.xs).p(.md).bg(.surface).rounded(.card).border_1()
-            .child(Label.h3("Virtual List"))
-            .child(
-            List.virtual(Page, "vlist", &VIRTUAL_ROWS, &page.virtual_selection, .{
-                .rows = 3,
-            }, page, render_virtual_row).tag("comp_vlist"),
-        ),
+            .child(Label.h3("ScrollArea"))
+            .child(ScrollArea.new(.{
+            .height = .{ .fixed = 96 },
+            .content_size = .{ .width = 360, .height = 240 },
+            .vertical_tag = "comp_scroll_bar",
+        }).tag("comp_scroll").child(
+            div().flex_col().gap(.xs)
+                .child(Label.small("Wheel or drag the bars to pan both axes."))
+                .child(Label.small("The content plane is wider and taller than the view."))
+                .child(Label.small("Tracks show only on an axis that overflows.")),
+        )),
     );
 }
 

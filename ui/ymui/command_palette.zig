@@ -4,7 +4,7 @@ const Input = @import("input.zig");
 const context = @import("context.zig");
 const dialog = @import("kit/dialog.zig");
 const input = @import("text_input.zig");
-const lists = @import("list.zig");
+const lists = @import("kit/List.zig");
 const element = @import("element.zig");
 const event = @import("event.zig");
 const KeyHint = @import("kit/key_hint.zig");
@@ -344,12 +344,12 @@ fn draw_rows(
         .sticky_headers = view.has_groups,
         .force_reveal = search.changed or state.selected == null,
     };
-    const opened = lists.list_begin(ctx, @src(), rows, selection, options);
+    const opened = lists.begin(ctx, @src(), rows, selection, options);
     const window = opened catch |err| switch (err) {
         error.InvalidWidth, error.InvalidHeight, error.CacheFull, error.WindowFull => unreachable,
         else => |context_error| return context_error,
     };
-    defer lists.list_end(ctx);
+    defer lists.end(ctx);
     var picked: ?u32 = null;
     for (window.first..window.end) |index| {
         const slot = try lists.row_begin(ctx, &window, rows, @intCast(index), selection, options);

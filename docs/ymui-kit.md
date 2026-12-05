@@ -8,8 +8,8 @@ has one implementation and a bug has one place to fix. The element API under the
 
 - One file per component: `ui/ymui/kit/<name>.zig`. One re-export line in
   `ui/ymui/components.zig` (`pub const Gap = @import("kit/gap.zig");`). `ui/ymui/root.zig`
-  also exports `Badge`, `Button`, `Clipboard`, `IconButton`, `Markdown`, `Spinner`, `Tag` and
-  `Toggle` as `ymui.<Name>`.
+  also exports `Badge`, `Button`, `Clipboard`, `IconButton`, `List`, `Markdown`, `MeasuredList`,
+  `Popover`, `ScrollArea`, `Spinner`, `Tag` and `Toggle` as `ymui.<Name>`.
 - An element component is a function that returns an `elements.Element`: a preset `div()`, or a
   `widget` with its own `lower`. Its chain is the `Element` chain, so layout, paint, `tag`,
   `tooltip` and `on_click` apply to it.
@@ -62,12 +62,16 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `Tab` | kit/Tab.zig | ComponentsPage.zig section_kit | 7 |
 | `FoldEntry` | kit/fold_entry.zig | ComponentsPage.zig section_kit | 10 |
 | `Select` | kit/select.zig | ComponentsPage.zig:360 | 17 |
+| `Segmented` | kit/segmented.zig | ComponentsPage.zig section_kit_status | 13 |
 | `NumberInput` | kit/number_input.zig | ComponentsPage.zig:363, gallery_kit.zig:428 | 3 |
 | `IconTile` | kit/icon_tile.zig | ComponentsPage.zig:210, 230 | 11 |
 | `Gap` | kit/gap.zig | ComponentsPage.zig:212 | 63 |
 | `Rule` | kit/rule.zig | ComponentsPage.zig:234 | 7 |
 | `Chevron` | kit/chevron.zig | ComponentsPage.zig:223 | 11 |
 | `Card` | kit/card.zig | gallery_kit.zig:1737 | 0 |
+| `ScrollArea` | kit/ScrollArea.zig | ComponentsPage.zig:528, gallery_kit.zig:1853 | 6 |
+| `List` | kit/List.zig | ComponentsPage.zig:493, 520 | 0 |
+| `MeasuredList` | kit/MeasuredList.zig | none | 0 |
 | `RaisedCard` | kit/raised_card.zig | ComponentsPage.zig:197 | 5 |
 | `CenterRow` | kit/center_row.zig | ComponentsPage.zig:197 | 20 |
 | `ButtonBar` | kit/button_bar.zig | ComponentsPage.zig:206 | 2 |
@@ -76,8 +80,8 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `EmptyState` | kit/empty_state.zig | gallery_kit.zig:1575 | 12 |
 | `SettingsRow` | kit/settings_row.zig | gallery_kit.zig:290 | 182 |
 | `SettingsRow.child` | kit/settings_row.zig | gallery_kit.zig:306 | 2 |
-| `SettingsPage` | kit/settings_page.zig | none | 0 |
-| `PageColumn` | kit/page_column.zig | gallery_kit.zig:285 | 20 |
+| `SettingsPage` | kit/settings_page.zig | gallery_kit.zig:2427 | 1 |
+| `PageColumn` | kit/page_column.zig | gallery_kit.zig:285 | 18 |
 | `SectionHeader` | kit/section_header.zig | gallery_kit.zig:288 | 23 |
 | `FoldSummary` | kit/fold_summary.zig | ComponentsPage.zig:199, 218 | 2 |
 | `TextLink` | kit/text_link.zig | ComponentsPage.zig:220 | 3 |
@@ -89,11 +93,12 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `ToastCard` | kit/toast_card.zig | none | 5 |
 | `ToastHost` | kit/toast_host.zig | ComponentsPage.zig section_overlays_tabs, gallery_kit.zig:1202 | 1 |
 | `Tooltip` | kit/tooltip.zig | ComponentsPage.zig section_icon_buttons, gallery_kit.zig:1248 | 51 |
+| `Popover` | kit/popover.zig | ComponentsPage.zig:516, gallery_kit.zig:1224 | 0 |
 | `Dialog` | kit/dialog.zig | ComponentsPage.zig section_overlays_tabs, gallery_kit.zig:1131 | 5 |
 | `DialogHeader` | kit/dialog_header.zig | ComponentsPage.zig section_kit | 6 |
 | `EditMenu` | kit/edit_menu.zig | ComponentsPage.zig section_kit_status | 3 |
 
-`SettingsPage` and `ToastCard` have no gallery entry yet.
+`ToastCard` has no gallery entry yet.
 
 ## Controls
 
@@ -260,6 +265,26 @@ and parses units such as `"10 s"` or `"100%"`.
 // ui/app/SettingsPages.zig:650
 ymui.NumberInput.new(.none).value(&seconds).min(1).max(FULL_DELAY_MAX_S).step(1)
     .codec(SECONDS_CODEC).label("Full access highlight duration").tag("full_delay").show(ctx, @src())
+```
+
+### Segmented
+
+One choice of a few short options in a frame, all visible. The frame is one tab stop with a
+focus ring after Tab; Left and Right move the choice to the next enabled option and stop at the
+ends; a click on an enabled option chooses it. The frame is a `segmented` named by
+`.accessible_label`; each option is a `choice` named by its label.
+
+- Chain: `Segmented.new(&selected, items)`, `.key`, `.tag`, `.disabled`, `.tab_index`,
+  `.accessible_label`, `.disabled_items`, `.show(ctx, src)` (true when the choice changed), or
+  `.element()` with `.on_change` (`cx.event()` `.picked`).
+- Part tags: `TAG.N` for option N.
+
+```zig
+// ui/app/SettingsPages.zig:496
+ymui.Segmented.new(&send_idx, &send_labels)
+    .tag("set_send")
+    .accessible_label("Send with")
+    .show(ctx, @src())
 ```
 
 ## Status marks
@@ -736,6 +761,26 @@ one wake on the renderer clock.
 try Tooltip.new(id).text("Dismiss notice").side(.above).show(ctx);
 ```
 
+### Popover
+
+An anchored card built on chained elements (`anchored`, `layer`, `popup_shadow`, `trap`,
+`dismiss_outside`). Outside press and Escape close it, focus moves in on open and returns to the
+trigger on close, and placement flips (`below` <-> `above`, `right` <-> `left`, `start` <-> `end`)
+when the card overflows the frame. Hover cards open and close on hover delays.
+
+- Chain: `Popover.new()`, `.side(.below | .above | .right | .left)`, `.align_to(.start | .end)`,
+  `.width`, `.height`, `.tag`, `.disabled`, `.tab_index`, `.close_on_escape`,
+  `.close_on_outside_press`, `.hover_card`, then `.element(name, &open, trigger)` with `.child`
+  and `.on_close`.
+- Begin/end: `const res = try Popover.new()...begin(ctx, @src(), anchor, &open);` and when
+  `res.card != null`, `defer res.end(ctx);`.
+
+```zig
+// ui/ymui/ComponentsPage.zig:516
+Popover.new().width(200).height(72).element("comp_pop", &page.popover_open, trigger)
+    .child(Label.new("Anchored popover content"))
+```
+
 ### Dialog
 
 A controlled modal (`begin` / `end`) built on `ymui.elements` with `Element.trap()` for Tab focus
@@ -768,6 +813,52 @@ cleanup dialogs use them.
 // ui/app/EndSession.zig
 if (try DialogHeader.show(ctx, @src(), title, .{
 ```
+
+### ScrollArea
+
+A two-axis scroll viewport. The children lay out in a content plane of `content_size`; a track
+shows only on an axis that overflows. The wheel and a bar drag clamp the offset at both ends.
+
+- Element form: `ScrollArea.new(options)`, then the `Element` chain (`.tag`, `.child`).
+- Begin/end form: `ScrollArea.begin(ctx, @src(), options)` returns a `Viewport`, the contents,
+  `ScrollArea.end(ctx)`.
+- Options: `key`, `tag`, `disabled`, `tab_index`, `accessible_label`, `width`, `height`,
+  `content_size`, `horizontal_tag`, `vertical_tag`.
+
+```zig
+// ui/ymui/ComponentsPage.zig:528-532
+.child(ScrollArea.new(.{
+    .height = .{ .fixed = 96 },
+    .content_size = .{ .width = 360, .height = 240 },
+    .vertical_tag = "comp_scroll_bar",
+}).tag("comp_scroll").child(
+```
+
+### List
+
+A virtual list with caller-owned selection (`List.Selection`) and caller-drawn rows. Only the
+rows of the visible window are drawn; keyboard, type-ahead and range picks work on all rows.
+
+- `List.new(name)`: a column of `ListItem`s.
+- `List.virtual(RowCtx, name, rows, &selection, options, row_ctx, row_fn)`: a scrolled window of
+  `options.rows` rows; `row_fn` builds the contents of each visible item row.
+- Begin/end form: `List.begin(ctx, @src(), rows, &selection, options)` returns a `Window`;
+  `List.row_begin`/`row_end` for each row in `[first, end)`, then `List.end(ctx)`.
+
+```zig
+// ui/ymui/ComponentsPage.zig:520-522
+List.virtual(Page, "vlist", &VIRTUAL_ROWS, &page.virtual_selection, .{
+    .rows = 3,
+}, page, render_virtual_row).tag("comp_vlist"),
+```
+
+### MeasuredList
+
+A variable-height virtual list. It measures rows through a bounded cache and builds only the
+visible window. The scroll position is a row index, so a row above the first drawn row can change
+its height without moving the rows on screen.
+
+- `MeasuredList.new(Ctx, name, &state, count, ctx, row_key, measure_row, build_row, options)`.
 
 ## Settings
 
@@ -818,8 +909,10 @@ defer SettingsRow.end(ctx);
 ### SettingsPage
 
 Settings navigation and search: a rail of pages with a search field, and the groups of rows of
-the page. The caller draws the controls and owns their values. Begin/end only. No caller and no
-gallery entry yet.
+the page (`Card.variant(.group)`). The caller draws the controls and owns their values. A
+window with its own catalog composes the same parts: `rail_begin`/`rail_end`,
+`search_begin`/`search_input`/`search_end`, `list_begin`/`list_end`, `rail_heading`,
+`rail_row`, `hit_row`, and `body_begin`/`body_end`.
 
 ```zig
 // ui/ymui/kit/settings_page.zig:3
@@ -836,9 +929,6 @@ SettingsPage.new(&model, &selection, &query, &content).tag("prefs").show(ctx, @s
 | `Icon` | `Icon.new(icon)`, `Icon.file(file_icon)` | ComponentsPage.zig:182 | 7 |
 | `Input` | `Input.new(key).value(&buffer)` (`input.zig`) | ComponentsPage.zig:337 | 27 |
 | `ListItem` | `ListItem.new(name)`, `ListItem.menu(name, title, hint)` | ComponentsPage.zig:361 | 0 |
-| `List` | `List.new(name)`, `List.virtual(...)` | ComponentsPage.zig:359 | 0 |
-| `MeasuredList` | `MeasuredList.new(...)` | none | 0 |
-| `Popover` | `Popover.new().width(w).element(name, &open, trigger)` | ComponentsPage.zig:401 | 0 |
 | `Menu` | `Menu.new(name, &open, trigger, items, options)` | ComponentsPage.zig:412 | 0 |
 | `Checkbox` | `Checkbox.new(key)` (`checkbox.zig`) | gallery_kit.zig:453 | 8 |
 | `RadioGroup` | `RadioGroup.new(key)` (`radio.zig`) | gallery_kit.zig:467 | 0 |
@@ -860,16 +950,18 @@ These are gone. Use the kit component in the right column.
 | `progress.spinner` | `Spinner` |
 | `copy_button` | `Clipboard` |
 | `component.toggle` | `Toggle` |
+| `component.segmented`, `toggle.toggle_group` | `Segmented` |
 | `shimmer_label` | `ShimmerLabel` |
-| `settings_row.zig`, `card.zig`, `collapsible.zig`, `tabs.zig`, `empty_state.zig` (old files) | `SettingsRow`, `SectionHeader`, `PageColumn`, `Card`, `Collapsible`, `Tabs`, `EmptyState` |
+| `settings_row.zig`, `card.zig`, `collapsible.zig`, `tabs.zig`, `empty_state.zig`, `popover.zig` (old files) | `SettingsRow`, `SectionHeader`, `PageColumn`, `Card`, `Collapsible`, `Tabs`, `EmptyState`, `Popover` |
 | `settings_controls.{stepper,text_button,select,select_placement}`, `FontSettings.draw_menu`, `WorkerProfiles.draw_menu`, `SettingsPages.text_stepper` | `NumberInput`, `Button`, `Select` |
 | `tooltip.zig`, `toast_host.zig` | `Tooltip`, `ToastHost` |
+| `settings_window.{NavRow,search_box,look}` | `SettingsPage` |
 
 ## Old widgets that stay for now
 
 These old files still draw with the begin/end API. Each gets one kit implementation later, and
 its callers move with it: `component.zig` (row, column, spacer, list_item, menu_item,
-segmented, divider), `layer.zig`, `text_input.zig`, `scroll.zig`,
-`scroll_area.zig`, `canvas.zig`, `badge.zig`, `menu.zig`, `popover.zig`,
-`image.zig`, `editor.zig`, `alert.zig`, `progress.zig`, `toggle.zig`, `list.zig`,
+divider), `layer.zig`, `text_input.zig`, `scroll.zig`,
+`canvas.zig`, `badge.zig`, `menu.zig`,
+`image.zig`, `editor.zig`, `alert.zig`, `progress.zig`, `toggle.zig`,
 `measured_list.zig`, and the gallery-only files.

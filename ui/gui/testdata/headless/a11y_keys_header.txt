@@ -1,6 +1,4 @@
-# The keyboard in the composer's chips' menus (02-uiux P3/P4): Cmd+K opens the model menu with its first row lit;
-# ↑ ↓ (wrapping) Home End move, Enter picks, Esc closes; the modes are Cmd+K actions; the mode
-# menu, once open, works by keys alone.
+# Smoke journey for keyboard navigation in composer chips' menus (wrapping, Home/End/Esc, draft retention and pointer handoff live in ui/app/header_menu_test.zig).
 size 1400 900
 wait "Send a prompt to start"
 agent-start
@@ -9,60 +7,14 @@ type "model"
 wait "Actions"
 key enter
 wait "Other Large"
-# the first row is lit: ↓ ↓ is the third (Fake Mini); a model pick keeps the picker open
 key down down enter
 agent-expect set_model 2000 "fake-mini"
-expect "Other Large"
 key esc
 wait-gone "Other Large"
-# ↑ from the first wraps to the last
-key cmd+k
-type "model"
-wait "Actions"
-key enter
-wait "Other Large"
-key up enter
-agent-expect set_model 2000 "other-small"
-expect "Other Large"
-key esc
-wait-gone "Other Large"
-# End, Home, then Esc closes without a pick
-key cmd+k
-type "model"
-wait "Actions"
-key enter
-wait "Other Large"
-key end home esc
-wait-gone "Other Large"
-# a mode from Cmd+K
 key cmd+k
 type "mode: read"
 wait "Actions"
 key enter
 agent-expect prompt 2000 "/ymir-mode read-only"
 wait "Read-only · sandbox ▾"
-# the mode menu by keys: End is Full access, ↑ Auto, Enter
-click "Read-only · sandbox ▾"
-wait "Full access"
-key end up enter
-agent-expect prompt 2000 "/ymir-mode auto"
-wait-gone "Full access"
-wait "Auto · sandbox ▾"
-# Enter with the menu open and nothing lit picks nothing and does not send the composer's text
-type "draft"
-click "Auto · sandbox ▾"
-wait "Full access"
-key enter
-expect "Full access"
-key esc
-wait-gone "Full access"
-expect "draft"
-# the last input wins: ↓ lights Read-only, the mouse then rests on Full access, Enter takes that
-click "Auto · sandbox ▾"
-wait "Full access"
-key down
-move "Full access"
-key enter
-agent-expect prompt 2000 "/ymir-mode full"
-expect "draft"
 quit

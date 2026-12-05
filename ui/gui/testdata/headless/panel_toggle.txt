@@ -1,15 +1,8 @@
-# Hiding and showing the side panels from their header buttons (a toggle inside the layout once crashed the frame).
+# Smoke journey for toggling side panels from header buttons (both right and left panel hide/restore checks live in ui/app/dock_app_test.zig).
 size 1400 900
 wait "Send a prompt to start"
 click "<Panel_Right>"
-wait 300
-expect-not "=Diff"
+wait-gone "=Diff"
 click "<Panel_Right>"
-wait 300
-expect "=Diff"
-click "<Panel_Left>"
-wait 300
-click "<Panel_Left>"
-wait 300
-expect "Search"
+wait "=Diff"
 quit

@@ -754,3 +754,122 @@ test "worker tab rules: dock Worker panel shows loading spinner or EmptyState wi
         try T.expectEqual(1, app.worker_tab_count());
     }
 }
+
+test "worker tab: net activity shows in sidebar and tabs and launcher drops Nets" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1600, .height = 900 }, 1));
+    defer t.deinit();
+    app.panels.sidebar_w = 620;
+    try app.set_sessions(&.{
+        .{ .id = "net_root", .title = "Check worker net activity", .status = .idle },
+    });
+    try app.set_current("net_root");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const main_snap = try std.json.parseFromSliceLeaky(
+        client.wire.Snapshot,
+        arena.allocator(),
+        "{\"session\":{\"id\":\"net_root\",\"status\":\"idle\",\"last_seq\":1}," ++
+            "\"snapshot_seq\":1," ++
+            "\"items\":[{\"id\":\"m1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"Check worker net activity\"}}]}",
+        .{},
+    );
+    try app.load_current(arena.allocator(), "net_root", &main_snap, .existing);
+    try update_from_json(
+        &app,
+        "{\"session\":\"w_tool\",\"name\":\"worker: Build lane\",\"state\":\"running\"," ++
+            "\"role\":\"worker\",\"activity\":\"tool\",\"plan\":4,\"step\":2," ++
+            "\"plan_summary\":{\"id\":4,\"title\":\"Nets\"," ++
+            "\"step_title\":\"Remove the Nets tab\"," ++
+            "\"step_state\":\"active\",\"steps_total\":3,\"steps_done\":1}," ++
+            "\"running_tool\":{\"call\":\"zig build\",\"since_ms\":1000}," ++
+            "\"net\":{\"run\":\"nr_1\",\"name\":\"review\",\"state\":\"failed\"," ++
+            "\"transition\":\"build\",\"reason\":\"the check failed\"}}",
+    );
+    try update_from_json(
+        &app,
+        "{\"session\":\"w_blocked\",\"name\":\"worker: Blocked lane\",\"state\":\"done\"," ++
+            "\"role\":\"worker\",\"reason\":\"reported_blocked\"," ++
+            "\"result\":\"disk below 13 GiB\",\"plan\":4,\"step\":3," ++
+            "\"plan_summary\":{\"id\":4,\"title\":\"Nets\",\"step_title\":\"Verify gate\"," ++
+            "\"step_state\":\"blocked\",\"steps_total\":3,\"steps_done\":2}," ++
+            "\"net\":{\"run\":\"nr_2\",\"name\":\"gate\",\"state\":\"failed\"," ++
+            "\"transition\":\"verify\",\"reason\":\"gate refused\"}}",
+    );
+    app.wall_ms = 1000;
+    _ = try t.settle(ctx, &app);
+    try T.expect(try drawn_in(ctx, "child_0_0", "0s · zig build"));
+    try T.expect(try drawn_prefix_in(
+        ctx,
+        "child_0_0",
+        "Step 2: Remove the Nets tab · Net review at build · failed:",
+    ));
+    try T.expect(try drawn_in(ctx, "child_0_1", "Blocked · disk below 13 GiB"));
+    try T.expect(try drawn_prefix_in(
+        ctx,
+        "child_0_1",
+        "Step 3: Verify gate · Net gate at verify · failed:",
+    ));
+
+    // Restore narrow sidebar width before opening worker tabs (as the script's drag back).
+    app.panels.sidebar_w = 256;
+    _ = try t.settle(ctx, &app);
+    // Open running worker tab and verify transcript, bar, and full detail line.
+    try t.click_tag(ctx, "child_0_0");
+    _ = try t.settle(ctx, &app);
+    try load_transcript(
+        &app,
+        arena.allocator(),
+        "w_tool",
+        "{\"id\":\"a1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"Running zig build now.\"}}",
+    );
+    _ = try t.settle(ctx, &app);
+    try T.expect(std.mem.find(u8, t.recorded(), "Running zig build now.") != null);
+    try T.expect(try drawn_in(ctx, "worker_bar", "0s · zig build"));
+    try T.expect(try drawn_in(
+        ctx,
+        "worker_bar",
+        "Step 2: Remove the Nets tab · Net review at build · failed: the check failed",
+    ));
+
+    // Open blocked worker tab and verify transcript, bar, and full detail line.
+    try t.click_tag(ctx, "child_0_1");
+    _ = try t.settle(ctx, &app);
+    try load_transcript(
+        &app,
+        arena.allocator(),
+        "w_blocked",
+        "{\"id\":\"a2\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"Blocked on disk space.\"}}",
+    );
+    _ = try t.settle(ctx, &app);
+    try T.expect(std.mem.find(u8, t.recorded(), "Blocked on disk space.") != null);
+    try T.expect(try drawn_in(ctx, "worker_bar", "Blocked · disk below 13 GiB"));
+    try T.expect(try drawn_in(
+        ctx,
+        "worker_bar",
+        "Step 3: Verify gate · Net gate at verify · failed: gate refused",
+    ));
+
+    // Return to main via Back to main and verify + launcher has Files and not Nets.
+    var back_box: ?ymui.metrics.Rect = null;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (std.mem.eql(u8, ctx.event_text(cmd.kind.text.text), "Back to main")) {
+            back_box = cmd.box;
+            break;
+        }
+    }
+    try t.click((back_box orelse return error.MissingBackButton).center());
+    _ = try t.settle(ctx, &app);
+    try T.expect(std.mem.find(u8, t.recorded(), "Check worker net activity") != null);
+    try t.click_tag(ctx, "center_plus");
+    _ = try t.settle(ctx, &app);
+    try T.expect(std.mem.find(u8, t.recorded(), "\"Files\"") != null);
+    try T.expect(std.mem.find(u8, t.recorded(), "\"Nets\"") == null);
+}

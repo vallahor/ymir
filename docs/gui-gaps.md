@@ -1445,7 +1445,7 @@ many missing actions.
 | Button, label and icon activation | `src/ymui/components.odin:195` | done | `ui/ymui/element.zig:332` Shared hit state drives pointer/keyboard activation and disabled styling; icon buttons use the same path. | S | input match |
 | Selectable list item | `src/ymui/components.odin:212` | done | `ui/ymui/component.zig:108` Item uses shared style, activation and selected state. | S | input match |
 | Toggle | `src/ymui/components.odin:229` | done | `ui/ymui/component.zig:144` Click or keyboard changes the bound value. | S | focus |
-| Segmented choice | `src/ymui/components.odin:245` | done | `ui/ymui/component.zig:179` Segments support selection and arrow navigation. | S | focus |
+| Segmented choice | `src/ymui/components.odin:245` | done | `ui/ymui/kit/segmented.zig:109` Segments support selection and arrow navigation. | S | focus |
 | Spacing and dividers | `src/ymui/components.odin:217` | done | `ui/ymui/component.zig:38` Spacer and divider use the active metrics. | S | renderer metrics |
 | Slider: click track or drag knob | `src/ui/clay_widgets.odin:33` | missing | `ui/ymui/root.zig:53` Toggle and segmented controls are exported; no bounded stepped slider. | S | capture and styling |
 | State style refinements | `src/ymui/style.odin:52` | done | `ui/ymui/style.zig:57` Resolves visual state and style tokens before opening the element. | S | theme tokens |
