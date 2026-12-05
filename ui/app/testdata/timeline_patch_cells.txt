@@ -41,7 +41,7 @@ text 4,13 1x1 role=mono color=success "+"
 text 5,13 2x1 role=mono color=text "x2"
 text 4,14 35x1 role=mono color=faint "\\ patch cut: 3 more lines not shown"
 text 4,15 25x1 role=mono color=faint "\\ 1 more change not shown"
-text 4,16 1x1 role=ui color=faint "●" icon=circle_dot
+text 4,16 1x1 role=ui color=faint "●" icon=dot
 text 6,16 6x1 role=small color=muted "Edited"
 text 13,16 5x1 role=small color=faint_text "a.zig"
 text 1,17 1x1 role=ui color=muted "✎" icon=square_pen

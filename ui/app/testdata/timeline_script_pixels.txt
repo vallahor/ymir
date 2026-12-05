@@ -90,7 +90,7 @@ text 290,323 8x16 role=mono color=text ")"
 scissor_end 0,0 0x0
 text 208,361.75 8x16 role=ui color=muted "▾"
 text 218,361.75 144x16 role=ui color=muted "Executed calls (1)"
-text 208,389.75 16x16 role=ui color=faint "●" icon=circle_dot
+text 208,389.75 16x16 role=ui color=faint "●" icon=dot
 text 228,390.75 42x14 role=small color=muted "Edited"
 text 274,390.75 35x14 role=small color=faint_text "a.zig"
 rectangle 188,408.5 586x21.5 color=diff_remove radius=none

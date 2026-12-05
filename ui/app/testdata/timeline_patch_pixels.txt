@@ -79,7 +79,7 @@ text 208,369 8x16 role=mono color=success "+"
 text 224,369 16x16 role=mono color=text "x2"
 text 208,390.5 280x16 role=mono color=faint "\\ patch cut: 3 more lines not shown"
 text 208,412 200x16 role=mono color=faint "\\ 1 more change not shown"
-text 208,436.25 16x16 role=ui color=faint "●" icon=circle_dot
+text 208,436.25 16x16 role=ui color=faint "●" icon=dot
 text 228,437.25 42x14 role=small color=muted "Edited"
 text 274,437.25 35x14 role=small color=faint_text "a.zig"
 text 192,459.75 16x16 role=ui color=muted "✎" icon=square_pen

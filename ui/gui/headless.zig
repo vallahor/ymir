@@ -221,6 +221,7 @@ pub const IconId = enum(u8) {
     check,
     circle,
     circle_dot,
+    dot,
     loader_circle,
     triangle_alert,
     info,

@@ -25,6 +25,9 @@ const SourceLocation = std.lang.SourceLocation;
 const Tone = badge_file.Tone;
 const Window = elements.Window;
 
+/// The icon size shared by every chip (12 logical px at scale 1).
+pub const ICON_SIZE = badge_file.CHIP_ICON_SIZE;
+
 pub const Style = enum(u8) { chip, subtle };
 
 pub const Options = struct {
@@ -185,6 +188,7 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
             .key = REMOVE_KEY,
             .tag = options.remove_tag,
             .size = .compact,
+            .icon_size = ICON_SIZE,
             .accessible_label = options.remove_label,
             .disabled = options.disabled,
             .tab_index = options.tab_index,

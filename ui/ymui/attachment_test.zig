@@ -61,7 +61,7 @@ test "ymui attachment: file, size and progress in cells" {
 }
 
 test "ymui attachment: file, size and progress in pixels" {
-    try geometry(.pixels(.{ .width = 320, .height = 200 }, 1), 70, 40);
+    try geometry(.pixels(.{ .width = 320, .height = 200 }, 1), 66, 40);
 }
 
 test "ymui attachment: three upload rows share insets and center the size" {
@@ -369,4 +369,24 @@ fn text_box(
         return item.box;
     }
     return error.LabelNotFound;
+}
+
+test "chip icon size: attachment chip uses CHIP_ICON_SIZE for its icon" {
+    const badge = @import("badge.zig");
+    const expected = badge.CHIP_ICON_SIZE.pixels(.file);
+    const frame_metrics: metrics.Metrics = .pixels(.{ .width = 320, .height = 120 }, 1);
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var setup: Testing = .init(gpa, frame_metrics);
+    defer setup.deinit();
+    var result: attachment.Result = .{};
+    const screen: Screen = .{
+        .result = &result,
+        .variant = .chip,
+    };
+    _ = try setup.settle(ctx, screen);
+    const frame = try renderer.run_frame(ctx, &setup, screen);
+    const file_rect = try icon_box(frame, .file);
+    try std.testing.expectEqual(expected, file_rect.width);
+    try std.testing.expectEqual(expected, file_rect.height);
 }

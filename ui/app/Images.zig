@@ -402,10 +402,11 @@ pub fn draw_chip(
         .paint_inset_y = scale,
     });
     const lead_box = try tree.begin(ctx, div().at(@src()).w(.{ .fixed = lead })
-        .h(.{ .fixed = height }).items_center().child(div().w(.{ .fixed = 5 * scale })));
+        .h(.{ .fixed = height }).justify_center().items_center());
     if (look.remove == null) _ = try ymui.label(ctx, @src(), look.icon.glyph(), .{
         .icon = look.icon,
         .file_icon = look.file_icon,
+        .icon_size = ymui.Tag.ICON_SIZE,
         .color = .accent,
         .wrap = .none,
     });
@@ -430,7 +431,7 @@ pub fn draw_chip(
         });
         _ = try ymui.label(ctx, @src(), ymui.command.Icon.close.glyph(), .{
             .icon = .close,
-            .icon_size = .small,
+            .icon_size = ymui.Tag.ICON_SIZE,
             .color = .accent,
             .wrap = .none,
         });
