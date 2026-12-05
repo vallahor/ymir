@@ -2005,6 +2005,12 @@ const Runner = struct {
                 if (app.turn_running() and !steer) return .{};
                 return runner.log_prompt(typed, steer);
             },
+            .send_prompt => {
+                const body = app.direct_prompt_text();
+                if (std.mem.trim(u8, body, " \t\r\n").len == 0) return .{};
+                if (app.turn_running()) return .{};
+                return runner.log_prompt(body, false);
+            },
             .interrupt => {
                 if (app.current() == null) return .{};
                 const command: CommandType = if (app.command_running()) .abort_bash else .abort;
@@ -2215,7 +2221,9 @@ const Runner = struct {
     fn perform(runner: *Runner) !void {
         const arena = runner.arena_state.allocator();
         const app = runner.app;
-        if (app.intent == .submit and app.current() == null and runner.real == null) {
+        if ((app.intent == .submit or app.intent == .send_prompt) and app.current() == null and
+            runner.real == null)
+        {
             try runner.new_session();
         }
         const asked = try runner.log_intent();
@@ -2264,7 +2272,7 @@ const Runner = struct {
             .check, .install, .previous => app.settings_window.fff.accept(null),
         };
         // A prompt starts the launch session's first turn: from now on it cannot move.
-        if (app.intent == .submit and asked.command == .prompt and
+        if ((app.intent == .submit or app.intent == .send_prompt) and asked.command == .prompt and
             runner.backend == .claude_code_cold and runner.launch_backends() != null)
         {
             runner.backend = .claude_code;
@@ -2448,6 +2456,19 @@ const Runner = struct {
                 }
                 if (asked.command == .bash) app.set_shell_item("headless-command");
                 app.composer.sent();
+            },
+            .send_prompt => {
+                const raw = app.direct_prompt_text();
+                const body = try arena.dupe(u8, raw);
+                app.clear_direct_prompt();
+                if (app.turn_running() and asked.command == null and
+                    std.mem.trim(u8, body, " \t\r\n").len != 0)
+                {
+                    const session = app.current() orelse return;
+                    return ymir_app.queue_link.enqueue_text(app, session, body);
+                }
+                if (asked.command == null) return;
+                if (runner.scripted_current()) |open| try runner.start_session(open);
             },
             .retry_turn => {
                 if (asked.command == null) return;

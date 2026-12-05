@@ -1583,10 +1583,7 @@ fn draw_lines(
             var row_el = elements.div()
                 .key(line)
                 .w(if (options.code != null) .grow else .fit)
-                .h(if (options.lines == 1 or options.wrap_width != null or options.code != null)
-                .{ .fixed = line_height }
-            else
-                .fit);
+                .h(.{ .fixed = line_height });
             if (options.min_line_height > 0) row_el = row_el.items_center();
             if (options.code) |code| {
                 if (code.current_line and line == look.caret_line) {
