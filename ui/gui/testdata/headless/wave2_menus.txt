@@ -9,12 +9,12 @@ move "Mark as unread"
 # Sample the exposed card and the hover fill. On the M stem the final pixel is ink,
 # not the row fill: testing only the layout rectangles would report the wrong color.
 density 1
-expect-fill 91 200 #121112
-expect-fill 94 200 #20151f
+expect-fill 91 202 #121112
+expect-fill 94 202 #20151f
 density 2
-expect-fill 91 200 #121112
-expect-fill 94 200 #20151f
-expect-fill 104 200 #a98d92
+expect-fill 91 202 #121112
+expect-fill 94 202 #20151f
+expect-fill 104 202 #a98d92
 shot build/headless-shots/w2-ctxm-hover.png 0 0 1400 900 scale 0.5
 key down
 shot build/headless-shots/w2-ctxm-kb.png 0 0 1400 900 scale 0.5
