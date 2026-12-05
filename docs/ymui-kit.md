@@ -82,7 +82,7 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `TextLink` | kit/text_link.zig | ComponentsPage.zig:220 | 3 |
 | `DiffStat` | kit/diff_stat.zig | ComponentsPage.zig:266 | 20 |
 | `ListRow` | kit/list_row.zig | ComponentsPage.zig:286 | 1 |
-| `Markdown` | kit/markdown.zig | ComponentsPage.zig section_markdown | 1 |
+| `Markdown` | kit/markdown.zig | ComponentsPage.zig section_markdown | 4 |
 | `OverlayBar` | kit/overlay_bar.zig | ComponentsPage.zig section_kit_status | 9 |
 | `Picker` | kit/picker.zig | ComponentsPage.zig:283 | 2 |
 | `ToastCard` | kit/toast_card.zig | none | 5 |
@@ -181,7 +181,10 @@ tasks), quotes, rules, code fences with kit `Clipboard`, and aligned tables.
   `Markdown.draw_list_item`, `Markdown.draw_rule`, `Markdown.draw_code_line`,
   `Markdown.begin_fence_card`, `Markdown.draw_fence_header`, `Markdown.begin_table_card`,
   `Markdown.draw_table_copy_bar`.
-- Modes: `.chat` (reply/thinking) and `.document` (page inset for file preview).
+- Scrollable document: `Markdown.Document` (`set_source`, `draw`, `take_web_url`, `take_source`,
+  `DocumentOptions`, `FencePlugin`, `PathCheck`) lays out blocks once per `(source, width, scale)`
+  and draws only the visible window with selection and plain-text copy.
+- Modes: `.chat` (reply/thinking) and `.document` (file preview).
 
 ```zig
 .child(Markdown.new(MARKDOWN_SAMPLE).tag("comp_kit_markdown"))

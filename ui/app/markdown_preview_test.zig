@@ -284,14 +284,14 @@ test "Markdown preview: long file draws only visible blocks and scrolls without 
     try testing.expect(find_text(&top_frame, "Section 1") != null);
     try testing.expect(!has_substring(&top_frame, "Section 200"));
     try testing.expect(ctx.find_tag("markdown_body") != null);
-    try testing.expectEqual(@as(u32, 0), files.markdown.view.stats.rows_laid_out);
+    try testing.expectEqual(@as(u32, 0), files.markdown.document.laid_out);
 
     // Scrolling brings later sections into view, drops top sections, and does not re-lay out.
     const body_box = ctx.box_of(ctx.find_tag("markdown_body").?).?;
     try t.push(.{ .wheel = .{ .position = body_box.center(), .delta = .{ .x = 0, .y = 80 } } });
     _ = try t.settle(ctx, &probe);
     const scrolled = try ymui.renderer.run_frame(ctx, &t, &probe);
-    try testing.expectEqual(@as(u32, 0), files.markdown.view.stats.rows_laid_out);
+    try testing.expectEqual(@as(u32, 0), files.markdown.document.laid_out);
     try testing.expect(!has_substring(&scrolled, "Section 1"));
     try testing.expect(has_substring(&scrolled, "Section "));
 }
@@ -320,4 +320,229 @@ test "Markdown preview: mermaid flowchart after heading renders diagram and togg
     try testing.expect(find_text(&frame, "Start") != null);
     try testing.expect(find_text(&frame, "yes") != null);
     try testing.expect(!has_substring(&frame, "flowchart TD"));
+}
+
+const DOC_PREVIEW_MARKDOWN =
+    "# Heading One\n" ++
+    "## Heading Two\n" ++
+    "### Heading Three\n" ++
+    "Intro with **bold**, *italic*, ~~strike~~, `inline`, and [docs](https://ziglang.org).\n" ++
+    "- bullet item\n" ++
+    "  * nested item\n" ++
+    "1. ordered item\n" ++
+    "- [x] done task\n" ++
+    "- [ ] open task\n" ++
+    "> quoted **note**\n" ++
+    "---\n" ++
+    "```zig\n" ++
+    "const answer = 42;\n" ++
+    "return answer;\n" ++
+    "```\n" ++
+    "| Name | Value |\n" ++
+    "| --- | --- |\n" ++
+    "| alpha | `code` |\n" ++
+    "| **beta** | two |";
+
+const DOC_PREVIEW_BASELINE_S1 =
+    \\frame pixel 640x960
+    \\rectangle 0,0 640x960 color=background radius=card
+    \\scissor_start 0,0 640x960
+    \\scissor_start 8,5 602x16
+    \\text 8,5 48x16 role=ui color=muted "doc.md"
+    \\scissor_end 0,0 0x0
+    \\text 616,6 14x14 role=ui color=muted "⧉" icon=copy
+    \\text 12,29 12x12 role=ui color=text "◉" icon=eye
+    \\text 26,27 48x16 role=ui color=text "Source"
+    \\scissor_start 8,48 624x960
+    \\scissor_start 8,48 624x960
+    \\text 8,48 132x24 role=h1 color=strong "Heading One"
+    \\text 8,95 110x20 role=h2 color=strong "Heading Two"
+    \\text 8,138.5 117x18 role=h3 color=strong "Heading Three"
+    \\text 8,172.5 80x16 role=ui color=text "Intro with"
+    \\text 96,172.5 32x16 role=bold color=strong "bold"
+    \\text 128,172.5 8x16 role=ui color=text ","
+    \\text 144,172.5 48x16 role=ui color=text "italic"
+    \\text 192,172.5 8x16 role=ui color=text ","
+    \\text 208,172.5 48x16 role=ui color=text "strike"
+    \\text 256,172.5 8x16 role=ui color=text ","
+    \\rectangle 272,174.5 58x17.5 color=text radius=chip
+    \\text 277,175.25 48x16 role=mono color=text "inline"
+    \\text 330,172.5 40x16 role=ui color=text ", and"
+    \\text 378,172.5 32x16 role=ui color=accent "docs" underline link="https://ziglang.org"
+    \\text 410,172.5 8x16 role=ui color=text "."
+    \\text 12,206.75 8x16 role=ui color=muted "•"
+    \\text 32,204 88x16 role=ui color=text "bullet item"
+    \\text 28,232.25 8x16 role=ui color=muted "•"
+    \\text 48,229.5 88x16 role=ui color=text "nested item"
+    \\text 12,257.75 16x16 role=ui color=muted "1."
+    \\text 32,255 96x16 role=ui color=text "ordered item"
+    \\rectangle 12,283.25 16x16 color=accent radius=inner
+    \\text 12,283.25 16x16 role=ui color=background "✓" icon=check
+    \\text 32,280.5 72x16 role=ui color=muted "done task"
+    \\rectangle 12,308.75 16x16 color=surface radius=inner
+    \\border 12,308.75 16x16 color=muted kind=thin radius=inner width=1,1,1,1
+    \\text 32,306 72x16 role=ui color=text "open task"
+    \\text 8,337.5 16x16 role=ui color=faint "│ "
+    \\text 24,337.5 48x16 role=ui color=text "quoted"
+    \\text 80,337.5 32x16 role=bold color=strong "note"
+    \\border 8,379.25 624x1 color=border kind=thin radius=none width=0,0,1,0
+    \\scissor_start 8,400.5 624x79
+    \\rectangle 8,400.5 624x79 color=title_bar radius=card tag=markdown_fence
+    \\text 22,406.5 16x16 role=ui color=muted "▯" icon=file
+    \\text 22,428.5 144x16 role=mono color=text "const answer = 42;"
+    \\text 22,448 112x16 role=mono color=text "return answer;"
+    \\scissor_end 0,0 0x0
+    \\rectangle 8,489.5 164x100.5 color=surface radius=round
+    \\scissor_start 8,489.5 90x33.5
+    \\text 20,498.25 32x16 role=bold color=text "Name"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 98,489.5 74x33.5
+    \\text 110,498.25 40x16 role=bold color=text "Value"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 8,523 90x33.5
+    \\text 20,531.75 40x16 role=ui color=text "alpha"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 98,523 74x33.5
+    \\rectangle 110,531 42x17.5 color=text radius=chip
+    \\text 115,531.75 32x16 role=mono color=text "code"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 8,556.5 90x33.5
+    \\text 20,565.25 32x16 role=bold color=strong "beta"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 98,556.5 74x33.5
+    \\text 110,565.25 24x16 role=ui color=text "two"
+    \\scissor_end 0,0 0x0
+    \\border 8,489.5 164x100.5 color=border kind=thin radius=round width=1,1,1,1
+    \\scissor_end 0,0 0x0
+    \\scissor_end 0,0 0x0
+    \\scissor_end 0,0 0x0
+    \\scissor_start 8,48 624x960
+    \\rectangle 98,489.5 1x100.5 color=border radius=none
+    \\scissor_end 0,0 0x0
+    \\scissor_start 8,48 624x960
+    \\rectangle 8,523 164x1 color=border radius=none
+    \\scissor_end 0,0 0x0
+    \\scissor_start 8,48 624x960
+    \\rectangle 8,556.5 164x1 color=border radius=none
+    \\scissor_end 0,0 0x0
+    \\
+;
+
+const DOC_PREVIEW_BASELINE_S2 =
+    \\frame pixel 1280x1920
+    \\rectangle 0,0 1280x1920 color=background radius=card
+    \\scissor_start 0,0 1280x1920
+    \\scissor_start 16,18 1204x16
+    \\text 16,18 48x16 role=ui color=muted "doc.md"
+    \\scissor_end 0,0 0x0
+    \\text 1232,12 28x28 role=ui color=muted "⧉" icon=copy
+    \\text 24,58 24x24 role=ui color=text "◉" icon=eye
+    \\text 52,62 48x16 role=ui color=text "Source"
+    \\scissor_start 16,96 1248x1920
+    \\scissor_start 16,96 1248x1920
+    \\text 16,96 132x24 role=h1 color=strong "Heading One"
+    \\text 16,190 110x20 role=h2 color=strong "Heading Two"
+    \\text 16,277 117x18 role=h3 color=strong "Heading Three"
+    \\text 16,345 80x16 role=ui color=text "Intro with"
+    \\text 104,345 32x16 role=bold color=strong "bold"
+    \\text 136,345 8x16 role=ui color=text ","
+    \\text 152,345 48x16 role=ui color=text "italic"
+    \\text 200,345 8x16 role=ui color=text ","
+    \\text 216,345 48x16 role=ui color=text "strike"
+    \\text 264,345 8x16 role=ui color=text ","
+    \\rectangle 280,349 68x35 color=text radius=chip
+    \\text 290,358.5 48x16 role=mono color=text "inline"
+    \\text 348,345 40x16 role=ui color=text ", and"
+    \\text 396,345 32x16 role=ui color=accent "docs" underline link="https://ziglang.org"
+    \\text 428,345 8x16 role=ui color=text "."
+    \\text 24,421.5 8x16 role=ui color=muted "•"
+    \\text 64,408 88x16 role=ui color=text "bullet item"
+    \\text 40,472.5 8x16 role=ui color=muted "•"
+    \\text 80,459 88x16 role=ui color=text "nested item"
+    \\text 24,523.5 16x16 role=ui color=muted "1."
+    \\text 64,510 96x16 role=ui color=text "ordered item"
+    \\rectangle 24,566.5 32x32 color=accent radius=inner
+    \\text 24,566.5 32x32 role=ui color=background "✓" icon=check
+    \\text 64,561 72x16 role=ui color=muted "done task"
+    \\rectangle 24,617.5 32x32 color=surface radius=inner
+    \\border 24,617.5 32x32 color=muted kind=thin radius=inner width=2,2,2,2
+    \\text 64,612 72x16 role=ui color=text "open task"
+    \\text 16,675 16x16 role=ui color=faint "│ "
+    \\text 32,675 48x16 role=ui color=text "quoted"
+    \\text 88,675 32x16 role=bold color=strong "note"
+    \\border 16,758.5 1248x2 color=border kind=thin radius=none width=0,0,2,0
+    \\scissor_start 16,801 1248x158
+    \\rectangle 16,801 1248x158 color=title_bar radius=card tag=markdown_fence
+    \\text 44,813 32x32 role=ui color=muted "▯" icon=file
+    \\text 44,857 144x16 role=mono color=text "const answer = 42;"
+    \\text 44,896 112x16 role=mono color=text "return answer;"
+    \\scissor_end 0,0 0x0
+    \\rectangle 16,979 216x201 color=surface radius=round
+    \\scissor_start 16,979 114x67
+    \\text 40,1004.5 32x16 role=bold color=text "Name"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 130,979 102x67
+    \\text 154,1004.5 40x16 role=bold color=text "Value"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 16,1046 114x67
+    \\text 40,1071.5 40x16 role=ui color=text "alpha"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 130,1046 102x67
+    \\rectangle 154,1062 52x35 color=text radius=chip
+    \\text 164,1071.5 32x16 role=mono color=text "code"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 16,1113 114x67
+    \\text 40,1138.5 32x16 role=bold color=strong "beta"
+    \\scissor_end 0,0 0x0
+    \\scissor_start 130,1113 102x67
+    \\text 154,1138.5 24x16 role=ui color=text "two"
+    \\scissor_end 0,0 0x0
+    \\border 16,979 216x201 color=border kind=thin radius=round width=2,2,2,2
+    \\scissor_end 0,0 0x0
+    \\scissor_end 0,0 0x0
+    \\scissor_end 0,0 0x0
+    \\scissor_start 16,96 1248x1920
+    \\rectangle 130,979 2x201 color=border radius=none
+    \\scissor_end 0,0 0x0
+    \\scissor_start 16,96 1248x1920
+    \\rectangle 16,1046 216x2 color=border radius=none
+    \\scissor_end 0,0 0x0
+    \\scissor_start 16,96 1248x1920
+    \\rectangle 16,1113 216x2 color=border radius=none
+    \\scissor_end 0,0 0x0
+    \\
+;
+
+test "Markdown preview: document draws through kit markdown at s1 and s2" {
+    const cases = [_]struct { scale: f32, expected: []const u8 }{
+        .{ .scale = 1, .expected = DOC_PREVIEW_BASELINE_S1 },
+        .{ .scale = 2, .expected = DOC_PREVIEW_BASELINE_S2 },
+    };
+    for (cases) |c| {
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: ymui.testing.Testing = .init(
+            gpa,
+            .pixels(.{ .width = 640 * c.scale, .height = 960 * c.scale }, c.scale),
+        );
+        defer t.deinit();
+        var files: Files = .{};
+        defer files.deinit(gpa);
+        try open_markdown(&files, "doc.md", DOC_PREVIEW_MARKDOWN, &.{});
+        var probe: Probe = .{ .files = &files, .width = 640 * c.scale };
+        _ = try t.settle(ctx, &probe);
+        try testing.expectEqualStrings(c.expected, t.recorded());
+        const md_id = ctx.find_tag(ymui.Markdown.DEFAULT_TAG) orelse
+            return error.MissingKitMarkdownTag;
+        const md_box = ctx.box_of(md_id) orelse return error.MissingKitMarkdownBox;
+        const fence_id = ctx.find_tag("markdown_fence") orelse return error.MissingFenceTag;
+        const table_id = ctx.find_tag("markdown_table") orelse return error.MissingTableTag;
+        const fence = ctx.box_of(fence_id) orelse return error.MissingFenceBox;
+        const table = ctx.box_of(table_id) orelse return error.MissingTableBox;
+        try testing.expect(md_box.width > 0 and md_box.height > 0);
+        try testing.expect(fence.y >= md_box.y);
+        try testing.expect(fence.y + fence.height <= md_box.y + md_box.height);
+        try testing.expect(table.y >= fence.y + fence.height);
+        try testing.expect(table.y + table.height <= md_box.y + md_box.height);
+    }
 }
