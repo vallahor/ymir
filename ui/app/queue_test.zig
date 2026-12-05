@@ -31,6 +31,7 @@ const Screen = struct {
     }
 
     fn init_sized(s: *Screen, width: f32, height: f32, density: f32) !void {
+        // skip: requires POSIX (not supported on Windows).
         if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
         s.host = try .init(io);
         errdefer s.host.deinit(io);

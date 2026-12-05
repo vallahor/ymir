@@ -19,6 +19,7 @@ fn delayed_reply(peer: std.Io.net.Stream) !void {
 }
 
 test "diff pending: input draws within 50 ms while the Git reply takes two seconds" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var host = try FakeHost.init(io);
     defer host.deinit(io);
@@ -63,6 +64,7 @@ test "diff pending: input draws within 50 ms while the Git reply takes two secon
 }
 
 test "diff pending: a source or session switch rejects the previous Git reply" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var host = try FakeHost.init(io);
     defer host.deinit(io);

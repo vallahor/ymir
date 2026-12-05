@@ -61,6 +61,7 @@ test "link: the thinking label source follows a settings read and a settings upd
 }
 
 test "paste origin: native paste and field paste both submit a prompt" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -139,6 +140,7 @@ test "paste origin: native paste and field paste both submit a prompt" {
 }
 
 test "shell exclusion: each client sends independent route and context flags" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -237,6 +239,7 @@ pub const FakeHost = struct {
 };
 
 test "link: an error reply to project/sessions and to session/create is a notice; the app goes on" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -296,6 +299,7 @@ test "link: an error reply to project/sessions and to session/create is a notice
 // (src/gui/app_providers.odin:286-309); git grep -n providers a0301b53d -- 'src/gui/*_test.odin'
 // has no case for a page with no session.
 test "link: Settings > Providers with no session asks the host for the project's list" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -344,6 +348,7 @@ test "link: Settings > Providers with no session asks the host for the project's
 // plugin-manager-ui-install-from-a-folder-or-file-enable-each-p.
 // no reference test: git grep -n plugin a0301b53d -- 'src/gui/*_test.odin' has no Plugins page case
 test "link: Settings > Plugins with no session lists, trusts and enables for the project" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -430,6 +435,7 @@ test "link: Settings > Plugins with no session lists, trusts and enables for the
 // no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
 // a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
 test "link: Settings > Plugins sends the chosen scope with trust, enable and disable only" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -523,6 +529,7 @@ test "link: Settings > Plugins sends the chosen scope with trust, enable and dis
 }
 
 test "link: a host that does not list project/sessions or settings/read gets neither; a new session is listed" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -602,6 +609,7 @@ test "link: a host that does not list project/sessions or settings/read gets nei
 }
 
 test "worker objective: session/read display title wins over the session name and plan step" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
@@ -718,6 +726,7 @@ test "worker objective: a missing name and incomplete plan never show the task o
 }
 
 test "model tools: the link edits the global map and keeps local state on refusal" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -790,6 +799,7 @@ test "model tools: the link edits the global map and keeps local state on refusa
 }
 
 test "queue controls: the active composer sends the selected turn mode" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -1222,6 +1232,7 @@ test "worker tabs: only the root's fresh updates change the roster; worker input
 // reference: src/gui/app_workers.odin:867 (load_worker reads the worker's own transcript into
 // its view; worker_tick reads it again while it runs) and app_worker_refresh_test.odin:136.
 test "worker timeline: the tab shows its own transcript and its live events" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
@@ -1639,6 +1650,7 @@ test "worker diff: each view keeps its own file tab and Diff state over switches
 }
 
 test "link: fs/read worker sends the parent and worker for a preview and an ask excerpt" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
@@ -1696,6 +1708,7 @@ fn git_reply(comptime id: u32, comptime paths: []const []const u8) []const u8 {
 // every tab, Git ones too) and src/gui/app_worker_git.odin:75-96 (a view change asks the worker's
 // own Git source again): session -> A -> session -> A on the Changes source.
 test "worker diff: a Git source loads each view's own changes and gets back its panel choices" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
@@ -1785,6 +1798,7 @@ test "worker diff: a Git source loads each view's own changes and gets back its 
 // no reference test: git grep -n 'runs' a0301b53d -- src/gui/app_workers.odin (the reference
 //   reads the run folder itself; audit 1202 B4 showed "Transcript file not found")
 test "worker timeline: a finished worker with no session reads its transcript by subscribe" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
@@ -1851,6 +1865,7 @@ fn poll_worker(
 // it runs). The user's capture of 2026-12-04: "Thinking for 27m 11s" stayed the last row while
 // the worker ran dozens of tools; the host sends no event of a run read from its run folder.
 test "worker run: a run read from its run folder shows each new thought, tool row and result" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
@@ -1946,6 +1961,7 @@ test "worker run: a run read from its run folder shows each new thought, tool ro
 
 // reference: src/gui/app_worker_refresh_test.odin:485 (worker_tab_label uses worker name at once)
 test "worker objective: workers/list name shows on tab at once and survives empty session/read" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
@@ -2016,6 +2032,7 @@ test "worker timeline: an empty view names why it has no rows" {
 
 // no reference test: Zig GUI link S8 stubs replaced (workers/pause, cleanup, trash, backend)
 test "link: quit_pause_workers calls workers/pause for running workers and settles quit" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
@@ -2058,6 +2075,7 @@ test "link: quit_pause_workers calls workers/pause for running workers and settl
 // reference: src/agent/workers_test.odin:489 (test_limits_sync_two_windows): the first send
 // writes only where no limits are yet, a scan without a change sends nothing, a change sends.
 test "link: Settings > Workers limits go to the host at the start and at each change" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
@@ -2103,6 +2121,7 @@ test "link: Settings > Workers limits go to the host at the start and at each ch
 }
 
 test "link: worker_resume calls workers/resume and toasts Resume with the run" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
@@ -2143,6 +2162,7 @@ test "link: worker_resume calls workers/resume and toasts Resume with the run" {
 // 'src/gui/*_test.odin' (none). The toast texts come from src/gui/app_worker_model.odin:222-224
 // (wm_tick) and src/i18n/i18n.odin:2112 (target_model).
 test "link: a worker's model pick calls workers/set_model and toasts the change" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
@@ -2197,6 +2217,7 @@ test "link: a worker's model pick calls workers/set_model and toasts the change"
 // reference: src/gui/app_ctxmenu.odin:154 (draw_ctx_menu: "Change model…" on a Ymir worker row)
 // and src/gui/app_worker_model.odin:53 (worker_model_open: palette picks for that worker).
 test "link: clicking Change model on a worker menu sends workers/set_model" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
@@ -2268,6 +2289,7 @@ test "link: clicking Change model on a worker menu sends workers/set_model" {
 
 // no reference test: Zig GUI link cleanup_request dispatches x-ymir/workers/cleanup
 test "link: cleanup_request dispatches x-ymir/workers/cleanup plan and discard results" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
@@ -2321,6 +2343,7 @@ test "link: cleanup_request dispatches x-ymir/workers/cleanup plan and discard r
 
 // no reference test: Zig GUI link end_session trash calls x-ymir/session/trash and untrash undo
 test "link: end_session trash calls x-ymir/session/trash and undo calls untrash" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
@@ -2399,6 +2422,7 @@ test "link: end_session trash calls x-ymir/session/trash and undo calls untrash"
 }
 
 test "link: session/create never sends backend for antigravity model or driver" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
@@ -2444,6 +2468,7 @@ test "link: session/create never sends backend for antigravity model or driver" 
 
 // no reference test: git grep -n -i retry a0301b53d -- src/gui (no failed-turn retry; user 12-02)
 test "link: failed turn retry resends the same prompt and keeps the composer draft" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);
@@ -2496,6 +2521,7 @@ test "link: failed turn retry resends the same prompt and keeps the composer dra
 // worker row counts the worker's Diff view read (`vcs/diff` with the worker), not its
 // transcript, and a refresh that fails keeps the count, marked pending.
 test "worker diff: a row counts the worker's vcs/diff read and keeps it after a failed refresh" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var host: FakeHost = try .init(testing.io);

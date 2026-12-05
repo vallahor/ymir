@@ -14,6 +14,7 @@ const REPLY = "BackgroundReply";
 // in the background gets its own turn.started and its row turns Running), src/gui/app_sessions.odin
 // :251 (show_open: the session shown until now goes on in the background).
 test "many sessions: a session in the background stays subscribed; its row follows its turns" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -76,6 +77,7 @@ test "many sessions: a session in the background stays subscribed; its row follo
 // reference: src/gui/app_release_test.odin:9 (open sessions beyond the RELEASE_KEEP most
 // recently viewed let go of what they hold), src/gui/app_sessions.odin:298 (RELEASE_KEEP = 8).
 test "many sessions: a session pushed out of the eight most recent views lets its subscription go" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
