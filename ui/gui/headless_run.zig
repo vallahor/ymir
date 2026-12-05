@@ -610,6 +610,8 @@ const Runner = struct {
     mic_result: ?headless.Span = null,
     simulated_host_wire: bool = false,
     host_stale_active: bool = false,
+    oracle_owner: [64]u8 = undefined,
+    oracle_owner_len: u8 = 0,
 
     const WorkerModelOverride = struct {
         session: []const u8,
@@ -3264,10 +3266,61 @@ const Runner = struct {
                 if (runner.real != null) {
                     return runner.fail("agent-bg: the real host runs the agent");
                 }
+                if (std.mem.eql(u8, part, "fork") and runner.oracle_owner_len > 0) {
+                    const owner_id = runner.oracle_owner[0..runner.oracle_owner_len];
+                    if (runner.app.find_session(owner_id)) |idx| {
+                        const entry = &runner.app.sessions.items[idx];
+                        switch (runner.script.events.get(item.event)) {
+                            .agent_start => entry.oracle_status = .running,
+                            .ui_request => entry.oracle_status = .waiting,
+                            .agent_end, .agent_settled => {
+                                if (entry.oracle_status == .running) entry.oracle_status = .idle;
+                            },
+                            else => {},
+                        }
+                    }
+                    try runner.settle();
+                    return;
+                }
                 const index = runner.scripted_holding(part) orelse return runner.fail(
                     try runner.scratch().print("agent-bg {s}: no session matches", .{part}),
                 );
                 try runner.agent_event(index, item.event);
+                try runner.settle();
+            },
+            .agent_oracle => |item| {
+                if (runner.real != null) {
+                    return runner.fail("agent-oracle: the real host runs the agent");
+                }
+                const part = runner.text(item.session);
+                const owner_idx: ?u32 = if (part.len > 0) idx: {
+                    if (runner.app.find_session(part)) |found| break :idx found;
+                    for (0..runner.app.session_count()) |i| {
+                        if (std.mem.find(u8, runner.app.session_id(@intCast(i)), part) != null) {
+                            break :idx @intCast(i);
+                        }
+                    }
+                    break :idx null;
+                } else if (runner.app.current()) |cur|
+                    runner.app.find_session(cur)
+                else
+                    null;
+                const idx = owner_idx orelse return runner.fail(
+                    try runner.scratch().print("agent-oracle {s}: no session matches", .{part}),
+                );
+                const owner_id = runner.app.session_id(idx);
+                const keep = @min(owner_id.len, runner.oracle_owner.len);
+                @memcpy(runner.oracle_owner[0..keep], owner_id[0..keep]);
+                runner.oracle_owner_len = @intCast(keep);
+                const entry = &runner.app.sessions.items[idx];
+                entry.has_oracle = true;
+                entry.set_oracle(runner.text(item.title), runner.text(item.description));
+                try runner.settle();
+            },
+            .oracle_ready => {
+                if (runner.oracle_owner_len == 0) {
+                    return runner.fail("oracle-ready: no oracle");
+                }
                 try runner.settle();
             },
             .agent_file => |range| {
