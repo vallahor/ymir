@@ -5248,6 +5248,78 @@ test "disk: free GiB and the floor" {
     try testing.expect(std.mem.find(u8, r5.text, "deny file.read blocked/**") != null);
 }
 
+test "disk and remove: link/.. uses the gate lexical path" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const dirs = try init_git_worktree_fixture(io, arena, &tmp);
+
+    // 1. disk{dir="link/.."} with link -> blocked/sub must check and walk <root>, not blocked/.
+    try tmp.dir.createDirPath(io, "repo/blocked/sub");
+    try tmp.dir.createDirPath(io, "repo/blocked/.zig-cache");
+    var buf: [4096]u8 = @splat('x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/blocked/.zig-cache/a.bin", .data = &buf });
+    try tmp.dir.symLink(io, "blocked/sub", "repo/link", .{ .is_directory = true });
+
+    // 2. remove{dir="wt_link/.."} with wt_link -> wt/sub must target repo, not wt.
+    try tmp.dir.createDirPath(io, "wt/sub");
+    try tmp.dir.createDirPath(io, "wt/.zig-cache");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wt/.zig-cache/c.bin", .data = "cache" });
+    const wt_sub = try std.fs.path.join(arena, &.{ dirs.wt, "sub" });
+    try tmp.dir.symLink(io, wt_sub, "repo/wt_link", .{ .is_directory = true });
+
+    var clock = SystemClock.init(io);
+    var gate: PolicyGate = .init(gpa, io, try TestPolicy.load(gpa, &.{
+        null,                                                                  null, null,
+        "{\"mode\":\"auto\",\"rules\":[{\"deny\":\"file.read blocked/**\"}]}",
+    }, .{ .workspace = dirs.repo, .project = dirs.repo }), .main, clock.clock());
+    defer gate.deinit();
+    gate.guide_on = false;
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, dirs.repo, &clock, &gate);
+    defer harness.deinit();
+    defer session.deinit();
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    // link/.. resolves lexically to <repo> (no .zig-cache there); must not walk blocked/.zig-cache.
+    const r_dotdot = try run_session_cm(arena, tools, &stop,
+        \\local d = disk{dir = "link/.."}
+        \\assert(d.ok == true)
+        \\assert(d.cache_kib == nil, "unexpected cache_kib: " .. tostring(d.cache_kib))
+        \\return d.text
+    );
+    try testing.expect(!r_dotdot.is_error);
+    try testing.expect(std.mem.endsWith(u8, r_dotdot.text, " GiB free"));
+    try testing.expect(std.mem.find(u8, r_dotdot.text, ".zig-cache") == null);
+
+    // Direct link -> blocked/sub is refused by the policy gate.
+    const r_link = try run_session_cm(arena, tools, &stop,
+        \\local ok, err = pcall(disk, {dir = "link"})
+        \\assert(not ok, "expected blocked link refusal")
+        \\return tostring(err)
+    );
+    try testing.expect(!r_link.is_error);
+    try testing.expect(std.mem.find(u8, r_link.text, "deny file.read blocked/**") != null);
+
+    // remove{dir="wt_link/.."} resolves lexically to <repo> (no .zig-cache); wt/.zig-cache stays.
+    const r_rem = try run_session_cm(arena, tools, &stop,
+        \\local r = remove{dir = "wt_link/..", caches = {"zig-cache"}}
+        \\assert(r.ok == true)
+        \\assert(#r.removed == 0, "expected nothing removed from repo")
+        \\return r.text
+    );
+    try testing.expect(!r_rem.is_error);
+    try testing.expectEqualStrings("nothing to remove", strip_trace(r_rem.text));
+    try tmp.dir.access(io, "wt/.zig-cache/c.bin", .{});
+}
+
 test "remove: only the cache names, under the project or a listed worktree" {
     const gpa = testing.allocator;
     const io = testing.io;

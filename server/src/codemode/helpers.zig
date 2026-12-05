@@ -806,6 +806,8 @@ const Context = struct {
     io: ?std.Io,
     /// The warm shell's PATH (from codemode.Options.env); "" when absent.
     path_env: []const u8,
+    /// The session's HOME (or USERPROFILE on Windows) from codemode.Options.env; "" when absent.
+    home_env: []const u8,
     /// Optional policy gate for per-step pre-admission in background steps{wait=N}.
     gate: ?@import("codemode.zig").Gate,
     /// Null: the guide has no record of the calls.
@@ -912,6 +914,7 @@ pub fn setup(
     root: []const u8,
     io: ?std.Io,
     path_env: []const u8,
+    home_env: []const u8,
     gate: ?@import("codemode.zig").Gate,
     coordination: ?Coordination,
     git_finder: ?GitFinder,
@@ -934,6 +937,7 @@ pub fn setup(
         .root = root,
         .io = io,
         .path_env = path_env,
+        .home_env = home_env,
         .gate = gate,
         .amend = amend,
         .outcome_note = outcome_note,
@@ -970,6 +974,7 @@ pub fn rebind(
     root: []const u8,
     io: ?std.Io,
     path_env: []const u8,
+    home_env: []const u8,
     gate: ?@import("codemode.zig").Gate,
     coordination: ?Coordination,
     git_finder: ?GitFinder,
@@ -989,6 +994,7 @@ pub fn rebind(
         context.root = root;
         context.io = io;
         context.path_env = path_env;
+        context.home_env = home_env;
         context.gate = gate;
         context.coordination = coordination;
         context.git_finder = git_finder;
@@ -7074,19 +7080,17 @@ fn lua_disk(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     if (dir_str.len == 0 and c.context.root.len == 0) {
         return c.fail("disk: workspace root is unavailable");
     }
-    // Enforce tools.ls read scope on dir BEFORE any statfs or cache walk.
-    const gate_path = if (dir_str.len > 0) dir_str else ".";
-    const gate_args = try ev.arena.print("{{\"path\":{f}}}", .{std.json.fmt(gate_path, .{})});
+    // Build one lexical path with the gate's function so the gate check, statfs and cache walk
+    // all operate on the exact same path (no OS symlink-parent divergence on `link/..`).
+    const raw_dir = if (dir_str.len > 0) dir_str else ".";
+    const resolved = try platform_paths.tool_path(
+        ev.arena,
+        c.context.root,
+        c.context.home_env,
+        raw_dir,
+    );
+    const gate_args = try ev.arena.print("{{\"path\":{f}}}", .{std.json.fmt(resolved, .{})});
     if (try codemode.gate_check(ev, "ls", gate_args)) |why| return eval.throw(ev, why);
-
-    const resolved = if (dir_str.len == 0)
-        c.context.root
-    else if (std.fs.path.isAbsolute(dir_str))
-        dir_str
-    else if (c.context.root.len > 0)
-        try std.fs.path.join(ev.arena, &.{ c.context.root, dir_str })
-    else
-        dir_str;
     const free = build_gate.free_bytes(resolved) orelse
         return c.failf("disk: cannot stat {s}", .{if (dir_str.len > 0) dir_str else resolved});
     const build_floor = build_gate.FLOOR_BYTES_DEFAULT;
@@ -7237,10 +7241,12 @@ fn lua_remove(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
         };
     const dir_display = if (dir_str.len > 0) dir_str else root_real;
     const dir_real = if (dir_str.len == 0) root_real else blk: {
-        const candidate = if (std.fs.path.isAbsolute(dir_str))
-            dir_str
-        else
-            try std.fs.path.join(ev.arena, &.{ root_real, dir_str });
+        const candidate = try platform_paths.tool_path(
+            ev.arena,
+            c.context.root,
+            c.context.home_env,
+            dir_str,
+        );
         const real = std.Io.Dir.cwd().realPathFileAlloc(io, candidate, ev.arena) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,

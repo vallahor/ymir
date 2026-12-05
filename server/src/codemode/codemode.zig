@@ -820,6 +820,14 @@ fn path_env_of(env: ?std.process.Environ.Map) []const u8 {
     return if (env) |*m| m.get("PATH") orelse "" else "";
 }
 
+fn home_env_of(env: ?std.process.Environ.Map) []const u8 {
+    const map = if (env) |*m| m else return "";
+    if (@import("builtin").os.tag == .windows) {
+        return map.get("USERPROFILE") orelse map.get("HOME") orelse "";
+    }
+    return map.get("HOME") orelse "";
+}
+
 fn prerun_refusal(
     arena: Allocator,
     check: Prerun,
@@ -1113,6 +1121,7 @@ fn resume_run(
         options.root,
         options.io,
         path_env_of(options.env),
+        home_env_of(options.env),
         options.gate,
         options.coordination,
         if (options.explore) |state| state.finder else null,
@@ -2026,6 +2035,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.options.root,
         runner.options.io,
         path_env_of(runner.options.env),
+        home_env_of(runner.options.env),
         runner.options.gate,
         runner.options.coordination,
         if (runner.options.explore) |state| state.finder else null,
