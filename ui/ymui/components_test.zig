@@ -1082,6 +1082,33 @@ test "components: Picker shows its label and a faint chevron and fires on click"
     try expect_equal(@as(u32, 1), view.opened);
 }
 
+test "components: Picker truncates its label with ellipsis within max_w" {
+    const Pick = struct {
+        limit: f32 = 84,
+        pub const Cx = elements.Cx(@This());
+        pub fn render(v: *@This(), _: *Window, _: *Cx) Element {
+            return div().p(.md).child(Picker.new("source").tag("source")
+                .label("All recorded edits").max_w(v.limit).h(.{ .fixed = 26 }));
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: Pick = .{ .limit = 84 };
+    const root: elements.Root(Pick) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "…\""));
+    try expect(!has(&t, "\"All recorded edits\""));
+    try expect(has(&t, "icon=chevron_down"));
+    const box = ctx.box_of(ctx.find_tag("source").?).?;
+    try expect(box.width <= 84.5);
+
+    view.limit = 240;
+    _ = try t.settle(ctx, root);
+    try expect(has(&t, "\"All recorded edits\""));
+}
+
 // no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit list row builder.
 test "components: ListRow draws a hover bar and leaves a child's click to the child" {
     const Rows = struct {
