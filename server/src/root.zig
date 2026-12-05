@@ -56,6 +56,7 @@ pub const proc_stacks = @import("platform/proc_stacks.zig");
 pub const harden = @import("platform/harden.zig");
 pub const file_lock = @import("platform/file_lock.zig");
 pub const home_secrets = @import("platform/secrets.zig");
+pub const write_target = @import("platform/write_target.zig");
 pub const settings = struct {
     pub const table = @import("settings/table.zig");
     pub const layers = @import("settings/layers.zig");
@@ -388,6 +389,7 @@ test {
     _ = @import("runner/claude_catalog.zig");
     _ = @import("runner/codex_catalog.zig");
     _ = @import("runner/claude_settings_test.zig");
+    _ = write_target;
     _ = @import("runner/backend_driver.zig");
     // These tests start shell scripts and talk over Unix sockets; the backend child refuses
     // on Windows.

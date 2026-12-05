@@ -24,6 +24,7 @@ const secrets_module = @import("../platform/secrets.zig");
 const Procs = @import("../harness/procs.zig");
 const bash_parse = @import("bash.zig");
 const rules_module = @import("rules.zig");
+const WriteTarget = @import("../platform/write_target.zig").WriteTarget;
 
 const Policy = layers.Policy;
 pub const Roots = action.Roots;
@@ -130,8 +131,12 @@ pub fn agent_gate(gate: *PolicyGate) agent_module.Gate {
     return .{
         .context = gate,
         .check_fn = check_call,
+        .check_bound_fn = check_bound_call,
         .post_fn = post_call,
+        .post_bound_fn = post_bound_call,
         .settle_fn = settle_call,
+        .settle_bound_fn = settle_bound_call,
+        .discard_bound_fn = discard_bound_call,
         .codemode_stream = true,
         .preview_fn = preview_call,
         .sandbox_fn = sandbox_call,
@@ -500,6 +505,17 @@ fn check_call(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.Ga
     return gate.decide(call, .model) catch .{ .deny = OUT_OF_MEMORY_TEXT };
 }
 
+fn check_bound_call(
+    context: ?*anyopaque,
+    arena: std.mem.Allocator,
+    call: agent_module.ToolCall,
+) agent_module.BoundResult {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    return gate.decide_bound(arena, call, .model) catch .{
+        .result = .{ .deny = OUT_OF_MEMORY_TEXT },
+    };
+}
+
 fn post_call(
     context: ?*anyopaque,
     arena: std.mem.Allocator,
@@ -509,14 +525,49 @@ fn post_call(
     return gate.post(arena, call) catch .{ .result = .{ .deny = OUT_OF_MEMORY_TEXT } };
 }
 
+fn post_bound_call(
+    context: ?*anyopaque,
+    arena: std.mem.Allocator,
+    call: agent_module.ToolCall,
+) agent_module.BoundPosted {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    return gate.post_bound(arena, call) catch .{
+        .result = .{ .result = .{ .deny = OUT_OF_MEMORY_TEXT } },
+    };
+}
+
 fn settle_call(
     context: ?*anyopaque,
     arena: std.mem.Allocator,
     pending: *anyopaque,
 ) agent_module.GateResult {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
-    const asked: *const Asked = @ptrCast(@alignCast(pending));
-    return gate.ask_settle(arena, asked) catch .{ .deny = OUT_OF_MEMORY_TEXT };
+    const asked: *Asked = @ptrCast(@alignCast(pending));
+    const bound = gate.ask_settle_bound(arena, asked) catch return .{ .deny = OUT_OF_MEMORY_TEXT };
+    if (bound.write_target) |t| {
+        var copy = t;
+        copy.deinit(gate.io);
+    }
+    return bound.result;
+}
+
+fn settle_bound_call(
+    context: ?*anyopaque,
+    arena: std.mem.Allocator,
+    pending: *anyopaque,
+) agent_module.BoundResult {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    const asked: *Asked = @ptrCast(@alignCast(pending));
+    return gate.ask_settle_bound(arena, asked) catch .{
+        .result = .{ .deny = OUT_OF_MEMORY_TEXT },
+    };
+}
+
+fn discard_bound_call(context: ?*anyopaque, pending: *anyopaque) void {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    const asked: *Asked = @ptrCast(@alignCast(pending));
+    if (asked.write_target) |*target| target.deinit(gate.io);
+    asked.write_target = null;
 }
 
 fn sandbox_call(context: ?*anyopaque, call: agent_module.ToolCall) void {
@@ -596,10 +647,12 @@ const Up = struct {
     unattended: approval.Unattended,
     /// The stop of the asking turn: a stop ends the wait at once, as a deny.
     stop: ?*const std.atomic.Value(bool),
+    /// Bound write target held open while waiting for the parent's approval answer.
+    write_target: ?WriteTarget = null,
 };
 
 const Decided = union(enum) {
-    result: agent_module.GateResult,
+    result: agent_module.BoundResult,
     up: Up,
 };
 
@@ -608,6 +661,7 @@ const Asked = struct {
     up: Up,
     nonce: [approval.NONCE_HEX_BYTES]u8,
     begun: approval.Begin,
+    write_target: ?WriteTarget = null,
 };
 
 /// The decision on one call; the texts are valid until the next call. A worker's ask
@@ -619,22 +673,65 @@ pub fn decide(
 ) std.mem.Allocator.Error!agent_module.GateResult {
     var scratch_state: std.heap.ArenaAllocator = .init(gate.gpa);
     defer scratch_state.deinit();
-    const scratch = scratch_state.allocator();
+    const bound = try gate.decide_inner(scratch_state.allocator(), null, tool_call, caller);
+    return bound.result;
+}
+
+/// Decision that binds an open `WriteTarget` handle in `target_arena` for native file writes.
+pub fn decide_bound(
+    gate: *PolicyGate,
+    target_arena: std.mem.Allocator,
+    tool_call: agent_module.ToolCall,
+    caller: Caller,
+) std.mem.Allocator.Error!agent_module.BoundResult {
+    var scratch_state: std.heap.ArenaAllocator = .init(gate.gpa);
+    defer scratch_state.deinit();
+    return gate.decide_inner(scratch_state.allocator(), target_arena, tool_call, caller);
+}
+
+fn decide_inner(
+    gate: *PolicyGate,
+    scratch: std.mem.Allocator,
+    target_arena: ?std.mem.Allocator,
+    tool_call: agent_module.ToolCall,
+    caller: Caller,
+) std.mem.Allocator.Error!agent_module.BoundResult {
     for (0..secrets_module.GRANT_ROUNDS) |round| {
         var lock: []const u8 = "";
         gate.mutex.lockUncancelable(gate.io);
-        const decided = gate.decide_locked(scratch, tool_call, caller, &lock);
+        const decided = gate.decide_locked(scratch, target_arena, tool_call, caller, &lock);
         gate.mutex.unlock(gate.io);
         switch (try decided) {
-            .result => |result| {
+            .result => |bound| {
                 const at: u32 = @intCast(round);
-                const next = try gate.secret_round(scratch, tool_call, result, lock, at);
+                const next = try gate.secret_round(scratch, tool_call, bound.result, lock, at);
                 switch (next) {
-                    .again => continue,
-                    .done => |done| return done,
+                    .again => {
+                        if (bound.write_target) |t| {
+                            var copy = t;
+                            copy.deinit(gate.io);
+                        }
+                        continue;
+                    },
+                    .done => |done| {
+                        if (done == .deny) {
+                            if (bound.write_target) |t| {
+                                var copy = t;
+                                copy.deinit(gate.io);
+                            }
+                            return .{ .result = done };
+                        }
+                        return .{ .result = done, .write_target = bound.write_target };
+                    },
                 }
             },
-            .up => |up| return gate.ask_settle(scratch, try gate.ask_post(scratch, up)),
+            .up => |up| {
+                var posted_up = up;
+                errdefer if (posted_up.write_target) |*t| t.deinit(gate.io);
+                const asked = try gate.ask_post(scratch, posted_up);
+                posted_up.write_target = null;
+                return gate.ask_settle_bound(scratch, asked);
+            },
         }
     }
     unreachable;
@@ -719,28 +816,85 @@ pub fn post(
     arena: std.mem.Allocator,
     tool_call: agent_module.ToolCall,
 ) std.mem.Allocator.Error!agent_module.Posted {
+    return switch (try gate.post_inner(arena, null, tool_call)) {
+        .result => |bound| .{ .result = bound.result },
+        .pending => |pending| .{ .pending = pending },
+    };
+}
+
+pub fn post_bound(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+    tool_call: agent_module.ToolCall,
+) std.mem.Allocator.Error!agent_module.BoundPosted {
+    return gate.post_inner(arena, arena, tool_call);
+}
+
+fn post_inner(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+    target_arena: ?std.mem.Allocator,
+    tool_call: agent_module.ToolCall,
+) std.mem.Allocator.Error!agent_module.BoundPosted {
     for (0..secrets_module.GRANT_ROUNDS) |round| {
         var lock: []const u8 = "";
         gate.mutex.lockUncancelable(gate.io);
-        const decided = gate.decide_locked(arena, tool_call, .model, &lock);
+        const decided = gate.decide_locked(arena, target_arena, tool_call, .model, &lock);
         gate.mutex.unlock(gate.io);
         switch (try decided) {
-            .result => |result| {
-                const next = try gate.secret_round(arena, tool_call, result, lock, @intCast(round));
+            .result => |bound| {
+                const next = try gate.secret_round(
+                    arena,
+                    tool_call,
+                    bound.result,
+                    lock,
+                    @intCast(round),
+                );
                 switch (next) {
-                    .again => continue,
-                    .done => |done| return .{ .result = done },
+                    .again => {
+                        if (bound.write_target) |t| {
+                            var copy = t;
+                            copy.deinit(gate.io);
+                        }
+                        continue;
+                    },
+                    .done => |done| {
+                        if (done == .deny) {
+                            if (bound.write_target) |t| {
+                                var copy = t;
+                                copy.deinit(gate.io);
+                            }
+                            return .{ .result = .{ .result = done } };
+                        }
+                        return .{ .result = .{
+                            .result = done,
+                            .write_target = bound.write_target,
+                        } };
+                    },
                 }
             },
-            .up => |up| return .{ .pending = try gate.ask_post(arena, up) },
+            .up => |up| {
+                var posted_up = up;
+                errdefer if (posted_up.write_target) |*t| t.deinit(gate.io);
+                const asked = try gate.ask_post(arena, posted_up);
+                posted_up.write_target = null;
+                return .{ .pending = asked };
+            },
         }
     }
     unreachable;
 }
 
+const NativeWriteTool = enum { write, edit };
+
+fn is_native_write(name: []const u8) bool {
+    return std.meta.stringToEnum(NativeWriteTool, name) != null;
+}
+
 fn decide_locked(
     gate: *PolicyGate,
     scratch: std.mem.Allocator,
+    target_arena: ?std.mem.Allocator,
     tool_call: agent_module.ToolCall,
     caller: Caller,
     /// The hard lock of a refused call, in `scratch`; empty: none.
@@ -758,7 +912,8 @@ fn decide_locked(
         .runs = gate.runs,
     };
     const list: check_module.GrantList = .{ .items = gate.granted.items };
-    var outcome = try check_module.check_call(
+    const keep_handle = target_arena != null and is_native_write(tool_call.name);
+    var outcome = try check_module.check_call_bound(
         arena,
         gate.io,
         &gate.policy,
@@ -766,23 +921,37 @@ fn decide_locked(
         gate.session,
         try gate.resolver_now(arena),
         list.grants(),
+        keep_handle,
     );
+    var target_handed_off = false;
+    defer if (!target_handed_off) {
+        if (outcome.write_target) |*t| t.deinit(gate.io);
+    };
     if (outcome.decision == .deny and outcome.verdict.lock.len > 0)
         lock.* = try scratch.dupe(u8, outcome.verdict.lock);
-    if (try gate.sandbox_skips(arena, tool_call, &outcome)) return .{ .result = .allow };
+    if (try gate.sandbox_skips(arena, tool_call, &outcome)) {
+        return .{ .result = .{ .result = .allow } };
+    }
     if (tool_call.ask_denied and outcome.decision == .ask) {
         // Record a closed denial, not an ask that will never receive an answer.
         outcome.decision = .deny;
         _ = try gate.write_audit(arena, call, &outcome);
-        return .{ .result = .{
+        return .{ .result = .{ .result = .{
             .deny = try check_module.ask_denied_text(arena, gate.policy.mode, outcome.verdict),
-        } };
+        } } };
     }
-    if (outcome.decision == .allow) return .{ .result = .allow };
+    if (outcome.decision == .allow) {
+        const bound = if (outcome.write_target) |t|
+            try t.dupe_paths(target_arena.?)
+        else
+            null;
+        target_handed_off = true;
+        return .{ .result = .{ .result = .allow, .write_target = bound } };
+    }
     if (outcome.verdict.layer == .inline_code) {
         // Its own text names what to use instead: no guide line, the same for the user.
         _ = try gate.write_audit(arena, call, &outcome);
-        return .{ .result = .{ .deny = outcome.text } };
+        return .{ .result = .{ .result = .{ .deny = outcome.text } } };
     }
     if (gate.session == .worker and gate.asker != null and outcome.decision == .deny and
         outcome.verdict.decision == .ask)
@@ -790,22 +959,25 @@ fn decide_locked(
         // The ask goes up: its audit row is an ask that the chain's answer closes.
         var as_ask = outcome;
         as_ask.decision = .ask;
-        return .{
-            .up = try up_of(
-                scratch,
-                tool_call,
-                &outcome,
-                try gate.write_audit(arena, call, &as_ask),
-                gate.policy.ask_timeout_ms,
-                gate.policy.unattended,
-            ),
-        };
+        var up = try up_of(
+            scratch,
+            tool_call,
+            &outcome,
+            try gate.write_audit(arena, call, &as_ask),
+            gate.policy.ask_timeout_ms,
+            gate.policy.unattended,
+        );
+        if (outcome.write_target) |t| {
+            up.write_target = try t.dupe_paths(target_arena.?);
+            target_handed_off = true;
+        }
+        return .{ .up = up };
     }
     const audit_id = try gate.write_audit(arena, call, &outcome);
-    if (outcome.decision == .deny) return .{ .result = .{ .deny = switch (caller) {
+    if (outcome.decision == .deny) return .{ .result = .{ .result = .{ .deny = switch (caller) {
         .model => try gate.guided(arena, &outcome),
         .user => outcome.text,
-    } } };
+    } } } };
     assert(gate.session == .main);
     assert(outcome.verdicts.len == outcome.actions.len);
     var asked: std.ArrayList(u8) = .empty;
@@ -827,7 +999,12 @@ fn decide_locked(
             "The {s} policy asks: {s}",
             .{ action.layer_name(outcome.verdict.layer), outcome.verdict.rule },
         );
-    return .{ .result = .{ .ask = .{
+    const bound = if (outcome.write_target) |t|
+        try t.dupe_paths(target_arena.?)
+    else
+        null;
+    target_handed_off = true;
+    return .{ .result = .{ .result = .{ .ask = .{
         .call_id = tool_call.id,
         .tool = tool_call.name,
         .what = try what_of(arena, tool_call.args),
@@ -835,7 +1012,7 @@ fn decide_locked(
         .audit_id = audit_id,
         .asked = asked.items,
         .refused = try check_module.ask_denied_text(arena, gate.policy.mode, outcome.verdict),
-    } } };
+    } }, .write_target = bound } };
 }
 
 /// H20: in ask mode, a bash call that only the mode asks runs without the card when it really
@@ -959,7 +1136,15 @@ pub fn net_touch(
 fn ask_post(gate: *PolicyGate, scratch: std.mem.Allocator, up: Up) std.mem.Allocator.Error!*Asked {
     const asker = gate.asker.?;
     const asked = try scratch.create(Asked);
-    asked.* = .{ .up = up, .nonce = undefined, .begun = undefined };
+    var up_clean = up;
+    const write_target = up.write_target;
+    up_clean.write_target = null;
+    asked.* = .{
+        .up = up_clean,
+        .nonce = undefined,
+        .begun = undefined,
+        .write_target = write_target,
+    };
     const nonce = approval.nonce_new(gate.io, &asked.nonce);
     // The body carries the asker's deadline: the holder's queue ends the ask there too.
     const asked_at = gate.clock.wall_ms();
@@ -982,13 +1167,18 @@ fn ask_post(gate: *PolicyGate, scratch: std.mem.Allocator, up: Up) std.mem.Alloc
 
 /// Waits for the answer to a posted ask: allow runs the call, anything else is a deny that
 /// names who answered. The audit row gets the answer.
-fn ask_settle(
+fn ask_settle_bound(
     gate: *PolicyGate,
     scratch: std.mem.Allocator,
-    asked: *const Asked,
-) std.mem.Allocator.Error!agent_module.GateResult {
+    asked: *Asked,
+) std.mem.Allocator.Error!agent_module.BoundResult {
     const asker = gate.asker.?;
     const up = asked.up;
+    var target_handed_off = false;
+    defer if (!target_handed_off) {
+        if (asked.write_target) |*t| t.deinit(gate.io);
+        asked.write_target = null;
+    };
     const got = switch (asked.begun) {
         .answered => |got| got,
         .posted => |id| approval.settle(
@@ -1018,10 +1208,15 @@ fn ask_settle(
             gate.clock.wall_ms(),
         ) catch |err| std.log.warn("policy: the audit answer was not written: {t}", .{err});
     };
-    if (got.allowed()) return .allow;
+    if (got.allowed()) {
+        const target = asked.write_target;
+        asked.write_target = null;
+        target_handed_off = true;
+        return .{ .result = .allow, .write_target = target };
+    }
     gate.mutex.lockUncancelable(gate.io);
     defer gate.mutex.unlock(gate.io);
-    return .{ .deny = try up_text(gate.results_arena(.keep), up, got) };
+    return .{ .result = .{ .deny = try up_text(gate.results_arena(.keep), up, got) } };
 }
 
 /// The arena of the calling thread's check texts; `.reset` starts a new check. Call it with
@@ -3163,4 +3358,72 @@ test "policy gate: a plugin tool with no rule follows the mode" {
         .name = "plugin__other__run",
         .args = "{}",
     }) == .ask);
+}
+
+test "policy gate: check_bound binds parent, refuses leaf link, keeps deny reason" {
+    // skip: requires POSIX (not supported on Windows).
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "work/sub");
+    try tmp.dir.createDirPath(io, "denied");
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/real.txt", .data = "ok\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "denied/secret.txt", .data = "keep\n" });
+
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const work_root = try std.fs.path.join(arena, &.{ base, "work" });
+    const secret = try std.fs.path.join(arena, &.{ base, "denied/secret.txt" });
+    const denied_dir = try std.fs.path.join(arena, &.{ base, "denied" });
+    try tmp.dir.symLink(io, secret, "work/to_denied.txt", .{});
+    try tmp.dir.symLink(io, "real.txt", "work/to_allowed.txt", .{});
+
+    var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = work_root });
+    policy.role = .worker;
+    var clock: FakeClock = .{};
+    var gate = PolicyGate.init(testing.allocator, io, policy, .worker, clock.clock());
+    defer gate.deinit();
+
+    // 1. Leaf symlink to a denied file is refused by role confinement (no handle returned).
+    var denied_bound = gate.agent_gate().check_bound(arena, .{
+        .id = "b1",
+        .name = "write",
+        .args = "{\"path\":\"to_denied.txt\",\"content\":\"x\"}",
+    });
+    defer denied_bound.deinit(io);
+    try testing.expect(denied_bound.result == .deny);
+    try testing.expect(denied_bound.write_target == null);
+    try testing.expect(std.mem.find(u8, denied_bound.result.deny, "role worker") != null);
+
+    // 2. Leaf symlink to an allowed file inside workspace is refused as a symbolic link.
+    var link_bound = gate.agent_gate().check_bound(arena, .{
+        .id = "b2",
+        .name = "write",
+        .args = "{\"path\":\"to_allowed.txt\",\"content\":\"x\"}",
+    });
+    defer link_bound.deinit(io);
+    try testing.expect(link_bound.result == .deny);
+    try testing.expect(link_bound.write_target == null);
+    try testing.expect(
+        std.mem.find(u8, link_bound.result.deny, "cannot write through a symbolic link") != null,
+    );
+
+    // 3. Normal write binds real parent handle; swapping parent after check keeps write off denied.
+    var ok_bound = gate.agent_gate().check_bound(arena, .{
+        .id = "b3",
+        .name = "write",
+        .args = "{\"path\":\"sub/out.txt\",\"content\":\"ok\"}",
+    });
+    defer ok_bound.deinit(io);
+    try testing.expect(ok_bound.result == .allow);
+    try testing.expect(ok_bound.write_target != null);
+    try tmp.dir.rename("work/sub", tmp.dir, "work/sub_old", io);
+    try tmp.dir.symLink(io, denied_dir, "work/sub", .{ .is_directory = true });
+    try ok_bound.write_target.?.write_atomic(io, "ok\n");
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "denied/out.txt", .{}));
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("ok\n", try tmp.dir.readFile(io, "work/sub_old/out.txt", &buf));
 }

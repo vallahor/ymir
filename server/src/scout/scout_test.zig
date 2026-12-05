@@ -1836,8 +1836,8 @@ test "scout watch: each receiver captures and refreshes once" {
                 _: []const u8,
                 _: []const u8,
                 _: u32,
-            ) Allocator.Error![]const u8 {
-                return "not admitted";
+            ) Allocator.Error!codemode.GateCheck {
+                return .{ .refused = "not admitted" };
             }
         }.check;
         const refused = try codemode.run(

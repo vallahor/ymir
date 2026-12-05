@@ -57,6 +57,7 @@ fn run(
         .structured = structured,
         .parent_call_id = call.id,
         .status = call.status,
+        .write_target = call.write_target,
     }, stop, .direct);
     // An image refusal keeps its details: the agent sends the image to a model that takes one.
     // A read item shows only the details its result names for the wire (an incomplete search).

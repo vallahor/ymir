@@ -3315,7 +3315,11 @@ fn run_batch(native: *Native) TurnError!BatchEnd {
         }
         native.stream_shown = false;
         native.stream_answer_ms = null;
-        for (slots[0..count_calls]) |*slot| slot.arena.deinit();
+        for (slots[0..count_calls]) |*slot| {
+            if (slot.pending) |pending| native.gate.discard_bound(pending);
+            if (slot.call.write_target) |*target| target.deinit(native.io);
+            slot.arena.deinit();
+        }
     }
     for (last.blocks) |block| {
         if (block != .tool_call or count_calls == CALLS_MAX) continue;
@@ -3359,7 +3363,7 @@ fn run_batch(native: *Native) TurnError!BatchEnd {
         const pending = slot.pending orelse continue;
         slot.pending = null;
         const arena = slot.arena.allocator();
-        slot.allowed = try native.admit_result(slot, native.gate.settle(arena, pending));
+        slot.allowed = try native.admit_result(slot, native.gate.settle_bound(arena, pending));
     }
     // The tree before the batch: a change no edit explains shows after it.
     try native.guide.begin(native.io, native.config.parts.cwd);
@@ -3995,13 +3999,13 @@ fn admit(native: *Native, slot: *Slot) TurnError!bool {
         slot.refused = true;
         return false;
     }
-    switch (native.gate.post(arena, .{
+    switch (native.gate.post_bound(arena, .{
         .id = slot.call.id,
         .name = slot.route_name orelse slot.call.name,
         .args = slot.call.args_json,
         .stop = &native.stop,
     })) {
-        .result => |result| return native.admit_result(slot, result),
+        .result => |bound| return native.admit_result(slot, bound),
         .pending => |pending| {
             slot.pending = pending;
             return false;
@@ -4011,10 +4015,16 @@ fn admit(native: *Native, slot: *Slot) TurnError!bool {
 
 /// The gate's answer for one call: an ask waits for the user. False: the call does not
 /// run and its result says why.
-fn admit_result(native: *Native, slot: *Slot, result: seam.GateResult) TurnError!bool {
+fn admit_result(native: *Native, slot: *Slot, bound: seam.BoundResult) TurnError!bool {
+    var owned = bound;
+    defer owned.deinit(native.io);
     const arena = slot.arena.allocator();
-    switch (result) {
-        .allow => return true,
+    switch (owned.result) {
+        .allow => {
+            slot.call.write_target = owned.write_target;
+            owned.write_target = null;
+            return true;
+        },
         .deny => |why| {
             slot.result = .{ .text = try arena.dupe(u8, why), .is_error = true };
             slot.refused = true;
@@ -4025,7 +4035,11 @@ fn admit_result(native: *Native, slot: *Slot, result: seam.GateResult) TurnError
             // The gate's texts last only until its next check: keep the refusal.
             const refused = try arena.dupe(u8, approval.refused);
             // A stop during the wait refuses the call, as a deny: the user did not allow it.
-            if (try native.wait_approval(approval)) return true;
+            if (try native.wait_approval(approval)) {
+                slot.call.write_target = owned.write_target;
+                owned.write_target = null;
+                return true;
+            }
             const text = try native.refusal_with_note(arena, refused);
             slot.result = .{ .text = text, .is_error = true };
             slot.refused = true;

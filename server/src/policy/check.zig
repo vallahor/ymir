@@ -19,6 +19,7 @@ const Index = @import("../wire/document.zig").Index;
 const plugin_registry = @import("../plugin/registry.zig");
 const run_module = @import("../workers/run.zig");
 const secrets_module = @import("../platform/secrets.zig");
+const write_target = @import("../platform/write_target.zig");
 
 pub const Action = action.Action;
 pub const Decision = action.Decision;
@@ -167,6 +168,8 @@ pub const Outcome = struct {
     actions: []const Action = &.{},
     /// The verdict of each action, in the order of `actions`; a granted ask is an allow.
     verdicts: []const Verdict = &.{},
+    /// Bound write handle when `check_bound` / `check_call_bound` admitted a native write.
+    write_target: ?write_target.WriteTarget = null,
 };
 
 /// How the check turns a call of a named tool into actions. MCP and plugin tools are an open
@@ -331,6 +334,22 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
 pub const Actions = struct {
     actions: []const Action = &.{},
     refusal: ?Refusal = null,
+    write_target: ?write_target.WriteTarget = null,
+    leaf_is_link: bool = false,
+};
+
+const UNRESOLVED_LINK_LOCK: Refusal = .{
+    .rule = "symlink",
+    .why = "cannot resolve link target (link loop or too many links)",
+    .lock = true,
+    .unseen = "cannot resolve link target (link loop or too many links)",
+};
+
+const SYMLINK_LEAF_LOCK: Refusal = .{
+    .rule = "symlink",
+    .why = "cannot write through a symbolic link",
+    .lock = true,
+    .unseen = "cannot write through a symbolic link",
 };
 
 /// `lock`: a hard lock of the bash parse; its deny text is the hard-lock text with `why`.
@@ -609,6 +628,16 @@ pub fn actions_of(
     call: Call,
     resolver: Resolver,
 ) Error!Actions {
+    return actions_of_bound(arena, policy, call, resolver, false);
+}
+
+pub fn actions_of_bound(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    call: Call,
+    resolver: Resolver,
+    keep_handle: bool,
+) Error!Actions {
     const tool = call.tool;
     if (std.mem.eql(u8, tool, "coord")) return coord_actions(arena, policy, call);
     // Null: an MCP or a plugin tool, or an unknown tool.
@@ -643,7 +672,32 @@ pub fn actions_of(
             const kind: action.Kind = if (known == .write) .file_write else .file_read;
             const path = string_member(&document, "path") orelse ".";
             const lexical = try path_target(arena, policy, path);
-            const target = try resolver.resolve(arena, lexical);
+            var target: []const u8 = "";
+            var bound_target: ?write_target.WriteTarget = null;
+            var leaf_is_link = false;
+            var target_handed_off = false;
+            defer if (!target_handed_off) {
+                if (bound_target) |*bt| if (resolver.io) |io| bt.deinit(io);
+            };
+            if (kind == .file_write and resolver.io != null) {
+                const io = resolver.io.?;
+                const resolved = try write_target.resolve(
+                    arena,
+                    io,
+                    lexical,
+                    .{ .keep_handle = keep_handle },
+                );
+                switch (resolved) {
+                    .unresolved_link => return .{ .refusal = UNRESOLVED_LINK_LOCK },
+                    .bound => |info| {
+                        target = info.policy_path;
+                        bound_target = info.target;
+                        leaf_is_link = info.leaf_is_link;
+                    },
+                }
+            } else {
+                target = try resolver.resolve(arena, lexical);
+            }
             const item: Action = .{ .kind = kind, .target = target };
             try out.append(arena, item);
             if (kind == .file_write and in_git(target)) {
@@ -660,7 +714,13 @@ pub fn actions_of(
                     try path_refusal(arena, account, tool, known, item, null)
                 else
                     null;
-            return .{ .actions = out.items, .refusal = refusal };
+            if (refusal != null) return .{ .actions = out.items, .refusal = refusal };
+            target_handed_off = true;
+            return .{
+                .actions = out.items,
+                .write_target = bound_target,
+                .leaf_is_link = leaf_is_link,
+            };
         },
         .bash => {
             const command = string_member(&document, "command") orelse return .{};
@@ -806,8 +866,21 @@ pub fn check_call(
     resolver: Resolver,
     grants: Grants,
 ) Error!Outcome {
+    return check_call_bound(arena, io, policy, call, session, resolver, grants, false);
+}
+
+pub fn check_call_bound(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    policy: *const Policy,
+    call: Call,
+    session: Session,
+    resolver: Resolver,
+    grants: Grants,
+    keep_handle: bool,
+) Error!Outcome {
     if (try inline_code_outcome(arena, io, policy, call)) |refused| return refused;
-    return check(arena, policy, call, session, resolver, grants);
+    return check_bound(arena, policy, call, session, resolver, grants, keep_handle);
 }
 
 /// The hard lock for a Scout source path. Scout checks the canonical target of each read
@@ -897,7 +970,23 @@ pub fn check(
     resolver: Resolver,
     grants: Grants,
 ) Error!Outcome {
-    const found = try actions_of(arena, policy, call, resolver);
+    return check_bound(arena, policy, call, session, resolver, grants, false);
+}
+
+pub fn check_bound(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    call: Call,
+    session: Session,
+    resolver: Resolver,
+    grants: Grants,
+    keep_handle: bool,
+) Error!Outcome {
+    var found = try actions_of_bound(arena, policy, call, resolver, keep_handle);
+    var target_handed_off = false;
+    defer if (!target_handed_off) {
+        if (found.write_target) |*bt| if (resolver.io) |io| bt.deinit(io);
+    };
     const refused = if (found.refusal) |refusal| refusal_at(refusal, policy.floor_locks) else null;
     if (refused) |refusal| {
         const verdict: Verdict = .{
@@ -914,7 +1003,26 @@ pub fn check(
             .actions = found.actions,
         };
     }
-    return decide_actions(arena, policy, call, session, grants, found.actions, .all);
+    var outcome = try decide_actions(arena, policy, call, session, grants, found.actions, .all);
+    if (outcome.decision == .deny) return outcome;
+    if (found.leaf_is_link) {
+        const verdict: Verdict = .{
+            .decision = .deny,
+            .rule = SYMLINK_LEAF_LOCK.rule,
+            .layer = .floor,
+            .why = SYMLINK_LEAF_LOCK.why,
+            .lock = SYMLINK_LEAF_LOCK.why,
+        };
+        return .{
+            .decision = .deny,
+            .verdict = verdict,
+            .text = try deny_text(arena, verdict),
+            .actions = found.actions,
+        };
+    }
+    outcome.write_target = found.write_target;
+    target_handed_off = true;
+    return outcome;
 }
 
 /// The rules that decide the actions of a call.
@@ -4104,4 +4212,27 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
             try testing.expect(std.mem.find(u8, outcome.text, "spawn * model=*opus*") != null);
         }
     }
+}
+
+test "worker confinement: refuse an unresolved dangling chain" {
+    // skip: requires POSIX (not supported on Windows).
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = base });
+    defer policy.deinit();
+    policy.role = .worker;
+    for (0..9) |i| {
+        const name = try arena.print("link{d}", .{i});
+        const target = try arena.print("link{d}", .{i + 1});
+        try tmp.dir.symLink(io, target, name, .{});
+    }
+    const call: Call = .{ .tool = "write", .args = "{\"path\":\"link0\"}" };
+    const actions = try actions_of(arena, &policy, call, .{ .io = io });
+    try testing.expect(actions.refusal != null);
 }

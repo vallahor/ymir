@@ -3710,8 +3710,8 @@ test "session catalog: a refused tools.bash shows the sandbox hint in codemode" 
             _: []const u8,
             _: []const u8,
             _: u32,
-        ) Allocator.Error![]const u8 {
-            return "";
+        ) Allocator.Error!codemode_module.GateCheck {
+            return .{};
         }
         fn ended(context: *anyopaque, name: []const u8, _: []const u8, text: []const u8) void {
             const seen: *@This() = @ptrCast(@alignCast(context));
@@ -4552,8 +4552,8 @@ test "test result reuse: a passed bash command still needs permission" {
             _: []const u8,
             _: []const u8,
             _: u32,
-        ) Allocator.Error![]const u8 {
-            return "test fixture denied bash";
+        ) Allocator.Error!codemode_module.GateCheck {
+            return .{ .refused = "test fixture denied bash" };
         }
     };
     const result = try codemode_module.run(

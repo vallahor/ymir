@@ -692,6 +692,7 @@ fn run_script(
     defer if (call.rewind != null) rewind.deinit(tool.gpa);
     var policy: NestedPolicy = .{
         .gate = tool.gate,
+        .io = tool.io,
         .call_id = call.id,
         .stop = stop,
         .approval = call.approval,
@@ -842,6 +843,7 @@ fn write_spill(
 /// net handler takes the same check (nets/handlers.zig), so its refusal is the script's.
 pub const NestedPolicy = struct {
     gate: seam.Gate,
+    io: ?std.Io = null,
     call_id: []const u8,
     stop: *const std.atomic.Value(bool),
     approval: ?seam.ApprovalWait,
@@ -858,15 +860,31 @@ pub const NestedPolicy = struct {
         name: []const u8,
         args_json: []const u8,
         number: u32,
-    ) Allocator.Error![]const u8 {
+    ) Allocator.Error!codemode.GateCheck {
         const policy: *NestedPolicy = @ptrCast(@alignCast(context));
-        return policy.gate.nested_refusal(arena, .{
+        const call: seam.ToolCall = .{
             .id = policy.call_id,
             .name = name,
             .args = args_json,
             .stop = policy.stop,
             .number = number,
-        }, policy.approval, &policy.approval_denied);
+        };
+        if (policy.io) |io| {
+            const checked = try policy.gate.nested_check(
+                arena,
+                io,
+                call,
+                policy.approval,
+                &policy.approval_denied,
+            );
+            return .{ .refused = checked.refused, .write_target = checked.write_target };
+        }
+        return .{ .refused = try policy.gate.nested_refusal(
+            arena,
+            call,
+            policy.approval,
+            &policy.approval_denied,
+        ) };
     }
 
     fn ended(context: *anyopaque, name: []const u8, args_json: []const u8, text: []const u8) void {

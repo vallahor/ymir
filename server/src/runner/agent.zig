@@ -16,6 +16,7 @@ const payload_module = @import("../agent/payload.zig");
 const provider_types = @import("../providers/types.zig");
 const rewind_module = @import("../agent/rewind.zig");
 const catalog_module = @import("../codemode/catalog.zig");
+pub const WriteTarget = @import("../platform/write_target.zig").WriteTarget;
 const guard = @import("../sandbox/guard.zig");
 const model_catalog = @import("../catalog/model_catalog.zig");
 const PolicyGate = @import("../policy/gate.zig");
@@ -569,6 +570,24 @@ pub const GateResult = union(enum) {
     ask: Approval,
 };
 
+/// A gate decision paired with the policy-checked write handle when the call is an admitted
+/// native file write (`write` or `edit`). The caller owns `write_target` and closes it.
+pub const BoundResult = struct {
+    result: GateResult,
+    write_target: ?WriteTarget = null,
+
+    pub fn deinit(bound: *BoundResult, io: std.Io) void {
+        if (bound.write_target) |*target| target.deinit(io);
+        bound.write_target = null;
+    }
+};
+
+/// Result of a nested script/plugin policy check with an optional bound write handle.
+pub const NestedCheck = struct {
+    refused: []const u8 = "",
+    write_target: ?WriteTarget = null,
+};
+
 /// A call's answer in a batch: the gate's answer, or a worker's ask that is posted and that
 /// `Gate.settle` waits for.
 pub const Posted = union(enum) {
@@ -576,10 +595,22 @@ pub const Posted = union(enum) {
     pending: *anyopaque,
 };
 
+/// A batch call's bound answer: either immediate `BoundResult` or a posted worker ask.
+pub const BoundPosted = union(enum) {
+    result: BoundResult,
+    pending: *anyopaque,
+};
+
 /// The policy seam of an agent: one check for every tool call. `none` allows every call.
 pub const Gate = struct {
     context: ?*anyopaque = null,
     check_fn: ?*const fn (context: ?*anyopaque, call: ToolCall) GateResult = null,
+    /// Check that returns an open `WriteTarget` handle for native file writes.
+    check_bound_fn: ?*const fn (
+        context: ?*anyopaque,
+        arena: std.mem.Allocator,
+        call: ToolCall,
+    ) BoundResult = null,
     /// The check of a batch's call: a worker's ask is posted and not waited for, so a batch
     /// posts all its asks before it waits for any. Null: `check`, which waits for each ask.
     post_fn: ?*const fn (
@@ -587,12 +618,26 @@ pub const Gate = struct {
         arena: std.mem.Allocator,
         call: ToolCall,
     ) Posted = null,
+    /// Bound variant of `post_fn`; retains `WriteTarget` until `settle_bound` or `discard_bound`.
+    post_bound_fn: ?*const fn (
+        context: ?*anyopaque,
+        arena: std.mem.Allocator,
+        call: ToolCall,
+    ) BoundPosted = null,
     /// Waits for the answer to a posted ask. Set with `post_fn`.
     settle_fn: ?*const fn (
         context: ?*anyopaque,
         arena: std.mem.Allocator,
         pending: *anyopaque,
     ) GateResult = null,
+    /// Bound variant of `settle_fn`.
+    settle_bound_fn: ?*const fn (
+        context: ?*anyopaque,
+        arena: std.mem.Allocator,
+        pending: *anyopaque,
+    ) BoundResult = null,
+    /// Closes any handle retained in a posted ask when a batch aborts before settling it.
+    discard_bound_fn: ?*const fn (context: ?*anyopaque, pending: *anyopaque) void = null,
     /// The outer codemode call needs no argument-dependent check. Nested calls still check policy.
     codemode_stream: bool = false,
     /// Checks without an approval request or an audit row.
@@ -643,11 +688,76 @@ pub const Gate = struct {
         };
     }
 
+    pub fn nested_check(
+        gate: Gate,
+        arena: std.mem.Allocator,
+        io: std.Io,
+        original: ToolCall,
+        waiter: ?ApprovalWait,
+        denied: *bool,
+    ) std.mem.Allocator.Error!NestedCheck {
+        var call = original;
+        call.ask_denied = denied.*;
+        var bound = gate.check_bound(arena, call);
+        errdefer bound.deinit(io);
+        switch (bound.result) {
+            .allow => {
+                const target = bound.write_target;
+                bound.write_target = null;
+                return .{ .refused = "", .write_target = target };
+            },
+            .deny => |text| {
+                bound.deinit(io);
+                return .{ .refused = try arena.dupe(u8, text) };
+            },
+            .ask => |approval| {
+                const refused = try arena.dupe(u8, approval.refused);
+                if (denied.*) {
+                    bound.deinit(io);
+                    return .{ .refused = refused };
+                }
+                const owner = waiter orelse {
+                    bound.deinit(io);
+                    return .{ .refused = try arena.print(
+                        "Blocked: the policy asks before {s} {s}, and a script cannot ask; " ++
+                            "make this call directly.",
+                        .{ call.name, approval.what },
+                    ) };
+                };
+                return switch (try owner.wait(owner.context, approval)) {
+                    .allow => blk: {
+                        const target = bound.write_target;
+                        bound.write_target = null;
+                        break :blk .{ .refused = "", .write_target = target };
+                    },
+                    .deny => blk: {
+                        bound.deinit(io);
+                        denied.* = true;
+                        break :blk .{ .refused = refused };
+                    },
+                    .stopped => blk: {
+                        bound.deinit(io);
+                        break :blk .{ .refused = "interrupted" };
+                    },
+                    .unavailable => blk: {
+                        bound.deinit(io);
+                        break :blk .{ .refused = "the approval request could not be shown" };
+                    },
+                };
+            },
+        }
+    }
+
     pub const none: Gate = .{};
 
     pub fn check(gate: Gate, call: ToolCall) GateResult {
         const check_fn = gate.check_fn orelse return .allow;
         return check_fn(gate.context, call);
+    }
+
+    pub fn check_bound(gate: Gate, arena: std.mem.Allocator, call: ToolCall) BoundResult {
+        if (gate.check_bound_fn) |f| return f(gate.context, arena, call);
+        return .{ .result = gate.check(call) };
     }
 
     /// The check of one call of a batch; the pending ask's data lives in `arena`.
@@ -656,8 +766,26 @@ pub const Gate = struct {
         return post_fn(gate.context, arena, call);
     }
 
+    pub fn post_bound(gate: Gate, arena: std.mem.Allocator, call: ToolCall) BoundPosted {
+        if (gate.post_bound_fn) |f| return f(gate.context, arena, call);
+        if (gate.post_fn) |f| return switch (f(gate.context, arena, call)) {
+            .result => |res| .{ .result = .{ .result = res } },
+            .pending => |pending| .{ .pending = pending },
+        };
+        return .{ .result = gate.check_bound(arena, call) };
+    }
+
     pub fn settle(gate: Gate, arena: std.mem.Allocator, pending: *anyopaque) GateResult {
         return gate.settle_fn.?(gate.context, arena, pending);
+    }
+
+    pub fn settle_bound(gate: Gate, arena: std.mem.Allocator, pending: *anyopaque) BoundResult {
+        if (gate.settle_bound_fn) |f| return f(gate.context, arena, pending);
+        return .{ .result = gate.settle(arena, pending) };
+    }
+
+    pub fn discard_bound(gate: Gate, pending: *anyopaque) void {
+        if (gate.discard_bound_fn) |f| f(gate.context, pending);
     }
 
     /// A result with the sandbox hint: the OS sandbox refused the call, so the audit log gets
