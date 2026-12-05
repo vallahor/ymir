@@ -304,9 +304,40 @@ pub const Pool = struct {
         pool.set_message(result.message, false);
     }
 
-    fn ask(pool: *Pool, call: Call) void {
+    pub fn ask(pool: *Pool, call: Call) void {
         pool.asked = true;
         pool.wanted = call;
+    }
+
+    pub fn request_list(pool: *Pool) void {
+        if (!pool.loaded and !pool.asked and !pool.unsupported) {
+            pool.ask(.list);
+        }
+    }
+
+    /// Queues an `add_slot` for a `claude-subscription` OAuth account from Settings.
+    pub fn submit_subscription_account(pool: *Pool, label: []const u8, token: []const u8) bool {
+        const clean_label = std.mem.trim(u8, label, " \t\r\n");
+        const clean_token = std.mem.trim(u8, token, " \t\r\n");
+        if (clean_label.len == 0 or clean_token.len == 0) {
+            pool.set_message("Account label and OAuth token are required", true);
+            return false;
+        }
+        const id_n = @min(clean_label.len, ID_BYTES_MAX);
+        @memcpy(pool.slot_id_bytes[0..id_n], clean_label[0..id_n]);
+        pool.slot_id_len = @intCast(id_n);
+        const prov = "claude-subscription";
+        @memcpy(pool.slot_provider_bytes[0..prov.len], prov);
+        pool.slot_provider_len = prov.len;
+        pool.slot_kind = .oauth_token;
+        pool.slot_batch_len = 0;
+        pool.slot_prio_len = 0;
+        const sec_n = @min(clean_token.len, SECRET_BYTES_MAX);
+        @memcpy(pool.pending_secret_bytes[0..sec_n], clean_token[0..sec_n]);
+        pool.pending_secret_len = @intCast(sec_n);
+        pool.clear_slot_secret();
+        pool.ask(.add_slot);
+        return true;
     }
 
     fn set_message(pool: *Pool, text: []const u8, is_error: bool) void {
@@ -406,6 +437,59 @@ pub fn draw(ctx: *ymui.Context, pool: *Pool) Error!void {
     }
 }
 
+pub fn is_claude_subscription_slot(slot: *const SlotRow) bool {
+    const prov = slot.provider();
+    if (std.mem.eql(u8, prov, "claude-subscription")) return true;
+    return std.mem.eql(u8, prov, "anthropic") and slot.kind == .oauth_token;
+}
+
+pub fn kind_label(kind: wire.PoolSlotKind) []const u8 {
+    return switch (kind) {
+        .api_key => "API key",
+        .oauth_token => "OAuth account",
+        .cli_account => "CLI account",
+    };
+}
+
+pub fn format_slot_status(slot: *const SlotRow, now_ms: i64, buf: []u8) []const u8 {
+    if (slot.auth_failed) return "Auth required";
+    if (slot.cooldown_until_ms > now_ms) {
+        const rem_ms = slot.cooldown_until_ms - now_ms;
+        if (rem_ms < 60_000) return "Window reopens in <1m";
+        const total_min = @divFloor(rem_ms + 59_999, 60_000);
+        const hours = @divFloor(total_min, 60);
+        const mins = @mod(total_min, 60);
+        if (hours > 0) {
+            return std.fmt.bufPrint(buf, "Window reopens in {d}h {d}m", .{ hours, mins }) catch
+                "Window limit";
+        }
+        return std.fmt.bufPrint(buf, "Window reopens in {d}m", .{mins}) catch "Window limit";
+    }
+    if (slot.active_leases > 0) return "Active";
+    return "Ready";
+}
+
+pub fn format_slot_description(slot: *const SlotRow, now_ms: i64, buf: []u8) []const u8 {
+    var status_buf: [64]u8 = undefined;
+    const status_text = format_slot_status(slot, now_ms, &status_buf);
+    var writer: std.Io.Writer = .fixed(buf);
+    writer.print("{s} · {s} · {s}", .{
+        slot.provider(),
+        kind_label(slot.kind),
+        status_text,
+    }) catch return slot.provider();
+    if (slot.kind == .api_key and slot.hint().len > 0) {
+        writer.print(" · {s}", .{slot.hint()}) catch return writer.buffered();
+    }
+    if (slot.batch().len > 0) {
+        writer.print(" · batch {s}", .{slot.batch()}) catch return writer.buffered();
+    }
+    if (slot.priority != 0) {
+        writer.print(" · prio {d}", .{slot.priority}) catch return writer.buffered();
+    }
+    return writer.buffered();
+}
+
 fn draw_slots(ctx: *ymui.Context, pool: *Pool) Error!void {
     _ = try ymui.label(ctx, @src(), "Credential slots", .{
         .role = .small,
@@ -421,26 +505,8 @@ fn draw_slots(ctx: *ymui.Context, pool: *Pool) Error!void {
     const now_ms: i64 = @intCast(ctx.now_ms);
     for (pool.slots[0..pool.slot_count], 0..) |*slot, idx| {
         const slot_idx: u8 = @intCast(idx);
-        const status_text = if (slot.auth_failed)
-            "Auth required"
-        else if (slot.cooldown_until_ms > now_ms)
-            "Cooldown"
-        else
-            "Ready";
         var desc_buf: [256]u8 = undefined;
-        const desc = std.fmt.bufPrint(
-            &desc_buf,
-            "{s} · {s} · batch={s} · prio={d} · {s} · {s} · leases={d}",
-            .{
-                slot.provider(),
-                @tagName(slot.kind),
-                if (slot.batch().len > 0) slot.batch() else "-",
-                slot.priority,
-                slot.hint(),
-                status_text,
-                slot.active_leases,
-            },
-        ) catch slot.provider();
+        const desc = format_slot_description(slot, now_ms, &desc_buf);
 
         _ = try SettingsRow.new(slot.id())
             .key(.{ .number = idx })
@@ -493,11 +559,11 @@ fn draw_add_slot_form(ctx: *ymui.Context, pool: *Pool) Error!void {
         pool,
         1,
         "Provider",
-        "Provider id such as anthropic or openai",
+        "Provider id (e.g. claude-subscription, anthropic, openai)",
         "pool_slot_provider",
         &pool.slot_provider_bytes,
         &pool.slot_provider_len,
-        "anthropic",
+        if (pool.slot_kind == .oauth_token) "claude-subscription" else "anthropic",
         false,
     );
     try draw_slot_kind_selector(ctx, pool);
@@ -573,7 +639,7 @@ fn draw_slot_kind_selector(ctx: *ymui.Context, pool: *Pool) Error!void {
     const kinds = [_]wire.PoolSlotKind{ .api_key, .oauth_token, .cli_account };
     for (kinds, 0..) |kind, idx| {
         const selected = pool.slot_kind == kind;
-        if (try ymui.Button.wide(ctx, @src(), @tagName(kind), .{
+        if (try ymui.Button.wide(ctx, @src(), kind_label(kind), .{
             .key = .{ .number = idx },
             .tag = @tagName(kind),
             .on = selected,
@@ -949,4 +1015,28 @@ test "settings_pool: collapsed by default, expands, masks hints, and dispatches 
     try testing.expect(pool.unsupported);
     try testing.expectEqualStrings(UNSUPPORTED_NOTE, pool.message());
     try testing.expect(std.mem.find(u8, screen.recorded(), UNSUPPORTED_NOTE) != null);
+}
+
+test "settings_pool: slot descriptions show kind, active status, and window reopen time" {
+    var buf: [256]u8 = undefined;
+    const now_ms: i64 = 1_700_000_000_000;
+
+    var active_slot: SlotRow = .{ .kind = .oauth_token, .active_leases = 1 };
+    active_slot.provider_len = copy_bounded(&active_slot.provider_bytes, "claude-subscription");
+    try testing.expect(is_claude_subscription_slot(&active_slot));
+    try testing.expectEqualStrings(
+        "claude-subscription · OAuth account · Active",
+        format_slot_description(&active_slot, now_ms, &buf),
+    );
+
+    var limited_slot: SlotRow = .{
+        .kind = .oauth_token,
+        .cooldown_until_ms = now_ms + (3 * 60 + 25) * 60_000,
+    };
+    limited_slot.provider_len = copy_bounded(&limited_slot.provider_bytes, "anthropic");
+    try testing.expect(is_claude_subscription_slot(&limited_slot));
+    try testing.expectEqualStrings(
+        "anthropic · OAuth account · Window reopens in 3h 25m",
+        format_slot_description(&limited_slot, now_ms, &buf),
+    );
 }
