@@ -1,0 +1,396 @@
+//! The diff lint: the faults of the zig-lang "Before handoff" list that a token scan finds, on
+//! the Zig lines that a lane added.
+//!
+//!   diff_lint BASE        the lines that `git diff BASE...HEAD` adds to *.zig files
+//!   diff_lint --all DIR   every line of the *.zig files under DIR: the counts only
+//!
+//! A rule has a level. A `fail` hit is a fault in every case. A `review` hit is a candidate: the
+//! lane fixes it or names it with the reason in its report. Comments and string contents give
+//! no hit, because the scan reads tokens.
+//! Exit 0 with no `fail` hit (always in --all mode), 1 with one, 2 on a usage error.
+const std = @import("std");
+const Tag = std.zig.Token.Tag;
+
+const Level = enum { fail, review };
+
+const Rule = enum {
+    /// H1: a line over 100 bytes.
+    line_long,
+    /// H2, S5: `catch {}`.
+    catch_empty,
+    /// H2: `anyerror`.
+    any_error,
+    /// H2, C12: `anytype`.
+    any_type,
+    /// H2, S4: a `pub fn` with an inferred error set.
+    error_set_inferred,
+    /// H4, D6: an `eql` call with a string literal, outside `_test.zig` files.
+    text_compare,
+    /// T3: `orelse unreachable` in a `_test.zig` file.
+    orelse_unreachable,
+
+    fn level(rule: Rule) Level {
+        return switch (rule) {
+            .line_long, .catch_empty => .fail,
+            .any_error,
+            .any_type,
+            .error_set_inferred,
+            .text_compare,
+            .orelse_unreachable,
+            => .review,
+        };
+    }
+};
+
+const Hits = std.EnumSet(Rule);
+const Counts = std.enums.EnumArray(Rule, u32);
+
+const LINE_BYTES_MAX = 100;
+/// The bytes of one line that the token scan reads; a longer line is cut there.
+const SCAN_BYTES_MAX = 4096;
+const DIFF_BYTES_MAX = 64 * 1024 * 1024;
+const SOURCE_BYTES_MAX = 16 * 1024 * 1024;
+const ENTRY_COUNT_MAX = 200_000;
+const GIT_SECONDS_MAX = 120;
+/// The bytes of a hit's source line that the report shows.
+const SHOWN_BYTES_MAX = 80;
+
+fn scan_line(line: []const u8) Hits {
+    var hits: Hits = .empty;
+    if (line.len > LINE_BYTES_MAX) hits.insert(.line_long);
+    var buffer: [SCAN_BYTES_MAX + 1]u8 = undefined;
+    const len = @min(line.len, SCAN_BYTES_MAX);
+    @memcpy(buffer[0..len], line[0..len]);
+    buffer[len] = 0;
+    var tokenizer: std.zig.Tokenizer = .init(buffer[0..len :0]);
+    var before: [2]Tag = .{ .invalid, .invalid };
+    var before_is_eql = false;
+    var public = false;
+    var public_function = false;
+    var depth: u32 = 0;
+    var compare_depth: ?u32 = null;
+    for (0..SCAN_BYTES_MAX + 1) |_| {
+        const token = tokenizer.next();
+        const text = buffer[token.loc.start..token.loc.end];
+        switch (token.tag) {
+            .eof => break,
+            .keyword_anytype => hits.insert(.any_type),
+            // `anyerror` is a primitive type name, not a keyword.
+            .identifier => if (std.mem.eql(u8, text, "anyerror")) hits.insert(.any_error),
+            .keyword_pub => public = true,
+            .keyword_fn => public_function = public,
+            .bang => if (public_function and before[1] == .r_paren) {
+                hits.insert(.error_set_inferred);
+            },
+            .r_brace => if (before[0] == .keyword_catch and before[1] == .l_brace) {
+                hits.insert(.catch_empty);
+            },
+            .keyword_unreachable => if (before[1] == .keyword_orelse) {
+                hits.insert(.orelse_unreachable);
+            },
+            .l_paren => {
+                if (before_is_eql and compare_depth == null) compare_depth = depth;
+                depth += 1;
+            },
+            .r_paren => {
+                depth -|= 1;
+                if (compare_depth == depth) compare_depth = null;
+            },
+            .string_literal => if (compare_depth != null) hits.insert(.text_compare),
+            else => {},
+        }
+        before_is_eql = token.tag == .identifier and std.mem.eql(u8, text, "eql");
+        before = .{ before[1], token.tag };
+    }
+    return hits;
+}
+
+const Report = struct {
+    counts: Counts = .initFill(0),
+    lines: u32 = 0,
+
+    fn add(
+        report: *Report,
+        out: ?*std.Io.Writer,
+        path: []const u8,
+        number: u32,
+        line: []const u8,
+    ) std.Io.Writer.Error!void {
+        report.lines += 1;
+        var found = scan_line(line);
+        // A test compares fixture text, and T3 is a rule for test code only.
+        const in_test = std.mem.endsWith(u8, path, "_test.zig");
+        found.remove(if (in_test) .text_compare else .orelse_unreachable);
+        var hits = found.iterator();
+        while (hits.next()) |rule| {
+            report.counts.getPtr(rule).* += 1;
+            const shown = std.mem.trim(u8, line[0..@min(line.len, SHOWN_BYTES_MAX)], " \t");
+            if (out) |w| try w.print("{s}:{d}: {t} ({t}): {s}\n", .{
+                path, number, rule, rule.level(), shown,
+            });
+        }
+    }
+
+    /// Writes the counts; true when a `fail` rule has a hit.
+    fn summary(report: *const Report, out: *std.Io.Writer) std.Io.Writer.Error!bool {
+        var totals = std.enums.EnumArray(Level, u32).initFill(0);
+        for (std.enums.values(Rule)) |rule| {
+            const count = report.counts.get(rule);
+            totals.getPtr(rule.level()).* += count;
+            if (count != 0) try out.print("{t} ({t}): {d}\n", .{ rule, rule.level(), count });
+        }
+        try out.print("diff_lint: {d} lines, {d} fail, {d} review\n", .{
+            report.lines, totals.get(.fail), totals.get(.review),
+        });
+        return totals.get(.fail) != 0;
+    }
+};
+
+fn is_zig(path: []const u8) bool {
+    return std.mem.endsWith(u8, path, ".zig") and !std.mem.startsWith(u8, path, "zig-pkg/");
+}
+
+/// The first new line number of a hunk header `@@ -a,b +c,d @@`.
+fn hunk_start(line: []const u8) error{BadDiff}!u32 {
+    const at = std.mem.find(u8, line, " +") orelse return error.BadDiff;
+    const rest = line[at + 2 ..];
+    const end = std.mem.findAny(u8, rest, ", ") orelse return error.BadDiff;
+    return std.fmt.parseUnsigned(u32, rest[0..end], 10) catch return error.BadDiff;
+}
+
+/// Reads a `git diff -U0` text: each added line of a Zig file goes to the report.
+fn scan_diff(
+    report: *Report,
+    out: *std.Io.Writer,
+    diff: []const u8,
+) (error{BadDiff} || std.Io.Writer.Error)!void {
+    var path: ?[]const u8 = null;
+    var number: u32 = 0;
+    var old_header = false;
+    var lines = std.mem.splitScalar(u8, diff, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        const header = old_header and std.mem.startsWith(u8, line, "+++ ");
+        old_header = std.mem.startsWith(u8, line, "--- ");
+        if (header) {
+            const prefix = "+++ b/";
+            path = if (std.mem.startsWith(u8, line, prefix)) line[prefix.len..] else null;
+            number = 0;
+        } else if (std.mem.startsWith(u8, line, "@@ ")) {
+            number = try hunk_start(line);
+        } else if (line.len != 0 and line[0] == '+') {
+            if (number == 0) return error.BadDiff;
+            if (path) |name| {
+                if (is_zig(name)) try report.add(out, name, number, line[1..]);
+            }
+            number += 1;
+        }
+    }
+}
+
+fn git_diff(init: std.process.Init, base: []const u8) ![]u8 {
+    const range = try init.arena.allocator().print("{s}...HEAD", .{base});
+    const result = try std.process.run(init.gpa, init.io, .{
+        .argv = &.{
+            "git",             "diff",            "--no-renames", "--no-color", "--no-ext-diff",
+            "--src-prefix=a/", "--dst-prefix=b/", "-U0",          range,        "--",
+            "*.zig",
+        },
+        .stdout_limit = .limited(DIFF_BYTES_MAX),
+        .stderr_limit = .limited(64 * 1024),
+        .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(GIT_SECONDS_MAX) } },
+    });
+    defer init.gpa.free(result.stderr);
+    errdefer init.gpa.free(result.stdout);
+    const ok = switch (result.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) {
+        std.log.err("git diff {s}: {s}", .{ range, std.mem.trimEnd(u8, result.stderr, "\r\n") });
+        return error.GitFailed;
+    }
+    return result.stdout;
+}
+
+fn scan_tree(report: *Report, init: std.process.Init, root: []const u8) !void {
+    var dir = try std.Io.Dir.cwd().openDir(init.io, root, .{ .iterate = true });
+    defer dir.close(init.io);
+    var walk = try dir.walk(init.gpa);
+    defer walk.deinit();
+    for (0..ENTRY_COUNT_MAX) |_| {
+        const entry = try walk.next(init.io) orelse break;
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
+        const source = try entry.dir.readFileAlloc(
+            init.io,
+            entry.basename,
+            init.gpa,
+            .limited(SOURCE_BYTES_MAX),
+        );
+        defer init.gpa.free(source);
+        var number: u32 = 1;
+        var lines = std.mem.splitScalar(u8, source, '\n');
+        while (lines.next()) |line| : (number += 1) {
+            try report.add(null, entry.path, number, std.mem.trimEnd(u8, line, "\r"));
+        }
+    } else return error.TooManyEntries;
+}
+
+pub fn main(init: std.process.Init) u8 {
+    return run(init) catch |err| {
+        std.log.err("diff_lint: {t}", .{err});
+        return 2;
+    };
+}
+
+fn run(init: std.process.Init) !u8 {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var buffer: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(init.io, &buffer);
+    const out = &stdout.interface;
+    var report: Report = .{};
+    var whole_tree = false;
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--all")) {
+        whole_tree = true;
+        try scan_tree(&report, init, args[2]);
+    } else if (args.len == 2 and args[1].len != 0 and args[1][0] != '-') {
+        const diff = try git_diff(init, args[1]);
+        defer init.gpa.free(diff);
+        try scan_diff(&report, out, diff);
+    } else {
+        std.log.err("usage: diff_lint BASE | diff_lint --all DIR", .{});
+        return 2;
+    }
+    const failed = try report.summary(out);
+    try out.flush();
+    return @intFromBool(failed and !whole_tree);
+}
+
+fn expect_hits(line: []const u8, expected: []const Rule) !void {
+    try std.testing.expectEqual(Hits.initMany(expected), scan_line(line));
+}
+
+test "diff lint: a line over 100 bytes is a hit and a line of 100 bytes is not" {
+    const at_limit = "const a = \"" ++ @as([87]u8, @splat('x')) ++ "\";";
+    try std.testing.expectEqual(100, at_limit.len);
+    try expect_hits(at_limit, &.{});
+    try expect_hits(at_limit ++ " ", &.{.line_long});
+}
+
+test "diff lint: an empty catch block is a hit and a catch with a body is not" {
+    try expect_hits("    file.close(io) catch {};", &.{.catch_empty});
+    try expect_hits("    file.close(io) catch |err| return err;", &.{});
+    try expect_hits("    run() catch { failed = true; };", &.{});
+}
+
+test "diff lint: anytype and anyerror are hits" {
+    try expect_hits("fn show(value: anytype) void {", &.{.any_type});
+    try expect_hits("    call: *const fn () anyerror!void,", &.{.any_error});
+}
+
+test "diff lint: an inferred error set is a hit on a public function only" {
+    try expect_hits("pub fn open(io: std.Io) !File {", &.{.error_set_inferred});
+    try expect_hits("pub fn open(io: std.Io) OpenError!File {", &.{});
+    try expect_hits("fn open(io: std.Io) !File {", &.{});
+    try expect_hits("pub fn ready(self: *const T) bool {", &.{});
+}
+
+test "diff lint: eql with a string literal is a hit and eql of two values is not" {
+    try expect_hits("    if (std.mem.eql(u8, kind, \"worker\")) return;", &.{.text_compare});
+    try expect_hits("    if (std.mem.eql(u8, left, right)) return;", &.{});
+    try expect_hits("    if (std.mem.eql(u8, a, b)) log(\"same\");", &.{});
+}
+
+test "diff lint: orelse unreachable is a hit and orelse with an error is not" {
+    try expect_hits("    const row = map.get(key) orelse unreachable;", &.{.orelse_unreachable});
+    try expect_hits("    const row = map.get(key) orelse return error.NoRow;", &.{});
+}
+
+test "diff lint: a comment and a string give no token hit" {
+    try expect_hits("    // anytype, anyerror and catch {} are named here", &.{});
+    try expect_hits("    const text = \"catch {} anytype orelse unreachable\";", &.{});
+    try expect_hits("    \\\\pub fn open() !void { x catch {}; }", &.{});
+}
+
+const DIFF_SAMPLE =
+    \\diff --git a/tools/a.zig b/tools/a.zig
+    \\--- a/tools/a.zig
+    \\+++ b/tools/a.zig
+    \\@@ -11,0 +12,2 @@ fn run() void {
+    \\+    const ok = true;
+    \\+    close() catch {};
+    \\@@ -30 +32 @@
+    \\-    old();
+    \\+    if (std.mem.eql(u8, kind, "worker")) return;
+    \\diff --git a/docs/a.md b/docs/a.md
+    \\--- a/docs/a.md
+    \\+++ b/docs/a.md
+    \\@@ -1,0 +2 @@
+    \\+close() catch {};
+    \\diff --git a/zig-pkg/x/y.zig b/zig-pkg/x/y.zig
+    \\--- a/zig-pkg/x/y.zig
+    \\+++ b/zig-pkg/x/y.zig
+    \\@@ -1,0 +2 @@
+    \\+close() catch {};
+    \\
+;
+
+test "diff lint: a diff reports added Zig lines with their new line numbers" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var report: Report = .{};
+    try scan_diff(&report, &out.writer, DIFF_SAMPLE);
+    try std.testing.expectEqualStrings(
+        \\tools/a.zig:13: catch_empty (fail): close() catch {};
+        \\tools/a.zig:32: text_compare (review): if (std.mem.eql(u8, kind, "worker")) return;
+        \\
+    , out.written());
+    try std.testing.expectEqual(3, report.lines);
+    try std.testing.expectEqual(1, report.counts.get(.catch_empty));
+    try std.testing.expectEqual(1, report.counts.get(.text_compare));
+    try std.testing.expect(try report.summary(&out.writer));
+}
+
+test "diff lint: a test file keeps its text compares and source code keeps its unreachable" {
+    const lines = [_][]const u8{
+        "    if (std.mem.eql(u8, name, \"bash\")) return;",
+        "    const row = map.get(key) orelse unreachable;",
+    };
+    var in_test: Report = .{};
+    var in_source: Report = .{};
+    for (lines) |line| {
+        try in_test.add(null, "ui/app/a_test.zig", 1, line);
+        try in_source.add(null, "ui/app/a.zig", 1, line);
+    }
+    try std.testing.expectEqual(0, in_test.counts.get(.text_compare));
+    try std.testing.expectEqual(1, in_test.counts.get(.orelse_unreachable));
+    try std.testing.expectEqual(1, in_source.counts.get(.text_compare));
+    try std.testing.expectEqual(0, in_source.counts.get(.orelse_unreachable));
+}
+
+test "diff lint: a diff with review hits only does not fail" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var report: Report = .{};
+    try scan_diff(&report, &out.writer,
+        \\--- a/tools/a.zig
+        \\+++ b/tools/a.zig
+        \\@@ -1,0 +2 @@
+        \\+fn show(value: anytype) void {}
+        \\
+    );
+    try std.testing.expect(!try report.summary(&out.writer));
+}
+
+test "diff lint: an added line with no hunk header is a bad diff" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var report: Report = .{};
+    try std.testing.expectError(error.BadDiff, scan_diff(&report, &out.writer,
+        \\--- a/tools/a.zig
+        \\+++ b/tools/a.zig
+        \\+const a = 1;
+        \\
+    ));
+    try std.testing.expectError(error.BadDiff, hunk_start("@@ -1 @@"));
+}

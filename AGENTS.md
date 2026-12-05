@@ -3,7 +3,7 @@
 ## Layout
 
 - `server/`: `ymir-server`, the server (host and runners). The one external contract is the wire.
-- `ui/gui/` and `ui/tui/`: clients (not started yet). They talk to the server only through the wire.
+- `ui/gui/` and `ui/tui/`: clients. They talk to the server only through the wire.
 - `tools/`: project programs in Zig that `build.zig` builds and runs. The `tools/*.lua` files there are old scripts
   that move to Zig; do not add new ones.
 
@@ -14,8 +14,6 @@
 - Load `engineering-checks` for lane coordination, integration, extraction, tests and gates.
 - Use `openai-chatgpt/gpt-6.2-astra` at high effort for critical reviews, including supervision.
 - Use the main checkout's `docs/lessons/decisions/` and `lessons{}` for recorded user choices.
-- Save failed gate output under `.ymir/local/runs/` before scratch cleanup.
-- Ask the catalog owner to link a new skill and restart the server if load by name fails.
 - For app drawing, read `a0301b53d` by object ID in the Odin checkout `/Users/vallahor/projects/odin/ymir`.
 - Kit states: `longbridge/gpui-kit@59d2accb`; `.ymir/local/runs/yw_88e22042139d1b59/kit-spec.md`.
 - Names: `snake_case` for functions and variables, `PascalCase` for types, `SCREAMING_SNAKE_CASE` for constants;
@@ -46,12 +44,15 @@
 
 ## Handoff and review
 
-- A lane delivers one topic in 25 to 60 turns, from the merged main. Before `done{}`: `zig build check`, the
-  `-Dfilter` tests of the areas it touched, `zig fmt` on its changed files, and the "Before handoff" list of
-  the `zig-lang` skill on `git diff <base>...HEAD`. Report each item of the list. A lane does not run the whole
-  suite or other gate steps. The integrator merges a lane into main after the fast checks in the warm
-  integration clone (`zig build check -Dgui`, `zig fmt --check`, the `-Dfilter` tests of the merged areas);
-  the gate does not hold the merge (user decision 2026-12-03, `main-merges-on-fast-checks-gate-runs-after.md`).
+- A lane delivers one topic in 25 to 60 turns, from the merged main. Before `done{}`, with `<base>` the merged
+  main: `zig build check`; `zig build verify_table -Dbase=<base>` and the tests it names (the filters of the
+  changed areas and each contract test); `zig build diff_lint -Dbase=<base>` (it fails on a long line and on
+  `catch {}`; fix each review hit or name it with the reason); `zig fmt` on its changed files; and items 3 and
+  5 to 9 of the "Before handoff" list of the `zig-lang` skill on `git diff <base>...HEAD`. Report each item. A
+  lane does not run the whole suite or other gate steps. The integrator merges a lane into main after the fast
+  checks in the warm integration clone (`zig build check -Dgui`, `zig fmt --check`, the `-Dfilter` tests of the
+  merged areas); the gate does not hold the merge (user decision 2026-12-03,
+  `main-merges-on-fast-checks-gate-runs-after.md`).
 - The port from the Odin reference is done (user decision 2026-12-03, `port-parity-checks-end.md`). The Zig
   tests are the baseline: no parity runs, no reference ledger, no probes against the reference binary, and no
   `reference:` marker is needed on a new test. The tests that came from the reference stay as regression tests.
@@ -73,22 +74,20 @@
 
 ## Build and test
 
-- Run the `zig build` steps from the repo root: `build.zig` is there, not in `server/`.
 - While you work: `zig build check` (type check, no binary: the fastest), or `zig build` when you need the binary.
   Debug is the default mode because it compiles fastest.
-- When a change is done: its tests once, `zig build test -Dfilter=NAME`.
+- When a change is done: its tests once, `zig build test -Dfilter=NAME`. `zig build verify_table -Dbase=<base>`
+  prints the names.
 - Benchmarks and profiling only: `zig build -Doptimize=ReleaseFast`. A speed claim needs a ReleaseFast measurement.
 - `zig build gate -- REV` runs the gate steps below in a clone and writes `.ymir/local/runs/gate-SHA/`;
   `zig build preview` makes a ReleaseFast GUI build of HEAD ([docs/gate.md](docs/gate.md)).
 - The gate runs after the merge, on the main tip, in the background. A tip that passes gets the tag
   `green/<sha>`; preview builds and restarts use the last green tip only. A gate failure gets a fix lane at
   once, and the other lanes go on.
-- Gate step: `zig fmt --check --exclude zig-pkg .` (third-party packages).
-- Gate tests: `zig build test -Dgui --summary all`; check GUI test counts and zero leaks.
-- Also run `zig build conformance` and `zig build doc_check`.
-- Run `zig build headless -Dgui -Doptimize=ReleaseSafe` for the gate and for a full local run.
-- The gate runs in the integration worktree with HOME and TMPDIR outside any git repository: a path inside this
-  checkout lets rg, fff and marker searches see its `.gitignore` and files.
+- The gate steps and their commands are the step table of `tools/gate/gate.zig` (fetch, fmt, test, conformance,
+  doc_check, headless). The gate gives a run its own HOME and TMPDIR outside any git repository: a path inside
+  this checkout lets rg, fff and marker searches see its `.gitignore` and files. Run the steps through
+  `zig build gate`, not by hand. In its test log, check the GUI test counts and zero leaks.
 - In the build slot, check for at least 13 GiB free and a local cache below 976562 KiB.
 - A bench, a probe and the gate run the configuration that the release ships: the fff library present
   (`YMIR_FFF_LIB`), `rg` on `PATH`, the default settings. Each search row names the backend that answered
@@ -98,22 +97,9 @@
 
 ## Worktrees and the Zig cache
 
-- Each worktree gets its own `.zig-cache/` and `zig-out/` (ignored by git, often hundreds of MB). The global cache
-  `~/.cache/zig` is shared by all worktrees.
-- ymir holds a worktree cleanup while ignored files remain. Before cleanup (after the branch is merged), delete them
-  in the background, because `rm` can take minutes: `rm -rf <worktree>/.zig-cache <worktree>/zig-out`, then run
-  the cleanup again. Copy any uncommitted work you want to keep first.
-- Clean build measurements use empty caches without touching the shared ones:
-  `ZIG_GLOBAL_CACHE_DIR=/tmp/zc-g zig build --cache-dir /tmp/zc-l -Doptimize=ReleaseFast`.
-- An empty `ZIG_GLOBAL_CACHE_DIR` or `ZIG_LOCAL_CACHE_DIR` puts the cache (`b/ h/ o/ z/ tmp/`) in the current
-  folder. Set them only to a path you checked is not empty; `zig env` prints ZON, not JSON.
-- Never run `zig fetch <url>` with the shared global cache (Zig 0.17.1). It stores `p/<hash>.tar.gz` with the
-  archive's top folder kept, so each later worktree with an empty `zig-pkg/` unpacks it to a different hash and
-  stops with "hash mismatch". To fill `zig-pkg/`, run `zig build --fetch` in the worktree. To compute a new
-  package hash, use a private cache: `ZIG_GLOBAL_CACHE_DIR=<empty folder> zig fetch <url>`. If the mismatch comes,
-  delete `~/.cache/zig/p/<hash>.tar.gz` (the declared hash) and fetch again.
-- `zig-pkg/` is fetched again in each worktree (Ghostty with its dependencies: about 260 MB). Delete it with
-  `.zig-cache/` and `zig-out/` before the cleanup.
-- The clean-fetch build, as a new user builds: an export of the branch, an empty `zig-pkg/` and an empty private
-  global cache, `zig build check`; then a second run with an empty `zig-pkg/` and the same cache.
-- Zig never prunes its caches; deleting them is safe (the next build recompiles).
+- Each worktree has its own `.zig-cache/`, `zig-out/` and `zig-pkg/` (ignored by git, hundreds of MB). ymir holds
+  a worktree cleanup while they remain: after the branch is merged, delete them in the background (`rm` can take
+  minutes), then run the cleanup again. Copy any uncommitted work you want to keep first.
+- Never run `zig fetch <url>` with the shared global cache; fill `zig-pkg/` with `zig build --fetch`.
+- Clean builds, private caches, the "hash mismatch" repair and the clean-fetch build: section 3 of
+  `.agents/skills/zig-lang/references/build-test.md`.

@@ -138,6 +138,18 @@ test "every allocation failure is handled" {
 - Each git worktree has its own `.zig-cache/` and `zig-out/` (often hundreds of MB). Delete them
   before you remove a finished worktree; on macOS run the `rm -rf` in the background, because
   it can take minutes.
+- An empty `ZIG_GLOBAL_CACHE_DIR` or `ZIG_LOCAL_CACHE_DIR` puts the cache (`b/ h/ o/ z/ tmp/`) in
+  the current folder. Set them only to a path you checked is not empty; `zig env` prints ZON,
+  not JSON.
+- `[ymir]` `zig fetch` with the shared cache stores `p/<hash>.tar.gz` with the archive's top
+  folder kept, so each later worktree with an empty `zig-pkg/` unpacks it to a different hash.
+  When "hash mismatch" comes, delete `~/.cache/zig/p/<hash>.tar.gz` (the declared hash) and
+  fetch again.
+- `[ymir]` `zig-pkg/` is fetched again in each worktree (Ghostty with its dependencies: about
+  260 MB). Delete it with `.zig-cache/` and `zig-out/` before the worktree cleanup.
+- `[ymir]` The clean-fetch build, as a new user builds: an export of the branch, an empty
+  `zig-pkg/` and an empty private global cache, `zig build check`; then a second run with an
+  empty `zig-pkg/` and the same cache.
 
 ## Sources
 
