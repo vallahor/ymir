@@ -1,5 +1,5 @@
 const std = @import("std");
-const Input = @import("input.zig");
+const TextField = @import("kit/text_field.zig");
 const context = @import("context.zig");
 const metrics = @import("metrics.zig");
 const Testing = @import("testing.zig").Testing;
@@ -8,7 +8,7 @@ const gpa = std.testing.allocator;
 const modes = [_]metrics.Metrics{ .cells(60, 30), .pixels(.{ .width = 480, .height = 440 }, 1) };
 const InputGroup = @import("input_group.zig");
 const renderer = @import("renderer.zig");
-const input = @import("text_input.zig");
+const input = TextField;
 
 const Screen = struct {
     query: input.TextBuffer,
@@ -19,7 +19,8 @@ const Screen = struct {
     submits: u32 = 0,
 
     pub fn run(screen: *Screen, ctx: *context.Context) context.Error!void {
-        const entry = Input.new(.none).tag("entry").placeholder("Find").read_only(screen.read_only);
+        const entry = TextField.new(.none).tag("entry").placeholder("Find")
+            .read_only(screen.read_only);
         const group = InputGroup.new(.none).value(&screen.query).tag("group").input(entry)
             .disabled(screen.disabled);
         const result = if (screen.search)
@@ -189,7 +190,7 @@ test "ymui input_group: search replaces the add-ons and keeps the given placehol
     _ = try renderer.run_frame(ctx, &view, &screen);
     try std.testing.expect(std.mem.find(u8, view.recorded(), "\"Search\"") != null);
     try std.testing.expect(std.mem.find(u8, view.recorded(), "\"$\"") == null);
-    screen.group = search.input(Input.new(.none).placeholder("Find"));
+    screen.group = search.input(TextField.new(.none).placeholder("Find"));
     _ = try renderer.run_frame(ctx, &view, &screen);
     try std.testing.expect(std.mem.find(u8, view.recorded(), "\"Find\"") != null);
 }
@@ -211,7 +212,7 @@ const Ordered = struct {
     pub fn run(screen: *Ordered, ctx: *context.Context) context.Error!void {
         screen.result = try InputGroup.new(.none).value(&screen.value)
             .disabled(screen.disabled)
-            .input(Input.new(.none).tag("value").read_only(screen.read_only))
+            .input(TextField.new(.none).tag("value").read_only(screen.read_only))
             .prefixes(&.{
                 .{ .button = .{ .face = .{ .text = "First" }, .tag = "first" } },
                 .{ .button = .{ .face = .{ .text = "Second" }, .tag = "second" } },

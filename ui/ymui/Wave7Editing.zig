@@ -5,10 +5,10 @@ const Button = @import("kit/button.zig");
 const component = @import("component.zig");
 const SectionHeader = @import("kit/section_header.zig");
 const context = @import("context.zig");
-const editor = @import("editor.zig");
+const Editor = @import("kit/editor.zig");
 const element = @import("element.zig");
 const tags_input = @import("tags_input.zig");
-const TextBuffer = @import("text_input.zig").TextBuffer;
+const TextBuffer = Editor.TextBuffer;
 
 const Context = context.Context;
 const Error = context.Error;
@@ -42,7 +42,7 @@ pub fn draw(page: *Wave7Editing, ctx: *Context) Error!void {
         page.draft_len = draft.len;
     }
     try SectionHeader.new("Code editor").show(ctx, @src());
-    var syntax: [2]editor.CodeSpan = undefined;
+    var syntax: [2]Editor.CodeSpan = undefined;
     const spans = sample_spans(source.text(), &syntax);
     const fold = sample_fold(source.text());
     if (try Button.draw(ctx, @src(), if (page.folded) "Show body" else "Fold body", .{
@@ -50,12 +50,12 @@ pub fn draw(page: *Wave7Editing, ctx: *Context) Error!void {
         .size = .medium,
         .disabled = fold == null,
     })) page.folded = !page.folded;
-    const folds: []const editor.Fold = if (page.folded and fold != null) &.{fold.?} else &.{};
-    const decorations: []const editor.Decoration = if (spans.len == 2) &.{.{
+    const folds: []const Editor.Fold = if (page.folded and fold != null) &.{fold.?} else &.{};
+    const decorations: []const Editor.Decoration = if (spans.len == 2) &.{.{
         .range = .{ .start = spans[1].start, .end = spans[1].end },
         .color = .warning,
     }} else &.{};
-    _ = editor.editor(ctx, @src(), &source, &query, .{
+    _ = Editor.draw_code(ctx, @src(), &source, &query, .{
         .input_tag = "editing-source",
         .search_tag = "editing-query",
         .next_tag = "editing-next",
@@ -86,13 +86,13 @@ fn gallery_width(ctx: *const Context) element.Sizing {
     return .{ .fixed = @max(1, @min(available, ctx.metrics.line * 30)) };
 }
 
-fn sample_fold(text: []const u8) ?editor.Fold {
+fn sample_fold(text: []const u8) ?Editor.Fold {
     const start = (std.mem.findScalar(u8, text, '\n') orelse return null) + 1;
     const close = std.mem.findPos(u8, text, start, "\n}") orelse return null;
     return .{ .start = @intCast(start), .end = @intCast(close + 1) };
 }
 
-fn sample_spans(text: []const u8, spans: *[2]editor.CodeSpan) []const editor.CodeSpan {
+fn sample_spans(text: []const u8, spans: *[2]Editor.CodeSpan) []const Editor.CodeSpan {
     if (!std.mem.startsWith(u8, text, "fn ")) return &.{};
     spans[0] = .{ .start = 0, .end = 2, .role = .keyword };
     const start = std.mem.find(u8, text, "\"Hello\"") orelse return spans[0..1];

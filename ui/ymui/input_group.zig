@@ -7,12 +7,11 @@ const InputGroup = @This();
 const std = @import("std");
 const IconButton = @import("kit/icon_button.zig");
 const button_kit = @import("kit/button.zig");
-const Input = @import("input.zig");
+const TextField = @import("kit/text_field.zig");
 const command = @import("command.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const ids = @import("id.zig");
-const text_input = @import("text_input.zig");
 
 const Context = context.Context;
 const Error = context.Error;
@@ -48,7 +47,7 @@ pub const Button = struct {
 
 key: ids.Key = .none,
 /// The text; `show` needs it. It lives for the frame that draws the group.
-target: ?*text_input.TextBuffer = null,
+target: ?*TextField.TextBuffer = null,
 look: Look = .{},
 searching: bool = false,
 clear_button: Clear = .{},
@@ -59,7 +58,7 @@ const Look = struct {
     tab_index: u16 = 0,
     width: element.Sizing = .grow,
     /// The input; its buffer is the group's `value`.
-    input: Input = .{},
+    input: TextField = .{},
     prefix: Addon = .none,
     suffix: Addon = .none,
     /// Extra add-ons follow the legacy slot on each side, in slice order.
@@ -74,7 +73,7 @@ const Clear = struct {
 };
 
 pub const Result = struct {
-    input: text_input.InputResult,
+    input: TextField.Result,
     prefix_fired: bool = false,
     suffix_fired: bool = false,
     /// Set bits refer to positions in `prefixes` and `suffixes`, not legacy slots.
@@ -87,7 +86,7 @@ pub fn new(key: ids.Key) InputGroup {
     return .{ .key = key };
 }
 
-pub fn value(group: InputGroup, buffer: *text_input.TextBuffer) InputGroup {
+pub fn value(group: InputGroup, buffer: *TextField.TextBuffer) InputGroup {
     var next = group;
     next.target = buffer;
     return next;
@@ -119,7 +118,7 @@ pub fn width(group: InputGroup, sizing: element.Sizing) InputGroup {
     return next;
 }
 
-pub fn input(group: InputGroup, field: Input) InputGroup {
+pub fn input(group: InputGroup, field: TextField) InputGroup {
     var next = group;
     next.look.input = field;
     return next;
@@ -197,7 +196,7 @@ fn draw(
     ctx: *Context,
     src: SourceLocation,
     key: ids.Key,
-    buffer: *text_input.TextBuffer,
+    buffer: *TextField.TextBuffer,
     options: Look,
     searching: bool,
 ) Error!Result {
@@ -259,7 +258,11 @@ fn draw(
 }
 
 /// The group's input over `buffer` with the look that the group resolved.
-fn with_look(field: Input, buffer: *text_input.TextBuffer, look: text_input.InputOptions) Input {
+fn with_look(
+    field: TextField,
+    buffer: *TextField.TextBuffer,
+    look: TextField.FieldOptions,
+) TextField {
     var resolved = field.value(buffer);
     resolved.look = look;
     return resolved;
@@ -282,12 +285,12 @@ fn take_escape(ctx: *Context, src: SourceLocation) bool {
 fn clear(
     ctx: *Context,
     src: SourceLocation,
-    field: Input,
+    field: TextField,
     result: *Result,
 ) Error!void {
     const buffer = field.target orelse unreachable; // `with_look` sets the target.
     if (result.input.focused) {
-        try result.input.apply(ctx, field, .clear);
+        try result.input.apply(ctx, buffer, field.look, .clear);
     } else {
         buffer.set("") catch unreachable; // An empty query fits any buffer.
         result.input.caret = 0;

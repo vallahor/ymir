@@ -271,8 +271,8 @@ pub const Find = struct {
             .gap(.sm).bg(.raised)
             .child(elements.text("Find").text_color(.muted).whitespace_nowrap()));
         defer row.end(ctx);
-        var buffer: ymui.text_input.TextBuffer = .{ .bytes = &find.query, .len = find.len };
-        const edited = try ymui.Input.new(.none).value(&buffer)
+        var buffer: ymui.TextField.TextBuffer = .{ .bytes = &find.query, .len = find.len };
+        const edited = try ymui.TextField.new(.none).value(&buffer)
             .tag("find_query")
             .placeholder("Find in conversation")
             .placeholder_focused(true)

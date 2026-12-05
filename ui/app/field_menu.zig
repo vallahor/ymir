@@ -1,7 +1,7 @@
 //! Edit commands for the prompt under the pointer. Keep the selection in the text input.
 const std = @import("std");
 const ymui = @import("ymui");
-const input = ymui.text_input;
+const TextField = ymui.TextField;
 const EditMenu = ymui.components.EditMenu;
 
 /// The menu's rows in drawn order; a row's index in a menu is its backing value, because the
@@ -116,11 +116,35 @@ pub const Menu = struct {
         menu: *Menu,
         ctx: *ymui.Context,
         src: std.lang.SourceLocation,
-        field: ymui.Input,
+        field: TextField,
         can_find_files: bool,
-    ) ymui.context.Error!input.InputResult {
+    ) ymui.context.Error!TextField.Result {
         const buffer = field.target orelse unreachable; // `value` sets the target.
-        var result = try field.show(ctx, src);
+        const result = try field.show(ctx, src);
+        return menu.finish(ctx, buffer, field.look, result, can_find_files);
+    }
+
+    pub fn draw_editor(
+        menu: *Menu,
+        ctx: *ymui.Context,
+        src: std.lang.SourceLocation,
+        editor: ymui.Editor,
+        can_find_files: bool,
+    ) ymui.context.Error!TextField.Result {
+        const buffer = editor.target orelse unreachable; // `value` sets the target.
+        const result = try editor.show(ctx, src);
+        return menu.finish(ctx, buffer, editor.look, result, can_find_files);
+    }
+
+    fn finish(
+        menu: *Menu,
+        ctx: *ymui.Context,
+        buffer: *TextField.TextBuffer,
+        look: TextField.FieldOptions,
+        initial: TextField.Result,
+        can_find_files: bool,
+    ) ymui.context.Error!TextField.Result {
+        var result = initial;
         menu.field = result.id;
         if (!result.focused) menu.edit.close();
         if (!menu.edit.open) return result;
@@ -138,14 +162,14 @@ pub const Menu = struct {
             switch (row) {
                 .cut, .copy => {
                     try ctx.copy(buffer.text()[start..end]);
-                    if (row == .cut) try result.apply(ctx, field, .{
+                    if (row == .cut) try result.apply(ctx, buffer, look, .{
                         .replace_selection = "",
                     });
                 },
-                .paste => try paste(ctx, field, &result),
-                .select_all => try result.apply(ctx, field, .select_all),
-                .clear => try result.apply(ctx, field, .clear),
-                .mention => try result.apply(ctx, field, .{
+                .paste => try paste(ctx, buffer, look, &result),
+                .select_all => try result.apply(ctx, buffer, look, .select_all),
+                .clear => try result.apply(ctx, buffer, look, .clear),
+                .mention => try result.apply(ctx, buffer, look, .{
                     .replace_selection = mention_prefix(buffer.text(), start),
                 }),
                 .attach, .dictate => unreachable, // Disabled until a service can do the work.
@@ -165,14 +189,15 @@ fn mention_prefix(text: []const u8, at: u32) []const u8 {
 
 fn paste(
     ctx: *ymui.Context,
-    field: ymui.Input,
-    result: *input.InputResult,
+    buffer: *TextField.TextBuffer,
+    look: TextField.FieldOptions,
+    result: *TextField.Result,
 ) ymui.context.Error!void {
     var scratch: [@import("composer.zig").TEXT_BYTES_MAX]u8 = undefined;
     const raw = ctx.clipboard.read(&scratch) orelse return;
     if (raw.len == 0) return;
-    const chip = if (field.look.paste_hook) |hook| hook.function(hook.context, raw) else null;
-    try result.apply(ctx, field, .{ .replace_selection = chip orelse raw });
+    const chip = if (look.paste_hook) |hook| hook.function(hook.context, raw) else null;
+    try result.apply(ctx, buffer, look, .{ .replace_selection = chip orelse raw });
 }
 
 test {

@@ -602,11 +602,11 @@ pub const State = struct {
             const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
             defer row.end(ctx);
 
-            var buf: ymui.text_input.TextBuffer = .{
+            var buf: ymui.TextField.TextBuffer = .{
                 .bytes = &self.new_bookmark_bytes,
                 .len = self.new_bookmark_len,
             };
-            const res = try ymui.Input.new(.none).value(&buf)
+            const res = try ymui.TextField.new(.none).value(&buf)
                 .tag("jj_new_bookmark")
                 .placeholder(Strings.new_bookmark_hint)
                 .enter(.submit)

@@ -1,5 +1,5 @@
 const std = @import("std");
-const Input = @import("input.zig");
+const TextField = @import("kit/text_field.zig");
 const context = @import("context.zig");
 const metrics = @import("metrics.zig");
 const Testing = @import("testing.zig").Testing;
@@ -8,7 +8,7 @@ const gpa = std.testing.allocator;
 const modes = [_]metrics.Metrics{ .cells(60, 30), .pixels(.{ .width = 480, .height = 440 }, 1) };
 const Form = @import("form.zig");
 const Field = @import("field.zig");
-const input = @import("text_input.zig");
+const input = TextField;
 const GalleryKit = @import("gallery_kit.zig");
 
 const Screen = struct {
@@ -40,7 +40,7 @@ fn draw_field(
 ) context.Error!void {
     const field = try form.field_begin(ctx, @src(), Field.new(.{ .text = tag }).label(label)
         .required(true).error_text(if (invalid) "Required" else ""));
-    const result = try Input.new(.none).value(buffer)
+    const result = try TextField.new(.none).value(buffer)
         .tag(tag)
         .invalid(field.invalid)
         .disabled(field.disabled)

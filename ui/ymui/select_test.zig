@@ -9,7 +9,7 @@ const context = @import("context.zig");
 const component = @import("component.zig");
 const element = @import("element.zig");
 const Select = @import("kit/select.zig");
-const text_input = @import("text_input.zig");
+const text_input = @import("kit/text_field.zig");
 const Id = @import("id.zig").Id;
 const Testing = @import("testing.zig").Testing;
 

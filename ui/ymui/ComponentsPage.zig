@@ -8,7 +8,6 @@ const elements = @import("elements.zig");
 const list_file = @import("kit/List.zig");
 const menu_file = @import("menu.zig");
 const metrics = @import("metrics.zig");
-const text_input = @import("text_input.zig");
 
 const Page = @This();
 const Context = context.Context;
@@ -19,7 +18,8 @@ const Button = components.Button;
 const Label = components.Label;
 const Icon = components.Icon;
 const IconButton = components.IconButton;
-const Input = components.Input;
+const TextField = components.TextField;
+const Editor = components.Editor;
 const List = components.List;
 const ScrollArea = components.ScrollArea;
 const ListItem = components.ListItem;
@@ -99,11 +99,13 @@ const MARKDOWN_SAMPLE =
 
 clicks: u32 = 0,
 input_storage: [64]u8 = undefined,
-input_buf: text_input.TextBuffer = undefined,
+input_buf: TextField.TextBuffer = undefined,
 invalid_storage: [32]u8 = undefined,
-invalid_buf: text_input.TextBuffer = undefined,
+invalid_buf: TextField.TextBuffer = undefined,
 disabled_storage: [32]u8 = undefined,
-disabled_buf: text_input.TextBuffer = undefined,
+disabled_buf: TextField.TextBuffer = undefined,
+editor_storage: [128]u8 = undefined,
+editor_buf: Editor.TextBuffer = undefined,
 initialized: bool = false,
 selected_item: u32 = 0,
 virtual_selection: list_file.Selection = .{ .cursor = 1 },
@@ -129,6 +131,8 @@ fn ensure_init(page: *Page) void {
     page.invalid_buf.set("bad value") catch unreachable;
     page.disabled_buf = .init(&page.disabled_storage);
     page.disabled_buf.set("read-only value") catch unreachable;
+    page.editor_buf = .init(&page.editor_storage);
+    page.editor_buf.set("Line one\nLine two") catch unreachable;
 }
 
 pub fn draw(page: *Page, ctx: *Context) Error!void {
@@ -474,23 +478,29 @@ fn section_icon_buttons(page: *Page, cx: *Cx) Element {
 
 fn section_inputs(page: *Page, cx: *Cx) Element {
     return div().flex_col().w_full().gap(.sm).p(.md).bg(.surface).rounded(.card).border_1()
-        .child(Label.h3("Input"))
+        .child(Label.h3("TextField & Editor"))
         .child(
-        div().flex_row().w_full().gap(.md)
-            .child(
-                Input.new(.none).value(&page.input_buf).placeholder("Enter text...")
-                    .clear_button(true).element().id("in_plain")
-                    .tag("comp_input")
-                    .on_change(cx.listener(Page.on_noop)),
-            )
-            .child(
-                Input.new(.none).value(&page.invalid_buf).placeholder("Invalid").invalid(true)
-                    .element().id("in_err"),
-            )
-            .child(
-            Input.new(.none).value(&page.disabled_buf).placeholder("Disabled").disabled(true)
-                .element().id("in_off"),
-        ),
+            div().flex_row().w_full().gap(.md)
+                .child(
+                    TextField.new(.none).value(&page.input_buf).placeholder("Enter text...")
+                        .clear_button(true).element().id("in_plain")
+                        .tag("comp_input")
+                        .on_change(cx.listener(Page.on_noop)),
+                )
+                .child(
+                    TextField.new(.none).value(&page.invalid_buf).placeholder("Invalid")
+                        .invalid(true).element().id("in_err"),
+                )
+                .child(
+                TextField.new(.none).value(&page.disabled_buf).placeholder("Disabled")
+                    .disabled(true).element().id("in_off"),
+            ),
+        )
+        .child(
+        Editor.new(.none).value(&page.editor_buf).placeholder("Multiline notes...")
+            .lines(3).element().id("ed_notes")
+            .tag("comp_editor")
+            .on_change(cx.listener(Page.on_noop)),
     );
 }
 

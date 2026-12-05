@@ -326,8 +326,8 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
         const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
             .gap(.sm).items_center());
         defer row.end(ctx);
-        var buffer: ymui.text_input.TextBuffer = .{ .bytes = &install.bytes, .len = install.len };
-        const input = try ymui.Input.new(.none).value(&buffer)
+        var buffer: ymui.TextField.TextBuffer = .{ .bytes = &install.bytes, .len = install.len };
+        const input = try ymui.TextField.new(.none).value(&buffer)
             .tag("skill_install_path")
             .label("Skill folder path or git link")
             .placeholder("https://github.com/owner/repo, or /path/to/folder")

@@ -4,6 +4,6 @@ rectangle 0,0 20x3 color=input radius=field tag=field
 text 1,1 3x1 role=ui color=text "hel"
 rectangle 4,1 2x1 color=text_selection radius=none
 text 4,1 2x1 role=ui color=text "lo"
-border 0,0 20x3 color=focus kind=focus radius=field width=1,1,1,1 tag=field
+border 0,0 20x3 color=border kind=hairline radius=field width=1,1,1,1 tag=field
 scissor_end 0,0 0x0
 caret 4,1 1x1 shape=bar
