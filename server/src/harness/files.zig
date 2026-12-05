@@ -612,7 +612,14 @@ pub fn load(
     full: []const u8,
     max: usize,
 ) LoadError![]u8 {
-    return load_stamped(arena, context, full, max, null);
+    // The shared reader allows `max + 1` bytes so that callers can see an oversized file;
+    // this entry gives `error.StreamTooLong` for any read past `max`.
+    const data = load_stamped(arena, context, full, max, null) catch |err| switch (err) {
+        error.FileTooBig => return error.StreamTooLong,
+        else => |rest| return rest,
+    };
+    if (data.len > max) return error.StreamTooLong;
+    return data;
 }
 
 const Stamp = @import("defs_cache.zig").Stamp;
@@ -814,9 +821,9 @@ fn confine_error(err: confine.OpenError) LoadError {
     };
 }
 
-const OPEN_EINTR_MAX: u8 = 8;
-
-/// Opens `full` without blocking on FIFOs or special devices and rejects non-regular files.
+/// Opens `full` and rejects folders, FIFOs and special devices. A native stat before the open
+/// keeps a FIFO from blocking the open; the open goes through `io`, so its admission applies.
+/// The native stats keep the file cost of a plain read at one `io` open.
 fn open_regular_file(io: Io, full: []const u8) LoadError!Io.File {
     assert(full.len > 0);
     if (builtin.os.tag == .windows) {
@@ -832,41 +839,32 @@ fn open_regular_file(io: Io, full: []const u8) LoadError!Io.File {
     }
     const c = std.c;
     const path_z = std.posix.toPosixPath(full) catch return error.NameTooLong;
-    const flags: c.O = .{ .CLOEXEC = true, .NONBLOCK = true };
-    var fd: c_int = -1;
-    for (0..OPEN_EINTR_MAX) |_| {
-        fd = c.open(&path_z, flags);
-        if (fd >= 0) break;
-        switch (c.errno(fd)) {
-            .INTR => continue,
-            .NOENT => return error.FileNotFound,
-            .ACCES, .PERM => return error.AccessDenied,
-            .ISDIR => return error.IsDir,
-            .NOTDIR => return error.NotDir,
-            .NAMETOOLONG => return error.NameTooLong,
-            .LOOP => return error.SymLinkLoop,
-            .NXIO, .OPNOTSUPP, .NODEV => return error.NotRegularFile,
-            .MFILE => return error.ProcessFdQuotaExceeded,
-            .NFILE => return error.SystemFdQuotaExceeded,
-            .NOMEM => return error.SystemResources,
-            else => return error.Unexpected,
-        }
-    }
-    if (fd < 0) return error.Unexpected;
-    const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    // A failed probe falls through: the open reports the error after its admission.
+    if (posix_path_mode(&path_z)) |mode| switch (mode & c.S.IFMT) {
+        c.S.IFREG, c.S.IFDIR => {},
+        else => return error.NotRegularFile,
+    };
+    const file = try Io.Dir.cwd().openFile(io, full, .{});
     errdefer file.close(io);
-    const mode = posix_fd_mode(fd) orelse return error.Unexpected;
+    const mode = posix_fd_mode(file.handle) orelse return error.Unexpected;
     switch (mode & c.S.IFMT) {
+        c.S.IFREG => return file,
         c.S.IFDIR => return error.IsDir,
-        c.S.IFREG => {
-            const status_flags = c.fcntl(fd, c.F.GETFL);
-            if (status_flags < 0) return error.Unexpected;
-            const nonblock: c_int = @bitCast(@as(u32, @bitCast(c.O{ .NONBLOCK = true })));
-            if (c.fcntl(fd, c.F.SETFL, status_flags & ~nonblock) < 0) return error.Unexpected;
-            return .{ .handle = fd, .flags = .{ .nonblocking = false } };
-        },
         else => return error.NotRegularFile,
     }
+}
+
+fn posix_path_mode(path: [*:0]const u8) ?u32 {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var status: linux.Statx = undefined;
+        const mask: linux.STATX = .{ .TYPE = true, .MODE = true };
+        if (std.c.statx(linux.AT.FDCWD, path, 0, mask, &status) != 0) return null;
+        return status.mode;
+    }
+    var status: std.c.Stat = undefined;
+    if (std.c.fstatat(std.c.AT.FDCWD, path, &status, 0) != 0) return null;
+    return @intCast(status.mode);
 }
 
 fn posix_fd_mode(fd: std.c.fd_t) ?u32 {
