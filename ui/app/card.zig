@@ -360,24 +360,35 @@ pub const Card = struct {
         }
         var answer: ?Answer = null;
         if (is_typed(kind)) {
-            var buffer: ymui.text_input.TextBuffer = .{
+            var buffer: ymui.TextField.TextBuffer = .{
                 .bytes = &card.input_bytes,
                 .len = card.input_len,
             };
-            const placeholder = if (kind == .input)
-                (if (view.default_text.len > 0) view.default_text else "Type an answer…")
+            const fill_color = if (ctx.metrics.unit == .pixel)
+                ctx.options.theme.title_fill
             else
-                "";
-            const typed = try ymui.Input.new(.none).value(&buffer)
-                .tag(dialogs.dialog_widget(kind, false).tag())
-                .fill(if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null)
-                .placeholder(placeholder)
-                .placeholder_focused(kind == .input)
-                .multiline(kind == .editor)
-                .enter(if (kind == .editor) .new_line else .submit)
-                .focus(true)
-                .lines(if (kind == .editor) EDITOR_LINES else 1)
-                .show(ctx, @src());
+                null;
+            const field_tag = dialogs.dialog_widget(kind, false).tag();
+            const typed = if (kind == .editor)
+                try ymui.Editor.new(.none).value(&buffer)
+                    .tag(field_tag)
+                    .fill(fill_color)
+                    .enter(.new_line)
+                    .focus(true)
+                    .lines(EDITOR_LINES)
+                    .show(ctx, @src())
+            else
+                try ymui.TextField.new(.none).value(&buffer)
+                    .tag(field_tag)
+                    .fill(fill_color)
+                    .placeholder(if (view.default_text.len > 0)
+                        view.default_text
+                    else
+                        "Type an answer…")
+                    .placeholder_focused(true)
+                    .enter(.submit)
+                    .focus(true)
+                    .show(ctx, @src());
             card.input_len = buffer.len;
             if (typed.submitted) answer = .text;
         } else {

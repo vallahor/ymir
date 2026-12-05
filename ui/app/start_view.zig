@@ -164,11 +164,11 @@ fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
         .gap(.sm));
     defer form.end(ctx);
     var row = try form.begin(ctx, div().at(@src()).w(.grow).gap(.sm).items_center());
-    var buffer: ymui.text_input.TextBuffer = .{
+    var buffer: ymui.TextField.TextBuffer = .{
         .bytes = &prompt.branch_bytes,
         .len = prompt.branch_len,
     };
-    const input = try ymui.Input.new(.none).value(&buffer)
+    const input = try ymui.TextField.new(.none).value(&buffer)
         .tag("worktree_branch")
         .label("Worktree branch name")
         .placeholder("Branch name (e.g. feat/my-change)")

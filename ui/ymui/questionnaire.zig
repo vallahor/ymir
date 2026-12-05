@@ -2,11 +2,11 @@
 
 const std = @import("std");
 const Button = @import("kit/button.zig");
-const Input = @import("input.zig");
+
 const context = @import("context.zig");
 const element = @import("element.zig");
 const RadioGroup = @import("radio.zig");
-const text_input = @import("text_input.zig");
+const TextField = @import("kit/text_field.zig");
 const Key = @import("id.zig").Key;
 const Context = context.Context;
 const Error = context.Error;
@@ -157,9 +157,9 @@ fn draw_answer(
         },
         .text => {
             std.debug.assert(answer.len <= ANSWER_BYTES_MAX);
-            var buffer: text_input.TextBuffer = .{ .bytes = &answer.bytes, .len = answer.len };
+            var buffer: TextField.TextBuffer = .{ .bytes = &answer.bytes, .len = answer.len };
             defer answer.len = buffer.len;
-            const result = try Input.new(key).value(&buffer)
+            const result = try TextField.new(key).value(&buffer)
                 .tag(options.answer_tag)
                 .label(question.prompt)
                 .enter(.submit)

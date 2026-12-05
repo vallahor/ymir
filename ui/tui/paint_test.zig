@@ -450,10 +450,10 @@ test "tui renderer: rule 2, a box with a label keeps its border off the text" {
 }
 
 const FocusedField = struct {
-    buffer: *ymui.text_input.TextBuffer,
+    buffer: *ymui.TextField.TextBuffer,
 
     pub fn run(screen: FocusedField, ctx: *ymui.Context) ymui.context.Error!void {
-        _ = try ymui.Input.new(.none).value(screen.buffer)
+        _ = try ymui.TextField.new(.none).value(screen.buffer)
             .focus(true)
             .show(ctx, @src());
     }
@@ -464,7 +464,7 @@ test "tui renderer: the selected range of a focused input has its own fill" {
     try run.init(12, 3);
     defer run.deinit();
     var bytes: [16]u8 = undefined;
-    var buffer: ymui.text_input.TextBuffer = .init(&bytes);
+    var buffer: ymui.TextField.TextBuffer = .init(&bytes);
     try buffer.set("hello");
     const screen: FocusedField = .{ .buffer = &buffer };
     try run.frame(screen);

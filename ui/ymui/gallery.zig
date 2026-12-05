@@ -5,7 +5,7 @@
 const std = @import("std");
 const IconButton = @import("kit/icon_button.zig");
 const Button = @import("kit/button.zig");
-const Input = @import("input.zig");
+
 const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
@@ -18,12 +18,13 @@ const toast_card = @import("kit/toast_card.zig");
 const measured_list = @import("measured_list.zig");
 const view = @import("view.zig");
 const scroll = @import("scroll.zig");
-const text_input = @import("text_input.zig");
+const TextField = @import("kit/text_field.zig");
+const Editor = @import("kit/editor.zig");
 const GalleryKit = @import("gallery_kit.zig");
 
 const Context = context.Context;
 const Error = context.Error;
-const TextBuffer = text_input.TextBuffer;
+const TextBuffer = TextField.TextBuffer;
 
 /// What the gallery's controls did, in order: the conformance check compares the lists.
 pub const Action = enum(u8) {
@@ -287,7 +288,7 @@ pub const Gallery = struct {
 
     fn inputs(gallery: *Gallery, ctx: *Context) Error!void {
         var name: TextBuffer = .{ .bytes = &gallery.name_bytes, .len = gallery.name_len };
-        const typed = try Input.new(.none).value(&name)
+        const typed = try TextField.new(.none).value(&name)
             .tag("name")
             .placeholder("Name")
             .show(ctx, @src());
@@ -299,10 +300,9 @@ pub const Gallery = struct {
         const inset = root_pad + element.box_padding(&ctx.metrics, .text_pad, .hairline);
         const reserved: f32 = @floatFromInt(2 * inset + ctx.metrics.border(.thin));
         const width = @max(1, ctx.metrics.size.width - reserved);
-        const written = try Input.new(.none).value(&notes)
+        const written = try Editor.new(.none).value(&notes)
             .wrap_width(if (gallery.wrap) width else null)
             .tag("notes")
-            .multiline(true)
             .lines(3)
             .placeholder("Notes")
             .show(ctx, @src());

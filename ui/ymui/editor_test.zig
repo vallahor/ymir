@@ -1,10 +1,10 @@
 const std = @import("std");
 const context = @import("context.zig");
-const editor = @import("editor.zig");
+const Editor = @import("kit/editor.zig");
 const command = @import("command.zig");
 const renderer = @import("renderer.zig");
 const Metrics = @import("metrics.zig").Metrics;
-const TextBuffer = @import("text_input.zig").TextBuffer;
+const TextBuffer = Editor.TextBuffer;
 const Testing = @import("testing.zig").Testing;
 
 const testing = std.testing;
@@ -13,15 +13,15 @@ const gpa = testing.allocator;
 const Screen = struct {
     source: TextBuffer,
     query: TextBuffer,
-    result: editor.Result = undefined,
+    result: Editor.CodeResult = undefined,
     disabled: bool = false,
     invalid_span: bool = false,
 
-    pub fn run(screen: *Screen, ctx: *context.Context) editor.Error!void {
-        var spans: [1]editor.CodeSpan = undefined;
+    pub fn run(screen: *Screen, ctx: *context.Context) Editor.CodeError!void {
+        var spans: [1]Editor.CodeSpan = undefined;
         const count: usize = if (std.mem.startsWith(u8, screen.source.text(), "let")) 1 else 0;
         spans[0] = .{ .start = 0, .end = if (screen.invalid_span) 500 else 3, .role = .keyword };
-        screen.result = try editor.editor(ctx, @src(), &screen.source, &screen.query, .{
+        screen.result = try Editor.draw_code(ctx, @src(), &screen.source, &screen.query, .{
             .input_tag = "source",
             .search_tag = "query",
             .next_tag = "next",
@@ -45,7 +45,7 @@ test "ymui wave7 editor: find, wrap, edit, and disable in cells and pixels" {
         try screen.source.set(sample);
         try screen.query.set("one");
         _ = try recording.settle(ctx, &screen);
-        try testing.expectEqual(editor.Match{ .start = 4, .end = 7 }, screen.result.match.?);
+        try testing.expectEqual(Editor.Match{ .start = 4, .end = 7 }, screen.result.match.?);
         try testing.expectEqual(7, screen.result.input.caret);
         const frame = try renderer.run_frame(ctx, &recording, &screen);
         try expect_code_layout(frame);
@@ -57,10 +57,10 @@ test "ymui wave7 editor: find, wrap, edit, and disable in cells and pixels" {
 
         try recording.click_tag(ctx, "next");
         _ = try recording.settle(ctx, &screen);
-        try testing.expectEqual(editor.Match{ .start = 19, .end = 22 }, screen.result.match.?);
+        try testing.expectEqual(Editor.Match{ .start = 19, .end = 22 }, screen.result.match.?);
         try recording.press_key(.enter, .none);
         _ = try recording.settle(ctx, &screen);
-        try testing.expectEqual(editor.Match{ .start = 4, .end = 7 }, screen.result.match.?);
+        try testing.expectEqual(Editor.Match{ .start = 4, .end = 7 }, screen.result.match.?);
         try testing.expectEqualStrings(sample, screen.source.text());
 
         // A press at the start of the source text maps to byte zero, past the number gutter.
@@ -134,13 +134,13 @@ const TAIL_START = "head\nsecret é\n".len;
 const FoldScreen = struct {
     source: TextBuffer,
     query: TextBuffer,
-    result: editor.Result = undefined,
-    fold: editor.Fold = .{ .start = HIDDEN_START, .end = TAIL_START },
-    decoration: editor.Decoration = .{ .range = .{ .start = TAIL_START, .end = TAIL_START + 4 } },
+    result: Editor.CodeResult = undefined,
+    fold: Editor.Fold = .{ .start = HIDDEN_START, .end = TAIL_START },
+    decoration: Editor.Decoration = .{ .range = .{ .start = TAIL_START, .end = TAIL_START + 4 } },
 
-    pub fn run(screen: *FoldScreen, ctx: *context.Context) editor.Error!void {
+    pub fn run(screen: *FoldScreen, ctx: *context.Context) Editor.CodeError!void {
         const original = std.mem.eql(u8, screen.source.text(), FOLDED_SAMPLE);
-        screen.result = try editor.editor(ctx, @src(), &screen.source, &screen.query, .{
+        screen.result = try Editor.draw_code(ctx, @src(), &screen.source, &screen.query, .{
             .input_tag = "source",
             .lines = 3,
             .folds = if (original) (&screen.fold)[0..1] else &.{},
@@ -199,7 +199,7 @@ test "ymui wave8 editor: Find reveals a match inside a collapsed range" {
     try screen.source.set(FOLDED_SAMPLE);
     try screen.query.set("é");
     _ = try recording.settle(ctx, &screen);
-    const expected: editor.Match = .{ .start = TAIL_START - 3, .end = TAIL_START - 1 };
+    const expected: Editor.Match = .{ .start = TAIL_START - 3, .end = TAIL_START - 1 };
     try testing.expectEqual(expected, screen.result.match.?);
     try testing.expectEqual(TAIL_START - 1, screen.result.input.caret);
     const frame = try renderer.run_frame(ctx, &recording, &screen);

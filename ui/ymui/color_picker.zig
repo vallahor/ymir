@@ -1,7 +1,7 @@
 //! A swatch trigger with an anchored palette, hex input and optional channel controls.
 
 const std = @import("std");
-const Input = @import("input.zig");
+const TextField = @import("kit/text_field.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const Segmented = @import("kit/segmented.zig");
@@ -10,7 +10,7 @@ const id_file = @import("id.zig");
 const command = @import("command.zig");
 const metrics = @import("metrics.zig");
 const popover = @import("kit/popover.zig");
-const text_input = @import("text_input.zig");
+
 const Context = context.Context;
 const Error = context.Error;
 const Id = id_file.Id;
@@ -276,10 +276,10 @@ fn hex_input(
     options: *const ColorPickerOptions,
     request: HexInput,
 ) Error!?Rgba {
-    var draft = text_input.TextBuffer.init(&state.draft);
+    var draft = TextField.TextBuffer.init(&state.draft);
     draft.len = state.len;
     if (request.reset) draft.caret_to = draft.len;
-    const input = try Input.new(.none).value(&draft)
+    const input = try TextField.new(.none).value(&draft)
         .tag(options.hex_tag)
         .role(.mono)
         .label("Hex color")

@@ -10,21 +10,20 @@
 const NumberInput = @This();
 
 const std = @import("std");
-const Input = @import("../input.zig");
+const TextField = @import("text_field.zig");
 const metrics = @import("../metrics.zig");
 const id_file = @import("../id.zig");
 const context = @import("../context.zig");
 const element = @import("../element.zig");
 const event_file = @import("../event.zig");
 const style_file = @import("../style.zig");
-const text_input_file = @import("../text_input.zig");
 
 const Context = context.Context;
 const Error = context.Error;
 const Id = id_file.Id;
 const Key = id_file.Key;
 const States = style_file.States;
-const TextBuffer = text_input_file.TextBuffer;
+const TextBuffer = TextField.TextBuffer;
 const SourceLocation = std.lang.SourceLocation;
 
 const assert = std.debug.assert;
@@ -361,7 +360,7 @@ pub fn show(input: NumberInput, ctx: *Context, src: SourceLocation) Error!bool {
         buffer.len = number.len;
         if (replaced) buffer.caret_to = buffer.len;
         var field_tag: [tag_bytes_max]u8 = undefined;
-        const result = try Input.new(.none).value(&buffer)
+        const result = try TextField.new(.none).value(&buffer)
             .tag(tag_with(&field_tag, options.tag, "field"))
             .label(options.accessible_label)
             .embedded(true)

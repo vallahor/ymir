@@ -14,7 +14,7 @@ const menu_file = @import("menu.zig");
 const metrics = @import("metrics.zig");
 const renderer = @import("renderer.zig");
 const Testing = @import("testing.zig").Testing;
-const text_input = @import("text_input.zig");
+const TextField = components.TextField;
 
 const Context = context.Context;
 const Error = context.Error;
@@ -24,7 +24,6 @@ const Button = components.Button;
 const Label = components.Label;
 const Icon = components.Icon;
 const IconButton = components.IconButton;
-const Input = components.Input;
 const List = components.List;
 const ListItem = components.ListItem;
 const Popover = components.Popover;
@@ -406,11 +405,11 @@ test "components: a medium IconButton records as IconButton.button, and a click 
     }
 }
 
-// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit Input element builder.
-test "components: Input wraps text_input with change, submit, invalid, and disabled" {
+// no reference test: git grep a0301b53d -- src/ui/ has no gpui-kit TextField element builder.
+test "components: TextField element handles change, submit, invalid, and disabled" {
     const View = struct {
         storage: [64]u8 = undefined,
-        buf: text_input.TextBuffer = undefined,
+        buf: TextField.TextBuffer = undefined,
         changes: u32 = 0,
         submits: u32 = 0,
         invalid: bool = false,
@@ -419,7 +418,7 @@ test "components: Input wraps text_input with change, submit, invalid, and disab
 
         pub fn render(v: *@This(), _: *Window, cx: *Cx) Element {
             return div().flex_col().w_full().p(.xs).child(
-                Input.new(.none).value(&v.buf).placeholder("Type name").invalid(v.invalid)
+                TextField.new(.none).value(&v.buf).placeholder("Type name").invalid(v.invalid)
                     .disabled(v.disabled).element().id("name")
                     .tag("field")
                     .on_change(cx.listener(@This().on_change))
@@ -725,7 +724,7 @@ test "components: Tabs switch panels, skip disabled tabs, and report close" {
 test "components: frames after the first allocate nothing" {
     const View = struct {
         storage: [32]u8 = undefined,
-        buf: text_input.TextBuffer = undefined,
+        buf: TextField.TextBuffer = undefined,
         tab: u32 = 0,
         open: bool = false,
         clicks: u32 = 0,
@@ -735,7 +734,7 @@ test "components: frames after the first allocate nothing" {
             return div().flex_col().gap(.xs).p(.xs)
                 .child(Button.new("b").tag("b").label("Go").on_click(cx.listener(@This().hit)))
                 .child(IconButton.new("ib", .refresh).tooltip("Refresh"))
-                .child(Input.new(.none).value(&v.buf).placeholder("x").element().id("in"))
+                .child(TextField.new(.none).value(&v.buf).placeholder("x").element().id("in"))
                 .child(Tabs.new(&v.tab, &.{ "A", "B" }).element().id("t"))
                 .child(Popover.new().element("p", &v.open, Button.new("pt").label("P")));
         }

@@ -1609,13 +1609,13 @@ pub const Palette = struct {
             .rounded(.group).child(icon));
         // reference: src/gui/app_header.odin:279-282: the field holds the focus while the
         // menu is open, and a click places the caret.
-        var text_buffer: ymui.text_input.TextBuffer = .{
+        var text_buffer: ymui.TextField.TextBuffer = .{
             .bytes = &palette.filter_bytes,
             .len = palette.filter_len,
             .caret_to = if (palette.model_caret_end) palette.filter_len else null,
         };
         palette.model_caret_end = false;
-        const input = try ymui.Input.new(.none).value(&text_buffer)
+        const input = try ymui.TextField.new(.none).value(&text_buffer)
             .tag("palette_filter")
             .label(MODEL_PLACEHOLDER)
             .placeholder(MODEL_PLACEHOLDER)
@@ -1905,12 +1905,12 @@ pub const Palette = struct {
             .h(.{ .fixed = header }).pl(.xl).pr(.md).items_center().gap(.md).border(.thin)
             .border_color(.border_variant).overlay_border()
             .border_sides(.{ .left = false, .right = false, .top = false }));
-        var text_buffer: ymui.text_input.TextBuffer = .{
+        var text_buffer: ymui.TextField.TextBuffer = .{
             .bytes = &palette.filter_bytes,
             .len = palette.filter_len,
             .caret_to = if (palette.command_focus) palette.filter_len else null,
         };
-        const input = try ymui.Input.new(.none).value(&text_buffer)
+        const input = try ymui.TextField.new(.none).value(&text_buffer)
             .tag("palette_filter")
             .label("Search sessions and actions")
             .placeholder(SEARCH_HINT)

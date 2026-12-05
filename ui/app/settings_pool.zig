@@ -14,7 +14,7 @@ const SectionHeader = ymui.components.SectionHeader;
 const SettingsRow = ymui.components.SettingsRow;
 
 const wire = ymir_client.wire;
-const TextBuffer = ymui.text_input.TextBuffer;
+const TextBuffer = ymui.TextField.TextBuffer;
 
 pub const Error = ymui.context.Error;
 
@@ -841,7 +841,7 @@ fn pool_field(
     defer SettingsRow.end(ctx);
 
     var buffer: TextBuffer = .{ .bytes = bytes, .len = len.* };
-    const typed = try ymui.Input.new(.{ .text = tag }).value(&buffer)
+    const typed = try ymui.TextField.new(.{ .text = tag }).value(&buffer)
         .tag(tag)
         .placeholder(hint)
         .presentation(if (mask) .password else .plain)

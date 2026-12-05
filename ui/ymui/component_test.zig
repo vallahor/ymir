@@ -4,7 +4,7 @@
 const std = @import("std");
 const IconButton = @import("kit/icon_button.zig");
 const Button = @import("kit/button.zig");
-const Input = @import("input.zig");
+const TextField = @import("kit/text_field.zig");
 const metrics = @import("metrics.zig");
 const context = @import("context.zig");
 const component = @import("component.zig");
@@ -14,7 +14,7 @@ const element = @import("element.zig");
 const renderer = @import("renderer.zig");
 const layer_file = @import("layer.zig");
 const animation = @import("animation.zig");
-const text_input = @import("text_input.zig");
+const text_input = TextField;
 const Id = @import("id.zig").Id;
 const Testing = @import("testing.zig").Testing;
 
@@ -273,7 +273,7 @@ const Semantics = struct {
             .tag("choice")
             .accessible_label("Mode")
             .show(ctx, @src());
-        _ = try Input.new(.none).value(screen.buffer)
+        _ = try TextField.new(.none).value(screen.buffer)
             .tag("field")
             .placeholder("Name")
             .show(ctx, @src());
@@ -677,7 +677,7 @@ const Field = struct {
 
     pub fn run(screen: Field, ctx: *Context) Error!void {
         _ = try component.column_begin(ctx, @src(), .{ .padding = .xs, .width = .grow });
-        _ = try Input.new(.none).value(screen.buffer)
+        _ = try TextField.new(.none).value(screen.buffer)
             .tag("field")
             .show(ctx, @src());
         component.column_end(ctx);

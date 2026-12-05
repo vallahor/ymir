@@ -292,6 +292,56 @@ pub fn word_right(text: []const u8, at: u32) u32 {
     return end;
 }
 
+/// The word (or space/punctuation run) under `at`, for double-click selection.
+pub fn word_range(text: []const u8, at: u32) Range {
+    const len: u32 = @intCast(text.len);
+    if (len == 0) return .{ .start = 0, .end = 0 };
+    var pos = @min(at, len);
+    if (pos == len or text[pos] == '\n') {
+        if (pos > 0 and text[pos - 1] != '\n') pos = previous_boundary(text, pos);
+    }
+    if (pos >= len or text[pos] == '\n') return .{ .start = pos, .end = pos };
+    const line_floor = line_start(text, pos);
+    const line_limit = line_end(text, pos);
+    const floor = code_point_start_after(text, @max(line_floor, pos -| WORD_WINDOW), pos);
+    var ceiling = @min(line_limit, pos + WORD_WINDOW);
+    while (ceiling > pos and ceiling < len and text[ceiling] & 0xc0 == 0x80) ceiling -= 1;
+    var base = pos;
+    while (base > floor and is_mark(code_point_at(text, base))) {
+        base = previous_boundary(text, base);
+    }
+    const cp = code_point_at(text, base);
+    if (is_space(cp)) {
+        var start = base;
+        while (start > floor) {
+            const before = previous_boundary(text, start);
+            if (!is_space(code_point_at(text, before))) break;
+            start = before;
+        }
+        var end = next_boundary(text, base);
+        while (end < ceiling and is_space(code_point_at(text, end))) {
+            end = next_boundary(text, end);
+        }
+        return .{ .start = start, .end = end };
+    }
+    if (is_word(cp)) {
+        const end = word_end(text, base, ceiling);
+        const start = word_start(text, end, floor);
+        return .{ .start = start, .end = end };
+    }
+    var start = base;
+    while (start > floor) {
+        const before = previous_boundary(text, start);
+        if (!is_other(code_point_at(text, before))) break;
+        start = before;
+    }
+    var end = next_boundary(text, base);
+    while (end < ceiling and is_other(code_point_at(text, end))) {
+        end = next_boundary(text, end);
+    }
+    return .{ .start = start, .end = end };
+}
+
 const CodeClass = enum(u8) { space, alphanumeric, other };
 
 fn code_class(code_point: u21) CodeClass {
@@ -593,6 +643,16 @@ test "ymui text edit: a word step goes over new lines; at the ends it stays" {
     try testing.expectEqual(0, word_left(text, 0));
     try testing.expectEqual(8, word_right(text, 8));
     try testing.expectEqual(0, word_left("   ", 3));
+}
+
+test "ymui text edit: word_range picks words, spaces and punctuation at a byte" {
+    const text = "red green_2  !!";
+    try testing.expectEqual(Range{ .start = 0, .end = 3 }, word_range(text, 1));
+    try testing.expectEqual(Range{ .start = 4, .end = 11 }, word_range(text, 6));
+    try testing.expectEqual(Range{ .start = 11, .end = 13 }, word_range(text, 11));
+    try testing.expectEqual(Range{ .start = 13, .end = 15 }, word_range(text, 14));
+    try testing.expectEqual(Range{ .start = 13, .end = 15 }, word_range(text, 15));
+    try testing.expectEqual(Range{ .start = 0, .end = 0 }, word_range("", 0));
 }
 
 test "ymui text edit: code words split at case, punctuation and spaces" {
