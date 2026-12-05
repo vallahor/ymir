@@ -678,6 +678,7 @@ fn look_result(
     if (id.len == 0) return .{ .text = "worker_look result: which worker (id)?", .failed = true };
     const found = coordination.run_state(arena, id) catch |err| return failed(arena, "worker", err);
     if (found.state == null) return refused(arena, "worker: no worker {s}", .{id});
+    if (try coordination.admit_peer_run(arena, found.id)) |denied| return denied;
     const data = db_module.result_get(coordination.db, arena, &found.run.?) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -2449,13 +2450,34 @@ fn wait_helper(
     var outcome: WaitOutcome = .{};
     var fingerprint: ?MailFingerprint = null;
     const scope = coordination.coordinator.wait_scope;
+    for (ids) |item| {
+        const id = switch (item) {
+            .string => |s| s,
+            else => return .{
+                .text = "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}",
+                .failed = true,
+            },
+        };
+        if (std.mem.startsWith(u8, id, Coordinator.NET_PREFIX)) continue;
+        const found_id = coordination.resolve_run_id(arena, id) catch |err|
+            return failed(arena, "wait", err);
+        if (found_id) |run_id| {
+            if (try coordination.admit_peer_run(arena, run_id)) |denied| return denied;
+        }
+    }
+    if (scope) |native| {
+        for (native.targets) |name| {
+            if (std.mem.startsWith(u8, name, Coordinator.NET_PREFIX)) continue;
+            const found_id = coordination.resolve_run_id(arena, name) catch |err|
+                return failed(arena, "wait", err);
+            if (found_id) |run_id| {
+                if (try coordination.admit_peer_run(arena, run_id)) |denied| return denied;
+            }
+        }
+    }
     const targets = if (scope) |native| native.targets else for_ids: {
         const names = try arena.alloc([]const u8, ids.len);
         for (ids, names) |id, *name| {
-            if (id != .string) return .{
-                .text = "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}",
-                .failed = true,
-            };
             name.* = id.string;
         }
         break :for_ids names;
@@ -3798,27 +3820,7 @@ fn worker(
         if (brief.failed) return brief;
         return with_text(arena, .{ .text = brief.text }, .{ .text = .{ .text = brief.text } });
     }
-    const place = coordination.coordinator.query_place();
-    const own = worker_query.tree_id(place, found.id) catch |err|
-        return failed(arena, "worker", err);
-    const access = worker_query.check_peer_read(
-        place,
-        arena,
-        found.id,
-        own,
-    ) catch |err| switch (err) {
-        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-        error.Canceled => return .{ .text = "worker: Canceled", .failed = true },
-        else => |e| return failed(arena, "worker", e),
-    };
-    if (access == .locked) return .{
-        .text = try arena.print(
-            "worker: {s} is locked by its {s} settings (cross_read); " ++
-                "another session cannot read it",
-            .{ found.id, access.locked.name() },
-        ),
-        .failed = true,
-    };
+    if (try coordination.admit_peer_run(arena, found.id)) |denied| return denied;
     const shown = coordination.worker_text(arena, &found, .status, 0, "", false) catch |err|
         return failed(arena, "worker", err);
     return with_text(arena, .{ .text = shown.text }, .{ .text = .{ .text = shown.text } });
@@ -6486,6 +6488,49 @@ const WaitOutcome = struct {
 const MailFingerprint = db_module.MailFingerprint;
 
 /// Resolve only names of the caller's own runs. A later nested call still has to pass its gate.
+fn admit_peer_run(
+    coordination: *Coordination,
+    arena: Allocator,
+    run_id: []const u8,
+) Allocator.Error!?catalog_module.Result {
+    const place = coordination.coordinator.query_place();
+    const own = worker_query.tree_id(place, run_id) catch |err|
+        return try failed(arena, "worker", err);
+    const access = worker_query.check_peer_read(
+        place,
+        arena,
+        run_id,
+        own,
+    ) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        error.Canceled => return .{ .text = "worker: Canceled", .failed = true },
+        else => |e| return try failed(arena, "worker", e),
+    };
+    if (access == .locked) return .{
+        .text = try arena.print(
+            "worker: {s} is locked by its {s} settings (cross_read); " ++
+                "another session cannot read it",
+            .{ run_id, access.locked.name() },
+        ),
+        .failed = true,
+    };
+    return null;
+}
+
+fn resolve_run_id(
+    coordination: *Coordination,
+    arena: Allocator,
+    name: []const u8,
+) db_module.Error!?[]const u8 {
+    var statement = try coordination.db.prepare("SELECT id FROM run WHERE id = ?1 OR " ++
+        "(name = ?1 AND parent = ?2) ORDER BY id = ?1 DESC, created DESC LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_text(1, name);
+    try statement.bind_text(2, coordination.coordinator.caller.id);
+    if (!try statement.step()) return null;
+    return try arena.dupe(u8, statement.column_text(0));
+}
+
 fn wait_targets(
     coordination: *Coordination,
     arena: Allocator,
@@ -13851,4 +13896,98 @@ test "runner coordination: worker limit refusal paths give exact Odin texts" {
         "worker: the session host's worker scheduler did not answer",
         no_sched.text,
     );
+}
+
+test "peer: S1 wait refuses a run of a locked session and allows an open session" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    for ([_][]const u8{
+        "repo/.ymir/local/sessions/s_one",
+        "repo/.ymir/local/sessions/s_two",
+        "repo/.ymir/local/sessions/s_three",
+        "global",
+    }) |rel| try tmp.dir.createDirPath(io, rel);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/local/sessions/s_two/settings.json",
+        .data = "{\"cross_read\":\"locked\"}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/settings.json",
+        .data = "{}",
+    });
+
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const project_db = try std.fs.path.joinZ(arena, &.{ root, ".ymir", "local", "project.db" });
+    const planner_db = try std.fs.path.joinZ(arena, &.{ root, ".ymir", "local", "planner.db" });
+    const global_file = try std.fs.path.join(arena, &.{ base, "global", "settings.json" });
+
+    var time: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, time.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_one", .session = "s_one", .cwd = root },
+        .root = root,
+        .global_settings = global_file,
+    });
+    defer coordination.deinit();
+
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_two",
+        .parent = "sup:s_two",
+        .state = .done,
+    }, "s_two", "secret-locked-answer");
+    try db_module.result_put(coordination.db, "yw_two", 10, "{\"secret\":\"locked-result\"}");
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_three",
+        .parent = "sup:s_three",
+        .state = .done,
+    }, "s_three", "open-session-answer");
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    const lock_text = "worker: yw_two is locked by its session settings (cross_read); " ++
+        "another session cannot read it";
+
+    const locked_wait = try coordination.wait_helper(
+        arena,
+        "{\"ids\":[\"yw_two\"],\"seconds\":0}",
+        &stop,
+    );
+    try testing.expect(locked_wait.failed);
+    try testing.expectEqualStrings(lock_text, locked_wait.text);
+    try testing.expect(std.mem.find(u8, locked_wait.text, "secret-locked-answer") == null);
+    try testing.expect(std.mem.find(u8, locked_wait.details_json, "locked-result") == null);
+
+    const locked_result = try coordination.coordinator.call(
+        arena,
+        .worker_look,
+        "{\"action\":\"result\",\"id\":\"yw_two\"}",
+    );
+    try testing.expect(locked_result.failed);
+    try testing.expectEqualStrings(lock_text, locked_result.text);
+    try testing.expect(std.mem.find(u8, locked_result.text, "locked-result") == null);
+
+    const open_wait = try coordination.wait_helper(
+        arena,
+        "{\"ids\":[\"yw_three\"],\"seconds\":0}",
+        &stop,
+    );
+    try testing.expect(!open_wait.failed);
+    try testing.expect(std.mem.find(u8, open_wait.text, "open-session-answer") != null);
+
+    try tmp.dir.deleteFile(io, "repo/.ymir/local/sessions/s_two/settings.json");
+    const unlocked_wait = try coordination.wait_helper(
+        arena,
+        "{\"ids\":[\"yw_two\"],\"seconds\":0}",
+        &stop,
+    );
+    try testing.expect(!unlocked_wait.failed);
+    try testing.expect(std.mem.find(u8, unlocked_wait.text, "secret-locked-answer") != null);
 }
