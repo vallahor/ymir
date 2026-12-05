@@ -1315,7 +1315,7 @@ fn add_session(app: *App, index: u32, show_project: bool, card: bool, jump_n: *u
         } },
         .card = card,
     });
-    if (entry.has_btw) {
+    if (entry.has_btw or app.btw.side_of(app.session_id(index)) != null) {
         app.side.add(.{
             .line = .{ .btw = .{ .owner = index, .oracle = false } },
             .card = card,
@@ -2546,6 +2546,7 @@ fn draw_session(
         app.side.pending = null;
         if (app.is_current(index) and app.active_worker_tab() != null) {
             app.activate_worker_tab(null);
+            if (app.btw_active()) app.ask(.btw_leave);
             ctx.refresh(@src());
         } else app.intent = .{ .open = index };
         app.focus = .composer;
@@ -3303,6 +3304,12 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
     const src = if (btw.oracle) @src() else @src();
     const id = try ctx.make_id(src, .{ .text = session_id });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    if (!btw.oracle and hit.clicked and app.is_current(owner)) {
+        if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+        if (!app.btw_active()) app.ask(.{ .btw = .side });
+        app.focus = .composer;
+        ctx.refresh(@src());
+    }
     const color = status_color(row_status(app, owner));
     const ink: ColorToken = if (hit.hovered) .strong else .muted;
     const indent = sizes.worker_left + if (card) sizes.card_indent else 0;

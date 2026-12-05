@@ -431,13 +431,20 @@ fn open_session(
     }
     try leave_worker(app, client, arena, null);
     // The roster is optional. A refused list does not prevent the root session from opening.
-    var workers = snapshot.workers;
+    // A `/btw` side tab shares its parent session's worker strip.
+    const worker_owner = app.btw.parent_of(id);
+    const same_owner = std.mem.eql(u8, worker_owner, id);
+    var workers = if (same_owner) snapshot.workers else &.{};
     if (details == .connected and workers.len == 0 and client.serves(.@"workers/list")) {
-        const list = client.call(arena, .@"workers/list", .{ .session = id }) catch |err|
+        const list = client.call(arena, .@"workers/list", .{ .session = worker_owner }) catch |err|
             return report(app, client, "workers/list", err);
         workers = list.workers;
     }
-    if (app.load_workers(workers)) app.composer.set_notice(.info, "Worker list is partial", .{});
+    if (same_owner or workers.len > 0) {
+        if (app.load_workers(workers)) {
+            app.composer.set_notice(.info, "Worker list is partial", .{});
+        }
+    }
     if (details == .background) {
         app.open_details = .of(id);
         if (client.serves(.@"model/list")) try client.begin_catalog(id);
@@ -771,7 +778,9 @@ fn perform_intent(
         .start_worktree => try start_worktree(app, client, arena, project),
         .submit => |mode| try submit(app, client, arena, project, mode),
         .compact => if (app.current()) |id| try compact(client, arena, id),
-        .btw => _ = try btw_open(app, client, arena),
+        .btw => |which| _ = try btw_open(app, client, arena, which),
+        .btw_leave => try btw_leave(app, client, arena),
+        .btw_close => try btw_close(app, client, arena, project),
         .compress => if (app.current()) |id| try silent_command(client, arena, id, "/compact"),
         .held_continue => if (app.current()) |id|
             try silent_command(client, arena, id, "/ymir-continue"),
@@ -1314,7 +1323,7 @@ fn submit(
         const kept = try arena.dupe(u8, typed);
         // Emptied before the side session shows: the switch keeps this draft.
         app.composer.sent();
-        if (!try btw_open(app, client, arena)) {
+        if (!try btw_open(app, client, arena, .side)) {
             app.composer.set_text(kept);
             return;
         }
@@ -1375,12 +1384,13 @@ fn submit(
         return queue_link.enqueue(app, session);
     }
     try queue_link.submit(app, client, arena, mode);
+    if (app.composer.text().len == 0) app.btw.mark_used(session);
 }
 
 /// Shows the side session of the open session, a new copy (`session/fork` side "btw") when it
-/// has none. False when it cannot; the notice says why (src/gui/app_btw.odin:44, btw_open).
-/// The host keeps no route to the last side session, so ⌘⇧T shows the one of this run.
-fn btw_open(app: *App, client: *Client, arena: Allocator) Error!bool {
+/// has none. When `which == .reopen` (⌘⇧T), reopens the last closed used side session if one
+/// exists. False when it cannot; the notice says why (src/gui/app_btw.odin:44, btw_open).
+fn btw_open(app: *App, client: *Client, arena: Allocator, which: Btw.Open) Error!bool {
     const current = app.current() orelse {
         app.composer.set_notice(.failure, "{s}", .{Btw.TEXT_FIRST});
         return false;
@@ -1388,8 +1398,25 @@ fn btw_open(app: *App, client: *Client, arena: Allocator) Error!bool {
     const parent = try arena.dupe(u8, app.btw.parent_of(current));
     if (app.btw.side_of(parent)) |known| {
         const side = try arena.dupe(u8, known);
+        if (app.active_worker_tab() != null) app.activate_worker_tab(null);
         if (!std.mem.eql(u8, side, current)) try open(app, client, arena, side);
         return true;
+    }
+    if (which == .reopen) {
+        if (app.btw.last_of(parent)) |last_known| {
+            const side = try arena.dupe(u8, last_known);
+            try app.btw.reopen(parent, side);
+            if (open(app, client, arena, side)) |_| {
+                if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+                return true;
+            } else |err| switch (err) {
+                error.Remote => {
+                    _ = app.btw.close(parent);
+                    app.btw.clear_last(parent);
+                },
+                else => return err,
+            }
+        }
     }
     const params: wire.ForkParams = .{ .session = parent, .side = "btw" };
     const forked = client.call(arena, .@"session/fork", params) catch |err| {
@@ -1398,7 +1425,55 @@ fn btw_open(app: *App, client: *Client, arena: Allocator) Error!bool {
     };
     try app.btw.set(parent, forked.session.id);
     try open(app, client, arena, forked.session.id);
+    if (app.active_worker_tab() != null) app.activate_worker_tab(null);
     return true;
+}
+
+/// Returns from an active `/btw` side tab to its parent session, keeping the `/btw` tab open
+/// (src/gui/app_btw.odin:80, btw_leave).
+fn btw_leave(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (app.active_worker_tab() != null) app.activate_worker_tab(null);
+    const current = app.current() orelse return;
+    if (!app.btw.is_side(current)) return;
+    const parent = try arena.dupe(u8, app.btw.parent_of(current));
+    try open(app, client, arena, parent);
+}
+
+/// Closes the `/btw` side tab of the current session (src/gui/app_btw.odin:85, btw_close):
+/// returns to its parent if active, removes an unused copy on the host, or closes the runner of
+/// a used copy so ⌘⇧T can reopen it with its history.
+fn btw_close(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+    const current = app.current() orelse return;
+    const parent = try arena.dupe(u8, app.btw.parent_of(current));
+    const closed = app.btw.close(parent) orelse return;
+    const side = try arena.dupe(u8, closed.side());
+    if (std.mem.eql(u8, current, side)) {
+        try open(app, client, arena, parent);
+    }
+    _ = app.close_open(side);
+    if (client.delivered_seq(side) != null) {
+        client.unsubscribe(arena, side) catch |err| switch (err) {
+            error.Remote => {},
+            else => return err,
+        };
+    }
+    if (!closed.used and client.serves(.@"x-ymir/session/trash")) {
+        const trash_params: wire.XSessionTrashParams = switch (project) {
+            .id => |id| .{ .session = side, .project = id, .force = true },
+            .root => |root| .{ .session = side, .root = root, .force = true },
+        };
+        if (client.call(arena, .@"x-ymir/session/trash", trash_params)) |_| {
+            return;
+        } else |err| switch (err) {
+            error.Remote => {},
+            else => return err,
+        }
+    }
+    const close_params: wire.Params(.@"session/close") = .{ .session = side, .force = true };
+    _ = client.call(arena, .@"session/close", close_params) catch |err| switch (err) {
+        error.Remote => {},
+        else => return err,
+    };
 }
 
 /// `command/exec` of a `!cmd` or `!!cmd` line; the item is kept for Escape.
@@ -2811,6 +2886,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         .event => |event| event,
         .request, .unknown => return .ignored,
     };
+    if (event.type == .@"turn.started") app.btw.mark_used(event.session);
     const id = app.current() orelse return .ignored;
     if (!std.mem.eql(u8, event.session, id)) {
         const worker = app.workers.find(event.session) orelse {

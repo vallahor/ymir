@@ -94,7 +94,7 @@ pub const Side = enum {
 /// Why a fork was not written: a refusal before any file, or a failed step.
 pub const ForkError = store.OpenError || oracle_seed.WriteError || std.Io.Writer.Error ||
     std.Io.Dir.CreateDirPathError || std.Io.Dir.CreateDirError ||
-    error{ NoSource, TargetExists, FolderExists, BadPathName };
+    error{ NoSource, TargetExists, FolderExists, BadPathName, SettingsCopyFailed };
 
 /// The end of a fork job on the pool.
 pub const ForkOutcome = union(enum) { written, failed: ForkError };
@@ -883,6 +883,7 @@ fn fork_write(job: *ForkJob) ForkError!void {
         defer statement.finalize();
         try statement.bind_text(1, job.to);
         _ = try statement.step();
+        try copy_parent_settings(job);
     }
     var refusal: store.Refusal = .{};
     var db = try store.open(.session, job.to, .read_write, &refusal);
@@ -942,6 +943,22 @@ fn fork_write(job: *ForkJob) ForkError!void {
         _ = try insert.step();
     }
     try db.commit();
+}
+
+/// Copies the parent session's `settings.json` (model, thinking, access mode, tools mode) into
+/// the fork's folder when present.
+fn copy_parent_settings(job: *const ForkJob) ForkError!void {
+    const from_dir = std.fs.path.dirname(job.from) orelse return;
+    const cwd = std.Io.Dir.cwd();
+    var src = cwd.openDir(job.io, from_dir, .{}) catch return error.SettingsCopyFailed;
+    defer src.close(job.io);
+    var dst = cwd.openDir(job.io, job.dir, .{}) catch return error.SettingsCopyFailed;
+    defer dst.close(job.io);
+    const name = paths.SETTINGS_FILE;
+    src.copyFile(name, dst, name, job.io, .{}) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return error.SettingsCopyFailed,
+    };
 }
 
 // Shutdown.

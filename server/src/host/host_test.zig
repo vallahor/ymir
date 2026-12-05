@@ -2808,6 +2808,199 @@ test "host: session/create and session/fork apply their title: the index row lis
     try testing.expectEqual(@as(u8, 0), code);
 }
 
+test "host: session/fork copies the parent's session settings (model, thinking, mode, tools_mode)" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var base_buffer: [64]u8 = undefined;
+    const base = try std.mem.print(
+        &base_buffer,
+        "/tmp/yf_{x:0>8}",
+        .{std.mem.readInt(u32, &random, .little)},
+    );
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err|
+        std.log.debug("fork settings test cleanup: {t}", .{err});
+    const root = try paths.real_path(gpa, io, base);
+    defer gpa.free(root);
+    const listen_dir = try paths.join(gpa, .native, &.{ root, "l" });
+    defer gpa.free(listen_dir);
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    var joined = false;
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
+    defer gpa.free(socket_path);
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var line: [1024]u8 = undefined;
+    var params: [512]u8 = undefined;
+    _ = try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    const id_key = "\"session\":\"";
+
+    const created = try send_request(&client, &line, 2, "session/create", try std.mem.print(
+        &params,
+        "{{\"project\":\"{s}\"}}",
+        .{&resolved.id},
+    ));
+    const id_start = (std.mem.find(u8, created, id_key) orelse return error.NoSession) + id_key.len;
+    var parent_buf: [18]u8 = undefined;
+    @memcpy(&parent_buf, created[id_start..][0..18]);
+    const parent: []const u8 = &parent_buf;
+    try testing.expect(starts_reach(&stub, 1));
+    const parent_runner = stub.runner_fd.load(.acquire);
+    defer host.fd_module.close(parent_runner);
+
+    const parent_settings =
+        "{\"model\":\"fake/m\",\"thinking\":\"high\",\"mode\":\"ask\",\"tools_mode\":\"all\"}\n";
+    {
+        const db_path = try session_module.db_path(gpa, root, parent);
+        defer gpa.free(db_path);
+        var writer = try session_module.Writer.open(gpa, io, db_path, parent, 1);
+        writer.close();
+        const settings_path = try paths.run_file(gpa, .native, root, .session_settings, parent);
+        defer gpa.free(settings_path);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = settings_path, .data = parent_settings });
+    }
+
+    // Side "btw" fork carries the parent's settings.json.
+    const btw_reply = try send_request(&client, &line, 3, "session/fork", try std.mem.print(
+        &params,
+        "{{\"session\":\"{s}\",\"side\":\"btw\"}}",
+        .{parent},
+    ));
+    const btw_start = (std.mem.find(
+        u8,
+        btw_reply,
+        id_key,
+    ) orelse return error.NoSession) + id_key.len;
+    var btw_buf: [18]u8 = undefined;
+    @memcpy(&btw_buf, btw_reply[btw_start..][0..18]);
+    const btw_id: []const u8 = &btw_buf;
+    try testing.expect(starts_reach(&stub, 2));
+    const btw_runner = stub.runner_fd.load(.acquire);
+    defer host.fd_module.close(btw_runner);
+    {
+        const child_settings = try paths.run_file(gpa, .native, root, .session_settings, btw_id);
+        defer gpa.free(child_settings);
+        const got = try std.Io.Dir.cwd().readFileAlloc(io, child_settings, gpa, .limited(4096));
+        defer gpa.free(got);
+        try testing.expectEqualStrings(parent_settings, got);
+    }
+
+    // Plain fork also carries the parent's settings.json.
+    const fork_reply = try send_request(&client, &line, 4, "session/fork", try std.mem.print(
+        &params,
+        "{{\"session\":\"{s}\"}}",
+        .{parent},
+    ));
+    const fork_start = (std.mem.find(
+        u8,
+        fork_reply,
+        id_key,
+    ) orelse return error.NoSession) + id_key.len;
+    var fork_buf: [18]u8 = undefined;
+    @memcpy(&fork_buf, fork_reply[fork_start..][0..18]);
+    const fork_id: []const u8 = &fork_buf;
+    try testing.expect(starts_reach(&stub, 3));
+    const fork_runner = stub.runner_fd.load(.acquire);
+    defer host.fd_module.close(fork_runner);
+    {
+        const child_settings = try paths.run_file(gpa, .native, root, .session_settings, fork_id);
+        defer gpa.free(child_settings);
+        const got = try std.Io.Dir.cwd().readFileAlloc(io, child_settings, gpa, .limited(4096));
+        defer gpa.free(got);
+        try testing.expectEqualStrings(parent_settings, got);
+    }
+
+    // Parent without settings.json forks cleanly with no settings.json created.
+    const plain_reply = try send_request(&client, &line, 5, "session/create", try std.mem.print(
+        &params,
+        "{{\"project\":\"{s}\"}}",
+        .{&resolved.id},
+    ));
+    const plain_start = (std.mem.find(
+        u8,
+        plain_reply,
+        id_key,
+    ) orelse return error.NoSession) + id_key.len;
+    var plain_buf: [18]u8 = undefined;
+    @memcpy(&plain_buf, plain_reply[plain_start..][0..18]);
+    const plain_parent: []const u8 = &plain_buf;
+    try testing.expect(starts_reach(&stub, 4));
+    const plain_runner = stub.runner_fd.load(.acquire);
+    defer host.fd_module.close(plain_runner);
+    {
+        const db_path = try session_module.db_path(gpa, root, plain_parent);
+        defer gpa.free(db_path);
+        var writer = try session_module.Writer.open(gpa, io, db_path, plain_parent, 1);
+        writer.close();
+    }
+    const plain_btw = try send_request(&client, &line, 6, "session/fork", try std.mem.print(
+        &params,
+        "{{\"session\":\"{s}\",\"side\":\"btw\"}}",
+        .{plain_parent},
+    ));
+    const plain_btw_start = (std.mem.find(
+        u8,
+        plain_btw,
+        id_key,
+    ) orelse return error.NoSession) + id_key.len;
+    var plain_btw_buf: [18]u8 = undefined;
+    @memcpy(&plain_btw_buf, plain_btw[plain_btw_start..][0..18]);
+    try testing.expect(starts_reach(&stub, 5));
+    const plain_btw_runner = stub.runner_fd.load(.acquire);
+    defer host.fd_module.close(plain_btw_runner);
+    {
+        const child_settings = try paths.run_file(
+            gpa,
+            .native,
+            root,
+            .session_settings,
+            &plain_btw_buf,
+        );
+        defer gpa.free(child_settings);
+        try testing.expectError(
+            error.FileNotFound,
+            std.Io.Dir.cwd().access(io, child_settings, .{}),
+        );
+    }
+
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
+}
+
 test "host: a socket path over the limit fails before listen with the path and its length" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;

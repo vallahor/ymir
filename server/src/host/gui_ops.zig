@@ -22,6 +22,8 @@ const OPEN_SESSIONS_BYTES_MAX = 256 * 1024;
 const WALK_DEPTH_MAX = 16;
 const WALK_ENTRIES_MAX = 4096;
 const WORKTREE_BRANCH_MAX = 200;
+const TRASH_LOCK_ATTEMPTS_MAX: u32 = 100;
+const TRASH_LOCK_WAIT_MS: i64 = 5;
 
 /// `x-ymir/session/trash`: stops the session's host runner (or conflicts when busy without
 /// `force`), checks the writer lock, moves the session folder into `<root>/.ymir/local/trash/<id>`,
@@ -67,23 +69,37 @@ pub fn serve_session_trash(
     const db_file = session_module.db_path(arena, root, params.session) catch {
         return host.reply_error(h, ref, id, .internal, "out of memory");
     };
-    var lock = session_module.lock.WriterLock.acquire(arena, h.io, db_file) catch |err| {
-        switch (err) {
+    const lock_attempts: u32 = if (ended) TRASH_LOCK_ATTEMPTS_MAX else 1;
+    var lock: ?session_module.lock.WriterLock = null;
+    for (0..lock_attempts) |attempt| {
+        if (session_module.lock.WriterLock.acquire(arena, h.io, db_file)) |acquired| {
+            lock = acquired;
+            break;
+        } else |err| switch (err) {
             error.Busy => {
-                return reply_json(protocol.XSessionTrashResult, h, ref, id, .{
-                    .trashed = false,
-                    .ended = ended,
-                    .held = true,
-                    .held_outside = true,
-                    .lock = .held_outside,
-                });
+                if (attempt + 1 < lock_attempts) {
+                    h.io.sleep(.fromMilliseconds(TRASH_LOCK_WAIT_MS), .awake) catch |sleep_err|
+                        switch (sleep_err) {
+                            error.Canceled => break,
+                        };
+                }
             },
             error.OutOfMemory => {
                 return host.reply_error(h, ref, id, .internal, "out of memory");
             },
         }
-    };
-    lock.release();
+    }
+    if (lock) |*acquired| {
+        acquired.release();
+    } else {
+        return reply_json(protocol.XSessionTrashResult, h, ref, id, .{
+            .trashed = false,
+            .ended = ended,
+            .held = true,
+            .held_outside = true,
+            .lock = .held_outside,
+        });
+    }
 
     const local_dir = paths.project_file(arena, .native, root, .state) catch {
         return host.reply_error(h, ref, id, .internal, "out of memory");
