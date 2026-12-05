@@ -9,9 +9,11 @@ type "model"
 wait "Actions"
 key enter
 wait "Other Large"
-# the first row is lit: ↓ ↓ is the third (Fake Mini)
+# the first row is lit: ↓ ↓ is the third (Fake Mini); a model pick keeps the picker open
 key down down enter
 agent-expect set_model 2000 "fake-mini"
+expect "Other Large"
+key esc
 wait-gone "Other Large"
 # ↑ from the first wraps to the last
 key cmd+k
@@ -21,6 +23,9 @@ key enter
 wait "Other Large"
 key up enter
 agent-expect set_model 2000 "other-small"
+expect "Other Large"
+key esc
+wait-gone "Other Large"
 # End, Home, then Esc closes without a pick
 key cmd+k
 type "model"

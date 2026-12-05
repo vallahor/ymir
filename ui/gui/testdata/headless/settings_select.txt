@@ -14,5 +14,7 @@ click "=60K"
 wait-gone "=15K (default)"
 wait "=60K"
 click "=Workers"
+wait "=Worker review"
+wheel "=Worker review" -25
 wait "The profile every project uses"
 quit
