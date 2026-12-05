@@ -96,7 +96,7 @@ const Rig = struct {
 
     fn deinit(rig: *Rig) void {
         for (rig.packages[0..rig.count], rig.tmps[0..rig.count]) |*package, *tmp| {
-            package.deinit();
+            package.deinit(testing.io);
             tmp.cleanup();
         }
         rig.seen.deinit(testing.allocator);
@@ -120,6 +120,29 @@ const Rig = struct {
         try tmp.dir.writeFile(testing.io, .{ .sub_path = Package.MANIFEST_NAME, .data = manifest });
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "plugin.lua", .data = source });
         const root = try arena.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+        const admitted = switch (try Package.admit(
+            arena,
+            arena,
+            testing.io,
+            tmp.dir,
+            root,
+            .install,
+        )) {
+            .admitted => |admitted| admitted,
+            .refused => return error.PluginRefused,
+        };
+        const print = Package.content_fingerprint(
+            testing.io,
+            tmp.dir,
+            admitted.text,
+            admitted.manifest,
+            null,
+        ) orelse return error.PluginRefused;
+        const trust: Package.Trust = .{
+            .id = admitted.manifest.id,
+            .runtime = admitted.manifest.runtime,
+            .fingerprint = print,
+        };
         var refused: Package.Diagnostics = .{};
         rig.packages[slot].load(
             testing.allocator,
@@ -129,7 +152,8 @@ const Rig = struct {
             root,
             "{}",
             null,
-            null,
+            trust,
+            "",
             &refused,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,

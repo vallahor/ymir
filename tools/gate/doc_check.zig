@@ -428,9 +428,31 @@ const Checker = struct {
                 .{ built.failure orelse "", built.stderr },
             ));
         }
+        const state_dir = try common.join(c.arena, &.{ SCRATCH, "hello_c_state" });
+        try cwd.deleteTree(c.io, state_dir);
+        try cwd.createDirPath(c.io, state_dir);
+        const installed = try common.run(c.arena, c.io, &.{
+            c.bin, "plugin", "install", dir, "--state", state_dir,
+        }, .{ .timeout_seconds = RUN_SECONDS_MAX });
+        if (!installed.ok()) {
+            return c.fail(source.doc, source.line, try c.arena.print(
+                "the C plugin does not install:\n{s}{s}",
+                .{ installed.stdout, installed.stderr },
+            ));
+        }
+        const trusted = try common.run(c.arena, c.io, &.{
+            c.bin, "plugin", "trust", "hello-c", "--state", state_dir,
+        }, .{ .timeout_seconds = RUN_SECONDS_MAX });
+        if (!trusted.ok()) {
+            return c.fail(source.doc, source.line, try c.arena.print(
+                "the C plugin cannot be trusted:\n{s}{s}",
+                .{ trusted.stdout, trusted.stderr },
+            ));
+        }
         const r = try common.run(c.arena, c.io, &.{
-            plugin_check, c.bin,     dir,                  "--call",
-            "tool.greet", "--input", "{\"name\":\"Ada\"}",
+            plugin_check,         c.bin,    dir,          "--state",
+            state_dir,            "--call", "tool.greet", "--input",
+            "{\"name\":\"Ada\"}",
         }, .{ .timeout_seconds = RUN_SECONDS_MAX });
         if (!r.ok()) {
             try c.fail(source.doc, source.line, try c.arena.print(

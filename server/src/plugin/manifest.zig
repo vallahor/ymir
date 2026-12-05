@@ -15,6 +15,24 @@ pub const VERSION_BYTES_MAX: u32 = 64;
 pub const PATH_BYTES_MAX: u32 = 256;
 pub const MODULES_MAX: u32 = 64;
 pub const MANIFEST_BYTES_MAX: u32 = 64 * 1024;
+/// The subfolder of `<state>/plugins` for native packages; never a valid plugin id.
+pub const NATIVE_FOLDER = "native";
+/// The longest reserved Windows device name, `conout$`.
+const DEVICE_BYTES_MAX = 7;
+
+/// The reserved device names of Windows, in lower case. Source: Microsoft, "Naming Files,
+/// Paths, and Namespaces" (learn.microsoft.com/windows/win32/fileio/naming-a-file): CON, PRN,
+/// AUX, NUL, COM0 to COM9, LPT0 to LPT9 and the superscript digits ¹ ² ³; CONIN$ and CONOUT$
+/// name the console too.
+const RESERVED_WINDOWS_NAMES = std.StaticStringMap(void).initComptime(.{
+    .{"con"},         .{"prn"},         .{"aux"},         .{"nul"},         .{"conin$"},
+    .{"conout$"},     .{"com0"},        .{"com1"},        .{"com2"},        .{"com3"},
+    .{"com4"},        .{"com5"},        .{"com6"},        .{"com7"},        .{"com8"},
+    .{"com9"},        .{"com\xc2\xb9"}, .{"com\xc2\xb2"}, .{"com\xc2\xb3"}, .{"lpt0"},
+    .{"lpt1"},        .{"lpt2"},        .{"lpt3"},        .{"lpt4"},        .{"lpt5"},
+    .{"lpt6"},        .{"lpt7"},        .{"lpt8"},        .{"lpt9"},        .{"lpt\xc2\xb9"},
+    .{"lpt\xc2\xb2"}, .{"lpt\xc2\xb3"},
+});
 
 pub const Manifest = struct {
     id: []const u8,
@@ -96,9 +114,7 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!Parsed {
         if (!seen.contains(field))
             return refuse("plugin.json misses the field \"" ++ @tagName(field) ++ "\"");
     }
-    if (!valid_id(id)) return refuse(
-        "id is not 1 to 64 of a-z 0-9 -, starting with a letter or a digit and not ending with -",
-    );
+    if (try check_id(arena, id)) |why| return .{ .refused = why };
     if (version.len == 0 or version.len > VERSION_BYTES_MAX)
         return refuse("version is not 1 to 64 bytes");
     if (!inside_package(entry)) return refuse_fmt(
@@ -149,9 +165,39 @@ fn modules_of(arena: Allocator, v: std.json.Value) Allocator.Error!?[]const []co
     return out;
 }
 
-/// 1 to 64 bytes of `a-z 0-9 -`; the first byte is a letter or a digit, the last is not `-`.
-/// So a plugin id never holds the `__` that splits a plugin tool name.
+/// True when `stem` matches a reserved Windows device name (ASCII case-insensitive).
+pub fn is_reserved_windows_name(stem: []const u8) bool {
+    if (stem.len == 0 or stem.len > DEVICE_BYTES_MAX) return false;
+    var lower: [DEVICE_BYTES_MAX]u8 = undefined;
+    return RESERVED_WINDOWS_NAMES.has(std.ascii.lowerString(&lower, stem));
+}
+
+/// The one shared plugin id validator: refuses reserved Windows device names (case-insensitively
+/// on every OS), the reserved folder name `native`, and ids outside 1 to 64 bytes of `a-z 0-9 -`
+/// starting with a letter or digit and not ending with `-`. Null when valid; refusal in `arena`.
+pub fn check_id(arena: Allocator, id: []const u8) Allocator.Error!?[]const u8 {
+    if (is_reserved_windows_name(id)) {
+        return try arena.print("the id {s} is a reserved Windows name", .{id});
+    }
+    if (std.mem.eql(u8, id, NATIVE_FOLDER)) {
+        return "native is reserved for the native plugin folder";
+    }
+    if (!valid_id_chars(id)) {
+        return "id is not 1 to 64 of a-z 0-9 -, starting with a letter or a digit and " ++
+            "not ending with -";
+    }
+    return null;
+}
+
+/// True when `id` passes every plugin id rule: not a reserved Windows device name, not `native`,
+/// and 1 to 64 bytes of `a-z 0-9 -` starting with a letter or digit and not ending with `-`.
 pub fn valid_id(id: []const u8) bool {
+    if (is_reserved_windows_name(id)) return false;
+    if (std.mem.eql(u8, id, NATIVE_FOLDER)) return false;
+    return valid_id_chars(id);
+}
+
+fn valid_id_chars(id: []const u8) bool {
     if (id.len == 0 or id.len > ID_BYTES_MAX) return false;
     if (id[0] == '-' or id[id.len - 1] == '-') return false;
     for (id) |byte| switch (byte) {
@@ -237,4 +283,24 @@ test "plugin manifest: a missing field refuses the package" {
     try testing.expectEqualStrings("refused", try refused_text(
         \\{"id":"a","version":"1","contract":1,"experimental":true,"runtime":"lua","entry":"a.lua"}
     ));
+}
+
+test "plugin manifest: reserved Windows names and native are refused on all platforms" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for ([_][]const u8{
+        "con", "CON", "Con", "nul", "NUL", "com1", "COM1", "lpt1", "LPT1", "aux", "AUX",
+        "prn", "PRN",
+    }) |id| {
+        try testing.expect(!valid_id(id));
+        const why = (try check_id(a, id)) orelse return error.TestUnexpectedResult;
+        const expected = try a.print("the id {s} is a reserved Windows name", .{id});
+        try testing.expectEqualStrings(expected, why);
+    }
+    try testing.expect(!valid_id("native"));
+    try testing.expectEqualStrings(
+        "native is reserved for the native plugin folder",
+        (try check_id(a, "native")).?,
+    );
 }

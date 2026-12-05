@@ -424,14 +424,16 @@ end
 
 ## How to test
 
-Run the plugin check on the package folder:
+Install and trust the package, then run the plugin check on the package folder:
 
 ```
-zig build plugin_check -- DIR [--config JSON] [--call OPERATION [--input JSON] [--repeat N]]
+zig build plugin_check -- DIR [--config JSON] [--call OPERATION [--input JSON] [--repeat N]] [--root DIR] [--state DIR]
 zig build plugin_check -- "$PWD/hello" --call tool.greet --input '{"name":"Ada"}'
 ```
 
-The check loads the package as the server does, checks that a native entry returns NULL for another ABI major,
+The check runs the same admission as install and reload (manifest, id rules, path confinement and content trust in
+the user's consent store) before loading or evaluating any plugin code. Then it loads the package as the server does,
+checks that a native entry returns NULL for another ABI major,
 registers the plugin, publishes its descriptors beside the built-in providers, and makes the one call you ask for.
 The result of a call must be JSON text. `--repeat N` calls the operation N more times and prints the mean time of
 one call. Exit 0 when the plugin passes, 1 when it fails, 2 on a usage error. The
