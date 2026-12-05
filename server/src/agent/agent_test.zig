@@ -11154,3 +11154,104 @@ test "agent credential rotation: 429 and 5h window swap slot transparently witho
     defer s3.deinit(testing.allocator);
     try testing.expectEqual(@as(i32, 0), s3.active_leases);
 }
+
+test "fold notice: off by default, fires once at threshold, rearms after fold" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 12,000 bytes => 3,004 estimated tokens per tool result.
+    var chunk: [12_000]u8 = @splat('a');
+    chunk[0] = 'A';
+    const notice_prefix = "[ymir] The context folds in about ";
+    const notice_suffix = " tokens. Write down now the paths, lines and decisions you still need.";
+
+    // Control (notice off by default): 3 tool calls crossing 8,000 tokens stay byte-identical.
+    var off_c3: []const u8 = "";
+    {
+        const replies = [_]fake.Reply{
+            try guide_answer(arena, "", &.{.{ .id = "c1", .name = "bash", .args_json = "{}" }}),
+            try guide_answer(arena, "", &.{.{ .id = "c2", .name = "bash", .args_json = "{}" }}),
+            try guide_answer(arena, "", &.{.{ .id = "c3", .name = "bash", .args_json = "{}" }}),
+            .{ .script = .{ .text = "done" } },
+        };
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        var t: TestTools = .{ .text = &chunk };
+        defer t.runs.deinit(testing.allocator);
+        h.native.tools = t.tools();
+        h.native.config.window = 100_000;
+        h.native.set_fold_at(16_000);
+        h.native.set_fold_keep(3_000);
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "go" });
+        try pull(&h.native, &out, null);
+        const c3 = try guide_result(&h.native, "c3");
+        try testing.expect(std.mem.find(u8, c3.parts[0].text, notice_prefix) == null);
+        off_c3 = try arena.dupe(u8, c3.parts[0].text);
+    }
+
+    // Enabled (fold_at=16_000, fold_keep=3_000, fold_notice=8_000 => notice_at=8_000):
+    // c1 (~3k), c2 (~6k): silent.
+    // c3 (~9k): fires once (about 7000 tokens).
+    // c4 (~12k), c5 (~15k): silent (already fired in this fold cycle).
+    // c6 (~18k): exceeds 16k -> triggers fold (summary reply).
+    // c7 (~6k after fold): silent.
+    // c8 (~9k after fold): fires again (rearmed after fold).
+    // c9 (~12k after fold): silent (already fired in cycle 2).
+    const replies = [_]fake.Reply{
+        try guide_answer(arena, "", &.{.{ .id = "c1", .name = "bash", .args_json = "{}" }}),
+        try guide_answer(arena, "", &.{.{ .id = "c2", .name = "bash", .args_json = "{}" }}),
+        try guide_answer(arena, "", &.{.{ .id = "c3", .name = "bash", .args_json = "{}" }}),
+        try guide_answer(arena, "", &.{.{ .id = "c4", .name = "bash", .args_json = "{}" }}),
+        try guide_answer(arena, "", &.{.{ .id = "c5", .name = "bash", .args_json = "{}" }}),
+        try guide_answer(arena, "", &.{.{ .id = "c6", .name = "bash", .args_json = "{}" }}),
+        // Fold summary reply when c6 pushes context past 16,000.
+        .{ .script = .{ .text = "compact summary" } },
+        try guide_answer(arena, "", &.{.{ .id = "c7", .name = "bash", .args_json = "{}" }}),
+        try guide_answer(arena, "", &.{.{ .id = "c8", .name = "bash", .args_json = "{}" }}),
+        try guide_answer(arena, "", &.{.{ .id = "c9", .name = "bash", .args_json = "{}" }}),
+        .{ .script = .{ .text = "all done" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{ .text = &chunk };
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.config.window = 100_000;
+    h.native.set_fold_at(16_000);
+    h.native.set_fold_keep(3_000);
+    h.native.set_fold_notice(8_000);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+
+    try testing.expectEqual(@as(u32, 1), h.native.folds);
+    const c7 = try guide_result(&h.native, "c7");
+    const c8 = try guide_result(&h.native, "c8");
+    const c9 = try guide_result(&h.native, "c9");
+    try testing.expect(std.mem.find(u8, c7.parts[0].text, notice_prefix) == null);
+    try testing.expect(std.mem.find(u8, c8.parts[0].text, notice_prefix) != null);
+    try testing.expect(std.mem.find(u8, c8.parts[0].text, notice_suffix) != null);
+    try testing.expect(std.mem.find(u8, c9.parts[0].text, notice_prefix) == null);
+
+    // Inspect the sent HTTP bodies to verify cycle 1 (c1..c5 before fold) as well.
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    // bodies[1] has c1, bodies[2] has c2, bodies[3] has c3 (first notice),
+    // bodies[4] has c4 (no second notice), bodies[5] has c5 (no second notice).
+    try testing.expect(std.mem.find(u8, bodies[1], notice_prefix) == null);
+    try testing.expect(std.mem.find(u8, bodies[2], notice_prefix) == null);
+    const expected_c3_notice = notice_prefix ++ "7000" ++ notice_suffix;
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bodies[3], expected_c3_notice));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bodies[4], notice_prefix));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bodies[5], notice_prefix));
+    // Verify the off-by-default c3 text had no notice line while c3 with notice appended one line.
+    const expected_on_c3 = try arena.print("{s}\n{s}", .{ off_c3, expected_c3_notice });
+    const c3_json = try std.json.Stringify.valueAlloc(arena, expected_on_c3, .{});
+    try testing.expect(std.mem.find(u8, bodies[3], c3_json) != null);
+}
