@@ -777,6 +777,7 @@ fn perform_intent(
         .start_chat => try start_chat(app, client, arena, project),
         .start_worktree => try start_worktree(app, client, arena, project),
         .submit => |mode| try submit(app, client, arena, project, mode),
+        .send_prompt => try send_prompt(app, client, arena, project),
         .compact => if (app.current()) |id| try compact(client, arena, id),
         .btw => |which| _ = try btw_open(app, client, arena, which),
         .btw_leave => try btw_leave(app, client, arena),
@@ -1385,6 +1386,38 @@ fn submit(
     }
     try queue_link.submit(app, client, arena, mode);
     if (app.composer.text().len == 0) app.btw.mark_used(session);
+}
+
+/// `turn/start` with `app.direct_prompt` without touching the composer draft.
+fn send_prompt(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    project: Project,
+) Error!void {
+    const raw = app.direct_prompt_text();
+    if (std.mem.trim(u8, raw, " \t\r\n").len == 0) {
+        app.clear_direct_prompt();
+        return;
+    }
+    const body = try arena.dupe(u8, raw);
+    app.clear_direct_prompt();
+    var draft: ?DraftSettings = null;
+    if (app.current() == null) {
+        const captured = capture_draft(app);
+        try create(app, client, arena, project);
+        if (captured.has_any()) {
+            draft = captured;
+            app.pin_draft_settings = true;
+        }
+    }
+    if (app.pin_draft_settings) try pin_draft_settings(app, client, arena, draft);
+    const session = try arena.dupe(u8, app.current().?);
+    if (app.turn_running() or app.command_running()) {
+        return queue_link.enqueue_text(app, session, body);
+    }
+    try queue_link.submit_direct(app, client, arena, body, .queue);
+    app.btw.mark_used(session);
 }
 
 /// Shows the side session of the open session, a new copy (`session/fork` side "btw") when it

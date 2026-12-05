@@ -2519,6 +2519,52 @@ test "link: failed turn retry resends the same prompt and keeps the composer dra
     try testing.expectEqualStrings("unsent draft", app.composer.text());
 }
 
+test "diff comment prompt: send_prompt submits turn/start without altering composer draft" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "diff-comment-prompt-test",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    client.served.insert(.@"turn/start");
+
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"turn\":\"t2\"}}\n",
+    );
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("s_1");
+    app.composer.set_text("unsent draft");
+    try app.direct_prompt.appendSlice(
+        gpa,
+        "[Context #1] explain this\n\n<diff-ref file=\"a.zig\" lines=\"2-2\">\n-old\n</diff-ref>\n",
+    );
+    app.intent = .send_prompt;
+
+    try link.perform(&app, &client, arena.allocator(), .{ .root = "/repo" });
+
+    var rbuf: [4096]u8 = undefined;
+    var reader = peer.reader(testing.io, &rbuf);
+    const r1 = try reader.interface.takeDelimiterExclusive('\n');
+    try testing.expect(std.mem.find(u8, r1, "\"method\":\"turn/start\"") != null);
+    try testing.expect(std.mem.find(u8, r1, "\"session\":\"s_1\"") != null);
+    try testing.expect(std.mem.find(u8, r1, "explain this") != null);
+    try testing.expect(std.mem.find(u8, r1, "<diff-ref") != null);
+    try testing.expectEqualStrings("unsent draft", app.composer.text());
+    try testing.expectEqualStrings("", app.direct_prompt_text());
+}
+
 // Lesson sidebar-git-counts (the old app's docs/lessons/worker-view/sidebar-git-counts.md): a
 // worker row counts the worker's Diff view read (`vcs/diff` with the worker), not its
 // transcript, and a refresh that fails keeps the count, marked pending.
