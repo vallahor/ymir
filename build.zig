@@ -1540,9 +1540,19 @@ fn add_gui(
     headless.stdio = .inherit;
     headless.setCwd(b.path("."));
     headless.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = exe.out_filename } });
+    const headless_mode: []const u8 = switch (optimize) {
+        .Debug => "debug",
+        .ReleaseSafe => "safe",
+        .ReleaseFast => "fast",
+        .ReleaseSmall => "small",
+    };
+    headless.addArgs(&.{ "--mode", headless_mode });
     const headless_jobs = b.option(u32, "headless_jobs", "Headless: the scripts at a time " ++
         "(default 4)");
     if (headless_jobs) |n| headless.addArgs(&.{ "--jobs", b.fmt("{d}", .{n}) });
+    const headless_times = b.option([]const u8, "headless_times", "Headless: write per-script " ++
+        "times to this file");
+    if (headless_times) |path| headless.addArgs(&.{ "--times", path });
     headless.addPassthruArgs();
     headless.step.dependOn(b.getInstallStep());
     headless.step.dependOn(gui_step);

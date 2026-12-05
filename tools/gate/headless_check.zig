@@ -2,7 +2,8 @@
 //! binary. `zig build headless -Dgui` builds this program for the host and runs it from the
 //! repository root:
 //!
-//!   headless_check GUI [--jobs N] [SCRIPT...]
+//!   headless_check GUI [--mode debug|safe|fast|small] [--jobs N] [--times FILE]
+//!       [--budget-ms N] [SCRIPT...]
 //!
 //! GUI is the ymir binary. With no SCRIPT the check runs every script of the folder and its
 //! subfolders but lib/ (shared defs), less the ones in SKIP; a SCRIPT is a name (`ask`,
@@ -20,16 +21,19 @@
 //! YMIR_VIEW_COMPARE=1 compares retained views with immediate output and reports totals.
 //! YMIR_HEADLESS_OFFLINE=1 runs macOS fixtures with IP denied and UNIX sockets in the test root.
 //!
-//! SKIP: one line per script, `NAME: reason`; `#` lines are comments. Every skipped script needs
-//! a reason.
+//! SKIP: one line per script, `NAME: YYYY-MM-DD CLASS: reason`; `#` lines are comments. CLASS is
+//! one of `script-timing`, `real-resource`, `product-defect`, `load`. Lines older than 14 days
+//! are listed in the summary.
 //!
 //! YMIR_HEADLESS_REAL=1: only the scripts whose first line is `# real ARGS` run, one at a time,
 //! on the real host with `ymir-server fake-provider ARGS` as model fake/m. The server is next to
 //! GUI (or YMIR_SERVER). Without it, those scripts are skipped.
 //!
-//! Prints `ok NAME`, `FAIL NAME: reason` with the last lines of the app's output,
-//! `skip NAME: reason`, and `headless: P passed, F failed, S skipped`. Exit 0 when no script
-//! failed, 1 when one failed, 2 on a usage error.
+//! Prints `ok   NAME (T.TTs)`, `FAIL NAME (T.TTs): reason` with the last lines of the app's
+//! output, `skip NAME: reason`, `headless: P passed, F failed, S skipped`, timing totals with the
+//! slowest scripts, and any SKIP lines older than 14 days. A script whose GUI stderr contains a
+//! SafeAllocator leak or whose duration exceeds the per-script budget fails. Exit 0 when no
+//! script failed, 1 when one failed, 2 on a usage error.
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -40,7 +44,8 @@ const fixture = @import("headless_fixture.zig");
 const safe_root = @import("safe_root");
 const state_db = @import("state_db");
 
-const USAGE = "usage: headless_check GUI [--jobs N] [SCRIPT...]\n";
+const USAGE = "usage: headless_check GUI [--mode debug|safe|fast|small] " ++
+    "[--jobs N] [--times FILE] [--budget-ms N] [SCRIPT...]\n";
 const FOLDER = "ui/gui/testdata/headless";
 const PATH = "/usr/bin:/bin";
 const PATH_PARTS_MAX = 256;
@@ -52,7 +57,43 @@ const SERIAL = [_]struct { []const u8, []const u8 }{
     .{ "themes_diff", "failed in gate 147f99b2 with 4 jobs (exit 1)" },
     .{ "sidebar_layout_followup", "timed out in gate 147f99b2 with 4 jobs" },
 };
-const TIMEOUT_S = 180;
+const BuildMode = enum {
+    debug,
+    safe,
+    fast,
+    small,
+};
+
+const ModeLimits = struct {
+    budget_ms: u64,
+    timeout_s: u32,
+};
+
+/// Measured maximum of a full ReleaseSafe run (189 scripts, 4 jobs, wall 91.4s):
+/// `wave1_text_btns` took 8.45s (2nd: `qa2_stop` 5.37s). 45s is ~5.3x that maximum and 15s above
+/// RELEASE_BUDGET_MS so a slow script finishes and reports over-budget while a hung script stops
+/// in 45s instead of 180s.
+const RELEASE_TIMEOUT_S: u32 = 45;
+/// Per-script ReleaseSafe/Fast/Small budget (~3.5x the 8.45s measured ReleaseSafe maximum),
+/// leaving headroom for shared machine load while failing slow regressions with both numbers.
+const RELEASE_BUDGET_MS: u64 = 30_000;
+/// Measured maximum of the 10 slowest scripts in Debug (4 jobs, wall 318.3s):
+/// `wave1_text_btns` took 113.44s (2nd: `a11y_keys_palette` 92.96s, 3rd: `toasts` 91.65s).
+/// 240s is ~2.1x that maximum; 270s is 30s above DEBUG_BUDGET_MS (and >= 180s) so a slow Debug
+/// script finishes and reports over-budget while a hung script stops.
+const DEBUG_BUDGET_MS: u64 = 240_000;
+const DEBUG_TIMEOUT_S: u32 = 270;
+const MODE_LIMITS: std.EnumArray(BuildMode, ModeLimits) = .init(.{
+    .debug = .{ .budget_ms = DEBUG_BUDGET_MS, .timeout_s = DEBUG_TIMEOUT_S },
+    .safe = .{ .budget_ms = RELEASE_BUDGET_MS, .timeout_s = RELEASE_TIMEOUT_S },
+    .fast = .{ .budget_ms = RELEASE_BUDGET_MS, .timeout_s = RELEASE_TIMEOUT_S },
+    .small = .{ .budget_ms = RELEASE_BUDGET_MS, .timeout_s = RELEASE_TIMEOUT_S },
+});
+const BUDGET_MS_MAX: u64 = 3_600_000;
+const SLOWEST_COUNT: usize = 10;
+const SKIP_MAX_AGE_DAYS: i64 = 14;
+const SKIP_LINES_MAX: u32 = 4096;
+const LEAK_MARKER = "error(SafeAllocator): leaked";
 const TAIL_LINES = 8;
 const TAIL_BYTES_MAX = 400;
 const POLL_MS = 20;
@@ -162,6 +203,13 @@ const Ctx = struct {
     offline: bool = false,
     view_compare: bool = false,
     view_totals: [4]u64 = @splat(0),
+    times_path: ?[]const u8 = null,
+    budget_ms: u64 = RELEASE_BUDGET_MS,
+    timeout_s: u32 = RELEASE_TIMEOUT_S,
+    today_day: ?i64 = null,
+    run_started_ms: i64 = 0,
+    timings: std.ArrayList(Timing) = .empty,
+    stale_skips: std.ArrayList(StaleSkip) = .empty,
     message: []const u8 = "",
     passed: u32 = 0,
     failed: u32 = 0,
@@ -218,21 +266,10 @@ pub fn main(init: std.process.Init) !u8 {
     var err_file = Io.File.stderr().writer(io, &err_buffer);
     const out: common.Output = .{ .out = &out_file.interface, .err = &err_file.interface };
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len < 2) {
+    const cli = parse_cli(args) catch {
         try out.print_err("{s}", .{USAGE});
         return 2;
-    }
-    var jobs_max: u32 = JOBS_DEFAULT;
-    var scripts = args[2..];
-    if (scripts.len >= 1 and std.mem.eql(u8, scripts[0], "--jobs")) {
-        const n = if (scripts.len >= 2) std.fmt.parseInt(u32, scripts[1], 10) catch 0 else 0;
-        if (n < 1 or n > JOBS_MAX) {
-            try out.print_err("{s}", .{USAGE});
-            return 2;
-        }
-        jobs_max = n;
-        scripts = scripts[2..];
-    }
+    };
     if (builtin.os.tag == .windows) {
         try out.print_err("headless: the check needs a POSIX host\n", .{});
         return 2;
@@ -246,15 +283,74 @@ pub fn main(init: std.process.Init) !u8 {
         .environ = init.environ_map,
         .cwd = try std.process.currentPathAlloc(io, arena),
         .clock = .now(io, .awake),
-        .jobs_max = jobs_max,
+        .jobs_max = cli.jobs_max,
+        .times_path = cli.times_path,
+        .budget_ms = cli.budget_ms,
+        .timeout_s = cli.timeout_s,
     };
-    return check(&ctx, args[1], scripts) catch |err| switch (err) {
+    return check(&ctx, cli.gui, cli.scripts) catch |err| switch (err) {
         error.Fatal => {
             try out.print_err("error: {s}\n", .{ctx.message});
             return 1;
         },
         else => |rest| return rest,
     };
+}
+
+const CliArgs = struct {
+    gui: []const u8,
+    jobs_max: u32 = JOBS_DEFAULT,
+    times_path: ?[]const u8 = null,
+    mode: BuildMode = .safe,
+    budget_ms: u64 = RELEASE_BUDGET_MS,
+    timeout_s: u32 = RELEASE_TIMEOUT_S,
+    scripts: []const []const u8 = &.{},
+};
+
+const CliFlag = enum {
+    @"--mode",
+    @"--jobs",
+    @"--times",
+    @"--budget-ms",
+};
+
+fn parse_cli(args: []const []const u8) error{Usage}!CliArgs {
+    if (args.len < 2) return error.Usage;
+    var cli: CliArgs = .{ .gui = args[1] };
+    var budget_override: ?u64 = null;
+    var rest = args[2..];
+    while (rest.len > 0) {
+        const arg = rest[0];
+        if (!std.mem.startsWith(u8, arg, "--")) break;
+        const flag = std.meta.stringToEnum(CliFlag, arg) orelse return error.Usage;
+        if (rest.len < 2) return error.Usage;
+        const val = rest[1];
+        switch (flag) {
+            .@"--mode" => {
+                cli.mode = std.meta.stringToEnum(BuildMode, val) orelse return error.Usage;
+            },
+            .@"--jobs" => {
+                const n = std.fmt.parseInt(u32, val, 10) catch return error.Usage;
+                if (n < 1 or n > JOBS_MAX) return error.Usage;
+                cli.jobs_max = n;
+            },
+            .@"--times" => {
+                if (val.len == 0) return error.Usage;
+                cli.times_path = val;
+            },
+            .@"--budget-ms" => {
+                const n = std.fmt.parseInt(u64, val, 10) catch return error.Usage;
+                if (n < 1 or n > BUDGET_MS_MAX) return error.Usage;
+                budget_override = n;
+            },
+        }
+        rest = rest[2..];
+    }
+    const limits = MODE_LIMITS.get(cli.mode);
+    cli.budget_ms = budget_override orelse limits.budget_ms;
+    cli.timeout_s = limits.timeout_s;
+    cli.scripts = rest;
+    return cli;
 }
 
 /// A write to a closed pipe or socket gives an error instead of ending the program.
@@ -308,6 +404,9 @@ fn check(ctx: *Ctx, gui: []const u8, scripts: []const []const u8) Fatal!u8 {
     try ctx.out.print("headless: {d} passed, {d} failed, {d} skipped\n", .{
         ctx.passed, ctx.failed, ctx.skipped,
     });
+    try write_timing_summary(ctx);
+    try write_stale_skips(ctx);
+    if (ctx.times_path) |path| try write_times_file(ctx, path);
     return if (ctx.failed == 0) 0 else 1;
 }
 
@@ -752,40 +851,157 @@ fn spawn_ready(
 
 // ---- the scripts ----
 
-/// The skip list: NAME -> reason.
-const Skips = std.StringHashMapUnmanaged([]const u8);
+const SkipClass = enum {
+    script_timing,
+    real_resource,
+    product_defect,
+    load,
+
+    fn text(class: SkipClass) []const u8 {
+        return switch (class) {
+            .script_timing => "script-timing",
+            .real_resource => "real-resource",
+            .product_defect => "product-defect",
+            .load => "load",
+        };
+    }
+};
+
+const SKIP_CLASSES = std.StaticStringMap(SkipClass).initComptime(.{
+    .{ "script-timing", .script_timing },
+    .{ "real-resource", .real_resource },
+    .{ "product-defect", .product_defect },
+    .{ "load", .load },
+});
+
+const SkipEntry = struct {
+    name: []const u8,
+    date: []const u8,
+    date_day: i64,
+    class: SkipClass,
+    reason: []const u8,
+};
+
+const StaleSkip = struct {
+    name: []const u8,
+    date: []const u8,
+    age_days: i64,
+    class: SkipClass,
+};
+
+const TimingStatus = enum { ok, fail };
+
+const Timing = struct {
+    name: []const u8,
+    elapsed_ms: u64,
+    status: TimingStatus,
+};
+
+/// The skip list: NAME -> entry.
+const Skips = std.StringHashMapUnmanaged(SkipEntry);
 
 fn read_skips(ctx: *Ctx) BodyError!Skips {
     var skips: Skips = .empty;
     const text = try read_or_empty(ctx, try ctx.join(&.{ ctx.folder, "SKIP" }));
+    const today = current_day(ctx);
     var lines = std.mem.splitScalar(u8, text, '\n');
     var number: u32 = 0;
     while (lines.next()) |line| {
         number += 1;
+        if (number > SKIP_LINES_MAX) return ctx.die("headless: SKIP has too many lines", .{});
         const lead = std.mem.trimStart(u8, line, SPACE);
         if (line.len == 0 or (lead.len > 0 and lead[0] == '#')) continue;
         const entry = skip_entry(line) orelse {
-            try ctx.out.print_err("headless: SKIP line {d} has no `NAME: reason`: {s}\n", .{
-                number, line,
-            });
+            try ctx.out.print_err(
+                "headless: SKIP line {d} must be `NAME: YYYY-MM-DD CLASS: reason`: {s}\n",
+                .{ number, line },
+            );
             return error.Usage;
         };
-        try skips.put(ctx.arena, entry[0], entry[1]);
+        try skips.put(ctx.arena, entry.name, entry);
+        const age_days = today - entry.date_day;
+        if (age_days > SKIP_MAX_AGE_DAYS) {
+            try ctx.stale_skips.append(ctx.arena, .{
+                .name = entry.name,
+                .date = entry.date,
+                .age_days = age_days,
+                .class = entry.class,
+            });
+        }
     }
     return skips;
 }
 
-/// The name and reason of a SKIP line `NAME: reason`, or null.
-fn skip_entry(line: []const u8) ?struct { []const u8, []const u8 } {
+/// Parses `NAME: YYYY-MM-DD CLASS: reason`, or returns null.
+fn skip_entry(line: []const u8) ?SkipEntry {
     const lead = std.mem.trimStart(u8, line, SPACE);
     var end: usize = 0;
     while (end < lead.len and lead[end] != ':' and !common.is_space(lead[end])) end += 1;
     if (end == 0) return null;
-    const rest = std.mem.trimStart(u8, lead[end..], SPACE);
-    if (rest.len == 0 or rest[0] != ':') return null;
-    const why = std.mem.trim(u8, rest[1..], SPACE);
+    const name = lead[0..end];
+    const after_name = std.mem.trimStart(u8, lead[end..], SPACE);
+    if (after_name.len == 0 or after_name[0] != ':') return null;
+    const after_colon = std.mem.trimStart(u8, after_name[1..], SPACE);
+    if (after_colon.len < 10) return null;
+    const date = after_colon[0..10];
+    const date_day = parse_date_day(date) orelse return null;
+    const after_date = after_colon[10..];
+    if (after_date.len == 0 or !common.is_space(after_date[0])) return null;
+    const cls_start = std.mem.trimStart(u8, after_date, SPACE);
+    var cls_end: usize = 0;
+    while (cls_end < cls_start.len and cls_start[cls_end] != ':' and
+        !common.is_space(cls_start[cls_end])) cls_end += 1;
+    if (cls_end == 0) return null;
+    const class = SKIP_CLASSES.get(cls_start[0..cls_end]) orelse return null;
+    const after_cls = std.mem.trimStart(u8, cls_start[cls_end..], SPACE);
+    if (after_cls.len == 0 or after_cls[0] != ':') return null;
+    const why = std.mem.trim(u8, after_cls[1..], SPACE);
     if (why.len == 0) return null;
-    return .{ lead[0..end], why };
+    return .{
+        .name = name,
+        .date = date,
+        .date_day = date_day,
+        .class = class,
+        .reason = why,
+    };
+}
+
+fn current_day(ctx: *Ctx) i64 {
+    if (ctx.today_day) |day| return day;
+    const secs = Io.Timestamp.now(ctx.io, .real).toSeconds();
+    return @divFloor(secs, std.time.s_per_day);
+}
+
+/// Parses `YYYY-MM-DD` to days since 1970-01-01, or returns null.
+fn parse_date_day(s: []const u8) ?i64 {
+    if (s.len != 10 or s[4] != '-' or s[7] != '-') return null;
+    const year = std.fmt.parseInt(i64, s[0..4], 10) catch return null;
+    const month = std.fmt.parseInt(u8, s[5..7], 10) catch return null;
+    const day = std.fmt.parseInt(u8, s[8..10], 10) catch return null;
+    if (year < 1970 or month < 1 or month > 12 or day < 1) return null;
+    if (day > days_in_month(year, month)) return null;
+    return days_from_civil(year, month, day);
+}
+
+fn days_in_month(year: i64, month: u8) u8 {
+    return switch (month) {
+        1, 3, 5, 7, 8, 10, 12 => 31,
+        4, 6, 9, 11 => 30,
+        2 => if (@rem(year, 4) == 0 and (@rem(year, 100) != 0 or @rem(year, 400) == 0)) 29 else 28,
+        else => 0,
+    };
+}
+
+/// Days since 1970-01-01 for a Gregorian date (Howard Hinnant's days_from_civil, public domain).
+fn days_from_civil(year_in: i64, month: u8, day: u8) i64 {
+    const y = year_in - @intFromBool(month <= 2);
+    const era = @divFloor(y, 400);
+    const yoe: u64 = @intCast(y - era * 400);
+    const m: u64 = month;
+    const d: u64 = day;
+    const doy = (153 * (if (m > 2) m - 3 else m + 9) + 2) / 5 + d - 1;
+    const doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + @as(i64, @intCast(doe)) - 719468;
 }
 
 /// The scripts of the folder: names without .txt, sorted, lib/ left out.
@@ -1158,19 +1374,126 @@ fn finish(ctx: *Ctx, job: *Job, end_code: ?u8, end_why: ?[]const u8) Fatal!void 
             why = "no view comparison totals";
         }
     }
+    const elapsed_ms: u64 = @intCast(@max(0, ctx.now_ms() - job.started_ms));
+    const stderr = try read_or_empty(ctx, ctx.handles.items[job.handle].stderr);
     if (code != null and code.? == 0) {
+        if (first_leak_line(stderr)) |leak_line| {
+            code = 1;
+            why = try ctx.arena.print("memory leak: {s}", .{leak_line});
+        }
+    }
+    if (code != null and code.? == 0 and elapsed_ms > ctx.budget_ms) {
+        code = 1;
+        why = try ctx.arena.print("over budget ({s} > {s})", .{
+            try fmt_sec_ms(ctx.arena, elapsed_ms),
+            try fmt_sec_ms(ctx.arena, ctx.budget_ms),
+        });
+    }
+    const passed = code != null and code.? == 0;
+    try ctx.timings.append(ctx.arena, .{
+        .name = job.name,
+        .elapsed_ms = elapsed_ms,
+        .status = if (passed) .ok else .fail,
+    });
+    const dur = try fmt_sec(ctx.arena, elapsed_ms);
+    if (passed) {
         ctx.passed += 1;
-        try ctx.out.print("ok   {s}\n", .{job.name});
+        try ctx.out.print("ok   {s} ({s})\n", .{ job.name, dur });
         return;
     }
     ctx.failed += 1;
-    const stderr = try read_or_empty(ctx, ctx.handles.items[job.handle].stderr);
     const tail = try tail_of(ctx, job.lines.items, stderr);
     const reason = why orelse if (code) |c|
         try ctx.arena.print("exit {d}", .{c})
     else
         "exit nil";
-    try ctx.out.print("FAIL {s}: {s}\n{s}\n", .{ job.name, reason, tail });
+    if (tail.len > 0) {
+        try ctx.out.print("FAIL {s} ({s}): {s}\n{s}\n", .{ job.name, dur, reason, tail });
+    } else {
+        try ctx.out.print("FAIL {s} ({s}): {s}\n", .{ job.name, dur, reason });
+    }
+}
+
+/// First stderr line containing SafeAllocator's leak report, bounded to TAIL_BYTES_MAX, or null.
+fn first_leak_line(stderr: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, stderr, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.find(u8, line, LEAK_MARKER) != null) {
+            return line[0..@min(line.len, TAIL_BYTES_MAX)];
+        }
+    }
+    return null;
+}
+
+fn fmt_sec(arena: Allocator, ms: u64) Allocator.Error![]const u8 {
+    return arena.print("{d}.{d:0>2}s", .{ ms / 1000, (ms % 1000) / 10 });
+}
+
+fn fmt_sec_ms(arena: Allocator, ms: u64) Allocator.Error![]const u8 {
+    return arena.print("{d}.{d:0>3}s", .{ ms / 1000, ms % 1000 });
+}
+
+fn timing_desc(_: void, a: Timing, b: Timing) bool {
+    if (a.elapsed_ms != b.elapsed_ms) return a.elapsed_ms > b.elapsed_ms;
+    return std.mem.order(u8, a.name, b.name) == .lt;
+}
+
+fn sorted_timings(ctx: *Ctx) Fatal!struct { []const Timing, u64, u64, u64 } {
+    const items = try ctx.arena.dupe(Timing, ctx.timings.items);
+    std.mem.sort(Timing, items, {}, timing_desc);
+    var sum_ms: u64 = 0;
+    for (items) |t| sum_ms += t.elapsed_ms;
+    const wall_ms: u64 = @intCast(@max(1, ctx.now_ms() - ctx.run_started_ms));
+    const par_x100: u64 = (sum_ms * 100) / wall_ms;
+    return .{ items, sum_ms, wall_ms, par_x100 };
+}
+
+fn write_timing_summary(ctx: *Ctx) Fatal!void {
+    if (ctx.timings.items.len == 0) return;
+    const items, const sum_ms, const wall_ms, const par_x100 = try sorted_timings(ctx);
+    try ctx.out.print("headless times: sum {s}, wall {s}, parallel {d}.{d:0>2}x ({d} scripts)\n", .{
+        try fmt_sec(ctx.arena, sum_ms),
+        try fmt_sec(ctx.arena, wall_ms),
+        par_x100 / 100,
+        par_x100 % 100,
+        items.len,
+    });
+    try ctx.out.print("headless slowest:\n", .{});
+    const show = @min(items.len, SLOWEST_COUNT);
+    for (items[0..show]) |t| {
+        try ctx.out.print("  {s} {s}\n", .{ t.name, try fmt_sec(ctx.arena, t.elapsed_ms) });
+    }
+}
+
+fn write_times_file(ctx: *Ctx, path: []const u8) Fatal!void {
+    const items, const sum_ms, const wall_ms, const par_x100 = try sorted_timings(ctx);
+    var buf: Io.Writer.Allocating = .init(ctx.arena);
+    const w = &buf.writer;
+    try w.writeAll("# script\tms\tstatus\n");
+    for (items) |t| {
+        const status_text: []const u8 = switch (t.status) {
+            .ok => "ok",
+            .fail => "fail",
+        };
+        try w.print("{s}\t{d}\t{s}\n", .{ t.name, t.elapsed_ms, status_text });
+    }
+    try w.print("# sum_ms={d} wall_ms={d} parallel={d}.{d:0>2} scripts={d}\n", .{
+        sum_ms, wall_ms, par_x100 / 100, par_x100 % 100, items.len,
+    });
+    try write_file(ctx, path, buf.written());
+}
+
+fn write_stale_skips(ctx: *Ctx) Fatal!void {
+    if (ctx.stale_skips.items.len == 0) return;
+    try ctx.out.print("headless stale SKIP (> {d}d): {d}\n", .{
+        SKIP_MAX_AGE_DAYS, ctx.stale_skips.items.len,
+    });
+    for (ctx.stale_skips.items) |s| {
+        try ctx.out.print("  {s} ({s}, {d}d, {s})\n", .{
+            s.name, s.date, s.age_days, s.class.text(),
+        });
+    }
 }
 
 /// The four numbers of `views: B builds, R replays, C compares, M mismatches`, or null.
@@ -1349,9 +1672,10 @@ fn poll(ctx: *Ctx, job: *Job) Fatal!bool {
             }
         },
     }
-    if (ctx.now_ms() - job.started_ms > TIMEOUT_S * 1000) {
+    if (ctx.now_ms() - job.started_ms > @as(i64, ctx.timeout_s) * 1000) {
         ctx.handles.items[job.handle].kill(ctx.io);
-        try finish(ctx, job, null, std.fmt.comptimePrint("timed out after {d} s", .{TIMEOUT_S}));
+        const why = try ctx.arena.print("timed out after {d} s", .{ctx.timeout_s});
+        try finish(ctx, job, null, why);
         return true;
     }
     return false;
@@ -1410,7 +1734,7 @@ fn continue_setup(
             try argv.appendSlice(c.arena, &.{ "nice", "-n", "10", c.gui, "--headless", f });
             try argv.appendSlice(c.arena, flags);
             try argv.append(c.arena, folder);
-            const r = try run(c, try clean(c, argv.items, v), w, TIMEOUT_S);
+            const r = try run(c, try clean(c, argv.items, v), w, c.timeout_s);
             const exit_text = if (r.exit) |e| try c.arena.print("{d}", .{e}) else "nil";
             try c.expect(r.exit != null and r.exit.? == code, "startup {s} {s}: exit {s}, " ++
                 "expected {d}\n{s}\n{s}", .{
@@ -1730,9 +2054,9 @@ fn body(ctx: *Ctx, scripts: []const []const u8) BodyError!void {
             continue;
         };
         const real = try real_args(ctx, file);
-        if (skips.get(short)) |why| {
+        if (skips.get(short)) |entry| {
             if (!named) {
-                try ctx.skip(short, why);
+                try ctx.skip(short, entry.reason);
                 continue;
             }
         }
@@ -1749,6 +2073,7 @@ fn body(ctx: *Ctx, scripts: []const []const u8) BodyError!void {
             });
         }
     }
+    ctx.run_started_ms = ctx.now_ms();
     const jobs_max: usize = if (ctx.real) 1 else ctx.jobs_max;
     var running: std.ArrayList(*Job) = .empty;
     var next_index: usize = 1;
@@ -1759,7 +2084,7 @@ fn body(ctx: *Ctx, scripts: []const []const u8) BodyError!void {
     for (queue.items) |*job| job.out = .init(ctx.arena);
     // A setup failure stops the run: the lines of the started jobs still print.
     errdefer print_rest(out, queue.items, printed);
-    const rounds = queue.items.len * (TIMEOUT_S * 1000 / POLL_MS + 10);
+    const rounds = queue.items.len * (@as(usize, ctx.timeout_s) * 1000 / POLL_MS + 10);
     for (0..rounds) |_| {
         while (running.items.len < jobs_max and next_index <= queue.items.len) {
             const job = &queue.items[next_index - 1];
@@ -1989,15 +2314,189 @@ test "headless: a script by name and by a suite path with . and .. parts, and a 
         try testing.expectEqualStrings(file, found);
     }
     try testing.expectEqual(null, try suite_name(&ctx, "no_such_script"));
-    const entry = skip_entry("  btw : the mode picker \r").?;
-    try testing.expectEqualStrings("btw", entry[0]);
-    try testing.expectEqualStrings("the mode picker", entry[1]);
+    const entry = skip_entry("  btw : 2026-12-03 product-defect : the mode picker \r").?;
+    try testing.expectEqualStrings("btw", entry.name);
+    try testing.expectEqualStrings("2026-12-03", entry.date);
+    try testing.expectEqual(SkipClass.product_defect, entry.class);
+    try testing.expectEqualStrings("the mode picker", entry.reason);
     try testing.expectEqual(null, skip_entry("btw:"));
+    try testing.expectEqual(null, skip_entry("btw: the mode picker"));
+    try testing.expectEqual(null, skip_entry("btw: 2026-12-03 unknown-class: reason"));
+    try testing.expectEqual(null, skip_entry("btw: 2026-02-30 product-defect: bad date"));
     try testing.expectEqual(4242, loopback_port("http://127.0.0.1:4242/v1").?);
     try testing.expectEqual(null, loopback_port("http://127.0.0.1:70000/v1"));
     try testing.expectEqual(
         [4]u64{ 3, 2, 1, 0 },
         view_counts("views: 3 builds, 2 replays, 1 compares, 0 mismatches").?,
+    );
+}
+
+test "headless: leak on stderr fails the script and summary lists slowest" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try safe_root.create(arena, testing.io, null);
+    defer remove_tree(base);
+    const gui = try common.join(arena, &.{ base, "ymir" });
+    const server = try common.join(arena, &.{ base, "ymir-server" });
+    const leak = "error(SafeAllocator): leaked [addr: 1, len: 64] allocated at:";
+    const script_body = try arena.print("#!/bin/sh\necho '{s}' >&2\nexit 0\n", .{leak});
+    try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = gui, .data = script_body });
+    try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = server, .data = "" });
+    const gui_file = try Io.Dir.cwd().openFile(testing.io, gui, .{});
+    defer gui_file.close(testing.io);
+    try gui_file.setPermissions(testing.io, .executable_file);
+    var environ: std.process.Environ.Map = .init(arena);
+    var out_writer: Io.Writer.Allocating = .init(arena);
+    var err_writer: Io.Writer.Allocating = .init(arena);
+    var ctx: Ctx = .{
+        .arena = arena,
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .out = .{ .out = &out_writer.writer, .err = &err_writer.writer },
+        .environ = &environ,
+        .cwd = try std.process.currentPathAlloc(testing.io, arena),
+        .clock = .now(testing.io, .awake),
+    };
+    const code = try check(&ctx, gui, &.{"stop_marker"});
+    try testing.expectEqual(1, code);
+    try testing.expect(std.mem.find(u8, out_writer.written(), "stop_marker") != null);
+    try testing.expect(std.mem.find(u8, out_writer.written(), leak) != null);
+    try testing.expect(std.mem.find(u8, out_writer.written(), "headless slowest:") != null);
+}
+
+fn make_fake_gui(arena: Allocator, dir: []const u8, body_text: []const u8) ![]const u8 {
+    const gui = try common.join(arena, &.{ dir, "ymir" });
+    const server = try common.join(arena, &.{ dir, "ymir-server" });
+    try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = gui, .data = body_text });
+    try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = server, .data = "" });
+    const file = try Io.Dir.cwd().openFile(testing.io, gui, .{});
+    defer file.close(testing.io);
+    try file.setPermissions(testing.io, .executable_file);
+    return gui;
+}
+
+test "headless: over budget fails with both numbers and times file records scripts" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try safe_root.create(arena, testing.io, null);
+    defer remove_tree(base);
+    const gui = try make_fake_gui(arena, base, "#!/bin/sh\nsleep 0.08\nexit 0\n");
+    const times_file = try common.join(arena, &.{ base, "headless-times.txt" });
+    var environ: std.process.Environ.Map = .init(arena);
+    var out_writer: Io.Writer.Allocating = .init(arena);
+    var err_writer: Io.Writer.Allocating = .init(arena);
+    var ctx: Ctx = .{
+        .arena = arena,
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .out = .{ .out = &out_writer.writer, .err = &err_writer.writer },
+        .environ = &environ,
+        .cwd = try std.process.currentPathAlloc(testing.io, arena),
+        .clock = .now(testing.io, .awake),
+        .budget_ms = 20,
+        .times_path = times_file,
+    };
+    const code = try check(&ctx, gui, &.{"stop_marker"});
+    try testing.expectEqual(1, code);
+    const out = out_writer.written();
+    try testing.expect(std.mem.find(u8, out, "FAIL stop_marker") != null);
+    try testing.expect(std.mem.find(u8, out, "over budget (") != null);
+    try testing.expect(std.mem.find(u8, out, " > 0.020s)") != null);
+    try testing.expect(std.mem.find(u8, out, "headless times: sum ") != null);
+    try testing.expect(std.mem.find(u8, out, "headless slowest:\n  stop_marker ") != null);
+    const saved = try Io.Dir.cwd().readFileAlloc(testing.io, times_file, arena, .limited(4096));
+    try testing.expect(std.mem.find(u8, saved, "# script\tms\tstatus\n") != null);
+    try testing.expect(std.mem.find(u8, saved, "stop_marker\t") != null);
+    try testing.expect(std.mem.find(u8, saved, "\tfail\n") != null);
+    try testing.expect(std.mem.find(u8, saved, "# sum_ms=") != null);
+}
+
+test "headless: slowest list orders scripts and lists SKIP lines older than 14 days" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try safe_root.create(arena, testing.io, null);
+    defer remove_tree(base);
+    const skip_path = try common.join(arena, &.{ base, "SKIP" });
+    try Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = skip_path,
+        .data = "# header\n" ++
+            "fresh: 2026-11-21 product-defect: at 14 days\n" ++
+            "old_one: 2026-11-20 script-timing: at 15 days\n" ++
+            "very_old: 2026-10-01 real-resource: at 65 days\n",
+    });
+    var environ: std.process.Environ.Map = .init(arena);
+    var out_writer: Io.Writer.Allocating = .init(arena);
+    var err_writer: Io.Writer.Allocating = .init(arena);
+    var ctx: Ctx = .{
+        .arena = arena,
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .out = .{ .out = &out_writer.writer, .err = &err_writer.writer },
+        .environ = &environ,
+        .cwd = base,
+        .folder = base,
+        .clock = .now(testing.io, .awake),
+        .today_day = parse_date_day("2026-12-05").?,
+    };
+    const skips = try read_skips(&ctx);
+    try testing.expectEqual(3, skips.count());
+    try ctx.timings.appendSlice(arena, &.{
+        .{ .name = "fast_one", .elapsed_ms = 250, .status = .ok },
+        .{ .name = "slow_one", .elapsed_ms = 3400, .status = .ok },
+        .{ .name = "mid_one", .elapsed_ms = 1100, .status = .ok },
+    });
+    try write_timing_summary(&ctx);
+    try write_stale_skips(&ctx);
+    const out = out_writer.written();
+    const slow_idx = std.mem.find(u8, out, "  slow_one 3.40s\n").?;
+    const mid_idx = std.mem.find(u8, out, "  mid_one 1.10s\n").?;
+    const fast_idx = std.mem.find(u8, out, "  fast_one 0.25s\n").?;
+    try testing.expect(slow_idx < mid_idx and mid_idx < fast_idx);
+    try testing.expect(std.mem.find(u8, out, "headless stale SKIP (> 14d): 2\n") != null);
+    try testing.expect(
+        std.mem.find(u8, out, "  old_one (2026-11-20, 15d, script-timing)\n") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, out, "  very_old (2026-10-01, 65d, real-resource)\n") != null,
+    );
+    try testing.expect(std.mem.find(u8, out, "fresh") == null);
+    const cli = try parse_cli(&.{
+        "headless_check", "ymir", "--jobs", "2", "--times", "/tmp/t.txt", "--budget-ms", "5000",
+        "stop_marker",
+    });
+    try testing.expectEqual(2, cli.jobs_max);
+    try testing.expectEqualStrings("/tmp/t.txt", cli.times_path.?);
+    try testing.expectEqual(5000, cli.budget_ms);
+    try testing.expectEqual(1, cli.scripts.len);
+    try testing.expectError(error.Usage, parse_cli(&.{ "headless_check", "ymir", "--bad", "1" }));
+}
+
+test "headless: debug mode gets debug budget and timeout while --budget-ms overrides" {
+    const debug_cli = try parse_cli(&.{ "headless_check", "ymir", "--mode", "debug" });
+    try testing.expectEqual(BuildMode.debug, debug_cli.mode);
+    try testing.expectEqual(DEBUG_BUDGET_MS, debug_cli.budget_ms);
+    try testing.expectEqual(DEBUG_TIMEOUT_S, debug_cli.timeout_s);
+    for ([_][]const u8{ "safe", "fast", "small" }) |mode| {
+        const rel = try parse_cli(&.{ "headless_check", "ymir", "--mode", mode });
+        try testing.expectEqual(RELEASE_BUDGET_MS, rel.budget_ms);
+        try testing.expectEqual(RELEASE_TIMEOUT_S, rel.timeout_s);
+    }
+    const override_after = try parse_cli(&.{
+        "headless_check", "ymir", "--mode", "debug", "--budget-ms", "7500",
+    });
+    try testing.expectEqual(7500, override_after.budget_ms);
+    try testing.expectEqual(DEBUG_TIMEOUT_S, override_after.timeout_s);
+    const override_before = try parse_cli(&.{
+        "headless_check", "ymir", "--budget-ms", "7500", "--mode", "debug",
+    });
+    try testing.expectEqual(7500, override_before.budget_ms);
+    try testing.expectEqual(DEBUG_TIMEOUT_S, override_before.timeout_s);
+    try testing.expectError(
+        error.Usage,
+        parse_cli(&.{ "headless_check", "ymir", "--mode", "bogus" }),
     );
 }
 

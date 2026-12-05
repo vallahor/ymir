@@ -369,12 +369,14 @@ fn gate_in_root(
         options.case_jobs
     else
         2 * @as(u32, options.jobs);
+    const headless_times = try common.join(arena, &.{ out, "headless-times.txt" });
     for (std.enums.values(Step)) |step| {
         if (!options.steps.contains(step)) continue;
         const argv = try step_argv(arena, step, .{
             .zig = options.zig,
             .jobs = jobs,
             .case_jobs = case_jobs,
+            .headless_times = headless_times,
             .conformance = options.steps.contains(.conformance),
         });
         const log = try common.join(arena, &.{ out, try arena.print("{t}.log", .{step}) });
@@ -433,6 +435,7 @@ const StepInputs = struct {
     zig: []const u8,
     jobs: []const u8,
     case_jobs: u32,
+    headless_times: []const u8,
     /// The conformance step runs too: the test step also compiles its server.
     conformance: bool,
 };
@@ -457,6 +460,7 @@ fn step_argv(arena: Allocator, step: Step, in: StepInputs) error{OutOfMemory}![]
             "-Doptimize=ReleaseSafe",
             j,
             try arena.print("-Dheadless_jobs={d}", .{in.case_jobs}),
+            try arena.print("-Dheadless_times={s}", .{in.headless_times}),
         }),
     };
 }
@@ -586,13 +590,14 @@ test "gate: the green tag needs every default step run and passed" {
     );
 }
 
-test "gate: the headless step passes the case jobs" {
+test "gate: the headless step passes the case jobs and times file" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const argv = try step_argv(arena_state.allocator(), .headless, .{
         .zig = "zig",
         .jobs = "-j2",
         .case_jobs = 4,
+        .headless_times = "/out/gate-12345678/headless-times.txt",
         .conformance = true,
     });
     const want = [_][]const u8{
@@ -603,6 +608,7 @@ test "gate: the headless step passes the case jobs" {
         "-Doptimize=ReleaseSafe",
         "-j2",
         "-Dheadless_jobs=4",
+        "-Dheadless_times=/out/gate-12345678/headless-times.txt",
     };
     try std.testing.expectEqual(want.len, argv.len);
     for (want, argv) |w, got| try std.testing.expectEqualStrings(w, got);
@@ -617,6 +623,7 @@ test "gate: the test step compiles the conformance server only when conformance 
         .zig = "zig",
         .jobs = "-j2",
         .case_jobs = 4,
+        .headless_times = "/out/gate-12345678/headless-times.txt",
         .conformance = true,
     };
     const both = try step_argv(arena, .@"test", in);
