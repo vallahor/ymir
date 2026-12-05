@@ -13,11 +13,10 @@ move "=Unnamed worker" #3
 wait "Its cleanup waits for you:"
 expect "Its cleanup waits for you:" #1
 expect-not "Its cleanup waits for you:" #2
-expect "=Description: No description available."
-expect-not "Description:" #2
+expect-not "Description:"
+expect-not "No description available."
 expect-not "and a second line of why"
 dump "Its cleanup waits for you:"
-dump "Description:"
 click "=Unnamed worker" #3
 wait "Keep files"
 # A modal covers the worker row: moving onto that row must not revive its hover card.

@@ -1880,6 +1880,7 @@ fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Err
         worker.display = identity.display_len > 0;
         if (identity.name_len) |len| worker.name = identity.name[0..len];
         worker.description = app.workers.description(i);
+        worker.task = app.workers.meta[i].task.get();
         worker.snapshot = app.workers.snapshot(i);
         worker.result = app.workers.meta[i].result.get();
         worker.progress = app.workers.meta[i].plan_summary.get();
@@ -1892,6 +1893,7 @@ fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Err
         }
     } else {
         const bg = &app.side.background.meta[i];
+        worker.task = bg.task.get();
         worker.snapshot = .{
             .state = state,
             .role = bg.role,
