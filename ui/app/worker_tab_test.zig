@@ -368,8 +368,8 @@ test "worker tab rules: leaving an unpinned tab closes it, a pinned tab stays" {
     try T.expectEqualStrings("w_b", app.worker_tab_id(app.active_worker_tab().?));
 }
 
-// no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04: supervisor
-// diamond, worker square, reviewer eye, oracle glasses.
+// no reference test: lesson 206 (sidebar-role-icons), user decisions 2026-12-04: supervisor
+// diamond, worker square, reviewer circle, oracle triangle.
 test "worker tab rules: each role shows its own icon in its tab and its sidebar row" {
     var app: App = .init(gpa);
     defer app.deinit();
@@ -403,13 +403,13 @@ test "worker tab rules: each role shows its own icon in its tab and its sidebar 
     try T.expect(has(plain_tab, .square));
     try T.expect(!has(plain_tab, .diamond));
     try T.expect(has(try icons_in(ctx, "worker_tab_1", &buffer), .diamond));
-    try T.expect(has(try icons_in(ctx, "worker_tab_2", &buffer), .glasses));
-    try T.expect(has(try icons_in(ctx, "worker_tab_3", &buffer), .eye));
+    try T.expect(has(try icons_in(ctx, "worker_tab_2", &buffer), .triangle));
+    try T.expect(has(try icons_in(ctx, "worker_tab_3", &buffer), .circle));
     // Sidebar rows: the role icon is the row's only icon; no arrow is left.
     try T.expectEqualSlices(Icon, &.{.square}, try icons_in(ctx, "child_0_0", &buffer));
     try T.expectEqualSlices(Icon, &.{.diamond}, try icons_in(ctx, "child_0_1", &buffer));
-    try T.expectEqualSlices(Icon, &.{.glasses}, try icons_in(ctx, "child_0_2", &buffer));
-    try T.expectEqualSlices(Icon, &.{.eye}, try icons_in(ctx, "child_0_3", &buffer));
+    try T.expectEqualSlices(Icon, &.{.triangle}, try icons_in(ctx, "child_0_2", &buffer));
+    try T.expectEqualSlices(Icon, &.{.circle}, try icons_in(ctx, "child_0_3", &buffer));
 }
 
 // no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04.

@@ -2898,7 +2898,7 @@ fn ink_half(icon: Icon, pixels: f32) ymui.metrics.Point {
     const grid: ymui.metrics.Point = switch (icon) {
         .square => .{ .x = 10, .y = 10 },
         .pyramid => .{ .x = 10.8, .y = 11 },
-        .eye, .glasses => .{ .x = 11, .y = 8 },
+        .triangle => .{ .x = 11, .y = 10 },
         .message_square => .{ .x = 11, .y = 10.4 },
         else => .{ .x = 11, .y = 11 },
     };

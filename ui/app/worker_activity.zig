@@ -712,15 +712,15 @@ pub fn worker_center_label(
     }
 }
 
-/// The icon of a worker's role, in its sidebar row, its card and its tab (user decision
-/// 2026-12-04, lesson 205): supervisor `diamond`, worker `square` (the reference's
-/// worker_role_icon, src/gui/app_worker_metadata.odin:10-19), reviewer `eye`, oracle
-/// `glasses`. The shape names the role; the status changes only its color.
+/// The icon of a worker's role, in its sidebar row, its card and its tab (user decisions
+/// 2026-12-04, lesson 206): supervisor `diamond`, worker `square` (the reference's
+/// worker_role_icon, src/gui/app_worker_metadata.odin:10-19), reviewer `circle`, oracle
+/// `triangle`. The shape names the role; the status changes only its color.
 pub fn worker_role_icon(role: WorkerRole, specialty: WorkerSpecialty) Icon {
     return switch (role) {
         .supervisor => .diamond,
-        .oracle => .glasses,
-        .worker, .unknown => if (specialty == .review) .eye else .square,
+        .oracle => .triangle,
+        .worker, .unknown => if (specialty == .review) .circle else .square,
     };
 }
 
@@ -1108,14 +1108,14 @@ test "worker_activity_text: lifecycle overrides outrank observed activity phase"
     }, &buf));
 }
 
-// no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04.
+// no reference test: lesson 206 (sidebar-role-icons), user decisions 2026-12-04.
 test "worker role icon: each role has its own shape" {
     try testing.expectEqual(Icon.diamond, worker_role_icon(.supervisor, .unknown));
     try testing.expectEqual(Icon.square, worker_role_icon(.worker, .unknown));
     try testing.expectEqual(Icon.square, worker_role_icon(.unknown, .unknown));
     try testing.expectEqual(Icon.square, worker_role_icon(.worker, .scout));
-    try testing.expectEqual(Icon.eye, worker_role_icon(.worker, .review));
-    try testing.expectEqual(Icon.glasses, worker_role_icon(.oracle, .unknown));
+    try testing.expectEqual(Icon.circle, worker_role_icon(.worker, .review));
+    try testing.expectEqual(Icon.triangle, worker_role_icon(.oracle, .unknown));
 }
 
 // no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04.
