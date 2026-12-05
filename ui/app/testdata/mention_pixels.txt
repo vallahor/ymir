@@ -66,16 +66,16 @@ scissor_end 0,0 0x0
 border 268,390 622x96 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-popup_shadow 268,342 584x48 z=10
-rectangle 268,342 584x48 z=10 color=raised radius=card tag=mention
-scissor_start 272,346 576x20 z=10
-rectangle 272,346 576x20 z=10 color=selection radius=none tag=mention_selected
-text 272,346 16x16 z=10 role=mono color=accent "sr" tag=palette_match
-text 288,346 80x16 z=10 role=mono color=strong "c/main.zig"
+popup_shadow 268,340 584x50 z=10
+rectangle 268,340 584x50 z=10 color=raised radius=card tag=mention
+scissor_start 272,344 576x20 z=10
+rectangle 272,344 576x20 z=10 color=selection radius=round tag=mention_selected
+text 272,344 16x16 z=10 role=mono color=accent "sr" tag=palette_match
+text 288,344 80x16 z=10 role=mono color=strong "c/main.zig"
 scissor_end 0,0 0x0
 scissor_start 272,366 576x20 z=10
 text 272,366 16x16 z=10 role=mono color=accent "sr" tag=palette_match
 text 288,366 72x16 z=10 role=mono color=text "c/app.zig"
 scissor_end 0,0 0x0
-border 268,342 584x48 color=border_focus kind=thin radius=card width=1,1,1,1 tag=mention
+border 268,340 584x50 color=border_focus kind=thin radius=card width=1,1,1,1 tag=mention
 caret 336,400 1x16 shape=bar

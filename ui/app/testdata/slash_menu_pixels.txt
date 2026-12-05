@@ -66,32 +66,32 @@ scissor_end 0,0 0x0
 border 268,390 622x96 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-popup_shadow 288,258 560x138 z=10
-rectangle 288,258 560x138 z=10 color=surface radius=card tag=menu
-scissor_start 292,262 552x26 z=10
-rectangle 292,262 552x26 z=10 color=selection radius=round tag=menu_selected
-scissor_start 300,267 66x16 z=10
-text 300,267 64x16 z=10 role=ui color=text "/compact"
+popup_shadow 288,250 560x146 z=10
+rectangle 288,250 560x146 z=10 color=surface radius=card tag=menu
+scissor_start 292,254 552x26 z=10
+rectangle 292,254 552x26 z=10 color=selection radius=round tag=menu_selected
+scissor_start 300,259 66x16 z=10
+text 300,259 64x16 z=10 role=ui color=text "/compact"
 scissor_end 0,0 0x0
-text 376,268 455x14 z=10 role=small color=faint "Compress the context now (one summary of the older steps; not se…" tag=menu_detail
+text 376,260 455x14 z=10 role=small color=faint "Compress the context now (one summary of the older steps; not se…" tag=menu_detail
 scissor_end 0,0 0x0
-scissor_start 292,288 552x26 z=10
-scissor_start 300,293 34x16 z=10
-text 300,293 32x16 z=10 role=ui color=text "/btw"
+scissor_start 292,282 552x26 z=10
+scissor_start 300,287 34x16 z=10
+text 300,287 32x16 z=10 role=ui color=text "/btw"
 scissor_end 0,0 0x0
-text 344,294 329x14 z=10 role=small color=faint "Ask on the side, in a copy of this session (⌘N)" tag=menu_detail
+text 344,288 329x14 z=10 role=small color=faint "Ask on the side, in a copy of this session (⌘N)" tag=menu_detail
 scissor_end 0,0 0x0
-scissor_start 292,314 552x26 z=10
-scissor_start 300,319 42x16 z=10
-text 300,319 40x16 z=10 role=ui color=text "/plan"
+scissor_start 292,310 552x26 z=10
+scissor_start 300,315 42x16 z=10
+text 300,315 40x16 z=10 role=ui color=text "/plan"
 scissor_end 0,0 0x0
-text 352,320 273x14 z=10 role=small color=faint "Show the project's plan here (not sent)" tag=menu_detail
+text 352,316 273x14 z=10 role=small color=faint "Show the project's plan here (not sent)" tag=menu_detail
 scissor_end 0,0 0x0
-scissor_start 292,340 552x26 z=10
-scissor_start 300,345 58x16 z=10
-text 300,345 56x16 z=10 role=ui color=text "/review"
+scissor_start 292,338 552x26 z=10
+scissor_start 300,343 58x16 z=10
+text 300,343 56x16 z=10 role=ui color=text "/review"
 scissor_end 0,0 0x0
-text 368,346 105x14 z=10 role=small color=faint "Review the diff" tag=menu_detail
+text 368,344 105x14 z=10 role=small color=faint "Review the diff" tag=menu_detail
 scissor_end 0,0 0x0
 scissor_start 292,366 552x26 z=10
 scissor_start 300,371 122x16 z=10
@@ -99,5 +99,5 @@ text 300,371 120x16 z=10 role=ui color=text "/skill:zig-lang"
 scissor_end 0,0 0x0
 text 432,372 196x14 z=10 role=small color=faint "Zig 0.17.1 core for any task" tag=menu_detail
 scissor_end 0,0 0x0
-border 288,258 560x138 color=focus kind=thin radius=card width=1,1,1,1 tag=menu
+border 288,250 560x146 color=focus kind=thin radius=card width=1,1,1,1 tag=menu
 caret 288,400 1x16 shape=bar

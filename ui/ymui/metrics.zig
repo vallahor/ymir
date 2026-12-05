@@ -389,8 +389,12 @@ test "ymui metrics: the cell and pixel scales" {
     const cells = Metrics.cells(80, 24);
     try std.testing.expectEqual(Unit.cell, cells.unit);
     try std.testing.expectEqual(80, cells.size.width);
-    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3, 0, 1, 1, 1, 1, 0, 0, 0, 1, 1, 2, 3, 4, 0 };
-    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5, 1, 6, 6, 9, 18, 24, 24, 32, 6 };
+    const cell_steps = [_]u16{
+        0, 0, 1, 1, 2, 3, 0, 1, 1, 1, 1, 0, 0, 0, 1, 1, 2, 3, 4, 0, 0, 1,
+    };
+    const pixel_steps = [_]u16{
+        0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5, 1, 6, 6, 9, 18, 24, 24, 32, 6, 2, 4,
+    };
     const pixels = Metrics.pixels(.{ .width = 800, .height = 600 }, 1);
     const doubled = Metrics.pixels(.{ .width = 800, .height = 600 }, 2);
     for (std.enums.values(Space), cell_steps, pixel_steps) |token, cell_step, pixel_step| {

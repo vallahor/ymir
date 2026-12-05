@@ -40,18 +40,18 @@ rectangle 260,34 48x30 color=tab_active radius=round tag=main_tab
 text 270,41.5 28x14 role=small color=text "Main"
 text 316,41.5 14x14 role=ui color=muted "+" icon=plus
 rectangle 260,64 638x434 color=background radius=card
-scissor_start 280,250 598x20
+scissor_start 280,248 598x20
 scissor_end 0,0 0x0
-rectangle 260,270 638x120 color=raised radius=card tag=card
-scissor_start 264,274 630x112
-text 264,274 80x16 role=bold color=warning "Choose one"
-text 264,290 104x16 role=ui color=text "Pick a branch" tag=card_reason
-rectangle 264,306 630x32 color=selection radius=round
-text 272,314 56x16 role=ui color=strong "1  main"
+rectangle 260,268 638x122 color=raised radius=card tag=card
+scissor_start 264,272 630x114
+text 264,272 80x16 role=bold color=warning "Choose one"
+text 264,288 104x16 role=ui color=text "Pick a branch" tag=card_reason
+rectangle 264,304 630x32 color=selection radius=round
+text 272,312 56x16 role=ui color=strong "1  main"
 text 272,346 48x16 role=ui color=text "2  dev"
 text 264,370 224x16 role=ui color=faint "↑↓ Enter choose · Esc cancel"
 scissor_end 0,0 0x0
-border 260,270 638x120 color=border_focus kind=thin radius=card width=1,1,1,1 tag=card
+border 260,268 638x122 color=border_focus kind=thin radius=card width=1,1,1,1 tag=card
 scissor_start 268,390 622x96
 rectangle 268,390 622x96 color=input radius=pill tag=prompt_card
 scissor_start 274,394 610x56

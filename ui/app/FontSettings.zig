@@ -326,8 +326,8 @@ fn draw_menu(self: *FontSettings, ctx: *Context, field_id: Id, which: Family, w:
         .card(.{
             .tag = "font_menu",
             .direction = .column,
-            .padding = .sm,
-            .gap = .xs,
+            .padding = .menu_hover_inset,
+            .gap = .menu_row_gap,
             .width = .{ .fixed = width },
             .fill = .surface,
             .border = .thin,
@@ -369,6 +369,7 @@ fn draw_menu(self: *FontSettings, ctx: *Context, field_id: Id, which: Family, w:
     const window = try ymui.scroll.scroll_list_begin(ctx, @src(), count, .{
         .rows = shown_rows,
         .row_height = row_h,
+        .gap = .menu_row_gap,
         .reveal = self.cursor,
     });
     defer ymui.scroll.scroll_list_end(ctx);
