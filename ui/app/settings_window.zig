@@ -898,7 +898,7 @@ pub const Window = struct {
         const list = try ymui.scroll.scroll_list_begin(ctx, @src(), @intCast(lines.items.len), .{
             .rows = sizes.rows(reserve, sizes.nav_row + sizes.nav_gap),
             .row_height = sizes.nav_row,
-            .gap = .xs,
+            .gap = .menu_row_gap,
             .reveal = selected,
         });
         defer ymui.scroll.scroll_list_end(ctx);
@@ -955,6 +955,7 @@ pub const Window = struct {
             .tag = "settings_hits",
             .rows = rows,
             .row_height = row_height,
+            .gap = .menu_row_gap,
             .reveal = window.cursor,
         });
         defer ymui.scroll.scroll_list_end(ctx);

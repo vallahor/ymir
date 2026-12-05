@@ -169,14 +169,19 @@ pub const SkillsMenu = struct {
         const available = skill_count(palette, false);
         const text = available_label(&buffer, available, false);
         const loaded = skill_count(palette, true);
-        const pad = ctx.metrics.gap(.sm);
+        const pad = ctx.metrics.gap(.menu_hover_inset);
         const row = scaled(ctx, ROW_HEIGHT);
+        const row_gap = ctx.metrics.gap(.menu_row_gap);
+        const pitch = row + row_gap;
         const gap = scaled(ctx, 4);
         const separator_height = scaled(ctx, SEPARATOR_HEIGHT);
-        const room = status.y - scaled(ctx, 40) - 2 * row - 2 * pad - separator_height;
-        const limit: u32 = @intFromFloat(@min(ROWS_SHOWN, @max(1, @floor(room / row))));
+        const room = status.y - scaled(ctx, 40) - 2 * row - 2 * pad -
+            separator_height - 2 * row_gap;
+        const limit: u32 = @intFromFloat(@min(ROWS_SHOWN, @max(1, @floor(room / pitch))));
         const list = @min(@max(loaded, 1), limit);
-        const height = row * @as(f32, @floatFromInt(list + 2)) + separator_height + 2 * pad;
+        const gaps: f32 = @floatFromInt(list + 2);
+        const height = row * @as(f32, @floatFromInt(list + 2)) +
+            separator_height + gaps * row_gap + 2 * pad;
         const width = @min(status.width, main_width(ctx, palette, loaded, text, menu.removable));
         if (width <= 2 * pad or status.y < height + gap) return null;
         const right = chip.x + chip.width;
@@ -285,8 +290,10 @@ pub const SkillsMenu = struct {
         available: u32,
         hot: *?Hot,
     ) Error!?Choice {
-        const pad = ctx.metrics.gap(.sm);
+        const pad = ctx.metrics.gap(.menu_hover_inset);
         const row = scaled(ctx, ROW_HEIGHT);
+        const row_gap = ctx.metrics.gap(.menu_row_gap);
+        const pitch = row + row_gap;
         const gap = scaled(ctx, 4);
         const edge = scaled(ctx, 8);
         const right = main.x + main.width + gap;
@@ -296,10 +303,12 @@ pub const SkillsMenu = struct {
         const right_side = right_room >= wanted or right_room >= left_room;
         const width = @min(wanted, if (right_side) right_room else left_room);
         const bottom = main.y + main.height - row;
-        const room = @floor((bottom - edge - 2 * pad) / row);
+        const room = @floor((bottom - edge - 2 * pad + row_gap) / pitch);
         const limit: u32 = @intFromFloat(@min(ROWS_SHOWN, @max(0, room)));
         if (width <= 2 * pad or limit == 0) return null;
-        const height = 2 * pad + row * @as(f32, @floatFromInt(@min(available, limit)));
+        const shown = @min(available, limit);
+        const gaps: f32 = @floatFromInt(shown -| 1);
+        const height = 2 * pad + row * @as(f32, @floatFromInt(shown)) + gaps * row_gap;
         menu.sub_card = try popup_begin(ctx, "skills_sub", .{
             .x = if (right_side) right else main.x - gap - width,
             .y = bottom - height,
@@ -340,7 +349,7 @@ pub const SkillsMenu = struct {
         if (!menu.sub_shown) return null;
         var sub_tree = elements.open(ctx);
         const sub = try sub_tree.begin_free(ctx, div().at(@src()).flex_col().tag("skills_sub")
-            .w(.{ .fixed = width }));
+            .gap(.menu_row_gap).w(.{ .fixed = width }));
         defer sub.end(ctx);
         return skill_rows(ctx, palette, false, menu.sub_cursor, .{
             .lit = true,
@@ -366,7 +375,7 @@ pub const SkillsMenu = struct {
         if (available > 0) menu.sub_cursor = @min(menu.sub_cursor, available - 1);
         var tree = elements.open(ctx);
         const main_column = div().at(@src()).flex_col().tag("skills_main")
-            .w(.{ .fixed = main.width });
+            .gap(.menu_row_gap).w(.{ .fixed = main.width });
         const column = try tree.begin_free(ctx, if (main.pixel)
             main_column.overflow_x_hidden()
         else
@@ -438,7 +447,8 @@ fn popup_begin(ctx: *Context, tag: []const u8, box: ymui.metrics.Rect) Error!ymu
             .direction = .column,
             .width = .{ .fixed = box.width },
             .height = .{ .fixed = box.height },
-            .padding = .sm,
+            .padding = .menu_hover_inset,
+            .gap = .menu_row_gap,
             .fill = .surface,
             .border = .thin,
             .border_color = .border_focus,

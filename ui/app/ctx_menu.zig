@@ -317,7 +317,9 @@ pub const CtxMenu = struct {
         scale: f32,
     ) Rect {
         const w = CTX_W * scale;
-        const h = @as(f32, @floatFromInt(row_count)) * CTX_ROW * scale + 8 * scale;
+        const gaps: f32 = @floatFromInt(row_count -| 1);
+        const h = @as(f32, @floatFromInt(row_count)) * CTX_ROW * scale +
+            gaps * 2 * scale + 8 * scale;
         const pad = MARGIN * scale;
         const max_x = @max(viewport_w - w - pad, pad);
         const max_y = @max(viewport_h - h - pad, pad);
@@ -627,7 +629,8 @@ pub const CtxMenu = struct {
                 .tag = "ctx_menu",
                 .direction = .column,
                 .width = .{ .fixed = pop.width },
-                .padding = .sm,
+                .padding = .menu_hover_inset,
+                .gap = .menu_row_gap,
                 .fill = .surface,
                 .border = .thin,
                 .radius = .round,

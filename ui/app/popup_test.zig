@@ -1026,7 +1026,7 @@ test "access popup: anchored above the access chip with 4 two-line rows and no f
     try testing.expectEqual(.access, app.palette.level);
     const card = try picker_box(&screen, "palette");
     try testing.expectEqual(460, card.width);
-    try testing.expectEqual(208, card.height);
+    try testing.expectEqual(4 * 50 + 3 * 2 + 8, card.height);
     try testing.expectEqual(chip.x + chip.width, card.x + card.width);
     try testing.expectEqual(chip.y - 4, card.y + card.height);
     const recorded = screen.t.recorded();
@@ -1059,8 +1059,8 @@ test "model picker: models that come after it opens fill its list" {
     try screen.settle();
     try testing.expect(app.palette.shown);
     const list = try picker_box(&screen, "model_list");
-    // Six rows of 32 and one provider heading of 24.
-    try testing.expectEqual(6 * 32 + 24, list.height);
+    // Six rows of 32, one provider heading of 24, and six 2 px menu row gaps.
+    try testing.expectEqual(6 * 32 + 24 + 6 * 2, list.height);
     inline for (.{ "A", "B", "C", "D", "E", "F" }) |letter| {
         const name = "\"Model " ++ letter ++ "\"";
         try testing.expect(std.mem.find(u8, screen.t.recorded(), name) != null);
@@ -1632,7 +1632,10 @@ test "status More: the bar and the Skills card outline round corners; rows match
     try testing.expectEqual(9, separator.height);
     const available = ctx.box_of(ctx.find_tag("skills_available").?).?;
     try testing.expectEqual(28, available.height);
-    try testing.expectEqual(separator.y + separator.height, available.y);
+    try testing.expectEqual(
+        separator.y + separator.height + ctx.metrics.gap(.menu_row_gap),
+        available.y,
+    );
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Available skills (1)\"") != null);
     const chevron = icon_in(&frame, available, .chevron_right) orelse return error.MissingIcon;
     try testing.expectEqual(available.x + available.width - 8, chevron.x + chevron.width);

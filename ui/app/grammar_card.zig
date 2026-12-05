@@ -330,7 +330,8 @@ pub const GrammarCard = struct {
         const char_width = ctx.text_size(.ui, "x").width;
         const width = @min(char_width * WIDTH_CHARS, ctx.metrics.size.width - 2 * char_width);
         const column = try elements.open(ctx).begin_and_close(ctx, elements.div().at(@src())
-            .flex_col().tag("grammar_card").w(.{ .fixed = width }).overflow_x_hidden());
+            .flex_col().tag("grammar_card").gap(.menu_row_gap).w(.{ .fixed = width })
+            .overflow_x_hidden());
         defer column.end(ctx);
         _ = try ymui.label(ctx, @src(), card.heading(), .{
             .role = .bold,
