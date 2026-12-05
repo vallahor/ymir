@@ -23,6 +23,7 @@ const KeyHint = @import("kit/key_hint.zig");
 const Badge = @import("kit/badge.zig");
 const progress = @import("progress.zig");
 const Spinner = @import("kit/spinner.zig");
+const Tag = @import("kit/tag.zig");
 const chart = @import("chart.zig");
 const plot = @import("plot.zig");
 const elements = @import("elements.zig");
@@ -1575,11 +1576,11 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
         .{ .face = .{ .text = "List" } },
         .{ .face = .{ .text = "Grid" } },
     }, .{});
-    if (kit.content_tag and try badges.tag(ctx, @src(), "Zig", .{
+    if (kit.content_tag and (try Tag.draw(ctx, @src(), "Zig", .{
         .tone = .accent,
         .remove_tag = "content_remove",
         .remove_label = "Remove Zig",
-    })) {
+    })).removed) {
         kit.content_tag = false;
         ctx.refresh(@src());
     }
