@@ -1454,8 +1454,22 @@ fn start_with_options(
     const base = if (check_base) try coordinator.worktree_base(arena) else null;
     var buffer: [19]u8 = undefined;
     const id = if (request_run.len > 0) request_run else coordinator.new_id(&buffer);
+    const agent: run_module.Agent = if (args.of.len != 0) .reviewer else .worker;
+    const task_kind = resolve_task_kind(
+        explicit_kind,
+        step_kind,
+        agent,
+        args.agent,
+        declared.specialty,
+        args.worktree,
+    );
     const route = coordinator.workers_thinking.load(.acquire);
-    const thinking = explicit orelse if (route == .unset) null else @as(Thinking, @fromBackingInt(@backingInt(route)));
+    const thinking: Thinking = explicit orelse if (route != .unset)
+        @as(Thinking, @fromBackingInt(@backingInt(route)))
+    else if (task_kind == .review)
+        .high
+    else
+        .medium;
     const inherited = if (coordinator.skills) |skills| try skills.inherited(arena) else "";
     const step_plan = if (args.step != 0) coordinator.caller.plan else 0;
     const task = if (args.of.len != 0) reviewed: {
@@ -1482,10 +1496,7 @@ fn start_with_options(
         .scout_seed = scout.text,
         .model = try coordinator.control.start_model(arena, explicit_model),
         .thinking = @import("run.zig").Thinking.from(thinking),
-        .thinking_from = if (explicit != null) .worker_start else if (thinking != null)
-            .workers
-        else
-            .unset,
+        .thinking_from = if (explicit != null) .worker_start else .workers,
         .skills = inherited,
         .policy = chain,
         .worktree = args.worktree orelse (base != null),
@@ -1495,15 +1506,8 @@ fn start_with_options(
         .restart = if (options) |extra| extra.restart else .transient,
         .priority = if (options) |extra| extra.priority else 0,
         .of = args.of,
-        .agent = if (args.of.len != 0) .reviewer else .worker,
-        .kind = resolve_task_kind(
-            explicit_kind,
-            step_kind,
-            if (args.of.len != 0) .reviewer else .worker,
-            args.agent,
-            declared.specialty,
-            args.worktree,
-        ),
+        .agent = agent,
+        .kind = task_kind,
         .role = declared.role,
         .specialty = declared.specialty,
         .plan = step_plan,

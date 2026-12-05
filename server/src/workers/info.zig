@@ -31,6 +31,18 @@ comptime {
     std.debug.assert(std.mem.find(u8, store.schema.RUN_LIVE_WHERE, term) != null);
 }
 
+fn effort_of(thinking: run_module.Thinking) ?protocol.WorkerEffort {
+    return switch (thinking) {
+        .adaptive => .adaptive,
+        .off => .off,
+        .low => .low,
+        .medium => .medium,
+        .high => .high,
+        .xhigh => .xhigh,
+        .unset => null,
+    };
+}
+
 pub fn usage_of(usage: run_module.Usage) protocol.Usage {
     return .{
         .input = usage.input,
@@ -97,6 +109,7 @@ pub fn from_run(
         .plan = if (run.plan > 0) run.plan else null,
         .step = if (run.step > 0) @as(i64, run.step) else null,
         .model = run.model,
+        .effort = effort_of(run.thinking),
         .usage = usage_of(run.usage()),
         .name = run.name,
         .task = run.task,
@@ -544,4 +557,38 @@ test "workers info: load_net_ops names the net, transition and failure of a net'
     try testing.expectEqualStrings("the check failed", failed.reason);
     const info = from_run(arena, &.{ .id = worker, .state = .running }, 0, null, failed);
     try testing.expectEqualStrings("build", info.net.?.transition);
+}
+
+test "workers info: from_run carries effort on the wire" {
+    const codec = @import("../wire/codec.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const with_effort: Run = .{
+        .id = "yw_eff",
+        .state = .running,
+        .model = "anthropic/claude-opus-5-5",
+        .thinking = .medium,
+    };
+    const info = from_run(arena, &with_effort, 0, null, null);
+    try testing.expectEqual(protocol.WorkerEffort.medium, info.effort);
+    var encoded_out: std.Io.Writer.Allocating = .init(arena);
+    try codec.encode(&encoded_out.writer, info);
+    const encoded = encoded_out.written();
+    try testing.expect(std.mem.find(u8, encoded, "\"effort\":\"medium\"") != null);
+    const decoded = try codec.decode(protocol.WorkerInfo, arena, encoded, null);
+    try testing.expectEqual(protocol.WorkerEffort.medium, decoded.effort);
+
+    const without_effort: Run = .{
+        .id = "yw_unset",
+        .state = .running,
+        .model = "anthropic/claude-opus-5-5",
+        .thinking = .unset,
+    };
+    const unset_info = from_run(arena, &without_effort, 0, null, null);
+    try testing.expectEqual(@as(?protocol.WorkerEffort, null), unset_info.effort);
+    var unset_out: std.Io.Writer.Allocating = .init(arena);
+    try codec.encode(&unset_out.writer, unset_info);
+    try testing.expect(std.mem.find(u8, unset_out.written(), "\"effort\"") == null);
 }

@@ -877,6 +877,8 @@ fn start_reviewer(
         .role = .worker,
         .specialty = .review,
         .model = review.model,
+        .thinking = .high,
+        .thinking_from = .workers,
         .policy = run.policy,
         .security = .read_only,
         .restart = .temporary,

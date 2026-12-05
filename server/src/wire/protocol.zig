@@ -552,12 +552,16 @@ pub const WorkerNet = struct {
     pub const omit_empty = .{ "name", "transition", "reason" };
 };
 
+/// Thinking/effort level of a worker run on the wire.
+pub const WorkerEffort = enum { adaptive, off, low, medium, high, xhigh };
+
 pub const WorkerInfo = struct {
     session: []const u8,
     state: []const u8,
     plan: ?i64 = null,
     step: ?i64 = null,
     model: []const u8 = "",
+    effort: ?WorkerEffort = null,
     usage: ?Usage = null,
     name: []const u8 = "",
     task: []const u8 = "",
