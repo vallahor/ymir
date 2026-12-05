@@ -508,34 +508,42 @@ pub const Dismissals = struct {
         list.entries.swapRemove(i);
     }
 
-    pub fn load(list: *Dismissals, tabs: *Tabs, complete: bool) void {
+    /// `rows` is the workers/list reply that `tabs` loaded: an entry listed there stays, also
+    /// when its worker got no slot.
+    pub fn load(
+        list: *Dismissals,
+        tabs: *Tabs,
+        rows: []const wire.WorkerInfo,
+        complete: bool,
+    ) void {
         var i = list.entries.len;
         while (i > 0) {
             i -= 1;
             const id = list.entries.items(.id)[i].get();
             if (tabs.find(id)) |worker| {
                 list.update(tabs, worker);
-            } else if (complete and list.entries.items(.phase)[i] != .held) {
+            } else if (complete and list.entries.items(.phase)[i] != .held and
+                row_of(rows, id) == null)
+            {
                 list.entries.swapRemove(i);
             }
         }
     }
 
-    pub fn load_background(list: *Dismissals, rows: *const Background, range: Range) void {
+    /// `rows` is a background owner's workers/list reply, with the workers that got no slot.
+    pub fn load_background(list: *Dismissals, rows: []const wire.WorkerInfo) void {
         var i = list.entries.len;
         while (i > 0) {
             i -= 1;
             const id = list.entries.items(.id)[i].get();
             const phase = &list.entries.items(.phase)[i];
-            const end = range.start + range.count;
-            for (rows.ids[range.start..end], rows.states[range.start..end], rows.meta[range.start..end]) |*row, state, meta| {
-                if (!std.mem.eql(u8, row.get(), id)) continue;
-                observe(phase, state, meta.ended_ms, false);
-                if (phase.* == .reopen) list.entries.swapRemove(i);
-                break;
-            } else if (phase.* != .held) {
-                list.entries.swapRemove(i);
-            }
+            const row = row_of(rows, id) orelse {
+                if (phase.* != .held) list.entries.swapRemove(i);
+                continue;
+            };
+            const state = std.meta.stringToEnum(State, row.state) orelse continue;
+            observe(phase, state, row.ended_ms, false);
+            if (phase.* == .reopen) list.entries.swapRemove(i);
         }
     }
 };
@@ -574,8 +582,9 @@ pub const NeedYou = struct {
     }
 };
 
-/// The workers of an owner that have no row each: the live ones past the slots ("+N more")
-/// and the ones whose cleanup waits for a person ("N need you").
+/// The workers of an owner that have no row each: the ones past the slots ("+N more") and the
+/// ones whose cleanup waits for a person ("N need you"). A dismissed ended worker whose cleanup
+/// needs no person is in neither.
 pub const Counts = struct { more: u32 = 0, need_you: u32 = 0 };
 
 /// True when a listed worker goes to the need-you row, not to a slot: its cleanup waits for
@@ -589,13 +598,53 @@ pub fn counts_as_need_you(entry: wire.WorkerInfo) bool {
     };
 }
 
-/// The live workers of `list` that find no slot when `free` slots are left.
-fn cut_of(list: []const wire.WorkerInfo, free: u32) u32 {
-    var live: u32 = 0;
-    for (list) |entry| {
-        if (!counts_as_need_you(entry)) live += 1;
+/// Where a listed worker goes: the need-you row, a slot, or nowhere.
+const Place = enum { need_you, live, ended, dismissed };
+
+fn place_of(entry: wire.WorkerInfo, dismissed: *const Dismissals) Place {
+    if (counts_as_need_you(entry)) return .need_you;
+    // An unknown state takes a live slot, where its update fails as an invalid worker.
+    const state = std.meta.stringToEnum(State, entry.state) orelse return .live;
+    return switch (state) {
+        .queued, .running, .sleeping => .live,
+        .done, .failed, .cancelled, .died => if (dismissed.hidden(entry.session))
+            .dismissed
+        else
+            .ended,
+    };
+}
+
+/// The workers of a list that find no slot. workers/list is in start order, oldest first
+/// (server/src/workers/info.zig LIVE_SQL: ORDER BY created, id), so each kind cuts its oldest.
+const Cut = struct {
+    live: u32 = 0,
+    ended: u32 = 0,
+
+    fn more(cut: Cut) u32 {
+        return cut.live + cut.ended;
     }
-    return live -| free;
+};
+
+/// Live workers take the `free` slots first; ended ones take only the slots left, newest
+/// first. A dismissed ended worker takes no slot and no count.
+fn cut_of(list: []const wire.WorkerInfo, free: u32, dismissed: *const Dismissals) Cut {
+    var live: u32 = 0;
+    var ended: u32 = 0;
+    for (list) |entry| switch (place_of(entry, dismissed)) {
+        .live => live += 1,
+        .ended => ended += 1,
+        .need_you, .dismissed => {},
+    };
+    const live_cut = live -| free;
+    const ended_free = free - (live - live_cut);
+    return .{ .live = live_cut, .ended = ended -| ended_free };
+}
+
+fn row_of(rows: []const wire.WorkerInfo, id: []const u8) ?wire.WorkerInfo {
+    for (rows) |row| {
+        if (std.mem.eql(u8, row.session, id)) return row;
+    }
+    return null;
 }
 
 /// One page of sidebar rosters. Only the open owner has tabs and a live subscription.
@@ -676,8 +725,14 @@ pub const Background = struct {
         }
     }
 
-    /// The newest live workers take the slots left; the others count in `counts`.
-    pub fn append(self: *Background, owner: []const u8, list: []const wire.WorkerInfo) Error!void {
+    /// The live workers, then the newest ended ones, take the slots left; the others count in
+    /// `counts`. `dismissed` is the owner's dismissals: a dismissed ended worker gets no slot.
+    pub fn append(
+        self: *Background,
+        owner: []const u8,
+        list: []const wire.WorkerInfo,
+        dismissed: *const Dismissals,
+    ) Error!void {
         if (list.len == 0) return;
         if (self.owner_count == OWNERS_MAX) return error.TooManyWorkers;
         const start = self.count;
@@ -687,21 +742,29 @@ pub const Background = struct {
             self.count = start;
             self.need_you_kept = need_you_start;
         }
-        const cut = cut_of(list, WORKERS_MAX - self.count);
-        var skipped: u32 = 0;
+        const cut = cut_of(list, WORKERS_MAX - self.count, dismissed);
+        var live_skipped: u32 = 0;
+        var ended_skipped: u32 = 0;
         var need_you_count: u32 = 0;
         for (list) |entry| {
-            if (counts_as_need_you(entry)) {
-                need_you_count += 1;
-                if (self.need_you_kept < WORKERS_MAX) {
-                    self.need_you[self.need_you_kept] = try .from_wire(entry);
-                    self.need_you_kept += 1;
-                }
-                continue;
-            }
-            if (skipped < cut) {
-                skipped += 1;
-                continue;
+            switch (place_of(entry, dismissed)) {
+                .need_you => {
+                    need_you_count += 1;
+                    if (self.need_you_kept < WORKERS_MAX) {
+                        self.need_you[self.need_you_kept] = try .from_wire(entry);
+                        self.need_you_kept += 1;
+                    }
+                    continue;
+                },
+                .dismissed => continue,
+                .live => if (live_skipped < cut.live) {
+                    live_skipped += 1;
+                    continue;
+                },
+                .ended => if (ended_skipped < cut.ended) {
+                    ended_skipped += 1;
+                    continue;
+                },
             }
             const state = std.meta.stringToEnum(State, entry.state) orelse
                 return error.InvalidWorker;
@@ -741,7 +804,7 @@ pub const Background = struct {
             .start = need_you_start,
             .count = self.need_you_kept - need_you_start,
         };
-        self.counts[self.owner_count] = .{ .more = cut, .need_you = need_you_count };
+        self.counts[self.owner_count] = .{ .more = cut.more(), .need_you = need_you_count };
         self.owner_count += 1;
     }
 };
@@ -911,8 +974,9 @@ pub const Tabs = struct {
         self.cleanup_plan[index] = from_plan;
     }
 
-    /// A worker with every slot taken: a live one counts once in `counts.more`, and its end
-    /// takes it out of that count (into `counts.need_you` when its cleanup waits for a person).
+    /// A worker with every slot taken: a live one counts once in `counts.more`. Its end keeps
+    /// it there, as an ended worker with no row, or moves it to `counts.need_you` when its
+    /// cleanup waits for a person.
     fn count_past_slots(self: *Tabs, data: wire.WorkerInfo, state: State) Error!void {
         const kept = self.past_ids[0..self.past_kept];
         const found: ?usize = for (kept, 0..) |*past, index| {
@@ -931,8 +995,8 @@ pub const Tabs = struct {
                 const index = found orelse return;
                 self.past_kept -= 1;
                 self.past_ids[index] = self.past_ids[self.past_kept];
-                self.counts.more -|= 1;
                 if (!counts_as_need_you(data)) return;
+                self.counts.more -|= 1;
                 self.counts.need_you += 1;
                 if (self.need_you_kept < WORKERS_MAX) {
                     self.need_you[self.need_you_kept] = try .from_wire(data);
@@ -994,7 +1058,8 @@ pub const Tabs = struct {
     }
 
     /// Rebuild by session id, not snapshot order. An absent worker loses its tab.
-    pub fn load(self: *Tabs, list: []const wire.WorkerInfo) bool {
+    /// `dismissed` is the owner's dismissals: a dismissed ended worker gets no slot.
+    pub fn load(self: *Tabs, list: []const wire.WorkerInfo, dismissed: *const Dismissals) bool {
         const Saved = struct {
             id: RunId,
             state: State,
@@ -1038,16 +1103,18 @@ pub const Tabs = struct {
         self.open_count = 0;
         self.active = null;
 
-        // workers/list is in start order. The newest live workers take the slots; the others
-        // and the ones whose cleanup waits for a person count in `counts`.
-        const cut = cut_of(list, WORKERS_MAX);
-        self.counts = .{ .more = cut };
+        // The live workers, then the newest ended ones, take the slots; the others and the
+        // ones whose cleanup waits for a person count in `counts`.
+        const cut = cut_of(list, WORKERS_MAX, dismissed);
+        self.counts = .{ .more = cut.more() };
         self.need_you_kept = 0;
         self.past_kept = 0;
-        var skipped: u32 = 0;
-        var partial = cut != 0;
+        var live_skipped: u32 = 0;
+        var ended_skipped: u32 = 0;
+        var partial = cut.more() != 0;
         for (list) |entry| {
-            if (counts_as_need_you(entry)) {
+            const place = place_of(entry, dismissed);
+            if (place == .need_you) {
                 self.counts.need_you += 1;
                 if (self.need_you_kept < WORKERS_MAX) {
                     var item = NeedYou.from_wire(entry) catch {
@@ -1067,8 +1134,14 @@ pub const Tabs = struct {
                 }
                 continue;
             }
-            if (skipped < cut) {
-                skipped += 1;
+            if (place == .dismissed) continue;
+            if (place == .ended and ended_skipped < cut.ended) {
+                ended_skipped += 1;
+                continue;
+            }
+            // Only a live worker past the slots is kept: its end changes the counts.
+            if (place == .live and live_skipped < cut.live) {
+                live_skipped += 1;
                 if (self.past_kept < WORKERS_MAX) {
                     if (RunId.from(entry.session)) |id| {
                         self.past_ids[self.past_kept] = id;
@@ -1675,12 +1748,12 @@ test "worker_tabs: dismissals clear held state when failed run records ended_ms"
 
     // Ambiguous failure without ended_ms keeps held dismissal.
     try tabs.update(.{ .session = "yw_fail", .state = "failed", .ended_ms = 0 });
-    dismissals.load(&tabs, true);
+    dismissals.load(&tabs, &.{}, true);
     try testing.expect(dismissals.hidden("yw_fail"));
 
     // Recorded ended_ms transitions held -> ended so a later resume reopens it.
     try tabs.update(.{ .session = "yw_fail", .state = "failed", .ended_ms = 123456 });
-    dismissals.load(&tabs, true);
+    dismissals.load(&tabs, &.{}, true);
     try testing.expect(dismissals.hidden("yw_fail"));
     try tabs.update(.{ .session = "yw_fail", .state = "running" });
     dismissals.update(&tabs, tabs.find("yw_fail").?);
@@ -1756,4 +1829,80 @@ test "worker_tabs: snapshot carries the wire agent for role metadata labels" {
         "supervisor",
         worker_activity.worker_metadata_label(sup_snap, &buf),
     );
+}
+
+/// A roster in start order: `running` live workers first, then ended ones. The shots of
+/// 2026-12-05: long-running workers that started before many short ones ended.
+fn roster_live_first(rows: []wire.WorkerInfo, ids: [][16]u8, running: u32) !void {
+    for (rows, ids, 0..) |*row, *bytes, i| {
+        const live = i < running;
+        const prefix = if (live) "run" else "done";
+        row.* = .{
+            .session = try std.mem.print(bytes, "{s}_{d}", .{ prefix, i }),
+            .state = if (live) "running" else "done",
+        };
+    }
+}
+
+fn has_id(ids: []const RunId, id: []const u8) bool {
+    for (ids) |*kept| {
+        if (std.mem.eql(u8, kept.get(), id)) return true;
+    }
+    return false;
+}
+
+// no reference test: the reference cut the roster with no "+N more" row (user shots
+//   2026-12-05: "+6 more" and no row while 6 workers ran).
+test "worker_tabs: running workers take the slots before 70 ended ones" {
+    var rows: [76]wire.WorkerInfo = undefined;
+    var ids: [rows.len][16]u8 = undefined;
+    try roster_live_first(&rows, &ids, 6);
+    var tabs: Tabs = .{};
+    try testing.expect(tabs.load(&rows, &.{}));
+    try testing.expectEqual(WORKERS_MAX, tabs.count);
+    for (rows[0..6]) |row| try testing.expect(tabs.find(row.session) != null);
+    // The newest ended workers take the slots left; the 12 oldest have no row.
+    for (rows[6..18]) |row| try testing.expect(tabs.find(row.session) == null);
+    for (rows[18..]) |row| try testing.expect(tabs.find(row.session) != null);
+    try testing.expectEqual(12, tabs.counts.more);
+}
+
+// no reference test: the reference cut the roster with no "+N more" row (user shots
+//   2026-12-05: "+6 more" and no row while 6 workers ran).
+test "worker_tabs: a background owner's running workers take the slots before 70 ended ones" {
+    var rows: [76]wire.WorkerInfo = undefined;
+    var ids: [rows.len][16]u8 = undefined;
+    try roster_live_first(&rows, &ids, 6);
+    var background: Background = .{};
+    try background.append("owner", &rows, &.{});
+    const range = background.range("owner");
+    try testing.expectEqual(WORKERS_MAX, range.count);
+    const kept = background.ids[range.start..][0..range.count];
+    for (rows[0..6]) |row| try testing.expect(has_id(kept, row.session));
+    for (rows[6..18]) |row| try testing.expect(!has_id(kept, row.session));
+    for (rows[18..]) |row| try testing.expect(has_id(kept, row.session));
+    try testing.expectEqual(12, background.counts_of("owner").more);
+}
+
+// no reference test: user shots 2026-12-05 (a dismissed ended worker took a running one's slot).
+test "worker_tabs: a background owner's dismissed ended worker takes no slot or count" {
+    var rows: [WORKERS_MAX + 1]wire.WorkerInfo = undefined;
+    var ids: [rows.len][16]u8 = undefined;
+    try roster_live_first(&rows, &ids, 6);
+    var dismissed: Dismissals = .{};
+    defer dismissed.deinit(testing.allocator);
+    try dismissed.reserve(testing.allocator, 1);
+    const last = rows[rows.len - 1].session;
+    dismissed.hide(last, .done);
+    var background: Background = .{};
+    try background.append("owner", &rows, &dismissed);
+    const range = background.range("owner");
+    try testing.expectEqual(WORKERS_MAX, range.count);
+    const kept = background.ids[range.start..][0..range.count];
+    for (rows[0 .. rows.len - 1]) |row| try testing.expect(has_id(kept, row.session));
+    try testing.expect(!has_id(kept, last));
+    try testing.expectEqual(0, background.counts_of("owner").more);
+    // The reply lists it: its dismissal stays for the next roster.
+    dismissed.load_background(&rows);
+    try testing.expect(dismissed.hidden(last));
 }
