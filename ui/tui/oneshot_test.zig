@@ -916,3 +916,186 @@ test "oneshot: the command line" {
         oneshot.parse_all(&.{ "-p", "hi", "-h", "--bogus" }),
     );
 }
+
+const HOST_PROBE_POLLS_MAX: u32 = 200;
+const HOST_PROBE_STEP_MS: u32 = 25;
+
+fn probe_host_pid(gpa: std.mem.Allocator, io: std.Io, socket_path: []const u8) ?std.posix.pid_t {
+    var client: Client = Client.init(gpa, io, .{
+        .name = "probe",
+        .timeout_ms = 500,
+    }) catch return null;
+    defer client.deinit();
+    client.connect(socket_path) catch return null;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const init_res = client.handshake(arena_state.allocator()) catch return null;
+    if (init_res.server_info.pid <= 0) return null;
+    return @intCast(init_res.server_info.pid);
+}
+
+fn pid_alive(pid: std.posix.pid_t) bool {
+    std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
+        error.ProcessNotFound => return false,
+        else => return true,
+    };
+    return true;
+}
+
+fn wait_pid_gone(io: std.Io, pid: std.posix.pid_t) bool {
+    for (0..HOST_PROBE_POLLS_MAX) |_| {
+        if (!pid_alive(pid)) return true;
+        io.sleep(.fromMilliseconds(HOST_PROBE_STEP_MS), .awake) catch return !pid_alive(pid);
+    }
+    return !pid_alive(pid);
+}
+
+fn cleanup_leaked_host(io: std.Io, pid: ?std.posix.pid_t) void {
+    const id = pid orelse return;
+    if (!pid_alive(id)) return;
+    std.posix.kill(id, .TERM) catch |err|
+        std.log.warn("oneshot test: TERM host {d}: {t}", .{ id, err });
+    if (!wait_pid_gone(io, id)) {
+        std.posix.kill(-id, .KILL) catch |err|
+            std.log.warn("oneshot test: KILL host group {d}: {t}", .{ id, err });
+    }
+}
+
+test "oneshot: cold host stops on exit, SIGINT, SIGTERM, SIGKILL; warm host stays" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(arena, io, &.{ "--text", "ok" });
+
+    const cwd = std.Io.Dir.cwd();
+    const project = try cwd.realPathFileAlloc(io, fixture.project(), arena);
+    const home = try arena.print("{s}/h", .{fixture.root()});
+
+    const warm_pid = probe_host_pid(gpa, io, fixture.host.?.socket_path()) orelse
+        return error.NoWarmHost;
+
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("TMPDIR", fixture.root());
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("YMIR_PROVIDER_FAKE_MODELS", "m");
+    try env.put("YMIR_MODEL", "fake/m");
+
+    var fast_provider = try std.process.spawn(io, .{
+        .argv = &.{ fixture.server_path(), "fake-provider", "--text", "ok" },
+        .environ_map = &env,
+        .cwd = .{ .path = project },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer fast_provider.kill(io);
+    var line_buffer: [ymir_client.discover.LINE_BYTES_MAX]u8 = undefined;
+    const fast_url = try ymir_client.discover.wait_line(
+        io,
+        fast_provider.stdout.?,
+        "listening on ",
+        &line_buffer,
+        ymir_client.discover.timeout_of(io, TIMEOUT_MS),
+    );
+    try env.put("YMIR_PROVIDER_FAKE_URL", fast_url);
+
+    // 1) Normal cold exit (no HARNESS_ENV): host started by -p must not stay alive.
+    const cold_ok = try arena.print("{s}/c_ok", .{fixture.root()});
+    const cold_ok_sock = try arena.print("{s}/run/host/server.sock", .{cold_ok});
+    try env.put("YMIR_STATE_DIR", cold_ok);
+    const ok_result = try std.process.run(arena, io, .{
+        .argv = &.{ fixture.server_path(), "-p", "hello" },
+        .environ_map = &env,
+        .cwd = .{ .path = project },
+        .timeout = ymir_client.discover.timeout_of(io, TIMEOUT_MS),
+    });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, ok_result.term);
+    try testing.expectEqualStrings("ok\n", ok_result.stdout);
+    var leaked_ok = probe_host_pid(gpa, io, cold_ok_sock);
+    defer cleanup_leaked_host(io, leaked_ok);
+    try testing.expectEqual(@as(?std.posix.pid_t, null), leaked_ok);
+    leaked_ok = null;
+    try testing.expectError(error.FileNotFound, cwd.access(io, cold_ok_sock, .{}));
+
+    // 2) Warm host stays alive after normal -p run.
+    try env.put("YMIR_STATE_DIR", fixture.state_dir());
+    const warm_result = try std.process.run(arena, io, .{
+        .argv = &.{ fixture.server_path(), "-p", "hello" },
+        .environ_map = &env,
+        .cwd = .{ .path = project },
+        .timeout = ymir_client.discover.timeout_of(io, TIMEOUT_MS),
+    });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, warm_result.term);
+    try testing.expectEqual(warm_pid, probe_host_pid(gpa, io, fixture.host.?.socket_path()).?);
+
+    // 3) Slow provider for SIGINT, SIGTERM, and SIGKILL tests (no HARNESS_ENV).
+    var slow_provider = try std.process.spawn(io, .{
+        .argv = &.{ fixture.server_path(), "fake-provider", "--text", "ok", "--delay", "10000" },
+        .environ_map = &env,
+        .cwd = .{ .path = project },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer slow_provider.kill(io);
+    const slow_url = try ymir_client.discover.wait_line(
+        io,
+        slow_provider.stdout.?,
+        "listening on ",
+        &line_buffer,
+        ymir_client.discover.timeout_of(io, TIMEOUT_MS),
+    );
+    try env.put("YMIR_PROVIDER_FAKE_URL", slow_url);
+
+    for ([_]std.posix.SIG{ .INT, .TERM, .KILL }, 0..) |sig, index| {
+        const cold_sig = try arena.print("{s}/c_s{d}", .{ fixture.root(), index });
+        const cold_sock = try arena.print("{s}/run/host/server.sock", .{cold_sig});
+        try env.put("YMIR_STATE_DIR", cold_sig);
+        var child = try std.process.spawn(io, .{
+            .argv = &.{ fixture.server_path(), "-p", "hello" },
+            .environ_map = &env,
+            .cwd = .{ .path = project },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        defer child.kill(io);
+        var spawned_pid: ?std.posix.pid_t = null;
+        for (0..HOST_PROBE_POLLS_MAX) |_| {
+            if (probe_host_pid(gpa, io, cold_sock)) |pid| {
+                spawned_pid = pid;
+                break;
+            }
+            try io.sleep(.fromMilliseconds(HOST_PROBE_STEP_MS), .awake);
+        }
+        const host_pid = spawned_pid orelse return error.ColdHostNeverStarted;
+        defer cleanup_leaked_host(io, host_pid);
+        try std.posix.kill(child.id.?, sig);
+        _ = try child.wait(io);
+        try testing.expect(wait_pid_gone(io, host_pid));
+        try testing.expectError(error.FileNotFound, cwd.access(io, cold_sock, .{}));
+    }
+
+    // 4) Warm host stays alive when a -p run that reused it receives SIGINT.
+    try env.put("YMIR_STATE_DIR", fixture.state_dir());
+    var warm_child = try std.process.spawn(io, .{
+        .argv = &.{ fixture.server_path(), "-p", "hello" },
+        .environ_map = &env,
+        .cwd = .{ .path = project },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer warm_child.kill(io);
+    try io.sleep(.fromMilliseconds(150), .awake);
+    try std.posix.kill(warm_child.id.?, .INT);
+    _ = try warm_child.wait(io);
+    try testing.expectEqual(warm_pid, probe_host_pid(gpa, io, fixture.host.?.socket_path()).?);
+}

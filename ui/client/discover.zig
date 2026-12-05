@@ -110,8 +110,13 @@ pub const Host = struct {
         return host.socket_path_buffer[0..host.socket_path_len];
     }
 
-    /// Asks the host to stop (SIGTERM: it ends its runners and exits 0) and waits for it.
+    /// Asks the host to stop (closes its parent-exit pipe if any, sends SIGTERM on POSIX so it
+    /// ends its runners and exits 0) and waits for it.
     pub fn stop(host: *Host, io: Io) std.process.Child.WaitError!std.process.Child.Term {
+        if (host.child.stdin) |stdin| {
+            stdin.close(io);
+            host.child.stdin = null;
+        }
         if (builtin.os.tag == .windows) {
             host.child.kill(io);
             return .{ .unknown = 0 };
@@ -170,6 +175,9 @@ pub const StartOptions = struct {
     cwd: ?[]const u8 = null,
     timeout_ms: u32 = START_TIMEOUT_MS,
     diagnostics: ?*StartDiagnostics = null,
+    /// End the started host when this process exits: passes `--exit-with-parent` and keeps the
+    /// host's stdin pipe open until `Host.stop` or process exit.
+    exit_with_parent: bool = false,
 };
 
 pub const StartError = std.process.SpawnError || WaitLineError || error{ TooManyArgs, SocketPathTooLong };
@@ -241,10 +249,16 @@ const StdHandlesHidden = struct {
 /// Starts `ymir-server --host ARGS` and waits for its ready line.
 pub fn start_host(io: Io, options: StartOptions) StartError!Host {
     if (options.args.len > HOST_ARGS_MAX) return error.TooManyArgs;
-    var argv_buffer: [HOST_ARGS_MAX + 2][]const u8 = undefined;
+    var argv_buffer: [HOST_ARGS_MAX + 3][]const u8 = undefined;
     argv_buffer[0] = options.server_path;
     argv_buffer[1] = "--host";
-    @memcpy(argv_buffer[2..][0..options.args.len], options.args);
+    var argc: usize = 2;
+    if (options.exit_with_parent) {
+        argv_buffer[argc] = "--exit-with-parent";
+        argc += 1;
+    }
+    @memcpy(argv_buffer[argc..][0..options.args.len], options.args);
+    argc += options.args.len;
     // no reference test: the hang needs a Windows caller whose standard handles are an
     // inheritable pipe; the proof is `ymir-server -p` over ssh on the Windows VM, before and
     // after (.ymir/local/runs/yw_836e9d227283ef65/wt-report.md).
@@ -252,10 +266,10 @@ pub fn start_host(io: Io, options: StartOptions) StartError!Host {
     defer hidden.restore();
     var host: Host = .{
         .child = std.process.spawn(io, .{
-            .argv = argv_buffer[0 .. options.args.len + 2],
+            .argv = argv_buffer[0..argc],
             .environ_map = options.environ_map,
             .cwd = if (options.cwd) |cwd| .{ .path = cwd } else .inherit,
-            .stdin = .ignore,
+            .stdin = if (options.exit_with_parent) .pipe else .ignore,
             .stdout = .pipe,
             .stderr = if (options.diagnostics != null) .pipe else .ignore,
             // Its own process group: the hang-up of the client's terminal goes to the terminal's
