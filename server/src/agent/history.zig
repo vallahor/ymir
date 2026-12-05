@@ -267,7 +267,11 @@ pub fn close_open_calls(history: *History) error{ OutOfMemory, HistoryFull }!voi
 pub const CALLS_MAX: u32 = 64;
 
 pub fn clone_message(arena: std.mem.Allocator, message: Message) error{OutOfMemory}!Message {
-    return .{ .role = message.role, .blocks = try clone_blocks(arena, message.blocks) };
+    return .{
+        .role = message.role,
+        .blocks = try clone_blocks(arena, message.blocks),
+        .producer = message.producer,
+    };
 }
 
 fn clone_blocks(arena: std.mem.Allocator, blocks: []const Block) error{OutOfMemory}![]const Block {
@@ -339,8 +343,10 @@ test "agent history: append, fold and the results of calls that never ran" {
     var history: History = .init(testing.allocator);
     defer history.deinit();
     try history.append_text(.user, "first");
+    const producer = types.Producer.from_model("anthropic/claude-opus-4-7");
     const call = [_]Block{.{ .tool_call = .{ .id = "c1", .name = "bash", .args_json = "{}" } }};
-    try history.append(.{ .role = .assistant, .blocks = &call });
+    try history.append(.{ .role = .assistant, .blocks = &call, .producer = producer });
+    try testing.expectEqual(producer, history.items()[1].producer);
     try history.close_open_calls();
     try testing.expectEqual(@as(usize, 3), history.items().len);
     const result = history.items()[2].blocks[0].tool_result;
@@ -351,6 +357,7 @@ test "agent history: append, fold and the results of calls that never ran" {
     try testing.expectEqual(@as(usize, 3), history.items().len);
     try testing.expectEqualStrings("[ymir summary] note", history.items()[0].blocks[0].text);
     try testing.expectEqualStrings("c1", history.items()[1].blocks[0].tool_call.id);
+    try testing.expectEqual(producer, history.items()[1].producer);
     try history.add_to_last(.{ .text = "notice" });
     try testing.expectEqualStrings("notice", history.items()[2].blocks[1].text);
     // A rewind keeps the messages before its mark, in a new arena.
@@ -358,4 +365,5 @@ test "agent history: append, fold and the results of calls that never ran" {
     try testing.expectEqual(@as(usize, 2), history.items().len);
     try testing.expectEqualStrings("[ymir summary] note", history.items()[0].blocks[0].text);
     try testing.expectEqualStrings("c1", history.items()[1].blocks[0].tool_call.id);
+    try testing.expectEqual(producer, history.items()[1].producer);
 }

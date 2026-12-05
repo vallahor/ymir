@@ -90,15 +90,22 @@ const Part = struct {
 const Turn = struct { user: bool, first: u32, count: u32 };
 
 /// Whether a block goes on the wire, and as which part.
-fn sent(role: types.Role, block: Block) bool {
+fn sent(
+    role: types.Role,
+    producer: types.Producer,
+    target: types.Producer,
+    block: Block,
+) bool {
     return switch (block) {
         .text => |text| text.len > 0,
         .skill_text => |skill| skill.text.len > 0,
         .image => role == .user,
         .tool_result => role == .user,
         .tool_call => role == .assistant,
-        .thinking => |thinking| role == .assistant and thinking.signer() == .anthropic,
-        .redacted_thinking => role == .assistant,
+        .thinking => |thinking| role == .assistant and
+            producer.compatible_for(target) and
+            thinking.signer() == .anthropic,
+        .redacted_thinking => role == .assistant and producer.compatible_for(target),
     };
 }
 
@@ -166,6 +173,7 @@ pub fn build_body(
     scratch: std.mem.Allocator,
     request: *const Request,
     identity: Identity,
+    target: types.Producer,
     strict_tools: StrictTools,
 ) BuildError!void {
     const model = request.model;
@@ -197,7 +205,7 @@ pub fn build_body(
     const cache = if (request.cache_long) CACHE_LONG else CACHE_SHORT;
     try write_system(w, request.system, cache, identity);
     try write_tools(w, scratch, request, cache, identity, strict_tools);
-    try write_messages(w, scratch, request, cache, identity);
+    try write_messages(w, scratch, request, cache, identity, target);
     try w.writeByte('}');
 }
 
@@ -284,6 +292,7 @@ fn write_messages(
     request: *const Request,
     cache: []const u8,
     identity: Identity,
+    target: types.Producer,
 ) BuildError!void {
     // Lay out the turns first: one message per role turn, so the marks can name a part.
     var parts: std.ArrayList(Part) = .empty;
@@ -304,7 +313,7 @@ fn write_messages(
         const turn = &turns.items[turns.items.len - 1];
         if (message.blocks.len > PARTS_MAX - parts.items.len) return error.TooManyParts;
         for (message.blocks, 0..) |block, block_index| {
-            if (!sent(message.role, block)) continue;
+            if (!sent(message.role, message.producer, target, block)) continue;
             try parts.append(
                 scratch,
                 .{ .message = @intCast(message_index), .block = @intCast(block_index) },

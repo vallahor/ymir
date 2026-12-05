@@ -42,10 +42,11 @@ pub fn build_body(
         try codec.write_string_inner(w, request.system.tail);
     }
     try w.writeAll("\",\"input\":[");
+    const target = types.Producer.from_parts(descriptor.id, request.model);
     var count: u32 = 0;
     for (request.messages) |message| {
         for (message.blocks) |block| {
-            try write_item(w, scratch, message.role, block, &count);
+            try write_item(w, scratch, message.role, message.producer, target, block, &count);
         }
     }
     try w.writeAll("],\"tools\":[");
@@ -108,6 +109,8 @@ fn write_item(
     w: *Writer,
     scratch: std.mem.Allocator,
     role: types.Role,
+    producer: types.Producer,
+    target: types.Producer,
     block: types.Block,
     count: *u32,
 ) BuildError!void {
@@ -115,8 +118,9 @@ fn write_item(
         .skill_text => unreachable,
         .thinking => |thinking| {
             // The encrypted reasoning item goes back byte for byte as it came: a re-encode
-            // would move its members. Thinking of another provider has none and is dropped.
-            if (role != .assistant or !try reasoning_item(scratch, thinking.signature)) return;
+            // would move its members. Thinking of another provider or model family is dropped.
+            if (role != .assistant or !producer.compatible_for(target) or
+                !try reasoning_item(scratch, thinking.signature)) return;
             try separator(w, count);
             try w.writeAll(std.mem.trim(u8, thinking.signature, " \t\r\n"));
         },
