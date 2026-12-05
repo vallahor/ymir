@@ -806,6 +806,7 @@ fn perform_intent(
         .list_paths => try list_paths(app, client, arena, app.files_session()),
         .read_path => try read_path(app, client, arena, app.current()),
         .find_symbols => try find_symbols(app, client, arena),
+        .find_symbol_nav => try find_symbol_nav(app, client, arena),
         .grammars_status => |reason| try grammars_status(app, client, arena, reason),
         .grammars_install => try grammars_install(app, client, arena),
         .grammars_never => try grammars_never(app, client, arena),
@@ -2422,6 +2423,52 @@ fn find_symbols(app: *App, client: *Client, arena: Allocator) Error!void {
         else => |other| return other,
     };
     try app.mention.set_symbols(app.gpa, path, query, found);
+    app.record_symbols(found.symbols);
+}
+
+/// `x-ymir/symbols/find` for a clicked or focused symbol chip whose line was not cached.
+fn find_symbol_nav(app: *App, client: *Client, arena: Allocator) Error!void {
+    const session = try arena.dupe(u8, app.current() orelse return);
+    return find_symbol_nav_for(app, client, arena, session);
+}
+
+pub fn find_symbol_nav_for(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+) Error!void {
+    const nav = app.pending_symbol_nav orelse return;
+    app.pending_symbol_nav = null;
+    const path = try arena.dupe(u8, nav.path());
+    const sym_name = try arena.dupe(u8, nav.symbol());
+    const params: wire.Params(.@"x-ymir/symbols/find") = .{
+        .session = session,
+        .path = path,
+        .query = sym_name,
+    };
+    const found = client.call(arena, .@"x-ymir/symbols/find", params) catch |err| switch (err) {
+        error.Remote => return app.open_chip_file(null, path, null),
+        else => |other| return other,
+    };
+    app.record_symbols(found.symbols);
+    var best_path: []const u8 = path;
+    var best_line: ?u32 = null;
+    for (found.symbols) |sym| {
+        if (sym.line <= 0 or sym.line > std.math.maxInt(u32)) continue;
+        if (std.mem.eql(u8, sym.name, sym_name)) {
+            best_path = sym.path;
+            best_line = @intCast(sym.line);
+            break;
+        }
+    }
+    if (best_line == null and found.symbols.len == 1 and
+        found.symbols[0].line > 0 and found.symbols[0].line <= std.math.maxInt(u32))
+    {
+        best_path = found.symbols[0].path;
+        best_line = @intCast(found.symbols[0].line);
+    }
+    app.open_chip_file(null, best_path, best_line);
 }
 
 /// `x-ymir/grammars/status` for the grammar card. On the first open the card shows only when a
