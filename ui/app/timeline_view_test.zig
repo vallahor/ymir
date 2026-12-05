@@ -1903,6 +1903,29 @@ test "user bubble: a context block shows as chips, never as text" {
     try testing.expect(std.mem.find(u8, try broken.record(), "Attached context") != null);
 }
 
+test "user bubble: quote chip draws message_square and file @path draws language icon" {
+    var f = try user_images_frame(CONTEXT_SENT, 0);
+    defer f.deinit();
+    _ = try f.frame();
+    var saw_quote_icon = false;
+    for (f.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        const data = f.ctx.data.items[@backingInt(cmd.data)];
+        if (data.icon == .message_square and data.file_icon == null) saw_quote_icon = true;
+    }
+    try testing.expect(saw_quote_icon);
+    var fp = try user_images_frame("check @ui/app/timeline_view_test.zig now", 0);
+    defer fp.deinit();
+    _ = try fp.frame();
+    var saw_zig = false;
+    for (fp.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        const data = fp.ctx.data.items[@backingInt(cmd.data)];
+        if (data.file_icon == .zig) saw_zig = true;
+    }
+    try testing.expect(saw_zig);
+}
+
 // no reference test: `git grep -n ref_tip a0301b53d -- '*_test.odin'` finds none; the card of
 // src/gui/app_diff_sel.odin:22-55 (path, then the rows tinted like the diff).
 test "user bubble: the diff chip under the pointer shows its lines in a card" {
@@ -4060,6 +4083,124 @@ test "timeline rail: last and second-last of a short tail clamp to scroll_max an
     try testing.expectEqual(@as(f32, 0), short_scroll);
     try testing.expect(try recorded_text_y(short_after, "\"Question 1\"") < 60);
     try testing.expect(!short.view.away);
+}
+
+fn label_of_tag(f: *const MarkdownFrame, tag: []const u8) ![]const u8 {
+    const id = f.ctx.find_tag(tag) orelse return error.TagNotFound;
+    for (f.ctx.data.items) |data| {
+        if (data.id == id and data.label.len > 0) return f.ctx.event_text(data.label);
+    }
+    return error.MissingLabel;
+}
+
+// reference: src/gui/app_rail.odin:20-21, 117-137 (`RAIL_NAV_REACH`, `RAIL_NAV`, prev/next
+// chevrons centred 4 px right of box.x, 2 px above/below box, shown on hover, tooltips
+// i18n.odin:1807-1808) and timeline_view.zig RJ clamp/follow-tail path.
+test "timeline rail: prev and next chevrons draw with labels, step turns, and follow at end" {
+    var f = try rail_frame(12, 6);
+    defer f.deinit();
+    _ = try f.record();
+    const rest = try f.record();
+    const scroll_max = (f.ctx.scroll_viewport orelse return error.NoViewport).offset_y;
+    try testing.expect(scroll_max > 0);
+    // 12 strips: h = 11 * 8 = 88, box.x = 12, box.y = round((480 - 88) / 2) = 196.
+    // d = 20, nav_x = 6; prev y = 196 - 2 - 20 = 174; next y = 196 + 88 + 2 = 286.
+    const prev_box = try tag_box(&f, "rail_prev");
+    const next_box = try tag_box(&f, "rail_next");
+    const want_prev: ymui.metrics.Rect = .{ .x = 6, .y = 174, .width = 20, .height = 20 };
+    const want_next: ymui.metrics.Rect = .{ .x = 6, .y = 286, .width = 20, .height = 20 };
+    try testing.expectEqual(want_prev, prev_box);
+    try testing.expectEqual(want_next, next_box);
+    try testing.expectEqualStrings("Previous turn", try label_of_tag(&f, "rail_prev"));
+    try testing.expectEqualStrings("Next turn", try label_of_tag(&f, "rail_next"));
+    // At rest, chevrons stay hidden (shown under the pointer).
+    try testing.expect(std.mem.find(u8, rest, "icon=chevron_up") == null);
+    try testing.expect(std.mem.find(u8, rest, "icon=chevron_down") == null);
+
+    // Hovering each chevron reveals its icon and tooltip.
+    try testing.expectEqualStrings("Previous turn", try tip_of(&f, "rail_prev"));
+    const prev_hover = try f.record();
+    try testing.expect(std.mem.find(u8, prev_hover, "icon=chevron_up") != null);
+    try testing.expect(std.mem.find(u8, prev_hover, "tag=rail_card") == null);
+    try testing.expectEqualStrings("Next turn", try tip_of(&f, "rail_next"));
+    const next_hover = try f.record();
+    try testing.expect(std.mem.find(u8, next_hover, "icon=chevron_down") != null);
+    try testing.expect(std.mem.find(u8, next_hover, "tag=rail_card") == null);
+
+    // Jump to the first turn: Previous is disabled and clicking does nothing visible.
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 20, .y = 196 } } });
+    _ = try f.record();
+    try click(&f, .{ .x = 20, .y = 196 });
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 600, .y = 470 } } });
+    _ = try f.record();
+    const at_first = try f.record();
+    const first_scroll = (f.ctx.scroll_viewport orelse return error.NoViewport).offset_y;
+    const q1_y = try recorded_text_y(at_first, "\"Question 1\"");
+    try testing.expectEqual(@as(f32, 0), first_scroll);
+    try testing.expect(f.view.away);
+
+    try f.renderer.move_to(f.ctx, "rail_prev");
+    const prev_disabled = try f.record();
+    try testing.expect(std.mem.find(u8, prev_disabled, "icon=chevron_up") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        prev_disabled,
+        "color=hover radius=chip tag=rail_prev",
+    ) == null);
+    try click(&f, prev_box.center());
+    const after_prev_disabled = try f.record();
+    const after_prev_scroll = (f.ctx.scroll_viewport orelse return error.NoViewport).offset_y;
+    try testing.expectEqual(first_scroll, after_prev_scroll);
+    try testing.expectEqual(q1_y, try recorded_text_y(after_prev_disabled, "\"Question 1\""));
+    try testing.expectEqual(null, f.view.rail_go);
+
+    // Clicking Next moves to turn 2's offset, and Previous returns to turn 1.
+    try f.renderer.move_to(f.ctx, "rail_next");
+    const next_enabled = try f.record();
+    try testing.expect(std.mem.find(
+        u8,
+        next_enabled,
+        "color=hover radius=chip tag=rail_next",
+    ) != null);
+    try click(&f, next_box.center());
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 600, .y = 470 } } });
+    _ = try f.record();
+    const at_second = try f.record();
+    const second_scroll = (f.ctx.scroll_viewport orelse return error.NoViewport).offset_y;
+    try testing.expect(second_scroll > first_scroll);
+    try testing.expect(try recorded_text_y(at_second, "\"Question 2\"") < 60);
+    try testing.expect(std.mem.find(u8, at_second, "\"Question 1\"") == null);
+
+    try click(&f, prev_box.center());
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 600, .y = 470 } } });
+    _ = try f.record();
+    const back_first = try f.record();
+    const back_scroll = (f.ctx.scroll_viewport orelse return error.NoViewport).offset_y;
+    try testing.expectEqual(@as(f32, 0), back_scroll);
+    try testing.expect(try recorded_text_y(back_first, "\"Question 1\"") < 60);
+
+    // Jump to turn 11 (strip 10, y = 196 + 10 * 8 = 276): away from tail.
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 20, .y = 276 } } });
+    _ = try f.record();
+    try click(&f, .{ .x = 20, .y = 276 });
+    try f.renderer.push(.{ .motion = .{ .position = .{ .x = 600, .y = 470 } } });
+    _ = try f.record();
+    const at_eleven = try f.record();
+    try testing.expect(f.view.away);
+    try testing.expect(std.mem.find(u8, at_eleven, "\"Scroll to end\"") != null);
+
+    // Clicking Next steps to the last turn, clamps to scroll_max, and turns on follow-tail.
+    try click(&f, next_box.center());
+    const at_end = try f.record();
+    const end_scroll = (f.ctx.scroll_viewport orelse return error.NoViewport).offset_y;
+    try testing.expectEqual(scroll_max, end_scroll);
+    try testing.expect(!f.view.away);
+    try testing.expect(std.mem.find(u8, at_end, "\"Scroll to end\"") == null);
+    const arena = f.arena.allocator();
+    try apply(&f.timeline, arena, "{\"session\":\"s\",\"type\":\"item.delta\"," ++
+        "\"data\":{\"item\":\"a12\",\"field\":\"text\",\"offset\":57,\"text\":\" followed\"}}");
+    try testing.expect(try shows(&f, "followed"));
+    try testing.expect(!f.view.away);
 }
 
 // no reference test: git grep -n -i retry a0301b53d -- src/gui (no failed-turn retry; user 12-02)

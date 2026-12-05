@@ -71,6 +71,7 @@ pub fn draw_queue(
     images: *const Images,
     whole: []const u8,
     piece: ymui.text_wrap.Piece,
+    color: ymui.command.ColorToken,
 ) Error!void {
     const text = whole[piece.start..piece.end];
     var from: u32 = 0;
@@ -81,6 +82,7 @@ pub fn draw_queue(
         const image = images.image_id(text[chip.start..chip.end]) orelse continue;
         if (copied < chip.start) _ = try ymui.label(ctx, @src(), text[copied..chip.start], .{
             .key = .{ .number = copied },
+            .color = color,
             .wrap = .none,
         });
         if (ctx.metrics.unit == .pixel) {
@@ -108,7 +110,10 @@ pub fn draw_queue(
         }
         copied = chip.end;
     }
-    if (copied < text.len) _ = try ymui.label(ctx, @src(), text[copied..], .{ .wrap = .none });
+    if (copied < text.len) _ = try ymui.label(ctx, @src(), text[copied..], .{
+        .color = color,
+        .wrap = .none,
+    });
 }
 
 /// Draw the image viewer panel: multi-tab strip, zoomable/pannable viewport,

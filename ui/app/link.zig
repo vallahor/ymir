@@ -472,9 +472,10 @@ fn leave_worker(app: *App, client: *Client, arena: Allocator, next: ?[]const u8)
     try client.unsubscribe(arena, old);
 }
 
-/// Subscribes to the worker on screen with a full snapshot into its own timeline; its events
-/// follow while it runs (src/gui/app_workers.odin:867 load_worker, 902 worker_tick). A
-/// timeline already read stays: the events kept it current.
+/// Subscribes to the worker on screen with the snapshot tail (or full when `session/items` is
+/// not served) into its own timeline; its events follow while it runs
+/// (src/gui/app_workers.odin:867 load_worker, 902 worker_tick). A timeline already read stays:
+/// the events kept it current.
 /// `run`: the worker is a run read from its run folder; no event of it comes on its own.
 fn load_worker(app: *App, client: *Client, arena: Allocator, id: []const u8, run: bool) Error!void {
     if (app.worker_loaded()) |shown| {
@@ -484,7 +485,9 @@ fn load_worker(app: *App, client: *Client, arena: Allocator, id: []const u8, run
         }
     }
     app.set_worker_load(id, .loading);
-    const params: wire.SubscribeParams = .{ .session = id, .snapshot = .full };
+    // The tail opens the worker; the older items come by page as the list reaches its top.
+    const mode: wire.SnapshotMode = if (client.serves(.@"session/items")) .auto else .full;
+    const params: wire.SubscribeParams = .{ .session = id, .snapshot = mode };
     const subscribed = client.subscribe(arena, params) catch |err| {
         if (err == error.Remote and client.last_error.kind == .not_found) {
             return app.set_worker_load(id, .missing);
@@ -597,15 +600,34 @@ fn more_sessions(app: *App, client: *Client, arena: Allocator, project: Project)
     shown.* = @max(shown.*, sidebar.PROJECT_ROWS) + sidebar.PROJECT_MORE;
 }
 
-/// Puts the page of items before the first row of the open session above it.
-fn older_items(app: *App, client: *Client, arena: Allocator) Error!void {
-    const id = app.current() orelse return;
-    const cursor = app.timeline.history_cursor() orelse return;
+/// Puts the page of items before the first row of the open session or worker tab above it.
+fn older_items(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    target: app_file.OlderTarget,
+) Error!void {
+    const id, const timeline, const view = switch (target) {
+        .session => .{ app.current() orelse return, &app.timeline, &app.view },
+        .worker => blk: {
+            if (app.worker_load.state != .ready) return;
+            const loaded = app.worker_loaded() orelse return;
+            break :blk .{ loaded, &app.worker_timeline, &app.worker_view };
+        },
+    };
+    const cursor = timeline.history_cursor() orelse return;
     if (!client.serves(.@"session/items")) return;
-    const params: wire.ItemsParams = .{ .session = id, .before = try arena.dupe(u8, cursor) };
-    const page = try client.call(arena, .@"session/items", params);
-    const added = try app.timeline.prepend(arena, page);
-    try app.view.prepend_rows(app.gpa, added);
+    const params: wire.ItemsParams = .{
+        .session = try arena.dupe(u8, id),
+        .before = try arena.dupe(u8, cursor),
+    };
+    const page = client.call(arena, .@"session/items", params) catch |err| {
+        view.note_older_failed();
+        return err;
+    };
+    view.clear_older_retry();
+    const added = try timeline.prepend(arena, page);
+    try view.prepend_rows(app.gpa, added);
 }
 
 /// True when a view queued a host call outside `app.intent` that `perform` will satisfy.
@@ -737,7 +759,7 @@ fn perform_intent(
             };
         },
         .more_sessions => try more_sessions(app, client, arena, project),
-        .older_items => try older_items(app, client, arena),
+        .older_items => |target| try older_items(app, client, arena, target),
         .create => try create(app, client, arena, project),
         .start_chat => try start_chat(app, client, arena, project),
         .start_worktree => try start_worktree(app, client, arena, project),
@@ -2276,6 +2298,7 @@ pub fn read_path(app: *App, client: *Client, arena: Allocator, session: ?[]const
         .range = .{ .offset = 0, .length = @import("files_view.zig").SOURCE_BYTES_MAX },
     }) catch |err| {
         app.files.missing();
+        if (err == error.Remote) return;
         return err;
     };
     if (result.size < 0) return app.files.missing();
@@ -2295,6 +2318,15 @@ pub fn read_path(app: *App, client: *Client, arena: Allocator, session: ?[]const
 /// shows its reason; the popup asks again when the path changes.
 fn find_files(app: *App, client: *Client, arena: Allocator) Error!void {
     const session = try arena.dupe(u8, app.current() orelse return);
+    try find_files_for(app, client, arena, session);
+}
+
+pub fn find_files_for(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+) Error!void {
     if (!app.mention.active or app.mention.in_selector) return;
     app.mention.asked = true;
     const query = try arena.dupe(u8, app.mention.query());
@@ -2728,8 +2760,28 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     };
     const id = app.current() orelse return .ignored;
     if (!std.mem.eql(u8, event.session, id)) {
-        const worker = app.workers.find(event.session) orelse
+        const worker = app.workers.find(event.session) orelse {
+            if (app.workers.find_need_you(event.session) != null) {
+                switch (event.type) {
+                    .@"session.updated" => {
+                        const data = decode(wire.SessionUpdatedData, scratch, event.data) orelse
+                            return .ignored;
+                        const title = data.title orelse return .ignored;
+                        if (title.len > 0) app.workers.set_need_you_name(event.session, title);
+                        return .applied;
+                    },
+                    .@"settings.updated" => {
+                        const data = decode(wire.SettingsUpdatedData, scratch, event.data) orelse
+                            return .ignored;
+                        if (!std.mem.eql(u8, data.key, "x-ymir/state")) return .ignored;
+                        app.workers.set_need_you_display(event.session, data.value);
+                        return .applied;
+                    },
+                    else => {},
+                }
+            }
             return apply_parked(app, scratch, event);
+        };
         const loaded = if (app.worker_loaded()) |shown|
             std.mem.eql(u8, shown, event.session)
         else

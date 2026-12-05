@@ -33,6 +33,13 @@ pub const Action = enum(u8) {
     plan,
 };
 
+/// How the cleanup modal was opened: one worker, the sidebar need-you row, or the project menu.
+pub const Mode = enum(u8) {
+    worker,
+    need_you,
+    project,
+};
+
 /// One worktree/branch entry returned in a discard preview (src/gui/app_cleanup.odin:71).
 pub const DiscardTree = struct {
     path: []const u8,
@@ -135,7 +142,9 @@ open: bool = false,
 runs: [RUNS_MAX]Run = undefined,
 run_count: u32 = 0,
 confirm: bool = false,
+confirm_index: u32 = 0,
 project: bool = false,
+mode: Mode = .worker,
 
 plan_state: PlanState = .idle,
 plan_generation: u32 = 0,
@@ -232,7 +241,29 @@ pub fn open_worker(k: *CleanupDialog, w: WorkerInput) void {
     k.add_run(w);
     k.open = k.run_count > 0;
     k.confirm = false;
+    k.confirm_index = 0;
     k.project = false;
+    k.mode = .worker;
+    k.reset_plan();
+}
+
+/// Opens the cleanup dialog from the sidebar "N need you" row with per-worker and group actions.
+pub fn open_need_you(
+    k: *CleanupDialog,
+    workers: []const WorkerInput,
+    project_dir: []const u8,
+) void {
+    if (k.busy()) return;
+    k.clear_runs();
+    var waiting_buf: [RUNS_MAX]WorkerInput = undefined;
+    for (waiting_in(workers, project_dir, &waiting_buf)) |w| {
+        k.add_run(w);
+    }
+    k.open = k.run_count > 0;
+    k.confirm = false;
+    k.confirm_index = 0;
+    k.project = false;
+    k.mode = .need_you;
     k.reset_plan();
 }
 
@@ -246,7 +277,9 @@ pub fn open_project(k: *CleanupDialog, workers: []const WorkerInput, project_dir
     }
     k.open = k.run_count > 0;
     k.confirm = false;
+    k.confirm_index = 0;
     k.project = true;
+    k.mode = .project;
     k.reset_plan();
 }
 
@@ -254,6 +287,7 @@ pub fn open_project(k: *CleanupDialog, workers: []const WorkerInput, project_dir
 pub fn close(k: *CleanupDialog) void {
     k.open = false;
     k.confirm = false;
+    k.confirm_index = 0;
     k.clear_runs();
     k.reset_plan();
 }
@@ -272,29 +306,62 @@ pub fn start(k: *CleanupDialog, action: Action) void {
         .generation = if (action == .plan) k.plan_generation +% 1 else k.job_generation +% 1,
     };
     if (action == .plan) {
-        if (k.run_count == 0) return;
-        k.plan_generation = req.generation;
-        k.plan_state = .reading;
-        k.plan_line_count = 0;
-        k.plan_failed_len = 0;
-        const first = &k.runs[0];
-        @memcpy(req.ids[0][0..first.id_len], first.id());
-        req.id_lens[0] = first.id_len;
-        req.count = 1;
-    } else {
-        for (k.runs[0..k.run_count]) |*r| {
-            if (!r.selected) continue;
-            @memcpy(req.ids[req.count][0..r.id_len], r.id());
-            req.id_lens[req.count] = r.id_len;
-            req.count += 1;
-        }
-        if (req.count == 0) return;
-        k.job_generation = req.generation;
-        k.job_action = action;
-        k.job_state = .running;
-        k.job_failed_len = 0;
-        k.job_ended_count = 0;
+        k.start_plan(k.confirm_index);
+        return;
     }
+    for (k.runs[0..k.run_count]) |*r| {
+        if (!r.selected) continue;
+        @memcpy(req.ids[req.count][0..r.id_len], r.id());
+        req.id_lens[req.count] = r.id_len;
+        req.count += 1;
+    }
+    if (req.count == 0) return;
+    k.job_generation = req.generation;
+    k.job_action = action;
+    k.job_state = .running;
+    k.job_failed_len = 0;
+    k.job_ended_count = 0;
+    k.pending_request = req;
+}
+
+/// Starts a discard preview request for one worker row (src/gui/app_cleanup.odin:325).
+pub fn start_plan(k: *CleanupDialog, index: u32) void {
+    if (index >= k.run_count) return;
+    var req: PendingRequest = .{
+        .action = .plan,
+        .generation = k.plan_generation +% 1,
+    };
+    k.plan_generation = req.generation;
+    k.plan_state = .reading;
+    k.plan_line_count = 0;
+    k.plan_failed_len = 0;
+    const target = &k.runs[index];
+    @memcpy(req.ids[0][0..target.id_len], target.id());
+    req.id_lens[0] = target.id_len;
+    req.count = 1;
+    k.pending_request = req;
+}
+
+/// Sends a cleanup action for one worker row only (src/gui/app_cleanup.odin:212).
+pub fn act_one(k: *CleanupDialog, action: Action, index: u32) void {
+    if (k.busy() or index >= k.run_count) return;
+    if (action == .plan) {
+        k.start_plan(index);
+        return;
+    }
+    var req: PendingRequest = .{
+        .action = action,
+        .generation = k.job_generation +% 1,
+    };
+    const target = &k.runs[index];
+    @memcpy(req.ids[0][0..target.id_len], target.id());
+    req.id_lens[0] = target.id_len;
+    req.count = 1;
+    k.job_generation = req.generation;
+    k.job_action = action;
+    k.job_state = .running;
+    k.job_failed_len = 0;
+    k.job_ended_count = 0;
     k.pending_request = req;
 }
 
@@ -457,13 +524,13 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
     const card = result.card orelse return;
     defer modal.end(ctx);
 
-    const one = !k.project and k.run_count == 1;
+    const one = k.mode == .worker and k.run_count == 1;
     const title: []const u8 = if (k.confirm)
         "Discard its changes?"
-    else if (one)
-        "Cleanup waits for you"
+    else if (k.mode == .project)
+        "Clean up workers"
     else
-        "Clean up workers";
+        "Cleanup waits for you";
     if (try DialogHeader.show(ctx, @src(), title, .{
         .width = inner,
         .title_tag = "wcu_title",
@@ -483,8 +550,9 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
         const column = try elements.open(ctx).begin_and_close(ctx, DialogHeader.body(inner)
             .at(@src()));
         defer column.end(ctx);
-        if (k.confirm and k.run_count > 0) {
-            _ = try ymui.label(ctx, @src(), k.runs[0].label(), .{
+        var row_acted = false;
+        if (k.confirm and k.confirm_index < k.run_count) {
+            _ = try ymui.label(ctx, @src(), k.runs[k.confirm_index].label(), .{
                 .role = .medium,
                 .color = .strong,
             });
@@ -541,19 +609,20 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
                 );
             }
             for (k.runs[0..k.run_count], 0..) |*r, i| {
+                const idx: u32 = @intCast(i);
                 if (!one and k.run_count > 1) {
-                    _ = try ymui.Checkbox.new(.{ .number = @intCast(i) }).label(r.label())
+                    _ = try ymui.Checkbox.new(.{ .number = idx }).label(r.label())
                         .checked(&r.selected).tag("wcu_run_select").show(ctx, @src());
                 } else {
                     _ = try ymui.label(ctx, @src(), r.label(), .{
-                        .key = .{ .number = @intCast(i) },
+                        .key = .{ .number = idx },
                         .role = .medium,
                         .color = .strong,
                     });
                 }
                 if (r.why_len > 0) {
                     _ = try ymui.label(ctx, @src(), r.why(), .{
-                        .key = .{ .number = @intCast(i) },
+                        .key = .{ .number = idx },
                         .role = .small,
                     });
                 }
@@ -583,10 +652,40 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
                     else
                         size_str;
                     _ = try ymui.label(ctx, @src(), meta, .{
-                        .key = .{ .number = @intCast(i) },
+                        .key = .{ .number = idx },
                         .role = .small,
                         .color = if (r.dirty or r.unmerged) .warning else .muted,
                     });
+                }
+                if (!one and !is_busy) {
+                    const actions = try elements.open(ctx).begin_and_close(
+                        ctx,
+                        div().at(@src()).key(idx).w(inner).gap(.xs).pb(.xs),
+                    );
+                    defer actions.end(ctx);
+                    if (try draw_row_button(ctx, "Keep files", "wcu_keep", idx)) {
+                        if (!row_acted) {
+                            k.act_one(.keep, idx);
+                            row_acted = true;
+                            ctx.refresh(@src());
+                        }
+                    }
+                    if (try draw_row_button(ctx, "Retry cleanup", "wcu_retry", idx)) {
+                        if (!row_acted) {
+                            k.act_one(.retry, idx);
+                            row_acted = true;
+                            ctx.refresh(@src());
+                        }
+                    }
+                    if (try draw_row_button(ctx, "Discard changes…", "wcu_discard", idx)) {
+                        if (!row_acted) {
+                            k.confirm = true;
+                            k.confirm_index = idx;
+                            k.start_plan(idx);
+                            row_acted = true;
+                            ctx.refresh(@src());
+                        }
+                    }
                 }
             }
             const reclaim = k.selected_reclaimable_bytes();
@@ -610,6 +709,7 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
                 .tag = "wcu_working",
             });
         }
+        if (row_acted) return;
     }
 
     if (is_busy) return;
@@ -634,7 +734,7 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
     if (k.confirm) {
         const ready = k.plan_state == .ready;
         if (ready and try draw_button(ctx, "Discard", "wcu_discard_btn", .danger)) {
-            k.act(.discard);
+            k.act_one(.discard, k.confirm_index);
             ctx.refresh(@src());
             return;
         }
@@ -647,7 +747,8 @@ pub fn draw(k: *CleanupDialog, ctx: *Context) ymui.context.Error!void {
     if (one) {
         if (try draw_button(ctx, "Discard changes…", "wcu_discard", .secondary)) {
             k.confirm = true;
-            k.start(.plan);
+            k.confirm_index = 0;
+            k.start_plan(0);
             ctx.refresh(@src());
             return;
         }
@@ -685,5 +786,22 @@ fn draw_button(
         .tag = tag,
         .variant = variant,
         .size = .large,
+    });
+}
+
+/// Draws one per-worker action button inside a need-you/project cleanup row.
+fn draw_row_button(
+    ctx: *Context,
+    label: []const u8,
+    prefix: []const u8,
+    index: u32,
+) ymui.context.Error!bool {
+    var tag_buf: [32]u8 = undefined;
+    const tag = std.mem.print(&tag_buf, "{s}_{d}", .{ prefix, index }) catch prefix;
+    return ymui.Button.draw(ctx, @src(), label, .{
+        .key = .{ .text = tag },
+        .tag = tag,
+        .variant = .secondary,
+        .size = .default,
     });
 }

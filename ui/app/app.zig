@@ -103,14 +103,16 @@ pub const PopupStyle = enum(u8) { modal, flow };
 pub const Popup = enum(u8) { none, card, grammars, palette, menu, mention, skills };
 
 /// What the frame asks of the server.
+pub const OlderTarget = enum { session, worker };
+
 pub const Intent = union(enum) {
     none,
     /// Open the session at this index of the list.
     open: u32,
     /// Fetch the next server page of the open project.
     more_sessions,
-    /// Read the items before the first row of the open session (`session/items`).
-    older_items,
+    /// Read the items before the first row of the open session or worker tab (`session/items`).
+    older_items: OlderTarget,
     /// Read the selected worker's identity without switching the root subscription.
     worker_read,
     /// Ask for the events of the worker on screen after its last one (`WorkerLoad.polled`).
@@ -1414,9 +1416,19 @@ pub const App = struct {
     /// reference: src/gui/app_queue.odin:937 (refresh_title)
     pub fn window_title(app: *const App, buffer: *[WINDOW_TITLE_BYTES_MAX]u8) []const u8 {
         const project = app.project_name();
+        const sidebar_mod = @import("sidebar.zig");
+        var clean_buf: [sidebar_mod.TEXT_BYTES_MAX]u8 = undefined;
         var title: []const u8 = "";
         if (app.current()) |id| {
-            if (app.find_session(id)) |index| title = app.session_title(index);
+            if (app.find_session(id)) |index| {
+                const raw = app.session_title(index);
+                if (raw.len > 0) {
+                    title = sidebar_mod.title_prose(raw, &clean_buf);
+                } else {
+                    const prompt = app.first_user_prompt();
+                    if (prompt.len > 0) title = sidebar_mod.new_title(prompt, &clean_buf);
+                }
+            }
         }
         return if (title.len == 0)
             std.mem.print(buffer, "ymir — {s}", .{project}) catch unreachable
@@ -2133,7 +2145,7 @@ pub const App = struct {
                 slot.watching = false;
                 app.set_shell_item(slot.shell[0..slot.shell_len]);
                 std.mem.swap(queue_file.Queue, &slot.pending, &app.pending);
-                app.composer.restore(&slot.queue.recovered, &slot.queue.continuation);
+                app.composer.restore(app.gpa, &slot.queue.recovered, &slot.queue.continuation);
             }
             app.clear_session_view();
             app.load_session_panel_keep(id);
@@ -2466,7 +2478,9 @@ pub const App = struct {
     }
 
     fn keep_crumb_title(app: *App, value: []const u8) void {
-        const prefix = markdown.clip_utf8(value, TITLE_BYTES_MAX);
+        var clean_buf: [sidebar.TEXT_BYTES_MAX]u8 = undefined;
+        const prose = sidebar.title_prose(value, &clean_buf);
+        const prefix = markdown.clip_utf8(prose, TITLE_BYTES_MAX);
         const trimmed = std.mem.trim(u8, prefix, " \t\r\n");
         const end = std.mem.findAny(u8, trimmed, "\r\n") orelse trimmed.len;
         const line = std.mem.trimEnd(u8, trimmed[0..end], " \t");
@@ -2629,6 +2643,7 @@ pub const App = struct {
             .rename_session,
             .refresh_projects,
             => {},
+            .older_items => |target| if (target != .worker) return .none,
             else => return .none,
         };
         return intent;
@@ -3566,6 +3581,13 @@ pub const App = struct {
                 const until = ctx.now_ms +| toasts_file.ERROR_MS;
                 app.toasts.push(.info, cleanup_done.toast_text(), until);
             }
+            if (cleanup_done.ended_count > 0) {
+                for (0..cleanup_done.ended_count) |i| {
+                    const ended_id = cleanup_done.ended_at(@intCast(i));
+                    app.workers.remove_need_you(ended_id);
+                    app.side.background.remove_need_you(ended_id);
+                }
+            }
             if (app.current() != null and cleanup_done.ended_count > 0) {
                 const list = &app.views.items[0].dismissed;
                 if (list.reserve(app.gpa, cleanup_done.ended_count)) {
@@ -3825,6 +3847,12 @@ pub const App = struct {
                     .live = worker_live(app.workers.states[app.workers.index_at(tab)]),
                 },
             );
+            if (ready and app.worker_view.older_wanted) {
+                if (app.intent == .none) {
+                    app.worker_view.older_wanted = false;
+                    app.intent = .{ .older_items = .worker };
+                } else ctx.wake_at(ctx.now_ms +| 100, @src());
+            }
         }
         if (pixels or app.worker_bar_bottom) {
             var tree = elements.open(ctx);
@@ -5259,9 +5287,11 @@ pub const App = struct {
                 .images = &app.images,
                 .images_folded = app.client_settings.images_folded,
             });
-            if (app.view.older_wanted and app.intent == .none) {
-                app.view.older_wanted = false;
-                app.intent = .older_items;
+            if (app.view.older_wanted) {
+                if (app.intent == .none) {
+                    app.view.older_wanted = false;
+                    app.intent = .{ .older_items = .session };
+                } else ctx.wake_at(ctx.now_ms +| 100, @src());
             }
             if (app.view.take_user_fold_clicked() and app.focus == .timeline) app.focus = .composer;
             if (app.view.take_source()) |target| app.open_source(ctx, target);
@@ -5375,7 +5405,7 @@ pub const App = struct {
                             if (same_draft) {
                                 q.hold.bytes.clearRetainingCapacity();
                             } else {
-                                app.composer.restore(&q.hold.bytes, &q.hold.continuing);
+                                app.composer.restore(app.gpa, &q.hold.bytes, &q.hold.continuing);
                             }
                             if (q.hold.bytes.items.len == 0) q.hold.kind = .none;
                         }
@@ -5389,7 +5419,7 @@ pub const App = struct {
                     "queue_restore",
                 )) {
                     if (app.composer.editing == .none) {
-                        app.composer.restore(&q.recovered, &q.continuation);
+                        app.composer.restore(app.gpa, &q.recovered, &q.continuation);
                     }
                     ctx.refresh(@src());
                 }
@@ -5453,6 +5483,12 @@ pub const App = struct {
                 }
             }
         }
+        app.composer.triggers = app.client_settings.triggers;
+        app.composer.mention_popup_start = if (app.mention.visible() or
+            (app.mention.active and !app.mention.dismissed))
+            app.mention.start
+        else
+            null;
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .allow_drop = popup == .none and !app.attach_blocked(),
             .can_find_files = app.current() != null,

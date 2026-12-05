@@ -44,7 +44,15 @@ pub const METADATA_BYTES_MAX = worker_activity.STATUS_BYTES_MAX + 64;
 pub const AWAITING_YOU_PREFIX = "awaiting cleanup · needs you: ";
 
 /// Discriminator for a deferred sidebar hover card (src/gui/app_sidebar_card.odin:14).
-pub const CardKind = enum(u8) { worker, oracle };
+pub const CardKind = enum(u8) { worker, oracle, need_you };
+
+/// One waiting worker entry shown on the "N need you" hover card.
+pub const NeedYouItem = struct {
+    title: []const u8,
+    why: []const u8 = "",
+};
+
+const NEED_YOU_ITEMS_MAX: usize = 6;
 
 /// Source of the hover card's summary block: explicit description, start brief, or absent.
 pub const DescriptionKind = enum(u8) { none, description, task };
@@ -488,7 +496,84 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
 
     const height = chrome + desc_height + progress_height;
     const y = std.math.clamp(row.y, margin, @max(margin, frame.height - margin - height));
+    var card: Card = .{
+        .view = view,
+        .inner = inner,
+        .pad = pad,
+        .gap_run = gap_run,
+        .gap_reply = gap_reply,
+        .stats = &stats_lines,
+        .description = description,
+        .pieces = pieces.items[0..count],
+        .more = desc_more,
+        .progress = prog_pieces.items[0..prog_count],
+        .progress_more = prog_count < prog_pieces.items.len,
+    };
+    try draw_overlay(ctx, x, y, width, height, .{ .card = &card });
+}
 
+/// Hover card beside the sidebar "N need you" count row listing waiting workers with
+/// "Its cleanup waits for you:" (src/gui/app_sidebar_card.odin:46-51, 152-215).
+pub fn draw_need_you(
+    ctx: *Context,
+    row: Rect,
+    items: []const NeedYouItem,
+    total: u32,
+    gap_run: f32,
+    gap_reply: f32,
+) Error!void {
+    if (ctx.metrics.unit != .pixel or total == 0) return;
+    const unit = ctx.metrics.line / 20;
+    const frame = ctx.metrics.size;
+    const pad = PAD * unit;
+    const margin = MARGIN * unit;
+    const x = row.x + row.width + margin;
+    const width = @min(WIDTH_MAX * unit, frame.width - margin - x);
+    if (width < WIDTH_MIN * unit) return;
+    const inner = width - 2 * pad;
+
+    const small = ctx.label_size(.{ .role = .small }, "H").height;
+    const medium = ctx.label_size(.{ .role = .medium }, "H").height;
+    // Header: kind + title + status; body: heading; footer: action hint.
+    const chrome = 2 * pad + medium + 4 * small + gap_run + gap_reply;
+    const available = frame.height - 2 * margin - chrome;
+    if (available < 0) return;
+
+    const max_rows: usize = @intFromFloat(@floor(available / small));
+    var shown = @min(items.len, NEED_YOU_ITEMS_MAX, max_rows);
+    var has_more = total > shown;
+    if (has_more and shown > 0 and shown == max_rows) {
+        shown -= 1;
+        has_more = total > shown;
+    }
+    const list_lines = shown + @intFromBool(has_more);
+    const height = chrome + @as(f32, @floatFromInt(list_lines)) * small;
+    const y = std.math.clamp(row.y, margin, @max(margin, frame.height - margin - height));
+    var card: NeedYouCard = .{
+        .items = items[0..shown],
+        .total = total,
+        .has_more = has_more,
+        .inner = inner,
+        .pad = pad,
+        .gap_run = gap_run,
+        .gap_reply = gap_reply,
+    };
+    try draw_overlay(ctx, x, y, width, height, .{ .need_you = &card });
+}
+
+const OverlayBody = union(enum) {
+    card: *Card,
+    need_you: *NeedYouCard,
+};
+
+fn draw_overlay(
+    ctx: *Context,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    body: OverlayBody,
+) Error!void {
     _ = try ymui.Overlay.new()
         .origin(.{ .x = x, .y = y })
         .card(.{
@@ -504,20 +589,17 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
         })
         .begin(ctx, @src());
     defer ymui.Overlay.end(ctx);
-    var card: Card = .{
-        .view = view,
-        .inner = inner,
-        .pad = pad,
-        .gap_run = gap_run,
-        .gap_reply = gap_reply,
-        .stats = &stats_lines,
-        .description = description,
-        .pieces = pieces.items[0..count],
-        .more = desc_more,
-        .progress = prog_pieces.items[0..prog_count],
-        .progress_more = prog_count < prog_pieces.items.len,
-    };
-    try elements.mount(ctx, Card, &card, Card.render);
+    switch (body) {
+        .card => |card| try elements.mount(ctx, Card, card, Card.render),
+        .need_you => |card| try elements.mount(ctx, NeedYouCard, card, NeedYouCard.render),
+    }
+}
+
+fn first_cleanup_line(text: []const u8) []const u8 {
+    var trimmed = trim_prefix(text, AWAITING_YOU_PREFIX);
+    trimmed = trim_prefix(trimmed, "needs you: ");
+    const end = std.mem.indexOfAny(u8, trimmed, "\r\n") orelse trimmed.len;
+    return std.mem.trim(u8, trimmed[0..end], " \t");
 }
 
 fn trim_prefix(text: []const u8, prefix: []const u8) []const u8 {
@@ -627,6 +709,64 @@ const Card = struct {
         }
         _ = column.child(space(card.gap_reply))
             .child(line(ctx, view.footer, .small, .faint_text, true, inner));
+        return div().child(space(card.pad)).child(column).child(space(card.pad));
+    }
+};
+
+const NeedYouCard = struct {
+    items: []const NeedYouItem,
+    total: u32,
+    has_more: bool,
+    inner: f32,
+    pad: f32,
+    gap_run: f32,
+    gap_reply: f32,
+
+    fn render(card: *NeedYouCard, window: *elements.Window, _: *elements.Cx(NeedYouCard)) Element {
+        const ctx = window.context();
+        const inner = card.inner;
+        const kind_text: []const u8 = if (card.total == 1) "Worker" else "Workers";
+        var title_buf: [48]u8 = undefined;
+        const title_text = std.mem.print(&title_buf, "{d} need you", .{card.total}) catch
+            "Need you";
+        const column = div().flex_col().w(.{ .fixed = inner })
+            .child(space(card.pad))
+            .child(line(ctx, kind_text, .small, .muted, true, inner))
+            .child(line(ctx, title_text, .medium, .strong, true, inner))
+            .child(line(ctx, "⚠ Awaiting cleanup", .small, .warning, true, inner))
+            .child(space(card.gap_run))
+            .child(line(ctx, "Its cleanup waits for you:", .small, .text, false, inner));
+
+        var fit_buffer: [LINE_BYTES_MAX]u8 = undefined;
+        var row_buffer: [LINE_BYTES_MAX]u8 = undefined;
+        var why_buffer: [LINE_BYTES_MAX]u8 = undefined;
+        for (card.items) |item| {
+            const summary = first_cleanup_line(item.why);
+            const raw = if (summary.len > 0) blk: {
+                const clean_why = inline_text(&why_buffer, summary);
+                break :blk std.mem.print(&row_buffer, "{s} — {s}", .{
+                    item.title,
+                    clean_why,
+                }) catch item.title;
+            } else item.title;
+            const shown = fit(ctx, raw, inner, false, &fit_buffer);
+            _ = column.child(line(ctx, shown, .small, .text, false, inner));
+        }
+        if (card.has_more) {
+            const extra = card.total -| @as(u32, @intCast(card.items.len));
+            var more_buf: [32]u8 = undefined;
+            const more = std.mem.print(&more_buf, "+{d} more", .{extra}) catch "+more";
+            _ = column.child(line(ctx, more, .small, .muted, false, inner));
+        }
+        _ = column.child(space(card.gap_reply))
+            .child(line(
+            ctx,
+            "Click to keep, retry or discard its files",
+            .small,
+            .faint_text,
+            true,
+            inner,
+        ));
         return div().child(space(card.pad)).child(column).child(space(card.pad));
     }
 };

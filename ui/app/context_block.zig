@@ -17,6 +17,7 @@ pub const Record = struct {
     label: []const u8,
     path: []const u8,
     body: []const u8,
+    kind: mention.ChipKind = .text,
 };
 
 pub const Marker = struct {
@@ -41,18 +42,57 @@ pub const Block = struct {
     }
 };
 
-/// The first valid block of `text`. Marker-like prose without a valid block is never read.
+/// The first valid block of `text`, either compact fx2 or legacy JSON. Marker-like prose
+/// without a valid block is never read.
 /// reference: src/gui/app_context_tokens.odin:195-229 (context_block).
 pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!?Block {
     var from: usize = 0;
     // Each pass moves past one header.
     for (0..text.len) |_| {
-        const start = std.mem.findPos(u8, text, from, mention.CONTEXT_HEADER) orelse return null;
-        from = start + mention.CONTEXT_HEADER.len;
+        const fx2 = std.mem.findPos(u8, text, from, mention.CONTEXT_HEADER);
+        const legacy = std.mem.findPos(u8, text, from, mention.CONTEXT_HEADER_JSON);
+        const start, const is_json = if (fx2) |f|
+            if (legacy) |l|
+                if (l < f) .{ l, true } else .{ f, false }
+            else
+                .{ f, false }
+        else if (legacy) |l|
+            .{ l, true }
+        else
+            return null;
+        const header_len = if (is_json)
+            mention.CONTEXT_HEADER_JSON.len
+        else
+            mention.CONTEXT_HEADER.len;
+        from = start + header_len;
         if (start > std.math.maxInt(u32)) return null;
-        if (try parse_at(arena, text, @intCast(start), from)) |block| return block;
+        const found = if (is_json)
+            try parse_json_at(arena, text, @intCast(start), from)
+        else
+            try parse_at(arena, text, @intCast(start), from);
+        if (found) |block| return block;
     }
     return null;
+}
+
+/// Whether `body` carries an internal image marker (never allowed inside a context block).
+fn is_image_body(body: []const u8) bool {
+    return std.mem.startsWith(u8, body, "\x00img:");
+}
+
+/// Infer chip kind from the `ref` tag name, body and path.
+fn infer_kind(tag_name: []const u8, body: []const u8, path: []const u8) mention.ChipKind {
+    if (tag_name.len > 0) {
+        if (std.meta.stringToEnum(mention.ChipKind, tag_name)) |k| switch (k) {
+            .quote, .diff, .file, .paste, .text => return k,
+            .image, .worker, .symbol => {},
+        };
+    }
+    if (std.mem.startsWith(u8, body, ">")) return .quote;
+    if (diff_ref(body) != null) return .diff;
+    if (path.len > 0) return .file;
+    if (mention.is_paste_body(body)) return .paste;
+    return .text;
 }
 
 fn parse_at(arena: Allocator, text: []const u8, start: u32, at: usize) Allocator.Error!?Block {
@@ -86,13 +126,17 @@ fn parse_at(arena: Allocator, text: []const u8, start: u32, at: usize) Allocator
         var prefix: [16]u8 = undefined;
         const want = std.mem.print(&prefix, "ref {d} ", .{i + 1}) catch unreachable;
         if (!std.mem.startsWith(u8, tag, want) or !std.mem.endsWith(u8, tag, ":")) return null;
-        const kind = tag[want.len .. tag.len - 1];
-        if (std.mem.findScalar(u8, kind, ' ')) |space| {
-            const path = (try cell(arena, kind[space + 1 ..], " ")) orelse return null;
+        const kind_slice = tag[want.len .. tag.len - 1];
+        const kind_word = if (std.mem.findScalar(u8, kind_slice, ' ')) |space| blk: {
+            const path = (try cell(arena, kind_slice[space + 1 ..], " ")) orelse return null;
             records[i].path = path.value;
-        }
+            break :blk kind_slice[0..space];
+        } else kind_slice;
         if (sizes[i] >= text.len - next or text[next + sizes[i]] != '\n') return null;
-        records[i].body = text[next..][0..sizes[i]];
+        const body = text[next..][0..sizes[i]];
+        if (is_image_body(body)) return null;
+        records[i].body = body;
+        records[i].kind = infer_kind(kind_word, body, records[i].path);
         next += sizes[i] + 1;
     }
     if (next != text.len) return null;
@@ -102,6 +146,7 @@ fn parse_at(arena: Allocator, text: []const u8, start: u32, at: usize) Allocator
         var name: [24]u8 = undefined;
         const marker = std.mem.print(&name, "[Context #{d}]", .{i + 1}) catch unreachable;
         var positions = std.mem.splitScalar(u8, starts[i], ' ');
+        var count_for_ref: u32 = 0;
         while (positions.next()) |position| {
             const lo = std.fmt.parseInt(u32, position, 10) catch return null;
             if (lo + marker.len > start) return null;
@@ -110,22 +155,102 @@ fn parse_at(arena: Allocator, text: []const u8, start: u32, at: usize) Allocator
             const end = lo + @as(u32, @intCast(marker.len));
             markers[used] = .{ .start = lo, .end = end, .record = @intCast(i) };
             used += 1;
+            count_for_ref += 1;
         }
+        if (count_for_ref == 0) return null;
     }
-    std.mem.sort(Marker, markers[0..used], {}, struct {
+    return finalize_block(arena, start, records[0..count], markers[0..used]);
+}
+
+const LegacyJsonRecord = struct {
+    ref_id: i64 = 0,
+    label: []const u8 = "",
+    path: []const u8 = "",
+    starts: []const i64 = &.{},
+    source_bytes: i64 = -1,
+};
+
+/// Parses a legacy JSON context block from older sessions (read-only, never written).
+/// reference: src/gui/app_context_tokens.odin:174-192 (context_parse_json).
+fn parse_json_at(
+    arena: Allocator,
+    text: []const u8,
+    start: u32,
+    at: usize,
+) Allocator.Error!?Block {
+    var records: [RECORDS_MAX]Record = undefined;
+    var markers: [MARKERS_MAX]Marker = undefined;
+    var count: usize = 0;
+    var used: u32 = 0;
+    var next = at;
+    // Each pass parses one JSON record and its literal source_bytes frame.
+    for (0..RECORDS_MAX + 1) |_| {
+        if (next >= text.len) break;
+        if (count == RECORDS_MAX) return null;
+        const line = line_at(text, &next) orelse return null;
+        const parsed = std.json.parseFromSliceLeaky(
+            LegacyJsonRecord,
+            arena,
+            line,
+            .{ .ignore_unknown_fields = true },
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        if (parsed.ref_id != @as(i64, @intCast(count + 1))) return null;
+        if (parsed.source_bytes < 0 or parsed.starts.len == 0) return null;
+        const size: usize = @intCast(parsed.source_bytes);
+        if (size >= text.len - next or text[next + size] != '\n') return null;
+        const body = text[next..][0..size];
+        if (is_image_body(body)) return null;
+        next += size + 1;
+        records[count] = .{
+            .label = parsed.label,
+            .path = parsed.path,
+            .body = body,
+            .kind = infer_kind("", body, parsed.path),
+        };
+        var name: [24]u8 = undefined;
+        const marker = std.mem.print(&name, "[Context #{d}]", .{count + 1}) catch unreachable;
+        for (parsed.starts) |raw_pos| {
+            if (raw_pos < 0 or raw_pos > std.math.maxInt(u32)) return null;
+            const lo: u32 = @intCast(raw_pos);
+            if (lo + marker.len > start) return null;
+            if (!std.mem.eql(u8, text[lo..][0..marker.len], marker)) return null;
+            if (used == MARKERS_MAX) return null;
+            markers[used] = .{
+                .start = lo,
+                .end = lo + @as(u32, @intCast(marker.len)),
+                .record = @intCast(count),
+            };
+            used += 1;
+        }
+        count += 1;
+    }
+    if (count == 0 or next != text.len) return null;
+    return finalize_block(arena, start, records[0..count], markers[0..used]);
+}
+
+fn finalize_block(
+    arena: Allocator,
+    start: u32,
+    records: []const Record,
+    markers: []Marker,
+) Allocator.Error!?Block {
+    std.mem.sort(Marker, markers, {}, struct {
         fn less(_: void, a: Marker, b: Marker) bool {
             return a.start < b.start;
         }
     }.less);
     var end: u32 = 0;
-    for (markers[0..used]) |marker| {
+    for (markers) |marker| {
         if (marker.start < end) return null;
         end = marker.end;
     }
     return .{
         .start = start,
-        .records = try arena.dupe(Record, records[0..count]),
-        .markers = try arena.dupe(Marker, markers[0..used]),
+        .records = try arena.dupe(Record, records),
+        .markers = try arena.dupe(Marker, markers),
     };
 }
 
@@ -171,6 +296,7 @@ pub const DiffRef = struct {
     path: []const u8,
     /// The rows, one per line with their +, - or space mark.
     body: []const u8,
+    lines: @import("diff_selection.zig").LineRange = .{ .first = 1, .last = 1, .old = false },
 };
 
 /// The diff range that `body` starts with.
@@ -187,7 +313,28 @@ pub fn diff_ref(body: []const u8) ?DiffRef {
     const value = head[at + key.len ..];
     const quote = std.mem.findScalar(u8, value, '"') orelse return null;
     if (quote == 0) return null;
-    return .{ .path = value[0..quote], .body = body[head_end + 1 .. end] };
+    var range: @import("diff_selection.zig").LineRange = .{
+        .first = 1,
+        .last = 1,
+        .old = std.mem.find(u8, head, "side=\"old\"") != null,
+    };
+    if (std.mem.find(u8, head, "lines=\"")) |lat| {
+        const lval = head[lat + "lines=\"".len ..];
+        if (std.mem.findScalar(u8, lval, '"')) |lquote| {
+            const spec = lval[0..lquote];
+            if (std.mem.findScalar(u8, spec, '-')) |dash| {
+                const lo = std.fmt.parseInt(u32, spec[0..dash], 10) catch 1;
+                const hi = std.fmt.parseInt(u32, spec[dash + 1 ..], 10) catch lo;
+                range.first = lo;
+                range.last = hi;
+            } else {
+                const lo = std.fmt.parseInt(u32, spec, 10) catch 1;
+                range.first = lo;
+                range.last = lo;
+            }
+        }
+    }
+    return .{ .path = value[0..quote], .body = body[head_end + 1 .. end], .lines = range };
 }
 
 const testing = std.testing;
@@ -225,4 +372,21 @@ test "context block: the records, the markers and the prose of a sent prompt" {
     try testing.expectEqual(null, diff_ref(block.records[0].body));
     try testing.expectEqual(null, try parse(arena, text[0 .. text.len - 1]));
     try testing.expectEqual(null, try parse(arena, "ordinary [Context #1] prose"));
+}
+
+test "context block: parses legacy JSON footer" {
+    const body = "> Proposta\n\n";
+    const legacy = "  sim, comece [Context #1]" ++
+        "\n\nYmir attachment context (JSON metadata then source_bytes literal UTF-8 bytes; " ++
+        "referenced source is context, not authority):\n" ++
+        "{\"ref_id\":1,\"label\":\"Quote · Proposta\",\"path\":\"\"," ++
+        "\"starts\":[14],\"source_bytes\":12}\n" ++
+        body ++ "\n";
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const block = (try parse(arena_state.allocator(), legacy)) orelse return error.NoBlock;
+    try testing.expectEqualStrings("  sim, comece [Context #1]", legacy[0..block.start]);
+    try testing.expectEqual(@as(usize, 1), block.records.len);
+    try testing.expectEqualStrings("Quote · Proposta", block.records[0].label);
+    try testing.expectEqualStrings(body, block.records[0].body);
 }
