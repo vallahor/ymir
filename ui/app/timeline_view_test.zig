@@ -5568,6 +5568,343 @@ test "tool row: verb ink equals the theme tool token in two themes" {
     try testing.expect(!std.meta.eql(resolved[0], resolved[1]));
 }
 
+test "selection: press in padding, gaps, margins, above and below maps to nearest text" {
+    const body = "Short.\n\nThis is a much longer second paragraph line.";
+    var f = try MarkdownFrame.init(body);
+    defer f.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 1200, .height = 500 }, 1));
+    f.select = true;
+    const drawn = try f.frame();
+    const first_box = try label_box(&drawn, "Short.");
+    const second_box = try label_box(&drawn, "This is a much longer second paragraph line.");
+    const list = try tag_box(&f, "timeline");
+
+    // 1) Press in left outer margin (outside the centered timeline column) -> start of line 1.
+    try testing.expect(list.x > 40);
+    const left_margin: ymui.event.Point = .{ .x = 12, .y = first_box.center().y };
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = left_margin,
+    } });
+    _ = try f.frame();
+    const left_anchor = f.view.selection.anchor orelse return error.MissingMarginAnchor;
+    try testing.expectEqual(0, left_anchor.byte);
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = left_margin,
+    } });
+    _ = try f.frame();
+
+    // 2) Press past the right end of the short line (over longer line below) -> end of line 1.
+    const past_end: ymui.event.Point = .{
+        .x = first_box.x + first_box.width + 120,
+        .y = first_box.center().y,
+    };
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = past_end } });
+    _ = try f.frame();
+    const end_anchor = f.view.selection.anchor orelse return error.MissingPastEndAnchor;
+    try testing.expectEqual("Short.".len, end_anchor.byte);
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = past_end,
+    } });
+    _ = try f.frame();
+
+    // 3) Press in the gap between paragraphs (closer to paragraph 1) -> maps to paragraph 1.
+    const gap_near_first: ymui.event.Point = .{
+        .x = first_box.x + first_box.width + 120,
+        .y = first_box.y + first_box.height + 2,
+    };
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = gap_near_first,
+    } });
+    _ = try f.frame();
+    const gap_anchor = f.view.selection.anchor orelse return error.MissingGapAnchor;
+    try testing.expectEqual("Short.".len, gap_anchor.byte);
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = gap_near_first,
+    } });
+    _ = try f.frame();
+
+    // 4) Press above the first block -> start of first block (byte 0).
+    const above_first: ymui.event.Point = .{
+        .x = second_box.center().x,
+        .y = @max(1, first_box.y - 10),
+    };
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = above_first,
+    } });
+    _ = try f.frame();
+    const top_anchor = f.view.selection.anchor orelse return error.MissingAboveAnchor;
+    try testing.expectEqual(0, top_anchor.byte);
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = above_first,
+    } });
+    _ = try f.frame();
+
+    // 5) Press below the last block -> end of last block (body.len).
+    const below_last: ymui.event.Point = .{
+        .x = first_box.x,
+        .y = second_box.y + second_box.height + 60,
+    };
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = below_last,
+    } });
+    _ = try f.frame();
+    const bot_anchor = f.view.selection.anchor orelse return error.MissingBelowAnchor;
+    try testing.expectEqual(body.len, bot_anchor.byte);
+}
+
+test "selection: drag outside column keeps line and past bottom edge auto-scrolls" {
+    const short_body = "Short.\n\nThis is a much longer second paragraph line.";
+    {
+        var f = try MarkdownFrame.init(short_body);
+        defer f.deinit();
+        f.renderer = .init(gpa, .pixels(.{ .width = 1200, .height = 500 }, 1));
+        f.select = true;
+        const drawn = try f.frame();
+        const first_box = try label_box(&drawn, "Short.");
+        const start: ymui.event.Point = .{ .x = first_box.x, .y = first_box.center().y };
+        const far_right: ymui.event.Point = .{ .x = 1180, .y = first_box.center().y };
+        try f.renderer.push(.{ .mouse = .{
+            .button = .left,
+            .action = .press,
+            .position = start,
+        } });
+        try f.renderer.push(.{ .motion = .{ .position = far_right, .button = .left } });
+        _ = try f.frame();
+        const end = f.view.selection.end orelse return error.MissingEnd;
+        try testing.expectEqual("Short.".len, end.byte);
+    }
+    // Drag past bottom edge auto-scrolls down and extends selection.
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    for (1..41) |n| try body.print(gpa, "Streamed paragraph {d}.\n\n", .{n});
+    var f = try MarkdownFrame.init(body.items);
+    defer f.deinit();
+    f.select = true;
+    _ = try f.record();
+    _ = try f.record();
+    // Scroll to the top first.
+    for (0..30) |_| try wheel_up(&f);
+    try testing.expect(try shows(&f, "Streamed paragraph 1."));
+    const list = try tag_box(&f, "timeline");
+    const from = try label_center(&try f.frame(), "Streamed paragraph 2.");
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = from } });
+    _ = try f.record();
+    const below: ymui.event.Point = .{ .x = from.x, .y = list.y + list.height + 30 };
+    try f.renderer.push(.{ .motion = .{ .position = below, .button = .left } });
+    for (0..40) |_| _ = try f.record();
+    try testing.expect(!try shows(&f, "Streamed paragraph 1."));
+    const end = f.view.selection.end orelse return error.MissingSelectionEnd;
+    const anchor = f.view.selection.anchor.?;
+    try testing.expect(anchor.before(end));
+}
+
+test "selection: double-click word, triple-click paragraph, double-click drag by words" {
+    const body = "Alpha beta gamma delta.\n\nSecond paragraph here.";
+    var f = try MarkdownFrame.init(body);
+    defer f.deinit();
+    f.select = true;
+    const drawn = try f.frame();
+    const line1 = try label_box(&drawn, "Alpha beta gamma delta.");
+    const cell = line1.width / @as(f32, @floatFromInt("Alpha beta gamma delta.".len));
+    const on_beta: ymui.event.Point = .{ .x = line1.x + cell * 8, .y = line1.center().y };
+    const on_gamma: ymui.event.Point = .{ .x = line1.x + cell * 13, .y = line1.center().y };
+    const on_alpha: ymui.event.Point = .{ .x = line1.x + cell * 2, .y = line1.center().y };
+
+    // Double-click press + drag forward across "gamma" extends by whole words ("beta gamma").
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = on_beta,
+        .clicks = 2,
+    } });
+    try f.renderer.push(.{ .motion = .{ .position = on_gamma, .button = .left } });
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = on_gamma,
+    } });
+    try f.renderer.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .mods = .{ .super = true },
+    } });
+    _ = try f.frame();
+    try testing.expectEqualStrings("beta gamma", f.renderer.clipboard_text());
+
+    // Double-click press + drag backward across "Alpha" extends backward ("Alpha beta").
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = on_beta,
+        .clicks = 2,
+    } });
+    try f.renderer.push(.{ .motion = .{ .position = on_alpha, .button = .left } });
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = on_alpha,
+    } });
+    try f.renderer.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .mods = .{ .super = true },
+    } });
+    _ = try f.frame();
+    try testing.expectEqualStrings("Alpha beta", f.renderer.clipboard_text());
+
+    // Triple-click selects the entire paragraph.
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = on_beta,
+        .clicks = 3,
+    } });
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = on_beta,
+    } });
+    try f.renderer.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .mods = .{ .super = true },
+    } });
+    _ = try f.frame();
+    try testing.expectEqualStrings("Alpha beta gamma delta.", f.renderer.clipboard_text());
+}
+
+test "selection: small pointer move under 3 logical px stays a click" {
+    const body = "abcdefghij";
+    var f = try MarkdownFrame.init(body);
+    defer f.deinit();
+    f.select = true;
+    const drawn = try f.frame();
+    const box = try label_box(&drawn, body);
+    const cell = box.width / @as(f32, @floatFromInt(body.len));
+    // Press 0.8 px left of the midpoint of character 2 ('c'), move 2.0 px right across it.
+    const midpoint = box.x + cell * 2.5;
+    const press: ymui.event.Point = .{ .x = midpoint - 0.8, .y = box.center().y };
+    const nudge: ymui.event.Point = .{ .x = midpoint + 1.2, .y = box.center().y };
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = press } });
+    try f.renderer.push(.{ .motion = .{ .position = nudge, .button = .left } });
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = nudge } });
+    _ = try f.frame();
+    const sources = f.view.selection_sources(&f.timeline);
+    try testing.expectEqual(null, f.view.selection.ordered(sources));
+    try testing.expectEqual(@as(?u32, 0), f.view.cursor);
+}
+
+test "selection: spans blocks and code blocks in reading order with no gaps or holes" {
+    // 1) Single message: paragraph -> code block with spaces/tabs -> paragraph, no highlight holes.
+    const md = "First para.\n\n```zig\n    a\tb\n```\n\nLast para.";
+    {
+        var f = try MarkdownFrame.init(md);
+        defer f.deinit();
+        f.select = true;
+        const drawn = try f.frame();
+        const p1 = try label_box(&drawn, "First para.");
+        const p2 = try label_box(&drawn, "Last para.");
+        const code_a = try label_box(&drawn, "a");
+        const code_eq = try label_box(&drawn, "b");
+        try f.renderer.push(.{ .mouse = .{
+            .button = .left,
+            .action = .press,
+            .position = .{ .x = p1.x, .y = p1.center().y },
+        } });
+        try f.renderer.push(.{ .motion = .{
+            .position = .{ .x = p2.x + p2.width, .y = p2.center().y },
+            .button = .left,
+        } });
+        try f.renderer.push(.{ .mouse = .{
+            .button = .left,
+            .action = .release,
+            .position = .{ .x = p2.x + p2.width, .y = p2.center().y },
+        } });
+        const after = try f.frame();
+        try f.renderer.push(.{ .key = .{
+            .code = .codepoint,
+            .codepoint = 'c',
+            .mods = .{ .super = true },
+        } });
+        _ = try f.frame();
+        try testing.expectEqualStrings(
+            "First para.\n\n    a\tb\n\nLast para.",
+            f.renderer.clipboard_text(),
+        );
+        // The tab gap between "a" and "b" inside the code block must have a text_selection fill.
+        const sel_rgba = f.ctx.options.theme.rgba(.text_selection);
+        const gap_x = (code_a.x + code_a.width + code_eq.x) / 2;
+        const gap_y = code_a.center().y;
+        var covered = false;
+        for (after.commands) |cmd| {
+            if (cmd.kind != .rectangle) continue;
+            if (!std.meta.eql(cmd.kind.rectangle.color, sel_rgba)) continue;
+            if (cmd.box.contains(.{ .x = gap_x, .y = gap_y })) {
+                covered = true;
+                break;
+            }
+        }
+        try testing.expect(covered);
+    }
+
+    // 2) Across 3 timeline rows (user -> agent -> user) in reading order.
+    {
+        var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+        defer f.deinit();
+        try f.load(
+            \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":3},"items":[
+            \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"Row one"}},
+            \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":"Row two"}},
+            \\{"id":"u2","kind":"user_message","status":"completed","data":{"text":"Row three"}}
+            \\]}
+        );
+        f.select = true;
+        const drawn = try f.frame();
+        const r1 = try label_box(&drawn, "Row one");
+        const r3 = try label_box(&drawn, "Row three");
+        try f.renderer.push(.{ .mouse = .{
+            .button = .left,
+            .action = .press,
+            .position = .{ .x = r1.x, .y = r1.center().y },
+        } });
+        try f.renderer.push(.{ .motion = .{
+            .position = .{ .x = r3.x + r3.width, .y = r3.center().y },
+            .button = .left,
+        } });
+        try f.renderer.push(.{ .mouse = .{
+            .button = .left,
+            .action = .release,
+            .position = .{ .x = r3.x + r3.width, .y = r3.center().y },
+        } });
+        try f.renderer.push(.{ .key = .{
+            .code = .codepoint,
+            .codepoint = 'c',
+            .mods = .{ .super = true },
+        } });
+        _ = try f.frame();
+        try testing.expectEqualStrings(
+            "Row one\n\nRow two\n\nRow three",
+            f.renderer.clipboard_text(),
+        );
+    }
+}
+
 fn prefix_box(res: *const ymui.Frame, prefix: []const u8) !ymui.metrics.Rect {
     for (res.commands) |cmd| {
         if (cmd.kind == .text and

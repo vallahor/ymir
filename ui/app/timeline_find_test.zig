@@ -241,7 +241,7 @@ test "timeline selection: a release outside text leaves the next Copy to the pan
     try t.expectEqualStrings("whole row", s.renderer.clipboard_text());
 }
 
-test "timeline selection: nonadjacent messages and a replaced anchor leave no range" {
+test "timeline selection: multi-row span copies in order and a replaced anchor clears" {
     var s: Screen = undefined;
     const rows =
         \\{"id":"a","kind":"user_message","status":"completed","data":{"text":"first"}},
@@ -258,10 +258,14 @@ test "timeline selection: nonadjacent messages and a replaced anchor leave no ra
         .action = .release,
         .position = distant,
     } });
+    try s.renderer.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .mods = .{ .super = true },
+    } });
     try s.frame();
     try t.expectEqual(.none, s.ctx.capture);
-    try t.expect(s.app.view.selection.anchor == null);
-    try t.expect(s.app.view.selection.end == null);
+    try t.expectEqualStrings("irst\n\nsecond\n\nt", s.renderer.clipboard_text());
 
     const adjacent = try text_point(&s, "second", 16);
     try s.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = from } });
@@ -284,7 +288,7 @@ test "timeline selection: nonadjacent messages and a replaced anchor leave no ra
     try s.frame();
     try t.expect(s.app.view.selection.anchor == null);
     try t.expect(s.app.view.selection.end == null);
-    try t.expectEqualStrings("", s.renderer.clipboard_text());
+    try t.expectEqualStrings("irst\n\nsecond\n\nt", s.renderer.clipboard_text());
 }
 
 test "timeline find: Cmd F directs typed text to the query and leaves the shell regions" {

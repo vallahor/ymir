@@ -214,16 +214,5 @@ pub fn display_byte(source: []const u8, byte: u32) u32 {
 }
 
 pub fn word(source: []const u8, byte: u32) [2]u32 {
-    if (byte >= source.len) return .{ byte, byte };
-    var lo = byte;
-    var hi = byte;
-    const kind = word_class(source[byte]);
-    while (lo > 0 and word_class(source[lo - 1]) == kind) lo -= 1;
-    while (hi < source.len and word_class(source[hi]) == kind) hi += 1;
-    return .{ lo, hi };
-}
-
-fn word_class(byte: u8) enum { name, space, symbol } {
-    if (std.ascii.isAlphanumeric(byte) or byte == '_' or byte >= 0x80) return .name;
-    return if (std.ascii.isWhitespace(byte)) .space else .symbol;
+    return ymui.selection.word_bounds(source, byte);
 }
