@@ -1134,7 +1134,7 @@ const Runner = struct {
                 for (entry.workers, copy) |w, *dst| {
                     dst.* = runner.apply_worker_overrides(w);
                 }
-                rosters.append(summary.id, copy) catch |err| switch (err) {
+                rosters.append(summary.id, copy, &.{}) catch |err| switch (err) {
                     error.InvalidWorker, error.TooManyWorkers => break,
                 };
                 for (copy) |w| {
