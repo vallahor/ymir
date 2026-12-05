@@ -12,6 +12,8 @@ const recover = @import("../providers/recover.zig");
 const Runner = @import("runner.zig");
 const agent = @import("agent.zig");
 const catalog = @import("../harness/catalog.zig");
+const Policy = @import("../policy/layers.zig").Policy;
+const PolicyGate = @import("../policy/gate.zig");
 const Scheduler = @import("../workers/scheduler.zig");
 const worker_db = @import("../workers/db.zig");
 const worker = @import("../workers/run.zig");
@@ -626,8 +628,19 @@ fn run_worker(
     });
     defer Process.deinit_models(&models);
     models.tools = agent_tools.of(harness);
-    var gate: Gate = .{};
-    models.gate = .{ .context = &gate, .check_fn = Gate.check };
+    var policy = try Policy.load(gpa, &.{}, .{
+        .workspace = files.root,
+        .project = files.root,
+        .home = files.home,
+    });
+    policy.mode = .full;
+    var gate: Gate = .{ .policy = .init(gpa, io, policy, .worker, clock.clock()) };
+    defer gate.policy.deinit();
+    models.gate = .{
+        .context = &gate,
+        .check_fn = Gate.check,
+        .check_bound_fn = Gate.check_bound,
+    };
     var runner = try Runner.open(gpa, io, files.events, .{
         .root = files.root,
         .session = row.id,
@@ -651,18 +664,34 @@ fn advance_retry(context: ?*anyopaque, ms: u32) void {
 }
 
 const Gate = struct {
+    policy: PolicyGate,
     reads: u32 = 0,
     edits: u32 = 0,
 
     fn check(context: ?*anyopaque, call: agent.ToolCall) agent.GateResult {
         const gate: *Gate = @ptrCast(@alignCast(context.?));
-        const kind = catalog.kind_of(call.name) orelse return .{ .deny = "not a fixture tool" };
+        if (gate.record(call)) |denied| return .{ .deny = denied };
+        return gate.policy.agent_gate().check(call);
+    }
+
+    fn check_bound(
+        context: ?*anyopaque,
+        arena: std.mem.Allocator,
+        call: agent.ToolCall,
+    ) agent.BoundResult {
+        const gate: *Gate = @ptrCast(@alignCast(context.?));
+        if (gate.record(call)) |denied| return .{ .result = .{ .deny = denied } };
+        return gate.policy.agent_gate().check_bound(arena, call);
+    }
+
+    fn record(gate: *Gate, call: agent.ToolCall) ?[]const u8 {
+        const kind = catalog.kind_of(call.name) orelse return "not a fixture tool";
         switch (kind) {
             .read => gate.reads += 1,
             .edit => gate.edits += 1,
-            else => return .{ .deny = "not a fixture tool" },
+            else => return "not a fixture tool",
         }
-        return .allow;
+        return null;
     }
 };
 
