@@ -78,12 +78,32 @@ pub const DrawOptions = struct {
     visible_lines: u16,
 };
 
+pub const INTERACTIVE_CHIPS_MAX = 64;
+
+pub const ChipTarget = struct {
+    id: ymui.Id,
+    start: u32,
+    end: u32,
+    kind: mention_file.ChipKind,
+    hovered: bool = false,
+    pressed: bool = false,
+    ring: bool = false,
+};
+
+pub const ActivatedChip = struct {
+    kind: mention_file.ChipKind,
+    start: u32,
+    end: u32,
+};
+
 pub const DrawResult = struct {
     action: footer.Action,
     /// Enter: send the text.
     submitted: ?ymir_client.wire.TurnMode = null,
     /// The box holds the focus (a press may give it).
     focused: bool = false,
+    /// A file, symbol or worker chip activated by click or focused Enter.
+    activated_chip: ?ActivatedChip = null,
 };
 
 /// A big paste goes in as a chip (or pasted-text file mention) and a space.
@@ -229,10 +249,17 @@ pub const Composer = struct {
     undo_kept: bool = false,
     /// The chips of the run (big pastes, diffs, quotes, files) and the texts they stand for.
     tokens: mention_file.Tokens = .{},
-    /// Composer trigger table for drawing inline `@path` file chips.
+    /// Composer trigger table for drawing inline `@path`, symbol and worker chips.
     triggers: @import("state.zig").TriggerTable = @import("state.zig").TRIGGERS_DEFAULT,
-    /// Byte offset of an open `@` mention popup; suppresses file-chip drawing while picking.
+    /// Byte offset of an open `@` mention popup; suppresses chip drawing while picking.
     mention_popup_start: ?u32 = null,
+    /// Current session workers for drawing and resolving inline worker chips.
+    workers: mention_file.WorkerRoster = .{},
+    /// Interactive file/symbol/worker chips drawn in the last frame.
+    chip_targets: [INTERACTIVE_CHIPS_MAX]ChipTarget = undefined,
+    chip_target_count: u8 = 0,
+    next_chip_targets: [INTERACTIVE_CHIPS_MAX]ChipTarget = undefined,
+    next_chip_target_count: u8 = 0,
     /// The caret of the box after the last frame.
     caret: u32 = 0,
     /// The prompts of the open session, oldest first.
@@ -492,6 +519,7 @@ pub const Composer = struct {
         composer.typed_prefix = 0;
         composer.caret_to = composer.len;
         composer.undo_kept = false;
+        composer.chip_target_count = 0;
     }
 
     /// Restores any validated context block in `value` back to composer chips before setting the
@@ -804,7 +832,7 @@ pub const Composer = struct {
         else
             null;
         const resolved_image = image orelse
-            return composer.text_chip_draw(ctx, chip, id, kind);
+            return composer.text_chip_draw(ctx, chip, id, start, kind);
         composer.image_preview.add(id, resolved_image);
         if (ctx.metrics.unit != .pixel) return false;
         const remove = if (ctx.target_of(id)) |target| hit: {
@@ -822,14 +850,14 @@ pub const Composer = struct {
         return true;
     }
 
-    /// Visual advance of a file-path `@mention` chip: room for `TOK_PAD` + `path` + `TOK_END`.
-    fn file_chip_advance(
+    /// Visual advance of an inline reference chip: room for `TOK_PAD` + `label` + `TOK_END`.
+    fn inline_chip_advance(
         ctx: *const Context,
         role: ymui.metrics.TextRole,
-        path: []const u8,
+        label: []const u8,
     ) f32 {
         return ctx.text_size(role, mention_file.TOK_PAD).width +
-            ctx.text_size(role, path).width +
+            ctx.text_size(role, label).width +
             ctx.text_size(role, mention_file.TOK_END).width;
     }
 
@@ -840,13 +868,15 @@ pub const Composer = struct {
         caret: u32,
     ) ?ymui.text_edit.Range {
         const composer: *const Composer = @ptrCast(@alignCast(context));
-        return mention_file.next_file_chip(
+        const found = mention_file.next_inline_chip(
             draft,
             from,
             &composer.triggers,
+            &composer.workers,
             composer.mention_popup_start,
             caret,
-        );
+        ) orelse return null;
+        return found.range;
     }
 
     fn chip_width(
@@ -859,19 +889,53 @@ pub const Composer = struct {
         if (std.mem.startsWith(u8, token, mention_file.TOK_PAD)) {
             return ctx.text_size(role, token).width;
         }
+        if (mention_file.worker_chip_id(token, &composer.triggers)) |wid| {
+            if (composer.workers.find(wid)) |entry| {
+                return inline_chip_advance(ctx, role, entry.title());
+            }
+        }
+        if (mention_file.symbol_chip_ref(token, &composer.triggers)) |ref| {
+            var label_buf: [mention_file.LABEL_BYTES_MAX]u8 = undefined;
+            return inline_chip_advance(ctx, role, mention_file.symbol_chip_label(ref, &label_buf));
+        }
         if (mention_file.file_chip_path(token, &composer.triggers)) |path| {
-            return file_chip_advance(ctx, role, path);
+            return inline_chip_advance(ctx, role, path);
         }
         return ctx.text_size(role, token).width;
     }
 
-    /// A known context token chip (quote, diff, file, paste, text) or an inline `@path` file
-    /// reference chip (reference: src/gui/app_tokens.odin:348-355).
+    fn chip_state(composer: *const Composer, id: ymui.Id) ChipTarget {
+        for (composer.chip_targets[0..composer.chip_target_count]) |target| {
+            if (target.id == id) return target;
+        }
+        return .{ .id = id, .start = 0, .end = 0, .kind = .file };
+    }
+
+    fn record_chip_target(
+        composer: *Composer,
+        id: ymui.Id,
+        start: u32,
+        byte_len: u32,
+        chip_kind: mention_file.ChipKind,
+    ) void {
+        if (composer.next_chip_target_count >= INTERACTIVE_CHIPS_MAX) return;
+        composer.next_chip_targets[composer.next_chip_target_count] = .{
+            .id = id,
+            .start = start,
+            .end = start + byte_len,
+            .kind = chip_kind,
+        };
+        composer.next_chip_target_count += 1;
+    }
+
+    /// A known context token chip or an inline file/symbol/worker reference chip
+    /// (reference: src/gui/app_tokens.odin:348-355, app_worker_refs.odin:218-252).
     fn text_chip_draw(
         composer: *Composer,
         ctx: *Context,
         chip: []const u8,
         id: ymui.Id,
+        start: u32,
         kind: ymui.metrics.LabelType,
     ) ymui.context.Error!bool {
         if (ctx.metrics.unit != .pixel) return false;
@@ -885,7 +949,14 @@ pub const Composer = struct {
                     .icon = .message_square,
                     .file_icon = null,
                 },
-                .diff, .file, .symbol => .{
+                .symbol => .{
+                    .pitch = pitch,
+                    .advance = ctx.text_size(kind.role, chip).width,
+                    .ink = .accent,
+                    .icon = .at_sign,
+                    .file_icon = null,
+                },
+                .diff, .file => .{
                     .pitch = pitch,
                     .advance = ctx.text_size(kind.role, chip).width,
                     .ink = .accent,
@@ -908,13 +979,64 @@ pub const Composer = struct {
             try Images.draw_chip(ctx, id, mention_file.chip_label(chip), look);
             return true;
         }
+        const st = composer.chip_state(id);
+        if (mention_file.worker_chip_id(chip, &composer.triggers)) |wid| {
+            if (composer.workers.find(wid)) |entry| {
+                composer.record_chip_target(id, start, @intCast(chip.len), .worker);
+                try Images.draw_chip(ctx, id, entry.title(), .{
+                    .pitch = pitch,
+                    .advance = inline_chip_advance(ctx, kind.role, entry.title()),
+                    .ink = .accent,
+                    .tag = "worker_mention_chip",
+                    .icon = entry.role_icon,
+                    .file_icon = null,
+                    .hovered = st.hovered,
+                    .pressed = st.pressed,
+                    .ring = st.ring,
+                });
+                var tip_buf: [mention_file.LABEL_BYTES_MAX + 96]u8 = undefined;
+                if (std.mem.print(&tip_buf, "{s} · {s}\n{s}", .{
+                    entry.title(),
+                    entry.role_tag(),
+                    entry.id(),
+                })) |tip| {
+                    try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
+                } else |_| {}
+                return true;
+            }
+        }
+        if (mention_file.symbol_chip_ref(chip, &composer.triggers)) |ref| {
+            composer.record_chip_target(id, start, @intCast(chip.len), .symbol);
+            var label_buf: [mention_file.LABEL_BYTES_MAX]u8 = undefined;
+            const label = mention_file.symbol_chip_label(ref, &label_buf);
+            try Images.draw_chip(ctx, id, label, .{
+                .pitch = pitch,
+                .advance = inline_chip_advance(ctx, kind.role, label),
+                .ink = .accent,
+                .tag = "symbol_mention_chip",
+                .icon = .at_sign,
+                .file_icon = null,
+                .hovered = st.hovered,
+                .pressed = st.pressed,
+                .ring = st.ring,
+            });
+            var tip_buf: [mention_file.PATH_BYTES_MAX + 128]u8 = undefined;
+            if (std.mem.print(&tip_buf, "{s}:{s}", .{ ref.path, ref.symbol })) |tip| {
+                try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
+            } else |_| {}
+            return true;
+        }
         if (mention_file.file_chip_path(chip, &composer.triggers)) |path| {
+            composer.record_chip_target(id, start, @intCast(chip.len), .file);
             try Images.draw_chip(ctx, id, path, .{
                 .pitch = pitch,
-                .advance = file_chip_advance(ctx, kind.role, path),
+                .advance = inline_chip_advance(ctx, kind.role, path),
                 .ink = .accent,
                 .tag = "file_mention_chip",
                 .file_icon = .from_path(path),
+                .hovered = st.hovered,
+                .pressed = st.pressed,
+                .ring = st.ring,
             });
             return true;
         }
@@ -1432,6 +1554,66 @@ pub const Composer = struct {
         return composer.exclude_id != .none and ctx.focus == composer.exclude_id;
     }
 
+    pub fn chip_focused(composer: *const Composer, ctx: *const Context) bool {
+        if (ctx.focus == .none) return false;
+        for (composer.chip_targets[0..composer.chip_target_count]) |target| {
+            if (ctx.focus == target.id) return true;
+        }
+        return false;
+    }
+
+    /// Next inline chip to focus on Tab from `current`; null after the last chip or with none.
+    pub fn next_chip_focus(composer: *const Composer, current: ymui.Id) ?ymui.Id {
+        if (composer.chip_target_count == 0) return null;
+        for (composer.chip_targets[0..composer.chip_target_count], 0..) |target, i| {
+            if (current == target.id) {
+                return if (i + 1 < composer.chip_target_count)
+                    composer.chip_targets[i + 1].id
+                else
+                    null;
+            }
+        }
+        return composer.chip_targets[0].id;
+    }
+
+    /// Reads pointer clicks and keyboard Tab/Enter activations on inline reference chips before
+    /// the text input consumes events (ymir-ui K2).
+    fn take_chip_activations(
+        composer: *Composer,
+        ctx: *Context,
+    ) ymui.context.Error!?ActivatedChip {
+        const draft = composer.text();
+        var activated: ?ActivatedChip = null;
+        for (composer.chip_targets[0..composer.chip_target_count]) |*target| {
+            target.hovered = false;
+            target.pressed = false;
+            target.ring = false;
+            if (target.start >= target.end or target.end > draft.len) continue;
+            const tok = draft[target.start..target.end];
+            const valid = switch (target.kind) {
+                .file => mention_file.file_chip_path(tok, &composer.triggers) != null,
+                .symbol => mention_file.symbol_chip_ref(tok, &composer.triggers) != null,
+                .worker => if (mention_file.worker_chip_id(tok, &composer.triggers)) |wid|
+                    composer.workers.find(wid) != null
+                else
+                    false,
+                else => false,
+            };
+            if (!valid) continue;
+            const hit = try ymui.element.interact(ctx, @src(), target.id, .{
+                .tab = .stop,
+                .tab_index = 1,
+            });
+            target.hovered = hit.hovered;
+            target.pressed = hit.pressed;
+            target.ring = hit.ring;
+            if (hit.fired() and activated == null) {
+                activated = .{ .kind = target.kind, .start = target.start, .end = target.end };
+            }
+        }
+        return activated;
+    }
+
     /// The box, under the notice line in cells. Up and Down that the box leaves step the
     /// history.
     pub fn draw(
@@ -1483,7 +1665,11 @@ pub const Composer = struct {
                 .bypass => .danger,
             }));
         }
-        const editing = options.focused and !composer.exclude_focused(ctx);
+        const has_chips = pixels and composer.chip_target_count > 0;
+        const activated_chip = if (has_chips) try composer.take_chip_activations(ctx) else null;
+        const editing = options.focused and !composer.exclude_focused(ctx) and
+            !composer.chip_focused(ctx);
+        composer.next_chip_target_count = 0;
         const card_id = try ctx.make_id(@src(), .none);
         var card_tree = elements.open(ctx);
         const card_box = div().with_id(card_id).flex_col().tag("prompt_card").w(.grow).h(.grow)
@@ -1555,6 +1741,11 @@ pub const Composer = struct {
         );
         try composer.image_preview.draw_menu(ctx);
         field.end(ctx);
+        @memcpy(
+            composer.chip_targets[0..composer.next_chip_target_count],
+            composer.next_chip_targets[0..composer.next_chip_target_count],
+        );
+        composer.chip_target_count = composer.next_chip_target_count;
         if (paste_chip.failed) |err| return err;
         composer.len = buffer.len;
         const action = try footer.draw(
@@ -1606,7 +1797,12 @@ pub const Composer = struct {
                 break;
             }
         }
-        return .{ .action = action, .submitted = submitted, .focused = input.focused };
+        return .{
+            .action = action,
+            .submitted = submitted,
+            .focused = input.focused,
+            .activated_chip = activated_chip,
+        };
     }
 
     /// The Up and Down keys the box left: the history. Escape gives the user's own text back.

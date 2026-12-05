@@ -2057,6 +2057,7 @@ const Runner = struct {
             .list_paths,
             .read_path,
             .find_symbols,
+            .find_symbol_nav,
             .grammars_status,
             .grammars_install,
             .grammars_never,
@@ -2364,6 +2365,12 @@ const Runner = struct {
                     app.mention.query(),
                     .{ .state = .unavailable },
                 );
+            },
+            .find_symbol_nav => if (runner.files_host) |host| {
+                try link.find_symbol_nav_for(app, host.client, arena, host.session);
+            } else if (app.pending_symbol_nav) |nav| {
+                app.pending_symbol_nav = null;
+                app.open_chip_file(null, nav.path(), null);
             },
             .open => |index| {
                 const pending = app.side.pending;
