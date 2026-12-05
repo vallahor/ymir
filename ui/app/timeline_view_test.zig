@@ -4750,3 +4750,243 @@ test "markdown table: hover shows Copy as CSV and Copy as Markdown, each copies 
     try testing.expectEqualStrings(source, f.renderer.clipboard_text());
     try testing.expectEqual(null, f.view.cursor);
 }
+
+fn load_turn_items(f: *MarkdownFrame, items_json: []const u8) !void {
+    const arena = f.arena.allocator();
+    const raw = try arena.print(
+        "{{\"snapshot_seq\":1,\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+            "\"items\":[{s}]}}",
+        .{items_json},
+    );
+    try f.load(raw);
+    f.lines = 40;
+}
+
+// reference: a0301b53d:src/gui/app_markdown.odin:1143-1189 (fold_row: one edit, pluralization,
+// +N -M counts, folded turn draws no tool cards)
+test "turn fold summary: one edit summarizes file and totals with no tool cards" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    try load_turn_items(&f,
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"fix it"}},
+        \\{"id":"e1","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\"args":{"path":"src/a.zig"},
+        \\"result":{"patch":"@@ -1,1 +1,2 @@\n-old\n+new1\n+new2\n"}}},
+        \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":"Done."}}
+    );
+    const out = try f.record();
+    try testing.expect(std.mem.find(u8, out, "\"Show Work\"") != null);
+    try testing.expect(std.mem.find(u8, out, "\" · edited 1 file\"") != null);
+    try testing.expect(std.mem.find(u8, out, "color=success \"+2\"") != null);
+    try testing.expect(std.mem.find(u8, out, "color=danger \"-1\"") != null);
+    try testing.expect(std.mem.find(u8, out, "ran ") == null);
+    // Folded turn draws no tool cards.
+    try testing.expect(std.mem.find(u8, out, "\"Edited\"") == null);
+    try testing.expect(std.mem.find(u8, out, "\"Done.\"") != null);
+}
+
+// reference: a0301b53d:src/gui/app_tool_groups.odin:83-105 (unique edited paths, summed patch
+// counts); src/gui/app_markdown.odin:1154-1159 (plural files, zero del omitted)
+test "turn fold summary: several files deduplicate paths and sum diff totals" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    try load_turn_items(&f,
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"refactor"}},
+        \\{"id":"e1","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\"args":{"path":"src/a.zig"},
+        \\"result":{"patch":"@@ -1,1 +1,5 @@\n-a\n+1\n+2\n+3\n+4\n+5\n"}}},
+        \\{"id":"e2","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\"args":{"path":"src/a.zig"},
+        \\"result":{"patch":"@@ -1,2 +1,3 @@\n-b\n-c\n+6\n+7\n+8\n"}}},
+        \\{"id":"w1","kind":"tool_call","status":"completed","data":{"tool":"write",
+        \\"args":{"path":"src/b.zig"},
+        \\"result":{"patch":"@@ -0,0 +1,4 @@\n+w1\n+w2\n+w3\n+w4\n"}}},
+        \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":"Refactored."}}
+    );
+    const out = try f.record();
+    try testing.expect(std.mem.find(u8, out, "\" · edited 2 files\"") != null);
+    try testing.expect(std.mem.find(u8, out, "color=success \"+12\"") != null);
+    try testing.expect(std.mem.find(u8, out, "color=danger \"-3\"") != null);
+    try testing.expect(std.mem.find(u8, out, "\"Edited\"") == null);
+    try testing.expect(std.mem.find(u8, out, "\"Wrote\"") == null);
+
+    // Write-only turn omits -0.
+    var f2: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f2.deinit();
+    try load_turn_items(&f2,
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"create"}},
+        \\{"id":"w1","kind":"tool_call","status":"completed","data":{"tool":"write",
+        \\"args":{"path":"src/new.zig"},
+        \\"result":{"patch":"@@ -0,0 +1,3 @@\n+a\n+b\n+c\n"}}},
+        \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":"Created."}}
+    );
+    const out2 = try f2.record();
+    try testing.expect(std.mem.find(u8, out2, "\" · edited 1 file\"") != null);
+    try testing.expect(std.mem.find(u8, out2, "color=success \"+3\"") != null);
+    try testing.expect(std.mem.find(u8, out2, "\"-0\"") == null);
+}
+
+// reference: a0301b53d:src/gui/app_tools.odin:422-434 (bash read/search/ls not counted as cmds);
+// src/gui/app_markdown.odin:1155 (singular/plural commands)
+test "turn fold summary: commands only counts run commands and skips read/list bash" {
+    var f1: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f1.deinit();
+    try load_turn_items(&f1,
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"test"}},
+        \\{"id":"c1","kind":"tool_call","status":"completed","data":{"tool":"bash",
+        \\"args":{"command":"zig build test"}}},
+        \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":"Green."}}
+    );
+    const out1 = try f1.record();
+    try testing.expect(std.mem.find(u8, out1, "\" · ran 1 command\"") != null);
+    try testing.expect(std.mem.find(u8, out1, "edited ") == null);
+    try testing.expect(std.mem.find(u8, out1, "\"Ran\"") == null);
+    try testing.expect(std.mem.find(u8, out1, "zig build test") == null);
+
+    var f2: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f2.deinit();
+    try load_turn_items(&f2,
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"check"}},
+        \\{"id":"r1","kind":"tool_call","status":"completed","data":{"tool":"read",
+        \\"args":{"path":"src/a.zig"}}},
+        \\{"id":"b1","kind":"tool_call","status":"completed","data":{"tool":"bash",
+        \\"args":{"command":"cat src/a.zig"}}},
+        \\{"id":"b2","kind":"tool_call","status":"completed","data":{"tool":"bash",
+        \\"args":{"command":"ls src"}}},
+        \\{"id":"c1","kind":"tool_call","status":"completed","data":{"tool":"bash",
+        \\"args":{"command":"zig build"}}},
+        \\{"id":"c2","kind":"tool_call","status":"completed","data":{"tool":"bash",
+        \\"args":{"command":"zig build test"}}},
+        \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":"Checked."}}
+    );
+    const out2 = try f2.record();
+    try testing.expect(std.mem.find(u8, out2, "\" · ran 2 commands\"") != null);
+    try testing.expect(std.mem.find(u8, out2, "edited ") == null);
+    try testing.expect(std.mem.find(u8, out2, "\"Ran\"") == null);
+}
+
+// reference: a0301b53d:src/gui/app_markdown.odin:1143-1188 (order, separator, narrow drop)
+test "turn fold summary: mixed turn orders duration, files, totals, commands and drops narrow" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    try load_turn_items(&f,
+        \\{"id":"u1","kind":"user_message","status":"completed",
+        \\"at":"1970-01-01T00:16:40Z","data":{"text":"ship"}},
+        \\{"id":"e1","kind":"tool_call","status":"completed",
+        \\"at":"1970-01-01T00:17:00Z","data":{"tool":"edit","args":{"path":"src/a.zig"},
+        \\"result":{"patch":"@@ -1,1 +1,6 @@\n-x\n+1\n+2\n+3\n+4\n+5\n+6\n"}}},
+        \\{"id":"e2","kind":"tool_call","status":"completed",
+        \\"at":"1970-01-01T00:18:00Z","data":{"tool":"edit","args":{"path":"src/b.zig"},
+        \\"result":{"patch":"@@ -1,2 +1,6 @@\n-y\n-z\n+1\n+2\n+3\n+4\n+5\n+6\n"}}},
+        \\{"id":"c1","kind":"tool_call","status":"completed",
+        \\"at":"1970-01-01T00:19:00Z","data":{"tool":"bash","args":{"command":"make a"}}},
+        \\{"id":"c2","kind":"tool_call","status":"completed",
+        \\"at":"1970-01-01T00:20:00Z","data":{"tool":"bash","args":{"command":"make b"}}},
+        \\{"id":"c3","kind":"tool_call","status":"completed",
+        \\"at":"1970-01-01T00:21:00Z","data":{"tool":"bash","args":{"command":"make c"}}},
+        \\{"id":"c4","kind":"tool_call","status":"completed",
+        \\"at":"1970-01-01T00:22:00Z","data":{"tool":"bash","args":{"command":"make d"}}},
+        \\{"id":"a1","kind":"agent_message","status":"completed",
+        \\"at":"1970-01-01T00:32:30Z","data":{"text":"Shipped."}}
+    );
+    const out = try f.record();
+    try testing.expect(std.mem.find(u8, out, "\"Show Work · 15m 50s\"") != null);
+    try testing.expect(std.mem.find(u8, out, "\" · edited 2 files\"") != null);
+    try testing.expect(std.mem.find(u8, out, "color=success \"+12\"") != null);
+    try testing.expect(std.mem.find(u8, out, "color=danger \"-3\"") != null);
+    try testing.expect(std.mem.find(u8, out, "\" · ran 4 commands\"") != null);
+    const layout = try f.frame();
+    const base_box = try label_box(&layout, "Show Work · 15m 50s");
+    const files_box = try label_box(&layout, " · edited 2 files");
+    const add_box = try label_box(&layout, "+12");
+    const del_box = try label_box(&layout, "-3");
+    const cmds_box = try label_box(&layout, " · ran 4 commands");
+    try testing.expect(base_box.x < files_box.x);
+    try testing.expect(files_box.x < add_box.x);
+    try testing.expect(add_box.x < del_box.x);
+    try testing.expect(del_box.x < cmds_box.x);
+
+    // Narrow viewport drops commands first, then files.
+    f.renderer.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 480, .height = 600 }, 1));
+    const mid = try f.record();
+    try testing.expect(std.mem.find(u8, mid, "\"Show Work · 15m 50s\"") != null);
+    try testing.expect(std.mem.find(u8, mid, "\" · edited 2 files\"") != null);
+    try testing.expect(std.mem.find(u8, mid, "\" · ran 4 commands\"") == null);
+
+    f.renderer.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 320, .height = 600 }, 1));
+    const tight = try f.record();
+    try testing.expect(std.mem.find(u8, tight, "\"Show Work · 15m 50s\"") != null);
+    try testing.expect(std.mem.find(u8, tight, "\" · edited 2 files\"") == null);
+    try testing.expect(std.mem.find(u8, tight, "\" · ran 4 commands\"") == null);
+}
+
+// reference: a0301b53d:src/agent/fold.odin:94-100 (nothing to summarize gives no fold row)
+test "turn fold summary: nothing to summarize draws no fold row" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    try load_turn_items(&f,
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"hello"}},
+        \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":"hi there"}}
+    );
+    const out = try f.record();
+    try testing.expect(std.mem.find(u8, out, "Show Work") == null);
+    try testing.expect(std.mem.find(u8, out, "\"hi there\"") != null);
+}
+
+// reference: a0301b53d:src/gui/app_markdown.odin:1168-1171 (click toggles fold/unfold);
+// keyboard Enter/Space toggles fold/unfold on the focused head row.
+test "turn fold summary: click and keyboard toggle fold and reveal tool cards" {
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    try load_turn_items(&f,
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"build"}},
+        \\{"id":"e1","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\"args":{"path":"src/main.zig"},
+        \\"result":{"patch":"@@ -1,1 +1,2 @@\n-a\n+b\n+c\n"}}},
+        \\{"id":"c1","kind":"tool_call","status":"completed","data":{"tool":"bash",
+        \\"args":{"command":"zig build"}}},
+        \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":"Built."}}
+    );
+    // Folded by default: summary row visible, tool cards hidden.
+    const folded = try f.record();
+    try testing.expect(std.mem.find(u8, folded, "\" · edited 1 file\"") != null);
+    try testing.expect(std.mem.find(u8, folded, "\" · ran 1 command\"") != null);
+    try testing.expect(std.mem.find(u8, folded, "\"Edited\"") == null);
+    try testing.expect(std.mem.find(u8, folded, "\"Ran\"") == null);
+    try testing.expect(std.mem.find(u8, folded, "zig build") == null);
+
+    // Click unfolds and reveals both tool cards.
+    try click(&f, try label_center(&try f.frame(), " · edited 1 file"));
+    const unfolded = try f.record();
+    try testing.expect(std.mem.find(u8, unfolded, "\"Edited\"") != null);
+    try testing.expect(std.mem.find(u8, unfolded, "\"Ran\"") != null);
+    try testing.expect(std.mem.find(u8, unfolded, "zig build") != null);
+
+    // Click again folds back.
+    try click(&f, try label_center(&try f.frame(), " · edited 1 file"));
+    const refolded = try f.record();
+    try testing.expect(std.mem.find(u8, refolded, "\"Edited\"") == null);
+    try testing.expect(std.mem.find(u8, refolded, "\"Ran\"") == null);
+
+    // Keyboard: Up from end lands on head row (row 3), Enter unfolds, Enter folds again.
+    f.view.key(&f.timeline, .up);
+    try testing.expectEqual(@as(?u32, 3), f.view.cursor);
+    f.view.key(&f.timeline, .enter);
+    const kb_open = try f.record();
+    try testing.expect(std.mem.find(u8, kb_open, "\"Edited\"") != null);
+    try testing.expect(std.mem.find(u8, kb_open, "\"Ran\"") != null);
+
+    f.view.key(&f.timeline, .enter);
+    const kb_closed = try f.record();
+    try testing.expect(std.mem.find(u8, kb_closed, "\"Edited\"") == null);
+    try testing.expect(std.mem.find(u8, kb_closed, "\"Ran\"") == null);
+
+    // Space on the timeline pane also maps to .enter so Space toggles fold/unfold.
+    const app_mod = @import("app.zig");
+    try testing.expectEqual(
+        app_mod.KeyCommand.enter,
+        app_mod.command_of(.{ .code = .codepoint, .codepoint = ' ' }, .timeline),
+    );
+}

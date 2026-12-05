@@ -23,9 +23,10 @@ expect "First complete answer."
 agent {"type":"agent_end"}
 agent {"type":"agent_settled"}
 wait "Second complete answer."
+# Uninterrupted routine turn folds commentary and tool calls behind the turn fold summary row.
+expect-not "First complete answer."
+expect "Show Work · 5s"
+expect "· ran 2 commands"
+click "Show Work · 5s"
 expect "First complete answer."
-# Zig better (lesson 159, main ruling 2026-12-03); reference i18n.odin:823
-expect "Work · 1 tool" #2
-# The existing numerical compact summary now has an explicit Show/Hide affordance.
-expect "Show Work"
 quit
