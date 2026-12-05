@@ -310,7 +310,14 @@ pub fn helpers(coordination: *Coordination) helpers_module.Coordination {
         .call = owner_helper_call,
         .test_record = record_test,
         .claims = claims_of_caller,
+        .base = base_of_caller,
     };
+}
+
+fn base_of_caller(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    const checkout = try coordination.evidence_checkout(arena);
+    return checkout.base;
 }
 
 fn claims_of_caller(context: *anyopaque, arena: Allocator) Allocator.Error!?[]const []const u8 {
@@ -3913,23 +3920,106 @@ fn done(
         );
     var summary = std.mem.trim(u8, args.summary, " \t\r\n");
     if (summary.len == 0) summary = std.mem.trim(u8, args.text, " \t\r\n");
+    const caller_id = coordination.coordinator.caller.id;
+    const raw_records = red_green.read(coordination.db, arena, caller_id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => &.{},
+    };
+    const recorded = try red_green.recorded_checks(arena, raw_records);
+    const ChecksKeyword = enum { from_run };
+    const ChecksMode = enum { none, from_run, steps_table, manual };
+    var checks_mode: ChecksMode = .none;
     var checks: std.ArrayList(ResultCheck) = .empty;
     var notes: std.ArrayList([]const u8) = .empty;
     var problem: ChecksDiagnostics = .{};
-    if (args.checks) |given| result_checks(
-        arena,
-        given,
-        &checks,
-        &notes,
-        &problem,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => |refusal| return refused(
+    if (args.checks) |given| {
+        const keyword: ?ChecksKeyword = if (given == .string)
+            std.meta.stringToEnum(ChecksKeyword, std.mem.trim(u8, given.string, " \t\r\n"))
+        else
+            null;
+        const steps_field = if (given == .object) given.object.get("steps") else null;
+        if (keyword == .from_run) {
+            checks_mode = .from_run;
+            if (recorded.ran.len == 0) return .{
+                .text = "report{}: checks=\"from_run\" has no recorded checks in this run; " ++
+                    "run steps{} or tests{} first.",
+                .failed = true,
+            };
+            for (recorded.ran) |item| {
+                try checks.append(arena, .{ .cmd = try clip(arena, item.cmd), .exit = item.exit });
+            }
+        } else if (steps_field) |steps_val| {
+            checks_mode = .steps_table;
+            result_checks(arena, steps_val, &checks, &notes, &problem) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => |refusal| return refused(
+                    arena,
+                    "{s} Form: {s}",
+                    .{ try problem.describe(arena, refusal), REPORT_FORM },
+                ),
+            };
+            if (status == .pass) {
+                if (given.object.get("not_run")) |nr| if (nr == .array and nr.array.items.len > 0) {
+                    const first = if (nr.array.items[0] == .string)
+                        nr.array.items[0].string
+                    else
+                        "step";
+                    return refused(
+                        arena,
+                        "report{{}}: step {s} did not run; " ++
+                            "fix the earlier failure and run steps{{}} again.",
+                        .{try link_module.quote_alloc(arena, first)},
+                    );
+                };
+            }
+        } else {
+            checks_mode = .manual;
+            result_checks(
+                arena,
+                given,
+                &checks,
+                &notes,
+                &problem,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => |refusal| return refused(
+                    arena,
+                    "{s} Form: {s}",
+                    .{ try problem.describe(arena, refusal), REPORT_FORM },
+                ),
+            };
+        }
+    }
+    if (checks_mode == .from_run and status == .pass and recorded.not_run.len > 0) {
+        return refused(
             arena,
-            "{s} Form: {s}",
-            .{ try problem.describe(arena, refusal), REPORT_FORM },
-        ),
-    };
+            "report{{}}: step {s} did not run; " ++
+                "fix the earlier failure and run steps{{}} again.",
+            .{try link_module.quote_alloc(arena, recorded.not_run[0].cmd)},
+        );
+    }
+    const verify_recorded = checks_mode == .steps_table or
+        (checks_mode == .manual and recorded.has_steps);
+    if (verify_recorded) {
+        for (checks.items) |check| {
+            if (recorded.matches_ran(check.cmd, check.exit)) continue;
+            if (recorded.find_ran(check.cmd)) |actual| {
+                return refused(
+                    arena,
+                    "report{{}}: check {s} exited {d} in this run, not {d}; " ++
+                        "pass checks=\"from_run\" or run it again.",
+                    .{ try link_module.quote_alloc(arena, check.cmd), actual.exit, check.exit },
+                );
+            }
+            return refused(
+                arena,
+                "report{{}}: check {s} did not run in this run " ++
+                    "(no hand-typed exit for a step that never ran); " ++
+                    "run steps{{}} or tests{{}} and pass checks=\"from_run\" or its result.",
+                .{try link_module.quote_alloc(arena, check.cmd)},
+            );
+        }
+    }
     if (notes.items.len > 0) summary = try arena.print(
         "{s}\nCheck notes: {s}",
         .{ summary, try std.mem.join(arena, "; ", notes.items) },
@@ -9744,6 +9834,177 @@ fn evidence_replay(tool: *ReportTool, arena: Allocator, stop: *const std.atomic.
     try testing.expect(std.mem.find(u8, fixed, "; passes at head (recorded run)") != null);
     try testing.expect(std.mem.endsWith(u8, summary, "red_green: 1 verified, 1 not" ++
         "_red_at_base, 1 could_not_run"));
+}
+
+test "runner coordination: done{} accepts recorded steps checks and refuses unrun checks" {
+    // skip: requires POSIX (not supported on Windows).
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "repo/.ymir");
+    try tmp.dir.createDirPath(io, "repo/src");
+    const tree = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/checks.json",
+        .data =
+        \\{"runners":[
+        \\  {"id":"check","run":["sh","check.sh"]},
+        \\  {"id":"fmt","run":["sh","fmt.sh","{args}"]},
+        \\  {"id":"tests","run":["sh","run_tests.sh","{names}"],"format":"tap"}
+        \\]}
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/check.sh",
+        .data = "echo check-ok\nexit 0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/fmt.sh",
+        .data =
+        \\for f in "$@"; do
+        \\  if grep -q "BADFMT" "$f" 2>/dev/null; then
+        \\    echo "$f"
+        \\    exit 1
+        \\  fi
+        \\done
+        \\exit 0
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/run_tests.sh",
+        .data = "echo \"ok 1 - $1\"\nexit 0\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/a.txt", .data = "base\n" });
+    _ = try evidence_git(arena, tree, &.{ "init", "-q", "-b", "main" });
+    try evidence_commit(arena, tree, "base");
+    _ = try evidence_git(arena, tree, &.{ "checkout", "-q", "-b", "ymir/w_p8" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/a.txt", .data = "BADFMT\n" });
+    try evidence_commit(arena, tree, "bad fmt");
+
+    const project_db = try arena.dupeSentinel(u8, try arena.print("{s}/../project.db", .{tree}), 0);
+    var clock: clock_module.SystemClock = .init(io);
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+    const draft: run_module.Run = draft: {
+        var run: run_module.Run = .{ .worktree = true };
+        errdefer run.deinit(gpa);
+        try run.set(gpa, "id", "w_p8");
+        try run.set(gpa, "parent", "sup:s_c");
+        try run.set(gpa, "task", "P8 test.");
+        try run.set(gpa, "wt_path", tree);
+        try run.set(gpa, "wt_branch", "ymir/w_p8");
+        try run.set(gpa, "wt_base", "main");
+        break :draft run;
+    };
+    const handle = try host.scheduler.start(draft);
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = ":memory:",
+        .caller = .{ .id = "w_p8", .session = "s_c", .cwd = tree, .role = .worker },
+        .reply_timeout_ms = 10_000,
+    });
+    defer coordination.deinit();
+    var shell: ReportHarness = undefined;
+    var catalog_under_test: ReportCatalog = undefined;
+    try test_report_catalog(&coordination, arena, &tmp, tree, &shell, &catalog_under_test);
+    defer shell.deinit();
+    defer catalog_under_test.deinit();
+    const checks_path = try arena.print("{s}/.ymir/checks.json", .{tree});
+    shell.checks = .{ .io = io, .files = &.{checks_path} };
+    const tool = &catalog_under_test.codemode;
+    tool.checks = shell.checks;
+    tool.outcome = .empty;
+    const stop: std.atomic.Value(bool) = .init(false);
+    const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        thread.join();
+    }
+
+    // 1. Before running any checks, from_run and forged result table are refused.
+    {
+        const r1 = try call_codemode(tool, arena, &stop,
+            \\done{status="pass", summary="none", checks="from_run"}
+        );
+        try testing.expect(r1.is_error);
+        const r2 = try call_codemode(tool, arena, &stop,
+            \\local s = {name="tests", cmd="sh run_tests.sh ok_test", exit=0}
+            \\done{status="pass", summary="forged", checks={ok=true, steps={s}}}
+        );
+        try testing.expect(r2.is_error);
+    }
+
+    // 2. Run steps{}: check passes, fmt fails, tests is not_run.
+    //    done{} refuses from_run pass, result-table pass, and hand-typed exits.
+    {
+        const out = try evidence_script(tool, arena, &stop,
+            \\local r = steps{filters={"ok_test"}, base="main"}
+            \\assert(r.ok == false and r.failed == "fmt")
+            \\assert(#r.steps == 2 and #r.not_run == 1 and r.not_run[1] == "tests")
+            \\local ok1, e1 = pcall(done, {status="pass", summary="s", checks="from_run"})
+            \\local ok2, e2 = pcall(done, {status="pass", summary="s", checks=r})
+            \\local unrun = {{cmd=r.steps[1].cmd, exit=0}, {cmd="sh run_tests.sh ok_test", exit=0}}
+            \\local ok3, e3 = pcall(done, {status="pass", summary="s", checks=unrun})
+            \\local fake = {{cmd=r.steps[1].cmd, exit=0}, {cmd=r.steps[2].cmd, exit=0}}
+            \\local ok4, e4 = pcall(done, {status="pass", summary="s", checks=fake})
+            \\assert(not ok1 and not ok2 and not ok3 and not ok4)
+            \\local iss = done{status="issues", summary="fmt failed", checks="from_run"}
+            \\assert(#iss.checks == 2 and iss.checks[1].exit == 0 and iss.checks[2].exit ~= 0)
+            \\text("refused_unrun_ok")
+        );
+        const prefix = "refused_unrun_ok\nreport filed: issues · ";
+        try testing.expect(std.mem.startsWith(u8, out, prefix));
+        try testing.expect(std.mem.find(u8, out, "2 checks, 1 failed") != null);
+    }
+
+    // 3. Fix fmt and run steps{} again: all 3 pass and are recorded.
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/a.txt", .data = "clean\n" });
+    {
+        const out = try evidence_script(tool, arena, &stop,
+            \\local r = steps{filters={"ok_test"}, base="main"}
+            \\assert(r.ok == true and #r.steps == 3 and #r.not_run == 0)
+            \\local extra = {{cmd=r.steps[1].cmd, exit=0}, {cmd="never-ran", exit=0}}
+            \\local bad_ok, _ = pcall(done, {status="pass", summary="s", checks=extra})
+            \\assert(not bad_ok)
+            \\local d1 = done{status="pass", summary="fixed via from_run", checks="from_run"}
+            \\assert(#d1.checks == 3)
+            \\local d2 = done{status="pass", summary="fixed via table", checks=r}
+            \\assert(#d2.checks == 3)
+            \\text(d1.line .. "|" .. d2.line)
+        );
+        try testing.expect(std.mem.find(u8, out, "3 checks ok") != null);
+    }
+
+    const Saved = struct { checks: []const ResultCheck };
+    const data = (try db_module.result_get(host.db, arena, host.scheduler.actor.get(handle))) orelse
+        return error.NoResult;
+    const loose: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const saved = try std.json.parseFromSliceLeaky(Saved, arena, data, loose);
+    try testing.expectEqual(3, saved.checks.len);
+    for (saved.checks) |c| try testing.expectEqual(@as(i64, 0), c.exit);
 }
 
 fn evidence_git(arena: Allocator, tree: []const u8, words: []const []const u8) ![]const u8 {
