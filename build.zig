@@ -1323,8 +1323,10 @@ fn add_gui(
     };
     var headless_options = main_options;
     headless_options.root_source_file = b.path("ui/gui/headless_run.zig");
+    const headless_module = b.createModule(headless_options);
+    if (target.query.isNative()) headless_module.linkLibrary(sdl_host.artifact("SDL3"));
     const headless_tests = b.addTest(.{
-        .root_module = b.createModule(headless_options),
+        .root_module = headless_module,
         .filters = test_filters,
     });
     ui_test.dependOn(&b.addRunArtifact(headless_tests).step);

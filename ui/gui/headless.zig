@@ -8,6 +8,10 @@
 //! The parser decodes each line once: a command word is a `CommandKind`, a key is a `KeySpec`,
 //! a text target is a `Target`, and an agent line is a typed `agent.Event`. The runner
 //! (`headless_run.zig`) switches on them; it sees no command words.
+//!
+//! Scripted runs use a virtual clock that starts at a fixed constant: waits advance it without
+//! sleeping unless live external work (such as a terminal or usage host) is pending, and
+//! `advance MS` adds to it. Real-host runs (`YMIR_HEADLESS_REAL=1`) use the real clock.
 
 const std = @import("std");
 const agent = @import("headless_agent.zig");
