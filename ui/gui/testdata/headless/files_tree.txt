@@ -47,10 +47,10 @@ expect-clip "=README.md"
 rclick "=logo.png"
 wait "Add to prompt"
 click "Add to prompt"
-wait "@logo.png"
+wait "=logo.png" #2
 # drag a file row onto the composer
 drag "=blob.bin" 500 820
-wait "@blob.bin"
+wait "=blob.bin" #2
 # Cmd+K finds the project's files (fff): Enter opens one in a tab
 key cmd+k
 expect-not "line 7 of main"

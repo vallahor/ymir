@@ -2497,6 +2497,263 @@ test "composer chips: image chip draws image icon and queue edit/restore restore
     try testing.expect(std.mem.find(u8, screen.app.composer.text(), "Quote") != null);
 }
 
+fn add_test_worker(app: *App, json_text: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const info = try std.json.parseFromSliceLeaky(
+        wire.WorkerInfo,
+        arena.allocator(),
+        json_text,
+        .{ .ignore_unknown_fields = true },
+    );
+    try app.update_worker(info);
+}
+
+test "composer chips: worker ‹agent:…› and @worker:yw_… draw role icon and derived title" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 900, .height = 400 }, 1));
+    defer screen.deinit();
+    try add_test_worker(
+        &screen.app,
+        "{\"session\":\"yw_1111111111111111\",\"state\":\"running\",\"role\":\"supervisor\"," ++
+            "\"name\":\"NM1: Check parser\"}",
+    );
+    try add_test_worker(
+        &screen.app,
+        "{\"session\":\"yw_2222222222222222\",\"state\":\"running\",\"role\":\"reviewer\"," ++
+            "\"name\":\"Audit gates\"}",
+    );
+    const prompt = "ask ‹agent:yw_1111111111111111› and @worker:yw_2222222222222222 " ++
+        "plus ‹agent:yw_9999999999999999› ";
+    screen.app.composer.set_text(prompt);
+    try screen.settle();
+    try testing.expectEqualStrings(prompt, screen.app.composer.text());
+    _ = screen.ctx.find_tag("worker_mention_chip") orelse return error.MissingWorkerChip;
+    var saw_diamond = false;
+    var saw_circle = false;
+    var saw_sup_title = false;
+    var saw_rev_title = false;
+    var saw_unknown_literal = false;
+    for (screen.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        const data = screen.ctx.data.items[@backingInt(cmd.data)];
+        if (data.icon == .diamond and data.file_icon == null) saw_diamond = true;
+        if (data.icon == .circle and data.file_icon == null) saw_circle = true;
+        const drawn = screen.ctx.event_text(cmd.kind.text.text);
+        // NM derived display title normalizes `NM1: Check parser` -> `NM1 Check parser`.
+        if (std.mem.eql(u8, drawn, "NM1 Check parser")) saw_sup_title = true;
+        if (std.mem.eql(u8, drawn, "Audit gates")) saw_rev_title = true;
+        if (std.mem.find(u8, drawn, "‹agent:yw_9999999999999999›") != null) {
+            saw_unknown_literal = true;
+        }
+    }
+    try testing.expect(saw_diamond);
+    try testing.expect(saw_circle);
+    try testing.expect(saw_sup_title);
+    try testing.expect(saw_rev_title);
+    try testing.expect(saw_unknown_literal);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const input = try screen.app.composer.input_for(arena_state.allocator(), prompt);
+    try testing.expectEqualStrings(prompt, input.text);
+}
+
+test "composer chips: @ popup lists matching workers and inserts @worker reference" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 900, .height = 500 }, 1));
+    defer screen.deinit();
+    try add_test_worker(
+        &screen.app,
+        "{\"session\":\"yw_1111111111111111\",\"state\":\"running\",\"role\":\"supervisor\"," ++
+            "\"name\":\"NM1: Check parser\"}",
+    );
+    try add_test_worker(
+        &screen.app,
+        "{\"session\":\"yw_2222222222222222\",\"state\":\"running\",\"role\":\"reviewer\"," ++
+            "\"name\":\"Audit gates\"}",
+    );
+    try screen.t.write_text("ask @Audit");
+    try screen.settle();
+    try testing.expect(screen.app.mention.visible());
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Audit\"") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\" gates\"") != null);
+    try screen.t.push(.{ .key = .{ .code = .enter, .action = .press } });
+    try screen.settle();
+    try testing.expectEqualStrings("ask @worker:yw_2222222222222222", screen.app.composer.text());
+    _ = screen.ctx.find_tag("worker_mention_chip") orelse return error.MissingWorkerChip;
+
+    // Explicit `@worker:` prefix lists workers without waiting on files/find.
+    screen.app.composer.set_text("");
+    try screen.settle();
+    try screen.t.write_text("@worker:");
+    try screen.settle();
+    try testing.expect(screen.app.mention.visible());
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "NM1 Check parser") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Audit gates") != null);
+}
+
+test "composer chips: symbol @path:symbol@ draws symbol icon and file:symbol label" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 900, .height = 400 }, 1));
+    defer screen.deinit();
+    const prompt = "see @ui/app/mention.zig:next@ ";
+    try screen.t.write_text(prompt);
+    try screen.settle();
+    try testing.expectEqualStrings(prompt, screen.app.composer.text());
+    const chip_id = screen.ctx.find_tag("symbol_mention_chip") orelse
+        return error.MissingSymbolChip;
+    const chip = screen.ctx.box_of(chip_id) orelse return error.MissingSymbolChip;
+    var saw_label = false;
+    var saw_icon = false;
+    for (screen.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        const drawn = screen.ctx.event_text(cmd.kind.text.text);
+        if (std.mem.eql(u8, drawn, "mention.zig:next")) saw_label = true;
+        const data = screen.ctx.data.items[@backingInt(cmd.data)];
+        if (data.icon == .at_sign and data.file_icon == null and
+            chip.contains(cmd.box.center()))
+        {
+            saw_icon = true;
+        }
+    }
+    try testing.expect(saw_label);
+    try testing.expect(saw_icon);
+    const caret = (screen.ctx.extras.caret orelse return error.MissingCaret).box;
+    try testing.expectApproxEqAbs(chip.x + chip.width + 2 + 8, caret.x, 1.0);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const input = try screen.app.composer.input_for(arena_state.allocator(), prompt);
+    try testing.expectEqualStrings(prompt, input.text);
+}
+
+test "composer chips: file chip click and focused Enter open file in Files view" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer screen.deinit();
+    try screen.t.write_text("open @src/main.txt ");
+    try screen.settle();
+    const chip_id = screen.ctx.find_tag("file_mention_chip") orelse return error.MissingChip;
+    const chip = screen.ctx.box_of(chip_id) orelse return error.MissingChip;
+    try screen.t.click(chip.center());
+    try screen.settle();
+    try testing.expectEqualStrings("src/main.txt", screen.app.files.open_path() orelse "");
+    try testing.expect(screen.app.panels.shown(.right));
+    try testing.expect(screen.app.diff.surface == .files or screen.app.diff.file_shown);
+
+    // Reset and activate via keyboard focus + Enter.
+    screen.app.files.close();
+    screen.app.diff.file_shown = false;
+    screen.ctx.focus = .none;
+    screen.app.focus = .composer;
+    try screen.settle();
+    try screen.t.push(.{ .key = .{ .code = .tab, .action = .press } });
+    try screen.settle();
+    const focused_id = screen.ctx.find_tag("file_mention_chip") orelse return error.MissingChip;
+    try testing.expectEqual(focused_id, screen.ctx.focus);
+    try screen.t.push(.{ .key = .{ .code = .enter, .action = .press } });
+    try screen.settle();
+    try testing.expectEqualStrings("src/main.txt", screen.app.files.open_path() orelse "");
+    try testing.expectEqualStrings("open @src/main.txt ", screen.app.composer.text());
+}
+
+test "composer chips: symbol chip click and focused Enter open file at symbol line" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer screen.deinit();
+    try screen.app.mention.set_symbols(gpa, "ui/app/mention.zig", "next", .{
+        .symbols = &.{.{
+            .path = "ui/app/mention.zig",
+            .name = "next",
+            .kind = .function,
+            .signature = "pub fn next",
+            .line = 106,
+        }},
+        .state = .ready,
+        .bind_path = false,
+    });
+    try screen.t.write_text("jump @ui/app/mention.zig:next@ ");
+    try screen.settle();
+    const chip_id = screen.ctx.find_tag("symbol_mention_chip") orelse
+        return error.MissingSymbolChip;
+    const chip = screen.ctx.box_of(chip_id) orelse return error.MissingSymbolChip;
+    try screen.t.click(chip.center());
+    try screen.settle();
+    try testing.expectEqualStrings("ui/app/mention.zig", screen.app.files.open_path() orelse "");
+    try testing.expectEqual(@as(?u32, 106), screen.app.files.reveal_line);
+
+    // Reset and activate via keyboard focus + Enter.
+    screen.app.files.close();
+    screen.app.diff.file_shown = false;
+    screen.ctx.focus = .none;
+    screen.app.focus = .composer;
+    try screen.settle();
+    try screen.t.push(.{ .key = .{ .code = .tab, .action = .press } });
+    try screen.settle();
+    const focused_id = screen.ctx.find_tag("symbol_mention_chip") orelse
+        return error.MissingSymbolChip;
+    try testing.expectEqual(focused_id, screen.ctx.focus);
+    try screen.t.push(.{ .key = .{ .code = .enter, .action = .press } });
+    try screen.settle();
+    try testing.expectEqualStrings("ui/app/mention.zig", screen.app.files.open_path() orelse "");
+    try testing.expectEqual(@as(?u32, 106), screen.app.files.reveal_line);
+}
+
+test "composer chips: worker chip click and focused Enter select worker tab" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer screen.deinit();
+    try add_test_worker(
+        &screen.app,
+        "{\"session\":\"yw_1111111111111111\",\"state\":\"running\",\"role\":\"supervisor\"," ++
+            "\"display_title\":\"Check parser\"}",
+    );
+    screen.app.composer.set_text("ping @worker:yw_1111111111111111 ");
+    try screen.settle();
+    const chip_id = screen.ctx.find_tag("worker_mention_chip") orelse
+        return error.MissingWorkerChip;
+    const chip = screen.ctx.box_of(chip_id) orelse return error.MissingWorkerChip;
+    try screen.t.click(chip.center());
+    try screen.settle();
+    const tab = screen.app.active_worker_tab() orelse return error.WorkerTabNotSelected;
+    const wi = screen.app.workers.index_at(tab);
+    try testing.expectEqualStrings("yw_1111111111111111", screen.app.workers.session_id(wi));
+
+    // Switch back to Main and activate ‹agent:…› via keyboard focus + Enter.
+    screen.app.activate_worker_tab(null);
+    screen.app.composer.set_text("ping ‹agent:yw_1111111111111111› ");
+    screen.ctx.focus = .none;
+    screen.app.focus = .composer;
+    try screen.settle();
+    try screen.t.push(.{ .key = .{ .code = .tab, .action = .press } });
+    try screen.settle();
+    const focused_id = screen.ctx.find_tag("worker_mention_chip") orelse
+        return error.MissingWorkerChip;
+    try testing.expectEqual(focused_id, screen.ctx.focus);
+    try screen.t.push(.{ .key = .{ .code = .enter, .action = .press } });
+    try screen.settle();
+    const tab2 = screen.app.active_worker_tab() orelse return error.WorkerTabNotSelected;
+    const wi2 = screen.app.workers.index_at(tab2);
+    try testing.expectEqualStrings("yw_1111111111111111", screen.app.workers.session_id(wi2));
+}
+
+test "composer chips: uncached symbol chip click queues find_symbol_nav over wire" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer screen.deinit();
+    try screen.t.write_text("jump @ui/app/mention.zig:next@ ");
+    try screen.settle();
+    _ = screen.app.take_intent();
+    const chip_id = screen.ctx.find_tag("symbol_mention_chip") orelse
+        return error.MissingSymbolChip;
+    const chip = screen.ctx.box_of(chip_id) orelse return error.MissingSymbolChip;
+    try screen.t.click(chip.center());
+    try screen.settle();
+    try testing.expectEqual(app_file.Intent.find_symbol_nav, screen.app.take_intent());
+    const nav = screen.app.pending_symbol_nav orelse return error.MissingSymbolNav;
+    try testing.expectEqualStrings("ui/app/mention.zig", nav.path());
+    try testing.expectEqualStrings("next", nav.symbol());
+}
+
 fn open_file_source(screen: *Screen, path: []const u8, source: []const u8) !void {
     const app = &screen.app;
     app.diff.surface = .files;

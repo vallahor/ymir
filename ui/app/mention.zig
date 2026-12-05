@@ -62,6 +62,14 @@ const FENCE_MIN = 3;
 const FENCE_INDENT_MAX = 3;
 /// A session mention: its colon is part of the path.
 const SESSION_PREFIX = "ymir:";
+/// A worker mention: its colon is part of the reference, not a symbol selector.
+pub const WORKER_MENTION_PREFIX = "worker:";
+/// Canonical worker reference envelope (reference: src/gui/app_worker_refs.odin:218-219).
+pub const WORKER_REF_PREFIX = "‹agent:";
+pub const WORKER_REF_SUFFIX = "›";
+pub const WORKER_ID_BYTES_MAX = 64;
+pub const WORKER_ROLE_BYTES_MAX = 16;
+pub const WORKERS_MAX = 64;
 
 pub const Status = enum(u8) {
     /// A path alone.
@@ -182,10 +190,15 @@ fn mention_at(text: []const u8, start: u32, symbol_len: u32) Mention {
     } else {
         const session = len - at >= SESSION_PREFIX.len and
             std.ascii.eqlIgnoreCase(text[at..][0..SESSION_PREFIX.len], SESSION_PREFIX);
+        const worker = len - at >= WORKER_MENTION_PREFIX.len and
+            std.ascii.eqlIgnoreCase(
+                text[at..][0..WORKER_MENTION_PREFIX.len],
+                WORKER_MENTION_PREFIX,
+            );
         while (at < len) {
             const code_point = text_edit.code_point_at(text, at);
             if (is_space(code_point) or code_point == '`') break;
-            if (code_point == ':' and !session) {
+            if (code_point == ':' and !session and !worker) {
                 // Only a first ASCII drive letter before a slash keeps its colon.
                 const drive = at == mention.path_start + 1 and
                     std.ascii.isAlphabetic(text[mention.path_start]) and at + 1 < len and
@@ -478,6 +491,21 @@ pub fn file_edit(text: []const u8, active: Active, path: []const u8) ?Edit {
     return edit;
 }
 
+/// A worker row: `@worker:<id>` in place of the mention's `@` and query.
+pub fn worker_edit(text: []const u8, active: Active, worker_id: []const u8) ?Edit {
+    if (!is_worker_ref_id(worker_id)) return null;
+    const mention = active.mention;
+    var end = mention.path_end;
+    if (mention.quoted and end < text.len and text[end] == '"') end += 1;
+    var edit: Edit = .{ .count = 1 };
+    const replace = &edit.parts[0];
+    replace.* = .{ .start = mention.start, .end = end };
+    const opening = if (mention.quoted) mention.path_start - 1 else mention.path_start;
+    replace.put(&.{ text[mention.start..opening], WORKER_MENTION_PREFIX, worker_id });
+    edit.caret = mention.start + replace.len;
+    return edit;
+}
+
 /// A selector row: `name` in place of the selector at the caret. With `bind`, or when the
 /// mention has no path, `path` also takes the mention's path.
 pub fn selector_edit(
@@ -580,15 +608,88 @@ pub fn kind_of(word: []const u8) ?Kind {
     return null;
 }
 
-pub const RowKind = enum(u8) { file, kind, symbol };
+pub const RowKind = enum(u8) { file, kind, symbol, worker };
 
-/// A row of the popup: a path of the answer, a kind, or a declaration of the answer.
+/// A row of the popup: a path, a kind, a declaration, or a worker of the open session.
 pub const Row = struct {
     kind: RowKind,
     index: u16,
 };
 
-pub const ROWS_MAX = @max(PATHS_MAX, SYMBOLS_MAX, std.enums.values(Kind).len);
+pub const ROWS_MAX = @max(PATHS_MAX + WORKERS_MAX, SYMBOLS_MAX, std.enums.values(Kind).len);
+
+/// Owned display facts of one worker in the current session (value-only, no pointers).
+pub const WorkerEntry = struct {
+    id_bytes: [WORKER_ID_BYTES_MAX]u8 = undefined,
+    id_len: u8 = 0,
+    title_bytes: [LABEL_BYTES_MAX]u8 = undefined,
+    title_len: u8 = 0,
+    role_tag_bytes: [WORKER_ROLE_BYTES_MAX]u8 = undefined,
+    role_tag_len: u8 = 0,
+    role_icon: ymui.command.Icon = .square,
+
+    pub fn id(entry: *const WorkerEntry) []const u8 {
+        return entry.id_bytes[0..entry.id_len];
+    }
+
+    pub fn title(entry: *const WorkerEntry) []const u8 {
+        return entry.title_bytes[0..entry.title_len];
+    }
+
+    pub fn role_tag(entry: *const WorkerEntry) []const u8 {
+        return entry.role_tag_bytes[0..entry.role_tag_len];
+    }
+};
+
+/// Bounded worker snapshot shared by the composer and the `@` popup.
+pub const WorkerRoster = struct {
+    entries: [WORKERS_MAX]WorkerEntry = undefined,
+    count: u8 = 0,
+
+    pub fn clear(roster: *WorkerRoster) void {
+        roster.count = 0;
+    }
+
+    pub fn slice(roster: *const WorkerRoster) []const WorkerEntry {
+        return roster.entries[0..roster.count];
+    }
+
+    pub fn add(
+        roster: *WorkerRoster,
+        worker_id: []const u8,
+        display_title: []const u8,
+        role_tag: []const u8,
+        role_icon: ymui.command.Icon,
+    ) void {
+        if (roster.count >= WORKERS_MAX) return;
+        if (!is_worker_ref_id(worker_id)) return;
+        var entry: WorkerEntry = .{ .role_icon = role_icon };
+        @memcpy(entry.id_bytes[0..worker_id.len], worker_id);
+        entry.id_len = @intCast(worker_id.len);
+        const title_src = if (display_title.len > 0) display_title else "Worker";
+        const title_fit = clip_utf8_bytes(title_src, LABEL_BYTES_MAX);
+        @memcpy(entry.title_bytes[0..title_fit.len], title_fit);
+        entry.title_len = @intCast(title_fit.len);
+        const role_src = if (role_tag.len > 0) role_tag else "worker";
+        const role_fit = role_src[0..@min(role_src.len, WORKER_ROLE_BYTES_MAX)];
+        @memcpy(entry.role_tag_bytes[0..role_fit.len], role_fit);
+        entry.role_tag_len = @intCast(role_fit.len);
+        roster.entries[roster.count] = entry;
+        roster.count += 1;
+    }
+
+    /// Unique worker matching `worker_id`; null when absent or duplicated
+    /// (reference: src/gui/app_worker_refs.odin:71-80).
+    pub fn find(roster: *const WorkerRoster, worker_id: []const u8) ?*const WorkerEntry {
+        var found: ?*const WorkerEntry = null;
+        for (roster.entries[0..roster.count]) |*entry| {
+            if (!std.mem.eql(u8, entry.id(), worker_id)) continue;
+            if (found != null) return null;
+            found = entry;
+        }
+        return found;
+    }
+};
 
 fn kind_at(index: u16) Kind {
     return @fromBackingInt(@as(u8, @intCast(index)));
@@ -613,6 +714,7 @@ const Symbol = struct {
     path: Span,
     signature: Span,
     kind: wire.SymbolKind,
+    line: u32 = 0,
 };
 
 pub const Menu = struct {
@@ -633,9 +735,9 @@ pub const Menu = struct {
     /// The mention has a path.
     has_path: bool = false,
     cursor: u32 = 0,
-    /// Last layout's file rows. A hover moves the highlight, not the rows under the pointer.
-    file_ids: [ROWS_SHOWN]ymui.Id = undefined,
-    file_count: u32 = 0,
+    /// Last layout's rows. A hover moves the highlight, not the rows under the pointer.
+    row_ids: [ROWS_SHOWN]ymui.Id = undefined,
+    row_count: u32 = 0,
     shown_first: u32 = 0,
     row_layer: ymui.layer.Layer = .page,
     keep_first: bool = false,
@@ -660,6 +762,7 @@ pub const Menu = struct {
     symbols_state: wire.SymbolsState = .hint,
     bind_path: bool = false,
     store: std.ArrayList(u8) = .empty,
+    workers: WorkerRoster = .{},
     /// The keys of this frame after a typed character, for `take_pending`.
     pending: [PENDING_MAX]MenuKey = undefined,
     pending_len: u8 = 0,
@@ -698,6 +801,30 @@ pub const Menu = struct {
         return menu.in_selector and typed.len > 0 and typed[0] == '$';
     }
 
+    /// The filter after `@worker:` when the query explicitly targets workers; null otherwise.
+    fn worker_query(menu: *const Menu) ?[]const u8 {
+        if (menu.in_selector) return null;
+        const typed = menu.query();
+        if (typed.len < WORKER_MENTION_PREFIX.len) return null;
+        if (!std.ascii.eqlIgnoreCase(
+            typed[0..WORKER_MENTION_PREFIX.len],
+            WORKER_MENTION_PREFIX,
+        )) return null;
+        return typed[WORKER_MENTION_PREFIX.len..];
+    }
+
+    /// Looks up a cached 1-based line for `(path, name)` in the last `set_symbols` answer.
+    pub fn symbol_line(menu: *const Menu, path_name: []const u8, name: []const u8) ?u32 {
+        for (menu.symbols.items) |sym| {
+            if (sym.line == 0) continue;
+            if (!std.mem.eql(u8, menu.stored(sym.name), name)) continue;
+            if (path_name.len == 0 or std.mem.eql(u8, menu.stored(sym.path), path_name)) {
+                return sym.line;
+            }
+        }
+        return null;
+    }
+
     /// Follows the composer's text and caret. True when the server must be asked for the paths
     /// or the declarations of a new query.
     pub fn follow(menu: *Menu, text: []const u8, caret: u32) bool {
@@ -724,7 +851,7 @@ pub const Menu = struct {
             menu.dismissed = false;
         }
         if (changed) {
-            menu.file_count = 0;
+            menu.row_count = 0;
             menu.keep_first = false;
             @memcpy(menu.query_bytes[0..typed.len], typed);
             menu.query_len = @intCast(typed.len);
@@ -736,7 +863,7 @@ pub const Menu = struct {
         menu.in_selector = in_selector;
         menu.selector_start = if (in_selector) active.selector_start else 0;
         menu.has_path = mention_path_now.len > 0;
-        if (menu.dismissed or menu.kind_selector()) return false;
+        if (menu.dismissed or menu.kind_selector() or menu.worker_query() != null) return false;
         if (in_selector and mention_path_now.len > PATH_BYTES_MAX) return false;
         return !menu.asked;
     }
@@ -756,7 +883,7 @@ pub const Menu = struct {
         paths: []const []const u8,
     ) Allocator.Error!void {
         assert(asked_query.len <= QUERY_BYTES_MAX);
-        menu.file_count = 0;
+        menu.row_count = 0;
         menu.keep_first = false;
         menu.paths.clearRetainingCapacity();
         menu.store.clearRetainingCapacity();
@@ -810,6 +937,10 @@ pub const Menu = struct {
                 .path = menu.keep(symbol.path),
                 .signature = menu.keep(signature),
                 .kind = symbol.kind,
+                .line = if (symbol.line > 0 and symbol.line <= std.math.maxInt(u32))
+                    @intCast(symbol.line)
+                else
+                    0,
             });
         }
     }
@@ -835,7 +966,7 @@ pub const Menu = struct {
 
     /// The server has not answered the query yet.
     pub fn searching(menu: *const Menu) bool {
-        if (menu.kind_selector()) return false;
+        if (menu.kind_selector() or menu.worker_query() != null) return false;
         if (menu.in_selector) return !menu.symbols_current();
         if (!menu.answered or menu.answered_selector) return true;
         return !std.mem.eql(u8, menu.answered_bytes[0..menu.answered_len], menu.query());
@@ -848,6 +979,9 @@ pub const Menu = struct {
             if (!menu.has_path) return "Kind selectors require a file or directory path";
             if (row_count == 0) return "No matching structural kinds";
             return null;
+        }
+        if (menu.worker_query() != null) {
+            return if (row_count == 0) "No matching workers" else null;
         }
         if (menu.in_selector) {
             if (!menu.has_path and menu.query().len == 0) return "Type to search symbols";
@@ -863,7 +997,7 @@ pub const Menu = struct {
     }
 
     /// The paths of the newest answer that the query keeps (in the server's order: an answer
-    /// for an older query beats an empty popup), or the kinds after `$`.
+    /// for an older query beats an empty popup), matching workers, or the kinds after `$`.
     pub fn rows(menu: *const Menu, buffer: *[ROWS_MAX]Row) []const Row {
         if (menu.kind_selector()) return menu.kind_rows(buffer);
         if (menu.in_selector) {
@@ -876,7 +1010,18 @@ pub const Menu = struct {
         }
         const typed = menu.query();
         const pq = path_query_split(typed);
+        const wq = menu.worker_query();
         var count: u32 = 0;
+        if (pq == null) {
+            const filter = wq orelse typed;
+            for (menu.workers.slice(), 0..) |*entry, index| {
+                if (menu.workers.find(entry.id()) == null) continue;
+                if (!worker_matches(entry, filter, wq != null)) continue;
+                buffer[count] = .{ .kind = .worker, .index = @intCast(index) };
+                count += 1;
+            }
+            if (wq != null) return buffer[0..count];
+        }
         for (0..menu.paths.items.len) |index| {
             const p = menu.path(@intCast(index));
             const match_text, const match_filter = if (pq) |q| blk: {
@@ -922,14 +1067,14 @@ pub const Menu = struct {
     /// The popup shows: a mention, rows or a search, and no Escape.
     pub fn visible(menu: *const Menu) bool {
         if (!menu.active or menu.dismissed) return false;
-        if (menu.in_selector) return true;
+        if (menu.in_selector or menu.worker_query() != null) return true;
         var buffer: [ROWS_MAX]Row = undefined;
         return menu.rows(&buffer).len > 0 or menu.searching();
     }
 
     fn pointer_row(menu: *const Menu, ctx: *Context, event: *const ymui.Event) ?u32 {
         if (!menu.active or menu.dismissed) return null;
-        for (menu.file_ids[0..menu.file_count], 0..) |id, offset| {
+        for (menu.row_ids[0..menu.row_count], 0..) |id, offset| {
             const box = ctx.box_of(id) orelse continue;
             const target: ymui.context.Target = .{ .id = id, .box = box, .layer = menu.row_layer };
             if (ctx.match(event, target, @src()) == .yes) {
@@ -1046,6 +1191,7 @@ pub const Menu = struct {
         const active = active_at(text, caret, &menu.triggers) orelse return null;
         return switch (row.kind) {
             .file => file_edit(text, active, menu.path(row.index)),
+            .worker => worker_edit(text, active, menu.workers.entries[row.index].id()),
             .kind => if (active.in_selector())
                 selector_edit(text, active, KIND_LABELS.get(kind_at(row.index)), "", false)
             else
@@ -1091,8 +1237,11 @@ pub const Menu = struct {
                 .text_color(.faint).whitespace_nowrap()));
         }
         const pq = if (!menu.in_selector) path_query_split(menu.query()) else null;
+        const wq = menu.worker_query();
         const filter = if (menu.kind_selector())
             kind_filter(menu.query())
+        else if (wq) |w|
+            w
         else if (pq) |q|
             q.rest
         else
@@ -1102,7 +1251,7 @@ pub const Menu = struct {
         const first = if (menu.keep_first) menu.shown_first else menu.cursor + 1 -| ROWS_SHOWN;
         menu.shown_first = first;
         menu.row_layer = ctx.layer;
-        menu.file_count = 0;
+        menu.row_count = 0;
         const end = @min(listed.len, first + ROWS_SHOWN);
         for (listed[first..end], first..) |row, index| {
             const selected = index == menu.cursor;
@@ -1114,13 +1263,19 @@ pub const Menu = struct {
                 .bg(if (selected) .selection else .none)
                 .rounded(if (ctx.metrics.unit == .pixel) .round else .none));
             defer line_box.end(ctx);
-            if (row.kind == .file) {
-                menu.file_ids[menu.file_count] = id;
-                menu.file_count += 1;
-            }
+            menu.row_ids[menu.row_count] = id;
+            menu.row_count += 1;
             var symbol_detail: [SYMBOL_DETAIL_BYTES_MAX]u8 = undefined;
             const label, const detail = switch (row.kind) {
                 .file => .{ menu.path(row.index), "" },
+                .worker => worker: {
+                    const entry = &menu.workers.entries[row.index];
+                    const described = std.mem.print(&symbol_detail, "{s} · {s}", .{
+                        entry.role_tag(),
+                        entry.id(),
+                    }) catch "";
+                    break :worker .{ entry.title(), described };
+                },
                 .kind => .{
                     KIND_LABELS.get(kind_at(row.index)),
                     KIND_MEANINGS.get(kind_at(row.index)),
@@ -1135,19 +1290,39 @@ pub const Menu = struct {
                     break :symbol .{ menu.stored(symbol.name), described };
                 },
             };
-            if (row.kind == .file and ctx.metrics.unit == .pixel) {
-                const is_dir = std.mem.endsWith(u8, label, "/");
-                _ = try ymui.label(ctx, @src(), if (is_dir)
-                    ymui.command.Icon.folder.glyph()
-                else
-                    ymui.command.Icon.file.glyph(), .{
-                    .key = .{ .number = @intCast(index) },
-                    .icon = if (is_dir) .folder else .file,
-                    .file_icon = if (is_dir) null else ymui.command.FileIcon.from_path(label),
-                    .color = .faint_text,
-                    .wrap = .none,
-                });
-            }
+            if (ctx.metrics.unit == .pixel) switch (row.kind) {
+                .file => {
+                    const is_dir = std.mem.endsWith(u8, label, "/");
+                    _ = try ymui.label(ctx, @src(), if (is_dir)
+                        ymui.command.Icon.folder.glyph()
+                    else
+                        ymui.command.Icon.file.glyph(), .{
+                        .key = .{ .number = @intCast(index) },
+                        .icon = if (is_dir) .folder else .file,
+                        .file_icon = if (is_dir) null else ymui.command.FileIcon.from_path(label),
+                        .color = .faint_text,
+                        .wrap = .none,
+                    });
+                },
+                .worker => {
+                    const icon = menu.workers.entries[row.index].role_icon;
+                    _ = try ymui.label(ctx, @src(), icon.glyph(), .{
+                        .key = .{ .number = @intCast(index) },
+                        .icon = icon,
+                        .color = .faint_text,
+                        .wrap = .none,
+                    });
+                },
+                .symbol => {
+                    _ = try ymui.label(ctx, @src(), ymui.command.Icon.at_sign.glyph(), .{
+                        .key = .{ .number = @intCast(index) },
+                        .icon = .at_sign,
+                        .color = .faint_text,
+                        .wrap = .none,
+                    });
+                },
+                .kind => {},
+            };
             const row_skip = if (row.kind == .file) skip_prefix else 0;
             try palette_file.draw_matched_skip(ctx, label, shown_filter, row_skip, color, .mono);
             if (detail.len > 0) {
@@ -1278,7 +1453,230 @@ fn is_file_chip_path(path: []const u8) bool {
         std.mem.eql(u8, path, "~")) return false;
     if (path.len >= SESSION_PREFIX.len and
         std.ascii.eqlIgnoreCase(path[0..SESSION_PREFIX.len], SESSION_PREFIX)) return false;
+    if (path.len >= WORKER_MENTION_PREFIX.len and
+        std.ascii.eqlIgnoreCase(
+            path[0..WORKER_MENTION_PREFIX.len],
+            WORKER_MENTION_PREFIX,
+        )) return false;
     return true;
+}
+
+/// True when `id` is a valid worker reference ID (`yw_` followed by safe ID bytes).
+pub fn is_worker_ref_id(id: []const u8) bool {
+    if (!std.mem.startsWith(u8, id, "yw_") or id.len <= 3 or id.len > WORKER_ID_BYTES_MAX) {
+        return false;
+    }
+    for (id) |byte| {
+        const ok = (byte >= 'a' and byte <= 'z') or
+            (byte >= 'A' and byte <= 'Z') or
+            (byte >= '0' and byte <= '9') or
+            byte == '_' or byte == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn worker_matches(entry: *const WorkerEntry, filter: []const u8, explicit: bool) bool {
+    if (filter.len == 0) return true;
+    if (filter.len > palette_file.FILTER_BYTES_MAX) return false;
+    var runs: [palette_file.FILTER_BYTES_MAX]palette_file.Span = undefined;
+    if (palette_file.fuzzy_match(entry.title(), filter, &runs) != null) return true;
+    if (palette_file.fuzzy_match(entry.id(), filter, &runs) != null) return true;
+    if (palette_file.fuzzy_match(entry.role_tag(), filter, &runs) != null) return true;
+    if (!explicit and palette_file.fuzzy_match("worker", filter, &runs) != null) return true;
+    return false;
+}
+
+fn clip_utf8_bytes(text: []const u8, max_bytes: usize) []const u8 {
+    if (text.len <= max_bytes) return text;
+    var cut = max_bytes;
+    while (cut > 0 and (text[cut] & 0xc0) == 0x80) cut -= 1;
+    return text[0..cut];
+}
+
+// reference: src/gui/app_worker_refs.odin:104-118 (worker_ref_word, worker_ref_boundary)
+fn worker_ref_word(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or
+        c == '_' or c == '-' or c >= 128;
+}
+
+fn worker_ref_boundary(text: []const u8, start: usize, end: usize) bool {
+    if (start > 0) {
+        const c = text[start - 1];
+        if (worker_ref_word(c) or c == '/' or c == '\\' or c == '.' or c == '@' or c == '#' or
+            c == '=' or c == ':' or c == '%') return false;
+    }
+    if (end < text.len) {
+        const c = text[end];
+        if (worker_ref_word(c) or c == '/' or c == '\\' or c == '@' or c == '#' or c == '=' or
+            c == '%' or c == '?' or c == ':') return false;
+        if (c == '.' and end + 1 < text.len and worker_ref_word(text[end + 1])) return false;
+    }
+    return true;
+}
+
+/// Extracts the worker ID from a `‹agent:…›` or `@worker:…` chip token; null otherwise.
+pub fn worker_chip_id(token: []const u8, triggers: *const state.TriggerTable) ?[]const u8 {
+    if (std.mem.startsWith(u8, token, WORKER_REF_PREFIX) and
+        std.mem.endsWith(u8, token, WORKER_REF_SUFFIX))
+    {
+        const id = token[WORKER_REF_PREFIX.len .. token.len - WORKER_REF_SUFFIX.len];
+        return if (is_worker_ref_id(id)) id else null;
+    }
+    if (token.len == 0) return null;
+    const cp = text_edit.code_point_at(token, 0);
+    if (!files_symbol(cp, triggers)) return null;
+    const width = std.unicode.utf8CodepointSequenceLength(cp) catch return null;
+    const rest = token[width..];
+    if (rest.len < WORKER_MENTION_PREFIX.len) return null;
+    if (!std.ascii.eqlIgnoreCase(
+        rest[0..WORKER_MENTION_PREFIX.len],
+        WORKER_MENTION_PREFIX,
+    )) return null;
+    const id = rest[WORKER_MENTION_PREFIX.len..];
+    return if (is_worker_ref_id(id)) id else null;
+}
+
+pub const SymbolRef = struct {
+    path: []const u8,
+    symbol: []const u8,
+};
+
+/// Extracts `(path, symbol)` from an eager `@path:symbol@` chip token; null otherwise.
+pub fn symbol_chip_ref(token: []const u8, triggers: *const state.TriggerTable) ?SymbolRef {
+    const m = next(token, 0, triggers) orelse return null;
+    if (m.start != 0 or m.end != token.len) return null;
+    if (!m.eager or m.status != .valid or m.selectors_start == 0) return null;
+    const p = m.path(token);
+    if (!is_file_chip_path(p)) return null;
+    const sel = m.selectors(token);
+    if (sel.len == 0 or sel[0] == '$') return null;
+    return .{ .path = p, .symbol = sel };
+}
+
+/// Formats `file:symbol` (basename of `ref.path` + `:` + `ref.symbol`) bounded to `buffer`.
+pub fn symbol_chip_label(ref: SymbolRef, buffer: *[LABEL_BYTES_MAX]u8) []const u8 {
+    const base = std.fs.path.basenameWindows(ref.path);
+    if (base.len + 1 + ref.symbol.len <= buffer.len) {
+        return std.mem.print(buffer, "{s}:{s}", .{ base, ref.symbol }) catch unreachable;
+    }
+    const ellipsis = "…";
+    var len: usize = 0;
+    const max_body = buffer.len - ellipsis.len;
+    const take_base = clip_utf8_bytes(base, max_body);
+    @memcpy(buffer[0..take_base.len], take_base);
+    len = take_base.len;
+    if (len < max_body) {
+        buffer[len] = ':';
+        len += 1;
+        const take_sym = clip_utf8_bytes(ref.symbol, max_body - len);
+        @memcpy(buffer[len..][0..take_sym.len], take_sym);
+        len += take_sym.len;
+    }
+    @memcpy(buffer[len..][0..ellipsis.len], ellipsis);
+    return buffer[0 .. len + ellipsis.len];
+}
+
+pub const InlineChip = struct {
+    range: Range,
+    kind: ChipKind,
+};
+
+/// The first inline visual chip (`@path`, `@path:symbol@`, `@worker:…`, or `‹agent:…›`)
+/// in `text` at or after `from`. Skips code spans/fences, actively edited mentions, and
+/// unknown worker IDs (reference: src/gui/app_worker_refs.odin:147-224).
+pub fn next_inline_chip(
+    text: []const u8,
+    from: u32,
+    triggers: *const state.TriggerTable,
+    workers: *const WorkerRoster,
+    active_popup_start: ?u32,
+    caret: ?u32,
+) ?InlineChip {
+    const len: u32 = @intCast(text.len);
+    var fence: u8 = 0;
+    var fence_width: u32 = 0;
+    var at: u32 = 0;
+    for (0..text.len + 1) |_| {
+        if (at >= len) break;
+        const byte = text[at];
+        if (byte == '`' or (byte == '~' and fence_line_start(text, at))) {
+            var end = at;
+            while (end < len and text[end] == byte) end += 1;
+            const width = end - at;
+            if (byte == '`' or width >= FENCE_MIN) {
+                if (fence == 0) {
+                    fence = byte;
+                    fence_width = width;
+                } else if (fence == byte and (fence_width == width or
+                    (fence_width >= FENCE_MIN and width >= fence_width and
+                        fence_line_start(text, at))))
+                {
+                    fence = 0;
+                    fence_width = 0;
+                }
+                at = end;
+                continue;
+            }
+        }
+        if (fence == 0) {
+            if (std.mem.startsWith(u8, text[at..], WORKER_REF_PREFIX)) {
+                const id_start = at + @as(u32, WORKER_REF_PREFIX.len);
+                if (std.mem.findPos(u8, text, id_start, WORKER_REF_SUFFIX)) |suffix_pos| {
+                    const end: u32 = @intCast(suffix_pos + WORKER_REF_SUFFIX.len);
+                    const id = text[id_start..suffix_pos];
+                    if (is_worker_ref_id(id) and worker_ref_boundary(text, at, end) and
+                        workers.find(id) != null)
+                    {
+                        const editing = if (caret) |c| c > at and c < end else false;
+                        if (at >= from and !editing) {
+                            return .{ .range = .{ .start = at, .end = end }, .kind = .worker };
+                        }
+                        at = end;
+                        continue;
+                    }
+                }
+            }
+            const boundary = at == 0 or is_space(code_point_before(text, at));
+            const cp = text_edit.code_point_at(text, at);
+            if (boundary and files_symbol(cp, triggers)) {
+                const width = std.unicode.utf8CodepointSequenceLength(cp) catch unreachable;
+                const m = mention_at(text, at, width);
+                if (m.start >= from) {
+                    const popup_here = if (active_popup_start) |p| p == m.start else false;
+                    const editing = if (caret) |c| c > m.start and c < m.end else false;
+                    if (!popup_here and !editing) {
+                        const tok = text[m.start..m.end];
+                        if (worker_chip_id(tok, triggers)) |id| {
+                            if (workers.find(id) != null) {
+                                return .{
+                                    .range = .{ .start = m.start, .end = m.end },
+                                    .kind = .worker,
+                                };
+                            }
+                        } else if (symbol_chip_ref(tok, triggers) != null) {
+                            return .{
+                                .range = .{ .start = m.start, .end = m.end },
+                                .kind = .symbol,
+                            };
+                        } else if (m.status == .plain and m.selectors_start == 0 and
+                            is_file_chip_path(m.path(text)))
+                        {
+                            return .{
+                                .range = .{ .start = m.start, .end = m.end },
+                                .kind = .file,
+                            };
+                        }
+                    }
+                }
+                assert(m.end > at);
+                at = m.end;
+                continue;
+            }
+        }
+        at = text_edit.next_boundary(text, at);
+    }
+    return null;
 }
 
 /// A paste that becomes a chip.
@@ -2103,4 +2501,71 @@ test "mention: Tokens.expand writes ref quote and ref paste matching reference f
         sent,
         "ref 2 paste:\n@/tmp/state/pastes/1234/pasted-text.txt \n",
     ) != null);
+}
+
+test "mention: next_inline_chip classifies file, symbol, and worker chips and skips code/unknown" {
+    var roster: WorkerRoster = .{};
+    roster.add("yw_1111111111111111", "NM1 Check", "supervisor", .diamond);
+    roster.add("yw_dup1111111111111", "Dup A", "worker", .square);
+    roster.add("yw_dup1111111111111", "Dup B", "worker", .square);
+
+    const text = "a @src/foo.zig b @ui/app/mention.zig:next@ c ‹agent:yw_1111111111111111› " ++
+        "d @worker:yw_1111111111111111 e ‹agent:yw_dup1111111111111› " ++
+        "f `@src/code.zig` g @src/foo.zig:deferred h @src/foo.zig:$functions@";
+
+    const c1 = next_inline_chip(text, 0, &state.TRIGGERS_DEFAULT, &roster, null, null).?;
+    try testing.expectEqual(ChipKind.file, c1.kind);
+    try testing.expectEqualStrings("@src/foo.zig", text[c1.range.start..c1.range.end]);
+
+    const c2 = next_inline_chip(text, c1.range.end, &state.TRIGGERS_DEFAULT, &roster, null, null).?;
+    try testing.expectEqual(ChipKind.symbol, c2.kind);
+    const sym_ref = symbol_chip_ref(text[c2.range.start..c2.range.end], &state.TRIGGERS_DEFAULT).?;
+    var label_buf: [LABEL_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings("mention.zig:next", symbol_chip_label(sym_ref, &label_buf));
+
+    const c3 = next_inline_chip(text, c2.range.end, &state.TRIGGERS_DEFAULT, &roster, null, null).?;
+    try testing.expectEqual(ChipKind.worker, c3.kind);
+    try testing.expectEqualStrings(
+        "yw_1111111111111111",
+        worker_chip_id(text[c3.range.start..c3.range.end], &state.TRIGGERS_DEFAULT).?,
+    );
+
+    const c4 = next_inline_chip(text, c3.range.end, &state.TRIGGERS_DEFAULT, &roster, null, null).?;
+    try testing.expectEqual(ChipKind.worker, c4.kind);
+    try testing.expectEqualStrings(
+        "yw_1111111111111111",
+        worker_chip_id(text[c4.range.start..c4.range.end], &state.TRIGGERS_DEFAULT).?,
+    );
+
+    // Duplicate IDs, code spans, deferred symbols, and kind selectors stay plain text.
+    try testing.expectEqual(
+        @as(?InlineChip, null),
+        next_inline_chip(text, c4.range.end, &state.TRIGGERS_DEFAULT, &roster, null, null),
+    );
+}
+
+test "mention: Menu lists matching workers, skips them on path queries, and formats worker_edit" {
+    const gpa = testing.allocator;
+    var menu: Menu = .{};
+    defer menu.deinit(gpa);
+    menu.workers.add("yw_1111111111111111", "NM1 Check parser", "supervisor", .diamond);
+    menu.workers.add("yw_2222222222222222", "Audit gates", "reviewer", .circle);
+
+    // Query matching worker title lists worker without waiting on files.
+    _ = menu.follow("@Audit", 6);
+    var rows_buf: [ROWS_MAX]Row = undefined;
+    const matched = menu.rows(&rows_buf);
+    try testing.expectEqual(@as(usize, 1), matched.len);
+    try testing.expectEqual(RowKind.worker, matched[0].kind);
+    const edit = menu.edit_of("@Audit", 6, matched[0]).?;
+    try testing.expectEqualStrings("@worker:yw_2222222222222222", edit.parts[0].text());
+
+    // Explicit `@worker:` prefix does not ask files/find and lists all workers.
+    try testing.expect(!menu.follow("@worker:", 8));
+    try testing.expect(!menu.searching());
+    try testing.expectEqual(@as(usize, 2), menu.rows(&rows_buf).len);
+
+    // Filesystem path queries (`@../`) exclude workers.
+    _ = menu.follow("@../", 4);
+    try testing.expectEqual(@as(usize, 0), menu.rows(&rows_buf).len);
 }

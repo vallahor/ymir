@@ -315,6 +315,9 @@ pub const ChipLook = struct {
     icon: ymui.command.Icon = .file,
     /// The file-type badge in the chip's left room; null draws `icon`.
     file_icon: ?ymui.command.FileIcon = .image,
+    hovered: bool = false,
+    pressed: bool = false,
+    ring: bool = false,
 };
 
 pub const SentMarker = struct {
@@ -385,16 +388,17 @@ pub fn draw_chip(
     };
     var border = ctx.options.theme.rgba(.accent);
     border.a = 90;
+    const fill_alpha: u8 = if (look.pressed) 100 else if (look.hovered) 70 else 40;
     var tree = elements.open(ctx);
     defer tree.close();
     try ctx.open(id, ymui.element.box_declaration(ctx, options), .{
         .tag = try ctx.add_tag(id, look.tag),
         .color = .accent,
-        .border_color = .accent,
-        .border_override = border,
-        .border = .thin,
+        .border_color = if (look.ring) .focus else .accent,
+        .border_override = if (look.ring) null else border,
+        .border = if (look.ring) .focus else .thin,
         .radius = .inner,
-        .fill_alpha_max = 40,
+        .fill_alpha_max = fill_alpha,
         .paint_inset_y = scale,
     });
     const lead_box = try tree.begin(ctx, div().at(@src()).w(.{ .fixed = lead })
