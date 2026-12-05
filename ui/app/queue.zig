@@ -11,7 +11,9 @@ const Allocator = std.mem.Allocator;
 const Piece = ymui.text_wrap.Piece;
 const elements = ymui.elements;
 const div = elements.div;
+const Button = ymui.components.Button;
 const Gap = ymui.components.Gap;
+const IconButton = ymui.components.IconButton;
 pub const ROWS_MAX: u32 = 64;
 const GROUP_LIMIT = 3;
 pub const QUEUE_BUBBLE_LINES: u32 = 6;
@@ -522,9 +524,9 @@ pub const Queue = struct {
     pub fn prepare(q: *Queue, gpa: Allocator, ctx: *ymui.Context, width: f32) Allocator.Error!u32 {
         if (q.count == 0) return 0;
         if (q.width != width or q.line != ctx.metrics.line) {
-            // reference: src/gui/app_queue.odin:476-477 (bubble_x): a bubble is at most 80% of
-            // the pane wide, so its text wraps inside that width less its side padding.
-            const padding: f32 = @floatFromInt(ctx.metrics.space(.md));
+            // reference: a0301b53d:src/gui/app_queue.odin:476-477,498 (bubble_x): a bubble is at
+            // most 80% of the pane wide, so its text wraps inside that width less 12 * S side pad.
+            const padding: f32 = @floatFromInt(ctx.metrics.space(.lg));
             const wrap = if (ctx.metrics.unit == .pixel)
                 @max(1, width * 0.8 - 2 * padding)
             else
@@ -647,8 +649,13 @@ pub const Queue = struct {
                         action = .{ .source = source, .key = key, .kind = .cancel_edit };
                 } else if (steer) {
                     const tip = "Edit: takes it back from the agent; saving steers it again";
-                    if (try icon_control(ctx, @src(), .pencil, tip, "steer_edit"))
-                        action = .{ .source = source, .key = key, .kind = .edit };
+                    if (try IconButton.button(ctx, @src(), .pencil, .{
+                        .tag = "steer_edit",
+                        .accessible_label = tip,
+                        .tooltip_text = tip,
+                        .tooltip_options = .{ .side = .above },
+                        .icon_size = .small,
+                    })) action = .{ .source = source, .key = key, .kind = .edit };
                     const back_tip = "Takes it back from the agent: " ++
                         "it waits in the queue for the run to end";
                     if (try draw_control(ctx, @src(), .none, "Back to queue", .{
@@ -656,8 +663,13 @@ pub const Queue = struct {
                         .tip = back_tip,
                     })) action = .{ .source = source, .key = key, .kind = .back };
                 } else if (source == .local) {
-                    if (try icon_control(ctx, @src(), .pencil, "Edit", "queue_edit"))
-                        action = .{ .source = source, .key = key, .kind = .edit };
+                    if (try IconButton.button(ctx, @src(), .pencil, .{
+                        .tag = "queue_edit",
+                        .accessible_label = "Edit",
+                        .tooltip_text = "Edit",
+                        .tooltip_options = .{ .side = .above },
+                        .icon_size = .small,
+                    })) action = .{ .source = source, .key = key, .kind = .edit };
                     if (try control(ctx, @src(), "Send now", "queue_send"))
                         action = .{ .source = source, .key = key, .kind = .send };
                 }
@@ -679,7 +691,7 @@ pub const Queue = struct {
                 var line_tree = elements.open(ctx);
                 const line_row = try line_tree.begin_free(ctx, div().with_id(line_id)
                     .h(.{ .fixed = ctx.metrics.line }).w(.grow).bg(.surface));
-                try preview.draw_queue(ctx, images, q.text(@intCast(i)), piece);
+                try preview.draw_queue(ctx, images, q.text(@intCast(i)), piece, .text);
                 line_row.end(ctx);
             }
             cursor += count;
@@ -717,12 +729,13 @@ pub const Queue = struct {
     }
 
     /// Opens the right-aligned row and the dashed, unfilled bubble in it
-    /// (reference: src/gui/app_queue.odin:510-534); `bubble_close` ends both.
+    /// (reference: a0301b53d:src/gui/app_queue.odin:476-535); `bubble_close` ends both.
     fn bubble_open(
         ctx: *ymui.Context,
         key: Key,
         edited: bool,
         bubble_h: f32,
+        max_w: f32,
         scale: f32,
     ) ymui.context.Error!Bubble {
         const row_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) + 3 * ROWS_MAX });
@@ -732,8 +745,9 @@ pub const Queue = struct {
             .h(.{ .fixed = bubble_h }).justify_end());
         const box_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) + 4 * ROWS_MAX });
         const box = try row.begin(ctx, div().with_id(box_id).tag("queue_bubble").flex_col()
-            .h(.{ .fixed = bubble_h }).border(.thin).border_color(if (edited) .accent else .border)
-            .border_dash(.{ .on = 4 * scale, .off = 4 * scale }).rounded(.card).px(.md).py(.sm)
+            .max_w(max_w).h(.{ .fixed = bubble_h }).border(.thin)
+            .border_color(if (edited) .accent else .border)
+            .border_dash(.{ .on = 4 * scale, .off = 4 * scale }).rounded(.pill).px(.lg).py(.md)
             .overflow_x_hidden());
         return .{ .row = row, .box = box };
     }
@@ -755,6 +769,7 @@ pub const Queue = struct {
         i: usize,
         j: usize,
         visible: bool,
+        edited: bool,
     ) ImagePreview.DrawError!void {
         const range = q.ranges[i];
         const piece = q.pieces.items[range.at + j];
@@ -764,7 +779,8 @@ pub const Queue = struct {
         const row = try tree.begin_free(ctx, div().with_id(line_id)
             .h(.{ .fixed = ctx.metrics.line })
             .w(line_width(ctx, message[piece.start..piece.end], visible)));
-        if (visible) try preview.draw_queue(ctx, images, message, piece);
+        const color: ymui.command.ColorToken = if (edited) .text else .muted;
+        if (visible) try preview.draw_queue(ctx, images, message, piece, color);
         row.end(ctx);
     }
 
@@ -1030,7 +1046,8 @@ pub const Queue = struct {
                     // same right-aligned dashed, unfilled bubble; only its height is capped.
                     const bubble_h = inner_view + 16 * scale;
                     const edited = key != .none and key == editing;
-                    const bubble = try bubble_open(ctx, key, edited, bubble_h, scale);
+                    const max_w = @max(1, q.width * 0.8);
+                    const bubble = try bubble_open(ctx, key, edited, bubble_h, max_w, scale);
                     var scroll_tree = elements.open(ctx);
                     const scroll_box = try scroll_tree.begin_free(ctx, div().with_id(bubble_id)
                         .tag("queue_bubble_scroll").w(.fit).h(.{ .fixed = inner_view })
@@ -1052,7 +1069,7 @@ pub const Queue = struct {
                         const inner_vis = outer_vis and
                             line_top + line_h > q.bubble_scroll[i] + 0.5 and
                             line_top < q.bubble_scroll[i] + inner_view - 0.5;
-                        try q.draw_bubble_line(ctx, images, preview, i, j, inner_vis);
+                        try q.draw_bubble_line(ctx, images, preview, i, j, inner_vis, edited);
                     }
                     lines_box.end(ctx);
                     bclip.end(ctx);
@@ -1062,15 +1079,16 @@ pub const Queue = struct {
                 } else {
                     const count = @max(range.len, 1);
                     const bubble_h = @as(f32, @floatFromInt(count)) * line_h + 16 * scale;
-                    // reference: src/gui/app_queue.odin:481-535 (right-aligned dashed bubble).
+                    // reference: a0301b53d:src/gui/app_queue.odin:481-535 (dashed bubble).
                     const edited = key != .none and key == editing;
-                    const bubble = try bubble_open(ctx, key, edited, bubble_h, scale);
+                    const max_w = @max(1, q.width * 0.8);
+                    const bubble = try bubble_open(ctx, key, edited, bubble_h, max_w, scale);
                     for (0..range.len) |j| {
                         const line_y = y_pos + 8 * scale + @as(f32, @floatFromInt(j)) * line_h;
                         const line_vis = !scrolls or
                             (line_y + line_h > q.box_scroll + 0.5 and
                                 line_y < q.box_scroll + view_h - 0.5);
-                        try q.draw_bubble_line(ctx, images, preview, i, j, line_vis);
+                        try q.draw_bubble_line(ctx, images, preview, i, j, line_vis, edited);
                     }
                     if (range.len == 0) {
                         const empty_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
@@ -1152,8 +1170,10 @@ pub const Queue = struct {
         var action: ?Action = null;
         const row_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) });
         var row_tree = elements.open(ctx);
+        // reference: a0301b53d:src/gui/app_queue.odin:411-436 (24*S row, 2*S gap, Send now with
+        // Arrow_Up, Pencil, X).
         const row = try row_tree.begin_free(ctx, div().with_id(row_id).h(.{ .fixed = 24 * scale })
-            .w(.grow).gap(.sm).items_center().bg(.surface).overflow_x_hidden());
+            .w(.grow).gap(.xs).items_center().bg(.surface).overflow_x_hidden());
         try ymui.spacer(ctx, @src(), .none);
         const steer = q.modes[i] == .steer;
         const edited = key != .none and key == editing;
@@ -1173,18 +1193,34 @@ pub const Queue = struct {
                 .tip = back_tip,
             })) action = .{ .source = .local, .key = key, .kind = .back };
             const tip = "Edit: takes it back from the agent; saving steers it again";
-            if (try icon_control(ctx, @src(), .pencil, tip, "steer_edit"))
-                action = .{ .source = .local, .key = key, .kind = .edit };
+            if (try IconButton.button(ctx, @src(), .pencil, .{
+                .tag = "steer_edit",
+                .accessible_label = tip,
+                .tooltip_text = tip,
+                .tooltip_options = .{ .side = .above },
+                .icon_size = .small,
+            })) action = .{ .source = .local, .key = key, .kind = .edit };
             _ = try ymui.label(ctx, @src(), "Steer", .{ .role = .small, .color = .accent });
         } else {
             if (try draw_control(ctx, @src(), .none, "Send now", .{
                 .tag = "queue_send",
+                .icon = .arrow_up,
                 .tip = "Send now",
             })) action = .{ .source = .local, .key = key, .kind = .send };
-            if (try icon_control(ctx, @src(), .pencil, "Edit", "queue_edit"))
-                action = .{ .source = .local, .key = key, .kind = .edit };
-            if (try icon_control(ctx, @src(), .close, "Remove", "queue_remove"))
-                action = .{ .source = .local, .key = key, .kind = .remove };
+            if (try IconButton.button(ctx, @src(), .pencil, .{
+                .tag = "queue_edit",
+                .accessible_label = "Edit",
+                .tooltip_text = "Edit",
+                .tooltip_options = .{ .side = .above },
+                .icon_size = .small,
+            })) action = .{ .source = .local, .key = key, .kind = .edit };
+            if (try IconButton.button(ctx, @src(), .close, .{
+                .tag = "queue_remove",
+                .accessible_label = "Remove",
+                .tooltip_text = "Remove",
+                .tooltip_options = .{ .side = .above },
+                .icon_size = .small,
+            })) action = .{ .source = .local, .key = key, .kind = .remove };
         }
         row.end(ctx);
         const gap_id = try ctx.make_id(@src(), .{ .number = @backingInt(key) + ROWS_MAX });
@@ -1324,30 +1360,6 @@ pub fn control(
     return keyed_control(ctx, src, .none, label, tag);
 }
 
-/// An icon button with its name as a tooltip.
-fn icon_control(
-    ctx: *ymui.Context,
-    src: std.lang.SourceLocation,
-    icon: ymui.command.Icon,
-    tip: []const u8,
-    tag: []const u8,
-) ymui.context.Error!bool {
-    const id = try ctx.make_id(src, .none);
-    const hit = try ymui.element.interact(ctx, src, id, .{});
-    var tree = elements.open(ctx);
-    const box = try tree.begin_free(ctx, div().with_id(id).tag(tag).semantic(.button)
-        .accessible_label(tip).w(.{ .fixed = ctx.metrics.line }).h(.{ .fixed = ctx.metrics.line })
-        .justify_center().items_center().bg(if (hit.hovered or hit.focused) .hover else .none));
-    _ = try ymui.label(ctx, @src(), icon.glyph(), .{
-        .icon = icon,
-        .color = .muted,
-        .wrap = .none,
-    });
-    box.end(ctx);
-    try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
-    return hit.fired();
-}
-
 pub fn keyed_control(
     ctx: *ymui.Context,
     src: std.lang.SourceLocation,
@@ -1363,17 +1375,24 @@ fn draw_control(
     src: std.lang.SourceLocation,
     key: ymui.id.Key,
     label: []const u8,
-    options: struct { tag: []const u8, tip: ?[]const u8 = null },
+    options: struct {
+        tag: []const u8,
+        icon: ymui.command.Icon = .none,
+        tip: ?[]const u8 = null,
+    },
 ) ymui.context.Error!bool {
     const id = try ctx.make_id(src, key);
     const hit = try ymui.element.interact(ctx, src, id, .{});
-    var tree = elements.open(ctx);
-    const box = try tree.begin_free(ctx, div().with_id(id).tag(options.tag).semantic(.button)
-        .h(.{ .fixed = ctx.metrics.line }).bg(if (hit.hovered or hit.focused) .hover else .none));
-    _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .muted, .wrap = .none });
-    box.end(ctx);
+    const fired = try Button.draw(ctx, src, label, .{
+        .tag = options.tag,
+        .variant = .icon,
+        .size = .default,
+        .role = .small,
+        .icon = options.icon,
+        .interaction = hit,
+    });
     if (options.tip) |tip| try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
-    return hit.fired();
+    return fired;
 }
 
 /// Suppresses duplicate Stop requests for `STOP_WAIT_MS` while an abort is pending.
