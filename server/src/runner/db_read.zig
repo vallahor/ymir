@@ -15,7 +15,6 @@ const Allocator = std.mem.Allocator;
 const Stop = *const std.atomic.Value(bool);
 const Error = Query.ReadError || error{
     BadArguments,
-    OutsideTree,
     UnregisteredFile,
     NoConversation,
     SchemaTooLarge,
@@ -144,8 +143,6 @@ fn refusal(arena: Allocator, helper: []const u8, err: Error) Allocator.Error!Res
     const why = switch (err) {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
         error.BadArguments => "bad arguments; give a SELECT or schema=true to db{}",
-        error.OutsideTree => "that session is locked by its settings (cross_read); " ++
-            "another session cannot read it",
         error.UnregisteredFile => "not a readable SQLite file of this project or checkout",
         error.NoConversation => "that session has no conversation database",
         error.ExtraStatement => "one statement per call (split the sql, or join with a subquery)",
@@ -195,6 +192,7 @@ fn parse_args(comptime T: type, arena: Allocator, json: []const u8) Error!T {
 
 const SessionTarget = struct {
     path: []const u8,
+    cross: bool = false,
     cross_head: []const u8 = "",
 };
 
@@ -267,6 +265,7 @@ fn admit_session(
             if (path.len == 0) return error.NoConversation;
             return .{ .allowed = .{
                 .path = path,
+                .cross = true,
                 .cross_head = try peer.data_head(arena, info.session, info.root),
             } };
         },
@@ -623,7 +622,13 @@ fn ordinary_table(connection: sqlite.Db, database: []const u8, name: []const u8)
     return statement.step();
 }
 
-const Policy = enum { snapshot, session, external };
+const Policy = enum { snapshot, session, cross_session, external };
+const CrossDenied = enum { setting, policy_event };
+const AuthState = struct {
+    policy: Policy,
+    cross_denied: ?CrossDenied = null,
+    other_denied: bool = false,
+};
 const DENIED_TABLES: []const []const u8 = &.{
     "vault", "device", "host_key", "peer", "share", "listener", "credentials", "credential",
 };
@@ -637,15 +642,26 @@ fn listed(name: []const u8, names: []const []const u8) bool {
     return false;
 }
 
+fn cross_denied_table(name: []const u8) ?CrossDenied {
+    for (std.enums.values(CrossDenied)) |table| {
+        if (std.ascii.eqlIgnoreCase(name, @tagName(table))) return table;
+    }
+    return null;
+}
+
 fn readable_table(policy: Policy, name: []const u8) bool {
     if (listed(name, DENIED_TABLES)) return false;
+    if (policy == .cross_session and cross_denied_table(name) != null) return false;
     if (std.ascii.startsWithIgnoreCase(name, "sqlite_")) {
         return policy == .snapshot and listed(name, &.{
             "sqlite_master",   "sqlite_schema", "sqlite_temp_master", "sqlite_temp_schema",
             "sqlite_sequence",
         });
     }
-    return policy != .session or listed(name, SESSION_TABLES);
+    return switch (policy) {
+        .session, .cross_session => listed(name, SESSION_TABLES),
+        .snapshot, .external => true,
+    };
 }
 
 fn readable_column(name: []const u8) bool {
@@ -663,25 +679,33 @@ fn authorize(
     database: ?[*:0]const u8,
     origin: ?[*:0]const u8,
 ) callconv(.c) c_int {
-    const policy: *const Policy = @ptrCast(@alignCast(context.?));
+    const state: *AuthState = @ptrCast(@alignCast(context.?));
+    const policy = state.policy;
     const a = if (first) |str| std.mem.span(str) else "";
     const b = if (second) |str| std.mem.span(str) else "";
     const db_name = if (database) |str| std.mem.span(str) else "";
+    if (action == 20 and policy == .cross_session) {
+        if (cross_denied_table(a)) |denied| {
+            state.cross_denied = denied;
+            return 1;
+        }
+    }
     const allowed = switch (action) {
         21, 33 => true, // SQLITE_SELECT, SQLITE_RECURSIVE
         // SQLite omits the database and column for a table-only read, such as count(*).
         // The connection has no attached sources or temporary tables at this point.
         // A snapshot holds only the tree's rows: like the reference, any name of it reads
         // (a CTE, a schema prefix with a comment, the temp schema).
-        20 => readable_table(policy.*, a) and readable_column(b) and
-            (policy.* == .snapshot or (origin == null and
+        20 => readable_table(policy, a) and readable_column(b) and
+            (policy == .snapshot or (origin == null and
                 (std.mem.eql(u8, db_name, "main") or (database == null and b.len == 0)))),
         31 => !listed(b, &.{ "load_extension", "readfile", "writefile", "edit", "fts3_tokenizer" }),
         // Only snapshots can expose raw schema: no source DDL or virtual tables were copied.
-        19 => policy.* == .snapshot and b.len != 0 and readable_table(policy.*, b) and
+        19 => policy == .snapshot and b.len != 0 and readable_table(policy, b) and
             listed(a, &.{ "table_info", "table_xinfo", "index_list", "foreign_key_list" }),
         else => false,
     };
+    if (!allowed) state.other_denied = true;
     return if (allowed) 0 else 1;
 }
 
@@ -753,10 +777,10 @@ fn read_db(
             try snapshot(connection, place, arena, kind, args);
             break :scoped .snapshot;
         },
-        .session => session: {
+        .session => |session| session: {
             try connection.exec("BEGIN");
             try verify_session(place, connection, args.name);
-            break :session .session;
+            break :session if (session.cross) .cross_session else .session;
         },
         .external => unreachable,
     };
@@ -814,12 +838,16 @@ fn read_path(
 
     // Admission check BEFORE opening a registered session file (H6, R2).
     const reg_id = registered_session_id(place, file);
+    var path_cross = false;
     var path_cross_head: []const u8 = "";
     if (reg_id) |id| {
         if (!std.mem.eql(u8, place.session, file)) {
             switch (try admit_session(place, io, arena, id)) {
                 .locked => |layer| return locked_t2(arena, id, layer),
-                .allowed => |session| path_cross_head = session.cross_head,
+                .allowed => |session| {
+                    path_cross = session.cross;
+                    path_cross_head = session.cross_head;
+                },
             }
         }
     }
@@ -861,7 +889,16 @@ fn read_path(
             }
             const id = reg_id orelse return error.UnregisteredFile;
             if (!try Query.session_owner(source, "main", id)) return error.UnregisteredFile;
-            return execute_db(source, io, arena, args, .session, failing, path_cross_head);
+            const session_policy: Policy = if (path_cross) .cross_session else .session;
+            return execute_db(
+                source,
+                io,
+                arena,
+                args,
+                session_policy,
+                failing,
+                path_cross_head,
+            );
         },
         .external => {
             if (area == .state) return state_file_refusal(arena, path);
@@ -901,12 +938,24 @@ fn execute_db(
         .string, .integer, .float, .bool => {},
         else => return .{ .text = ARGS_TYPES, .failed = true },
     };
-    try connection.set_authorizer(authorize, @constCast(&policy));
+    var auth: AuthState = .{ .policy = policy };
+    try connection.set_authorizer(authorize, &auth);
     defer connection.set_authorizer(null, null) catch |err|
         std.log.warn("db: could not clear the query authorizer: {t}", .{err});
     const sql = try arena.dupeSentinel(u8, args.sql, 0);
-    var statement = connection.prepare_read(sql) catch |err|
+    var statement = connection.prepare_read(sql) catch |err| {
+        if (err == error.Authorization and !auth.other_denied) {
+            if (auth.cross_denied) |denied| return .{
+                .text = try arena.print(
+                    "db: {s} is not readable here (another session's private table); " ++
+                        "query other tables or use query{{}}",
+                    .{@tagName(denied)},
+                ),
+                .failed = true,
+            };
+        }
         return query_failure(connection, io, arena, failing, err);
+    };
     defer statement.finalize();
     if (statement.column_count() == 0) return error.BadArguments;
     if (args.args.len > statement.parameter_count()) return error.BadArguments;
@@ -1356,7 +1405,8 @@ fn read_transcript(
     const args = try parse_args(TranscriptArgs, arena, json);
     if (args.id.len != 0 and !std.mem.eql(u8, args.id, "session") and !Query.valid_id(args.id)) {
         // Reject names outside the ID namespace without searching any other user's sessions.
-        const state = std.fs.path.dirname(place.project.filename()) orelse return error.OutsideTree;
+        const state = std.fs.path.dirname(place.project.filename()) orelse
+            return error.UnregisteredFile;
         return .{
             .text = try arena.print(
                 "db: no session or run {q} in {s} (names: project, session, planner, an id, or a .db path)",
@@ -2886,9 +2936,20 @@ test "peer: S1-9 credentials stay unreadable on cross db and session_settings hi
             \\INSERT INTO vault VALUES ('top-secret-vault');
             \\CREATE TABLE provider_request(n INTEGER, input_tokens INTEGER, model TEXT);
             \\INSERT INTO provider_request VALUES (1, 99, 'm/1');
+            \\CREATE TABLE policy_event(id INTEGER PRIMARY KEY, rule TEXT, action TEXT);
+            \\INSERT INTO policy_event VALUES (1, 's_two-secret-rule', 'bash');
             \\INSERT INTO setting VALUES
             \\ ('env', '{"API_KEY":"secret-env-val"}', 'u', 2),
             \\ ('secrets', '["secret-list-val"]', 'u', 3);
+        );
+    }
+    {
+        var conn = try sqlite.Db.open(try arena.dupeSentinel(u8, f.s_one_path, 0), .read_write);
+        defer conn.close();
+        try conn.exec(
+            \\CREATE TABLE policy_event(id INTEGER PRIMARY KEY, rule TEXT, action TEXT);
+            \\INSERT INTO policy_event VALUES (1, 's_one-rule', 'read');
+            \\INSERT INTO setting VALUES ('env', '{"OWN":"own-env-val"}', 'u', 2);
         );
     }
     const place = f.place_as("sup:s_one", "s_one", f.s_one_path);
@@ -2920,6 +2981,130 @@ test "peer: S1-9 credentials stay unreadable on cross db and session_settings hi
     );
     try testing.expect(col.failed);
     try testing.expectEqualStrings(auth_refusal, col.text);
+
+    const setting_refusal = "db: setting is not readable here " ++
+        "(another session's private table); query other tables or use query{}";
+    const policy_refusal = "db: policy_event is not readable here " ++
+        "(another session's private table); query other tables or use query{}";
+
+    const cross_set_id = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"s_two\",\"sql\":\"SELECT key, value FROM setting\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(cross_set_id.failed);
+    try testing.expectEqualStrings(setting_refusal, cross_set_id.text);
+    try testing.expect(std.mem.find(u8, cross_set_id.text, "secret-env-val") == null);
+    try testing.expect(std.mem.find(u8, cross_set_id.text, "secret-list-val") == null);
+
+    const cross_set_path = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\".ymir/local/sessions/s_two/session.db\"," ++
+            "\"sql\":\"SELECT key, value FROM setting\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(cross_set_path.failed);
+    try testing.expectEqualStrings(setting_refusal, cross_set_path.text);
+    try testing.expect(std.mem.find(u8, cross_set_path.text, "secret-env-val") == null);
+
+    const cross_pe_id = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"s_two\",\"sql\":\"SELECT * FROM policy_event\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(cross_pe_id.failed);
+    try testing.expectEqualStrings(policy_refusal, cross_pe_id.text);
+    try testing.expect(std.mem.find(u8, cross_pe_id.text, "s_two-secret-rule") == null);
+
+    const cross_pe_path = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\".ymir/local/sessions/s_two/session.db\"," ++
+            "\"sql\":\"SELECT * FROM policy_event\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(cross_pe_path.failed);
+    try testing.expectEqualStrings(policy_refusal, cross_pe_path.text);
+    try testing.expect(std.mem.find(u8, cross_pe_path.text, "s_two-secret-rule") == null);
+
+    const cross_schema = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"s_two\",\"schema\":true}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!cross_schema.failed);
+    try testing.expect(std.mem.find(u8, cross_schema.text, "agent_message") != null);
+    try testing.expect(std.mem.find(u8, cross_schema.text, "setting:") == null);
+    try testing.expect(std.mem.find(u8, cross_schema.text, "policy_event:") == null);
+
+    const own_set = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"session\",\"sql\":\"SELECT key, value FROM setting\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!own_set.failed);
+    try testing.expect(std.mem.find(u8, own_set.text, "own-env-val") != null);
+
+    const own_pe = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"session\",\"sql\":\"SELECT rule FROM policy_event\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!own_pe.failed);
+    try testing.expect(std.mem.find(u8, own_pe.text, "s_one-rule") != null);
+
+    const own_set_path = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\".ymir/local/sessions/s_one/session.db\"," ++
+            "\"sql\":\"SELECT key, value FROM setting\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!own_set_path.failed);
+    try testing.expect(std.mem.find(u8, own_set_path.text, "own-env-val") != null);
+
+    const own_pe_path = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\".ymir/local/sessions/s_one/session.db\"," ++
+            "\"sql\":\"SELECT rule FROM policy_event\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!own_pe_path.failed);
+    try testing.expect(std.mem.find(u8, own_pe_path.text, "s_one-rule") != null);
 
     const ss = try PeerFixture.run_query(
         place,
