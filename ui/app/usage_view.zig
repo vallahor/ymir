@@ -37,10 +37,11 @@ pub const Popover = struct {
     }
 };
 
-/// Without windows the usage part draws nothing; the ChatGPT website link stays.
+/// Draws when windows exist, a usage read reported a failure, or the ChatGPT link applies.
 fn visible(usage: *const ProviderUsage) bool {
     if (!usage.available()) return false;
     if (usage.website() != null) return true;
+    if (usage.failure_label() != null) return true;
     const snapshot = usage.snapshot orelse return false;
     return snapshot.count != 0;
 }
@@ -51,15 +52,22 @@ pub fn width_of(usage: *const ProviderUsage, ctx: *Context) f32 {
     if (usage.website() != null) {
         return ctx.text_size(.small, ProviderUsage.WEBSITE_LABEL).width + gap;
     }
+    if (usage.failure_label()) |label| {
+        return ctx.text_size(.small, label).width + gap;
+    }
     var width: f32 = 0;
     if (usage.snapshot) |*snapshot| {
-        for (snapshot.rows()) |*row| {
+        const rows = snapshot.rows();
+        const selection = usage.compact_selection();
+        for (selection.items(), 0..) |entry, index| {
+            const row = &rows[entry.row_index];
             var buffer: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
-            const line = usage.compact(row, &buffer);
+            const line = usage.compact_labeled(row, entry.label_override, &buffer);
+            if (index > 0) width += gap + ctx.text_size(.small, "·").width + gap;
             if (line.meter != null) {
                 width += ctx.text_size(.small, line.label).width + meter_width(ctx) + 2 * gap;
             }
-            width += ctx.text_size(.small, line.value).width + gap;
+            width += ctx.text_size(.small, line.value).width;
         }
     }
     return width;
@@ -131,11 +139,18 @@ fn compact_rows(usage: *const ProviderUsage, ctx: *Context, pixels: bool) Error!
         _ = try ymui.label(ctx, @src(), ProviderUsage.WEBSITE_LABEL, SMALL);
         return;
     }
+    if (usage.failure_label()) |label| {
+        _ = try ymui.label(ctx, @src(), label, FAINT);
+        return;
+    }
     if (usage.snapshot) |*snapshot| {
-        if (snapshot.count > 0) {
-            for (snapshot.rows(), 0..) |*row, index| {
+        const rows = snapshot.rows();
+        const selection = usage.compact_selection();
+        if (selection.count > 0) {
+            for (selection.items(), 0..) |entry, index| {
+                const row = &rows[entry.row_index];
                 var buffer: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
-                const line = usage.compact(row, &buffer);
+                const line = usage.compact_labeled(row, entry.label_override, &buffer);
                 var label = SMALL;
                 label.key = .{ .number = index };
                 const fresh = pixels and snapshot.state == .fresh;
@@ -239,9 +254,13 @@ fn draw_usage_popup(
             .quota => row_height + bar_height + small_height,
         };
     }
-    // A stale reply is a failed read: the note under the meters says so.
-    const failed_note = if (website) null else usage.notice();
-    if (failed_note != null) height += small_height + 4 * scale;
+    // A stale or unavailable reply is a failed read: the note says why.
+    var note_buf: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
+    const failed_note = if (website) null else usage.notice(&note_buf);
+    if (failed_note) |note| {
+        width = @max(width, ctx.text_size(.small, note).width + 2 * pad + scale);
+        height += small_height + 4 * scale;
+    }
     const x = std.math.clamp(chip.x - pad, row.x, @max(row.x + row.width - width, row.x));
     const id = try ymui.Overlay.new()
         .layer(CARD_LAYER)
@@ -291,7 +310,7 @@ fn draw_usage_popup(
     }
     const stale = if (usage.snapshot) |snapshot| snapshot.state != .fresh else true;
     for (rows, 0..) |*item, index| {
-        if (index > 0) try tree.lower(ctx, Gap.h(10 * scale).key(index));
+        if (index > 0) try tree.lower(ctx, Gap.h(10 * scale).key(index * 2));
         var line: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
         var color: ymui.command.ColorToken = .text;
         var compact: ?ProviderUsage.Meter = null;
@@ -300,7 +319,8 @@ fn draw_usage_popup(
             color = tone_color(compact.?.tone, .text);
         }
         if (stale) color = .muted;
-        try tree.lower(ctx, div().key(index).w(.grow).h(.{ .fixed = row_height }).items_center()
+        try tree.lower(ctx, div().key(index * 2 + 1).w(.grow).h(.{ .fixed = row_height })
+            .items_center()
             .child(elements.text(ProviderUsage.row_title(item)).text_color(.muted)
                 .whitespace_nowrap())
             .child(div().w(.grow).h(.grow))
@@ -409,10 +429,16 @@ fn draw_timing(
                 label.ink_override = if (contrast(black, fill) >= 4.5) black else white;
             }
         }
+        label.key = .{ .number = index };
         _ = try ymui.label(ctx, @src(), ProviderUsage.pace_text(pace), label);
     }
-    try line.lower(ctx, div().w(.grow).h(.grow));
-    if (usage.reset(row, &buffer)) |text| _ = try ymui.label(ctx, @src(), text, FAINT);
+    try line.lower(ctx, div().with_id(try ctx.make_id(@src(), .{ .number = index })).w(.grow)
+        .h(.grow));
+    if (usage.reset(row, &buffer)) |text| {
+        var reset_label = FAINT;
+        reset_label.key = .{ .number = index };
+        _ = try ymui.label(ctx, @src(), text, reset_label);
+    }
 }
 
 const Rgba = ymui.command.Rgba;
