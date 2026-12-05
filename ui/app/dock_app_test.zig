@@ -1110,3 +1110,30 @@ test "right pane: one tab strip holds Diff and terminal tabs with no Views label
     // No "Views" label on the dock item itself.
     try std.testing.expectEqualStrings("Diff", dock.Item.views.label());
 }
+
+test "dock panel toggle: header panel buttons hide and restore right Diff and left Search" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.app.set_sessions(&.{.{ .id = "s_1", .title = "Main", .status = .idle }});
+    try f.app.set_current("s_1");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(std.mem.find(u8, f.t.recorded(), "Send a prompt to start") != null);
+    try std.testing.expect(std.mem.find(u8, f.t.recorded(), "\"Diff\"") != null);
+
+    // Hide and restore the right panel from its header toggle button.
+    try f.t.click_tag(f.ctx, "toggle_diff");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(std.mem.find(u8, f.t.recorded(), "\"Diff\"") == null);
+    try f.t.click_tag(f.ctx, "toggle_diff");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(std.mem.find(u8, f.t.recorded(), "\"Diff\"") != null);
+
+    // Hide and restore the left sidebar from its header toggle button.
+    try f.t.click_tag(f.ctx, "toggle_side");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(std.mem.find(u8, f.t.recorded(), "\"Search\"") == null);
+    try f.t.click_tag(f.ctx, "toggle_side");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(std.mem.find(u8, f.t.recorded(), "Search") != null);
+}

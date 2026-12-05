@@ -200,3 +200,162 @@ test "header: header_title precedence, session menu button, and header_close foc
     try testing.expect(!app.palette.shown);
     try testing.expectEqual(app_file.Pane.composer, app.focus);
 }
+
+test "header menus: keyboard wraps model list and drives mode menu with draft kept" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.focus = .composer;
+    try app.set_sessions(&.{.{ .id = "s_1", .title = "Main", .status = .idle }});
+    try app.set_current("s_1");
+    app.status.set_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
+    app.status.set_setting(.{ .key = "sandbox", .value = .{ .string = "on" } });
+    app.status.gate_state = .ok;
+    const models = [_]wire.ModelInfo{
+        .{ .provider = "fake", .id = "fake-large", .name = "Fake Large" },
+        .{ .provider = "fake", .id = "fake-medium", .name = "Fake Medium" },
+        .{ .provider = "fake", .id = "fake-mini", .name = "Fake Mini" },
+        .{ .provider = "other", .id = "other-large", .name = "Other Large" },
+        .{ .provider = "other", .id = "other-small", .name = "Other Small" },
+    };
+    try app.palette.fill(gpa, .{}, .{ .models = &models }, &.{});
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Send a prompt to start") != null);
+
+    const cmd_k: ymui.event.Data = .{
+        .key = .{ .code = .codepoint, .codepoint = 'k', .mods = .{ .super = true } },
+    };
+    // Cmd+K -> "model" -> Enter opens model menu; Down Down Enter picks fake-mini and keeps open.
+    try t.push(cmd_k);
+    _ = try t.settle(ctx, &app);
+    try t.write_text("model");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Actions") != null);
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    _ = app.take_intent();
+    try testing.expect(std.mem.find(u8, t.recorded(), "Other Large") != null);
+    try t.press_key(.down, .{});
+    try t.press_key(.down, .{});
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    const pick1 = app.take_intent();
+    try testing.expectEqual(.write_setting, std.meta.activeTag(pick1));
+    const w1 = app.palette.write_of(pick1.write_setting).?;
+    try testing.expectEqualStrings("fake/fake-mini", w1.value.string);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Other Large") != null);
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Other Large") == null);
+
+    // Up from the first model wraps to the last (other-small).
+    try t.push(cmd_k);
+    _ = try t.settle(ctx, &app);
+    try t.write_text("model");
+    _ = try t.settle(ctx, &app);
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    _ = app.take_intent();
+    try testing.expect(std.mem.find(u8, t.recorded(), "Other Large") != null);
+    try t.press_key(.up, .{});
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    const pick2 = app.take_intent();
+    try testing.expectEqual(.write_setting, std.meta.activeTag(pick2));
+    const w2 = app.palette.write_of(pick2.write_setting).?;
+    try testing.expectEqualStrings("other/other-small", w2.value.string);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Other Large") != null);
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Other Large") == null);
+
+    // End, Home, Esc closes without picking.
+    try t.push(cmd_k);
+    _ = try t.settle(ctx, &app);
+    try t.write_text("model");
+    _ = try t.settle(ctx, &app);
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    _ = app.take_intent();
+    try t.press_key(.end, .{});
+    try t.press_key(.home, .{});
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(Intent.none, app.take_intent());
+    try testing.expect(std.mem.find(u8, t.recorded(), "Other Large") == null);
+
+    // Mode from Cmd+K ("mode: read") sets read_only and updates mode chip.
+    try t.push(cmd_k);
+    _ = try t.settle(ctx, &app);
+    try t.write_text("mode: read");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Actions") != null);
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    const mode1 = app.take_intent();
+    try testing.expectEqual(.write_setting, std.meta.activeTag(mode1));
+    const mw1 = app.palette.write_of(mode1.write_setting).?;
+    try testing.expectEqualStrings("read-only", mw1.value.string);
+    app.status.set_setting(.{ .key = "mode", .value = mw1.value });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Read-only · sandbox ▾") != null);
+
+    // Mode menu by keys: End (Full access), Up (Auto), Enter.
+    try t.click_tag(ctx, "access");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Full access") != null);
+    try t.press_key(.end, .{});
+    try t.press_key(.up, .{});
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    const mode2 = app.take_intent();
+    try testing.expectEqual(.write_setting, std.meta.activeTag(mode2));
+    const mw2 = app.palette.write_of(mode2.write_setting).?;
+    try testing.expectEqualStrings("auto", mw2.value.string);
+    app.status.set_setting(.{ .key = "mode", .value = mw2.value });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Full access") == null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Auto · sandbox ▾") != null);
+
+    // Enter with mode menu open and nothing lit picks nothing and preserves composer "draft".
+    try t.write_text("draft");
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "access");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Full access") != null);
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(Intent.none, app.take_intent());
+    try testing.expect(std.mem.find(u8, t.recorded(), "Full access") != null);
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Full access") == null);
+    try testing.expectEqualStrings("draft", app.composer.text());
+    try testing.expect(std.mem.find(u8, t.recorded(), "draft") != null);
+
+    // Last input wins: Down lights Read-only, mouse moves onto Full access, Enter picks full.
+    try t.click_tag(ctx, "access");
+    _ = try t.settle(ctx, &app);
+    try t.press_key(.down, .{});
+    _ = try t.settle(ctx, &app);
+    var full_box: ?ymui.metrics.Rect = null;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (std.mem.eql(u8, ctx.event_text(cmd.kind.text.text), "Full access")) {
+            full_box = cmd.box;
+            break;
+        }
+    }
+    try t.push(.{ .motion = .{ .position = (full_box orelse return error.MissingFull).center() } });
+    _ = try t.settle(ctx, &app);
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    const mode3 = app.take_intent();
+    try testing.expectEqual(.write_setting, std.meta.activeTag(mode3));
+    const mw3 = app.palette.write_of(mode3.write_setting).?;
+    try testing.expectEqualStrings("full", mw3.value.string);
+    try testing.expectEqualStrings("draft", app.composer.text());
+}

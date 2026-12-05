@@ -1578,3 +1578,94 @@ test "queue bubble: queued image draws a thumbnail image command with reference 
         try t.expectApproxEqAbs(4 * density, send.y - (thumb.y + thumb.height), 2 * density);
     }
 }
+
+test "queue stop: Stopping waits 5s then re-enables Stop and clears on end" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try t.expect(s.visible("Working for"));
+    try s.reply(0, "\"result\":{\"seq\":2}");
+    try s.reply(1, "\"result\":{\"seq\":3}");
+    try s.click("stop");
+    try t.expect(s.visible("Stopping…"));
+    _ = try s.event(END);
+    try s.frame();
+    try t.expect(!s.visible("Stopping…"));
+
+    // A second run that does not end within STOP_WAIT_MS (5 s) re-enables Stop.
+    s.app.composer.set_text("again");
+    try s.reply(0, "\"result\":{\"item\":\"u_2\",\"queued\":false,\"seq\":10}");
+    try s.key(.enter, .{});
+    _ = try s.event(
+        \\{"session":"s_1","seq":11,"type":"turn.started","data":{"id":"t_2","status":"running"}}
+    );
+    try s.frame();
+    try t.expect(s.visible("Working for"));
+    try s.reply(0, "\"result\":{\"seq\":12}");
+    try s.reply(1, "\"result\":{\"seq\":13}");
+    try s.click("stop");
+    try t.expect(s.visible("Stopping…"));
+    s.view.clock_ms += 5500;
+    try s.frame();
+    try t.expect(!s.visible("Stopping…"));
+    try t.expect(s.visible("Working for"));
+    try s.reply(0, "\"result\":{\"seq\":14}");
+    try s.reply(1, "\"result\":{\"seq\":15}");
+    try s.click("stop");
+    _ = try s.event(
+        \\{"session":"s_1","seq":16,"type":"turn.completed","data":{"status":"completed"}}
+    );
+    try s.frame();
+    try t.expect(!s.visible("Stopping…"));
+    try t.expect(!s.visible("Working for"));
+    try s.requests(&.{
+        &.{"queue/clear"},
+        &.{"turn/interrupt"},
+        &.{ "turn/start", "again" },
+        &.{"queue/clear"},
+        &.{"turn/interrupt"},
+        &.{"queue/clear"},
+        &.{"turn/interrupt"},
+    });
+}
+
+test "queue compacting: queues during compaction and drops duplicate composer prompt" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    _ = try s.event(END);
+    _ = try s.event(
+        \\{"session":"s_1","seq":10,"type":"item.started","item":"fold",
+        \\"data":{"id":"fold","kind":"compaction","status":"running","data":{"summary":""}}}
+    );
+    try s.frame();
+    try t.expect(s.visible("Compacting context"));
+    try s.enqueue("second prompt");
+    try t.expectEqual(1, s.app.local_queue().?.count);
+    _ = try s.event(
+        \\{"session":"s_1","seq":11,"type":"item.completed","item":"fold",
+        \\"data":{"id":"fold","kind":"compaction","status":"completed","data":{"summary":"s"}}}
+    );
+    try s.reply(0, "\"result\":{\"item\":\"u_2\",\"queued\":false,\"seq\":12}");
+    try s.dispatch();
+    try t.expectEqual(0, s.app.local_queue().?.count);
+
+    // A prompt accepted into the timeline while still in the composer clears the composer.
+    s.app.composer.set_text("third prompt");
+    _ = try s.event(
+        \\{"session":"s_1","seq":13,"type":"turn.started","data":{"id":"t_2","status":"running"}}
+    );
+    _ = try s.event(
+        \\{"session":"s_1","seq":14,"type":"item.completed","item":"u_3",
+        \\"data":{"id":"u_3","kind":"user_message","status":"completed",
+        \\"data":{"text":"third prompt"}}}
+    );
+    try s.frame();
+    try t.expectEqualStrings("", s.app.composer.text());
+    try s.key(.enter, .{});
+    _ = try s.event(
+        \\{"session":"s_1","seq":15,"type":"turn.completed","data":{"status":"completed"}}
+    );
+    try s.dispatch();
+    try s.requests(&.{&.{ "turn/start", "s_1", "second prompt" }});
+}
