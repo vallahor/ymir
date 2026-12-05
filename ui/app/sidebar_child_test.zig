@@ -871,6 +871,55 @@ test "project menu: the cleanup row opens the modal for the project's waiting wo
     try T.expectEqualStrings("w_wait", s.app.cleanup.items()[0].id());
 }
 
+// reference: testdata/headless/sidebar_menus.txt:49-59 (Pin project, open again, Escape).
+test "project menu: after a pick, the menu opened again at the same point closes on Escape" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    // The composer has the keys, as after a send: an open menu keeps the focus from it.
+    s.app.focus = .composer;
+    try s.frame();
+    try T.expect(s.ctx.focus == s.ctx.find_tag("prompt").?);
+    try s.open_menu("project_0");
+    try T.expect(s.shown("ctx_menu"));
+    try s.click("project_pin");
+    try T.expect(!s.shown("ctx_menu"));
+    try s.open_menu("project_0");
+    try T.expect(s.shown("ctx_menu"));
+    try s.t.press_key(.escape, .{});
+    try s.frame();
+    try T.expect(!s.shown("ctx_menu"));
+}
+
+// no reference test: user report 2026-12-05 (a right-click menu stayed open after a click on
+//   another row); the kit Menu closes on a press outside its card.
+test "session menu: a click on another session row closes it" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{
+        .{ .id = "alpha", .title = "Alpha session", .status = .idle },
+        .{ .id = "beta", .title = "Beta session", .status = .idle },
+    });
+    try s.app.set_current("alpha");
+    try s.frame();
+    try s.open_menu("session_0");
+    try T.expect(s.shown("ctx_menu"));
+    // The card opens at the pointer and covers the row's center: press left of the card.
+    const card = s.ctx.box_of(s.ctx.find_tag("ctx_menu").?).?;
+    const row = s.ctx.box_of(s.ctx.find_tag("session_1").?).?;
+    try T.expect(row.x < card.x - 4);
+    const point: ymui.metrics.Point = .{ .x = row.x + 2, .y = row.center().y };
+    try s.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
+    try s.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = point } });
+    try s.frame();
+    try T.expect(!s.shown("ctx_menu"));
+    try s.open_menu("session_0");
+    try T.expect(s.shown("ctx_menu"));
+    try s.click("project_0");
+    try T.expect(!s.shown("ctx_menu"));
+}
+
 // no reference test: the reference roster had no need-you group (user decision 2026-12-04).
 test "sidebar: workers whose cleanup needs you take no slot and show as one count row" {
     var s = try Screen.init();

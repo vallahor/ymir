@@ -6,7 +6,6 @@ const components = @import("components.zig");
 const context = @import("context.zig");
 const elements = @import("elements.zig");
 const list_file = @import("kit/List.zig");
-const menu_file = @import("menu.zig");
 const metrics = @import("metrics.zig");
 
 const Page = @This();
@@ -60,7 +59,7 @@ const div = elements.div;
 
 pub const Cx = elements.Cx(Page);
 
-const MENU_ITEMS = [_]menu_file.Item{
+const MENU_ITEMS = [_]Menu.Item{
     .{ .label = "Copy", .shortcut = "Cmd+C", .tag = "comp_menu_copy" },
     .{ .label = "Duplicate", .shortcut = "Cmd+D", .tag = "comp_menu_dup" },
     .{ .kind = .separator },
@@ -74,6 +73,15 @@ const PILL_LABELS = [_][]const u8{ "All", "Active", "Archived" };
 const SELECT_LABELS = [_][]const u8{ "Targino", "Light", "Dim" };
 const SEGMENT_LABELS = [_][]const u8{ "Compact", "Default", "Roomy" };
 const SEGMENT_OFF = [_]bool{ false, false, true };
+const CONTEXT_ITEMS = [_]Menu.Item{
+    .{ .label = "Copy", .shortcut = "Cmd+C", .tag = "comp_context_copy" },
+    .{ .label = "Wrap lines", .kind = .{ .checked = true }, .tag = "comp_context_wrap" },
+    .{ .kind = .separator },
+    .{ .label = "Move to", .kind = .submenu, .tag = "comp_context_move" },
+    .{ .label = "Left pane", .parent = 3, .tag = "comp_context_left" },
+    .{ .label = "Right pane", .parent = 3, .tag = "comp_context_right" },
+    .{ .label = "Delete", .disabled = true, .tip = "Read-only sample", .tag = "comp_context_del" },
+};
 const EDIT_ROWS = [_]components.EditMenu.Row{
     .{ .label = "Cut", .tag = "comp_edit_cut", .enabled = false },
     .{ .label = "Copy", .tag = "comp_edit_copy" },
@@ -121,6 +129,8 @@ kit_segmented: u32 = 1,
 edit_menu: components.EditMenu = .{},
 last_edit_pick: ?u32 = null,
 toasts: components.Toasts = .{},
+context_open: bool = false,
+last_context_pick: ?u32 = null,
 
 fn ensure_init(page: *Page) void {
     if (page.initialized) return;
@@ -139,6 +149,7 @@ pub fn draw(page: *Page, ctx: *Context) Error!void {
     page.ensure_init();
     try elements.mount(ctx, Page, page, Page.render);
     try page.draw_edit_menu(ctx);
+    try page.draw_context_menu(ctx);
     const dialog = components.Dialog.new().title("Dialog").inset(.xxl)
         .resizable(&page.dialog_size);
     if ((try dialog.begin(ctx, @src(), &page.dialog_open)).card != null) dialog.end(ctx);
@@ -385,10 +396,24 @@ fn section_kit_status(page: *Page) Element {
             .child(elements.widget(.{ .lower = lower_overlay_bar, .data = 0 }))
             .child(Gap.w(16))
             .child(
-            ListRow.new().tag("comp_kit_edit_menu").h(.{ .fixed = 24 }).px(.md).bg(.raised)
-                .child(Label.small("EditMenu: right-click")),
+                ListRow.new().tag("comp_kit_edit_menu").h(.{ .fixed = 24 }).px(.md).bg(.raised)
+                    .child(Label.small("EditMenu: right-click")),
+            )
+            .child(Gap.w(16))
+            .child(
+            ListRow.new().tag("comp_kit_context_menu").h(.{ .fixed = 24 }).px(.md).bg(.raised)
+                .child(Label.small("ContextMenu: right-click")),
         ),
     );
+}
+
+/// ContextMenu: a right-click or Shift+F10 on its box opens the menu, with a check item, a
+/// submenu, a separator and a disabled row.
+fn draw_context_menu(page: *Page, ctx: *Context) Error!void {
+    const target = ctx.find_tag("comp_kit_context_menu") orelse .none;
+    const result = try components.ContextMenu.new().tag("comp_kit_context_menu_card")
+        .show(ctx, @src(), target, &page.context_open, &CONTEXT_ITEMS);
+    if (result.picked) |index| page.last_context_pick = index;
 }
 
 /// EditMenu: a right-click on its box opens the menu at the pointer.
@@ -585,7 +610,7 @@ fn section_overlays_tabs(page: *Page, cx: *Cx) Element {
                         ).child(Label.new("Anchored popover content")),
                     )
                     .child(
-                    Menu.new(
+                    Menu.new().element(
                         "comp_menu",
                         &page.menu_open,
                         Button.secondary("menu_trig")
@@ -595,7 +620,6 @@ fn section_overlays_tabs(page: *Page, cx: *Cx) Element {
                             .size(.md)
                             .on_click(cx.listener(Page.toggle_menu)),
                         &MENU_ITEMS,
-                        .{},
                     ).on_pick(cx.listener(Page.on_menu_pick)),
                 ),
             ),

@@ -149,10 +149,23 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
         moved += wheel_rows(&scroll.remainder, options.nudge);
         scroll.wheeled = true;
     }
+    const max_offset: u32 = if (options.measured) |bounds|
+        bounds.last_first
+    else
+        count -| options.rows;
+    if (scroll.wheeled and moved >= max_offset) {
+        if (options.reveal) |row| {
+            if (row >= max_offset) scroll.wheeled = false;
+        }
+    }
     const reveal = if (scroll.wheeled) null else options.reveal;
     if (options.measured) |bounds| {
         scroll.offset = @intCast(std.math.clamp(moved, 0, bounds.last_first));
-        if (reveal) |row| scroll.offset = std.math.clamp(scroll.offset, bounds.reveal_first, row);
+        if (reveal) |row| {
+            const hi = @min(row, bounds.last_first);
+            const lo = @min(bounds.reveal_first, hi);
+            scroll.offset = std.math.clamp(scroll.offset, lo, hi);
+        }
     } else scroll.offset = clamp_offset(moved, count, options.rows, reveal);
     // At an edge the rest of a row does not wait for the next event.
     if (scroll.offset != moved) scroll.remainder = 0;
@@ -269,4 +282,64 @@ test "ymui scroll: the offset stays in range and follows the revealed row" {
     try std.testing.expectEqual(5, clamp_offset(0, 10, 4, 8));
     try std.testing.expectEqual(1, clamp_offset(6, 10, 4, 1));
     try std.testing.expectEqual(3, clamp_offset(3, 10, 4, 5));
+}
+
+const MeasuredProbe = struct {
+    count: u32,
+    first: *u32,
+    reveal: ?u32 = null,
+    force_reveal: bool = false,
+    last_first: u32,
+    reveal_first: u32,
+
+    pub fn run(probe: MeasuredProbe, ctx: *Context) Error!void {
+        const window = try scroll_list_begin(ctx, @src(), probe.count, .{
+            .tag = "mlist",
+            .rows = 4,
+            .reveal = probe.reveal,
+            .force_reveal = probe.force_reveal,
+            .measured = .{
+                .last_first = probe.last_first,
+                .reveal_first = probe.reveal_first,
+            },
+        });
+        probe.first.* = window.first;
+        scroll_list_end(ctx);
+    }
+};
+
+test "ymui scroll: measured reveal caps at last_first and down-wheel at end keeps follow" {
+    const gpa = std.testing.allocator;
+    const Testing = @import("testing.zig").Testing;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(20, 5));
+    defer t.deinit();
+    var first: u32 = 0;
+
+    // A reveal_first past last_first must clamp to last_first (no blank gap at end).
+    var probe: MeasuredProbe = .{
+        .count = 20,
+        .first = &first,
+        .reveal = 19,
+        .force_reveal = true,
+        .last_first = 12,
+        .reveal_first = 17,
+    };
+    _ = try t.settle(ctx, probe);
+    try std.testing.expectEqual(@as(u32, 12), first);
+
+    // Following the end, wheeling down against the bottom edge keeps follow active
+    // even if last_first grows while count (and reveal) stay unchanged.
+    probe.force_reveal = false;
+    probe.reveal_first = 12;
+    _ = try t.settle(ctx, probe);
+    const center = try Testing.center_of(ctx, "mlist");
+    try t.push(.{ .wheel = .{ .position = center, .delta = .{ .x = 0, .y = 5 } } });
+    _ = try t.settle(ctx, probe);
+    try std.testing.expectEqual(@as(u32, 12), first);
+    probe.last_first = 15;
+    probe.reveal_first = 15;
+    _ = try t.settle(ctx, probe);
+    try std.testing.expectEqual(@as(u32, 15), first);
 }

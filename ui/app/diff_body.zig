@@ -12,7 +12,8 @@ const Color = ymui.command.ColorToken;
 const Context = ymui.Context;
 const elements = ymui.elements;
 const div = elements.div;
-const VISIBLE_MAX = 256;
+const VISIBLE_MAX = 512;
+pub const Side = sel.Side;
 const COMMENT_BYTES_MAX = 4096;
 const ADD_LABEL = "Add to prompt";
 const NOW_LABEL = "Prompt";
@@ -60,6 +61,88 @@ pub const Geometry = struct {
     }
 };
 
+/// Monospace columns that fit in a pane or split side `width` wide, after its gutter.
+pub fn code_columns(g: Geometry, width: f32, digits: u8, pixel: bool) u32 {
+    const lead = g.gutter(digits) + g.separator + g.text_pad;
+    const right_pad = if (pixel) g.text_pad else 0;
+    const avail = width - lead - right_pad;
+    if (avail <= g.advance) return 1;
+    return @max(1, @as(u32, @intFromFloat(@floor(avail / g.advance))));
+}
+
+/// Display columns of tab-expanded UTF-8 text (one column per codepoint).
+pub fn display_columns(text: []const u8) u32 {
+    var count: u32 = 0;
+    for (text) |c| {
+        if ((c & 0xc0) != 0x80) count += 1;
+    }
+    return count;
+}
+
+/// Byte offset after advancing up to `cols` codepoints from UTF-8 boundary `start`.
+fn advance_columns(text: []const u8, start: u32, cols: u32) u32 {
+    var pos: usize = start;
+    var taken: u32 = 0;
+    while (pos < text.len and taken < cols) {
+        pos += 1;
+        while (pos < text.len and (text[pos] & 0xc0) == 0x80) pos += 1;
+        taken += 1;
+    }
+    return @intCast(pos);
+}
+
+/// Next wrap break byte offset from UTF-8 boundary `start` within `cols` monospace columns.
+/// Prefers breaking after a space that follows non-space content; falls back to `cols` columns
+/// for tokens wider than `cols`. Never drops bytes so `[start..end)` partitions `text`.
+pub fn next_wrap_end(text: []const u8, start: u32, cols: u32) u32 {
+    if (start >= text.len) return @intCast(text.len);
+    if (cols == 0) return @intCast(text.len);
+    const hard_end = advance_columns(text, start, cols);
+    if (hard_end >= text.len or text[hard_end] == ' ') return hard_end;
+    var first_non_space: usize = start;
+    while (first_non_space < hard_end and text[first_non_space] == ' ') first_non_space += 1;
+    if (first_non_space >= hard_end) return hard_end;
+    var pos: usize = hard_end;
+    while (pos > first_non_space) {
+        pos -= 1;
+        if (text[pos] == ' ') return @intCast(pos + 1);
+    }
+    return hard_end;
+}
+
+/// Visual rows required to wrap tab-expanded `text` at `cols` columns; at least one.
+pub fn visual_lines(text: []const u8, cols: u32) u32 {
+    if (cols == 0 or text.len == 0) return 1;
+    var count: u32 = 0;
+    var pos: u32 = 0;
+    while (pos < text.len) {
+        const next = next_wrap_end(text, pos, cols);
+        std.debug.assert(next > pos);
+        pos = next;
+        count += 1;
+    }
+    return @max(1, count);
+}
+
+/// Display column in tab-expanded `display` corresponding to `(visual_row, visual_col)`.
+fn wrapped_display_col(display: []const u8, wrap_cols: u32, visual_row: u32, visual_col: u32) u32 {
+    var pos: u32 = 0;
+    var row_idx: u32 = 0;
+    while (row_idx < visual_row and pos < display.len) : (row_idx += 1) {
+        const next = next_wrap_end(display, pos, wrap_cols);
+        std.debug.assert(next > pos);
+        pos = next;
+    }
+    const seg_start = pos;
+    const seg_end = if (seg_start < display.len)
+        next_wrap_end(display, seg_start, wrap_cols)
+    else
+        seg_start;
+    const start_col = display_columns(display[0..seg_start]);
+    const seg_cols = display_columns(display[seg_start..seg_end]);
+    return start_col + @min(visual_col, seg_cols);
+}
+
 /// Logical diameter of the hovered row's round `+` selection marker
 /// (reference: src/gui/app_diff.odin:32, DIFF_PLUS_D).
 const PLUS_DIAMETER: f32 = 14;
@@ -77,13 +160,43 @@ pub const Pick = enum(u8) {
     send,
 };
 
+pub const LineOptions = struct {
+    marks: Marks = .{},
+    shift: f32 = 0,
+    /// 0 = wrap off (one visual row); > 0 = wrap at this many monospace columns.
+    wrap_cols: u32 = 0,
+    /// First visual row of this line to draw (0 unless scrolled partway into a wrapped line).
+    first_visual: u32 = 0,
+    /// Maximum visual rows to draw (0 = all remaining visual rows).
+    max_visual: u32 = 0,
+    /// Minimum visual rows to fill (split view alignment when the other side is taller).
+    pad_to_visual: u32 = 0,
+    /// Column cap when wrap is off inside a fixed-width split side.
+    clip_cols: u32 = 0,
+    /// Fixed width in px for a split side (null = 100% width for stacked).
+    width: ?f32 = null,
+    /// Horizontal offset of this side inside the list box.
+    x: f32 = 0,
+    side: Side = .stacked,
+    /// Distinct left/right tags when drawing a split pair.
+    split_side_id: bool = false,
+};
+
 const Hit = struct {
     row: u32,
     file: u32,
     y: f32,
+    height: f32,
+    x: f32 = 0,
+    width: f32 = std.math.inf(f32),
     text_x: f32,
     /// The width of the code cut at the left by the file's sideways scroll.
     skip_x: f32 = 0,
+    /// Columns per visual row when wrap is on, else 0.
+    wrap_cols: u32 = 0,
+    /// Visual sub-row index at `y` (0 unless top of a wrapped line scrolled off).
+    first_visual: u32 = 0,
+    side: Side = .stacked,
 };
 
 const SkipBand = struct {
@@ -130,6 +243,13 @@ pub const Body = struct {
         fn row_bytes(src: InputSource, row: u32) []const u8 {
             return switch (src) {
                 .diff => |store| store.original(row),
+                .file => |file| sel.line_slice(file.source, file.lines, row),
+            };
+        }
+
+        fn display_bytes(src: InputSource, row: u32) []const u8 {
+            return switch (src) {
+                .diff => |store| store.text(row),
                 .file => |file| sel.line_slice(file.source, file.lines, row),
             };
         }
@@ -201,10 +321,19 @@ pub const Body = struct {
         src: InputSource,
         g: Geometry,
         position: ymui.event.Point,
+        side_filter: ?Side,
     ) ?MatchedHit {
         if (body.count == 0) return null;
         const lx = position.x - target.box.x;
         const ly = position.y - target.box.y;
+        const wanted_side: ?Side = side_filter orelse blk: {
+            for (body.hits[0..body.count]) |hit| {
+                if (std.math.isFinite(hit.width) and lx >= hit.x and lx < hit.x + hit.width) {
+                    break :blk hit.side;
+                }
+            }
+            break :blk null;
+        };
         const pane_clip: ymui.metrics.Rect = .{
             .x = 0,
             .y = 0,
@@ -213,12 +342,19 @@ pub const Body = struct {
         };
         var matcher = ymui.selection.HitMatcher.init(.{ .x = lx, .y = ly });
         for (body.hits[0..body.count], 0..) |hit, i| {
-            const code_w = @max(1, target.box.width - hit.text_x);
+            if (wanted_side) |side| {
+                if (hit.side != side) continue;
+            }
+            const side_right = if (std.math.isFinite(hit.width))
+                @min(target.box.width, hit.x + hit.width)
+            else
+                target.box.width;
+            const code_w = @max(1, side_right - hit.text_x);
             const op: ymui.metrics.Rect = .{
                 .x = hit.text_x - hit.skip_x,
                 .y = hit.y,
                 .width = code_w + hit.skip_x,
-                .height = g.pitch,
+                .height = hit.height,
             };
             const clip: ymui.metrics.Rect = .{
                 .x = hit.text_x,
@@ -237,12 +373,24 @@ pub const Body = struct {
             0
         else if (below_last)
             @intCast(source.len)
-        else blk: {
+        else if (hit.wrap_cols > 0) blk: {
+            const max_sub: u32 = @intFromFloat(@max(0, @floor((hit.height - 0.5) / g.pitch)));
+            const raw_sub: u32 = @intFromFloat(@floor(@max(0, ly - hit.y) / g.pitch));
+            const visual_row = hit.first_visual + @min(raw_sub, max_sub);
+            const visual_col: u32 = @intFromFloat(@round(@max(0, found.local_x) / g.advance));
+            const col = wrapped_display_col(
+                src.display_bytes(hit.row),
+                hit.wrap_cols,
+                visual_row,
+                visual_col,
+            );
+            break :blk sel.byte_at(source, col);
+        } else blk: {
             const col: u32 = @intFromFloat(@round(@max(0, found.local_x) / g.advance));
             break :blk sel.byte_at(source, col);
         };
-        const in_band = ly >= hit.y and ly < hit.y + g.pitch;
-        const on_gutter = in_band and lx < hit.text_x;
+        const in_band = ly >= hit.y and ly < hit.y + hit.height;
+        const on_gutter = in_band and lx >= hit.x and lx < hit.text_x;
         return .{
             .hit = hit,
             .source = source,
@@ -252,7 +400,7 @@ pub const Body = struct {
     }
 
     fn extend_selection(body: *Body, s: *sel.Selection, matched: MatchedHit) void {
-        if (s.file != matched.hit.file) return;
+        if (s.file != matched.hit.file or s.side != matched.hit.side) return;
         if (s.lines or body.drag_mode == .char) {
             s.end = matched.pos;
             return;
@@ -292,11 +440,15 @@ pub const Body = struct {
                 .wheel => |wheel| {
                     const down, const right = ymui.scroll.wheel_axes(wheel);
                     if (right != 0) {
-                        const y = wheel.position.y - target.box.y;
+                        const lx = wheel.position.x - target.box.x;
+                        const ly = wheel.position.y - target.box.y;
                         for (body.hits[0..body.count]) |hit| {
-                            if (y < hit.y or y >= hit.y + g.pitch) continue;
-                            body.sideways_file = hit.file;
-                            body.sideways += right;
+                            if (ly < hit.y or ly >= hit.y + hit.height) continue;
+                            if (lx < hit.x or lx >= hit.x + hit.width) continue;
+                            if (hit.wrap_cols == 0) {
+                                body.sideways_file = hit.file;
+                                body.sideways += right;
+                            }
                             break;
                         }
                     }
@@ -322,53 +474,69 @@ pub const Body = struct {
                 if (body.hits_skip(ly)) continue;
             }
             if (is_press) {
-                const matched = body.match_hit(target, src, g, position) orelse continue;
+                const matched = body.match_hit(target, src, g, position, null) orelse continue;
                 const mouse = event.data.mouse;
                 const clicks = body.click_tracker.resolve(mouse.clicks, ctx.now_ms, position);
                 const lines_pick = matched.on_gutter;
                 if (src == .file and !lines_pick) src.file.active.* = matched.hit.row;
+                var shift_extended = false;
                 if (mouse.mods.shift and body.selection != null and
                     body.selection.?.file == matched.hit.file and
+                    body.selection.?.side == matched.hit.side and
                     body.selection.?.lines == lines_pick)
                 {
                     body.selection.?.end = matched.pos;
+                    body.selection.?.dragging = true;
                     body.drag_mode = .char;
                     body.drag_moved = true;
+                    shift_extended = true;
                 } else if (body.selection) |s| {
                     const same_line = s.anchor.row == matched.hit.row and
-                        s.end.row == matched.hit.row;
+                        s.end.row == matched.hit.row and s.side == matched.hit.side;
                     if (lines_pick and s.lines and same_line) {
                         body.clear_selection();
                     } else {
-                        body.selection = new_selection(matched.hit.file, matched.pos, lines_pick);
+                        body.selection = new_selection(
+                            matched.hit.file,
+                            matched.pos,
+                            lines_pick,
+                            matched.hit.side,
+                        );
                     }
                 } else {
-                    body.selection = new_selection(matched.hit.file, matched.pos, lines_pick);
+                    body.selection = new_selection(
+                        matched.hit.file,
+                        matched.pos,
+                        lines_pick,
+                        matched.hit.side,
+                    );
                 }
                 if (body.selection) |*s| {
                     body.press_pos = position;
-                    if (clicks == 2 and !lines_pick) {
-                        const bounds = sel.word(matched.source, matched.pos.byte);
-                        body.drag_mode = .word;
-                        body.drag_moved = true;
-                        body.unit_anchor_row = matched.hit.row;
-                        body.unit_anchor_lo = bounds[0];
-                        body.unit_anchor_hi = bounds[1];
-                        s.anchor.byte = bounds[0];
-                        s.end.byte = bounds[1];
-                    } else if (clicks >= 3 and !lines_pick) {
-                        // A triple click on code selects the line's text, not a line pick
-                        // (src/gui/app_diff_text.odin:145-149).
-                        body.drag_mode = .para;
-                        body.drag_moved = true;
-                        body.unit_anchor_row = matched.hit.row;
-                        body.unit_anchor_lo = 0;
-                        body.unit_anchor_hi = @intCast(matched.source.len);
-                        s.anchor.byte = 0;
-                        s.end.byte = @intCast(matched.source.len);
-                    } else {
-                        body.drag_mode = .char;
-                        body.drag_moved = lines_pick;
+                    if (!shift_extended) {
+                        if (clicks == 2 and !lines_pick) {
+                            const bounds = sel.word(matched.source, matched.pos.byte);
+                            body.drag_mode = .word;
+                            body.drag_moved = true;
+                            body.unit_anchor_row = matched.hit.row;
+                            body.unit_anchor_lo = bounds[0];
+                            body.unit_anchor_hi = bounds[1];
+                            s.anchor.byte = bounds[0];
+                            s.end.byte = bounds[1];
+                        } else if (clicks >= 3 and !lines_pick) {
+                            // A triple click on code selects the line's text, not a line pick
+                            // (src/gui/app_diff_text.odin:145-149).
+                            body.drag_mode = .para;
+                            body.drag_moved = true;
+                            body.unit_anchor_row = matched.hit.row;
+                            body.unit_anchor_lo = 0;
+                            body.unit_anchor_hi = @intCast(matched.source.len);
+                            s.anchor.byte = 0;
+                            s.end.byte = @intCast(matched.source.len);
+                        } else {
+                            body.drag_mode = .char;
+                            body.drag_moved = lines_pick;
+                        }
                     }
                     ctx.capture_set(id);
                 }
@@ -384,7 +552,7 @@ pub const Body = struct {
                         }
                     }
                     if (body.drag_moved) {
-                        if (body.match_hit(target, src, g, position)) |matched| {
+                        if (body.match_hit(target, src, g, position, s.side)) |matched| {
                             body.extend_selection(s, matched);
                         }
                     }
@@ -408,13 +576,13 @@ pub const Body = struct {
                 );
                 if (edge < 0 and body.first > 0) {
                     body.first -= 1;
-                    if (body.match_hit(target, src, g, ctx.pointer)) |matched| {
+                    if (body.match_hit(target, src, g, ctx.pointer, s.side)) |matched| {
                         body.extend_selection(s, matched);
                     }
                     ctx.refresh(@src());
                 } else if (edge > 0) {
                     body.first += 1;
-                    if (body.match_hit(target, src, g, ctx.pointer)) |matched| {
+                    if (body.match_hit(target, src, g, ctx.pointer, s.side)) |matched| {
                         body.extend_selection(s, matched);
                     }
                     ctx.refresh(@src());
@@ -441,7 +609,7 @@ pub const Body = struct {
 
     /// The action stays by the last selected row and does not change the scroll position.
     /// Sets `pick` for Cmd+Enter and the toolbar; the box under the lines is `draw_comment_box`.
-    pub fn draw_selection(body: *Body, ctx: *Context, list: ymui.Id, g: Geometry) Error!void {
+    pub fn draw_selection(body: *Body, ctx: *Context, list: ymui.Id, _: Geometry) Error!void {
         body.selection_card = null;
         body.pick = .none;
         const selection = body.selection orelse return;
@@ -475,8 +643,9 @@ pub const Body = struct {
         const box = ctx.box_of(list) orelse return;
         const last = @max(selection.anchor.row, selection.end.row);
         for (body.hits[0..body.count]) |hit| {
-            if (hit.row != last or hit.y + g.pitch > box.height) continue;
-            return body.draw_selection_card(ctx, hit.y, box.width, box.height, g.pitch);
+            if (hit.row != last or hit.side != selection.side or hit.y >= box.height) continue;
+            const row_h = @min(hit.height, box.height - hit.y);
+            return body.draw_selection_card(ctx, hit.y, box.width, box.height, row_h);
         }
     }
 
@@ -629,7 +798,8 @@ pub const Body = struct {
                         false;
                     if (!over_card) {
                         for (body.hits[0..body.count]) |hit| {
-                            if (ly < hit.y or ly >= hit.y + g.pitch) continue;
+                            if (ly < hit.y or ly >= hit.y + hit.height) continue;
+                            if (lx < hit.x or lx >= hit.x + hit.width) continue;
                             const gutter = hit.text_x - g.separator - g.text_pad;
                             const px = @round(gutter + (g.separator - sz) / 2);
                             const py = @round(hit.y + (g.pitch - sz) / 2);
@@ -725,14 +895,17 @@ pub const Body = struct {
         file: u32,
         i: u32,
         y: f32,
-        marks: Marks,
-        shift: f32,
-    ) Error!void {
+        opts: LineOptions,
+    ) Error!f32 {
         const row = store.row(i);
         const gutter = g.gutter(store.section(file).digits);
         if (row.kind == .gap and ctx.metrics.unit == .pixel) {
-            if (row.gap > 0) return draw_gap_count(ctx, g, gutter, i, row.gap);
-            return draw_gap(ctx, g.pitch, i);
+            if (row.gap > 0) {
+                try draw_gap_count(ctx, g, gutter, i, row.gap);
+            } else {
+                try draw_gap(ctx, g.pitch, i);
+            }
+            return g.pitch;
         }
         const pixels = ctx.metrics.unit == .pixel;
         const neutral: Color = if (pixels) .faint_text else .faint;
@@ -742,13 +915,40 @@ pub const Body = struct {
             .context, .note => .{ .none, neutral },
             .gap => .{ if (ctx.metrics.unit == .pixel) .code else .raised, .faint },
         };
+        const line = store.text(i);
+        const spans = store.spans(i);
+        const wrap_cols: u32 = if (row.kind == .gap) 0 else opts.wrap_cols;
+        const total_visual: u32 = if (wrap_cols > 0) visual_lines(line, wrap_cols) else 1;
+        const avail_visual: u32 = total_visual -| opts.first_visual;
+        const content_visual: u32 = if (opts.max_visual > 0)
+            @min(avail_visual, opts.max_visual)
+        else
+            avail_visual;
+        const drawn_visual: u32 = @max(1, @max(content_visual, opts.pad_to_visual));
+        const total_height = @as(f32, @floatFromInt(drawn_visual)) * g.pitch;
+
         const source = store.original(i);
-        const selected = if (body.selection) |s| s.range(i, @intCast(source.len)) else null;
+        const selected = if (body.selection) |s|
+            if (s.side == opts.side and s.side.includes(row.kind))
+                s.range(i, @intCast(source.len))
+            else
+                null
+        else
+            null;
         const line_selected = selected != null and body.selection.?.lines;
         const marked = body.revealed_row == i or line_selected;
-        const height: ymui.element.Sizing = .{ .fixed = g.pitch };
-        var tag_buf: [24]u8 = undefined;
-        const tag = std.mem.print(&tag_buf, "diff_line_{d}", .{i}) catch unreachable;
+        const height: ymui.element.Sizing = .{ .fixed = total_height };
+        const width_sizing: ymui.element.Sizing = if (opts.width) |w|
+            .{ .fixed = w }
+        else
+            .{ .percent = 1 };
+        var tag_buf: [28]u8 = undefined;
+        const tag = if (!opts.split_side_id)
+            std.mem.print(&tag_buf, "diff_line_{d}", .{i}) catch unreachable
+        else if (opts.side == .old)
+            std.mem.print(&tag_buf, "diff_line_l_{d}", .{i}) catch unreachable
+        else
+            std.mem.print(&tag_buf, "diff_line_r_{d}", .{i}) catch unreachable;
         const theme = &ctx.options.theme;
         const row_fill: Color = if (marked) .selection else fill;
         const row_tint: ?Rgba = if (line_selected and pixels) theme.diff_selection_bg else null;
@@ -759,7 +959,7 @@ pub const Body = struct {
         // (docs/lessons/decision/gui-diff-colors-light-red-green-tint-solid-sign-bar-syntax-c.md).
         var tree = elements.open(ctx);
         defer tree.close();
-        var line_box = div().id(tag).tag(tag).flex_row().w(.{ .percent = 1 }).h(height)
+        var line_box = div().id(tag).tag(tag).flex_row().w(width_sizing).h(height)
             .bg(row_fill);
         if (row_tint) |tint| line_box = line_box.fill_override(tint);
         var line_row = try tree.begin(ctx, line_box);
@@ -772,11 +972,11 @@ pub const Body = struct {
         const pixel_bar = @min(g.bar, 2 * ctx.metrics.line / 20);
         const solid = if (ctx.metrics.unit == .pixel) pixel_bar else g.bar;
         const theme_ink = if (marked) null else diff_ink(theme, row.kind);
-        try line_row.lower(ctx, stripe(solid, g.pitch, bar, theme_ink));
-        try line_row.lower(ctx, stripe(g.bar - solid, g.pitch, .none, null));
+        try line_row.lower(ctx, stripe(solid, total_height, bar, theme_ink));
+        try line_row.lower(ctx, stripe(g.bar - solid, total_height, .none, null));
         const number = try line_row.begin(ctx, div().at(@src()).flex_row()
             .w(.{ .fixed = gutter - g.bar - g.number_pad }).justify_end().h(height));
-        if (row.number > 0) {
+        if (row.number > 0 and opts.first_visual == 0) {
             var buf: [10]u8 = undefined;
             const n = std.mem.print(&buf, "{d}", .{row.number}) catch unreachable;
             const context_number = row.kind == .context and ctx.metrics.unit == .pixel;
@@ -791,37 +991,78 @@ pub const Body = struct {
             });
         }
         number.end(ctx);
-        try line_row.lower(ctx, stripe(g.number_pad, g.pitch, .none, null));
+        try line_row.lower(ctx, stripe(g.number_pad, total_height, .none, null));
         // The border covers the row fill. Adjacent strips meet at the snapped row edge.
-        try line_row.lower(ctx, stripe(g.separator, g.pitch, .border, null));
-        try line_row.lower(ctx, stripe(g.text_pad, g.pitch, .none, null));
-        const line = store.text(i);
-        const spans = store.spans(i);
-        // The sideways scroll cuts the code at the left; the gutter stays.
-        const skip = ymui.text_wrap.cut_start(ctx.measure.?, .mono, line, shift);
-        if (selected) |range| {
-            const lo = @max(skip, sel.display_byte(source, range[0]));
-            const hi = @max(lo, sel.display_byte(source, range[1]));
-            try code(ctx, line[skip..lo], skip, spans, .none);
-            try code(ctx, line[lo..hi], lo, spans, if (marked) .none else .text_selection);
-            try code(ctx, line[hi..], hi, spans, .none);
-        } else if (row.kind == .gap and row.gap > 0) {
+        try line_row.lower(ctx, stripe(g.separator, total_height, .border, null));
+        try line_row.lower(ctx, stripe(g.text_pad, total_height, .none, null));
+
+        const sel_disp: ?[2]u32 = if (selected) |range| .{
+            sel.display_byte(source, range[0]),
+            sel.display_byte(source, range[1]),
+        } else null;
+        var skip: u32 = 0;
+        if (row.kind == .gap and row.gap > 0) {
             var buffer: [32]u8 = undefined;
             const label = std.mem.print(&buffer, "{d} unmodified lines", .{row.gap}) catch
                 unreachable;
             _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .faint });
-        } else try marked_code(ctx, line, skip, spans, marks);
+        } else if (wrap_cols == 0) {
+            // The sideways scroll cuts the code at the left; the gutter stays.
+            skip = ymui.text_wrap.cut_start(ctx.measure.?, .mono, line, opts.shift);
+            const seg_end: u32 = if (opts.clip_cols > 0)
+                advance_columns(line, skip, opts.clip_cols)
+            else
+                @intCast(line.len);
+            try draw_code_segment(ctx, line, skip, seg_end, 0, spans, sel_disp, marked, opts.marks);
+        } else if (content_visual > 0) {
+            var code_col = try line_row.begin(ctx, div().at(@src()).flex_col().w(.grow).h(height));
+            var seg_start: u32 = 0;
+            for (0..opts.first_visual) |_| {
+                if (seg_start >= line.len) break;
+                seg_start = next_wrap_end(line, seg_start, wrap_cols);
+            }
+            for (0..content_visual) |sub_idx| {
+                const sub: u32 = @intCast(sub_idx);
+                const seg_end = if (seg_start < line.len)
+                    next_wrap_end(line, seg_start, wrap_cols)
+                else
+                    seg_start;
+                const vrow = try code_col.begin(ctx, div().key(opts.first_visual + sub)
+                    .flex_row().w(.{ .percent = 1 }).h(.{ .fixed = g.pitch }));
+                try draw_code_segment(
+                    ctx,
+                    line,
+                    seg_start,
+                    seg_end,
+                    0,
+                    spans,
+                    sel_disp,
+                    marked,
+                    opts.marks,
+                );
+                vrow.end(ctx);
+                seg_start = seg_end;
+            }
+            code_col.end(ctx);
+        }
         line_row.end(ctx);
         if (body.count < VISIBLE_MAX and row.kind != .gap and row.kind != .note) {
             body.hits[body.count] = .{
                 .row = i,
                 .file = file,
                 .y = y,
-                .text_x = gutter + g.separator + g.text_pad,
+                .height = total_height,
+                .x = opts.x,
+                .width = opts.width orelse std.math.inf(f32),
+                .text_x = opts.x + gutter + g.separator + g.text_pad,
                 .skip_x = if (skip == 0) 0 else ctx.text_advance(.mono, line[0..skip]),
+                .wrap_cols = wrap_cols,
+                .first_visual = opts.first_visual,
+                .side = opts.side,
             };
             body.count += 1;
         }
+        return total_height;
     }
 
     /// Draws one plain source file row with the same gutter, separator, selection tint and find
@@ -921,6 +1162,7 @@ pub const Body = struct {
                 .row = row,
                 .file = 0,
                 .y = y,
+                .height = g.pitch,
                 .text_x = gutter + g.separator + g.text_pad,
                 .skip_x = if (skip == 0) 0 else ctx.text_advance(.mono, expanded.text[0..skip]),
             };
@@ -1042,19 +1284,38 @@ fn code(
     row.end(ctx);
 }
 
+fn draw_code_segment(
+    ctx: *Context,
+    line: []const u8,
+    seg_start: u32,
+    seg_end: u32,
+    base_offset: u32,
+    spans: []const patch.Span,
+    sel_disp: ?[2]u32,
+    marked: bool,
+    marks: Marks,
+) Error!void {
+    if (seg_end <= seg_start) return;
+    if (sel_disp) |range| {
+        const lo = std.math.clamp(range[0], seg_start, seg_end);
+        const hi = std.math.clamp(range[1], lo, seg_end);
+        try code(ctx, line[seg_start..lo], base_offset + seg_start, spans, .none);
+        try code(
+            ctx,
+            line[lo..hi],
+            base_offset + lo,
+            spans,
+            if (marked) .none else .text_selection,
+        );
+        try code(ctx, line[hi..seg_end], base_offset + hi, spans, .none);
+        return;
+    }
+    try marked_code_slice(ctx, line, seg_start, seg_end, base_offset, spans, marks);
+}
+
 /// The row's code with the find hits tinted; in pixel mode uses the find highlight hue with
 /// alpha 110 + 1px border (alpha 220) for the current hit and alpha 45 for other hits.
 /// reference: src/gui/app_diff_find.odin:89-113 (find_row)
-fn marked_code(
-    ctx: *Context,
-    line: []const u8,
-    from: u32,
-    spans: []const patch.Span,
-    marks: Marks,
-) Error!void {
-    return marked_code_at(ctx, line, from, 0, spans, marks);
-}
-
 fn marked_code_at(
     ctx: *Context,
     line: []const u8,
@@ -1063,11 +1324,23 @@ fn marked_code_at(
     spans: []const patch.Span,
     marks: Marks,
 ) Error!void {
+    return marked_code_slice(ctx, line, from, @intCast(line.len), base_offset, spans, marks);
+}
+
+fn marked_code_slice(
+    ctx: *Context,
+    line: []const u8,
+    from: u32,
+    to: u32,
+    base_offset: u32,
+    spans: []const patch.Span,
+    marks: Marks,
+) Error!void {
     var at: u32 = from;
     const pixels = ctx.metrics.unit == .pixel;
     for (marks.hits, 0..) |hit, n| {
-        const start = @max(from, @min(hit.start, line.len));
-        const end = @min(hit.end, line.len);
+        const start = @max(from, @min(hit.start, to));
+        const end = @min(hit.end, to);
         if (start < at or end <= start) continue;
         try code(ctx, line[at..start], base_offset + at, spans, .none);
         const current = if (marks.current) |c| c == n else false;
@@ -1102,16 +1375,22 @@ fn marked_code_at(
         }
         at = end;
     }
-    try code(ctx, line[at..], base_offset + at, spans, .none);
+    try code(ctx, line[at..to], base_offset + at, spans, .none);
 }
 
-fn new_selection(file: u32, point: sel.Position, lines_pick: bool) sel.Selection {
+fn new_selection(
+    file: u32,
+    point: sel.Position,
+    lines_pick: bool,
+    side: Side,
+) sel.Selection {
     return .{
         .file = file,
         .anchor = point,
         .end = point,
         .lines = lines_pick,
         .dragging = true,
+        .side = side,
     };
 }
 
@@ -1147,7 +1426,7 @@ test "diff body: Targino selection uses Visual bg #2d1524; other themes keep the
         store: *const patch.Store,
         pub fn run(self: *@This(), c: *Context) Error!void {
             const g = Geometry.of(c, @import("spacing.zig").CODE_FONT_DEFAULT);
-            try self.body.draw_line(self.store, c, g, 0, 0, 0, .{}, 0);
+            _ = try self.body.draw_line(self.store, c, g, 0, 0, 0, .{});
         }
     };
 
@@ -1253,8 +1532,8 @@ test "selection: diff press below last line, small move click, and double-click 
             const tree = try open.begin_and_close(c, div().with_id(list_id).flex_col().size_full());
             self.body.input(c, list_id, self.store, g);
             self.body.count = 0;
-            try self.body.draw_line(self.store, c, g, 0, 0, 0, .{}, 0);
-            try self.body.draw_line(self.store, c, g, 0, 1, g.pitch, .{}, 0);
+            _ = try self.body.draw_line(self.store, c, g, 0, 0, 0, .{});
+            _ = try self.body.draw_line(self.store, c, g, 0, 1, g.pitch, .{});
             tree.end(c);
         }
     };
