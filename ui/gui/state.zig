@@ -215,6 +215,19 @@ fn read_value(comptime T: type, arena: Allocator, v: Value) ReadError!T {
                 }
                 return out[0..len];
             }
+            if (p.child == ViewState) {
+                // A session's view is a cache: one that an older build wrote (a dock item that
+                // is gone) is left out, so the projects and the other choices stay.
+                var len: usize = 0;
+                for (v.array.items) |src| {
+                    out[len] = read_value(ViewState, arena, src) catch |err| switch (err) {
+                        error.InvalidState, error.UnknownEnum => continue,
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    len += 1;
+                }
+                return out[0..len];
+            }
             for (out, v.array.items) |*dst, src| dst.* = try read_value(p.child, arena, src);
             return out;
         },
@@ -311,6 +324,23 @@ test "GUI state unknown enum is rejected at the JSON edge" {
         \\{"version":1,"project_modes":{"/p":"future"}}
         ,
     }) |bytes| try std.testing.expectError(error.UnknownEnum, decode(arena.allocator(), bytes));
+}
+
+// no reference test: user report 2026-12-05 (the saved projects were lost after a restart).
+test "GUI state: a stale view state is left out and the rest of the state stays" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const fixture =
+        \\{"version":1,"projects":["/a","/b"],
+        \\ "view_states":[{"id":"old","right_item":"terminal"},{"id":"new","right_item":"files"}]}
+    ;
+    const state = try decode(arena.allocator(), fixture);
+    try std.testing.expectEqual(2, state.projects.len);
+    try std.testing.expectEqualStrings("/a", state.projects[0].bytes);
+    try std.testing.expectEqualStrings("/b", state.projects[1].bytes);
+    try std.testing.expectEqual(1, state.view_states.len);
+    try std.testing.expectEqualStrings("new", state.view_states[0].id.bytes);
+    try std.testing.expectEqual(.files, state.view_states[0].right_item.?);
 }
 
 test "GUI state tab order keeps the pin flag and escaped ids" {
