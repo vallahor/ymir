@@ -240,10 +240,11 @@ pub const Menu = struct {
         const row_gap = ctx.metrics.gap(.menu_row_gap);
         const has_parent = parent != null;
         const total_items: u32 = @as(u32, workers.count) + 1 + @as(u32, if (has_parent) 1 else 0);
-        const est_rows: u32 = @min(
-            ROWS_VISIBLE_MAX,
-            total_items + @as(u32, if (workers.count == 0) 1 else 0),
-        );
+        const empty_rows: u32 = if (workers.count == 0)
+            (if (workers.loading) 1 else 2)
+        else
+            0;
+        const est_rows: u32 = @min(ROWS_VISIBLE_MAX, total_items + empty_rows);
         const est_gaps: f32 = @floatFromInt(est_rows -| 1);
         const est_h = @as(f32, @floatFromInt(est_rows)) * sizes.chip +
             est_gaps * row_gap + 2 * padding;
@@ -306,10 +307,27 @@ pub const Menu = struct {
             if (hit.fired()) return menu.pick_worker(ctx, row, workers.count, parent);
         }
         if (workers.count == 0) {
-            _ = try ymui.label(ctx, @src(), "No workers", .{
-                .color = .muted,
-                .tag = "crumb_empty",
-            });
+            if (workers.loading) {
+                const loading = try elements.open(ctx).begin_and_close(
+                    ctx,
+                    div().at(@src()).tag("crumb_loading").w(.grow).p(.sm).gap(.sm).items_center(),
+                );
+                defer loading.end(ctx);
+                try ymui.components.Spinner.draw(ctx, @src(), .{
+                    .tag = "crumb_loading_spinner",
+                    .size = .compact,
+                });
+                _ = try ymui.label(ctx, @src(), "Loading workers…", .{
+                    .role = .small,
+                    .color = .muted,
+                });
+            } else {
+                _ = try ymui.components.EmptyState.new("No workers")
+                    .variant(.compact)
+                    .tag("crumb_empty")
+                    .description("Start a worker from chat to see it here.")
+                    .show(ctx, @src());
+            }
         }
         if (parent) |p| {
             try ymui.components.Rule.put_h(ctx, @src(), ymui.components.Rule.hairline(ctx));

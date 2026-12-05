@@ -4579,11 +4579,43 @@ pub const App = struct {
                     var pane = center;
                     pane.width = rect.width;
                     try app.draw_worker(ctx, tab, pane);
-                } else {
-                    _ = try ymui.label(ctx, @src(), "No worker open", .{
-                        .role = .small,
-                        .color = .muted,
+                } else if (app.workers.loading) {
+                    const loading = try elements.open(ctx).begin_and_close(
+                        ctx,
+                        div().at(@src()).tag("worker_panel_loading").size_full()
+                            .items_center().justify_center().p(.lg).gap(.sm),
+                    );
+                    defer loading.end(ctx);
+                    try kit.Spinner.draw(ctx, @src(), .{
+                        .tag = "worker_panel_loading_spinner",
+                        .size = .default,
                     });
+                    _ = try ymui.label(ctx, @src(), "Loading workers…", .{ .color = .muted });
+                } else {
+                    const empty_wrap = try elements.open(ctx).begin_and_close(
+                        ctx,
+                        div().at(@src()).flex_col().size_full()
+                            .items_center().justify_center().p(.lg),
+                    );
+                    defer empty_wrap.end(ctx);
+                    var state = kit.EmptyState.new("No worker open")
+                        .tag("worker_panel_empty")
+                        .icon(.bot)
+                        .description(if (app.workers.count > 0)
+                        "Select a worker from the sidebar or open the latest one."
+                    else
+                        "Start a worker from chat to follow its transcript here.");
+                    if (app.workers.count > 0) {
+                        state = state.action("Open worker").action_tag("worker_panel_open");
+                    }
+                    if (try state.show(ctx, @src())) {
+                        app.open_worker(0);
+                        if (app.active_worker_tab()) |tab| {
+                            app.toggle_worker_tab_pin(tab);
+                            app.activate_worker_tab(null);
+                        }
+                        ctx.refresh(@src());
+                    }
                 }
             },
             .settings => {

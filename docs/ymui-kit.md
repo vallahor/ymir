@@ -71,7 +71,7 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `ButtonBar` | kit/button_bar.zig | ComponentsPage.zig:206 | 2 |
 | `Collapsible` | kit/collapsible.zig | gallery_kit.zig:1860 | 0 |
 | `Tabs` | kit/tabs.zig | ComponentsPage.zig:431 | 0 |
-| `EmptyState` | kit/empty_state.zig | gallery_kit.zig:1592 | 1 |
+| `EmptyState` | kit/empty_state.zig | gallery_kit.zig:1575 | 12 |
 | `SettingsRow` | kit/settings_row.zig | gallery_kit.zig:290 | 182 |
 | `SettingsPage` | kit/settings_page.zig | none | 0 |
 | `PageColumn` | kit/page_column.zig | gallery_kit.zig:285 | 20 |
@@ -611,8 +611,10 @@ Tabs.panel(page.tab_selected, 0).id("tp0")
 What a view with no content shows: an icon, a title, a description and one action. Begin/end
 only.
 
-- Chain: `EmptyState.new(title)`, `.icon`, `.description`, `.action`, `.action_tag`,
-  `.action_variant`, then `show(ctx, @src())` (true when the action fired).
+- Chain: `EmptyState.new(title)`, `.variant(.default | .compact)`, `.icon`, `.description`,
+  `.action`, `.action_tag`, `.action_variant`, then `show(ctx, @src())` (true when the action
+  fired). `.compact` left-aligns with tight padding and omits the default icon for menus and
+  inline lists.
 
 ```zig
 // ui/ymui/gallery_kit.zig:1592-1596
