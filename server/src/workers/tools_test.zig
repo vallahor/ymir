@@ -663,6 +663,96 @@ test "workers tools: start refuses invalid scout recipes before admission" {
     }
 }
 
+test "start scout: a task that names checkout files gets their recipe; scout_skip on it is refused" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const io = testing.io;
+    const arena = rig.arena.allocator();
+    try rig.tmp.dir.createDirPath(io, "src");
+    try rig.tmp.dir.writeFile(io, .{ .sub_path = "src/a.zig", .data = "pub fn a() void {}\n" });
+    try rig.tmp.dir.writeFile(io, .{ .sub_path = "src/b.zig", .data = "pub fn b() void {}\n" });
+    var scout_store: @import("../scout/store.zig") = .init(testing.allocator, "aa".*);
+    defer scout_store.deinit();
+    scout_store.root = try arena.print(".zig-cache/tmp/{s}", .{&rig.tmp.sub_path});
+    var scout: @import("../scout/tool.zig").Scout = .{
+        .io = io,
+        .tree = undefined,
+        .finder = undefined,
+        .store = &scout_store,
+        .session = "s1",
+    };
+    rig.coordinator.scout = .{ .scout = &scout, .gate = .none };
+
+    // A free-text skip on a task that names checkout files: refused with the scout to send.
+    const refused = try rig.go(
+        "local ok, why = pcall(start, {task='Fix `a` in src/a.zig:1-3 and (src/b.zig).', " ++
+            "name='fixer', scout_skip='known target'}); assert(not ok); return why",
+    );
+    try testing.expectEqualStrings(
+        "worker: scout_skip refused: the task names checkout source. Send " ++
+            "scout={{paths={\"src/a.zig\",\"src/b.zig\"}}} or scout={{clone=\"<scout id>\"}}; " ++
+            "a start with neither field runs this recipe itself",
+        refused.text,
+    );
+    const one = try rig.go(
+        "local ok, why = pcall(start, {task='Fix ./src/a.zig.', name='fixer', " ++
+            "scout_skip='known target'}); assert(not ok); return why",
+    );
+    try testing.expect(std.mem.find(u8, one.text, "Send scout={{path=\"src/a.zig\"}} or") != null);
+    try testing.expectEqual(0, rig.scheduler.actor.entries.items.len);
+
+    // A skip on a task that names no checkout file passes: a missing file, prose with a
+    // slash or a dot, an absolute path and a path above the checkout are not names.
+    const skipped = try rig.go(
+        "return start{task='Answer and/or sum up src/missing.zig, e.g. /src/a.zig or " ++
+            "../src/a.zig.', name='writer', scout_skip='no checkout source'}.text",
+    );
+    try testing.expect(!skipped.failed);
+    try testing.expect(std.mem.find(u8, skipped.text, "Scout skipped:") != null);
+    try testing.expectEqualStrings("", rig.scheduler.actor.get(0).scout_seed);
+
+    // No scout and no skip: the start derives the recipe from the names.
+    const derived = try rig.go("return start{task='Fix src/a.zig.', name='fixer'}.text");
+    try testing.expect(!derived.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        derived.text,
+        " Scout derived from the files the task names.",
+    ) != null);
+    try testing.expectEqualStrings(
+        "[{\"recipe\":{\"paths\":[\"src/a.zig\"]," ++
+            "\"queries\":[{\"id\":\"named\",\"op\":\"symbols\"}]}}]",
+        rig.scheduler.actor.get(1).scout_seed,
+    );
+
+    // No scout, no skip and no name: the start is refused as before.
+    const bare = try rig.go(
+        "local ok, why = pcall(start, {task='Answer the user.', name='writer'}); " ++
+            "assert(not ok); return why",
+    );
+    try testing.expectEqualStrings(
+        "worker: start requires receiver-local scout recipes or a nonempty scout_skip reason",
+        bare.text,
+    );
+
+    // A file the sender's policy does not let it read is not a name: the skip passes and
+    // no result shows the file.
+    rig.coordinator.scout.?.gate = .{ .check_fn = struct {
+        const agent = @import("../runner/agent.zig");
+
+        fn check(_: ?*anyopaque, _: agent.ToolCall) agent.GateResult {
+            return .{ .deny = "read refused" };
+        }
+    }.check };
+    const denied = try rig.go(
+        "return start{task='Fix src/a.zig.', name='fixer', scout_skip='known target'}.text",
+    );
+    try testing.expect(!denied.failed);
+    try testing.expect(std.mem.find(u8, denied.text, "src/a.zig") == null);
+    try testing.expectEqual(3, rig.scheduler.actor.entries.items.len);
+}
+
 // reference: src/agent_core/worker_scout_test.odin:20
 test "reference worker scout: start selection is bounded and refuses each varied payload" {
     var rig: Rig = undefined;
@@ -674,10 +764,10 @@ test "reference worker scout: start selection is bounded and refuses each varied
         \\[{"path":"src/harness","pattern":"missing_hint|same_name_in_repo","depth":1,
         \\"offset":0,"limit":10,"mode":"definitions","watch":true}]
     , .{});
-    const wire = try start_scout.prepare(arena, null, selection, null);
+    const wire = try start_scout.prepare(arena, null, selection, null, "");
     try testing.expect(!wire.failed);
     try testing.expect(std.mem.find(u8, wire.text, "\"watch\":true") != null);
-    const again = try start_scout.prepare(arena, null, selection, null);
+    const again = try start_scout.prepare(arena, null, selection, null, "");
     try testing.expectEqualStrings(wire.text, again.text);
     const misplaced = try rig.go(
         "local ok, why = pcall(start, {task='t', name='n', scout={{path='src/harness', " ++

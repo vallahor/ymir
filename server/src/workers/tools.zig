@@ -1361,7 +1361,13 @@ fn start_with_options(
         if (given != .array or given.array.items.len == 0 or given.array.items.len > 4)
             return .{ .text = "worker: scout must contain 1..4 selected slices", .failed = true };
     };
-    const scout = try start_scout.prepare(arena, coordinator.scout, args.scout, args.scout_skip);
+    const scout = try start_scout.prepare(
+        arena,
+        coordinator.scout,
+        args.scout,
+        args.scout_skip,
+        args.task,
+    );
     if (scout.failed) return coordinator.refuse(arena, "worker: {s}", .{scout.text});
     var name = args.name;
     if (args.step != 0) {
@@ -1455,6 +1461,9 @@ fn started_result(
         try arena.print("in {s}, with no worktree of its own", .{cwd});
     const note = if (args.scout_skip) |reason|
         try arena.print(" Scout skipped: {s}.", .{try link.quote_alloc(arena, reason)})
+    else if (args.scout == null)
+        // A start with neither field passes only with a recipe from its task's names.
+        " Scout derived from the files the task names."
     else
         "";
     return .{

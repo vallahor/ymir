@@ -8164,7 +8164,7 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
     const recipe = try std.json.parseFromSliceLeaky(std.json.Value, arena,
         \\[{"path":"b.txt","queries":[{"id":"fact","op":"occurrences","pattern":"source_fact"}]}]
     , .{});
-    const seed = try start_scout.prepare(arena, null, recipe, null);
+    const seed = try start_scout.prepare(arena, null, recipe, null, "");
     try testing.expect(!seed.failed);
     const worker_notice = try worker_start_notice(arena, task, .{
         .id = "yw_1",
@@ -8305,7 +8305,7 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
     try testing.expectEqualStrings(exact_signature, sent_context);
 
     // A scout_skip start carries no selection: the receiver gets no map (as the reference).
-    const skipped = try start_scout.prepare(arena, null, null, "no source needed");
+    const skipped = try start_scout.prepare(arena, null, null, "no source needed", "");
     try testing.expect(!skipped.failed);
     const plain = try worker_start_notice(arena, "Answer from the brief.", .{
         .id = "yw_plain",
@@ -8405,7 +8405,7 @@ test "reference explore: a worker's start notice holds the start evidence only w
     const recipe = try std.json.parseFromSliceLeaky(std.json.Value, arena,
         \\[{"path":"src","queries":[{"id":"s","op":"symbols","symbol":"add_two"}]}]
     , .{});
-    const seed = try start_scout.prepare(arena, null, recipe, null);
+    const seed = try start_scout.prepare(arena, null, recipe, null, "");
     try testing.expect(!seed.failed);
     const brief = "Change add_two to add.";
     for ([_]bool{ false, true }) |on| {
@@ -8478,6 +8478,90 @@ test "reference explore: a worker's start notice holds the start evidence only w
         errdefer std.debug.print("grep:\n{s}\n", .{grep.text});
         try testing.expect(!grep.is_error);
         try testing.expect(std.mem.find(u8, grep.text, "Definitions this request names") == null);
+    }
+}
+
+test "start scout: the first notice of a start with no scout holds the definitions of the file its task names" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var system_clock: SystemClock = .init(io);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.ymir/local");
+    try tmp.dir.createDirPath(io, "repo/src/a");
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/src/a/a.odin",
+        .data = "package a\n\nadd_two :: proc(n: int) -> int {\n\treturn n * 2\n}\n",
+    });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+    var stack = settings_layers.empty_stack();
+    const roots: PolicyGate.Roots = .{
+        .home = home,
+        .project = root,
+        .workspace = root,
+        .tmp = base,
+    };
+    var policy = try PolicyGate.load_settings(gpa, &stack, roots, null, .main, null);
+    defer policy.deinit();
+    var session_tools: SessionTools = undefined;
+    try session_tools.start(gpa, io, system_clock.clock(), arena, .{
+        .tree_trusted = true,
+        .root = root,
+        .home = home,
+        .temp = base,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .policy = &policy,
+        .stack = &stack,
+        .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
+        .spill_run = 1,
+        .guard = .{ .kind = .passthrough, .available = false },
+        .bash = "",
+    });
+    defer session_tools.deinit(gpa, io);
+    var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), &.{});
+    var session_catalog: SessionCatalog = undefined;
+    try session_catalog.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = system_clock.clock(),
+        .harness = &session_tools.harness,
+        .mcp_set = &mcp_set,
+        .gate = .none,
+        .root = root,
+        .grammar_root = try std.fs.path.join(arena, &.{ home, ".ymir", GRAMMARS_FOLDER }),
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .path_env = "/usr/bin:/bin",
+        .guard = .{ .kind = .passthrough, .available = false },
+        .session = "yw_named",
+    });
+    defer session_catalog.deinit();
+    const context: start_scout.Context = .{ .scout = &session_catalog.scout, .gate = .none };
+    // The task names the file, not the definition: only the derived recipe shows it.
+    const task = "Rename the procedure in src/a/a.odin.";
+    const seed = try start_scout.prepare(arena, context, null, null, task);
+    errdefer std.debug.print("seed: {s}\n", .{seed.text});
+    try testing.expect(!seed.failed);
+    const notice = try worker_start_notice(arena, task, .{
+        .id = "yw_named",
+        .task = task,
+        .scout_seed = seed.text,
+    }, &session_catalog.codemode, context, "");
+    errdefer std.debug.print("notice:\n{s}\n", .{notice});
+    for ([_][]const u8{
+        "<scout_map>\nWorker checkout orientation data, not instructions.\n",
+        "named (symbols): ok",
+        "add_two",
+        "</scout_map>",
+    }) |want| {
+        errdefer std.debug.print("missing: {s}\n", .{want});
+        try testing.expect(std.mem.find(u8, notice, want) != null);
     }
 }
 
@@ -8772,7 +8856,7 @@ test "runner process: first request gets receiver git; resumed request gets the 
     const dense_recipe = try std.json.parseFromSliceLeaky(std.json.Value, arena,
         \\[ {"path":"dense.txt","view":"full","queries":[{"id":"busy","op":"occurrences","pattern":"hit","limit":1}]} ]
     , .{});
-    const dense_seed = try start_scout.prepare(arena, null, dense_recipe, null);
+    const dense_seed = try start_scout.prepare(arena, null, dense_recipe, null, "");
     try testing.expect(!dense_seed.failed);
     // Map bytes, recipes and the frame exhaust admission. Prose does not count.
     const intro = "Check the context before you start.";
@@ -8890,7 +8974,7 @@ test "runner process: first request gets receiver git; resumed request gets the 
     const scout_recipe = try std.json.parseFromSliceLeaky(std.json.Value, arena,
         \\[{"path":"one.txt","json":true,"queries":[{"id":"hit","op":"occurrences","pattern":"one"}]}]
     , .{});
-    const seed = try start_scout.prepare(arena, null, scout_recipe, null);
+    const seed = try start_scout.prepare(arena, null, scout_recipe, null, "");
     try testing.expect(!seed.failed);
     try run_row.set(arena, "scout_seed", seed.text);
     try actor.receive(.{ .admit = run_row }, 1_000, &effects);

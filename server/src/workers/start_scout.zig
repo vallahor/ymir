@@ -11,6 +11,8 @@ const BYTES_MAX = 8192;
 const FRAME_BYTES = 256;
 const ITEMS_MAX = 4;
 const RECIPE_BYTES_MIN = 2048;
+/// Words of a task that the disk is asked about at most.
+const NAME_CHECKS_MAX = 64;
 const StartError = Allocator.Error || std.Io.Writer.Error;
 const Packet = union(enum) { clone: Store.Record, recipe: Value };
 
@@ -24,18 +26,33 @@ pub fn prepare(
     context: ?Context,
     scout: ?Value,
     skip: ?[]const u8,
+    task: []const u8,
 ) Allocator.Error!Result {
+    const named: []const []const u8 = if (scout == null)
+        try named_paths(arena, context, task)
+    else
+        &.{};
     if (skip) |reason| {
         if (std.mem.trim(u8, reason, " \t\r\n").len == 0) {
             return refusal("scout_skip must be a nonempty reason");
         }
         if (reason.len > BYTES_MAX) return refusal("scout_skip reason is too large");
         if (scout != null) return refusal("choose scout or scout_skip, not both");
+        // The task names source the receiver can read: a reason does not replace it.
+        if (named.len != 0) return refusal(try arena.print(
+            "scout_skip refused: the task names checkout source. Send scout={{{{{s}}}}} or " ++
+                "scout={{{{clone=\"<scout id>\"}}}}; a start with neither field runs this " ++
+                "recipe itself",
+            .{try scope_field(arena, named)},
+        ));
         return .{ .text = "" };
     }
-    const value = scout orelse return refusal(
-        "start requires receiver-local scout recipes or a nonempty scout_skip reason",
-    );
+    const value = scout orelse if (named.len != 0)
+        try named_recipe(arena, named)
+    else
+        return refusal(
+            "start requires receiver-local scout recipes or a nonempty scout_skip reason",
+        );
     if (value != .array or value.array.items.len == 0 or value.array.items.len > ITEMS_MAX) {
         return refusal("scout must contain 1..4 scoped objects");
     }
@@ -67,6 +84,76 @@ pub fn prepare(
         ));
     }
     return .{ .text = data };
+}
+
+/// The files and folders of the sender's checkout that a task names, in task order, at
+/// most ITEMS_MAX. A name holds a `/` or a file extension, passes the sender's read policy
+/// without an approval request before the disk is asked, and exists. No context or no
+/// checkout root: none.
+fn named_paths(
+    arena: Allocator,
+    context: ?Context,
+    task: []const u8,
+) Allocator.Error![]const []const u8 {
+    const current = context orelse return &.{};
+    const root = if (current.scout.store) |store| store.root else current.scout.tree.checkout;
+    if (root.len == 0) return &.{};
+    var found: std.ArrayList([]const u8) = .empty;
+    var checks: u32 = 0;
+    var words = std.mem.tokenizeAny(u8, task, " \t\r\n`\"'()[]{}<>,;=");
+    next: while (words.next()) |word| {
+        if (found.items.len == ITEMS_MAX or checks == NAME_CHECKS_MAX) break;
+        // `path:12-40` names the path; a sentence's last dot is not part of it.
+        const head = if (std.mem.cutScalar(u8, word, ':')) |pair| pair[0] else word;
+        const raw = std.mem.trimEnd(u8, head, ".");
+        if (!local_scope(raw) or raw[0] == '~') continue;
+        if (std.mem.findScalar(u8, raw, '/') == null and
+            std.fs.path.extension(raw).len < 2) continue;
+        for (raw) |c| if (c < ' ' or c == 127) continue :next;
+        const path = try clean(arena, raw);
+        for (found.items) |seen| if (std.mem.eql(u8, seen, path)) continue :next;
+        checks += 1;
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .path = path }, .{});
+        if (!current.gate.allows_early(.{
+            .id = "worker-scout",
+            .name = "read",
+            .args = args,
+        })) continue;
+        const full = try std.fs.path.join(arena, &.{ root, path });
+        std.Io.Dir.cwd().access(current.scout.io, full, .{}) catch continue;
+        try found.append(arena, path);
+    }
+    return found.items;
+}
+
+/// The Lua scope field of a scout item for these paths: `path="a"` or `paths={"a","b"}`.
+fn scope_field(arena: Allocator, named: []const []const u8) Allocator.Error![]const u8 {
+    if (named.len == 1) return arena.print("path={f}", .{std.json.fmt(named[0], .{})});
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, "paths={");
+    for (named, 0..) |path, index| {
+        if (index != 0) try out.append(arena, ',');
+        try out.print(arena, "{f}", .{std.json.fmt(path, .{})});
+    }
+    try out.append(arena, '}');
+    return out.items;
+}
+
+/// The scout of a start that gave none: the definitions of the paths its task names.
+fn named_recipe(arena: Allocator, named: []const []const u8) Allocator.Error!Value {
+    var paths: std.json.Array = .init(arena);
+    for (named) |path| try paths.append(.{ .string = path });
+    var spec: std.json.ObjectMap = .empty;
+    try spec.put(arena, "id", .{ .string = "named" });
+    try spec.put(arena, "op", .{ .string = "symbols" });
+    var queries: std.json.Array = .init(arena);
+    try queries.append(.{ .object = spec });
+    var item: std.json.ObjectMap = .empty;
+    try item.put(arena, "paths", .{ .array = paths });
+    try item.put(arena, "queries", .{ .array = queries });
+    var items: std.json.Array = .init(arena);
+    try items.append(.{ .object = item });
+    return .{ .array = items };
 }
 
 const Clone = union(enum) { ok: Store.Record, refused: []const u8 };
@@ -519,13 +606,13 @@ test "workers tools: scout clone checks the sender and gives the receiver a new 
     }, sender.now_ms())).?;
     const request = try std.json.parseFromSliceLeaky(Value, arena, "[{\"clone\":\"s1-aa\"}]", .{});
     const allowed: Context = .{ .scout = &sender, .gate = .none };
-    const missing = try prepare(arena, allowed, null, null);
+    const missing = try prepare(arena, allowed, null, null, "");
     try std.testing.expect(missing.failed);
-    const blank = try prepare(arena, allowed, null, " \t");
+    const blank = try prepare(arena, allowed, null, " \t", "");
     try std.testing.expect(blank.failed);
-    const both = try prepare(arena, allowed, request, "no files");
+    const both = try prepare(arena, allowed, request, "no files", "");
     try std.testing.expect(both.failed);
-    const foreign = try prepare(arena, .{ .scout = &receiver, .gate = .none }, request, null);
+    const foreign = try prepare(arena, .{ .scout = &receiver, .gate = .none }, request, null, "");
     try std.testing.expect(foreign.failed);
     const denied_context: Context = .{ .scout = &sender, .gate = .{ .check_fn = struct {
         const agent = @import("../runner/agent.zig");
@@ -534,9 +621,9 @@ test "workers tools: scout clone checks the sender and gives the receiver a new 
             return .{ .deny = "read refused" };
         }
     }.check } };
-    const blocked = try prepare(arena, denied_context, request, null);
+    const blocked = try prepare(arena, denied_context, request, null, "");
     try std.testing.expectEqualStrings("scout clone s1-aa blocked: read refused", blocked.text);
-    const seed = try prepare(arena, allowed, request, null);
+    const seed = try prepare(arena, allowed, request, null, "");
     try std.testing.expect(!seed.failed);
     const receiver_denied: Context = .{ .scout = &receiver, .gate = denied_context.gate };
     const denied_notice = try receive_bounded(arena, receiver_denied, seed.text, "", 0);
