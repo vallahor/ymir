@@ -422,7 +422,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .start = .{
         .fields = &(@import("start_fields.zig").FIELDS ++ [_][]const u8{"policy"}),
         .usage = "start" ++
-            "{task, step?, of?, scout or scout_skip, name?, model?, " ++
+            "{task, kind?, step?, of?, scout or scout_skip, name?, model?, " ++
             "effort?, worktree?, policy?, lessons?} or start{net, tokens?} or " ++
             "start{net_strategy, tokens?} (a net run)",
         .returns = "{run, text}",
@@ -481,7 +481,12 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "rows, text",
     },
     .worker_start = .{
-        .fields = &.{ "task", "name", "model", "effort", "plan", "step", "worktree", "of", "agent", "group", "strategy", "priority", "restart", "display_title", "display_description", "metadata", "scout", "scout_skip", "lessons" },
+        .fields = &.{
+            "task",                "kind",     "name",     "model",      "effort",
+            "plan",                "step",     "worktree", "of",         "agent",
+            "group",               "strategy", "priority", "restart",    "display_title",
+            "display_description", "metadata", "scout",    "scout_skip", "lessons",
+        },
         .usage = "worker_start{task, scout or scout_skip, ...}",
         .returns = "run id, text",
     },

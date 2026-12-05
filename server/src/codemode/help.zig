@@ -59,13 +59,17 @@ pub const SCOUT_QUERY_GUIDE =
     "t to a worker without rerun. See docs/design/project-explore.md.";
 
 pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
-    .{ "plan", "plan{title:string, steps:(string|{title:string, accept?:string[], needs?:integer[], " ++
-        "task?:string, scout_skip?:string})[], summary?} -> {plan:integer, starts:{step, " ++
+    .{ "plan", "plan{title:string, steps:(string|{title:string, " ++
+        "kind?:\"code\"|\"fix\"|\"review\"|\"investigate\"|\"design\"|\"docs\"|\"integrate\", " ++
+        "accept?:string[], needs?:integer[], task?:string, scout_skip?:string})[], summary?} -> " ++
+        "{plan:integer, starts:{step, " ++
         "run?|error?}[], text}: creates the plan and starts a worker on each step with task " ++
         "(each start has its own result). plan{step:integer, state?, brief?} -> {text}: " ++
         "changes a step (state=\"done\" is refused: close{}). plan{} -> {text}: shows it. " ++
         "plan=ID: another plan." },
-    .{ "start", "start{task:string, step?:integer, of?:string, scout?|scout_skip?:string, plan?, " ++
+    .{ "start", "start{task:string, " ++
+        "kind?:\"code\"|\"fix\"|\"review\"|\"investigate\"|\"design\"|\"docs\"|\"integrate\", " ++
+        "step?:integer, of?:string, scout?|scout_skip?:string, plan?, " ++
         "name?:string (2-5 words), model?, effort?, " ++
         "worktree?:boolean, lessons?} -> {run:string, text}: starts a worker (tools.worker " ++
         "start); a refusal raises." },
@@ -132,13 +136,17 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "w2\"): actionable mail ended the wait; it is data, not an error, the workers may " ++
         "still run, the later ids carry their status without a wait, the mail joins your " ++
         "conversation when the script ends, and a later wait in the same script raises." },
-    .{ "plan_create", "plan_create{title:string, steps:(string|{title:string (required), summary?:string, " ++
+    .{ "plan_create", "plan_create{title:string, steps:(string|{title:string (required), " ++
+        "kind?:\"code\"|\"fix\"|\"review\"|\"investigate\"|\"design\"|\"docs\"|\"integrate\", " ++
+        "summary?:string, " ++
         "accept?:string[] (a list even for one criterion; only criteria a check or command " ++
         "can prove; omit for simple steps), needs?:integer[], uses?:integer[], " ++
         "who?:string})[], summary?:string} -> 2 values, not a table: local plan_id, out = " ++
         "plan_create{...}. plan_id:integer (the plan number), out:string (its outline). " ++
         "Failure raises." },
-    .{ "worker_start", "worker_start{task:string, name?, model?, " ++
+    .{ "worker_start", "worker_start{task:string, " ++
+        "kind?:\"code\"|\"fix\"|\"review\"|\"investigate\"|\"design\"|\"docs\"|\"integrate\", " ++
+        "name?, model?, " ++
         "effort?:\"off\"|\"minimal\"|\"low\"|\"medium\"|\"high\"|\"xhigh\" (wins over a model :suffix), " ++
         "plan?:integer, step?:integer, worktree?:boolean, of?, agent?, metadata?, " ++
         "scout_skip?:string (nonempty justification for a task with no checkout source; " ++
@@ -644,7 +652,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "start", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "task", "step", "plan", "of", "scout", "scout_skip", "name", "model", "effort", "worktree", "lessons" },
+            .fields = &.{
+                "task",       "kind", "step",  "plan",   "of",       "scout",
+                "scout_skip", "name", "model", "effort", "worktree", "lessons",
+            },
             .required = &.{"task"},
         },
         .{
@@ -722,7 +733,13 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "worker_start", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "task", "name", "model", "effort", "plan", "step", "worktree", "of", "agent", "group", "strategy", "priority", "restart", "display_title", "display_description", "metadata", "scout", "scout_skip", "lessons" },
+            .fields = &.{
+                "task",     "kind",    "name",          "model",
+                "effort",   "plan",    "step",          "worktree",
+                "of",       "agent",   "group",         "strategy",
+                "priority", "restart", "display_title", "display_description",
+                "metadata", "scout",   "scout_skip",    "lessons",
+            },
             .required = &.{"task"},
         },
     } } },

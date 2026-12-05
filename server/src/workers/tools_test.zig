@@ -951,7 +951,7 @@ test "workers tools: start refuses unknown fields without starting a child" {
     try rig.init();
     defer rig.deinit();
     const arena = rig.arena.allocator();
-    const fields = "task, step, plan, of, scout, scout_skip, name, model, effort, " ++
+    const fields = "task, kind, step, plan, of, scout, scout_skip, name, model, effort, " ++
         "worktree, lessons";
     const budget = try rig.go(
         "local ok, why = pcall(start, {task='x', name='builder', " ++
@@ -1427,8 +1427,10 @@ test "workers tools: plan native signature gives the verbs and argument types" {
         "] (installed skill names (at most 4): loaded for the step's owner whil" ++
         "e it is active), state?:\"todo\" | \"active\" | \"done\" | \"skipped\" | \"bloc" ++
         "ked\", step?:integer (1-based; append: default the next), steps?:(strin" ++
-        "g | {accept?:(string)[], design?:boolean, needs?:(integer)[], skills?:" ++
-        "(string)[], summary?:string, title:string, uses?:(integer)[], who?:str" ++
+        "g | {accept?:(string)[], design?:boolean, kind?:\"code\" | \"fix\" | \"revi" ++
+        "ew\" | \"investigate\" | \"design\" | \"docs\" | \"integrate\", needs?:(intege" ++
+        "r)[], skills?:(string)[], summary?:string, title:string, uses?:(intege" ++
+        "r)[], who?:str" ++
         "ing})[], summary?:string, text?:string (entry body), title?:string, us" ++
         "es?:(integer)[], verdict?:\"approve\" | \"changes\" (required for review e" ++
         "ntries only), what?:string, who?:string, why?:string}, options?:{struc" ++
@@ -1513,7 +1515,7 @@ test "workers tools: claim, decisions and plan carry the reference schema bytes"
     }
 }
 
-const REFERENCE_PLAN_LEN: usize = 2062;
+const REFERENCE_PLAN_LEN: usize = 2160;
 const REFERENCE_PLAN_END = "scription\":\"show step=N: entries after this id (next: N)\"}}}";
 
 test "workers tools: plan with a create action shows the outline" {
@@ -3079,7 +3081,8 @@ test "coordination tools: a script sees the reference names and flags; helpers k
             "review: [string \"codemode\"]:1: attempt to call a nil value (field '?')\n" ++
             "query: query: from is required; fields: from, where, select, order, limit, " ++
             "count, group, of\n" ++
-            "worker_start: worker_start: task is required; fields: task, name, model, effort, " ++
+            "worker_start: worker_start: task is required; fields: task, kind, name, model, " ++
+            "effort, " ++
             "plan, step, worktree, of, agent, group, strategy, priority, restart, " ++
             "display_title, display_description, metadata, scout, scout_skip, lessons",
         calls.text,
@@ -3142,4 +3145,179 @@ test "workers tools: coord is a listed tool with the reference description and s
     try std.testing.expectEqualStrings("{\"type\":\"object\",\"required\":[\"verb\"]," ++
         "\"properties\":{\"verb\":{\"type\":\"string\",\"enum\":[\"plan\",\"start\",\"close\"," ++
         "\"review\",\"msg\",\"worker\"]}}}", found.schema_json);
+}
+
+fn run_json_kind(db: db_module.Db, arena: std.mem.Allocator, id: []const u8) ![]const u8 {
+    var statement = try db.prepare("SELECT json_extract(data, '$.kind') FROM run WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    if (!try statement.step()) return error.TestUnexpectedResult;
+    if (statement.column_type(0) == .null) return "";
+    return arena.dupe(u8, statement.column_text(0));
+}
+
+test "task kind: bogus kind at start is refused with the seven names" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const expected = "worker: kind must be one of: " ++
+        "code, fix, review, investigate, design, docs, integrate";
+    const got = try rig.go(
+        "local ok, why = pcall(start, {task='fix it', kind='bogus', " ++
+            "scout_skip='no files'}); assert(not ok); return why",
+    );
+    try testing.expect(!got.failed);
+    try testing.expectEqualStrings(expected, got.text);
+    try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
+}
+
+test "task kind: start step takes the step kind without a kind argument" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const created = try rig.go(
+        "return tools.plan{title='Ship', steps={{title='Bug', kind='fix'}}}.text",
+    );
+    try testing.expect(!created.failed);
+    const started = try rig.go(
+        "return start{task='fix the bug', step=1, scout_skip='no files'}.run",
+    );
+    try testing.expect(!started.failed);
+    try testing.expectEqualStrings("fix", try run_json_kind(rig.db, arena, started.text));
+}
+
+test "task kind: worktree=false and no kind gives investigate" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const started = try rig.go(
+        "return start{task='audit logs', worktree=false, scout_skip='no files'}.run",
+    );
+    try testing.expect(!started.failed);
+    try testing.expectEqualStrings("investigate", try run_json_kind(rig.db, arena, started.text));
+}
+
+test "task kind: a step and start without kind keep today's output byte for byte" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const created = try rig.go(
+        "return tools.plan{title='Ship', steps={{title='Build', accept={'tests pass'}}, " ++
+            "{title='Verify', needs={1}}}}.text",
+    );
+    try testing.expect(!created.failed);
+    try testing.expectEqualStrings(
+        "P1 \"Ship\" (open, 0/2 done)\n" ++
+            "  [>] 1 Build · 0/1 criteria passed\n" ++
+            "  [ ] 2 Verify · needs 1",
+        created.text,
+    );
+    const started = try rig.go(
+        "local r = start{task='build it', name='builder', scout_skip='no files'}; " ++
+            "return r.run .. '\\n' .. r.text",
+    );
+    try testing.expect(!started.failed);
+    const split = std.mem.findScalar(u8, started.text, '\n') orelse
+        return error.TestUnexpectedResult;
+    const id = started.text[0..split];
+    const body = started.text[split + 1 ..];
+    const want = try std.fmt.allocPrint(
+        arena,
+        "Started {s} (worker) in /p, with no worktree of its own. You get a message " ++
+            "when it ends; keep working meanwhile. Scout skipped: \"no files\".",
+        .{id},
+    );
+    try testing.expectEqualStrings(want, body);
+    try testing.expectEqualStrings("code", try run_json_kind(rig.db, arena, id));
+    const loaded = (try planner.load(rig.planner_db, arena, 1)).?;
+    try testing.expectEqual(@as(?run_module.TaskKind, null), loaded.steps[0].kind);
+    try testing.expectEqual(run_module.TaskKind.code, rig.scheduler.actor.get(0).kind);
+}
+
+test "task kind: explicit, step, reviewer, specialty and bad step kind" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+
+    // Unknown kind on a plan step is refused with the seven names.
+    const bad_step = try rig.go(
+        "local ok, why = pcall(tools.plan, {title='Bad', steps={{title='x', kind='bogus'}}}); " ++
+            "assert(not ok); return why",
+    );
+    try testing.expect(!bad_step.failed);
+    try testing.expect(std.mem.find(u8, bad_step.text, run_module.TaskKind.NAMES) != null);
+
+    // Explicit empty kind at start is also refused with the seven names.
+    const empty_kind = try rig.go(
+        "local ok, why = pcall(start, {task='x', kind='', scout_skip='no files'}); " ++
+            "assert(not ok); return why",
+    );
+    try testing.expect(!empty_kind.failed);
+    try testing.expectEqualStrings(Coordinator.KIND_ERROR, empty_kind.text);
+
+    // Explicit kind overrides a step's kind; a plan step with task inherits step kind.
+    const made = try rig.go(
+        "return tools.plan{title='Ship', steps={" ++
+            "{title='Fix bug', kind='fix', task='repro and fix', scout_skip='no files'}, " ++
+            "{title='Write docs', kind='fix'}}}.text",
+    );
+    try testing.expect(!made.failed);
+    try testing.expect(std.mem.find(u8, made.text, "1 Fix bug · kind fix") != null);
+    try testing.expectEqual(run_module.TaskKind.fix, rig.scheduler.actor.get(0).kind);
+
+    const override = try rig.go(
+        "return start{task='update readme', step=2, kind='docs', scout_skip='no files'}.run",
+    );
+    try testing.expect(!override.failed);
+    try testing.expectEqual(run_module.TaskKind.docs, rig.scheduler.actor.get(1).kind);
+
+    // Reviewer via of= gets review even when worktree=false.
+    const of_id = rig.scheduler.actor.get(0).id;
+    const rev_code = try std.fmt.allocPrint(
+        arena,
+        "return start{{task='review diff', of='{s}', worktree=false, scout_skip='no files'}}.run",
+        .{of_id},
+    );
+    const rev = try rig.go(rev_code);
+    try testing.expect(!rev.failed);
+    try testing.expectEqual(run_module.TaskKind.review, rig.scheduler.actor.get(2).kind);
+
+    // Typed fields through worker_start: agent="reviewer", specialty="review"/"exploration".
+    const ws_rev = try rig.coordinator.worker_start(
+        arena,
+        "{\"task\":\"check\",\"agent\":\"reviewer\",\"scout_skip\":\"no files\"}",
+        .{},
+    );
+    try testing.expect(!ws_rev.failed);
+    try testing.expectEqual(run_module.TaskKind.review, rig.scheduler.actor.get(3).kind);
+
+    const ws_spec_rev = try rig.coordinator.worker_start(
+        arena,
+        "{\"task\":\"check\",\"metadata\":{\"version\":1,\"specialty\":\"review\"}," ++
+            "\"scout_skip\":\"no files\"}",
+        .{},
+    );
+    try testing.expect(!ws_spec_rev.failed);
+    try testing.expectEqual(run_module.TaskKind.review, rig.scheduler.actor.get(4).kind);
+
+    const ws_explore = try rig.coordinator.worker_start(
+        arena,
+        "{\"task\":\"trace\",\"metadata\":{\"version\":1,\"specialty\":\"exploration\"}," ++
+            "\"scout_skip\":\"no files\"}",
+        .{},
+    );
+    try testing.expect(!ws_explore.failed);
+    try testing.expectEqual(run_module.TaskKind.investigate, rig.scheduler.actor.get(5).kind);
+
+    const ws_bad = try rig.coordinator.worker_start(
+        arena,
+        "{\"task\":\"check\",\"kind\":\"bogus\",\"scout_skip\":\"no files\"}",
+        .{},
+    );
+    try testing.expect(ws_bad.failed);
+    try testing.expectEqualStrings(Coordinator.KIND_ERROR, ws_bad.text);
 }

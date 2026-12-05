@@ -102,6 +102,7 @@ pub const DataTool = enum { db_query, search_index, lesson_store, proc_stack, wo
 
 const START_FIELDS = [_][]const u8{
     "task",
+    "kind",
     "name",
     "step",
     "of",
@@ -154,6 +155,8 @@ const WORKER_SCHEMA =
     " wins over a :thinking suffix\"," ++
     "\"enum\":[\"off\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"]," ++
     "\"type\":\"string\"},\"group\":{\"type\":\"string\"},\"id\":{\"description\":\"worker id or name\"," ++
+    "\"type\":\"string\"},\"kind\":{\"description\":\"start: task kind\"," ++
+    "\"enum\":[\"code\",\"fix\",\"review\",\"investigate\",\"design\",\"docs\",\"integrate\"]," ++
     "\"type\":\"string\"},\"lessons\":{\"description\":\"start: receiver lessons about-query\"," ++
     "\"type\":\"string\"},\"max\":{\"description\":\"limit: workers of your tree at once\"," ++
     "\"type\":\"integer\"},\"metadata\":{\"type\":\"object\"},\"minutes\":{" ++
@@ -235,7 +238,9 @@ const PLAN_SCHEMA =
     ",\"text\":{\"type\":\"string\",\"description\":\"entry body\"},\"verdict\":{\"type\"" ++
     ":\"string\",\"enum\":[\"approve\",\"changes\"],\"description\":\"required for review" ++
     " entries only\"},\"steps\":{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"str" ++
-    "ing\"},{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"who\":" ++
+    "ing\"},{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"kind\":" ++
+    "{\"type\":\"string\",\"enum\":[\"code\",\"fix\",\"review\",\"investigate\",\"design\"," ++
+    "\"docs\",\"integrate\"]},\"who\":" ++
     "{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"design\":{\"type\":\"boole" ++
     "an\"},\"needs\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"uses\":{\"ty" ++
     "pe\":\"array\",\"items\":{\"type\":\"integer\"}},\"accept\":{\"type\":\"array\",\"it" ++
@@ -393,13 +398,15 @@ pub const TOOLS = [_]Tool{
         .schema_json = WORKER_SCHEMA,
         .effect = .agents,
         .fields = &.{
-            "action",     "agent",     "discard", "display_description", "display_title", "dry",
-            "effort",     "expect",    "group",   "has_branch",          "has_worktree",  "id",
-            "ids",        "leftovers", "lessons", "match",               "max",           "merged",
-            "metadata",   "minutes",   "model",   "name",                "of",            "older_than",
-            "orphans",    "plan",      "policy",  "priority",            "restart",       "scout",
-            "scout_skip", "skills",    "state",   "step",                "strategy",      "task",
-            "text",       "timeout",   "tree",    "worktree",
+            "action",       "agent",      "discard", "display_description", "display_title",
+            "dry",          "effort",     "expect",  "group",               "has_branch",
+            "has_worktree", "id",         "ids",     "kind",                "leftovers",
+            "lessons",      "match",      "max",     "merged",              "metadata",
+            "minutes",      "model",      "name",    "of",                  "older_than",
+            "orphans",      "plan",       "policy",  "priority",            "restart",
+            "scout",        "scout_skip", "skills",  "state",               "step",
+            "strategy",     "task",       "text",    "timeout",             "tree",
+            "worktree",
         },
         .strict = true,
     },
@@ -1136,6 +1143,7 @@ pub fn cancel_run(coordinator: *Coordinator, arena: Allocator, id: []const u8) v
 
 const StartArgs = struct {
     task: []const u8,
+    kind: ?[]const u8 = null,
     name: []const u8 = "",
     step: u32 = 0,
     of: []const u8 = "",
@@ -1231,6 +1239,7 @@ fn new_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
 }
 
 pub const EFFORT_ERROR = "worker: effort must be adaptive, off, low, medium, high or xhigh";
+pub const KIND_ERROR = "worker: kind must be one of: " ++ run_module.TaskKind.NAMES;
 const Thinking = @import("../agent/thinking.zig").Level;
 const RouteThinking = enum(u8) { unset = 255, _ };
 
@@ -1267,6 +1276,31 @@ fn start_effort(value: std.json.Value) error{BadEffort}!?Thinking {
         .null, .bool, .integer, .float, .array, .object => {},
     }
     return error.BadEffort;
+}
+
+fn start_kind(value: ?[]const u8) error{BadKind}!?run_module.TaskKind {
+    const raw = value orelse return null;
+    return run_module.TaskKind.parse(raw) catch return error.BadKind;
+}
+
+fn resolve_task_kind(
+    explicit: ?run_module.TaskKind,
+    step_kind: ?run_module.TaskKind,
+    agent: run_module.Agent,
+    agent_name: []const u8,
+    specialty: run_module.Specialty,
+    worktree: ?bool,
+) run_module.TaskKind {
+    if (explicit) |kind| return kind;
+    if (step_kind) |kind| return kind;
+    if (agent == .reviewer or
+        std.meta.stringToEnum(run_module.Agent, agent_name) == .reviewer or
+        specialty == .review)
+    {
+        return .review;
+    }
+    if (worktree == false or specialty == .exploration) return .investigate;
+    return .code;
 }
 
 fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError!Result {
@@ -1312,6 +1346,10 @@ fn start_with_options(
 ) CallError!Result {
     const explicit = start_effort(args.effort) catch return .{
         .text = EFFORT_ERROR,
+        .failed = true,
+    };
+    const explicit_kind = start_kind(args.kind) catch return .{
+        .text = KIND_ERROR,
         .failed = true,
     };
     var declared = try start_metadata(arena, args.metadata) orelse return .{
@@ -1369,8 +1407,9 @@ fn start_with_options(
     if (scout.failed) return coordinator.refuse(arena, "worker: {s}", .{scout.text});
     // A name never refuses a start: an unusable one gives way to the step title or the task.
     var name = try worker_name.standard(arena, args.name) orelse "";
+    var step_kind: ?run_module.TaskKind = null;
     if (args.step != 0) {
-        const message = try coordinator.check_start_step(arena, args.step, &name);
+        const message = try coordinator.check_start_step(arena, args.step, &name, &step_kind);
         if (message) |why| return coordinator.refuse(arena, "worker: not started: {s}", .{why});
     }
     const named = try worker_name.resolve(arena, name, args.task);
@@ -1448,6 +1487,14 @@ fn start_with_options(
         .priority = if (options) |extra| extra.priority else 0,
         .of = args.of,
         .agent = if (args.of.len != 0) .reviewer else .worker,
+        .kind = resolve_task_kind(
+            explicit_kind,
+            step_kind,
+            if (args.of.len != 0) .reviewer else .worker,
+            args.agent,
+            declared.specialty,
+            args.worktree,
+        ),
         .role = declared.role,
         .specialty = declared.specialty,
         .plan = step_plan,
@@ -1592,6 +1639,7 @@ fn check_start_step(
     arena: Allocator,
     n: u32,
     name: *[]const u8,
+    kind: *?run_module.TaskKind,
 ) planner.Error!?[]const u8 {
     const plan_id = coordinator.caller.plan;
     const current = (try planner.load(coordinator.planner_db, arena, plan_id)) orelse {
@@ -1615,6 +1663,7 @@ fn check_start_step(
         return response.items;
     }
     if (name.*.len == 0) name.* = step.title;
+    kind.* = step.kind;
     return null;
 }
 
@@ -1637,6 +1686,7 @@ pub fn worktree_base(
 
 const StepArg = struct {
     title: []const u8,
+    kind: ?[]const u8 = null,
     summary: []const u8 = "",
     who: []const u8 = "",
     design: bool = false,
@@ -1762,7 +1812,7 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
         try coordinator.may_start(arena);
         const steps = try arena.alloc(planner.StepIn, args.steps.len);
         const inputs = try arena.alloc(StepArg, args.steps.len);
-        for (args.steps, inputs, steps) |input, *in, *out| {
+        for (args.steps, inputs, steps, 1..) |input, *in, *out, step_n| {
             in.* = switch (input) {
                 .string => |title| .{ .title = title },
                 .object => try std.json.parseFromValueLeaky(StepArg, arena, input, .{
@@ -1770,6 +1820,11 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
                 }),
                 else => return coordinator.refuse(arena, "plan: give a string or step object", .{}),
             };
+            const parsed_kind = start_kind(in.kind) catch return coordinator.refuse(
+                arena,
+                "plan: step {d} kind must be one of: " ++ run_module.TaskKind.NAMES,
+                .{step_n},
+            );
             out.* = .{
                 .title = in.title,
                 .summary = in.summary,
@@ -1782,6 +1837,7 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
                     in.skills,
                 )),
                 .design = in.design,
+                .kind = parsed_kind,
             };
         }
         if (try plan_create_refusal(arena, args.title, steps)) |why| {

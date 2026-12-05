@@ -334,7 +334,7 @@ const planner = [_]Object{
     .{ .name = "step", .sql =
     \\CREATE TABLE step (plan INTEGER NOT NULL, n INTEGER NOT NULL, title TEXT NOT NULL,
     \\ summary TEXT NOT NULL DEFAULT '', state INTEGER NOT NULL DEFAULT 0 CHECK(typeof(state)='integer' AND state BETWEEN 0 AND 4), who TEXT NOT NULL DEFAULT '',
-    \\ brief TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL, notes TEXT NOT NULL DEFAULT '', skills TEXT NOT NULL DEFAULT '', PRIMARY KEY (plan, n))
+    \\ brief TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL, notes TEXT NOT NULL DEFAULT '', skills TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT '', PRIMARY KEY (plan, n))
     },
     .{ .name = "link", .sql =
     \\CREATE TABLE link (plan INTEGER NOT NULL, a INTEGER NOT NULL, b INTEGER NOT NULL, kind INTEGER NOT NULL CHECK(typeof(kind)='integer' AND kind BETWEEN 0 AND 1),

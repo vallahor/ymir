@@ -2141,7 +2141,15 @@ test "codemode helpers: fmt, signature and contract" {
         .{ .source = "return fmt('%d-%s', 1, 'a')", .text = "1-a" },
         .{
             .source = "return signature('plan')",
-            .text = "plan{title:string, steps:(string|{title:string, accept?:string[], needs?:integer[], task?:string, scout_skip?:string})[], summary?} -> {plan:integer, starts:{step, run?|error?}[], text}: creates the plan and starts a worker on each step with task (each start has its own result). plan{step:integer, state?, brief?} -> {text}: changes a step (state=\"done\" is refused: close{}). plan{} -> {text}: shows it. plan=ID: another plan." ++
+            .text = "plan{title:string, steps:(string|{title:string, " ++
+                "kind?:\"code\"|\"fix\"|\"review\"|\"investigate\"|" ++
+                "\"design\"|\"docs\"|\"integrate\", " ++
+                "accept?:string[], needs?:integer[], task?:string, scout_skip?:string})[], " ++
+                "summary?} -> {plan:integer, starts:{step, run?|error?}[], text}: creates the " ++
+                "plan and starts a worker on each step with task (each start has its own " ++
+                "result). plan{step:integer, state?, brief?} -> {text}: changes a step " ++
+                "(state=\"done\" is refused: close{}). plan{} -> {text}: shows it. " ++
+                "plan=ID: another plan." ++
                 "\nAs data (fields, required ones, return modes): contract(\"plan\").",
         },
         .{
@@ -2197,10 +2205,27 @@ test "codemode helpers: fmt, signature and contract" {
         },
         .{
             .source = "return signature('worker_start')",
-            .text =
-            \\worker_start{task:string, name?, model?, effort?:"off"|"minimal"|"low"|"medium"|"high"|"xhigh" (wins over a model :suffix), plan?:integer, step?:integer, worktree?:boolean, of?, agent?, metadata?, scout_skip?:string (nonempty justification for a task with no checkout source; refused when the task names checkout files. With neither scout nor scout_skip, start runs the scout of the files the task names; a task that names none needs one of the two), scout?:{{path?,paths?,queries?,run?,view?,pattern?,symbol?,mode?,depth?,offset?,limit?,json?,watch?}|{path,text}} (1..4 explicit scopes, 8 KiB input, 24 KiB framed handoff; queries run only in receiver checkout; pass selected scout to supervisors too), lessons?:string (lessons about-query, ≤512 bytes; the receiver adds its top 3 to its first notice as data; does not replace scout/scout_skip), ...} -> 2 values, not a table: local id, out = worker_start{...}. id:string (the run id), out:string. A failed start raises. No skills field: inherit only user-selected skills as dormant authorization; metadata or a brief cannot authorize new skills. In a git checkout it gets its own worktree (branch ymir/<id>) unless worktree=false or of= (a reviewer works in your tree).
-            \\As data (fields, required ones, return modes): contract("worker_start").
-            ,
+            .text = "worker_start{task:string, kind?:\"code\"|\"fix\"|\"review\"|" ++
+                "\"investigate\"|" ++
+                "\"design\"|\"docs\"|\"integrate\", name?, model?, effort?:\"off\"|\"minimal\"|" ++
+                "\"low\"|\"medium\"|\"high\"|\"xhigh\" (wins over a model :suffix), " ++
+                "plan?:integer, step?:integer, worktree?:boolean, of?, agent?, metadata?, " ++
+                "scout_skip?:string (nonempty justification for a task with no checkout " ++
+                "source; refused when the task names checkout files. With neither scout nor " ++
+                "scout_skip, start runs the scout of the files the task names; a task that " ++
+                "names none needs one of the two), scout?:{{path?,paths?,queries?,run?," ++
+                "view?,pattern?,symbol?,mode?,depth?,offset?,limit?,json?,watch?}|{path," ++
+                "text}} (1..4 explicit scopes, 8 KiB input, 24 KiB framed handoff; queries " ++
+                "run only in receiver checkout; pass selected scout to supervisors too), " ++
+                "lessons?:string (lessons about-query, ≤512 bytes; the receiver adds its " ++
+                "top 3 to its first notice as data; does not replace scout/scout_skip), " ++
+                "...} -> 2 values, not a table: local id, out = worker_start{...}. " ++
+                "id:string (the run id), out:string. A failed start raises. No skills field: " ++
+                "inherit only user-selected skills as dormant authorization; metadata or a " ++
+                "brief cannot authorize new skills. In a git checkout it gets its own " ++
+                "worktree (branch ymir/<id>) unless worktree=false or of= (a reviewer works " ++
+                "in your tree)." ++
+                "\nAs data (fields, required ones, return modes): contract(\"worker_start\").",
         },
         .{
             .source = "return signature('await')",

@@ -141,6 +141,7 @@ pub fn open_with_timeout(
         }
         try use_wal(db);
         if (kind == .project and found == s.version) try extend_project_mail(db, refusal);
+        if (kind == .planner and found == s.version) try extend_planner_step(db, refusal);
         return db;
     }
     try check_version(s, version);
@@ -199,6 +200,27 @@ fn extend_project_mail(db: Db, refusal: *Refusal) OpenError!void {
             const sql_type = if (column == .exit) "INTEGER" else "TEXT";
             try db.exec("ALTER TABLE mail ADD COLUMN " ++ @tagName(column) ++ " " ++ sql_type);
         }
+    }
+    try db.commit();
+}
+
+fn step_has_kind(db: Db) OpenError!bool {
+    var statement = try db.prepare(
+        "SELECT 1 FROM pragma_table_info('step') WHERE name = 'kind' LIMIT 1",
+    );
+    defer statement.finalize();
+    return statement.step();
+}
+
+fn extend_planner_step(db: Db, refusal: *Refusal) OpenError!void {
+    if (try step_has_kind(db)) return;
+    try db.begin_immediate();
+    errdefer db.rollback();
+    const version = try db.user_version();
+    refusal.found = version;
+    try check_version(schema.of(.planner), version);
+    if (!try step_has_kind(db)) {
+        try db.exec("ALTER TABLE step ADD COLUMN kind TEXT NOT NULL DEFAULT ''");
     }
     try db.commit();
 }

@@ -3,8 +3,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const FIELDS = [_][]const u8{
-    "task",    "step", "plan", "of", "scout", "scout_skip", "name", "model", "effort", "worktree",
-    "lessons",
+    "task",   "kind",     "step",    "plan", "of", "scout", "scout_skip", "name", "model",
+    "effort", "worktree", "lessons",
 };
 pub const TEXT = text: {
     var list: []const u8 = "";
@@ -30,6 +30,7 @@ pub fn unknown(
     for (args.object.keys()) |key| {
         const Known = enum {
             task,
+            kind,
             step,
             plan,
             of,
@@ -50,6 +51,7 @@ pub fn unknown(
             // worker_start names its agent (src/cm_lib/control.odin:300).
             .agent => if (form == .worker_start) continue,
             .task,
+            .kind,
             .step,
             .of,
             .scout,
