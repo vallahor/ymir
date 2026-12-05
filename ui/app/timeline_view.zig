@@ -121,6 +121,10 @@ pub const CODE_PARTS_MAX: u32 = 64;
 pub const INLINE_SPANS_MAX: u32 = 1024;
 /// The stale lines of the wrap cache before it starts again, if they are half of it.
 pub const WRAP_STALE_MIN: u32 = 4096;
+/// Visible rows laid out above and below the viewport on a width change or scroll into stale rows.
+pub const WIDTH_OVERSCAN_ROWS: u32 = 8;
+/// Offscreen stale-width rows settled per idle frame after a width change.
+const WIDTH_SETTLE_BATCH: u32 = 16;
 /// The bytes of a code block's Run command; a longer one does not run.
 pub const RUN_BYTES_MAX: u32 = 4096;
 /// The bytes `c` copies of a row; a longer text copies its start.
@@ -334,6 +338,8 @@ pub const Layout = struct {
 const RowLines = struct {
     /// The row's revision in the timeline.
     revision: u32 = 0,
+    /// Width generation (`View.width_gen`) at which this row's lines were laid out.
+    width_gen: u32 = 0,
     rich_hash: ?u64 = null,
     fence_changed: bool = false,
     bubble_text_width: f32 = 0,
@@ -539,6 +545,14 @@ pub const View = struct {
     wrap_width: f32 = 0,
     /// The user mark's width of the cached lines: a user line wraps to the width less it.
     user_mark: f32 = 0,
+    /// Incremented on a width or user-mark change without discarding cached rows.
+    /// Rows with `entry.width_gen != width_gen` keep their previous lines as height estimates
+    /// until they enter view or settle in an idle batch.
+    width_gen: u32 = 0,
+    /// Next row index for idle width-settling batches; `>= rows.items.len` when settled.
+    width_settle_next: u32 = 0,
+    /// True between the width-change pass and its immediate `redo_frame` pass.
+    width_redo_pending: bool = false,
     /// The measure generation of the cached lines.
     measure_generation: u32 = 0,
     /// The path cache generation of the cached lines: a new one lays out the file chips again.
@@ -1278,6 +1292,8 @@ pub const View = struct {
         view.stale = 0;
         view.revision = null;
         view.check_from = CHECK_NONE;
+        view.width_settle_next = 0;
+        view.width_redo_pending = false;
     }
 
     /// Shows or hides the output of `row` from the next frame. Closed, the row folds its
@@ -1629,13 +1645,15 @@ pub const View = struct {
     /// rows the timeline changed since the last build (its change log), new rows and the rows
     /// from `check_from` lay out again; a change of the width or the user mark's width, a new
     /// measure generation or a timeline the log does not cover lays out every row.
+    const BuildMode = enum { full, incremental_width };
+
     pub fn build(
         view: *View,
         gpa: Allocator,
         timeline: *const Timeline,
         layout: Layout,
     ) Allocator.Error!void {
-        return view.build_with(gpa, timeline, layout, null);
+        return view.build_with(gpa, timeline, layout, null, .full, false);
     }
 
     fn build_with(
@@ -1644,8 +1662,14 @@ pub const View = struct {
         timeline: *const Timeline,
         layout: Layout,
         mermaid_ctx: ?*const Context,
+        mode: BuildMode,
+        keep_stats: bool,
     ) Allocator.Error!void {
-        view.stats = .{};
+        if (keep_stats) {
+            view.stats.rows_drawn = 0;
+        } else {
+            view.stats = .{};
+        }
         if (view.rich_reset) {
             view.rich_cache.clear(gpa);
             view.rich_reset = false;
@@ -1659,11 +1683,15 @@ pub const View = struct {
         const count = timeline.row_count();
         const paths_generation = if (layout.paths) |paths| paths.generation else 0;
         const measure_changed = layout.measure.generation != view.measure_generation or
-            layout.user_mark != view.user_mark or layout.pixel_scale != view.pixel_scale or
+            layout.pixel_scale != view.pixel_scale or
             paths_generation != view.paths_generation;
-        if (layout.width != view.wrap_width or measure_changed or view.rows.items.len > count or
-            view.rich_enabled != view.chat_rich_blocks)
-        {
+        const width_or_mark_changed = layout.width != view.wrap_width or
+            layout.user_mark != view.user_mark;
+        const hard_reset = measure_changed or view.rows.items.len > count or
+            view.rich_enabled != view.chat_rich_blocks or
+            (width_or_mark_changed and (mode == .full or view.rows.items.len == 0 or
+                view.width_gen == std.math.maxInt(u32)));
+        if (hard_reset) {
             view.rich_enabled = view.chat_rich_blocks;
             view.forget();
             view.wrap_width = layout.width;
@@ -1671,6 +1699,11 @@ pub const View = struct {
             view.pixel_scale = layout.pixel_scale;
             view.measure_generation = layout.measure.generation;
             view.paths_generation = paths_generation;
+        } else if (width_or_mark_changed) {
+            view.wrap_width = layout.width;
+            view.user_mark = layout.user_mark;
+            view.width_gen += 1;
+            view.width_settle_next = 0;
         }
         const changes = if (view.revision) |since| timeline.changes_since(since) else null;
         if (changes == null and view.rows.items.len > 0) view.check_from = 0;
@@ -1704,24 +1737,235 @@ pub const View = struct {
             var rows = found;
             while (rows.next()) |row| {
                 if (row < old_count) {
-                    try view.lay_out(gpa, timeline, row, layout, running, mermaid_ctx);
+                    try view.lay_out(gpa, timeline, row, layout, running, mermaid_ctx, true);
                 }
             }
         }
         // The rows new since the last build; then the rows to check. A row the check lays out
         // again can move `check_from` only past itself.
         for (old_count..count) |row| {
-            try view.lay_out(gpa, timeline, @intCast(row), layout, running, mermaid_ctx);
+            try view.lay_out(gpa, timeline, @intCast(row), layout, running, mermaid_ctx, true);
         }
         if (view.check_from < old_count) {
+            const check_width = mode == .full;
             for (view.check_from..old_count) |row| {
-                try view.lay_out(gpa, timeline, @intCast(row), layout, running, mermaid_ctx);
+                try view.lay_out(
+                    gpa,
+                    timeline,
+                    @intCast(row),
+                    layout,
+                    running,
+                    mermaid_ctx,
+                    check_width,
+                );
             }
         }
         view.check_from = CHECK_NONE;
         view.revision = timeline.revision;
+        if (old_count == 0) {
+            view.width_settle_next = count;
+        } else if (view.width_settle_next == old_count) {
+            // Appended rows were already laid out at the current width_gen.
+            view.width_settle_next = count;
+        }
         view.sum_starts(timeline);
         try view.compact_if_needed(gpa);
+    }
+
+    fn has_stale_width(view: *const View) bool {
+        return view.width_settle_next < view.rows.items.len;
+    }
+
+    fn row_is_hidden(view: *const View, index: u32) bool {
+        if (index < view.folds.items.len and view.folds.items[index].hidden) return true;
+        if (index + 1 < view.line_starts.items.len and
+            view.line_starts.items[index + 1] == view.line_starts.items[index])
+        {
+            return true;
+        }
+        return false;
+    }
+
+    fn row_height_approx(view: *const View, ctx: *const Context, index: u32) f32 {
+        const entry = view.rows.items[index];
+        if (ctx.metrics.unit == .cell) {
+            const extra: u32 = @intFromBool(index < view.folds.items.len and
+                view.folds.items[index].head);
+            return @as(f32, @floatFromInt(@max(1, entry.count + extra))) * @max(1, ctx.metrics.line);
+        }
+        const s = &view.pixel_chat;
+        const scale = rich_scale(ctx);
+        var h: f32 = 0;
+        if (index < view.folds.items.len and view.folds.items[index].head) {
+            h += 6 * scale + s.action_line + 8 * scale;
+        }
+        var has_user = false;
+        var has_agent = false;
+        var has_tool = false;
+        var prev_kind: ?LineKind = null;
+        for (view.cached.items[entry.start..][0..entry.count]) |line| {
+            switch (line.kind) {
+                .blank => {},
+                .user => {
+                    has_user = true;
+                    h += s.body_line;
+                },
+                .tool, .work => {
+                    has_tool = true;
+                    h += s.body_line + s.tool_row;
+                },
+                .heading => {
+                    has_agent = true;
+                    const body = if (line.heading_level >= 1 and line.heading_level <= 3)
+                        s.heading_line[line.heading_level - 1]
+                    else
+                        s.body_line;
+                    h += body;
+                    if (prev_kind != null and !line.continued) h += s.block + s.heading_lead;
+                },
+                .list => {
+                    has_agent = true;
+                    h += s.body_line;
+                    if (prev_kind) |pk| if (!line.continued) {
+                        h += if (pk == .list) s.item else s.block;
+                    };
+                },
+                else => {
+                    has_agent = true;
+                    if (!(line.kind == .text and line.len == 0)) {
+                        h += s.body_line;
+                        if (prev_kind) |pk| if (!line.continued and pk != line.kind) {
+                            h += s.block;
+                        };
+                    }
+                },
+            }
+            if (line.kind != .blank) prev_kind = line.kind;
+        }
+        if (has_user) {
+            h += s.message + 2 * bubble_edge(ctx, true) + s.action_line + s.footer +
+                view.user_images_height(index);
+        } else if (has_agent) {
+            h += s.action_line + s.reply;
+        } else if (has_tool) {
+            h += s.run;
+        }
+        return @max(s.body_line, h);
+    }
+
+    fn relayout_row_if_stale(
+        view: *View,
+        gpa: Allocator,
+        timeline: *const Timeline,
+        index: u32,
+        layout: Layout,
+        running: []const u8,
+        mermaid_ctx: ?*const Context,
+    ) Allocator.Error!bool {
+        if (index >= view.rows.items.len) return false;
+        const entry = view.rows.items[index];
+        if (entry.laid and entry.width_gen == view.width_gen) return false;
+        errdefer view.forget();
+        const before = view.stats.rows_laid_out;
+        try view.lay_out(gpa, timeline, index, layout, running, mermaid_ctx, true);
+        return view.stats.rows_laid_out != before;
+    }
+
+    /// Relays stale rows in the visible window (plus `overscan` visible rows above and below).
+    /// When `from_bottom` is true, fills backward from the last row; otherwise fills forward
+    /// from `anchor_row`. Returns true when at least one row was laid out.
+    fn relayout_around(
+        view: *View,
+        gpa: Allocator,
+        timeline: *const Timeline,
+        ctx: *const Context,
+        anchor_row: u32,
+        height: f32,
+        overscan: u32,
+        layout: Layout,
+        running: []const u8,
+        mermaid_ctx: ?*const Context,
+        from_bottom: bool,
+    ) Allocator.Error!bool {
+        const total: u32 = @intCast(view.rows.items.len);
+        if (total == 0) return false;
+        var changed = false;
+        if (from_bottom) {
+            var used: f32 = 0;
+            var extra: u32 = 0;
+            var r: u32 = total;
+            while (r > 0) {
+                r -= 1;
+                if (view.row_is_hidden(r)) continue;
+                if (try view.relayout_row_if_stale(gpa, timeline, r, layout, running, mermaid_ctx)) {
+                    changed = true;
+                }
+                if (used < height) {
+                    used += view.row_height_approx(ctx, r);
+                } else {
+                    extra += 1;
+                    if (extra >= overscan) break;
+                }
+            }
+        } else {
+            const start = @min(anchor_row, total - 1);
+            var used: f32 = 0;
+            var extra: u32 = 0;
+            var r: u32 = start;
+            while (r < total) : (r += 1) {
+                if (r != start and view.row_is_hidden(r)) continue;
+                if (try view.relayout_row_if_stale(gpa, timeline, r, layout, running, mermaid_ctx)) {
+                    changed = true;
+                }
+                if (used < height) {
+                    used += view.row_height_approx(ctx, r);
+                } else {
+                    extra += 1;
+                    if (extra >= overscan) break;
+                }
+            }
+            var above: u32 = 0;
+            var up: u32 = start;
+            while (up > 0 and above < overscan) {
+                up -= 1;
+                if (view.row_is_hidden(up)) continue;
+                if (try view.relayout_row_if_stale(gpa, timeline, up, layout, running, mermaid_ctx)) {
+                    changed = true;
+                }
+                above += 1;
+            }
+        }
+        if (changed) {
+            view.sum_starts(timeline);
+            try view.compact_if_needed(gpa);
+        }
+        return changed;
+    }
+
+    /// Settles up to `WIDTH_SETTLE_BATCH` offscreen stale-width rows in an idle frame.
+    fn settle_width_batch(
+        view: *View,
+        gpa: Allocator,
+        timeline: *const Timeline,
+        layout: Layout,
+        running: []const u8,
+        mermaid_ctx: ?*const Context,
+    ) Allocator.Error!bool {
+        const total: u32 = @intCast(view.rows.items.len);
+        var laid: u32 = 0;
+        while (view.width_settle_next < total and laid < WIDTH_SETTLE_BATCH) {
+            const row = view.width_settle_next;
+            view.width_settle_next += 1;
+            if (view.row_is_hidden(row)) continue;
+            if (try view.relayout_row_if_stale(gpa, timeline, row, layout, running, mermaid_ctx)) {
+                laid += 1;
+            }
+        }
+        if (laid > 0) {
+            view.sum_starts(timeline);
+            try view.compact_if_needed(gpa);
+        }
+        return laid > 0;
     }
 
     /// The lines of `row` after the last `build`.
@@ -1772,6 +2016,7 @@ pub const View = struct {
         layout: Layout,
         running: []const u8,
         mermaid_ctx: ?*const Context,
+        relayout_width: bool,
     ) Allocator.Error!void {
         view.stats.rows_checked += 1;
         const row = timeline.row(index);
@@ -1780,6 +2025,7 @@ pub const View = struct {
             row.kind == .user_message and !row.automatic;
         const fresh_key: RowLines = .{
             .revision = timeline.row_revision(index),
+            .width_gen = view.width_gen,
             .open = openable_row(row) and view.open.isSet(index),
             .thought = row.kind == .reasoning,
             .covered = parent_shows_patch(timeline, row),
@@ -1800,6 +2046,7 @@ pub const View = struct {
                 view.folds.items[index].empty_response,
         };
         if (old.laid and !old.fence_changed and !old.card_changed and
+            (!relayout_width or old.width_gen == fresh_key.width_gen) and
             old.revision == fresh_key.revision and
             old.open == fresh_key.open and old.card == fresh_key.card and
             old.covered == fresh_key.covered and old.script == fresh_key.script and
@@ -2599,6 +2846,7 @@ pub const View = struct {
         view.groups_open.toggle(head);
         view.groups_touched.set(head);
         view.starts_valid = @min(view.starts_valid, head);
+        view.width_settle_next = @min(view.width_settle_next, head);
         view.cursor = head;
     }
 
@@ -2607,6 +2855,7 @@ pub const View = struct {
         const fold = view.folds.items[head];
         if (fold.turn < turn_fold.ROWS_MAX) view.turn_folds_open.toggle(fold.turn);
         view.starts_valid = 0;
+        view.width_settle_next = 0;
         view.cursor = head;
     }
 
@@ -4092,6 +4341,12 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
     return b;
 }
 
+fn shift_u32(value: u32, delta: i64) u32 {
+    const shifted = @as(i64, value) + delta;
+    if (shifted <= 0) return 0;
+    return @intCast(@min(shifted, @as(i64, std.math.maxInt(u32))));
+}
+
 /// Only measure back through one viewport, never through the scrollback.
 fn first_ending_at(view: *const View, ctx: *const Context, end: u32, height: f32) u32 {
     var remaining = height - band(view, ctx, end).height();
@@ -4214,6 +4469,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     // A label cut to its room reads the room from the last layout: after a width change the
     // frame is built again on the new layout.
     const width_changed = view.wrap_width > 0 and @abs(width - view.wrap_width) > 0.5;
+    const is_width_redo = view.width_redo_pending and !width_changed;
+    view.width_redo_pending = width_changed;
     if (width_changed) ctx.redo_frame(@src());
     const layout: Layout = .{
         .measure = ctx.measure.?,
@@ -4231,8 +4488,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         else
             width * (1 - BUBBLE_FRACTION) + bubble_padding(ctx),
     };
+    const width_dirty_this_frame = view.rows.items.len > 0 and
+        (layout.width != view.wrap_width or layout.user_mark != view.user_mark);
+    const mermaid_ctx: ?*const Context = if (options.document) ctx else null;
+    const running_turn = turn_card.running_turn(timeline, layout.live);
     const prepend_list = if (view.prepended > 0) view.last_list else .none;
-    try view.build_with(gpa, timeline, layout, if (options.document) ctx else null);
+    try view.build_with(gpa, timeline, layout, mermaid_ctx, .incremental_width, is_width_redo);
     if (view.prepended > 0) {
         // The rows put before the first row push the line at the top down by their lines:
         // the list offset moves by as many, so the same row stays at the top.
@@ -4256,13 +4517,13 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             if (row < timeline.row_count()) try ctx.copy(copy_text(timeline.row(row)));
         }
     }
-    const message_count = view.line_count();
+    var message_count = view.line_count();
     const running = timeline.busy();
     if (running != (view.working_since_ms != null)) view.invalidate_offset(message_count);
     if (running) {
         if (view.working_since_ms == null) view.working_since_ms = ctx.now_ms;
     } else view.working_since_ms = null;
-    const count = message_count + @intFromBool(running);
+    var count = message_count + @intFromBool(running);
     if (count == 0) {
         const tag = if (options.document) "markdown_body" else "timeline";
         const empty_tree = try elements.open(ctx).begin_and_close(ctx, div().tag(tag)
@@ -4312,10 +4573,114 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             try view.measure_user_images(gpa, ctx, timeline, images);
         }
     }
-    const last_first: u32 = if (measured_rows)
+    // Settle a small offscreen batch on idle frames, keeping the anchored top row pinned.
+    if (view.has_stale_width() and !width_dirty_this_frame and !is_width_redo and
+        prepend_list == .none and rows_now > 0)
+    {
+        const settle_anchor: ?struct { row: u32, start: u32 } = if (view.away and
+            !view.follow_requested and view.last_list != .none and view.last_first < message_count)
+        blk: {
+            const a_row = view.row_of_line(view.last_first);
+            break :blk .{ .row = a_row, .start = view.line_starts.items[a_row] };
+        } else null;
+        if (try view.settle_width_batch(gpa, timeline, layout, running_turn, mermaid_ctx)) {
+            if (settle_anchor) |anc| {
+                const delta = @as(i64, view.line_starts.items[anc.row]) - @as(i64, anc.start);
+                if (delta != 0) {
+                    var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, view.last_list);
+                    bookmark.state.offset = shift_u32(bookmark.state.offset, delta);
+                    try bookmark.restore(ctx, view.last_list);
+                    view.last_first = shift_u32(view.last_first, delta);
+                }
+            }
+            message_count = view.line_count();
+            count = message_count + @intFromBool(running);
+        }
+    }
+    // Ensure the target visible window (plus overscan) is laid out at the current width before
+    // scroll bounds, resize anchoring, and find reveal read its line starts.
+    var pre_relayed_row: ?u32 = null;
+    if (view.has_stale_width() and rows_now > 0) {
+        const pre_anchor: ?struct { row: u32, start: u32 } = if (pre_resize == null and view.away and
+            !view.follow_requested and view.last_list != .none and view.last_first < message_count)
+        blk: {
+            const a_row = view.row_of_line(view.last_first);
+            break :blk .{ .row = a_row, .start = view.line_starts.items[a_row] };
+        } else null;
+        var target_row: u32 = 0;
+        var from_bottom = false;
+        const find_row: ?u32 = if (finding and view.find.go)
+            if (view.find.index.selected()) |hit| hit.row.get() else null
+        else
+            null;
+        if (pre_resize) |anc| {
+            target_row = anc.row;
+        } else if (view.rail_go) |r_row| {
+            target_row = @min(r_row, rows_now - 1);
+        } else if (view.unseen_reveal and view.unseen_at != null and view.unseen_at.? > 0) {
+            target_row = @min(@as(u32, @intCast(view.unseen_at.? - 1)), rows_now - 1);
+        } else if (find_row) |f_row| {
+            target_row = @min(f_row, rows_now - 1);
+        } else if (view.goto_pending) |g| {
+            target_row = @min(g.row, rows_now - 1);
+        } else if (view.cursor != null and !view.cursor_pointed) {
+            target_row = @min(view.cursor.?, rows_now - 1);
+        } else if (view.away and !view.follow_requested and view.last_first < message_count) {
+            target_row = view.row_of_line(view.last_first);
+        } else {
+            from_bottom = true;
+        }
+        if (try view.relayout_around(
+            gpa,
+            timeline,
+            ctx,
+            target_row,
+            height,
+            WIDTH_OVERSCAN_ROWS,
+            layout,
+            running_turn,
+            mermaid_ctx,
+            from_bottom,
+        )) {
+            if (pre_anchor) |anc| {
+                const delta = @as(i64, view.line_starts.items[anc.row]) - @as(i64, anc.start);
+                if (delta != 0) {
+                    var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, view.last_list);
+                    bookmark.state.offset = shift_u32(bookmark.state.offset, delta);
+                    try bookmark.restore(ctx, view.last_list);
+                    view.last_first = shift_u32(view.last_first, delta);
+                }
+            }
+            message_count = view.line_count();
+            count = message_count + @intFromBool(running);
+        }
+        if (!from_bottom) pre_relayed_row = target_row;
+    }
+    var last_first: u32 = if (measured_rows)
         first_ending_at(view, ctx, count - 1, height)
     else
         count -| row_budget;
+    if (measured_rows and (!view.away or view.follow_requested) and last_first < message_count) {
+        const tail_row = view.row_of_line(last_first);
+        if (view.rows.items[tail_row].width_gen != view.width_gen) {
+            if (try view.relayout_around(
+                gpa,
+                timeline,
+                ctx,
+                tail_row,
+                height,
+                WIDTH_OVERSCAN_ROWS,
+                layout,
+                running_turn,
+                mermaid_ctx,
+                false,
+            )) {
+                message_count = view.line_count();
+                count = message_count + @intFromBool(running);
+                last_first = first_ending_at(view, ctx, count - 1, height);
+            }
+        }
+    }
     // reference: src/gui/app_rail.odin:200 (clamp target to max(content_h - view_h, 0)),
     // src/gui/app_layout.odin:984-990, src/ui/widgets.odin:222-227 (stuck at scroll end)
     var rail_tail = false;
@@ -4427,6 +4792,39 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             },
         });
     };
+    // A wheel scroll, jump, or fold toggle can land `window.first` on rows still at an old width.
+    // Lay out the newly visible rows (plus overscan) immediately while keeping `window.first` on
+    // its row.
+    if (window.first < message_count) {
+        const first_row = view.row_of_line(window.first);
+        const first_rel = window.first - view.line_starts.items[first_row];
+        const need_window_relayout = view.rows.items[first_row].width_gen != view.width_gen or
+            (view.has_stale_width() and pre_relayed_row != first_row);
+        if (need_window_relayout) {
+            if (try view.relayout_around(
+                gpa,
+                timeline,
+                ctx,
+                first_row,
+                height,
+                WIDTH_OVERSCAN_ROWS,
+                layout,
+                running_turn,
+                mermaid_ctx,
+                false,
+            )) {
+                const new_start = view.line_starts.items[first_row];
+                const new_total = view.line_starts.items[first_row + 1] - new_start;
+                message_count = view.line_count();
+                count = message_count + @intFromBool(running);
+                window.first = @min(new_start + @min(first_rel, new_total -| 1), count -| 1);
+                var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, window.id);
+                bookmark.state.offset = window.first;
+                try bookmark.restore(ctx, window.id);
+                window.end = @min(count, window.first + row_budget);
+            }
+        }
+    }
     const density = ctx.metrics.density;
     const snap = !cells and density > 0;
     // Following the end, the last line ends at the bottom whatever the height: a line above
@@ -4471,13 +4869,51 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if (measured_rows) {
         window.end = window.first;
         var used = view.drawn_origin;
-        while (window.end < count and used < height) : (window.end += 1)
+        while (window.end < count and used < height) : (window.end += 1) {
+            if (window.end < message_count) {
+                const vis_row = view.row_of_line(window.end);
+                if (view.rows.items[vis_row].width_gen != view.width_gen) {
+                    if (try view.relayout_row_if_stale(
+                        gpa,
+                        timeline,
+                        vis_row,
+                        layout,
+                        running_turn,
+                        mermaid_ctx,
+                    )) {
+                        view.sum_starts(timeline);
+                        message_count = view.line_count();
+                        count = message_count + @intFromBool(running);
+                    }
+                }
+            }
             used += band(view, ctx, window.end).height();
+        }
         // How far the content goes past the view, up to the distance that still follows.
         below = used - height;
         var next = window.end;
         while (next < count and below < FOLLOW_NEAR * rich_scale(ctx)) : (next += 1)
             below += band(view, ctx, next).height();
+    } else {
+        var check_line = window.first;
+        while (check_line < @min(window.end, message_count)) : (check_line += 1) {
+            const vis_row = view.row_of_line(check_line);
+            if (view.rows.items[vis_row].width_gen != view.width_gen) {
+                if (try view.relayout_row_if_stale(
+                    gpa,
+                    timeline,
+                    vis_row,
+                    layout,
+                    running_turn,
+                    mermaid_ctx,
+                )) {
+                    view.sum_starts(timeline);
+                    message_count = view.line_count();
+                    count = message_count + @intFromBool(running);
+                    window.end = @min(count, window.first + row_budget);
+                }
+            }
+        }
     }
     // Clear the unseen divider once the user scrolls past its row.
     if (view.unseen_at) |unseen_idx| {
@@ -4890,6 +5326,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     view.at_top = at_top;
     view.last_list = window.id;
+    if (view.has_stale_width() and !width_changed) {
+        ctx.refresh(@src());
+    }
     if (!cells and !options.document and !view.ctx_menu.open and
         view.selection.is_citable(sources))
     {
