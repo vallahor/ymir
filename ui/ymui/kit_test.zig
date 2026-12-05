@@ -6,6 +6,7 @@ const components = @import("components.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const elements = @import("elements.zig");
+const menu = @import("menu.zig");
 const metrics = @import("metrics.zig");
 const Testing = @import("testing.zig").Testing;
 
@@ -1005,4 +1006,191 @@ test "kit: Tab fills its pill around the icon, the label and the × under the po
     _ = try t.settle(ctx, &strip);
     try expect_equal(@as(u32, 1), strip.closed);
     try expect_equal(@as(u32, 1), strip.selected);
+}
+
+const PaintedFill = struct {
+    box: metrics.Rect,
+    radius: metrics.Radius,
+};
+
+fn painted_fill(ctx: *const Context, tag: []const u8) !PaintedFill {
+    const id = ctx.find_tag(tag) orelse return error.TagNotFound;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.kind != .rectangle or cmd.data == .none) continue;
+        const data = ctx.data.items[@backingInt(cmd.data)];
+        if (data.id == id and (data.color == .hover or data.color == .selection)) {
+            return .{ .box = cmd.box, .radius = data.radius };
+        }
+    }
+    return error.MissingRowFill;
+}
+
+const MenuRowGapScreen = struct {
+    open: bool = true,
+    const ITEMS = [_]menu.Item{
+        .{ .label = "Changes", .tag = "row_a", .kind = .{ .radio = true } },
+        .{ .label = "All recorded edits", .tag = "row_b", .kind = .{ .radio = false } },
+        .{ .label = "Uncommitted", .tag = "row_c", .kind = .{ .radio = false } },
+    };
+
+    pub fn run(screen: *MenuRowGapScreen, ctx: *Context) Error!void {
+        const anchor = try element.box_begin(ctx, @src(), .{
+            .tag = "menu_anchor",
+            .width = .{ .fixed = 80 },
+            .height = .{ .fixed = 24 },
+        });
+        element.box_end(ctx);
+        _ = try menu.menu(ctx, @src(), anchor, &screen.open, &ITEMS, .{ .tag = "menu_card" });
+    }
+};
+
+const SelectRowGapScreen = struct {
+    selected: u32 = 0,
+    const ITEMS = [_][]const u8{
+        "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten",
+    };
+
+    pub fn run(screen: *SelectRowGapScreen, ctx: *Context) Error!void {
+        _ = try Select.new(&screen.selected, &ITEMS).tag("sel").show(ctx, @src());
+    }
+};
+
+const EditMenuRowGapScreen = struct {
+    edit: components.EditMenu = .{},
+    const ROWS = [_]components.EditMenu.Row{
+        .{ .label = "Copy", .tag = "edit_copy" },
+        .{ .label = "Paste", .tag = "edit_paste" },
+    };
+
+    pub fn run(screen: *EditMenuRowGapScreen, ctx: *Context) Error!void {
+        _ = try screen.edit.draw(ctx, @src(), "edit_card", &ROWS);
+    }
+};
+
+const ChoiceOptionGapScreen = struct {
+    pub fn run(_: *ChoiceOptionGapScreen, ctx: *Context) Error!void {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const card = div().flex_col().tag("choice_card").w(.{ .fixed = 220 })
+            .p(.menu_hover_inset).gap(.menu_row_gap).bg(.surface).border(.thin).rounded(.card)
+            .child(ChoiceRow.new(.{ .height = 24, .keyed = true }).tag("choice_0")
+                .child(elements.text("First")))
+            .child(ChoiceRow.new(.{ .height = 24, .hot = true }).tag("choice_1")
+            .child(elements.text("Second")));
+        const opts = div().flex_col().tag("option_card").w(.{ .fixed = 220 })
+            .p(.menu_hover_inset).gap(.menu_row_gap).bg(.surface).border(.thin).rounded(.card)
+            .child(OptionRow.new(.{ .hint = "1", .label = "Alpha", .picked = true }).tag("opt_0"))
+            .child(OptionRow.new(.{ .hint = "2", .label = "Beta", .hot = true }).tag("opt_1"));
+        try tree.lower(ctx, div().flex_col().gap(.md).child(card).child(opts));
+    }
+};
+
+test "kit: menu and list rows keep a gap between fills and an inset from the popover" {
+    for ([_]f32{ 1, 2 }) |scale| {
+        const frame = metrics.Metrics.pixels(.{ .width = 640, .height = 480 }, scale);
+        const expected_gap = frame.gap(.menu_row_gap);
+        const expected_inset = frame.gap(.menu_hover_inset);
+        try expect(expected_gap > 0);
+        try expect(expected_inset > 0);
+
+        // 1. Action menu (Diff source menu): active row 0 and hovered row 1 have a gap and inset.
+        {
+            const ctx = try Context.create(gpa, .{});
+            defer ctx.destroy(gpa);
+            var t: Testing = .init(gpa, frame);
+            defer t.deinit();
+            var screen: MenuRowGapScreen = .{};
+            _ = try t.settle(ctx, &screen);
+            try t.move_to(ctx, "row_b");
+            _ = try t.settle(ctx, &screen);
+            const card = try box_of(ctx, "menu_card");
+            const first = try painted_fill(ctx, "row_a");
+            const second = try painted_fill(ctx, "row_b");
+            const last = try box_of(ctx, "row_c");
+            const right_inset = (card.x + card.width) - (first.box.x + first.box.width);
+            try expect_equal(expected_gap, second.box.y - (first.box.y + first.box.height));
+            try expect_equal(expected_inset, first.box.x - card.x);
+            try expect_equal(expected_inset, right_inset);
+            try expect_equal(expected_inset, first.box.y - card.y);
+            try expect_equal(expected_inset, (card.y + card.height) - (last.y + last.height));
+            try expect(first.radius != .none);
+            try expect(second.radius != .none);
+        }
+
+        // 2. Scrolling Select: highlighted row 0 and hovered row 1 have a gap and inset.
+        {
+            const ctx = try Context.create(gpa, .{});
+            defer ctx.destroy(gpa);
+            var t: Testing = .init(gpa, frame);
+            defer t.deinit();
+            var screen: SelectRowGapScreen = .{};
+            _ = try t.settle(ctx, &screen);
+            try t.click_tag(ctx, "sel");
+            _ = try t.settle(ctx, &screen);
+            try t.move_to(ctx, "sel.1");
+            _ = try t.settle(ctx, &screen);
+            const card = try box_of(ctx, "sel.list");
+            const first = try painted_fill(ctx, "sel.0");
+            const second = try painted_fill(ctx, "sel.1");
+            const right_inset = (card.x + card.width) - (first.box.x + first.box.width);
+            try expect_equal(expected_gap, second.box.y - (first.box.y + first.box.height));
+            try expect_equal(expected_inset, first.box.x - card.x);
+            try expect_equal(expected_inset, right_inset);
+            try expect_equal(expected_inset, first.box.y - card.y);
+            try expect(first.radius != .none);
+            try expect(second.radius != .none);
+        }
+
+        // 3. EditMenu: adjacent rows keep the row gap and card inset.
+        {
+            const ctx = try Context.create(gpa, .{});
+            defer ctx.destroy(gpa);
+            var t: Testing = .init(gpa, frame);
+            defer t.deinit();
+            var screen: EditMenuRowGapScreen = .{};
+            screen.edit.open_at(.{ .x = 20 * scale, .y = 20 * scale });
+            _ = try t.settle(ctx, &screen);
+            try t.move_to(ctx, "edit_copy");
+            _ = try t.settle(ctx, &screen);
+            const card = try box_of(ctx, "edit_card");
+            const first = try painted_fill(ctx, "edit_copy");
+            const second = try box_of(ctx, "edit_paste");
+            const right_inset = (card.x + card.width) - (first.box.x + first.box.width);
+            try expect_equal(expected_gap, second.y - (first.box.y + first.box.height));
+            try expect_equal(expected_inset, first.box.x - card.x);
+            try expect_equal(expected_inset, right_inset);
+            try expect_equal(expected_inset, first.box.y - card.y);
+            try expect_equal(expected_inset, (card.y + card.height) - (second.y + second.height));
+            try expect(first.radius != .none);
+        }
+
+        // 4. ChoiceRow and OptionRow: fills are rounded boxes, inset and parted by the row gap.
+        {
+            const ctx = try Context.create(gpa, .{});
+            defer ctx.destroy(gpa);
+            var t: Testing = .init(gpa, frame);
+            defer t.deinit();
+            var screen: ChoiceOptionGapScreen = .{};
+            _ = try t.settle(ctx, &screen);
+            const c_card = try box_of(ctx, "choice_card");
+            const c0 = try painted_fill(ctx, "choice_0");
+            const c1 = try painted_fill(ctx, "choice_1");
+            const c_right = (c_card.x + c_card.width) - (c0.box.x + c0.box.width);
+            try expect_equal(expected_gap, c1.box.y - (c0.box.y + c0.box.height));
+            try expect_equal(expected_inset, c0.box.x - c_card.x);
+            try expect_equal(expected_inset, c_right);
+            try expect(c0.radius != .none);
+            try expect(c1.radius != .none);
+
+            const o_card = try box_of(ctx, "option_card");
+            const o0 = try painted_fill(ctx, "opt_0");
+            const o1 = try painted_fill(ctx, "opt_1");
+            const o_right = (o_card.x + o_card.width) - (o0.box.x + o0.box.width);
+            try expect_equal(expected_gap, o1.box.y - (o0.box.y + o0.box.height));
+            try expect_equal(expected_inset, o0.box.x - o_card.x);
+            try expect_equal(expected_inset, o_right);
+            try expect(o0.radius != .none);
+            try expect(o1.radius != .none);
+        }
+    }
 }
