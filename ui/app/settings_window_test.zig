@@ -465,8 +465,8 @@ test "settings window: a select pads its value 8 px and ends with a chevron 6 px
     defer s.deinit();
     try s.click("appearance");
     const field = try s.rect("theme");
-    const value = try s.rect("select_value");
-    const chevron = try s.rect("select_chevron");
+    const value = try s.rect("theme.value");
+    const chevron = try s.rect("theme.chevron");
     try testing.expect(field.contains(value.center()) and field.contains(chevron.center()));
     try testing.expectEqual(field.x + 8, value.x);
     try testing.expectEqual(14, chevron.width);
@@ -1044,11 +1044,11 @@ test "settings window: Escape closes an open select list before the page" {
     defer s.deinit();
     try s.click("appearance");
     try s.click("theme");
-    try testing.expect(s.has("settings_select_list") and s.has("settings_search"));
+    try testing.expect(s.has("theme.list") and s.has("settings_search"));
     try s.press(.down);
     try s.press(.escape);
     try testing.expect(s.has("theme") and s.has("settings_window"));
-    try testing.expect(!s.has("settings_select_list") and !s.has("palette_body"));
+    try testing.expect(!s.has("theme.list") and !s.has("palette_body"));
     try testing.expectEqual(.none, s.app.take_intent());
     try s.press(.escape);
     try testing.expect(!s.has("settings_window"));
@@ -1269,7 +1269,7 @@ test "settings window: Models lists the session's models; picks and resets write
     try testing.expectEqualStrings("model", default_model.key);
     try testing.expectEqualStrings("zai/glm-5", default_model.value.string);
     try testing.expectEqual(.global, default_model.scope);
-    try testing.expect(!s.has("settings_select_list"));
+    try testing.expect(!s.has("model.list"));
     // The project's model writes at the project's scope.
     try s.click("model_project");
     try s.press(.down);
@@ -2146,8 +2146,9 @@ test "settings workers: profiles, rename, delete, scopes, route picker, route ma
     try s.click("worker_profile_0");
     try s.scroll_to("wk_model_worker");
     try s.click("wk_model_worker");
-    try testing.expect(s.has("wk_menu"));
-    try testing.expect(s.has("wk_menu_filter"));
+    try testing.expect(s.has("wk_model_worker.list"));
+    try testing.expect(s.has("wk_model_worker.filter"));
+    try s.press(.up);
     try s.press(.enter);
     try testing.expectEqualStrings(
         "",
@@ -2185,14 +2186,14 @@ test "settings fonts: family picker, filter, missing font warning, and reset" {
     // Open code font picker, filter for "Jet", and select with Enter
     try s.scroll_to("font_field_code");
     try s.click("font_field_code");
-    try testing.expect(s.has("font_menu"));
-    try testing.expect(s.has("font_filter"));
+    try testing.expect(s.has("font_field_code.list"));
+    try testing.expect(s.has("font_field_code.filter"));
     try s.renderer.write_text("Jet");
     try s.settle();
     try testing.expect(s.shows("JetBrains Mono"));
     try s.press(.enter);
     try testing.expectEqualStrings("JetBrains Mono", s.app.fonts.family(.code));
-    try testing.expect(s.app.fonts.open == null);
+    try testing.expect(!s.has("font_field_code.list"));
 
     // Missing font warning appears when the chosen family is not found
     s.app.fonts.set_family(.ui, "MissingFont");
@@ -2762,4 +2763,145 @@ test "settings window: drag resizes, reopen keeps size, Default size resets, sav
     try testing.expectEqual(laptop.size.width - 2 * margin, clamped.width);
     try testing.expectEqual(laptop.size.height - 2 * margin, clamped.height);
     try testing.expect(s.has("settings_default_size"));
+}
+
+test "settings window: K2 controls use kit Select, NumberInput, and Button with A11 and D3" {
+    // 1. General: kit Select on set_start_at (s1 and s2, wide and narrow), A11 inset, Down opens.
+    for ([_]struct { w: f32, h: f32, scale: f32 }{
+        .{ .w = 1280, .h = 900, .scale = 1 },
+        .{ .w = 1280, .h = 900, .scale = 2 },
+        .{ .w = 560, .h = 600, .scale = 1 },
+    }) |cfg| {
+        var s: Screen = undefined;
+        try s.init();
+        defer s.deinit();
+        s.renderer.frame_metrics = .pixels(.{ .width = cfg.w, .height = cfg.h }, cfg.scale);
+        s.app.settings_window.open_page(.general);
+        try s.settle();
+
+        try s.scroll_to("set_start_at");
+        try s.click("set_start_at");
+        try testing.expect(s.has("set_start_at.list"));
+        try testing.expect(!s.has("settings_select_list"));
+        const list = try s.rect("set_start_at.list");
+        const row0 = try s.rect("set_start_at.0");
+        const row1 = try s.rect("set_start_at.1");
+        const inset = s.renderer.frame_metrics.gap(.menu_hover_inset);
+        const gap = s.renderer.frame_metrics.gap(.menu_row_gap);
+        try testing.expect(row0.x - list.x >= inset - 1);
+        try testing.expect((list.x + list.width) - (row0.x + row0.width) >= inset - 1);
+        try testing.expect(row1.y - (row0.y + row0.height) >= gap - 1);
+
+        try s.press(.escape);
+        try testing.expect(!s.has("set_start_at.list"));
+        try testing.expect(s.has("settings_window"));
+        try s.press(.down);
+        try testing.expect(s.has("set_start_at.list"));
+    }
+
+    // 2. Security: kit NumberInput on full_delay with keyboard edit, step, and D3 right-edge align.
+    for ([_]struct { w: f32, h: f32, scale: f32 }{
+        .{ .w = 1280, .h = 900, .scale = 1 },
+        .{ .w = 560, .h = 600, .scale = 1 },
+    }) |cfg| {
+        var s: Screen = undefined;
+        try s.init();
+        defer s.deinit();
+        s.renderer.frame_metrics = .pixels(.{ .width = cfg.w, .height = cfg.h }, cfg.scale);
+        s.app.settings_window.open_page(.security);
+        try s.settle();
+
+        try s.scroll_to("full_delay");
+        const delay_box = try s.rect("full_delay");
+        const quiet_box = try s.rect("set_full_quiet");
+        try testing.expectApproxEqAbs(
+            quiet_box.x + quiet_box.width,
+            delay_box.x + delay_box.width,
+            1.0,
+        );
+        try testing.expect(s.has("full_delay.less"));
+        try testing.expect(s.has("full_delay.field"));
+        try testing.expect(s.has("full_delay.more"));
+        try s.click("full_delay.more");
+        try testing.expectEqual(@as(i32, 11), s.app.client_settings.full_access_highlight_s);
+        try s.click("full_delay.field");
+        try s.renderer.push(.{ .key = .{
+            .code = .codepoint,
+            .codepoint = 'a',
+            .mods = .{ .super = true },
+        } });
+        try s.renderer.write_text("42");
+        try s.press(.enter);
+        try testing.expectEqual(@as(i32, 42), s.app.client_settings.full_access_highlight_s);
+        try s.press(.up);
+        try testing.expectEqual(@as(i32, 43), s.app.client_settings.full_access_highlight_s);
+        try s.press(.down);
+        try testing.expectEqual(@as(i32, 42), s.app.client_settings.full_access_highlight_s);
+    }
+
+    // 3. Workers: kit Select combobox + kit Select limits + D3 alignment + kit Button.
+    for ([_]struct { w: f32, h: f32, scale: f32 }{
+        .{ .w = 1280, .h = 900, .scale = 1 },
+        .{ .w = 560, .h = 600, .scale = 1 },
+    }) |cfg| {
+        var s: Screen = undefined;
+        try s.init();
+        defer s.deinit();
+        s.renderer.frame_metrics = .pixels(.{ .width = cfg.w, .height = cfg.h }, cfg.scale);
+        s.app.settings_window.open_page(.workers);
+        try s.settle();
+
+        try s.scroll_to("wk_model_worker");
+        try s.click("wk_model_worker");
+        try testing.expect(s.has("wk_model_worker.list"));
+        try testing.expect(s.has("wk_model_worker.filter"));
+        try testing.expect(!s.has("wk_menu"));
+        try s.press(.escape);
+        try testing.expect(!s.has("wk_model_worker.list"));
+        try testing.expect(s.has("settings_window"));
+
+        try s.scroll_to("wk_quota");
+        const quota_box = try s.rect("wk_quota");
+        try s.scroll_to("wk_cleanup");
+        const cleanup_box = try s.rect("wk_cleanup");
+        try s.scroll_to("wk_quit");
+        const quit_box = try s.rect("wk_quit");
+        try testing.expectApproxEqAbs(
+            quota_box.x + quota_box.width,
+            cleanup_box.x + cleanup_box.width,
+            1.0,
+        );
+        try testing.expectApproxEqAbs(
+            cleanup_box.x + cleanup_box.width,
+            quit_box.x + quit_box.width,
+            1.0,
+        );
+        try s.click("wk_quit");
+        try testing.expect(s.has("wk_quit.list"));
+        try s.press(.escape);
+        try testing.expect(!s.has("wk_quit.list"));
+    }
+
+    // 4. Appearance: FontSettings combobox on kit Select.
+    {
+        var s: Screen = undefined;
+        try s.init();
+        defer s.deinit();
+        s.renderer.frame_metrics = .pixels(.{ .width = 1280, .height = 900 }, 1);
+        try s.app.fonts.set_catalog(gpa, &.{
+            .{ .name = "Inter", .mono = false },
+            .{ .name = "JetBrains Mono", .mono = true },
+        });
+        s.app.settings_window.open_page(.appearance);
+        try s.settle();
+        try s.scroll_to("font_field_code");
+        try s.click("font_field_code");
+        try testing.expect(s.has("font_field_code.list"));
+        try testing.expect(s.has("font_field_code.filter"));
+        try testing.expect(!s.has("font_menu"));
+        try s.renderer.write_text("Jet");
+        try s.settle();
+        try s.press(.enter);
+        try testing.expectEqualStrings("JetBrains Mono", s.app.fonts.family(.code));
+    }
 }

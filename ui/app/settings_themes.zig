@@ -69,13 +69,12 @@ const ROLE_TAGS: std.EnumArray(UiRole, RoleTags) = blk: {
 
 pub fn draw(
     ctx: *ymui.Context,
-    select: *controls.Select,
     themes: *WindowThemes,
     base: ThemeId,
 ) Error!void {
     try SectionHeader.new("Themes").show(ctx, @src());
-    try row(ctx, select, themes, .interface);
-    try row(ctx, select, themes, .code);
+    try row(ctx, themes, .interface);
+    try row(ctx, themes, .code);
     {
         const bar = try elements.open(ctx).begin_and_close(
             ctx,
@@ -178,7 +177,6 @@ fn rgb(r: u8, g: u8, b: u8) Rgba {
 
 fn row(
     ctx: *ymui.Context,
-    select: *controls.Select,
     themes: *WindowThemes,
     part: Part,
 ) Error!void {
@@ -221,13 +219,15 @@ fn row(
         choices[count] = .{ .preset = id };
         count += 1;
     }
-    const next = try controls.select(ctx, @src(), select, labels[0..count], picked, .{
-        .tag = tags[1],
-        .text = if (picked == null) "Theme not available" else "",
-        .width = 220,
-    });
-    if (line.reset) themes.select(part, .inherit) else if (next) |index| {
-        themes.select(part, choices[index]);
+    var selected: u32 = picked orelse std.math.maxInt(u32);
+    const result = try ymui.components.Select.new(&selected, labels[0..count])
+        .tag(tags[1])
+        .width(controls.px(ctx, 220, 20))
+        .placeholder("Theme not available")
+        .tab_navigates(true)
+        .show(ctx, @src());
+    if (line.reset) themes.select(part, .inherit) else if (result.changed and selected < count) {
+        themes.select(part, choices[selected]);
     } else return;
     ctx.refresh(@src());
 }
