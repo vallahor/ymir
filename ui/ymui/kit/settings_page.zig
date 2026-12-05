@@ -1,22 +1,25 @@
 //! Settings navigation and search: a rail of pages with a search field, and the page's groups
 //! of rows. The caller draws the controls and owns their values.
 //! `SettingsPage.new(&model, &selection, &query, &content).tag("prefs").show(ctx, @src())`.
+//! A window with its own catalog draws the same parts: `rail_begin`, `search_begin`,
+//! `list_begin`, `rail_heading`, `rail_row`, `hit_row` and `body_begin`.
 const std = @import("std");
 const Input = @import("../input.zig");
 const command = @import("../command.zig");
-const component = @import("../component.zig");
 const context = @import("../context.zig");
 const element = @import("../element.zig");
+const elements = @import("../elements.zig");
 const id = @import("../id.zig");
 const Rect = @import("../metrics.zig").Rect;
-const InputGroup = @import("../input_group.zig");
 const scroll = @import("../scroll.zig");
 const scroll_area = @import("../scroll_area.zig");
+const Card = @import("card.zig");
 const PageColumn = @import("page_column.zig");
 const SectionHeader = @import("section_header.zig");
 const SettingsRow = @import("settings_row.zig");
 const TextBuffer = @import("../text_input.zig").TextBuffer;
 const SettingsPage = @This();
+const Space = @import("../metrics.zig").Space;
 const Context = context.Context;
 const Error = context.Error;
 const SourceLocation = std.lang.SourceLocation;
@@ -29,6 +32,16 @@ pub const QUERY_BYTES_MAX = 128;
 pub const TEXT_BYTES_MAX = 1024;
 const RAIL_ROWS_MAX = 16;
 
+/// The rail in logical pixels at the pixel frame: a page row of 30, a rail of 208, or 52 with
+/// icons only, and a search field of 32 with a column of 14 for its icon.
+pub const RAIL_ROW_HEIGHT: f32 = 30;
+pub const RAIL_WIDTH: f32 = 208;
+pub const RAIL_WIDTH_NARROW: f32 = 52;
+const SEARCH_HEIGHT: f32 = 32;
+const SEARCH_ICON_WIDTH: f32 = 14;
+/// The widest page body: two row widths, then it stops aligned left.
+pub const BODY_WIDTH_MAX: f32 = 2 * SettingsRow.PAGE_WIDTH_MAX;
+
 pub const Range = struct { first: u32 = 0, end: u32 = 0 };
 pub const Page = struct {
     title: []const u8,
@@ -39,7 +52,6 @@ pub const Group = struct {
     title: []const u8,
     description: []const u8 = "",
     footer: []const u8 = "",
-    variant: enum { plain, surface } = .plain,
     items: Range,
 };
 pub const Item = struct {
@@ -209,25 +221,20 @@ fn rail(
     result: *Result,
 ) Error!u32 {
     const options = config.options;
-    const rail_id = try element.box_begin(ctx, @src(), .{
-        .direction = .column,
-        .width = .{ .fixed = config.width },
-        .height = .grow,
-        .gap = .sm,
-        .fill = .surface,
-        .clip_x = true,
-        .clip_y = true,
-    });
-    defer ctx.close();
+    const rail_tree = try rail_begin(ctx, @src(), .{ .width = config.width, .gap = .sm });
+    defer rail_end(ctx, rail_tree);
+    const rail_id = rail_tree.id;
     var bytes: TagBuffer = undefined;
-    const input = try InputGroup.new(.none).value(query).search()
-        .input(Input.new(.none).placeholder("Search settings")
-            .tag(part_tag(&bytes, options.tag, "search", null)))
-        .disabled(options.disabled).tab_index(options.tab_index).show(ctx, @src());
+    const row_height = ctx.metrics.control_height(.medium);
+    const box = try search_begin(ctx, .{});
+    const typed = try search_input(ctx, Input.new(.none).value(query)
+        .tag(part_tag(&bytes, options.tag, "search", null))
+        .disabled(options.disabled).tab_index(options.tab_index)).show(ctx, @src());
+    try search_end(ctx, box, .{});
     const lookup = std.mem.trim(u8, query.text(), " \t");
     const state = try ctx.state(SearchState, rail_id, 0, .{});
     const hash = std.hash.Wyhash.hash(0, lookup);
-    if (state.hash != hash or input.input.changed) {
+    if (state.hash != hash or typed.changed) {
         state.* = .{ .hash = hash };
         selection.item = null;
     }
@@ -239,12 +246,14 @@ fn rail(
         return 0;
     }
     state.cursor = @min(state.cursor, count - 1);
-    if (searching and input.input.focused and !options.disabled) {
+    if (searching and typed.focused and !options.disabled) {
         move_cursor(ctx, &state.cursor, count);
     }
-    const row_height = ctx.metrics.control_height(.medium);
+    // A hit shows its title over its page's title.
+    const item_height = if (searching) row_height + ctx.metrics.line else row_height;
+    const pitch = item_height + ctx.metrics.gap(.menu_row_gap);
     const reserve = row_height + ctx.metrics.gap(.sm);
-    const room = @max(1, @floor((config.height - reserve) / row_height));
+    const room = @max(1, @floor((config.height - reserve) / pitch));
     const rows: u16 = @intFromFloat(@min(room, RAIL_ROWS_MAX));
     const reveal = if (searching) state.cursor else selection.page;
     const window: struct { first: u32, end: u32 } = if (options.disabled) blk: {
@@ -252,31 +261,43 @@ fn rail(
         const first = scroll.clamp_offset(0, count, rows, reveal);
         break :blk .{ .first = first, .end = @min(count, first + rows) };
     } else blk: {
-        const visible = try scroll.scroll_list_begin(ctx, @src(), count, .{
+        const visible = try list_begin(ctx, @src(), count, .{
             .rows = @intCast(@min(rows, count)),
-            .row_height = row_height,
+            .row_height = item_height,
             .reveal = reveal,
         });
         break :blk .{ .first = visible.first, .end = visible.end };
     };
-    defer ctx.close();
-    var picked: ?u32 = if (searching and input.input.submitted) state.cursor else null;
-    const item_height = if (ctx.metrics.unit == .pixel) row_height * 20 / ctx.metrics.line else 1;
+    defer if (options.disabled) ctx.close() else list_end(ctx);
+    var picked: ?u32 = if (searching and typed.submitted) state.cursor else null;
     for (window.first..window.end) |index| {
         const number: u32 = @intCast(index);
-        const page = model.pages[if (searching) matches[index].page else index];
-        const item = if (searching) matches[index].item else null;
-        const title = if (item) |i| model.items[i].title else page.title;
-        const suffix = if (searching) "match" else "page";
-        if (try component.list_item(ctx, @src(), title, .{
-            .key = .{ .number = number },
-            .tag = part_tag(&bytes, options.tag, suffix, item orelse number),
-            .selected = reveal == index,
-            .icon = page.icon,
-            .height = item_height,
-            .disabled = options.disabled,
-            .tab_index = options.tab_index,
-        })) picked = number;
+        if (searching) {
+            const match = matches[index];
+            const hit = try hit_row(ctx, .{
+                .key = number,
+                .title = model.items[match.item].title,
+                .detail = model.pages[match.page].title,
+                .tag = part_tag(&bytes, options.tag, "match", match.item),
+                .selected = reveal == index,
+                .height = item_height,
+                .disabled = options.disabled,
+                .tab_index = options.tab_index,
+            });
+            if (hit.fired) picked = number;
+        } else {
+            const page = model.pages[index];
+            if (try rail_row(ctx, .{
+                .key = .{ .number = number },
+                .tag = part_tag(&bytes, options.tag, "page", number),
+                .title = page.title,
+                .icon = page.icon,
+                .selected = reveal == index,
+                .height = item_height,
+                .disabled = options.disabled,
+                .tab_index = options.tab_index,
+            })) picked = number;
+        }
     }
     if (picked) |index| {
         if (searching) {
@@ -291,6 +312,281 @@ fn rail(
         ctx.refresh(@src());
     }
     return match_count;
+}
+
+pub const RailOptions = struct {
+    tag: []const u8 = "",
+    /// The rail's width in the frame's unit.
+    width: f32,
+    gap: Space = .none,
+};
+
+/// Opens the rail: a column on the surface fill that clips its rows, inset by `md` at the pixel
+/// frame. Close with `rail_end`.
+pub fn rail_begin(
+    ctx: *Context,
+    comptime src: SourceLocation,
+    options: RailOptions,
+) Error!elements.Tree {
+    assert(std.math.isFinite(options.width) and options.width >= 0);
+    const pixel = ctx.metrics.unit == .pixel;
+    var tree = elements.open(ctx);
+    return tree.begin_free(ctx, elements.div().at(src).flex_col().tag(options.tag)
+        .w(.{ .fixed = options.width }).h(.grow).gap(options.gap).bg(.surface).overflow_hidden()
+        .px(if (pixel) .md else .none).pt(if (pixel) .md else .none)
+        .pb(if (pixel) .md else .none));
+}
+
+pub fn rail_end(ctx: *Context, tree: elements.Tree) void {
+    tree.end(ctx);
+}
+
+pub const ListOptions = struct {
+    tag: []const u8 = "",
+    rows: u16,
+    row_height: f32,
+    reveal: ?u32 = null,
+};
+
+/// Opens the scrolled rows of the rail or of the hits, `Space.menu_row_gap` apart; draw the
+/// rows of the returned window, then call `list_end`.
+pub fn list_begin(
+    ctx: *Context,
+    src: SourceLocation,
+    count: u32,
+    options: ListOptions,
+) Error!scroll.Window {
+    return scroll.scroll_list_begin(ctx, src, count, .{
+        .tag = options.tag,
+        .rows = options.rows,
+        .row_height = options.row_height,
+        .gap = .menu_row_gap,
+        .reveal = options.reveal,
+    });
+}
+
+pub fn list_end(ctx: *Context) void {
+    scroll.scroll_list_end(ctx);
+}
+
+pub const HeadingOptions = struct {
+    /// Tells the headings apart among the rows of the list.
+    key: u64,
+    tag: []const u8 = "",
+    /// Null keeps the space of the heading with no text.
+    text: ?[]const u8,
+    height: f32,
+};
+
+/// A group heading of the rail at the bottom of a row as high as a page row; its text starts
+/// where a page's icon starts.
+pub fn rail_heading(ctx: *Context, options: HeadingOptions) Error!void {
+    assert(std.math.isFinite(options.height) and options.height >= 0);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    const row = elements.div().key(options.key).tag(options.tag).w(.grow)
+        .h(.{ .fixed = options.height }).items_end()
+        .px(if (ctx.metrics.unit == .pixel) .md else .sm);
+    if (options.text) |heading| _ = row.child(elements.text(heading)
+        .text_role(.small).text_color(.muted).whitespace_nowrap());
+    try tree.lower(ctx, row);
+}
+
+pub const RowOptions = struct {
+    /// The row's id among the rows of the list.
+    key: id.Key,
+    tag: []const u8 = "",
+    title: []const u8,
+    icon: command.Icon,
+    selected: bool = false,
+    /// Only the icon shows.
+    narrow: bool = false,
+    height: f32,
+    disabled: bool = false,
+    tab_index: u16 = 1,
+};
+
+/// A page of the rail: its icon, and its title unless narrow. The chosen page keeps its fill
+/// under the pointer; the keyboard focus shows as the hover fill. True when clicked.
+pub fn rail_row(ctx: *Context, options: RowOptions) Error!bool {
+    assert(std.math.isFinite(options.height) and options.height >= 0);
+    var row: RailRow = .{ .options = options };
+    try elements.mount(ctx, RailRow, &row, RailRow.render);
+    return row.clicked;
+}
+
+const RailRow = struct {
+    options: RowOptions,
+    clicked: bool = false,
+
+    fn render(row: *RailRow, window: *elements.Window, cx: *elements.Cx(RailRow)) elements.Element {
+        const options = row.options;
+        const hover: elements.Refine = .{ .bg = .hover };
+        const pixel = window.context().metrics.unit == .pixel;
+        const named = switch (options.key) {
+            .none => elements.div(),
+            .number => |number| elements.div().key(number),
+            .text => |name| elements.div().id(name),
+        };
+        const box = named.tag(options.tag).semantic(.button).focusable()
+            .tab_index(options.tab_index).disabled(options.disabled).w_full()
+            .h(.{ .fixed = options.height }).items_center().gap(.md).px(.md).overflow_x_hidden()
+            .bg(if (options.selected) .selection else .none)
+            .hover(if (options.selected) .{} else hover)
+            .focus(hover).rounded(if (pixel) .round else .none).on_click(cx.listener(click))
+            .child(elements.text(options.icon.glyph()).icon(options.icon).whitespace_nowrap()
+            .text_color(if (options.selected) .strong else .muted));
+        if (options.narrow) return box;
+        return box.child(elements.text(options.title).whitespace_nowrap());
+    }
+
+    fn click(row: *RailRow, _: *elements.Cx(RailRow)) void {
+        row.clicked = true;
+    }
+};
+
+pub const HitOptions = struct {
+    /// Tells the hits apart among the rows of the list.
+    key: u64,
+    tag: []const u8 = "",
+    title: []const u8,
+    /// The second line: where the setting is.
+    detail: []const u8,
+    selected: bool = false,
+    height: f32,
+    disabled: bool = false,
+    tab_index: u16 = 1,
+};
+
+pub const Hit = struct { fired: bool, hovered: bool };
+
+/// A search hit: the setting's title over the title of its page, in muted small text.
+pub fn hit_row(ctx: *Context, options: HitOptions) Error!Hit {
+    assert(std.math.isFinite(options.height) and options.height >= 0);
+    const row_id = try ctx.make_id(@src(), .{ .number = options.key });
+    const hit = try element.interact(ctx, @src(), row_id, .{
+        .tab_index = options.tab_index,
+        .disabled = options.disabled,
+    });
+    try element.box_open(ctx, row_id, .{
+        .direction = .column,
+        .width = .grow,
+        .height = .{ .fixed = options.height },
+        .tag = options.tag,
+        .semantic = .list_item,
+        .clip_x = true,
+        .padding_x = .md,
+        .align_y = .center,
+        .fill = hit_fill(hit, options.selected),
+        .radius = if (ctx.metrics.unit == .pixel) .round else .none,
+    });
+    _ = try element.label(ctx, @src(), options.title, .{ .wrap = .none });
+    _ = try element.label(ctx, @src(), options.detail, .{
+        .role = .small,
+        .color = .muted,
+        .wrap = .none,
+    });
+    element.box_end(ctx);
+    return .{ .fired = hit.fired(), .hovered = hit.hovered };
+}
+
+fn hit_fill(hit: element.Interaction, selected: bool) command.ColorToken {
+    if (hit.focused and hit.ring) return .hover;
+    if (selected) return .selection;
+    return if (hit.hovered) .hover else .none;
+}
+
+pub const SearchOptions = struct {
+    /// The field's tag; the icon and the hint add `_icon` and `_hint` to it.
+    tag: []const u8 = "",
+    /// The input holds the focus: the border takes the focus color.
+    focused: bool = false,
+};
+
+/// Opens the framed search field with its icon at the pixel frame. Draw the input of
+/// `search_input` in it, then call `search_end`.
+pub fn search_begin(ctx: *Context, options: SearchOptions) Error!elements.Tree {
+    assert(options.tag.len <= 80);
+    const pixels = ctx.metrics.unit == .pixel;
+    const scale = ctx.metrics.line / 20;
+    // A cell frame keeps a line between the two border lines.
+    const cell_height = ctx.metrics.line + 2 * ctx.metrics.gap(.sm);
+    var tree = elements.open(ctx);
+    const box = elements.div().tag(options.tag).w(.grow)
+        .h(.{ .fixed = if (pixels) SEARCH_HEIGHT * scale else cell_height }).items_center()
+        .px(if (pixels) .md else .sm).gap(if (pixels) .xs else .none)
+        .bg(if (pixels) ctx.options.theme.title_fill else .surface).border(.thin)
+        .border_color(if (options.focused) .border_focus else .border).overflow_x_hidden()
+        .rounded(if (pixels) .group else .inner);
+    // The tag bytes of the icon live until `begin_free` lowers the tree.
+    var bytes: TagBuffer = undefined;
+    if (pixels) {
+        const icon: command.Icon = .search;
+        _ = box.overlay_border().child(elements.div().w(.{ .fixed = SEARCH_ICON_WIDTH * scale })
+            .items_center().child(elements.text(icon.glyph())
+            .tag(suffix_tag(&bytes, options.tag, "_icon")).icon(icon)
+            .icon_size(.small).text_color(.muted).whitespace_nowrap()));
+    }
+    return tree.begin_free(ctx, box);
+}
+
+/// The input's look in the search field: no frame of its own, the placeholder "Search
+/// settings", which stays while it has the focus at the pixel frame.
+pub fn search_input(ctx: *Context, input: Input) Input {
+    const pixels = ctx.metrics.unit == .pixel;
+    const padding: f32 = @floatFromInt(ctx.metrics.space(.toolbar_pad));
+    const line = ctx.label_size(.{ .role = .ui }, " ").height;
+    return input.label("Search settings")
+        .placeholder("Search settings")
+        .placeholder_focused(pixels)
+        .embedded(true)
+        .embedded_padding(if (pixels) .toolbar_pad else .none)
+        .height(if (pixels) .{ .fixed = line + 2 * padding } else .grow);
+}
+
+pub const SearchEnd = struct {
+    tag: []const u8 = "",
+    /// Shows the "/" that gives the field the focus: the field is empty and has no focus.
+    hint: bool = false,
+};
+
+/// Draws the hint at the pixel frame and closes the field of `search_begin`.
+pub fn search_end(ctx: *Context, box: elements.Tree, options: SearchEnd) Error!void {
+    defer box.end(ctx);
+    if (!options.hint or ctx.metrics.unit != .pixel) return;
+    var bytes: TagBuffer = undefined;
+    _ = try element.label(ctx, @src(), "/", .{
+        .tag = suffix_tag(&bytes, options.tag, "_hint"),
+        .color = .faint_text,
+        .wrap = .none,
+    });
+}
+
+pub const BodyOptions = struct {
+    key: id.Key = .none,
+    tag: []const u8 = "",
+    content_tag: []const u8 = "",
+    reveal: ?id.Id = null,
+    /// False: a parent scroll area scrolls the body.
+    scrolls: bool = true,
+};
+
+/// Opens the column of the page's rows: up to `BODY_WIDTH_MAX` wide, aligned left. Close with
+/// `body_end`.
+pub fn body_begin(ctx: *Context, src: SourceLocation, options: BodyOptions) Error!id.Id {
+    return PageColumn.new()
+        .key(options.key)
+        .tag(options.tag)
+        .content_tag(options.content_tag)
+        .max_width(BODY_WIDTH_MAX)
+        .align_x(.start)
+        .reveal(options.reveal)
+        .scrolls(options.scrolls)
+        .begin(ctx, src);
+}
+
+pub fn body_end(ctx: *Context) void {
+    PageColumn.end(ctx);
 }
 
 fn move_cursor(ctx: *Context, cursor: *u32, count: u32) void {
@@ -370,8 +666,8 @@ fn detail(
         old_height.* = measured_height;
         ctx.refresh(@src());
     }
-    _ = try PageColumn.new().scrolls(false).begin(ctx, @src());
-    defer PageColumn.end(ctx);
+    _ = try body_begin(ctx, @src(), .{ .scrolls = false });
+    defer body_end(ctx);
     _ = try element.label(ctx, @src(), page.title, .{ .role = .h2 });
     var visible: std.StaticBitSet(ITEMS_MAX) = .full;
     if (matches) |list| {
@@ -413,19 +709,18 @@ fn draw_group(
     options: Options,
     result: *Result,
 ) Error!void {
-    _ = try element.box_begin(ctx, @src(), .{
-        .key = .{ .number = number },
-        .direction = .column,
-        .width = .grow,
-        .fill = if (group.variant == .surface) .surface else .none,
-        .padding_x = if (group.variant == .surface) .md else .none,
-        .gap = .sm,
-    });
-    defer ctx.close();
-    try SectionHeader.new(group.title).show(ctx, @src());
+    // The heading and the description stand over the frame of the rows.
+    try SectionHeader.new(group.title).key(.{ .number = number }).show(ctx, @src());
     if (group.description.len > 0) {
-        _ = try element.label(ctx, @src(), group.description, .{ .color = .muted, .role = .small });
+        _ = try element.label(ctx, @src(), group.description, .{
+            .key = .{ .number = number },
+            .color = .muted,
+            .role = .small,
+        });
     }
+    _ = try Card.new().variant(.group).key(.{ .number = number })
+        .accessible_label(group.title).begin(ctx, @src());
+    defer Card.end(ctx);
     for (group.items.first..group.items.end) |index| {
         if (!visible.isSet(index)) continue;
         var bytes: TagBuffer = undefined;
@@ -477,6 +772,13 @@ fn validate(model: *const Model) void {
 }
 
 const TagBuffer = [104]u8;
+
+fn suffix_tag(bytes: *TagBuffer, prefix: []const u8, suffix: []const u8) []const u8 {
+    if (prefix.len == 0) return "";
+    assert(prefix.len <= 80);
+    assert(suffix.len <= 12);
+    return std.mem.print(bytes, "{s}{s}", .{ prefix, suffix }) catch unreachable;
+}
 
 fn part_tag(bytes: *TagBuffer, prefix: []const u8, part: []const u8, index: ?u32) []const u8 {
     if (prefix.len == 0) return "";
