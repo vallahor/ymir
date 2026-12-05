@@ -2616,6 +2616,9 @@ pub const App = struct {
             .create,
             .worker_read,
             .worker_poll,
+            .palette_load,
+            .write_setting,
+            .set_worker_model,
             .list_paths,
             .read_path,
             .read_plan,
@@ -3161,7 +3164,7 @@ pub const App = struct {
         const github_settings = app.settings_window.shown and
             app.settings_window.schema_page == .github;
         if (!github_settings) app.pulls.draft.clear();
-        if (app.settings_window.shown and !github_settings and (card_row != null or worker_view)) {
+        if (app.settings_window.shown and !github_settings and card_row != null) {
             app.settings_window.reset();
             app.palette.close();
             ctx.focus = .none;
@@ -3185,7 +3188,7 @@ pub const App = struct {
                 }
             }
             app.show_theme(ctx);
-            try app.draw_settings(ctx, worker_view);
+            try app.draw_settings(ctx);
         } else if (settings.closed == .outside_press) {
             app.palette.close();
             app.settings_window.select = .{};
@@ -3204,9 +3207,9 @@ pub const App = struct {
         const parent_info = app.lineage_parent();
         var owner_choice: ?crumb_menu_file.Choice = null;
         if (app.crumb_menu.anchor != .none) {
-            const modal_waits = !worker_view and app.popup_style == .modal and
-                (card_row != null or grammars_shown or (app.palette.shown and
-                    !app.palette.from_footer));
+            const modal_waits = app.popup_style == .modal and
+                ((!worker_view and (card_row != null or grammars_shown)) or
+                    (app.palette.shown and !app.palette.from_footer));
             if (modal_waits) {
                 // This input was sent to the visible menu, not to the incoming modal.
                 app.crumb_menu = .{};
@@ -3273,7 +3276,12 @@ pub const App = struct {
         if (blocking_modal or settings.card != null) {
             // Modal dialogs own keyboard and paste events when open.
         } else if (worker_view) {
-            try app.take_keys(ctx);
+            if (app.palette.shown and !app.palette.from_footer) {
+                try app.palette_keys(ctx);
+            } else {
+                try app.take_keys(ctx);
+                if (app.palette.shown and !app.palette.from_footer) try app.palette_keys(ctx);
+            }
         } else if (card_row) |row| {
             if (confirm_guarded) {
                 for (ctx.frame_events()) |*event| {
@@ -3342,8 +3350,10 @@ pub const App = struct {
         app.show_theme(ctx);
         // A key of this frame may have changed the card's mode.
         const notice = app.grammars.notice();
-        const popup: Popup = if (worker_view or settings.card != null)
+        const popup: Popup = if (settings.card != null)
             .none
+        else if (worker_view)
+            if (app.palette.shown and !app.palette.from_footer) .palette else .none
         else if (card_row != null)
             .card
         else if (app.grammars.visible() and !notice)
@@ -5061,6 +5071,7 @@ pub const App = struct {
         // never Main's composer or request card. On return, input resumes next frame.
         if (app.active_worker_tab() != null or before != null) {
             if (app.active_worker_tab()) |tab| try app.draw_worker(ctx, tab, center);
+            if (popup != .none) try app.draw_popup(ctx, popup, card_row);
             if (flow) |box| {
                 box.end(ctx);
                 ymui.column_end(ctx);
@@ -5998,7 +6009,7 @@ pub const App = struct {
         if (app.settings_window.shown) app.settings_window.schema_page = previous;
     }
 
-    fn draw_settings(app: *App, ctx: *Context, worker_view: bool) Error!void {
+    fn draw_settings(app: *App, ctx: *Context) Error!void {
         const rich_before = app.view.chat_rich_blocks;
         var motion: settings_file.Motion = .{
             .enabled = ctx.reduce_motion,
@@ -6044,7 +6055,7 @@ pub const App = struct {
             &app.auto_skills,
             &app.auto_skills_project,
             &app.toasts,
-            app.current() != null and !worker_view,
+            app.current() != null,
         );
         app.worker_bar_bottom = app.client_settings.worker_bar_bottom;
         app.workers_max = worker_opts.workers_max;
@@ -6072,24 +6083,17 @@ pub const App = struct {
         ctx: *Context,
         page: ?@import("settings_index.zig").Page,
     ) void {
-        const workspace_page = page == .github or page == .appearance or
-            (page == .skills and app.install_skills.available);
-        if (!workspace_page and app.active_worker_tab() != null) {
-            app.composer.set_notice(.info, "Open a main session to change its settings", .{});
-        } else {
-            app.palette.close();
-            if (page) |target| {
-                app.settings_window.open_page(target);
-            } else app.settings_window.open();
-            if (app.current() != null and !app.palette.loaded) app.ask(.palette_load);
-            ctx.focus = .none;
-        }
+        app.palette.close();
+        if (page) |target| {
+            app.settings_window.open_page(target);
+        } else app.settings_window.open();
+        if (app.current() != null and !app.palette.loaded) app.ask(.palette_load);
+        ctx.focus = .none;
         ctx.refresh(@src());
     }
 
     /// ⌘K: workspace actions, plus session actions when Main is open.
     fn open_command_palette(app: *App, ctx: *Context) void {
-        if (app.active_worker_tab() != null) return;
         app.palette.open_command();
         app.palette.workspace_actions_only = app.current() == null;
         app.palette.can_copy_session_path = app.session_path_len != 0;
