@@ -289,7 +289,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .check = .{
         .fields = &.{"paths"},
-        .usage = "check{paths={\"src/a.zig\"}}",
+        .usage = "check{paths={...}}",
         .returns = "ok:boolean, text:string, items",
     },
     .tests = .{
@@ -7616,6 +7616,7 @@ test "codemode helpers: every helper has a usage line and a return text" {
         try std.testing.expect(spec.usage.len > 0);
         try std.testing.expect(spec.returns.len > 0);
     }
+    try std.testing.expectEqualStrings("check{paths={...}}", SPECS.get(.check).usage);
     try std.testing.expectEqual(Helper.pick, helper_of("pick").?);
     try std.testing.expectEqual(@as(?Helper, null), helper_of("pik"));
     try std.testing.expect(is_coordination(.plan));
