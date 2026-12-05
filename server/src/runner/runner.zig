@@ -6031,22 +6031,39 @@ fn files_find(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
     const asked = params.limit orelse FIND_LIMIT_DEFAULT;
     if (asked < 1) return runner.reply_path(message.id, "limit", "limit: at least 1");
     const limit: u32 = @intCast(@min(asked, FIND_LIMIT_MAX));
-    if (try @import("../harness/files.zig").path_query_base(
+    const path_query: ?harness_files.PathQuery = switch (try harness_files.resolve_path_query(
         arena,
+        runner.io,
         runner.root,
         runner.home,
         query,
-    )) |base| {
-        if (!try runner.policy.allows_read(arena, base)) {
-            return runner.reply(
-                message.id,
-                protocol.XFilesFindResult{ .paths = &.{}, .backend = .builtin },
-            );
-        }
-    }
+    )) {
+        .not_path => null,
+        .unavailable => return runner.reply(
+            message.id,
+            protocol.XFilesFindResult{ .paths = &.{}, .backend = .builtin },
+        ),
+        .resolved => |res| blk: {
+            if (!try runner.policy.allows_read(arena, res.query.base)) {
+                return runner.reply(
+                    message.id,
+                    protocol.XFilesFindResult{ .paths = &.{}, .backend = .builtin },
+                );
+            }
+            if (res.raw_real) |raw_real| {
+                if (!try runner.policy.allows_read(arena, raw_real)) {
+                    return runner.reply(
+                        message.id,
+                        protocol.XFilesFindResult{ .paths = &.{}, .backend = .builtin },
+                    );
+                }
+            }
+            break :blk res.query;
+        },
+    };
     const finds = try runner.finds_of();
     finds.start(
-        .{ .id = message.id.json, .query = query, .limit = limit },
+        .{ .id = message.id.json, .query = query, .limit = limit, .path_query = path_query },
         runner.find_wake,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -6066,6 +6083,7 @@ fn finds_of(runner: *Runner) error{OutOfMemory}!*Finds {
         runner.grammar_store,
         runner.root,
         runner.home,
+        runner.policy.gate,
     );
     runner.finds = made;
     return made;

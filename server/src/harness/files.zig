@@ -3,6 +3,7 @@
 //! checked the call against the policy before it came here.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Io = std.Io;
 const catalog = @import("catalog.zig");
@@ -97,6 +98,10 @@ pub const Search = struct {
     script: bool = false,
     /// User home folder for `@~/` path queries; empty disables `~` expansion.
     home: []const u8 = "",
+    /// Policy gate for path-query read checks; outlives the search call. Null skips filtering.
+    policy_gate: ?*PolicyGate = null,
+    /// Pre-resolved and policy-checked path query from the caller; avoids a second parse.
+    path_query: ?PathQuery = null,
 };
 
 const PolicyGate = @import("../policy/gate.zig");
@@ -1786,7 +1791,9 @@ fn canonical_search_admits(
 ) error{OutOfMemory}!bool {
     if (rules.env_file(real)) return false;
     if (context.search_scope orelse context.library_scope) |scope| {
-        if (roots) |memo| return context.policy_gate.?.allows_read_in(arena, memo, real);
+        if (roots) |memo| {
+            return path_query_admits(arena, context.io, context.policy_gate.?, memo, real);
+        }
         if ((try scope.check(scope.context, arena, real)).len > 0) return false;
     }
     return true;
@@ -1922,13 +1929,20 @@ fn walk_until_with(
     var result: Walk = .{};
     // The walk enters no link: the real path of an entry is the real start, the folders
     // between and the name. Resolved once; null admits no entry, as each lookup would fail.
-    const real_start: ?[]const u8 = if (access == null) null else Io.Dir.cwd().realPathFileAlloc(
-        io,
-        start,
-        arena,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => null,
+    const real_start: ?[]const u8 = if (access == null) null else blk: {
+        const resolved = Io.Dir.cwd().realPathFileAlloc(io, start, arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break :blk null,
+        };
+        const disp = platform_paths.display_path(
+            arena,
+            platform_paths.Os.native,
+            resolved,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break :blk null,
+        };
+        break :blk canonical_real_path(io, disp);
     };
     const found = if (access) |context| try search_roots(arena, context) else null;
     const roots = if (found) |*memo| memo else null;
@@ -2260,54 +2274,124 @@ fn search_files_finder(
 }
 
 const PATH_LS_MAX: u32 = 5000;
+const MACOS_DATA_VOLUME = "/System/Volumes/Data";
 
-const PathQuery = struct {
+/// Parsed path query (`~/`, `/`, `../`, `~`, `..`) with its canonical real base folder.
+pub const PathQuery = struct {
     base: []const u8,
     prefix: []const u8,
     rest: []const u8,
     wide: bool,
 };
 
-/// A path query (`@~/`, `@/`, `@../`, `@~`, `@..`): resolves its folder and splits the typed
-/// prefix from the remaining filter (reference: src/gui/app_mention.odin:389-410).
-pub fn path_query_base(
-    arena: std.mem.Allocator,
-    root: []const u8,
-    home: []const u8,
-    query: []const u8,
-) error{OutOfMemory}!?[]const u8 {
-    const pq = (try path_query_of(arena, root, home, query)) orelse return null;
-    return pq.base;
+/// Result of resolving a mention query as a filesystem path query.
+pub const PathQueryResolution = union(enum) {
+    not_path,
+    unavailable,
+    resolved: struct {
+        query: PathQuery,
+        /// Real path before macOS firmlink normalization, when different from `query.base`.
+        raw_real: ?[]const u8 = null,
+    },
+};
+
+/// On macOS, `/System/Volumes/Data/<rest>` aliases `/<rest>` across APFS firmlinks. When both
+/// paths resolve to the same inode, return `/<rest>` so policy locks and rules apply uniformly.
+fn canonical_real_path(io: Io, real: []const u8) []const u8 {
+    if (builtin.os.tag != .macos) return real;
+    if (!std.mem.startsWith(u8, real, MACOS_DATA_VOLUME ++ "/")) return real;
+    const alias = real[MACOS_DATA_VOLUME.len..];
+    const real_stat = Io.Dir.cwd().statFile(io, real, .{}) catch return real;
+    const alias_stat = Io.Dir.cwd().statFile(io, alias, .{}) catch return real;
+    if (real_stat.inode == alias_stat.inode) return alias;
+    return real;
 }
 
-fn path_query_of(
+/// Resolves a path query (`~/`, `/`, `../`, `~`, `..`) to the canonical real path of its base
+/// folder and splits the typed prefix from the remaining filter.
+pub fn resolve_path_query(
     arena: std.mem.Allocator,
+    io: Io,
     root: []const u8,
     home: []const u8,
     query: []const u8,
-) error{OutOfMemory}!?PathQuery {
+) error{OutOfMemory}!PathQueryResolution {
     const is_path = std.mem.startsWith(u8, query, "~/") or
         std.mem.startsWith(u8, query, "/") or
         std.mem.startsWith(u8, query, "../") or
         std.mem.eql(u8, query, "~") or
         std.mem.eql(u8, query, "..");
-    if (!is_path) return null;
+    if (!is_path) return .not_path;
     const prefix, const rest = if (std.mem.findScalarLast(u8, query, '/')) |cut|
         .{ query[0 .. cut + 1], query[cut + 1 ..] }
     else
         .{ try std.fmt.allocPrint(arena, "{s}/", .{query}), "" };
     const raw = if (std.mem.startsWith(u8, prefix, "~/")) blk: {
-        if (home.len == 0) return null;
+        if (home.len == 0) return .unavailable;
         break :blk try std.fmt.allocPrint(arena, "{s}{s}", .{ home, prefix[1..] });
     } else if (std.mem.startsWith(u8, prefix, "/"))
         prefix
     else
         try std.fmt.allocPrint(arena, "{s}/{s}", .{ root, prefix });
-    const base = try std.fs.path.resolve(arena, &.{raw});
+    if (std.mem.findScalar(u8, raw, 0) != null) return .unavailable;
+    const lexical = try std.fs.path.resolve(arena, &.{raw});
+    const resolved = Io.Dir.cwd().realPathFileAlloc(io, lexical, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .unavailable,
+    };
+    const disp = platform_paths.display_path(
+        arena,
+        platform_paths.Os.native,
+        resolved,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .unavailable,
+    };
+    const base = canonical_real_path(io, disp);
+    const raw_real: ?[]const u8 = if (base.ptr != disp.ptr) disp else null;
+    const real_home: []const u8 = if (home.len == 0) "" else blk: {
+        const home_res = Io.Dir.cwd().realPathFileAlloc(io, home, arena) catch break :blk home;
+        const home_disp = platform_paths.display_path(
+            arena,
+            platform_paths.Os.native,
+            home_res,
+        ) catch break :blk home;
+        break :blk canonical_real_path(io, home_disp);
+    };
     const wide = rest.len == 0 or
-        (home.len > 0 and std.mem.eql(u8, base, home)) or
-        std.mem.eql(u8, base, "/");
-    return .{ .base = base, .prefix = prefix, .rest = rest, .wide = wide };
+        (home.len > 0 and (std.mem.eql(u8, base, home) or std.mem.eql(u8, base, real_home))) or
+        std.mem.eql(u8, base, "/") or
+        (builtin.os.tag == .macos and std.mem.eql(u8, base, MACOS_DATA_VOLUME));
+    return .{ .resolved = .{
+        .query = .{ .base = base, .prefix = prefix, .rest = rest, .wide = wide },
+        .raw_real = raw_real,
+    } };
+}
+
+fn path_query_admits(
+    arena: std.mem.Allocator,
+    io: Io,
+    gate: *PolicyGate,
+    roots: *const PolicyGate.ReadRoots,
+    real: []const u8,
+) error{OutOfMemory}!bool {
+    if (rules.env_file(real)) return false;
+    if (!try gate.allows_read_in(arena, roots, real)) return false;
+    const alias = canonical_real_path(io, real);
+    if (alias.ptr != real.ptr) {
+        if (rules.env_file(alias)) return false;
+        if (!try gate.allows_read_in(arena, roots, alias)) return false;
+    }
+    return true;
+}
+
+fn path_gate_refusal(
+    ptr: *anyopaque,
+    scratch: std.mem.Allocator,
+    path: []const u8,
+) error{OutOfMemory}![]const u8 {
+    const gate: *PolicyGate = @ptrCast(@alignCast(ptr));
+    return if (try gate.allows_read(scratch, path)) "" else "denied";
 }
 
 const LsEntry = struct {
@@ -2333,14 +2417,32 @@ fn ranked_path_query(
             else => return .{ .paths = &.{}, .backend = .builtin },
         };
         defer dir.close(io);
+        const roots: ?PolicyGate.ReadRoots = if (search.policy_gate) |gate|
+            try gate.read_roots(arena)
+        else
+            null;
+        const roots_ptr: ?*const PolicyGate.ReadRoots = if (roots) |*memo| memo else null;
         var entries: std.ArrayList(LsEntry) = .empty;
         var it = dir.iterate();
         while (it.next(io) catch null) |entry| {
             try search.stop.check();
             if (entries.items.len >= PATH_LS_MAX) break;
+            if (rules.env_file(entry.name)) continue;
+            if (entry.kind == .sym_link) continue;
+            const full = try std.fs.path.join(arena, &.{ q.base, entry.name });
+            var is_dir = entry.kind == .directory;
+            if (entry.kind == .unknown) {
+                const st = Io.Dir.cwd().statFile(io, full, .{ .follow_symlinks = false }) catch
+                    continue;
+                if (st.kind == .sym_link) continue;
+                is_dir = st.kind == .directory;
+            }
+            if (search.policy_gate) |gate| {
+                if (!try path_query_admits(arena, io, gate, roots_ptr.?, full)) continue;
+            }
             try entries.append(arena, .{
                 .name = try arena.dupe(u8, entry.name),
-                .dir = entry.kind == .directory,
+                .dir = is_dir,
             });
         }
         std.mem.sort(LsEntry, entries.items, {}, ls_entry_less);
@@ -2382,13 +2484,24 @@ fn ranked_path_query(
         }
         return .{ .paths = out.items, .backend = .builtin };
     }
+    var access_ctx: Context = undefined;
+    const access: ?*const Context = if (search.policy_gate) |gate| blk: {
+        access_ctx = .{
+            .io = io,
+            .root = q.base,
+            .home = search.home,
+            .policy_gate = gate,
+            .search_scope = .{ .context = gate, .check = path_gate_refusal },
+        };
+        break :blk &access_ctx;
+    } else null;
     const walked = try walk_until_with(
         arena,
         io,
         q.base,
         q.base,
         search.stop,
-        null,
+        access,
         null,
         .visible,
     );
@@ -2410,8 +2523,25 @@ pub fn ranked_files(
 ) Searcher.Error!Ranked {
     assert(limit >= 1);
     assert(query.len <= rank.QUERY_BYTES_MAX);
-    if (try path_query_of(arena, root, search.home, query)) |pq| {
+    if (search.path_query) |pq| {
         return ranked_path_query(arena, io, search, pq, limit);
+    }
+    switch (try resolve_path_query(arena, io, root, search.home, query)) {
+        .not_path => {},
+        .unavailable => return .{ .paths = &.{}, .backend = .builtin },
+        .resolved => |res| {
+            if (search.policy_gate) |gate| {
+                if (!try gate.allows_read(arena, res.query.base)) {
+                    return .{ .paths = &.{}, .backend = .builtin };
+                }
+                if (res.raw_real) |raw_real| {
+                    if (!try gate.allows_read(arena, raw_real)) {
+                        return .{ .paths = &.{}, .backend = .builtin };
+                    }
+                }
+            }
+            return ranked_path_query(arena, io, search, res.query, limit);
+        },
     }
     if (search.searcher) |searcher| {
         if (try searcher.ranked(arena, query, limit, search.stop)) |paths| covered: {
