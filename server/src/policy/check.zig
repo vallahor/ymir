@@ -4392,3 +4392,73 @@ test "pw3 n1: failed root open refuses file_write instead of falling back" {
     try testing.expect(outcome.write_target == null);
     try testing.expect(std.mem.find(u8, outcome.text, "cannot bind") != null);
 }
+
+test "pw3 b1: unreadable leaf case variant is denied on case-insensitive volume" {
+    // skip: requires POSIX chmod (not supported on Windows).
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/secrets.env", .data = "KEY=1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/plain.env", .data = "KEY=1\n" });
+    // skip: requires a case-insensitive volume (macOS APFS).
+    if (tmp.dir.statFile(io, "work/SECRETS.ENV", .{})) |_| {} else |_| {
+        return error.SkipZigTest;
+    }
+
+    const real_z: [*:0]const u8 = @ptrCast(
+        (try arena.print("{s}/work/secrets.env\x00", .{base})).ptr,
+    );
+    defer _ = std.c.chmod(real_z, 0o600);
+
+    const work = try std.fs.path.join(arena, &.{ base, "work" });
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"allow\":\"file.write **\"}," ++
+            "{\"deny\":\"file.write secrets.env\",\"why\":\"secrets stay manual\"}," ++
+            "{\"deny\":\"file.write plain.env\",\"why\":\"plain stays manual\"}]}"},
+        .{ .workspace = work, .home = base },
+    );
+    defer policy.deinit();
+
+    const secrets_real = try arena.print("{s}/work/secrets.env", .{base});
+    const plain_real = try arena.print("{s}/work/plain.env", .{base});
+
+    // Check both mode 0o200 (write-only) and mode 0o000 (no permissions).
+    for ([_]std.c.mode_t{ 0o200, 0o000 }) |mode| {
+        try testing.expectEqual(@as(c_int, 0), std.c.chmod(real_z, mode));
+        const cases = [_]struct { typed: []const u8, expected: []const u8 }{
+            .{ .typed = "secrets.env", .expected = secrets_real },
+            .{ .typed = "PLAIN.ENV", .expected = plain_real },
+            .{ .typed = "SECRETS.ENV", .expected = secrets_real },
+        };
+        for (cases) |c| {
+            const path = try arena.print("{s}/work/{s}", .{ base, c.typed });
+            const args = try arena.print("{{\"path\":\"{s}\",\"content\":\"PWNED\\n\"}}", .{path});
+            var outcome = try check_bound(
+                arena,
+                &policy,
+                .{ .tool = "write", .args = args },
+                .main,
+                .{ .io = io },
+                .{},
+                true,
+            );
+            defer if (outcome.write_target) |*t| t.deinit(io);
+            try testing.expectEqual(Decision.deny, outcome.decision);
+            try testing.expectEqualStrings(c.expected, outcome.actions[0].target);
+            try testing.expect(outcome.write_target == null);
+        }
+    }
+
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(real_z, 0o600));
+    var buf: [64]u8 = undefined;
+    const on_disk = try tmp.dir.realPathFileAlloc(io, "work/secrets.env", arena);
+    try testing.expectEqualStrings("secrets.env", std.fs.path.basename(on_disk));
+    try testing.expectEqualStrings("KEY=1\n", try tmp.dir.readFile(io, "work/secrets.env", &buf));
+}

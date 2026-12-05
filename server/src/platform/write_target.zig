@@ -25,6 +25,8 @@ const LEAF_BYTES_MAX: usize = 1024;
 pub const TEMP_ATTEMPTS_MAX: u32 = 16;
 /// Maximum EINTR retries on a raw POSIX openat syscall.
 const INTR_RETRIES_MAX: u32 = 16;
+/// Maximum directory entries scanned when resolving an existing leaf's on-disk name.
+const DIR_SCAN_ENTRIES_MAX: u32 = 262_144;
 
 /// Errors when opening or preparing the parent directory handle for a write.
 pub const ParentError = error{
@@ -471,6 +473,7 @@ const FolderStep = union(enum) {
 const LeafName = union(enum) {
     name: []const u8,
     sym_link,
+    cannot_bind,
 };
 
 fn walk_parent(
@@ -572,6 +575,7 @@ fn walk_parent(
                     hops += 1;
                     continue;
                 },
+                .cannot_bind => return .cannot_bind,
             }
         }
 
@@ -590,8 +594,9 @@ fn walk_parent(
     return .unresolved_link;
 }
 
-/// Returns the on-disk spelling of an existing non-link leaf inside `dir` by querying the kernel
-/// on a no-follow handle. When `leaf` does not exist yet, returns the typed `leaf` unchanged.
+/// Returns the on-disk spelling of an existing non-link leaf inside `dir` without requiring
+/// read permission on the leaf. Returns the typed `leaf` only when `leaf` does not exist yet;
+/// fails closed with `.cannot_bind` if an existing leaf's on-disk name cannot be obtained.
 fn resolve_real_leaf(
     arena: Allocator,
     io: Io,
@@ -599,43 +604,341 @@ fn resolve_real_leaf(
     base_real: []const u8,
     leaf: []const u8,
 ) Allocator.Error!LeafName {
-    if (open_read_nofollow_in(io, dir, leaf)) |opened| {
-        defer opened.file.close(io);
-        var file_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const len = opened.file.realPath(io, &file_buf) catch return .{ .name = leaf };
-        const base = std.fs.path.basename(file_buf[0..len]);
-        if (valid_leaf(base)) return .{ .name = try arena.dupe(u8, base) };
-        return .{ .name = leaf };
-    } else |err| switch (err) {
-        error.SymLinkLeaf => return .sym_link,
-        error.FileNotFound => return .{ .name = leaf },
-        error.IsDir => {
-            const sub = dir.openDir(io, leaf, .{ .follow_symlinks = false }) catch
-                return .{ .name = leaf };
-            defer sub.close(io);
-            if (builtin.os.tag == .windows and is_reparse_handle(sub.handle)) return .sym_link;
-            var sub_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const len = sub.realPath(io, &sub_buf) catch return .{ .name = leaf };
-            const base = std.fs.path.basename(sub_buf[0..len]);
-            if (valid_leaf(base)) return .{ .name = try arena.dupe(u8, base) };
-            return .{ .name = leaf };
-        },
-        error.AccessDenied, error.PermissionDenied => {
-            _ = stat_leaf_nofollow(io, dir, leaf) catch |stat_err| {
-                if (stat_err == error.SymLinkLeaf) return .sym_link;
-                return .{ .name = leaf };
-            };
-            var file_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const len = dir.realPathFile(io, leaf, &file_buf) catch return .{ .name = leaf };
-            const full = file_buf[0..len];
-            const parent = std.fs.path.dirname(full) orelse return .{ .name = leaf };
-            if (!std.mem.eql(u8, parent, base_real)) return .{ .name = leaf };
-            const base = std.fs.path.basename(full);
-            if (valid_leaf(base)) return .{ .name = try arena.dupe(u8, base) };
-            return .{ .name = leaf };
-        },
-        else => return .{ .name = leaf },
+    if (builtin.os.tag == .windows) {
+        return resolve_real_leaf_windows(arena, io, dir, base_real, leaf);
     }
+    return resolve_real_leaf_posix(arena, io, dir, base_real, leaf);
+}
+
+const FastLeafLookup = union(enum) {
+    name: []const u8,
+    sym_link,
+    scan_dir,
+    cannot_bind,
+};
+
+fn resolve_real_leaf_posix(
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    base_real: []const u8,
+    leaf: []const u8,
+) Allocator.Error!LeafName {
+    if (!valid_leaf(leaf)) return .cannot_bind;
+    const st = dir.statFile(io, leaf, .{ .follow_symlinks = false }) catch |err| {
+        return switch (err) {
+            error.FileNotFound => .{ .name = leaf },
+            error.SymLinkLoop => .sym_link,
+            else => .cannot_bind,
+        };
+    };
+    if (st.kind == .sym_link) return .sym_link;
+
+    if (comptime builtin.os.tag.isDarwin()) {
+        switch (try lookup_leaf_darwin(arena, dir, leaf, st)) {
+            .name => |name| return .{ .name = name },
+            .sym_link => return .sym_link,
+            .scan_dir => {},
+            .cannot_bind => return .cannot_bind,
+        }
+    } else if (comptime builtin.os.tag == .linux) {
+        switch (try lookup_leaf_linux(arena, io, dir, base_real, leaf, st)) {
+            .name => |name| return .{ .name = name },
+            .sym_link => return .sym_link,
+            .scan_dir => {},
+            .cannot_bind => return .cannot_bind,
+        }
+    }
+
+    return scan_dir_for_leaf(arena, io, dir, leaf, st.inode);
+}
+
+const DarwinAttrList = extern struct {
+    bitmapcount: u16,
+    reserved: u16 = 0,
+    commonattr: u32,
+    volattr: u32 = 0,
+    dirattr: u32 = 0,
+    fileattr: u32 = 0,
+    forkattr: u32 = 0,
+};
+
+const DarwinAttrRef = extern struct {
+    dataoffset: i32,
+    length: u32,
+};
+
+const DarwinAttrBuf = extern struct {
+    length: u32,
+    name_ref: DarwinAttrRef,
+    obj_type: u32,
+    name_data: [1024]u8,
+};
+
+const DARWIN_ATTR_BIT_MAP_COUNT: u16 = 5;
+const DARWIN_ATTR_CMN_NAME: u32 = 0x0000_0001;
+const DARWIN_ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
+const DARWIN_FSOPT_NOFOLLOW: c_ulong = 0x0000_0001;
+const DARWIN_VTYPE_LNK: u32 = 5;
+
+extern "c" fn getattrlistat(
+    dirfd: std.c.fd_t,
+    path: [*:0]const u8,
+    attrList: *DarwinAttrList,
+    attrBuf: *anyopaque,
+    attrBufSize: usize,
+    options: c_ulong,
+) c_int;
+
+fn lookup_leaf_darwin(
+    arena: Allocator,
+    dir: Io.Dir,
+    leaf: []const u8,
+    st: Io.File.Stat,
+) Allocator.Error!FastLeafLookup {
+    const name_z = std.posix.toPosixPath(leaf) catch return .cannot_bind;
+    var attr_list: DarwinAttrList = .{
+        .bitmapcount = DARWIN_ATTR_BIT_MAP_COUNT,
+        .commonattr = DARWIN_ATTR_CMN_NAME | DARWIN_ATTR_CMN_OBJTYPE,
+    };
+    var attr_buf: DarwinAttrBuf = undefined;
+    var got_ok = false;
+    for (0..INTR_RETRIES_MAX) |_| {
+        const rc = getattrlistat(
+            dir.handle,
+            &name_z,
+            &attr_list,
+            &attr_buf,
+            @sizeOf(DarwinAttrBuf),
+            DARWIN_FSOPT_NOFOLLOW,
+        );
+        if (rc == 0) {
+            got_ok = true;
+            break;
+        }
+        switch (std.c.errno(rc)) {
+            .INTR => continue,
+            .NOENT => return .cannot_bind,
+            .LOOP => return .sym_link,
+            else => return .scan_dir,
+        }
+    }
+    if (!got_ok) return .scan_dir;
+
+    const buf_bytes: []const u8 = std.mem.asBytes(&attr_buf);
+    const total_len: usize = attr_buf.length;
+    if (total_len < @offsetOf(DarwinAttrBuf, "name_data") or total_len > buf_bytes.len) {
+        return .scan_dir;
+    }
+    if (attr_buf.obj_type == DARWIN_VTYPE_LNK) return .sym_link;
+    if (attr_buf.name_ref.dataoffset < 0) return .scan_dir;
+    const ref_off: usize = @offsetOf(DarwinAttrBuf, "name_ref");
+    const data_start = std.math.add(
+        usize,
+        ref_off,
+        @as(usize, @intCast(attr_buf.name_ref.dataoffset)),
+    ) catch return .scan_dir;
+    const data_len: usize = attr_buf.name_ref.length;
+    const data_end = std.math.add(usize, data_start, data_len) catch return .scan_dir;
+    if (data_end > total_len) return .scan_dir;
+    const raw_name = std.mem.sliceTo(buf_bytes[data_start..data_end], 0);
+    if (!valid_leaf(raw_name)) return .scan_dir;
+
+    // On hard-linked files (nlink > 1), ATTR_CMN_NAME can report another link's name.
+    // Accept immediately only when single-link, directory, or exact-byte-equal; else scan dir.
+    if (st.nlink <= 1 or st.kind == .directory or std.mem.eql(u8, raw_name, leaf)) {
+        return .{ .name = try arena.dupe(u8, raw_name) };
+    }
+    return .scan_dir;
+}
+
+fn lookup_leaf_linux(
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    base_real: []const u8,
+    leaf: []const u8,
+    st: Io.File.Stat,
+) Allocator.Error!FastLeafLookup {
+    const c = std.c;
+    const name_z = std.posix.toPosixPath(leaf) catch return .cannot_bind;
+    const flags: c.O = .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true };
+    var fd: c.fd_t = -1;
+    for (0..INTR_RETRIES_MAX) |_| {
+        fd = c.openat(dir.handle, &name_z, flags);
+        if (fd >= 0) break;
+        switch (c.errno(fd)) {
+            .INTR => continue,
+            .NOENT => return .cannot_bind,
+            .LOOP => return .sym_link,
+            else => return .scan_dir,
+        }
+    }
+    if (fd < 0) return .scan_dir;
+    const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    defer file.close(io);
+
+    // On Linux, O_PATH | O_NOFOLLOW opens a symlink itself instead of returning ELOOP.
+    const fstat = file.stat(io) catch return .scan_dir;
+    if (fstat.kind == .sym_link) return .sym_link;
+
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = file.realPath(io, &file_buf) catch return .scan_dir;
+    const full = file_buf[0..len];
+    const parent = std.fs.path.dirname(full) orelse return .scan_dir;
+    if (!std.mem.eql(u8, parent, base_real)) return .scan_dir;
+    const base = std.fs.path.basename(full);
+    if (!valid_leaf(base)) return .scan_dir;
+    if (st.nlink <= 1 or st.kind == .directory or std.mem.eql(u8, base, leaf)) {
+        return .{ .name = try arena.dupe(u8, base) };
+    }
+    return .scan_dir;
+}
+
+fn scan_dir_for_leaf(
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    leaf: []const u8,
+    target_inode: Io.File.INode,
+) Allocator.Error!LeafName {
+    var it = dir.iterate();
+    var scanned: u32 = 0;
+    var case_match: ?[]u8 = null;
+    var sole_ino_match: ?[]u8 = null;
+    var ino_matches: u32 = 0;
+    var case_matches: u32 = 0;
+
+    while (scanned < DIR_SCAN_ENTRIES_MAX) {
+        const entry = (it.next(io) catch return .cannot_bind) orelse break;
+        scanned += 1;
+        if (!valid_leaf(entry.name)) continue;
+        if (std.mem.eql(u8, entry.name, leaf)) {
+            if (entry.kind == .sym_link) return .sym_link;
+            return .{ .name = try arena.dupe(u8, entry.name) };
+        }
+        if (entry.inode == target_inode) {
+            if (entry.kind == .sym_link) continue;
+            ino_matches += 1;
+            if (std.ascii.eqlIgnoreCase(entry.name, leaf)) {
+                case_matches += 1;
+                if (case_matches == 1) case_match = try arena.dupe(u8, entry.name);
+            } else if (ino_matches == 1) {
+                sole_ino_match = try arena.dupe(u8, entry.name);
+            }
+        }
+    } else {
+        return .cannot_bind;
+    }
+
+    if (case_matches == 1) return .{ .name = case_match.? };
+    if (ino_matches == 1) {
+        if (sole_ino_match) |name| return .{ .name = name };
+    }
+    return .cannot_bind;
+}
+
+const WinDirLookup = union(enum) {
+    name: []const u8,
+    missing,
+    sym_link,
+    fallback_handle,
+    cannot_bind,
+};
+
+fn has_windows_wildcard(name: []const u8) bool {
+    for (name) |ch| {
+        switch (ch) {
+            '*', '?', '<', '>', '"' => return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn resolve_real_leaf_windows(
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    base_real: []const u8,
+    leaf: []const u8,
+) Allocator.Error!LeafName {
+    if (!valid_leaf(leaf)) return .cannot_bind;
+    if (!has_windows_wildcard(leaf)) {
+        switch (try lookup_leaf_windows_dir(arena, dir, leaf)) {
+            .name => |name| return .{ .name = name },
+            .missing => return .{ .name = leaf },
+            .sym_link => return .sym_link,
+            .fallback_handle => {},
+            .cannot_bind => return .cannot_bind,
+        }
+    }
+    const opened = switch (open_any_windows_status(dir, leaf)) {
+        .opened => |file| file,
+        .missing => return .{ .name = leaf },
+        .cannot_bind => return .cannot_bind,
+    };
+    defer opened.close(io);
+    if (is_reparse_handle(opened.handle)) return .sym_link;
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = opened.realPath(io, &file_buf) catch return .cannot_bind;
+    const full = file_buf[0..len];
+    const parent = std.fs.path.dirname(full) orelse return .cannot_bind;
+    if (!std.mem.eql(u8, parent, base_real)) return .cannot_bind;
+    const base = std.fs.path.basename(full);
+    if (!valid_leaf(base)) return .cannot_bind;
+    return .{ .name = try arena.dupe(u8, base) };
+}
+
+fn lookup_leaf_windows_dir(
+    arena: Allocator,
+    dir: Io.Dir,
+    leaf: []const u8,
+) Allocator.Error!WinDirLookup {
+    const windows = std.os.windows;
+    if (leaf.len > LEAF_BYTES_MAX) return .cannot_bind;
+    var query_buf: [LEAF_BYTES_MAX]u16 = undefined;
+    const query_len = std.unicode.wtf8ToWtf16Le(&query_buf, leaf) catch return .cannot_bind;
+    const query_us = windows.UNICODE_STRING.init(query_buf[0..query_len]);
+
+    var info_buf: [4096]u8 align(@alignOf(windows.FILE_DIRECTORY_INFORMATION)) = undefined;
+    var io_status: windows.IO_STATUS_BLOCK = undefined;
+    const status = windows.ntdll.NtQueryDirectoryFile(
+        dir.handle,
+        null,
+        null,
+        null,
+        &io_status,
+        &info_buf,
+        @intCast(info_buf.len),
+        .Directory,
+        .TRUE,
+        &query_us,
+        .TRUE,
+    );
+    switch (status) {
+        .SUCCESS => {},
+        .NO_SUCH_FILE, .OBJECT_NAME_NOT_FOUND, .NO_MORE_FILES => return .missing,
+        .ACCESS_DENIED => return .fallback_handle,
+        else => return .cannot_bind,
+    }
+    const min_size = @offsetOf(windows.FILE_DIRECTORY_INFORMATION, "FileName");
+    if (io_status.Information < min_size) return .cannot_bind;
+    const info: *const windows.FILE_DIRECTORY_INFORMATION = @ptrCast(&info_buf);
+    if (info.FileAttributes.REPARSE_POINT) return .sym_link;
+    const name_bytes: usize = info.FileNameLength;
+    if (name_bytes == 0 or (name_bytes & 1) != 0) return .cannot_bind;
+    const name_end = std.math.add(usize, min_size, name_bytes) catch return .cannot_bind;
+    if (name_end > info_buf.len or name_end > io_status.Information) return .cannot_bind;
+    const wide_ptr: [*]const u16 = @ptrCast(&info.FileName);
+    const wide_name = wide_ptr[0 .. name_bytes / 2];
+    var utf8_buf: [LEAF_BYTES_MAX]u8 = undefined;
+    const utf8_len = std.unicode.calcWtf8Len(wide_name);
+    if (utf8_len > utf8_buf.len) return .cannot_bind;
+    const written = std.unicode.wtf16LeToWtf8(&utf8_buf, wide_name);
+    const got_name = utf8_buf[0..written];
+    if (!valid_leaf(got_name)) return .cannot_bind;
+    return .{ .name = try arena.dupe(u8, got_name) };
 }
 
 fn apply_link(
@@ -705,8 +1008,10 @@ fn build_path_from_base(
 }
 
 fn open_volume_root(io: Io, volume: []const u8) error{Failed}!Io.Dir {
-    const dir = Io.Dir.openDirAbsolute(io, volume, .{ .follow_symlinks = false }) catch
-        return error.Failed;
+    const dir = Io.Dir.openDirAbsolute(io, volume, .{
+        .follow_symlinks = false,
+        .iterate = true,
+    }) catch return error.Failed;
     errdefer dir.close(io);
     if (builtin.os.tag == .windows) {
         if (is_reparse_handle(dir.handle)) return error.Failed;
@@ -907,11 +1212,17 @@ fn open_read_windows(dir: Io.Dir, name: []const u8) OpenReadError!Io.File {
     };
 }
 
-fn open_any_windows(dir: Io.Dir, name: []const u8) ?Io.File {
+const WinOpenAny = union(enum) {
+    opened: Io.File,
+    missing,
+    cannot_bind,
+};
+
+fn open_any_windows_status(dir: Io.Dir, name: []const u8) WinOpenAny {
     const windows = std.os.windows;
-    if (name.len > LEAF_BYTES_MAX) return null;
+    if (name.len > LEAF_BYTES_MAX) return .cannot_bind;
     var name_buf: [LEAF_BYTES_MAX]u16 = undefined;
-    const length = std.unicode.wtf8ToWtf16Le(&name_buf, name) catch return null;
+    const length = std.unicode.wtf8ToWtf16Le(&name_buf, name) catch return .cannot_bind;
     var handle: windows.HANDLE = undefined;
     var io_status: windows.IO_STATUS_BLOCK = undefined;
     const status = windows.ntdll.NtCreateFile(
@@ -933,8 +1244,18 @@ fn open_any_windows(dir: Io.Dir, name: []const u8) ?Io.File {
         null,
         0,
     );
-    if (status != .SUCCESS) return null;
-    return .{ .handle = handle, .flags = .{ .nonblocking = false } };
+    return switch (status) {
+        .SUCCESS => .{ .opened = .{ .handle = handle, .flags = .{ .nonblocking = false } } },
+        .OBJECT_NAME_NOT_FOUND, .OBJECT_PATH_NOT_FOUND => .missing,
+        else => .cannot_bind,
+    };
+}
+
+fn open_any_windows(dir: Io.Dir, name: []const u8) ?Io.File {
+    return switch (open_any_windows_status(dir, name)) {
+        .opened => |file| file,
+        .missing, .cannot_bind => null,
+    };
 }
 
 fn is_reparse_handle(handle: std.os.windows.HANDLE) bool {
@@ -1185,4 +1506,108 @@ test "write target: missing parent swapped for link is refused and dangling chai
     const chain_path = try std.fs.path.join(arena, &.{ base, "work/link0" });
     const chain_res = try resolve(arena, io, chain_path, .{ .keep_handle = false });
     try testing.expect(chain_res == .unresolved_link);
+}
+
+test "write target: hard-linked leaf keeps its own entry name and unreadable leaf resolves" {
+    // skip: requires POSIX hard links and chmod (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "work/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/a.txt", .data = "A\n" });
+
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    const a_z: [*:0]const u8 = @ptrCast((try arena.print("{s}/work/a.txt\x00", .{base})).ptr);
+    const b_z: [*:0]const u8 = @ptrCast((try arena.print("{s}/work/sub/b.txt\x00", .{base})).ptr);
+    const z_z: [*:0]const u8 = @ptrCast((try arena.print("{s}/work/z.txt\x00", .{base})).ptr);
+    try testing.expectEqual(@as(c_int, 0), std.c.link(a_z, b_z));
+    try testing.expectEqual(@as(c_int, 0), std.c.link(a_z, z_z));
+
+    var buf: [32]u8 = undefined;
+    const names = [_][]const u8{ "work/a.txt", "work/sub/b.txt", "work/z.txt" };
+    for (names, 0..) |name, i| {
+        _ = try tmp.dir.readFile(io, names[(i + 1) % 3], &buf);
+        _ = try tmp.dir.readFile(io, names[(i + 2) % 3], &buf);
+        const path = try arena.print("{s}/{s}", .{ base, name });
+        const resolved = try resolve(arena, io, path, .{ .keep_handle = false });
+        try testing.expect(resolved == .bound);
+        try testing.expectEqualStrings(path, resolved.bound.policy_path);
+    }
+
+    // Write to hard link work/sub/b.txt must land in b.txt and never create work/sub/a.txt.
+    _ = try tmp.dir.readFile(io, "work/z.txt", &buf);
+    _ = try tmp.dir.readFile(io, "work/a.txt", &buf);
+    const typed = try arena.print("{s}/work/sub/b.txt", .{base});
+    var target = try open(arena, io, typed);
+    defer target.deinit(io);
+    try testing.expectEqualStrings("b.txt", target.leaf);
+    try target.write_atomic(io, "B2\n");
+    try testing.expectEqualStrings("B2\n", try tmp.dir.readFile(io, "work/sub/b.txt", &buf));
+    try testing.expectEqualStrings("A\n", try tmp.dir.readFile(io, "work/a.txt", &buf));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "work/sub/a.txt", .{}));
+
+    // On a case-insensitive volume, same-dir hard link and unreadable mode 0o000 leaf resolve.
+    if (tmp.dir.statFile(io, "work/Z.TXT", .{})) |_| {
+        const z_upper = try arena.print("{s}/work/Z.TXT", .{base});
+        const z_real = try arena.print("{s}/work/z.txt", .{base});
+        const z_res = try resolve(arena, io, z_upper, .{ .keep_handle = false });
+        try testing.expect(z_res == .bound);
+        try testing.expectEqualStrings(z_real, z_res.bound.policy_path);
+
+        try tmp.dir.writeFile(io, .{ .sub_path = "work/locked.env", .data = "S=1\n" });
+        const locked_z: [*:0]const u8 = @ptrCast(
+            (try arena.print("{s}/work/locked.env\x00", .{base})).ptr,
+        );
+        defer _ = std.c.chmod(locked_z, 0o600);
+        try testing.expectEqual(@as(c_int, 0), std.c.chmod(locked_z, 0o000));
+        const locked_upper = try arena.print("{s}/work/LOCKED.ENV", .{base});
+        const locked_real = try arena.print("{s}/work/locked.env", .{base});
+        const l_res = try resolve(arena, io, locked_upper, .{ .keep_handle = false });
+        try testing.expect(l_res == .bound);
+        try testing.expectEqualStrings(locked_real, l_res.bound.policy_path);
+    } else |_| {}
+}
+
+test "write target: existing leaf refuses with cannot_bind when name cannot be verified" {
+    // skip: requires POSIX dir iteration and stat vtable (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/secrets.env", .data = "KEY=1\n" });
+
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    // 1. Failing stat on leaf returns .cannot_bind (never falls back to typed leaf).
+    const FailStat = struct {
+        fn stat_file(
+            _: ?*anyopaque,
+            _: Io.Dir,
+            _: []const u8,
+            _: Io.Dir.StatFileOptions,
+        ) Io.Dir.StatFileError!Io.File.Stat {
+            return error.AccessDenied;
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.dirStatFile = FailStat.stat_file;
+    const failing_io: Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    const path = try arena.print("{s}/work/secrets.env", .{base});
+    const res = try resolve(arena, failing_io, path, .{ .keep_handle = false });
+    try testing.expect(res == .cannot_bind);
+
+    // 2. Directory scan with unmatched inode and different case fails closed with .cannot_bind.
+    const work_dir = try tmp.dir.openDir(io, "work", .{ .iterate = true });
+    defer work_dir.close(io);
+    const scan_res = try scan_dir_for_leaf(arena, io, work_dir, "SECRETS.ENV", 0);
+    try testing.expect(scan_res == .cannot_bind);
 }
