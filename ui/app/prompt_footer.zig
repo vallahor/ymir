@@ -160,9 +160,9 @@ pub fn draw(
     }
     if (attach_open) |open| {
         if (ctx.find_tag(@tagName(Control.attach))) |anchor| {
-            const result = try ymui.menu(ctx, @src(), anchor, open, &.{
+            const result = try ymui.Menu.new().side(.above).show(ctx, @src(), anchor, open, &.{
                 .{ .label = "Attach files…" },
-            }, .{ .side = .above });
+            });
             if (result.picked != null) action = .pick_files;
         }
     }
