@@ -123,6 +123,7 @@ const testing = std.testing;
 const Loop = @import("loop.zig");
 
 test "unix socket: a path over sun_path fails before any system call" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const too_long: [PATH_MAX + 1]u8 = @splat('a');
     try testing.expectError(error.SocketPathTooLong, listen(&too_long));
@@ -136,6 +137,7 @@ test "unix socket: a path over sun_path fails before any system call" {
 }
 
 test "unix socket: listen, connect and accept on the loop" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

@@ -414,6 +414,7 @@ fn stat_parent(io: Io, pid: i32) ?i32 {
 }
 
 test "proc tree: each end of a socket pair has an identity of its own" {
+    // skip: requires macOS or Linux.
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
     var pair: [2]std.c.fd_t = undefined;
     const made = std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair);

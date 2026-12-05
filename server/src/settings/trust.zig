@@ -752,6 +752,7 @@ fn fixture_git(arena: std.mem.Allocator, base: []const u8, args: []const []const
 }
 
 test "workspace trust: a new tree is untrusted until trust; trust is per working-tree root and lives in the state folder" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -801,6 +802,7 @@ test "workspace trust: a new tree is untrusted until trust; trust is per working
 }
 
 test "workspace trust: a saved host grants no trust for another root" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -828,6 +830,7 @@ test "workspace trust: a saved host grants no trust for another root" {
 }
 
 test "workspace trust: an alias preserves delimiters and a bogus marker is not a repository" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -852,6 +855,7 @@ test "workspace trust: an alias preserves delimiters and a bogus marker is not a
 }
 
 test "workspace trust: a Git toplevel that does not hold the opened folder is untrusted" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -873,6 +877,7 @@ test "workspace trust: a Git toplevel that does not hold the opened folder is un
 }
 
 test "workspace trust: a linked worktree is its own root" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -905,6 +910,7 @@ test "workspace trust: a linked worktree is its own root" {
 }
 
 test "workspace trust: a private reference store grants only explicit user consent" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -960,6 +966,7 @@ test "workspace trust: a private reference store grants only explicit user conse
 }
 
 test "workspace trust: a save for another tree never makes a migrated row effective" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -992,6 +999,7 @@ test "workspace trust: a save for another tree never makes a migrated row effect
 }
 
 test "workspace trust: no known-before rule: a project.db older than the store trusts nothing" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1044,6 +1052,7 @@ fn folder_snapshot(arena: std.mem.Allocator, folder: []const u8) ![]const u8 {
 }
 
 test "workspace trust: a read, a save and /ymir-trust refuse a store under an open folder" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -1081,6 +1090,7 @@ test "workspace trust: a read, a save and /ymir-trust refuse a store under an op
 }
 
 test "workspace trust: an unsafe ancestor refuses the save before any folder is made" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -1100,6 +1110,7 @@ test "workspace trust: an unsafe ancestor refuses the save before any folder is 
 }
 
 test "workspace trust: an unsafe store is untrusted, fails closed and is not written" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1144,6 +1155,7 @@ test "workspace trust: an unsafe store is untrusted, fails closed and is not wri
 }
 
 test "workspace trust: a process-only root trusts its tree and writes nothing" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1175,6 +1187,7 @@ test "workspace trust: a process-only root trusts its tree and writes nothing" {
 }
 
 test "workspace trust flags: process consent leaves existing store files and rows unchanged" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -1246,8 +1259,10 @@ test "workspace trust flags: process consent leaves existing store files and row
 
 // no reference test: git grep -n probe a0301b53d -- 'src/server_main/*_test.odin'
 test "workspace trust flags: invalid server arguments print full usage on stderr" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -1348,8 +1363,10 @@ test "workspace trust flags: invalid server arguments print full usage on stderr
 
 // no reference test: git grep -nE 'dispatch|--help' a0301b53d -- src/server_main
 test "P11 CLI: process trust can dispatch help" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -1382,8 +1399,10 @@ test "P11 CLI: process trust can dispatch help" {
 }
 
 test "workspace trust flags: a suffix argv error exits 2 before the save; no store file changes" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -1457,8 +1476,10 @@ test "workspace trust flags: a suffix argv error exits 2 before the save; no sto
 }
 
 test "workspace trust flags: the dispatched parser selects the store, not script data" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -1514,6 +1535,7 @@ test "workspace trust flags: the dispatched parser selects the store, not script
 }
 
 test "workspace trust flags: saved consent uses the command state folder" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1587,6 +1609,7 @@ test "workspace trust flags: saved consent uses the command state folder" {
 }
 
 test "workspace trust: a private state takes the HOME consent with its accepted hosts" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1649,6 +1672,7 @@ test "workspace trust: an accepted-host list is bounded before it is decoded" {
 }
 
 test "workspace trust: trust records the shared file's hosts; a new trust replaces them; a process-only root accepts every host" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

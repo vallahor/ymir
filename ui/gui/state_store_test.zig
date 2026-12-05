@@ -439,6 +439,7 @@ test "GUI state: the print read changes no file, reads a busy journal's commit, 
 }
 
 test "GUI state: the print read finds the preference through a linked state folder" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var memory = std.heap.ArenaAllocator.init(gpa);
     defer memory.deinit();

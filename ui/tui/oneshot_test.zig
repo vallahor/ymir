@@ -184,6 +184,7 @@ fn close_client(client: *Client, out: *std.Io.Writer) !Exit {
 }
 
 test "one-shot session close: a new connection on a dropped link, cancel, late event, bad output" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -262,6 +263,7 @@ test "one-shot session close: a new connection on a dropped link, cancel, late e
 }
 
 test "one-shot session close: one total deadline when the host never accepts the close connection" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -299,6 +301,7 @@ test "one-shot session close: one total deadline when the host never accepts the
 }
 
 test "one-shot session close: no task for the close skips it and makes no connection" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -346,6 +349,7 @@ test "one-shot session close releases the completed runner" {
 }
 
 test "oneshot: a pass prints the answer on stdout and exits 0" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var ran = try run_alone(&.{ "--text", "t ", "--deltas", "3" }, .{ .prompt = "hello" });
     defer ran.deinit();
@@ -355,6 +359,7 @@ test "oneshot: a pass prints the answer on stdout and exits 0" {
 }
 
 test "oneshot: json writes one result object; stream-json writes each event of the session, then the result" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const fake_args: []const []const u8 = &.{ "--text", "t ", "--deltas", "3" };
     const result_golden =
@@ -412,6 +417,7 @@ test "oneshot: json writes one result object; stream-json writes each event of t
 }
 
 test "oneshot: a turn that fails exits 1 with the provider's error on stderr" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var replay: Replay = .{};
     defer replay.delete();
@@ -436,6 +442,7 @@ test "oneshot: a turn that fails exits 1 with the provider's error on stderr" {
 // no reference test: git grep -n "max-cost\|over_cap" a0301b53d -- src tools
 // nearest: src/one_shot/one_shot_test.odin:148-165; tools/one_shot_check.sh:107-110
 test "oneshot: past --max-cost the run interrupts its turn and exits 3" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     // Each model call asks for the same tool call and costs US$ 0.6: the turn never ends by
     // itself, and the second call passes a cap of US$ 1.
@@ -473,6 +480,7 @@ test "oneshot: past --max-cost the run interrupts its turn and exits 3" {
 }
 
 test "oneshot: past --max-cost the run cancels each live worker of its session" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     // Each model call starts a worker through codemode and costs US$ 0.6. A worker's model calls
     // get the same stream, so a worker never ends by itself: only a cancel ends it.
@@ -530,6 +538,7 @@ test "oneshot: past --max-cost the run cancels each live worker of its session" 
 }
 
 test "oneshot: an approval is answered no; the run goes on and exits 0" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = .{};
     defer fixture.stop(testing.io);
@@ -555,7 +564,9 @@ test "oneshot: an approval is answered no; the run goes on and exits 0" {
 }
 
 test "oneshot: ymir-tui -p - reads the prompt on stdin, finds the host of its state folder and exits 0" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -725,6 +736,7 @@ fn expect_start_folder(case: FolderCase) !void {
 }
 
 test "one-shot invocation trust: cold and warm print load instructions only with the flag" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -962,6 +974,7 @@ fn cleanup_leaked_host(io: std.Io, pid: ?std.posix.pid_t) void {
 }
 
 test "oneshot: cold host stops on exit, SIGINT, SIGTERM, SIGKILL; warm host stays" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;

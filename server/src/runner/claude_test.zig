@@ -162,6 +162,7 @@ fn count(text: []const u8, needle: []const u8) usize {
 }
 
 test "runner claude: backend: a turn runs in the claude child and ends with its reply" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
@@ -179,6 +180,7 @@ test "runner claude: backend: a turn runs in the claude child and ends with its 
 }
 
 test "runner claude: init model: with no model setting, session/read shows the model of Claude's init line" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
@@ -199,6 +201,7 @@ test "runner claude: init model: with no model setting, session/read shows the m
 }
 
 test "runner claude: default model: before the first turn, session/read shows Claude's default" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
@@ -214,6 +217,7 @@ test "runner claude: default model: before the first turn, session/read shows Cl
 }
 
 test "runner claude: missing: no claude on PATH fails the turn with the install text" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", "claude");
@@ -239,6 +243,7 @@ test "runner claude: backend names: the empty name is ymir, claude-code is Claud
 }
 
 test "runner claude: backend kept: a session keeps the backend of its first open" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
@@ -253,6 +258,7 @@ test "runner claude: backend kept: a session keeps the backend of its first open
 }
 
 test "runner claude: steer cancel: the steer reaches Claude and the interrupt ends the turn interrupted" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=slow", null);
@@ -275,6 +281,7 @@ test "runner claude: steer cancel: the steer reaches Claude and the interrupt en
 }
 
 test "runner claude: crash steer: Claude's end interrupts the turn and a new Claude takes the next prompt" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=slow", null);
@@ -312,6 +319,7 @@ const TestGate = struct {
 };
 
 test "runner claude: lever check deny: can_use_tool gets the policy check's deny and its text" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=tool", null);
@@ -326,6 +334,7 @@ test "runner claude: lever check deny: can_use_tool gets the policy check's deny
 }
 
 test "runner claude: lever check allow: can_use_tool gets the policy check's allow" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=tool", null);
@@ -342,6 +351,7 @@ test "runner claude: lever check allow: can_use_tool gets the policy check's all
 // no reference test: git grep -n -i -E 'sleep_poll|shell sleep|bare sleep' a0301b53d -- src
 // (only the sleep hint, no refusal)
 test "runner claude: mail wake: a bare sleep of 5 s or more is denied; a short or mixed one runs" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=tool", null);
@@ -365,6 +375,7 @@ test "runner claude: mail wake: a bare sleep of 5 s or more is denied; a short o
 }
 
 test "runner claude: lever check ask: an ask becomes an approval and the user's answer goes to Claude" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=tool", null);
@@ -385,6 +396,7 @@ test "runner claude: lever check ask: an ask becomes an approval and the user's 
 // no reference test: git grep -n 'run was stopped' a0301b53d -- 'src/**/*_test.odin'
 // (no hit; the stop path is policy_ask.odin:330 approval_wait).
 test "runner claude: ask stop: an abort ends a worker's open ask at once, as the deny the run was stopped" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var t = try workers_db.TestDb.init();
     defer t.deinit();
@@ -446,6 +458,7 @@ test "runner claude: ask stop: an abort ends a worker's open ask at once, as the
 }
 
 test "runner claude: lever settings: the child gets ymir's settings file with --settings" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=settings", null);
@@ -467,6 +480,7 @@ test "runner claude: lever settings: the child gets ymir's settings file with --
 }
 
 test "runner claude: lever bypass off: with an ask the full mode is Claude's auto mode, without the skip flag" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=args", null);
@@ -487,6 +501,7 @@ test "runner claude: lever bypass off: with an ask the full mode is Claude's aut
 }
 
 test "runner claude: lever bypass on: without an ask the full mode is bypassPermissions" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=args", null);
@@ -563,6 +578,7 @@ test "runner claude: tree trust args: an untrusted tree's child reads only the u
 }
 
 test "runner claude: trust restart: the trust ends the idle child, and the next child reads all setting sources" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=args", null);
@@ -603,6 +619,7 @@ const ROUTE_ENTRY =
 // reference: src/agent/claude.odin:13 (a0301b53d): a claude-code model always runs the Claude
 // Code child. Lesson 165: an enabled claude-subscription provider plugin does not change that.
 test "runner claude: route child always: claude-code/sonnet runs the child next to a plugin" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
@@ -677,6 +694,7 @@ test "runner claude: route child always: claude-code/sonnet runs the child next 
 
 // reference: src/agent/claude_test.odin:24 (get_state names provider claude-code)
 test "runner claude: route provider: the child route's session provider is claude-code" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
@@ -764,6 +782,7 @@ fn open_movable(
 }
 
 test "runner claude: subscription list: a cold Claude Code session lists both model catalogs" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
@@ -793,6 +812,7 @@ test "runner claude: subscription list: a cold Claude Code session lists both mo
 }
 
 test "runner claude: subscription move: an early pick moves the session to ymir, no set_model" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
@@ -858,6 +878,7 @@ fn expect_kept(
 }
 
 test "runner claude: subscription invalid: a model the subscription does not list moves nothing" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
@@ -881,6 +902,7 @@ test "runner claude: subscription invalid: a model the subscription does not lis
 }
 
 test "runner claude: subscription inherited: a project settings model moves nothing at a read" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
@@ -905,6 +927,7 @@ test "runner claude: subscription inherited: a project settings model moves noth
 }
 
 test "runner claude: subscription refused: after the first turn a pick keeps Claude Code" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
@@ -945,6 +968,7 @@ test "runner claude: subscription refused: after the first turn a pick keeps Cla
 }
 
 test "runner claude: open: the child starts at the session's open, and the first prompt goes to it" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
@@ -968,6 +992,7 @@ test "runner claude: open: the child starts at the session's open, and the first
 }
 
 test "runner claude: open missing: when the prompt's new start fails too, the prompt fails with its text" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", "claude");
@@ -983,6 +1008,7 @@ test "runner claude: open missing: when the prompt's new start fails too, the pr
 }
 
 test "runner claude: open retry: after a start failure at the open, the next prompt starts the child again" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", "claude");
@@ -1000,6 +1026,7 @@ test "runner claude: open retry: after a start failure at the open, the next pro
 }
 
 test "runner claude: cancel: the interrupt request ends Claude's turn and the same child takes the next prompt" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=slow", null);
@@ -1027,6 +1054,7 @@ test "runner claude: cancel: the interrupt request ends Claude's turn and the sa
 }
 
 test "runner claude: cancel wait: a child that does not end its turn within the wait is ended, and a new child takes the next prompt" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=slow", null);
@@ -1054,6 +1082,7 @@ test "runner claude: cancel wait: a child that does not end its turn within the 
 }
 
 test "runner claude: crash warnings: each steer the ended child did not answer gets one notify notice" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=slow", null);
@@ -1087,6 +1116,7 @@ test "runner claude: crash warnings: each steer the ended child did not answer g
 // reference: src/agent/claude.odin:204 (a0301b53d): the init line only sets the session id and
 // the model; Claude Code prints it after the first user line, so the prompt cannot wait for it.
 test "runner claude: driver sends the first prompt before the init line" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
@@ -1118,6 +1148,7 @@ test "runner claude: driver sends the first prompt before the init line" {
 }
 
 test "runner claude: answered steers: a steer whose result came keeps no warning" {
+    // skip: requires POSIX (not supported on Windows).
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);

@@ -2372,6 +2372,7 @@ test "runner: opening a session makes the project id and the local folder's .git
 
 // reference: src/project/project_test.odin:102 (bare fixture; observe through Runner.open)
 test "runner: a bare repository has no project state" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const fixture = try Fixture.init();
@@ -5352,6 +5353,7 @@ const TrustProbe = struct {
 };
 
 test "runner: /ymir-trust with another tree still untrusted loads nothing and names that tree" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -5388,6 +5390,7 @@ test "runner: /ymir-trust with another tree still untrusted loads nothing and na
 }
 
 test "runner: /ymir-trust records the tree, starts no turn and loads the tree's files; get_state shows the trust; a trusted tree changes nothing" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -5492,6 +5495,7 @@ test "runner: /ymir-trust records the tree, starts no turn and loads the tree's 
 }
 
 test "runner: a live trust of two trees sends the project's hosts, as runner/ready does" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -5550,6 +5554,7 @@ test "runner: a live trust of two trees sends the project's hosts, as runner/rea
 }
 
 test "runner: a trusted tree's shared hosts apply only when accepted; /ymir-trust accepts the new ones and loads no tree files again" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -5784,6 +5789,7 @@ test "runner: x-ymir/start runs the fallback with a warning when the model canno
 }
 
 test "runner: x-ymir/start sets its env in the next shells, but no credential name and no name the host set" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -5893,6 +5899,7 @@ fn mode_gate(fixture: *Fixture, mode: @import("../policy/layers.zig").Mode) !Pol
 }
 
 test "runner: a shell line runs in the working folder and streams its output; a turn waits for its end" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -5932,6 +5939,7 @@ test "runner: a shell line runs in the working folder and streams its output; a 
 }
 
 test "runner: command/exec and command/interrupt get conflict while a turn runs" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -5966,6 +5974,7 @@ test "runner: command/exec and command/interrupt get conflict while a turn runs"
 }
 
 test "runner: a shell line that a hard lock denies ends failed with the lock text; nothing runs" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -5993,6 +6002,7 @@ test "runner: a shell line that a hard lock denies ends failed with the lock tex
 }
 
 test "runner: a ! line with inline code is refused and audited; a !! line runs, user_bypass row" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6052,6 +6062,7 @@ test "runner: a ! line with inline code is refused and audited; a !! line runs, 
 }
 
 test "runner: a shell line that the policy asks about opens a card; once runs it, deny ends it failed" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6102,6 +6113,7 @@ test "runner: a shell line that the policy asks about opens a card; once runs it
 }
 
 test "runner: command/interrupt ends a running shell line as interrupted" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6131,6 +6143,7 @@ test "runner: command/interrupt ends a running shell line as interrupted" {
 }
 
 test "runner: a shell line's output keeps the bash tool's cap" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6157,6 +6170,7 @@ test "runner: a shell line's output keeps the bash tool's cap" {
 }
 
 test "runner: a !! shell line runs with no policy check, has x-ymir/bypass and writes its user_bypass row before it starts" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6267,6 +6281,7 @@ fn exec_bypass(fixture: *Fixture, runner: *Runner, id: u32, command: []const u8)
 }
 
 test "runner: the local bypass audit row is committed before shell submission" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6309,6 +6324,7 @@ test "runner: the local bypass audit row is committed before shell submission" {
 }
 
 test "runner: a !! shell line whose user_bypass row is not written is refused with the reason; nothing runs" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6340,6 +6356,7 @@ test "runner: a !! shell line whose user_bypass row is not written is refused wi
 }
 
 test "runner: a !! shell line's command is redacted in its user_bypass row" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6368,6 +6385,7 @@ test "runner: a !! shell line's command is redacted in its user_bypass row" {
 }
 
 test "runner: session/policy_log merges the user_bypass rows with the policy rows by time; the word user_bypass is only on the wire" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6488,6 +6506,7 @@ fn send_free(
 }
 
 test "runner: the next turn's prompt has each ended shell line first, but not one with exclude" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6526,6 +6545,7 @@ test "runner: the next turn's prompt has each ended shell line first, but not on
 }
 
 test "runner: a shell line's exit code and cut mark follow its output in item and prompt" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6564,6 +6584,7 @@ test "runner: a shell line's exit code and cut mark follow its output in item an
 }
 
 test "runner: excluded shell commands stay in history but not in the provider request" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fake = @import("../providers/fake.zig");
     const io = testing.io;
@@ -6704,6 +6725,7 @@ test "runner: excluded shell commands stay in history but not in the provider re
 }
 
 test "runner: a !! shell line from a shared client gets forbidden; nothing runs" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6730,6 +6752,7 @@ test "runner: a !! shell line from a shared client gets forbidden; nothing runs"
 }
 
 test "runner: a !! shell line with no author gets forbidden; nothing runs" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6867,6 +6890,7 @@ fn plugin_runner(fixture: *Fixture, host: *Host) !Runner {
 }
 
 test "runner: plugin inspect lists the plugins and loads none" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6883,6 +6907,7 @@ test "runner: plugin inspect lists the plugins and loads none" {
 }
 
 test "runner: plugin reload at an idle point publishes the plugins" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6899,6 +6924,7 @@ test "runner: plugin reload at an idle point publishes the plugins" {
 }
 
 test "runner: plugin reload inside a turn is refused" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6918,6 +6944,7 @@ test "runner: plugin reload inside a turn is refused" {
 }
 
 test "runner: reload_settings loads the plugins at once and names them" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6935,6 +6962,7 @@ test "runner: reload_settings loads the plugins at once and names them" {
 }
 
 test "runner: a plugin command returns its value" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6984,6 +7012,7 @@ test "fff settings: client command checks access, session, and args before readi
 }
 
 test "runner: a command no plugin publishes is an error" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -7647,7 +7676,7 @@ const UndoSetup = struct {
             testing.allocator,
             testing.io,
             .{ .argv = &.{ "git", "--version" } },
-        ) catch return error.SkipZigTest;
+        ) catch return error.SkipZigTest; // skip: missing git binary on PATH.
         testing.allocator.free(version.stdout);
         testing.allocator.free(version.stderr);
         try fixture.tmp.dir.createDir(testing.io, ".git", .default_dir);

@@ -3166,6 +3166,7 @@ test "harness procs: find_bash finds a bash and never the WSL launcher" {
     try std.testing.expect(is_wsl_launcher("C:\\Windows\\System32\\bash.exe"));
     try std.testing.expect(!is_wsl_launcher("C:\\Program Files\\Git\\bin\\bash.exe"));
     try std.testing.expectEqualStrings("a=b", env_value(&.{ "PATHX=1", "PATH=a=b" }, "PATH").?);
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     const found = (try find_bash(
         arena_state.allocator(),

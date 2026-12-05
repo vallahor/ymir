@@ -1087,6 +1087,7 @@ const ESCAPED_ALIASES: packet_module.PathAliases = .{
 
 test "scout display: alias escaped paths without changing evidence payloads" {
     // no reference test: searched pinned Scout tests for alias/escape and payload/alias.
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1153,6 +1154,7 @@ test "scout display: alias escaped paths without changing evidence payloads" {
 
 test "scout display: use aliases in Lua call roots before escaping" {
     // no reference test: searched pinned Scout tests for alias/escape and follow-up roots.
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);

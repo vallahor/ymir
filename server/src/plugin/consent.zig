@@ -149,6 +149,7 @@ fn decode(arena: Allocator, text: []const u8) Allocator.Error!Policy {
 const testing = std.testing;
 
 test "plugin consent: a written policy reads back; another root has none" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -186,6 +187,7 @@ fn open_test_store(arena: Allocator, tmp: *testing.TmpDir) !sqlite.Db {
 // no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
 // a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
 test "plugin consent: the global row holds for every root; a project row wins over it" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -211,6 +213,7 @@ test "plugin consent: the global row holds for every root; a project row wins ov
 // no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
 // a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
 test "plugin consent: a project row that does not decode wins over a global enable" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

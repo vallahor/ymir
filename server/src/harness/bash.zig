@@ -1180,6 +1180,7 @@ fn wait_foreground(
 }
 
 test "harness bash: timeout ends the slot if stack allocation fails" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -1793,6 +1794,7 @@ test "harness bash: stdout, then [stderr] and stderr; both streams over the cap 
 }
 
 test "harness bash: a shell that did not start names its POSIX error" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const Reason = @FieldType(StartFailure, "reason");
     const Case = struct { reason: Reason, code: u32, name: []const u8 };
@@ -1983,6 +1985,7 @@ test "harness reference cap: stderr uses the unused share" {
 }
 // reference: src/harness/harness_test.odin:492
 test "harness reference bash: fresh shell times out after closing its streams" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -2047,6 +2050,7 @@ test "harness reference bash: fresh shell times out after closing its streams" {
 
 // reference: src/harness/harness_test.odin:492
 test "harness reference: reap a fresh bash" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -2102,6 +2106,7 @@ test "harness reference: reap a fresh bash" {
 
 // reference: src/harness/cap_test.odin:204
 test "harness reference cap: failed spill has no link and saved names are unique" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;

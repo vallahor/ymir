@@ -273,6 +273,7 @@ test "claude settings: own trees: Claude's data, state and cache folders are alw
 
 test "claude settings: sandbox text: Claude's own tree is writable and its credentials not hidden" {
     const builtin = @import("builtin");
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const seatbelt = @import("../sandbox/seatbelt.zig");
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

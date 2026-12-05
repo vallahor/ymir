@@ -303,6 +303,7 @@ fn start_test(
 }
 
 test "mcp servers: stdio servers start and answer; a crash during a call reports and nothing hangs" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var system: SystemClock = .init(testing.io);
     var stop: std.atomic.Value(bool) = .init(false);
@@ -360,6 +361,7 @@ test "mcp servers: stdio servers start and answer; a crash during a call reports
 }
 
 test "mcp servers: the first failure stops the start of all: no catalog and no child stays" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var system: SystemClock = .init(testing.io);
     var stop: std.atomic.Value(bool) = .init(false);
@@ -429,6 +431,7 @@ test "mcp servers: the first failure stops the start of all: no catalog and no c
 }
 
 test "mcp servers: one startup deadline for all servers; each request also stops at its own limit" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var system: SystemClock = .init(testing.io);
     var stop: std.atomic.Value(bool) = .init(false);
@@ -457,6 +460,7 @@ test "mcp servers: one startup deadline for all servers; each request also stops
 }
 
 test "mcp servers: a request past its deadline is a timeout, also when the stop is set" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     // At the startup deadline the start also sets the stop of every request. A request whose
     // thread wakes after that must still report the timeout, not an interrupt.
@@ -489,6 +493,7 @@ test "mcp servers: a request past its deadline is a timeout, also when the stop 
 }
 
 test "mcp servers: a stdio server that breaks the protocol or a bound is refused" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var system: SystemClock = .init(testing.io);
     var stop: std.atomic.Value(bool) = .init(false);
@@ -514,6 +519,7 @@ test "mcp servers: a stdio server that breaks the protocol or a bound is refused
 }
 
 test "mcp servers: a stop ends a start that waits" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var system: SystemClock = .init(testing.io);
     var stop: std.atomic.Value(bool) = .init(true);
@@ -537,6 +543,7 @@ test "mcp servers: a stop ends a start that waits" {
 
 // The metric of P8: the time of one MCP call through the client and a local stdio server.
 test "mcp servers: call overhead with a local server" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var system: SystemClock = .init(testing.io);
     var stop: std.atomic.Value(bool) = .init(false);

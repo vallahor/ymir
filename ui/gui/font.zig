@@ -1280,6 +1280,7 @@ pub const Atlas = struct {
 
 // reference: src/paint/symbols_test.odin:55
 test "gui font: OS fallback resolves hexagon, Hangul, and Georgian without missing-glyph boxes" {
+    // skip: OS system font fallback unavailable on this platform.
     if (!system.available) return error.SkipZigTest;
     var fonts = try Fonts.init_system();
     defer fonts.deinit();

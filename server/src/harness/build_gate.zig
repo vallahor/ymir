@@ -334,6 +334,7 @@ test "build gate: the disk notices name the free space, the level and the build 
 
 // no reference test: git grep -i -E "disk|statfs|free_bytes" a0301b53d -- src (none)
 test "build gate: free bytes of a real folder are measured" {
+    // skip: statvfs is not available on this OS.
     if (Statvfs == void) return error.SkipZigTest;
     try testing.expect(free_bytes("/").? > 0);
     try testing.expectEqual(null, free_bytes("/nonexistent-ymir-folder/x"));

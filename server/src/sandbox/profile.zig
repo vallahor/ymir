@@ -1264,6 +1264,7 @@ test "sandbox profile counts duplicate protected files once" {
 }
 
 test "sandbox profile bounds raw guard inputs before copying a retry" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -1302,6 +1303,7 @@ test "sandbox resolver ignores an empty readlink result" {
 }
 
 test "sandbox resolver refuses a link cycle and a path beyond its depth limit" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1344,6 +1346,7 @@ test "sandbox profile: a deny glob becomes a tree only when the tree is the rule
 }
 
 test "sandbox profile: session trees make a missing git hooks folder and keep it read-only" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1570,6 +1573,7 @@ test "sandbox profile: writable follows the roots, the rules in order and the de
 }
 
 test "sandbox profile: build resolves roots, adds git rules, lowers denials and guards parents" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

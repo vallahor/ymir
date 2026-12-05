@@ -244,6 +244,7 @@ fn write_all(fd: fd_module.Fd, bytes: []const u8) !void {
 }
 
 test "line socket: lines, a timeout, a partial line, the line limit and the end" {
+    // skip: requires POSIX (not supported on Windows).
     if (is_windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;

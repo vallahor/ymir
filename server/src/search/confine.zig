@@ -393,6 +393,7 @@ test "search confine: the text check per platform: separators, drives, .. and th
 }
 
 test "search confine: a link to a file outside and a linked folder on the way are refused" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -448,6 +449,7 @@ test "search confine: a link to a file outside and a linked folder on the way ar
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
 test "search confine: a FIFO is refused at once, never opened for a blocking read" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

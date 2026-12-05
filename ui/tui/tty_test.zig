@@ -53,6 +53,7 @@ pub const Pty = struct {
     /// A pseudo terminal of `columns` × `rows`, its master side not blocking.
     pub fn open(pty: *Pty, columns: u16, rows: u16) !void {
         const master = posix_openpt(open_flags(.{ .ACCMODE = .RDWR, .NOCTTY = true }));
+        // skip: cannot allocate a PTY (posix_openpt failed).
         if (master < 0) return error.SkipZigTest;
         errdefer _ = c.close(master);
         if (grantpt(master) != 0) return error.NoPseudoTerminal;
@@ -92,8 +93,10 @@ pub const Pty = struct {
 };
 
 fn run_fixture(mode: []const u8, output: *[OUTPUT_BYTES_MAX]u8) !Outcome {
+    // skip: missing test_options.restore_fixture build artifact.
     if (test_options.restore_fixture.len == 0) return error.SkipZigTest;
     const master = posix_openpt(open_flags(.{ .ACCMODE = .RDWR, .NOCTTY = true }));
+    // skip: cannot allocate a PTY (posix_openpt failed).
     if (master < 0) return error.SkipZigTest;
     defer _ = c.close(master);
     try testing.expectEqual(0, grantpt(master));
@@ -263,6 +266,7 @@ test "restore on SIGHUP, then the signal ends the process" {
 }
 
 test "stop: SIGTSTP restores, SIGCONT enters again; a dropped stop enters again at once" {
+    // skip: missing test_options.restore_fixture build artifact.
     if (test_options.restore_fixture.len == 0) return error.SkipZigTest;
     var pty: Pty = undefined;
     try pty.open(80, 24);

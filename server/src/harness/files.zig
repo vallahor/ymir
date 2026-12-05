@@ -4698,6 +4698,7 @@ test "reference search: scope and failure contract" {
 
 // reference: src/harness/search_regression_test.odin:129
 test "reference search: wildcard directory fallback" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -5759,6 +5760,7 @@ test "harness files: a patch counts only the changed lines of a long file" {
 }
 
 test "harness files: an edit and a write keep the file mode and write through a link" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -6585,6 +6587,7 @@ fn search_gate_refusal(
 }
 
 test "harness files: a floor-only directory grep tries fff then launches rg once" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -6629,6 +6632,7 @@ test "harness files: a floor-only directory grep tries fff then launches rg once
 }
 
 test "harness files: grep admits ignore inputs before applying them" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -6651,6 +6655,7 @@ test "harness files: grep admits ignore inputs before applying them" {
         .order = .rg,
         .path_env = try testing.environ.getAlloc(arena, "PATH"),
     });
+    // skip: missing rg binary on PATH.
     if (searcher.rg == null) return error.SkipZigTest;
     const args = Args.parse(arena,
         \\{"path":"src","pattern":"123","expand":"none"}
@@ -6664,6 +6669,7 @@ test "harness files: grep admits ignore inputs before applying them" {
 }
 
 test "harness files: a nested recursive exclusion starts one directory search" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -6710,6 +6716,7 @@ test "harness files: a nested recursive exclusion starts one directory search" {
 }
 
 test "harness files: a refused rg hit changes no count" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -6895,6 +6902,7 @@ test "harness files: searches omit a refused descendant and keep the admitted si
     try fixture.put("repo/own", "project\n");
     try fixture.put(".docs/token.zig", "const credential = 123;\n");
     try fixture.put("external.zig", "const external = 123;\n");
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     try fixture.tmp.dir.setFilePermissions(io, ".docs", .fromMode(0o755), .{});
     try fixture.tmp.dir.setFilePermissions(io, ".docs/token.zig", .fromMode(0o600), .{});
@@ -6944,6 +6952,7 @@ test "harness files: searches omit a refused descendant and keep the admitted si
     defer searcher.deinit();
     try searcher.configure(.{ .path_env = try testing.environ.getAlloc(arena, "PATH") });
     for ([_]Searcher.Order{ .builtin, .rg }) |order| {
+        // skip: missing rg binary on PATH.
         if (order == .rg and searcher.rg == null) return error.SkipZigTest;
         searcher.set_order(order);
         fixture.context.searcher = &searcher;
@@ -7042,6 +7051,7 @@ test "harness files: combined invalid search arguments follow validation order" 
 }
 
 test "harness files: public find selects rg and reports its glob error" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7054,6 +7064,7 @@ test "harness files: public find selects rg and reports its glob error" {
         .path_env = try testing.environ.getAlloc(arena, "PATH"),
         .order = .rg,
     });
+    // skip: missing rg binary on PATH.
     if (searcher.rg == null) return error.SkipZigTest;
     const search: Search = .{ .searcher = &searcher, .stop = .{ .io = testing.io } };
     for ([_][]const u8{ "*.txt", "*.miss", "[" }, 0..) |pattern, index| {
@@ -7189,6 +7200,7 @@ test "harness files: a read under a library root quotes its path line as the abs
 }
 
 test "harness files: the folded miss hint uses the answering line search once" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7293,6 +7305,7 @@ test "harness files: refused directory entries consume the visit budget" {
 }
 
 test "harness files: scoped find reports failures from its admission walk" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7305,6 +7318,7 @@ test "harness files: scoped find reports failures from its admission walk" {
         .order = .rg,
         .path_env = try testing.environ.getAlloc(arena, "PATH"),
     });
+    // skip: missing rg binary on PATH.
     if (searcher.rg == null) return error.SkipZigTest;
     var canceled: std.atomic.Value(bool) = .init(false);
     fixture.context.search_scope = .{ .context = &canceled, .check = struct {
@@ -7354,6 +7368,7 @@ test "harness files: scoped find reports failures from its admission walk" {
 }
 
 test "harness files: find failures report the backend that answered" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7366,6 +7381,7 @@ test "harness files: find failures report the backend that answered" {
         .order = .rg,
         .path_env = try testing.environ.getAlloc(arena, "PATH"),
     });
+    // skip: missing rg binary on PATH.
     if (searcher.rg == null) return error.SkipZigTest;
     const args = Args.parse(arena, "{\"pattern\":\"*\"}");
     var canceled: std.atomic.Value(bool) = .init(true);
@@ -7427,6 +7443,7 @@ test "harness files: find failures report the backend that answered" {
 }
 
 test "harness files: rg deadline after EOF and folder listing failures reach the caller" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7499,6 +7516,7 @@ fn expect_no_hidden_bytes(results: RouteResults) !void {
 }
 
 test "harness files: search routes leave out links, denied files and link loops" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7534,6 +7552,7 @@ test "harness files: search routes leave out links, denied files and link loops"
         .order = .rg,
         .path_env = try testing.environ.getAlloc(arena, "PATH"),
     });
+    // skip: missing rg binary on PATH.
     if (searcher.rg == null) return error.SkipZigTest;
     const grep_json =
         \\{"path":"src","pattern":"needle","glob":"*","expand":"none"}
@@ -7573,6 +7592,7 @@ test "harness files: search routes leave out links, denied files and link loops"
 }
 
 test "harness files: a search resolves the policy roots once per call" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7617,6 +7637,7 @@ test "harness files: a search resolves the policy roots once per call" {
         .order = .rg,
         .path_env = try testing.environ.getAlloc(arena, "PATH"),
     });
+    // skip: missing rg binary on PATH.
     if (searcher.rg == null) return error.SkipZigTest;
     const counts = [_]u32{ 2, 6 };
     var resolved: [counts.len][3]u32 = undefined;
@@ -7655,6 +7676,7 @@ test "harness files: a search resolves the policy roots once per call" {
 }
 
 test "harness files: find resolves no real path per file that rg lists" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7772,6 +7794,7 @@ test "harness files: the walk resolves no real path per file it lists" {
 }
 
 test "harness files: rg records survive the enrichment limit with their context" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7797,6 +7820,7 @@ test "harness files: rg records survive the enrichment limit with their context"
 }
 
 test "harness files: walk grep skips a file gone before its open under a held folder" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7838,6 +7862,7 @@ test "harness files: real rg keeps sample names and excludes protected names" {
         .order = .rg,
         .path_env = try testing.environ.getAlloc(arena, "PATH"),
     });
+    // skip: missing rg binary on PATH.
     if (searcher.rg == null) return error.SkipZigTest;
     const keep = [_][]const u8{
         ".env.sample",
@@ -7862,6 +7887,7 @@ test "harness files: real rg keeps sample names and excludes protected names" {
 }
 
 test "harness files: rg supplies the matched lines and its errors" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -8205,6 +8231,7 @@ test "harness files: outside a git repository a .gitignore hides nothing on ever
         "a.log:1:word\nkeep.log:1:word\nsrc/drop.txt:1:word\nsrc/main.zig:1:word\n",
         walk_texts[0],
     );
+    // skip: neither rg nor fff backend is available.
     if (try expect_backends_agree(&fixture, &calls, &walk_texts) == 0) return error.SkipZigTest;
 }
 
@@ -8232,6 +8259,7 @@ test "harness files: the file finder skips the files an ignore rule excludes, fr
     try testing.expectEqualStrings("main.txt", walked.paths[0]);
     // fff's ranked list gets the same rules; the fff part runs only with YMIR_FFF_LIB.
     const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        // skip: missing YMIR_FFF_LIB shared library.
         error.EnvironmentVariableMissing => return error.SkipZigTest,
         else => return err,
     };
@@ -8251,6 +8279,7 @@ test "harness files: the file finder skips the files an ignore rule excludes, fr
 }
 
 test "harness files: the file finder leaves out a link outside and a file under a linked folder" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -9237,6 +9266,7 @@ test "read: a limit below 1 shows no line, a limit over the default shows more" 
     try testing.expect(std.mem.startsWith(u8, long.text, "path: a\nlines: 1-5000 of 40000\n"));
 }
 test "harness files: a search root or a folder read that does not open fails as the stat" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -9251,6 +9281,7 @@ test "harness files: a search root or a folder read that does not open fails as 
     // A user who reads every file (root) opens them.
     if (fixture.tmp.dir.openFile(testing.io, "f000.odin", .{})) |file| {
         file.close(testing.io);
+        // skip: privileged process ignores chmod 0o000 permissions.
         return error.SkipZigTest;
     } else |_| {}
     const Case = struct { tool: enum { grep, find }, args: []const u8, want: []const u8 };
@@ -9368,6 +9399,7 @@ test "harness reference: indexed search" {
     var searcher: Searcher = .init(testing.allocator, testing.io, root);
     defer searcher.deinit();
     const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        // skip: missing YMIR_FFF_LIB shared library.
         error.EnvironmentVariableMissing => return error.SkipZigTest,
         else => |rest| return rest,
     };

@@ -868,6 +868,7 @@ test "client: decode a reply, an event, an unknown event type and a server reque
 // no reference test: the Odin client has no length check of its own (sun_path holds the path);
 // this guards a std panic in addressUnixToPosix on a path longer than sun_path.
 test "client: a socket path longer than sun_path is an error, not a panic" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const path_max = @typeInfo(@FieldType(std.posix.sockaddr.un, "path")).array.len;
     var client: Client = try .init(std.testing.allocator, std.testing.io, .{});

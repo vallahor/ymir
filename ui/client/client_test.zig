@@ -62,6 +62,7 @@ const TurnSeen = struct {
 };
 
 test "client: a real host: initialize, create a session, start a turn and read its events to turn.completed" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -124,6 +125,7 @@ test "client: a real host: initialize, create a session, start a turn and read i
 }
 
 test "vcs/diff: real session returns the tracked working file after it changes" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -230,6 +232,7 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
 }
 
 test "client: a real host: after a link loss the client subscribes after its last seq and reads the turn on with no gap" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -272,6 +275,7 @@ test "client: a real host: after a link loss the client subscribes after its las
 }
 
 test "fixture: stop ends the host, its runners and the fake provider during a turn" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -318,6 +322,7 @@ test "fixture: stop ends the host, its runners and the fake provider during a tu
 }
 
 test "session/stats batch: the Zig client keeps a completion after the reply and partial lines" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;

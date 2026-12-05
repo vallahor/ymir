@@ -4539,6 +4539,11 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             return eval.throw(ev, refused);
         }
     }
+    const wait_clock = if (waits)
+        if (runner.options.coordination) |coord| coord.wait_clock else null
+    else
+        null;
+    const wait_wall_from = if (wait_clock) |source| source.wall_ms() else null;
     const untimed_from = runner.clock.untimed_mark();
     try drain_handles(runner, runner.handles.len);
     try check_call_stop(ev, runner);
@@ -4560,7 +4565,15 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     if (!native_wait and (UNTIMED.has(name) or helper == .wait_workers)) {
         runner.clock.add_untimed(took_ms);
     }
-    if (waits) runner.waited_ms += took_ms;
+    if (waits) {
+        // Native waits expire on coordination's wall_ms clock; sub-ms phase skew against awake
+        // can measure 1 ms short of the script wait cap right at expiry.
+        const wall_took_ms: i64 = if (wait_wall_from) |from|
+            @min(@max(@as(i64, 0), wait_clock.?.wall_ms() -| from), wait_left_ms)
+        else
+            0;
+        runner.waited_ms += @max(took_ms, wall_took_ms);
+    }
     if (waits and !result.failed and try has_notice(ev.arena, result.details_json)) {
         runner.wait_interrupted = true;
     }

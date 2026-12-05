@@ -30,6 +30,7 @@ fn expect_golden(comptime name: []const u8, actual: []const u8) !void {
 }
 
 test "queue controls: a real host delivers the steer in this turn and keeps the follow-up local" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -96,6 +97,7 @@ test "queue controls: a real host delivers the steer in this turn and keeps the 
 // no reference test: git grep -n YMIR_STATE_DB a0301b53d -- src/gui src/host (the reference app
 // sets it in src/gui/app_context_settings.odin:22 and has no test of the write through a host)
 test "app: a real host: a global settings write through a session lands in settings.json" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -127,6 +129,7 @@ test "app: a real host: a global settings write through a session lands in setti
 
 // no reference test: `git grep -i 'real host' a0301b53d -- '*.odin'` finds no GUI frame test
 test "app: a real host: n makes a session, a turn shows in the timeline" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -207,6 +210,7 @@ test "app: a real host: n makes a session, a turn shows in the timeline" {
 // no reference test: git grep -n 'Start worktree' a0301b53d -- src/gui src/i18n finds none;
 // lesson 128: Start chat makes the session, then the prompt shows and takes the keys.
 test "app: a real host: the prompt takes keys after a click, after a send and after a new session" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -307,6 +311,7 @@ test "app: a real host: the prompt takes keys after a click, after a send and af
 }
 
 test "app: a real host keeps the grammar card's never for the project" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -338,6 +343,7 @@ test "app: a real host keeps the grammar card's never for the project" {
 }
 
 test "app: settings/schema of a real host has every key of the status settings, with its type" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -380,6 +386,7 @@ test "app: settings/schema of a real host has every key of the status settings, 
 }
 
 test "app: a real host: two clients for two folders; the second folder is registered by its root" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -474,6 +481,7 @@ test "app: a real host: two clients for two folders; the second folder is regist
 // reference: src/gui/app_project_list.odin:17-31 (the sidebar lists the launch dir and every
 // project of state.projects) and src/state/state.odin:950-954 (Cmd+O lists the folder on top)
 test "app: a real host: an opened folder joins the sidebar and the launch project stays" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -540,6 +548,7 @@ test "app: a real host: an opened folder joins the sidebar and the launch projec
 // reference: src/gui/app_project_list.odin:17-31 (the launch dir, then each project of
 // state.projects; a cwd that is not a folder is left out) and src/gui/main.odin:359 (seed)
 test "app: a real host: at start each saved project loads into its own group" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -612,6 +621,7 @@ test "app: a real host: at start each saved project loads into its own group" {
 // (src/gui/app_palette_test.odin:15); lesson 128 replaces it: no session and no runner
 // until Start.
 test "app: a real host: a folder with no session opens the start view and spawns no runner" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -661,6 +671,7 @@ test "app: a real host: a folder with no session opens the start view and spawns
 // Zig host refuses project-scope settings/write on untrusted folders, so Start screen draft
 // model selection must stay in app.status and pin onto the new session when Start chat runs.
 test "app: a real host: untrusted start view keeps draft model and pins it to the new session" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -721,6 +732,7 @@ test "app: a real host: untrusted start view keeps draft model and pins it to th
 // and src/gui/app_start_model_test.odin:12-13 (with nothing else set, a new session starts on
 // the last model picked, src/session_launch/launch.odin:13-14).
 test "app: a real host: the start view offers the last model picked when the project has none" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -836,6 +848,7 @@ fn set_sandbox(
 }
 
 fn shell_context(frame_metrics: ymui.Metrics) !void {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -994,6 +1007,7 @@ fn files_click(t: *Testing, app: *App, ctx: *Context, tag: []const u8) !void {
 // no reference test: git grep -n "plain-file" a0301b53d -- src/gui in
 // /Users/vallahor/projects/odin/ymir shows no reference Files list host test.
 test "Files list: plain folder click opens text and Refresh finds a new path" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1121,6 +1135,7 @@ fn git_in(gpa: std.mem.Allocator, io: std.Io, cwd: []const u8, args: []const []c
 // sidebar counts equal the Changes view counts for one repository.
 // no reference test: the reference test is an Odin git fixture (src/git/sidebar_counts_test.odin)
 test "worker diff: a real host: the sidebar count of a vcs/diff read equals the Diff view totals" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;

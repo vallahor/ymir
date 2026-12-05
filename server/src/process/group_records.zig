@@ -287,6 +287,7 @@ pub fn sweep(io: Io, dir: []const u8) void {
 }
 
 test "group records: a live owner and a reused leader are not signalled" {
+    // skip: POSIX process group records require macOS or Linux.
     if (!supported) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -323,6 +324,7 @@ test "group records: a live owner and a reused leader are not signalled" {
 }
 
 test "group records: a leaderless number without a saved member is not proof" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -362,6 +364,7 @@ test "group records: a leaderless number without a saved member is not proof" {
 
 // no reference test: proc_tree tests for reap_orphans and overlapping records.
 test "group records: a stale first overlap does not shield a live sibling" {
+    // skip: requires POSIX (not supported on Windows).
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     const Trace = struct {
         const State = *@This();

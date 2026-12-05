@@ -261,6 +261,7 @@ const testing = std.testing;
 
 // reference: src/agent_core/spill_test.odin:56
 test "reference: spill root refuses open folders and links" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var fixture = testing.tmpDir(.{});
@@ -331,6 +332,7 @@ fn reference_backdate(folder: Io.Dir, path: []const u8, then: Io.Timestamp) !voi
 }
 
 test "harness spill: the root is TMPDIR, else XDG_RUNTIME_DIR, else /tmp/ymir-out-<uid>" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -472,6 +474,7 @@ test "harness spill: a spill file holds the text with its secrets masked" {
 }
 
 test "harness spill: a spill file is open to its owner only (0600)" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -493,6 +496,7 @@ test "harness spill: a spill file is open to its owner only (0600)" {
 
 // reference: src/agent_core/spill_test.odin:55
 test "codemode reference: spill root permissions and links" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -513,6 +517,7 @@ test "codemode reference: spill root permissions and links" {
 }
 
 test "harness spill: a root open to others is refused: nothing spills" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

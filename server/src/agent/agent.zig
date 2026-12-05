@@ -6061,6 +6061,7 @@ test "reference: Lua checkpoint and rewind apply after the batch" {
 
 // reference: src/agent_core/run_order_test.odin:14
 test "reference: a sibling edit runs before codemode and the read" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -6582,6 +6583,7 @@ test "agent core: a history copy failure keeps the nested edit patch in the End"
             };
         }
     };
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;

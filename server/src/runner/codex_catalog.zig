@@ -480,6 +480,7 @@ fn write_fake_exe(
     name: []const u8,
     body: []const u8,
 ) ![:0]u8 {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var f = try dir.createFile(io, name, .{ .permissions = .fromMode(0o755) });
     defer f.close(io);

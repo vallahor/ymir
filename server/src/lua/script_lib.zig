@@ -1591,6 +1591,7 @@ fn echo_peer(listener: line_socket.Handle) void {
 }
 
 test "script library: sock sends and receives lines, times out, ends and closes" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1675,6 +1676,7 @@ fn expect_process_gone(pid: std.c.pid_t) !void {
 }
 
 test "script library: spawn reads long lines in parts and kills every live group at the end" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     // The program leaves a background child in its group, prints a line of 1.5 MiB and waits.
@@ -1740,6 +1742,7 @@ fn run_script(ctx: *Context, source: []const u8, out: *Io.Writer.Allocating) !vo
 }
 
 test "script library: pty runs a program in a terminal, reads its screen, takes keys and checks the restore" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     // The shell prints the terminal's size, reads a typed line and exits 3. A second program

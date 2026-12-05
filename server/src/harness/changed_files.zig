@@ -236,6 +236,7 @@ test "harness changed files: written and deleted files since the start, sorted" 
             try testing.expect(result.term.success());
         }
     };
+    // skip: missing git binary on PATH.
     git.run(arena, root, &.{ "init", "-q" }) catch return error.SkipZigTest;
     try tmp.dir.writeFile(io, .{ .sub_path = "old.txt", .data = "x\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "kept.txt", .data = "x\n" });
@@ -301,6 +302,7 @@ test "harness changed files: new, nested, same-size, deleted, staged and moved f
             try dir.writeFile(testing.io, .{ .sub_path = path, .data = data });
         }
     };
+    // skip: missing git binary on PATH.
     git.run(arena, root, &.{ "init", "-q" }) catch return error.SkipZigTest;
     try git.put(tmp.dir, "a.txt", "one\n");
     try git.put(tmp.dir, "src/b.txt", "two\n");

@@ -455,6 +455,7 @@ test "loop: calls from a thread without the loop are refused" {
 }
 
 test "loop: a pipe with data is readable" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var fake: FakeClock = .{};
     var loop = try Loop.init(testing.allocator, testing.io, fake.clock(), .{});

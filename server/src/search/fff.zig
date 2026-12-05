@@ -925,6 +925,7 @@ test "fff: the real library indexes a folder, greps a word, globs and ranks path
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    // skip: missing YMIR_FFF_LIB shared library.
     var library = try real_library(arena) orelse return error.SkipZigTest;
     defer library.close();
     var tmp = testing.tmpDir(.{});

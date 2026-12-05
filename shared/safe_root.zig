@@ -354,6 +354,7 @@ const test_gpa = testing.allocator;
 const test_io = testing.io;
 
 fn test_root() ![]u8 {
+    // skip: requires POSIX (not supported on Windows).
     if (state_paths.Os.native == .windows) return error.SkipZigTest;
     return create(test_gpa, test_io, null);
 }
@@ -365,6 +366,7 @@ fn remove_test_root(root: []u8) void {
 }
 
 test "safe-root: refuse the live project state without opening it" {
+    // skip: requires POSIX (not supported on Windows).
     if (state_paths.Os.native == .windows) return error.SkipZigTest;
     try testing.expectError(error.LiveProjectState, check(test_gpa, test_io, .{
         .root = LIVE_STATE,
@@ -372,6 +374,7 @@ test "safe-root: refuse the live project state without opening it" {
 }
 
 test "safe-root: refuse the live project temporary folder" {
+    // skip: requires POSIX (not supported on Windows).
     if (state_paths.Os.native == .windows) return error.SkipZigTest;
     try testing.expectError(error.LiveProjectState, check(test_gpa, test_io, .{
         .root = LIVE_STATE ++ "/tmp",
@@ -379,6 +382,7 @@ test "safe-root: refuse the live project temporary folder" {
 }
 
 test "safe-root: refuse the real home state without opening it" {
+    // skip: requires POSIX (not supported on Windows).
     if (state_paths.Os.native == .windows) return error.SkipZigTest;
     const home = try state_paths.account_home(test_gpa);
     defer test_gpa.free(home);
@@ -390,6 +394,7 @@ test "safe-root: refuse the real home state without opening it" {
 }
 
 test "safe-root: refuse the macOS Data-volume spellings of protected paths" {
+    // skip: macOS-only test.
     if (state_paths.Os.native != .macos) return error.SkipZigTest;
     try testing.expectError(error.LiveProjectState, check(test_gpa, test_io, .{
         .root = MAC_DATA_VOLUME ++ LIVE_STATE ++ "/tmp",
@@ -421,6 +426,7 @@ test "safe-root: refuse a symlink into the live project state" {
 }
 
 test "safe-root: refuse a symlink into the real home state" {
+    // skip: requires POSIX (not supported on Windows).
     if (state_paths.Os.native == .windows) return error.SkipZigTest;
     const home = try state_paths.account_home(test_gpa);
     defer test_gpa.free(home);

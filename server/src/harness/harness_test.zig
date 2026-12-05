@@ -150,6 +150,7 @@ const Fixture = struct {
 };
 
 fn skip_windows() !void {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
 }
 
@@ -396,6 +397,7 @@ test "harness bash tool status: each warm and fresh call has a new path" {
 
 // reference: src/harness/status_posix_test.odin:12
 test "harness bash tool status: private directories, file and late writer" {
+    // skip: requires POSIX (not supported on Windows).
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -601,6 +603,7 @@ test "harness bash: the changed files line and the details of a command in a rep
     const init = fixture.bash(
         \\{"command":"git init -q"}
     );
+    // skip: missing git binary on PATH.
     if (init.failed) return error.SkipZigTest;
     const made = fixture.bash(
         \\{"command":"echo hi > made.txt; echo 'k.c:2:1: error: boom' >&2; exit 2"}
@@ -828,12 +831,14 @@ test "harness bash: a script's call past the cap keeps its head and ends with th
 }
 
 test "harness bash: a change notice reaches the raw spill and the binary count" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     for ([_]bool{ false, true }) |binary| {
         var fixture: Fixture = undefined;
         try fixture.init_profiles("/bin/bash", &.{ null, .{} });
         defer fixture.deinit();
         const shells = fixture.harness.shells().?;
+        // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
         if (!shells.guard.available) return error.SkipZigTest;
         const arena = fixture.arena_state.allocator();
         const id = try shells.submit(.{ .command = ":", .profile = 1, .track_sandbox = true });
@@ -957,6 +962,7 @@ test "harness bash: a short stderr spill keeps the same clean cut" {
 }
 
 test "harness bash: the 65th live group reports why its service ended" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -2018,9 +2024,11 @@ const Granted = struct {
 };
 
 test "harness agent tools: a refused bash shows the sandbox hint and the path lines" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const io = testing.io;
     const seatbelt = guard.detect(testing.allocator, io, .seatbelt);
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!seatbelt.available) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2184,6 +2192,7 @@ test "harness check: each state that is not a normal end has its exact report" {
 }
 
 test "harness check: a full disk on a small RAM volume is a machine problem" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -2624,6 +2633,7 @@ test "harness: grep and find keep a spaced scope; a missing root or a file stays
 }
 
 test "harness: grep, find and read recovery fail on a file or folder they cannot read" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -2681,10 +2691,12 @@ test "harness: grep, find and read recovery fail on a file or folder they cannot
                 var dir = cwd.openDir(io, target, .{ .iterate = true }) catch null;
                 if (dir) |*opened| {
                     opened.close(io);
+                    // skip: privileged process ignores chmod 0o000 permissions.
                     return error.SkipZigTest;
                 }
             } else if (cwd.openFile(io, target, .{})) |file| {
                 file.close(io);
+                // skip: privileged process ignores chmod 0o000 permissions.
                 return error.SkipZigTest;
             } else |_| {}
             const want = if (directory)
@@ -3359,6 +3371,7 @@ test "harness: a moved path lists its candidates, reads its one match and edit n
     const init = fixture.bash(
         \\{"command":"git init -q"}
     );
+    // skip: missing git binary on PATH.
     if (init.failed) return error.SkipZigTest;
     try put_file(root, "src/one/moved.odin", "package one\n");
     try put_file(root, "src/two/moved.odin", "package two\n");
@@ -3525,6 +3538,7 @@ test "harness: the scratch folder and ymir's state stay out of find and grep" {
     try fixture.harness.search.configure(.{
         .path_env = try testing.environ.getAlloc(arena, "PATH"),
     });
+    // skip: missing rg binary on PATH.
     if (fixture.harness.search.rg == null) return error.SkipZigTest;
     try put_file(root, ".ymir/local/.gitignore", "*\n");
     try put_file(root, ".ymir/local/tmp/w1/copy/a.odin", "package a // scratch_needle\n");
@@ -3573,6 +3587,7 @@ fn search_receiver_setup(fixture: *Fixture) (std.mem.Allocator.Error ||
     std.process.Environ.GetAllocError || error{ SkipZigTest, MissingSearchProgram })!void {
     const arena = fixture.arena_state.allocator();
     const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        // skip: missing YMIR_FFF_LIB shared library.
         error.EnvironmentVariableMissing => return error.SkipZigTest,
         else => return err,
     };
@@ -3905,6 +3920,7 @@ fn wait_for_rg(dir: Io.Dir) CancelStart {
 
 // reference: src/harness/search_cancel_test.odin:24
 test "search receiver: cancel does not start rg or leave its started process alive" {
+    // skip: requires POSIX (not supported on Windows).
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -4243,6 +4259,7 @@ fn reference_bg_pids(arena: std.mem.Allocator, path: []const u8) ![2]i32 {
 
 // reference: src/harness/bg_test.odin:16
 test "harness reference bash: background jobs wait, isolate, stop and end" {
+    // skip: requires POSIX (not supported on Windows).
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
