@@ -1182,3 +1182,153 @@ test "sidebar worker rows: a running worker shows its git counts; no counts show
     try T.expectError(error.TextNotFound, s.text_box("child_0_0", "—"));
     _ = try s.text_box("child_0_1", "—");
 }
+
+/// First drawn text command inside `tag` that starts with `prefix` and has no icon.
+fn row_text_prefix(s: *const Screen, tag: []const u8, prefix: []const u8) ![]const u8 {
+    const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
+    const box = s.ctx.box_of(id) orelse return error.TagNotFound;
+    for (s.ctx.commands.items) |c| {
+        if (c.kind != .text) continue;
+        if (c.data != .none and s.ctx.data.items[@backingInt(c.data)].icon != .none) continue;
+        const center: ymui.metrics.Point = .{
+            .x = c.box.x + c.box.width / 2,
+            .y = c.box.y + c.box.height / 2,
+        };
+        if (!box.contains(center)) continue;
+        const txt = s.ctx.event_text(c.kind.text.text);
+        if (std.mem.startsWith(u8, txt, prefix)) return txt;
+    }
+    return error.TextNotFound;
+}
+
+/// True when any non-icon text command drawn right of `min_x` equals `want`.
+fn has_card_text(s: *const Screen, min_x: f32, want: []const u8) bool {
+    for (s.ctx.commands.items) |c| {
+        if (c.kind != .text or c.box.x < min_x) continue;
+        if (c.data != .none and s.ctx.data.items[@backingInt(c.data)].icon != .none) continue;
+        if (std.mem.eql(u8, s.ctx.event_text(c.kind.text.text), want)) return true;
+    }
+    return false;
+}
+
+/// True when any non-icon text command drawn right of `min_x` starts with `prefix`.
+fn has_card_prefix(s: *const Screen, min_x: f32, prefix: []const u8) bool {
+    for (s.ctx.commands.items) |c| {
+        if (c.kind != .text or c.box.x < min_x) continue;
+        if (c.data != .none and s.ctx.data.items[@backingInt(c.data)].icon != .none) continue;
+        if (std.mem.startsWith(u8, s.ctx.event_text(c.kind.text.text), prefix)) return true;
+    }
+    return false;
+}
+
+test "derived display title: sidebar row, hover card and tab for short, long and review" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Main", .status = .idle }});
+    try s.app.set_current("root");
+    try s.load_workers(&.{
+        .{
+            .session = "yw_sup",
+            .state = "running",
+            .role = "supervisor",
+            .agent = "worker",
+            .name = "WT: worker tree",
+            .parent_id = "sup:root",
+            .started_ms = 1000,
+        },
+        .{
+            .session = "yw_dx",
+            .state = "running",
+            .agent = "worker",
+            .name = "DX: diff budgets",
+            .parent_id = "sup:root",
+            .started_ms = 2000,
+        },
+        .{
+            .session = "yw_rev_plain",
+            .state = "running",
+            .agent = "reviewer",
+            .of = "yw_dx",
+            .name = "DX review",
+            .parent_id = "sup:root",
+            .started_ms = 3000,
+        },
+        .{
+            .session = "yw_rev_topic",
+            .state = "running",
+            .agent = "reviewer",
+            .of = "yw_dx",
+            .name = "DX sandbox review",
+            .parent_id = "sup:root",
+            .started_ms = 4000,
+        },
+        .{
+            .session = "yw_long",
+            .state = "running",
+            .agent = "worker",
+            .name = "K24: elements API gaps (dashed border, tab shapes, child_offset scroll)" ++
+                " and old boxes",
+            .parent_id = "sup:root",
+            .started_ms = 5000,
+        },
+        .{
+            .session = "yw_ora",
+            .state = "running",
+            .role = "oracle",
+            .agent = "consultant",
+            .name = "",
+            .parent_id = "sup:root",
+            .started_ms = 6000,
+        },
+    });
+
+    // Sidebar rows draw role icons and normalized derived titles.
+    try T.expectEqual(.diamond, (try s.row_icon("child_0_0")).icon);
+    _ = try s.text_box("child_0_0", "WT worker tree");
+
+    try T.expectEqual(.square, (try s.row_icon("child_0_1")).icon);
+    _ = try s.text_box("child_0_1", "DX diff budgets");
+
+    // Reviewers with `of` and `agent="reviewer"` get the circle icon and "review of <CODE>".
+    try T.expectEqual(.circle, (try s.row_icon("child_0_2")).icon);
+    _ = try s.text_box("child_0_2", "review of DX");
+
+    try T.expectEqual(.circle, (try s.row_icon("child_0_3")).icon);
+    _ = try s.text_box("child_0_3", "review of DX · sandbox");
+
+    // Long name normalizes "K24: " -> "K24 " and clips with ellipsis inside the sidebar row.
+    try T.expectEqual(.square, (try s.row_icon("child_0_4")).icon);
+    const long_row = try row_text_prefix(&s, "child_0_4", "K24 elements API");
+    try T.expect(std.mem.endsWith(u8, long_row, "…"));
+
+    // Oracle with empty name gets triangle icon and "Oracle" fallback.
+    try T.expectEqual(.triangle, (try s.row_icon("child_0_5")).icon);
+    _ = try s.text_box("child_0_5", "Oracle");
+
+    // Hover card for reviewer draws derived title and raw name · id identity.
+    const row_box = s.ctx.box_of(s.ctx.find_tag("child_0_3").?).?;
+    try s.t.move_to(s.ctx, "child_0_3");
+    try s.frame();
+    try T.expect(s.app.side.hover_card.active);
+    try T.expect(has_card_text(&s, row_box.x + row_box.width, "review of DX · sandbox"));
+    try T.expect(has_card_text(
+        &s,
+        row_box.x + row_box.width,
+        "DX sandbox review · yw_rev_topic",
+    ));
+
+    // Hover card for long worker draws normalized derived title.
+    try s.t.move_to(s.ctx, "child_0_4");
+    try s.frame();
+    try T.expect(s.app.side.hover_card.active);
+    try T.expect(has_card_prefix(&s, row_box.x + row_box.width, "K24 elements API gaps"));
+
+    // Tab titles draw derived labels (clipped at 28 runes for long names).
+    try s.click("child_0_1");
+    _ = try s.text_box("worker_tab_0", "DX diff budgets");
+    try s.click("child_0_2");
+    _ = try s.text_box("worker_tab_0", "review of DX");
+    try s.click("child_0_4");
+    const long_tab = try row_text_prefix(&s, "worker_tab_0", "K24 elements API gaps");
+    try T.expect(std.mem.endsWith(u8, long_tab, "…"));
+}

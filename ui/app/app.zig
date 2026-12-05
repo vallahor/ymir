@@ -673,6 +673,112 @@ pub const App = struct {
         return "Unnamed worker";
     }
 
+    fn worker_raw_name(app: *const App, index: u32) []const u8 {
+        const identity = &app.workers.identities[index];
+        const id = app.workers.session_id(index);
+        const name = if (identity.name_len) |len| blk: {
+            if (len > 0) break :blk identity.name[0..len];
+            break :blk if (app.find_session(id)) |session| app.session_title(session) else "";
+        } else if (app.find_session(id)) |session|
+            app.session_title(session)
+        else
+            "";
+        return if (name.len > 0 and !std.mem.eql(u8, name, id)) name else "";
+    }
+
+    fn worker_target_title(app: *const App, index: u32) []const u8 {
+        const meta = &app.workers.meta[index];
+        const target_id = if (meta.of.len > 0)
+            meta.of.get()
+        else if (meta.parent_id.len > 0 and !std.mem.startsWith(u8, meta.parent_id.get(), "sup:"))
+            meta.parent_id.get()
+        else
+            "";
+        if (target_id.len == 0) return "";
+        if (app.workers.find(target_id)) |target| {
+            const idx = @backingInt(target);
+            const ident = &app.workers.identities[idx];
+            if (ident.display_len > 0) return ident.display[0..ident.display_len];
+            return app.worker_raw_name(idx);
+        }
+        if (app.find_session(target_id)) |session| return app.session_title(session);
+        return "";
+    }
+
+    /// Standardized GUI display title for current-session worker `index`.
+    pub fn worker_display_title(
+        app: *const App,
+        index: u32,
+        buffer: *[worker_activity.DISPLAY_TITLE_BUF_MAX]u8,
+    ) []const u8 {
+        std.debug.assert(index < app.worker_count());
+        const identity = &app.workers.identities[index];
+        const meta = &app.workers.meta[index];
+        const plan_len = app.workers.plan_lengths[index];
+        return worker_activity.derived_display_title(.{
+            .role = meta.role,
+            .specialty = meta.specialty,
+            .display_title = identity.display[0..identity.display_len],
+            .name = app.worker_raw_name(index),
+            .plan_label = if (plan_len > 0) app.workers.plan_labels[index][0..plan_len] else "",
+            .target_title = app.worker_target_title(index),
+        }, buffer);
+    }
+
+    /// Standardized GUI display title for open worker tab `index`.
+    pub fn worker_tab_display_title(
+        app: *const App,
+        index: u32,
+        buffer: *[worker_activity.DISPLAY_TITLE_BUF_MAX]u8,
+    ) []const u8 {
+        return app.worker_display_title(app.workers.index_at(index), buffer);
+    }
+
+    /// Standardized GUI display title for background-session worker `index`.
+    pub fn background_worker_display_title(
+        app: *const App,
+        index: u32,
+        buffer: *[worker_activity.DISPLAY_TITLE_BUF_MAX]u8,
+    ) []const u8 {
+        std.debug.assert(index < app.side.background.count);
+        const bg = &app.side.background;
+        const meta = &bg.meta[index];
+        const run_id = bg.ids[index].get();
+        const bg_name = meta.name.get();
+        const name = if (bg_name.len > 0)
+            bg_name
+        else if (app.find_session(run_id)) |session|
+            app.session_title(session)
+        else
+            "";
+        const target_id = if (meta.of.len > 0)
+            meta.of.get()
+        else if (meta.parent_id.len > 0 and !std.mem.startsWith(u8, meta.parent_id.get(), "sup:"))
+            meta.parent_id.get()
+        else
+            "";
+        var target_title: []const u8 = "";
+        if (target_id.len > 0) {
+            for (0..bg.count) |j| {
+                if (std.mem.eql(u8, bg.ids[j].get(), target_id)) {
+                    target_title = bg.meta[j].name.get();
+                    break;
+                }
+            }
+            if (target_title.len == 0) {
+                if (app.find_session(target_id)) |session| {
+                    target_title = app.session_title(session);
+                }
+            }
+        }
+        return worker_activity.derived_display_title(.{
+            .role = meta.role,
+            .specialty = meta.specialty,
+            .name = if (!std.mem.eql(u8, name, run_id)) name else "",
+            .target_title = target_title,
+        }, buffer);
+    }
+
     /// Expanded tool/thinking blocks for the active view (expanded, src/gui/app_workers.odin:449).
     pub fn expanded(app: *App) *worker_tabs.ExpandedSet {
         return worker_tabs.active_expanded(
@@ -3843,7 +3949,8 @@ pub const App = struct {
             const answer_label = "Answer in session";
             const has_dialog = card_file.open_request(&app.timeline) != null;
             if (has_dialog) app.card.blur(ctx);
-            const title = app.worker_tab_label(tab);
+            var derived_title_buf: [worker_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+            const title = app.worker_tab_display_title(tab, &derived_title_buf);
             const pixel = ctx.metrics.unit == .pixel;
             const inset = ctx.metrics.gap(.sm);
             const wide_pad = if (pixel) ctx.metrics.gap(.lg) else ctx.metrics.gap(.xs);

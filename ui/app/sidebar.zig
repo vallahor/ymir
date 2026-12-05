@@ -1860,25 +1860,24 @@ fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Err
     if (current and i >= app.worker_count()) return;
     if (!current and i >= app.side.background.count) return;
     const run = if (current) app.workers.session_id(i) else app.side.background.ids[i].get();
-    const bg_name = if (!current) app.side.background.meta[i].name.get() else "";
-    const title = if (current) app.worker_label(i) else if (bg_name.len > 0)
-        bg_name
-    else if (app.find_session(run)) |s|
-        app.session_title(s)
+    var derived_buf: [worker_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+    const title = if (current)
+        app.worker_display_title(i, &derived_buf)
     else
-        "";
+        app.background_worker_display_title(i, &derived_buf);
     const state = if (current) app.workers.states[i] else app.side.background.states[i];
     var now_buffers: worker_activity.NowBuffers = .{};
     var worker: sidebar_card.Worker = .{
-        .title = if (title.len > 0) title else "Unnamed worker",
+        .title = title,
         .id = run,
         .state = state,
         .now_s = now_seconds(app),
     };
     if (current) {
         const identity = &app.workers.identities[i];
-        worker.display = identity.display_len > 0;
         if (identity.name_len) |len| worker.name = identity.name[0..len];
+        worker.display = identity.display_len > 0 or
+            (worker.name.len > 0 and !std.mem.eql(u8, title, worker.name));
         worker.description = app.workers.description(i);
         worker.snapshot = app.workers.snapshot(i);
         worker.result = app.workers.meta[i].result.get();
@@ -1892,9 +1891,12 @@ fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Err
         }
     } else {
         const bg = &app.side.background.meta[i];
+        worker.name = bg.name.get();
+        worker.display = worker.name.len > 0 and !std.mem.eql(u8, title, worker.name);
         worker.snapshot = .{
             .state = state,
             .role = bg.role,
+            .specialty = bg.specialty,
             .needs_you = bg.needs_you,
             .paused = bg.paused,
         };
@@ -3036,13 +3038,11 @@ fn draw_child(
     const current = app.is_current(child.owner);
     const i = child.index;
     const run = if (current) app.workers.session_id(i) else app.side.background.ids[i].get();
-    const bg_name = if (!current) app.side.background.meta[i].name.get() else "";
-    const title = if (current) app.worker_label(i) else if (bg_name.len > 0)
-        bg_name
-    else if (app.find_session(run)) |s|
-        app.session_title(s)
+    var derived_buf: [worker_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+    const title = if (current)
+        app.worker_display_title(i, &derived_buf)
     else
-        "";
+        app.background_worker_display_title(i, &derived_buf);
     const state = if (current) app.workers.states[i] else app.side.background.states[i];
     const role: worker_activity.WorkerRole = if (current)
         app.workers.meta[i].role
