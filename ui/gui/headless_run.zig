@@ -1135,6 +1135,16 @@ const Runner = struct {
                 rosters.append(summary.id, copy) catch |err| switch (err) {
                     error.InvalidWorker, error.TooManyWorkers => break,
                 };
+                for (copy) |w| {
+                    const ws = runner.find_worker_session(w.session) orelse continue;
+                    if (ws.title.len > 0) rosters.set_need_you_name(w.session, ws.title);
+                    for (ws.settings) |setting| {
+                        if (std.mem.eql(u8, setting.key, "x-ymir/state")) {
+                            rosters.set_need_you_display(w.session, setting.value);
+                            break;
+                        }
+                    }
+                }
                 break;
             }
         }
@@ -1153,14 +1163,25 @@ const Runner = struct {
                 runner.app.composer.set_notice(.info, "Worker list is partial", .{});
             }
             for (copy) |w| {
-                const worker = runner.app.workers.find(w.session) orelse continue;
-                if (runner.find_worker_session(w.session)) |ws| {
-                    runner.apply_worker_session_settings(worker, ws);
-                }
-                for (runner.worker_models.items) |ov| {
-                    if (std.mem.eql(u8, ov.session, w.session)) {
-                        const meta = &runner.app.workers.meta[@backingInt(worker)];
-                        if (ov.thinking) |t| meta.thinking.set(t);
+                if (runner.app.workers.find(w.session)) |worker| {
+                    if (runner.find_worker_session(w.session)) |ws| {
+                        runner.apply_worker_session_settings(worker, ws);
+                    }
+                    for (runner.worker_models.items) |ov| {
+                        if (std.mem.eql(u8, ov.session, w.session)) {
+                            const meta = &runner.app.workers.meta[@backingInt(worker)];
+                            if (ov.thinking) |t| meta.thinking.set(t);
+                        }
+                    }
+                } else if (runner.find_worker_session(w.session)) |ws| {
+                    if (ws.title.len > 0) {
+                        runner.app.workers.set_need_you_name(w.session, ws.title);
+                    }
+                    for (ws.settings) |setting| {
+                        if (std.mem.eql(u8, setting.key, "x-ymir/state")) {
+                            runner.app.workers.set_need_you_display(w.session, setting.value);
+                            break;
+                        }
                     }
                 }
             }

@@ -895,6 +895,68 @@ test "sidebar: workers whose cleanup needs you take no slot and show as one coun
     try T.expectEqual(2, s.app.cleanup.run_count);
 }
 
+test "sidebar: need-you row hover card and click open per-worker cleanup" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    try s.load_workers(&.{
+        .{
+            .session = "w_wait_1",
+            .name = "Drop the cache",
+            .state = "done",
+            .needs_you = true,
+            .held_by = "user",
+            .held_reason = "- /wt/yr-3 (branch b3) has uncommitted changes",
+        },
+        .{ .session = "w_run_1", .state = "running" },
+        .{
+            .session = "w_wait_2",
+            .name = "Tune the parser",
+            .state = "failed",
+            .needs_you = true,
+            .held_by = "user",
+            .held_reason = "- /wt/yr-1 has uncommitted changes\n- and a second line of why",
+        },
+    });
+    try T.expect(s.shown("worker_need_you_0"));
+    const pos = try Testing.center_of(s.ctx, "worker_need_you_0");
+    try s.t.push(.{ .motion = .{ .position = pos } });
+    try s.frame();
+    try T.expectEqual(ymui.command.PointerShape.hand, s.ctx.extras.pointer);
+
+    const card = s.t.recorded();
+    const first_heading = std.mem.find(u8, card, "Its cleanup waits for you:") orelse
+        return error.TestUnexpectedResult;
+    const dup_heading = std.mem.findPos(
+        u8,
+        card,
+        first_heading + 1,
+        "Its cleanup waits for you:",
+    );
+    try T.expect(dup_heading == null);
+    try T.expect(std.mem.find(u8, card, "Description:") == null);
+    try T.expect(std.mem.find(u8, card, "and a second line of why") == null);
+    try T.expect(std.mem.find(u8, card, "Click to keep, retry or discard its files") != null);
+
+    try s.click("worker_need_you_0");
+    try T.expect(s.app.cleanup.open);
+    try T.expectEqual(2, s.app.cleanup.run_count);
+    const modal = s.t.recorded();
+    try T.expect(std.mem.find(u8, modal, "Cleanup waits for you") != null);
+    try T.expect(std.mem.find(u8, modal, "Keep files") != null);
+    try T.expect(std.mem.find(u8, modal, "Retry cleanup") != null);
+    try T.expect(std.mem.find(u8, modal, "Discard changes…") != null);
+    try T.expect(std.mem.find(u8, modal, "Keep all") != null);
+    try T.expect(std.mem.find(u8, modal, "Retry all") != null);
+    try T.expect(std.mem.find(u8, modal, "and a second line of why") != null);
+    // Moving onto the need-you row behind the modal backdrop must not revive its hover card.
+    try s.t.push(.{ .motion = .{ .position = pos } });
+    try s.frame();
+    const click_hint = "Click to keep, retry or discard its files";
+    try T.expect(std.mem.find(u8, s.t.recorded(), click_hint) == null);
+}
+
 // no reference test: the reference cut the roster at its slots with no row (user decision
 // 2026-12-04: a visible "+N more" row).
 test "sidebar: live workers past the slots show as a +N more row" {
