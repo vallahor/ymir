@@ -8,6 +8,7 @@
 //! the profile lets the process reach only the proxy's two ports.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Writer = std.Io.Writer;
 const profile_module = @import("profile.zig");
 const Profile = profile_module;
@@ -40,6 +41,7 @@ pub fn write_profile(w: *Writer, profile: *const Profile) Writer.Error!void {
         }
         try w.writeAll(")\n");
     }
+    if (profile.read_roots) |roots| try write_reads(w, profile, roots);
     for (profile.write_rules) |rule| {
         try w.print("({s} file-write*", .{if (rule.write) "allow" else "deny"});
         try write_filter(w, "subpath", rule.path);
@@ -56,11 +58,18 @@ pub fn write_profile(w: *Writer, profile: *const Profile) Writer.Error!void {
             try write_filter(w, if (hide.tree) "subpath" else "literal", hide.path);
         try w.writeAll(")\n");
     }
+    try write_hidden_sockets(w, profile);
     // After the hides: a later rule wins, so a revealed path inside a hidden tree opens again.
     for (profile.reveal) |item| {
         try w.print("(allow {s}", .{if (item.write) "file-read* file-write*" else "file-read*"});
         try write_filter(w, "subpath", item.path);
         try w.writeAll(")\n");
+        // A writable reveal holds the process's own sockets (its temp folder).
+        if (item.write) {
+            try w.writeAll("(allow network-outbound");
+            try write_filter(w, "subpath", item.path);
+            try w.writeAll(")\n");
+        }
         try write_ancestors(w, item.path);
     }
     if (profile.guarded.len > 0) {
@@ -79,6 +88,12 @@ pub fn write_profile(w: *Writer, profile: *const Profile) Writer.Error!void {
         try write_filter(w, "literal", socket);
         try w.writeAll(")\n");
     }
+    for (profile.socket_prefixes_deny) |prefix| {
+        assert(std.mem.findAny(u8, prefix, "\"\n") == null);
+        try w.writeAll("(deny network-outbound (regex #\"^");
+        try write_regex_text(w, prefix);
+        try w.writeAll("\"))\n");
+    }
     switch (profile.net.effective()) {
         .on => {},
         .off => try w.writeAll("(deny network-outbound (remote ip \"*:*\"))\n"),
@@ -96,6 +111,51 @@ pub fn write_profile(w: *Writer, profile: *const Profile) Writer.Error!void {
             });
         },
     }
+    // Last: an IP deny of the network mode above does not take the own socket back.
+    for (profile.sockets_allow) |socket| {
+        try w.writeAll("(allow network-outbound");
+        try write_filter(w, "literal", socket);
+        try w.writeAll(")\n");
+    }
+}
+
+/// Reads only in `roots`, the write roots and the own trees, with the metadata of the folders
+/// above them. The hides written after this take paths back.
+fn write_reads(
+    w: *Writer,
+    profile: *const Profile,
+    roots: []const []const u8,
+) Writer.Error!void {
+    // The root folder itself: dyld reads it at every start (its names only, not the trees).
+    try w.writeAll("(deny file-read*)\n(allow file-read* (literal \"/\")");
+    for (roots) |root| try write_filter(w, "subpath", root);
+    for (profile.write_roots) |root| try write_filter(w, "subpath", root);
+    for (profile.own) |tree| {
+        try write_filter(w, "subpath", tree);
+        try write_siblings(w, tree);
+    }
+    try w.writeAll(")\n");
+    for (roots) |root| try write_ancestors(w, root);
+    for (profile.write_roots) |root| try write_ancestors(w, root);
+    for (profile.own) |tree| try write_ancestors(w, tree);
+}
+
+/// Seatbelt checks a Unix socket connect as `network-outbound`, not as a file read or write,
+/// so a hidden tree (or a read denial) also gets a connect denial. bwrap needs none: a hidden
+/// folder is an empty tmpfs there.
+fn write_hidden_sockets(w: *Writer, profile: *const Profile) Writer.Error!void {
+    var count: usize = profile.hide.len;
+    for (profile.deny) |deny| {
+        if (deny.read) count += 1;
+    }
+    if (count == 0) return;
+    try w.writeAll("(deny network-outbound");
+    for (profile.deny) |deny| {
+        if (deny.read) try write_filter(w, "subpath", deny.path);
+    }
+    for (profile.hide) |hide|
+        try write_filter(w, if (hide.tree) "subpath" else "literal", hide.path);
+    try w.writeAll(")\n");
 }
 
 fn write_filter(w: *Writer, kind: []const u8, path: []const u8) Writer.Error!void {
@@ -119,27 +179,30 @@ pub fn write_quoted(w: *Writer, text: []const u8) Writer.Error!void {
 fn write_siblings(w: *Writer, path: []const u8) Writer.Error!void {
     if (std.mem.findAny(u8, path, "\"\n") != null) return;
     try w.writeAll(" (regex #\"^");
-    for (path) |c| {
-        if (std.mem.findScalar(u8, "\\.^$|?*+()[]{}", c) != null) try w.writeByte('\\');
-        try w.writeByte(c);
-    }
+    try write_regex_text(w, path);
     try w.writeAll("\\.[^/]*$\")");
 }
 
-/// The most folders above a revealed path that get their metadata back.
-const ANCESTORS_MAX = 64;
+/// `text` as literal regex text: the regex operators escaped.
+fn write_regex_text(w: *Writer, text: []const u8) Writer.Error!void {
+    for (text) |c| {
+        if (std.mem.findScalar(u8, "\\.^$|?*+()[]{}", c) != null) try w.writeByte('\\');
+        try w.writeByte(c);
+    }
+}
 
 /// The metadata of each folder above `path`: a path lookup or `realpath` stats each one, and
-/// a hidden tree takes that away. The names and contents of the folders stay hidden.
+/// a hidden tree takes that away. The names and contents of the folders stay hidden. A path
+/// deeper than `Profile.ANCESTORS_MAX` is refused before (`Profile.check_depth`); here the walk
+/// stops at the limit, so a folder above it stays closed.
 fn write_ancestors(w: *Writer, path: []const u8) Writer.Error!void {
-    var current = path;
+    var current = std.fs.path.dirname(path) orelse return;
     var count: u32 = 0;
     try w.writeAll("(allow file-read-metadata");
-    while (std.fs.path.dirname(current)) |parent| {
-        if (count == ANCESTORS_MAX) break;
-        try write_filter(w, "literal", parent);
-        current = parent;
+    while (count < Profile.ANCESTORS_MAX) {
+        try write_filter(w, "literal", current);
         count += 1;
+        current = std.fs.path.dirname(current) orelse break;
     }
     try w.writeAll(")\n");
 }
@@ -216,7 +279,12 @@ test "sandbox seatbelt: profile text, rule order, hidden paths, guard and networ
         "(deny file-read* file-write* (subpath \"/w/secret\") (literal \"/w/token\"))",
     ) != null);
     try testing.expect(std.mem.find(u8, text, "(deny file-write-unlink (literal \"/w\"))") != null);
-    try testing.expect(std.mem.find(u8, text, "network") == null);
+    // A hidden path also refuses a socket connect; the network itself stays open.
+    const sockets_line = "(deny network-outbound (subpath \"/w/secret\") (literal \"/w/token\"))\n";
+    const sockets_at = std.mem.find(u8, text, sockets_line) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(sockets_at + "(deny ".len, std.mem.find(u8, text, "network").?);
+    try testing.expectEqual(sockets_at + "(deny ".len, std.mem.findLast(u8, text, "network").?);
 
     profile.net = .{ .mode = .off };
     const off = try profile_text(&profile);
@@ -297,7 +365,57 @@ test "sandbox seatbelt: open writes have no blanket write deny and keep the floo
     try testing.expectEqualStrings("(version 1)\n(allow default)\n" ++
         "(deny file-write* (subpath \"/w/proj/.ymir/local\"))\n" ++
         "(deny file-write* (subpath \"/h/.zshrc\"))\n" ++
-        "(deny file-read* file-write* (subpath \"/h/.ssh\"))\n", text);
+        "(deny file-read* file-write* (subpath \"/h/.ssh\"))\n" ++
+        "(deny network-outbound (subpath \"/h/.ssh\"))\n", text);
+}
+
+// no reference test: the model proxy profile is new (antigravity-permissions-review.md, B1, D1
+// and D2 of the AGG review)
+test "sandbox seatbelt: read roots, hidden sockets, socket prefixes and the own socket" {
+    const profile: Profile = .{
+        .write_roots = &.{"/s/session"},
+        .own = &.{"/h/.agy"},
+        .read_roots = &.{"/usr"},
+        .deny = &.{.{ .path = "/h/denied", .read = true, .why = "r" }},
+        .hide = &.{.{ .path = "/s", .tree = true }},
+        .reveal = &.{
+            .{ .path = "/s/session", .write = true },
+            .{ .path = "/b/exe", .write = false },
+        },
+        .socket_prefixes_deny = &.{"/private/tmp/ymir-mcp-"},
+        .sockets_allow = &.{"/private/tmp/ymir-mcp-1-aa/server.sock"},
+        .net = .{ .mode = .on },
+    };
+    const text = try profile_text(&profile);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("(version 1)\n(allow default)\n" ++
+        "(deny file-write*)\n" ++
+        "(allow file-write* (subpath \"/dev\") (subpath \"/s/session\") (subpath \"/h/.agy\")" ++
+        " (regex #\"^/h/\\.agy\\.[^/]*$\"))\n" ++
+        "(deny file-read*)\n" ++
+        "(allow file-read* (literal \"/\") (subpath \"/usr\") (subpath \"/s/session\")" ++
+        " (subpath \"/h/.agy\")" ++
+        " (regex #\"^/h/\\.agy\\.[^/]*$\"))\n" ++
+        "(allow file-read-metadata (literal \"/\"))\n" ++
+        "(allow file-read-metadata (literal \"/s\") (literal \"/\"))\n" ++
+        "(allow file-read-metadata (literal \"/h\") (literal \"/\"))\n" ++
+        "(deny file-read* file-write* (subpath \"/h/denied\"))\n" ++
+        "(deny file-read* file-write* (subpath \"/s\"))\n" ++
+        "(deny network-outbound (subpath \"/h/denied\") (subpath \"/s\"))\n" ++
+        "(allow file-read* file-write* (subpath \"/s/session\"))\n" ++
+        "(allow network-outbound (subpath \"/s/session\"))\n" ++
+        "(allow file-read-metadata (literal \"/s\") (literal \"/\"))\n" ++
+        "(allow file-read* (subpath \"/b/exe\"))\n" ++
+        "(allow file-read-metadata (literal \"/b\") (literal \"/\"))\n" ++
+        "(deny network-outbound (regex #\"^/private/tmp/ymir-mcp-\"))\n" ++
+        "(allow network-outbound (literal \"/private/tmp/ymir-mcp-1-aa/server.sock\"))\n", text);
+
+    // Read roots with nothing to read: only the root folder itself, no filterless allow.
+    const empty: Profile = .{ .read_roots = &.{}, .writes_open = true, .net = .{ .mode = .on } };
+    const empty_text = try profile_text(&empty);
+    defer testing.allocator.free(empty_text);
+    try testing.expectEqualStrings("(version 1)\n(allow default)\n(deny file-read*)\n" ++
+        "(allow file-read* (literal \"/\"))\n", empty_text);
 }
 
 test "sandbox seatbelt: quoting and the wrapped argv" {
