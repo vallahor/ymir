@@ -438,7 +438,7 @@ const FileRows = struct {
 const testing = std.testing;
 
 test "diff patch: frozen changes scene" {
-    // Per-file slices of 30416e4:docs/parity/visual/inputs/changes.patch.
+    // Per-file slices of one fixed two-file patch.
     const files = [_]FileInput{
         .{
             .path = "src/main.odin",

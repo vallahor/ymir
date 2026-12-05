@@ -28,8 +28,6 @@ paint correctness for those cases, not hardware execution. See the [work receipt
 |---|---|---|
 | Main, `ui/gui/testdata/` | `app_fixture.json`; `app_1280x800_s{1,2}.png`, `gallery_1280x800_s{1,2}.png`, `app_frame_1400x900_s2.png`; `02-composer-typing.{json,png}`, `06-slash-menu.json` | App and gallery pixels, and specific UI states. `ui/gui/golden_test.zig` checks the stored screens; it does not measure repaint work. |
 | Main, `ui/gui/testdata/headless/` | `gui_compose.txt`, `gui_resize.txt`, `diff_hscroll.txt`, `table_scroll.txt`, `tabs_scroll_reverse.txt` | Input and scroll scenarios, not incremental-vs-full raster oracles. |
-| Worker, `70aa043:docs/parity/visual/` | `reference/{scene.txt,draw.txt,scene.png}`, `inputs/{snapshot.json,events.jsonl,changes.patch,slash.txt,highlights.json}`, scene drivers, `matched/` and `comparisons/` | Frozen 1400 × 900 logical scene, density 2 reference: user prompt, expanded tool work, rich reply, diff and open slash menu. Matched replays also have 1× records. Not in main. |
-| Worker revisions | `63cc6d0:docs/parity/visual/matched/9ccb58b/` pins the timeline revision, inputs and driver. Corner checks: `ea49dcb` composer, `adb1c63` timeline, `216f5f4` diff/sidebar, `d0b2281` tabs. | Use `git show REV:PATH` for records at a specific revision. Do not treat worker pixels or assertions as results for main. |
 
 For a repeatable **main** control, use the same revision and executable, fonts, theme and
 settings, no host, and the same capture flags ([GUI capture flags](../gui.md)):
@@ -45,13 +43,6 @@ comparison, start from identical state, apply one input (e.g. type one character
 compare the resulting frame with a full repaint of **that same state**. Count work separately
 on the cold frame, unchanged warm frame, edit, scroll and resize. No paired incremental
 renderer or stage-by-stage measurements are supplied on main.
-
-At integrated main `8d37ebd`, `visual_test` (composer/slash) and `visual_regions`
-(tabs, bubble, work, rich reply, sidebar, Diff) are present. The [region inventory](../parity/visual/regions/README.md)
-lists the fixture, replay, checks and historical failures. Presence is not acceptance. The
-retained-target differential ran composer/slash, tabs and Diff at the pinned scene; it did not
-re-grade all seven regions against the reference. The same-scene hardware timeline and GPU
-execution counters were not present in that oracle.
 
 ## Work by stage at the baseline revision (`999edd1`)
 

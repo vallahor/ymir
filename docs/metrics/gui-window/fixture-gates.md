@@ -5,54 +5,6 @@
 oracle receipts below ran on `6d23b4f`; main added the inventory docs. They are not a new
 run on either tip. This inventory did not build, capture or change any fixture.
 
-## Frozen visual scene (SDL software, not a window)
-
-From the repo root with Zig 0.17.1, Debug, private HOME/state and `-j1`:
-
-- `zig build visual_test -Dgui -j1` runs `docs/parity/visual/composer_test.zig`.
-- `zig build visual_regions -Dgui -j1` runs `docs/parity/visual/region_test.zig`. On main
-  this is six independent production app runs at 1400 × 900 logical, density 2, plus the
-  reference tab mask control. To isolate one, add `-Dfilter='visual regions: NAME'` with
-  `tabs`, `bubble`, `work`, `rich`, `sidebar` or `diff` (`tabs` also selects its control).
-  Each test loads `scene.zig` and its pinned snapshot/highlights, expands work, focuses the
-  prompt and types `/` before its region interactions. A capture with `visual_scene`, a
-  golden, or `tab_paint_test` is not a substitute for either assertion target (see `build.zig`).
-
-| Fixture | What it checks (`regions/*.zig` or `composer_test.zig`) | Passed / failed on `6d23b4f` |
-|---|---|---:|
-| Composer/slash | Card, editor and footer geometry, radii, three suggestions, selection, arrow wrap, insertion and focus | 50 / 0 |
-| Tabs | Main/worker strip geometry, launcher and transitions, active/inactive/hover paint and corners | 74 / 0 |
-| Bubble | Right-aligned user card, outline, hover time and Copy without moving the reply | 20 / 0 |
-| Work | Header and nested rows, icon/text spacing, collapse removes rows, reopen restores layout | 33 / 0 |
-| Rich reply | Heading, bullet, code fence, syntax spans, copy/wrap, file chip and ruled table | 65 / 0 |
-| Sidebar | Project/session rows, selection surface, disclosure, fold and selected-session visibility | 36 / 17 |
-| Diff | Expanded file rows, toolbar, patch layout, highlight spans, controls and input | 33 / 93 |
-
-Source: `.ymir/local/runs/yw_ed1ba6d0ab6be7a9/shell4-6d23b4f/` (`visual_test.log`,
-`visual_regions.log`, `candidate.names`, `dropped.names`). **311 passing assertion names, no
-drops; not seven green fixtures.** The region runner passed 5/7 Zig tests (including the mask
-control). Sidebar and Diff reached their totals and failed. `regions-fetch-failed.log` is not
-an assertion result. There is no seven-fixture receipt on `52a4427` in this inventory.
-
-### Do not carry results between pins
-
-- `c5e3425` passed the earlier 39 composer checks (main's `docs/parity/visual/observations/`
-  and `comparisons/c5e3425/`). At `8a059c6`, tabs/bubble/work/rich passed 11/17/30/53
-  assertions, respectively (`comparisons/timeline-8a059c6/`). Neither suite had all today's
-  checks. The [historical matrix](../../parity/visual/regions/README.md) lists each older
-  candidate, its selected regions, blocked interactions and superseded sidebar/Diff receipts.
-- `7722ed2` passed 111 Diff assertions in a filtered worker run; `4d09f6a` passed 34 and
-  failed 14 sidebar checks ([rounding receipts](../../parity/visual/observations/rounding/README.md)).
-  Neither verdict replaces the integrated result above.
-- At `c6ce173`, frozen `ce8b674` composer/tabs/Diff checks agreed between full and cached
-  modes: 41/41 complete frame pairs equal, but 23/27, 19/18 and 33/93 assertions passed/failed
-  in each mode. Bubble, work, rich and sidebar were not regraded by that differential.
-- The render candidate also has `visual_regions` filters `visual sizes: reference control`
-  and `visual sizes: 1x` (1920 × 1080); integrated `c10d713` does not. On `a2690e8`,
-  the control passed; tabs passed 76/76 at 2× and 2/2 at 1×; Diff passed 199/200 and 66/67.
-  See `.ymir/local/runs/yw_ac11b15a6957adb6/optical/a2690e8-{tabs,diff,sizes-1x,sizes-control}.log`.
-  These are not updated results for main or for the other four regions.
-
 ## Scroll receipts and remaining gate
 
 `zig build gui_cache_test -Dgui -j1 --summary all` compares cached with forced-full RGBA,
