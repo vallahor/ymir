@@ -1471,8 +1471,8 @@ fn run_facts(
     };
 }
 
-/// start{task, step?, of?, scout or scout_skip, name?, ...}: starts a worker run; a missing or
-/// unusable name is inferred (workers/worker_name.zig). details: {run, text}.
+/// start{task, kind?, step?, of?, scout or scout_skip, name?, ...}: starts a worker run; a
+/// missing or unusable name is inferred (workers/worker_name.zig). details: {run, text}.
 fn start(
     coordination: *Coordination,
     arena: Allocator,
@@ -5360,7 +5360,7 @@ test "runner coordination: reference plan_create takes a string step" {
 test "runner coordination: reference start with no name checks the task type" {
     try expect_coordination_refusal(.main,
         \\return select(2, pcall(start, {task = {}}))
-    , "start refused: bad arguments (UnexpectedToken); start{task, step?, of?, scout or " ++
+    , "start refused: bad arguments (UnexpectedToken); start{task, kind?, step?, of?, scout or " ++
         "scout_skip, name?, model?, effort?, worktree?, policy?, lessons?} or start{net, " ++
         "tokens?} or start{net_strategy, tokens?} (a net run)");
 }
