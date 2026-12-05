@@ -802,6 +802,7 @@ const vtable: agent_module.Agent.VTable = .{
     .stats = vt_stats,
     .select_model = vt_select_model,
     .models = vt_models,
+    .catalogs = vt_catalogs,
     .usable = vt_usable,
     .selected = vt_selected,
     .compact = vt_compact,
@@ -974,7 +975,53 @@ fn vt_models(
     self.catalog_kick_locked(list);
     const shown = list orelse return models_for(self.config.product);
     if (shown.entries.len == 0) return models_for(self.config.product);
-    return catalog_models(arena, shown);
+    return catalog_models(arena, shown, self.catalog_origin(shown));
+}
+
+fn catalog_origin(
+    self: *const BackendDriver,
+    list: *const model_catalog.List,
+) model_catalog.Origin {
+    const due = model_catalog.refresh_due(
+        list,
+        self.clock.wall_ms(),
+        self.catalog_key_tag(),
+        "",
+        model_catalog.REFRESH_INTERVAL_MS,
+    );
+    return if (due == null and list.failure == null) .live else .cached;
+}
+
+fn vt_catalogs(
+    context: *anyopaque,
+    arena: Allocator,
+) Allocator.Error![]const agent_module.Catalog {
+    const self = from(context);
+    if (!self.catalog_enabled()) return &.{};
+    self.catalog_mu.lockUncancelable(self.io);
+    defer self.catalog_mu.unlock(self.io);
+    const list = try self.catalog_list_locked();
+    const out = try arena.alloc(agent_module.Catalog, 1);
+    if (list) |shown| {
+        const age_ms = self.clock.wall_ms() - shown.fetched_ms;
+        out[0] = .{
+            .provider = claude_catalog.ROUTE,
+            .origin = if (shown.entries.len > 0) self.catalog_origin(shown) else .seed,
+            .age_s = if (shown.fetched_ms > 0)
+                @divFloor(@max(age_ms, 0), std.time.ms_per_s)
+            else
+                0,
+            .failure = shown.failure,
+        };
+    } else {
+        out[0] = .{
+            .provider = claude_catalog.ROUTE,
+            .origin = .seed,
+            .age_s = 0,
+            .failure = null,
+        };
+    }
+    return out;
 }
 
 fn vt_usable(
@@ -1168,6 +1215,7 @@ fn catalog_warn_locked(self: *BackendDriver, bare: []const u8) Allocator.Error!v
 fn catalog_models(
     arena: Allocator,
     list: *const model_catalog.List,
+    origin: model_catalog.Origin,
 ) Allocator.Error![]const agent_module.Model {
     const rows = try arena.alloc(agent_module.Model, list.entries.len);
     for (list.entries, rows) |entry, *row| {
@@ -1178,6 +1226,9 @@ fn catalog_models(
             .name = try arena.dupe(u8, entry.name),
             .context_window = window,
             .efforts = entry.efforts,
+            .default_effort = entry.default_effort,
+            .hidden = entry.hidden,
+            .origin = origin,
         };
     }
     return rows;

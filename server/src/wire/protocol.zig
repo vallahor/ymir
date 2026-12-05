@@ -6,6 +6,7 @@ const assert = std.debug.assert;
 const codec = @import("codec.zig");
 const methods = @import("methods.zig");
 const frame = @import("frame.zig");
+const model_catalog = @import("../catalog/model_catalog.zig");
 
 pub const Raw = codec.Raw;
 pub const Level = methods.Level;
@@ -1902,16 +1903,33 @@ pub const CommandInterruptParams = struct {
     item: []const u8,
 };
 
+pub const ModelEffort = model_catalog.Effort;
+pub const ModelOrigin = model_catalog.Origin;
+pub const CatalogFailure = model_catalog.Failure;
+
 pub const ModelInfo = struct {
     provider: []const u8,
     id: []const u8,
     name: []const u8,
     context_window: i64,
+    efforts: []const ModelEffort = &.{},
+    default_effort: ?ModelEffort = null,
+    hidden: bool = false,
+    origin: ?ModelOrigin = null,
+    pub const omit_empty = .{ "efforts", "hidden" };
+};
+
+pub const CatalogInfo = struct {
+    provider: []const u8,
+    origin: ModelOrigin,
+    age_s: i64 = 0,
+    failure: ?CatalogFailure = null,
 };
 
 pub const ModelListResult = struct {
     models: []const ModelInfo = &.{},
-    pub const omit_empty = .{"models"};
+    catalogs: []const CatalogInfo = &.{},
+    pub const omit_empty = .{ "models", "catalogs" };
 };
 
 /// `source`: who serves the command ("extension": the agent's own; "prompt": a template).

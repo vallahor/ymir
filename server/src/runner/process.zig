@@ -2801,15 +2801,30 @@ fn model_info(
     rows: []const agent_module.Model,
 ) error{OutOfMemory}![]const protocol.ModelInfo {
     const result = try arena.alloc(protocol.ModelInfo, rows.len);
-    for (rows, result) |row, *item| item.* = .{
-        .provider = try arena.dupe(u8, row.provider),
-        .id = try arena.dupe(u8, row.id),
-        .name = try arena.dupe(u8, row.name),
-        .context_window = if (row.context_window > 0)
-            row.context_window
-        else
-            descriptor_module.WINDOW_DEFAULT,
-    };
+    for (rows, result) |row, *item| {
+        var efforts: []const protocol.ModelEffort = &.{};
+        const count = row.efforts.count();
+        if (count > 0) {
+            const list = try arena.alloc(protocol.ModelEffort, count);
+            var it = row.efforts.iterator();
+            var index: usize = 0;
+            while (it.next()) |effort| : (index += 1) list[index] = effort;
+            efforts = list;
+        }
+        item.* = .{
+            .provider = try arena.dupe(u8, row.provider),
+            .id = try arena.dupe(u8, row.id),
+            .name = try arena.dupe(u8, row.name),
+            .context_window = if (row.context_window > 0)
+                row.context_window
+            else
+                descriptor_module.WINDOW_DEFAULT,
+            .efforts = efforts,
+            .default_effort = row.default_effort,
+            .hidden = row.hidden,
+            .origin = row.origin,
+        };
+    }
     return result;
 }
 
@@ -2832,6 +2847,7 @@ fn listed_models(
             .id = model.id,
             .name = model.name,
             .context_window = model.window,
+            .origin = .seed,
         });
     }
     list.appendSliceAssumeCapacity(custom);
@@ -3987,6 +4003,7 @@ const Models = struct {
         .stats = vt_stats,
         .select_model = vt_select_model,
         .models = vt_models,
+        .catalogs = vt_catalogs,
         .usable = vt_usable,
         .selected = vt_selected,
         .capture = vt_capture,
@@ -4133,6 +4150,7 @@ const Models = struct {
             }
         }
         if (try models.codex_catalog_list()) |cached| {
+            const origin = models.codex_origin(cached);
             for (cached.entries) |entry| {
                 const exists = for (list.items) |prior| {
                     if (std.mem.eql(u8, prior.provider, codex_catalog.ROUTE) and
@@ -4148,10 +4166,49 @@ const Models = struct {
                     else
                         model_catalog.WINDOW_DEFAULT,
                     .efforts = entry.efforts,
+                    .default_effort = entry.default_effort,
+                    .hidden = entry.hidden,
+                    .origin = origin,
                 });
             }
         }
         return list.items;
+    }
+
+    fn codex_origin(
+        models: *const Models,
+        list: *const model_catalog.List,
+    ) model_catalog.Origin {
+        const token = models.env.get(api_catalog.Login.codex.key_env()) orelse "";
+        const key_tag = model_catalog.key_tag_of(token);
+        const due = model_catalog.refresh_due(
+            list,
+            models.clock.wall_ms(),
+            key_tag,
+            "",
+            model_catalog.REFRESH_INTERVAL_MS,
+        );
+        return if (due == null and list.failure == null) .live else .cached;
+    }
+
+    fn vt_catalogs(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+    ) error{OutOfMemory}![]const agent_module.Catalog {
+        const models = from(context);
+        const cached = (try models.codex_catalog_list()) orelse return &.{};
+        const out = try arena.alloc(agent_module.Catalog, 1);
+        const age_ms = models.clock.wall_ms() - cached.fetched_ms;
+        out[0] = .{
+            .provider = codex_catalog.ROUTE,
+            .origin = if (cached.entries.len > 0) models.codex_origin(cached) else .seed,
+            .age_s = if (cached.fetched_ms > 0)
+                @divFloor(@max(age_ms, 0), std.time.ms_per_s)
+            else
+                0,
+            .failure = cached.failure,
+        };
+        return out;
     }
 
     fn codex_catalog_list(models: *Models) error{OutOfMemory}!?*const model_catalog.List {

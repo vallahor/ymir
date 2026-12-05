@@ -310,6 +310,7 @@ pub const BackendAgent = struct {
         .stats = forward_stats,
         .select_model = forward_select_model,
         .models = forward_models,
+        .catalogs = forward_catalogs,
         .usable = forward_usable,
         .selected = forward_selected,
         .capture = forward_capture,
@@ -489,6 +490,38 @@ pub const BackendAgent = struct {
                 },
                 .@"claude-code", .ymir, .fake => {},
             }
+        }
+        return out.items;
+    }
+
+    fn append_unique_catalogs(
+        arena: std.mem.Allocator,
+        out: *std.ArrayList(agent_module.Catalog),
+        rows: []const agent_module.Catalog,
+    ) error{OutOfMemory}!void {
+        for (rows) |row| {
+            const exists = for (out.items) |prior| {
+                if (std.mem.eql(u8, prior.provider, row.provider)) break true;
+            } else false;
+            if (!exists) try out.append(arena, row);
+        }
+    }
+
+    fn forward_catalogs(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+    ) error{OutOfMemory}![]const agent_module.Catalog {
+        const backend_agent = from(context);
+        if (!backend_agent.has_drivers()) {
+            return backend_agent.current().catalogs(arena);
+        }
+        var out: std.ArrayList(agent_module.Catalog) = .empty;
+        try append_unique_catalogs(arena, &out, try backend_agent.native.catalogs(arena));
+        if (backend_agent.claude_driver) |drv| {
+            try append_unique_catalogs(arena, &out, try drv.catalogs(arena));
+        }
+        if (backend_agent.antigravity_driver) |drv| {
+            try append_unique_catalogs(arena, &out, try drv.catalogs(arena));
         }
         return out.items;
     }

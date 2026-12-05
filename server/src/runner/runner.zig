@@ -8388,6 +8388,31 @@ fn move_on_pick(
     runner.backend_sink.to_ymir();
 }
 
+fn model_info_of(
+    arena: std.mem.Allocator,
+    model: agent_module.Model,
+) error{OutOfMemory}!protocol.ModelInfo {
+    var efforts: []const protocol.ModelEffort = &.{};
+    const count = model.efforts.count();
+    if (count > 0) {
+        const list = try arena.alloc(protocol.ModelEffort, count);
+        var it = model.efforts.iterator();
+        var index: usize = 0;
+        while (it.next()) |effort| : (index += 1) list[index] = effort;
+        efforts = list;
+    }
+    return .{
+        .provider = model.provider,
+        .id = model.id,
+        .name = model.name,
+        .context_window = model.context_window,
+        .efforts = efforts,
+        .default_effort = model.default_effort,
+        .hidden = model.hidden,
+        .origin = model.origin,
+    };
+}
+
 /// model/list: the models that the agent lists, and the model that it runs.
 fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
@@ -8395,12 +8420,7 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
     try runner.select_idle(arena);
     var models: std.ArrayList(protocol.ModelInfo) = .empty;
     for (try runner.agent.models(arena)) |model| {
-        try models.append(arena, .{
-            .provider = model.provider,
-            .id = model.id,
-            .name = model.name,
-            .context_window = model.context_window,
-        });
+        try models.append(arena, try model_info_of(arena, model));
     }
     // A cold child session can offer the live subscription catalog for an explicit pick.
     const has_subscription = for (models.items) |model| {
@@ -8409,12 +8429,7 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
     if (runner.cold_claude() and !has_subscription) {
         for (try runner.backend_sink.native_models(arena)) |model| {
             if (!std.mem.eql(u8, model.provider, SUBSCRIPTION_PROVIDER)) continue;
-            try models.append(arena, .{
-                .provider = model.provider,
-                .id = model.id,
-                .name = model.name,
-                .context_window = model.context_window,
-            });
+            try models.append(arena, try model_info_of(arena, model));
         }
     }
     const shown = try runner.shown_model(arena);
@@ -8436,7 +8451,18 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
     for (models.items) |*model| {
         if (model.context_window == 0) model.context_window = descriptor_module.WINDOW_DEFAULT;
     }
-    try runner.reply(message.id, protocol.ModelListResult{ .models = models.items });
+    const agent_catalogs = try runner.agent.catalogs(arena);
+    const catalogs = try arena.alloc(protocol.CatalogInfo, agent_catalogs.len);
+    for (agent_catalogs, catalogs) |cat, *out| out.* = .{
+        .provider = cat.provider,
+        .origin = cat.origin,
+        .age_s = cat.age_s,
+        .failure = cat.failure,
+    };
+    try runner.reply(message.id, protocol.ModelListResult{
+        .models = models.items,
+        .catalogs = catalogs,
+    });
 }
 
 const CredentialStrategy = @import("../plugin/descriptor.zig").CredentialStrategy;

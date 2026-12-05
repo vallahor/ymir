@@ -4158,6 +4158,7 @@ test "runner: model and start settings obey their wire contracts without changin
 const ListAgent = struct {
     fake: *FakeAgent,
     list: []const agent_seam.Model,
+    catalog_list: []const agent_seam.Catalog = &.{},
     /// The model that the agent is set to run; empty: the model of its stats.
     selected: []const u8 = "",
     /// The hidden texts that the agent took, one after the other; null: it drops them.
@@ -4176,9 +4177,17 @@ const ListAgent = struct {
         .stats = stats,
         .select_model = select_model,
         .models = models,
+        .catalogs = catalogs,
         .selected = selected_model,
         .notice = notice,
     };
+
+    fn catalogs(
+        context: *anyopaque,
+        _: std.mem.Allocator,
+    ) error{OutOfMemory}![]const agent_seam.Catalog {
+        return of(context).catalog_list;
+    }
 
     fn notice(context: *anyopaque, value: agent_seam.Notice) error{OutOfMemory}!void {
         const notices = of(context).notices orelse return;
@@ -5073,6 +5082,97 @@ test "public provider usage: Moonshot reports available balance and omits unknow
 }
 
 const LIST = [_]agent_seam.Model{.{ .provider = "fake", .id = "m", .name = "m" }};
+
+test "runner: model/list carries efforts, origin and catalogs" {
+    const model_catalog = @import("../catalog/model_catalog.zig");
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var sol_efforts: model_catalog.Efforts = .empty;
+    sol_efforts.insert(.low);
+    sol_efforts.insert(.medium);
+    sol_efforts.insert(.high);
+    sol_efforts.insert(.xhigh);
+    sol_efforts.insert(.max);
+    sol_efforts.insert(.ultra);
+    var luna_efforts: model_catalog.Efforts = .empty;
+    luna_efforts.insert(.low);
+    const rows = [_]agent_seam.Model{
+        .{
+            .provider = "openai-codex",
+            .id = "gpt-6.2-sol",
+            .name = "GPT-6.2-Sol",
+            .context_window = 272_000,
+            .efforts = sol_efforts,
+            .default_effort = .low,
+            .origin = .live,
+        },
+        .{
+            .provider = "openai-codex",
+            .id = "gpt-5.6-luna",
+            .name = "GPT-5.6-Luna",
+            .context_window = 200_000,
+            .efforts = luna_efforts,
+            .hidden = true,
+            .origin = .cached,
+        },
+        .{
+            .provider = "anthropic",
+            .id = "claude-opus-5-5",
+            .name = "Claude Opus 5.5",
+            .context_window = 1_000_000,
+            .origin = .seed,
+        },
+    };
+    const cats = [_]agent_seam.Catalog{
+        .{
+            .provider = "openai-codex",
+            .origin = .cached,
+            .age_s = 10_800,
+            .failure = .timeout,
+        },
+        .{
+            .provider = "claude-code",
+            .origin = .live,
+            .age_s = 42,
+        },
+    };
+    var list_agent: ListAgent = .{
+        .fake = &fixture.fake,
+        .list = &rows,
+        .catalog_list = &cats,
+    };
+    var options = fixture.options(fixture.root, null);
+    options.agent = list_agent.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+
+    const listed = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"model/list\",\"params\":{\"session\":\"s_1\"}}",
+    );
+    defer testing.allocator.free(listed);
+    try testing.expectEqual(@as(usize, 1), count(
+        listed,
+        "\"efforts\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\",\"ultra\"]," ++
+            "\"default_effort\":\"low\",\"origin\":\"live\"}",
+    ));
+    try testing.expectEqual(@as(usize, 1), count(
+        listed,
+        "\"efforts\":[\"low\"],\"hidden\":true,\"origin\":\"cached\"}",
+    ));
+    try testing.expectEqual(@as(usize, 1), count(
+        listed,
+        "\"id\":\"claude-opus-5-5\",\"name\":\"Claude Opus 5.5\"," ++
+            "\"context_window\":1000000,\"origin\":\"seed\"}",
+    ));
+    try testing.expectEqual(@as(usize, 1), count(
+        listed,
+        "\"catalogs\":[{\"provider\":\"openai-codex\",\"origin\":\"cached\"," ++
+            "\"age_s\":10800,\"failure\":\"timeout\"}," ++
+            "{\"provider\":\"claude-code\",\"origin\":\"live\",\"age_s\":42}]",
+    ));
+}
 
 test "runner: model/list lists the agent's models; commands/list lists the mode and undo commands and the project's skills" {
     const fixture = try Fixture.init();
