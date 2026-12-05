@@ -7,7 +7,9 @@ const USAGE =
     \\       ymir-server script FILE [ARG...]
     \\       ymir-server fake-provider [--port N] [--text T] [--deltas N] [--tool CMD] [--delay MS] [--replay FILE]...
     \\       ymir-server provider-check FILE [--model M]
-    \\       ymir-server plugin-check DIR [--config JSON] [--call OPERATION [--input JSON] [--repeat N]]
+    \\
+++ "       ymir-server plugin-check DIR [--config JSON] [--call OPERATION [--input JSON] " ++
+    "[--repeat N]] [--root DIR] [--state DIR]\n" ++
     \\       ymir-server plugin install|trust|enable|disable|config|inspect [ARG...] [--root DIR] [--state DIR]
     \\       ymir-server pool [--state DIR] <action> [ARG...]
     \\       ymir-server mcp ... (mcp --help)
@@ -117,7 +119,10 @@ fn suffix(init: std.process.Init, args: []const []const u8) !?Suffix {
             const parsed = (try ymir_server.cli.pool.parse(rest, err)) orelse return null;
             return .{ .invocation = .{ .state = parsed.state } };
         },
-        .@"plugin-check" => _ = (try ymir_server.plugin.check.parse(rest, err)) orelse return null,
+        .@"plugin-check" => {
+            const parsed = (try ymir_server.plugin.check.parse(rest, err)) orelse return null;
+            return .{ .invocation = .{ .state = parsed.state } };
+        },
         .mcp => _ = ymir_server.mcp.cli.parse(rest) orelse return null,
         .@"--mcp-stdio" => if (rest.len != 1 or rest[0].len == 0) return null,
         .antigravity => if (!ymir_server.backend.usage.valid_args(rest)) return null,

@@ -1,7 +1,9 @@
 //! The plugin check a plugin author runs before publishing (docs/plugins.md, "How to test"):
 //!
 //!   zig build plugin_check -- DIR [--config JSON] [--call OPERATION [--input JSON] [--repeat N]]
+//!       [--root DIR] [--state DIR]
 //!   plugin_check BIN DIR [--config JSON] [--call OPERATION [--input JSON] [--repeat N]]
+//!       [--root DIR] [--state DIR]
 //!
 //! It runs `BIN plugin-check` on the package in DIR. The server loads the package as it does at a
 //! reload, checks that a native entry returns NULL for another ABI major, registers the plugin,
@@ -13,7 +15,7 @@ const Io = std.Io;
 const common = @import("gate/common.zig");
 
 const USAGE = "usage: plugin_check BIN DIR [--config JSON] [--call OPERATION " ++
-    "[--input JSON] [--repeat N]]\n";
+    "[--input JSON] [--repeat N]] [--root DIR] [--state DIR]\n";
 /// The longest run of `BIN plugin-check`.
 const RUN_SECONDS_MAX = 60;
 

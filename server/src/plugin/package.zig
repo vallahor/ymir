@@ -17,6 +17,8 @@ const descriptor_module = @import("descriptor.zig");
 const Plugin = @import("invoke.zig");
 const LuaPlugin = @import("lua_plugin.zig");
 const NativePlugin = @import("native_plugin.zig");
+const consent = @import("consent.zig");
+const store = @import("../store/store.zig");
 
 /// Owns the manifest's strings.
 arena: std.heap.ArenaAllocator,
@@ -29,10 +31,40 @@ pub const FILE_BYTES_MAX: u32 = 256 << 20;
 /// A fingerprint: the SHA-256 of the package content, in lower-case hex.
 pub const Fingerprint = [64]u8;
 
-/// The content the user trusted: a trusted load reads only this runtime and these bytes.
+/// The content the user trusted: a trusted load reads only this id, runtime and these bytes.
 pub const Trust = struct {
+    id: []const u8,
     runtime: manifest_module.Runtime,
     fingerprint: Fingerprint,
+};
+
+/// The consent store and working-tree root checked before any plugin code runs.
+pub const TrustContext = struct {
+    /// Path to `<state>/plugins.db` (NUL-terminated). Empty fails closed.
+    store_path: [:0]const u8,
+    /// Canonical working-tree root for per-project consent lookup.
+    root: []const u8,
+};
+
+/// What `admit` enforces before a package's files are copied or run.
+pub const AdmissionMode = union(enum) {
+    /// Manifest, id rules and path confinement only (install copies files and runs no code).
+    install,
+    /// Every install check plus content-fingerprint trust in the user's consent store.
+    execute: TrustContext,
+};
+
+/// An admitted package: its manifest text, parsed manifest, and (for `.execute`) verified trust.
+pub const Admitted = struct {
+    text: []const u8,
+    manifest: manifest_module.Manifest,
+    trust: ?Trust = null,
+};
+
+/// The outcome of `admit`: an admitted package, or the refusal text in `scratch`.
+pub const Admission = union(enum) {
+    admitted: Admitted,
+    refused: []const u8,
 };
 /// The most bytes of a Lua entry or module.
 pub const SOURCE_BYTES_MAX: u32 = 1 << 20;
@@ -56,20 +88,21 @@ pub fn load(
     root: []const u8,
     config: []const u8,
     harness: ?LuaPlugin.Harness,
-    trust: ?Trust,
+    trust: Trust,
     diagnostics: ?*Diagnostics,
 ) (LoadError || Allocator.Error)!void {
+    assert(trust.id.len > 0);
     package.arena = .init(gpa);
     errdefer package.arena.deinit();
-    const read = switch (try read_manifest(package.arena.allocator(), scratch, io, dir, root)) {
-        .manifest => |read| read,
+    const read = switch (try admit(package.arena.allocator(), scratch, io, dir, root, .install)) {
+        .admitted => |admitted| admitted,
         .refused => |why| return refuse(diagnostics, .{ .manifest = why }, error.ManifestRefused),
     };
     const manifest = read.manifest;
-    // A trusted load follows only the runtime of the trust check: a manifest that turned
-    // native after the check would load a library that no check read.
-    if (trust) |trusted| {
-        if (manifest.runtime != trusted.runtime) return error.ContentChanged;
+    // A trusted load follows only the id and runtime of the trust check: a manifest that turned
+    // native or changed id after the check would load code that no check admitted.
+    if (!std.mem.eql(u8, manifest.id, trust.id) or manifest.runtime != trust.runtime) {
+        return error.ContentChanged;
     }
     package.manifest = manifest;
     // The manifest's strings go with the arena on a refusal; the detail keeps a copy.
@@ -89,12 +122,10 @@ pub fn load(
                     .entry = entry,
                 }, error.EntryUnreadable);
             // The bytes that load are the bytes the trust check hashed.
-            if (trust) |trusted| {
-                const fingerprint = content_fingerprint(io, dir, read.text, manifest, source) orelse
-                    return error.ContentChanged;
-                if (!std.mem.eql(u8, &fingerprint, &trusted.fingerprint)) {
-                    return error.ContentChanged;
-                }
+            const fingerprint = content_fingerprint(io, dir, read.text, manifest, source) orelse
+                return error.ContentChanged;
+            if (!std.mem.eql(u8, &fingerprint, &trust.fingerprint)) {
+                return error.ContentChanged;
             }
             package.runtime = .{ .lua = undefined };
             var refused: LuaPlugin.Diagnostics = .{};
@@ -112,6 +143,11 @@ pub fn load(
             };
         },
         .native => {
+            const fingerprint = content_fingerprint(io, dir, read.text, manifest, null) orelse
+                return error.ContentChanged;
+            if (!std.mem.eql(u8, &fingerprint, &trust.fingerprint)) {
+                return error.ContentChanged;
+            }
             const path = try std.fs.path.join(scratch, &.{ root, entry });
             package.runtime = .{ .native = undefined };
             var refused: NativePlugin.Diagnostics = .{};
@@ -260,16 +296,87 @@ pub const Read = union(enum) {
 pub const NameRules = enum { posix, windows };
 pub const NAME_RULES: NameRules = if (builtin.os.tag == .windows) .windows else .posix;
 
-/// Reads the manifest in `dir` and checks every path of it; runs no plugin code. The
-/// manifest's strings live in `arena`; a refusal in `scratch`.
-pub fn read_manifest(
+/// The one admission gate before any plugin files are copied, loaded or evaluated.
+/// Checks the manifest, the shared id validator, path confinement (no escaping paths or links),
+/// and — for `.execute` — content trust in the user's consent store without creating or writing
+/// the store. Manifest strings live in `arena`; refusal text lives in `scratch`.
+pub fn admit(
     arena: Allocator,
     scratch: Allocator,
     io: std.Io,
     dir: std.Io.Dir,
     root: []const u8,
-) Allocator.Error!Read {
-    return read_manifest_with(arena, scratch, io, dir, root, NAME_RULES);
+    mode: AdmissionMode,
+) Allocator.Error!Admission {
+    const read = switch (try read_manifest_with(arena, scratch, io, dir, root, NAME_RULES)) {
+        .manifest => |read| read,
+        .refused => |why| return .{ .refused = why },
+    };
+    switch (mode) {
+        .install => return .{ .admitted = .{
+            .text = read.text,
+            .manifest = read.manifest,
+        } },
+        .execute => |ctx| {
+            const fingerprint = content_fingerprint(
+                io,
+                dir,
+                read.text,
+                read.manifest,
+                null,
+            ) orelse return .{ .refused = "the package content cannot be read" };
+            if (try check_trust(scratch, io, ctx, read.manifest.id, &fingerprint)) |why| {
+                return .{ .refused = why };
+            }
+            return .{ .admitted = .{
+                .text = read.text,
+                .manifest = read.manifest,
+                .trust = .{
+                    .id = read.manifest.id,
+                    .runtime = read.manifest.runtime,
+                    .fingerprint = fingerprint,
+                },
+            } };
+        },
+    }
+}
+
+fn check_trust(
+    scratch: Allocator,
+    io: std.Io,
+    ctx: TrustContext,
+    id: []const u8,
+    fingerprint: *const Fingerprint,
+) Allocator.Error!?[]const u8 {
+    assert(id.len > 0);
+    if (ctx.store_path.len == 0) return try not_trusted(scratch, id);
+    std.Io.Dir.cwd().access(io, ctx.store_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return try not_trusted(scratch, id),
+        else => return try scratch.print(
+            "the plugin consent store does not open: {s}",
+            .{@errorName(err)},
+        ),
+    };
+    var refusal: store.Refusal = .{};
+    var db = consent.open_store(ctx.store_path, &refusal) catch |err| {
+        return try scratch.print(
+            "the plugin consent store does not open: {s}",
+            .{@errorName(err)},
+        );
+    };
+    defer db.close();
+    const effective = consent.effective(scratch, db, ctx.root, id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "the plugin consent store cannot be read",
+    };
+    if (!std.mem.eql(u8, effective.policy.trusted, fingerprint)) {
+        return try not_trusted(scratch, id);
+    }
+    return null;
+}
+
+fn not_trusted(scratch: Allocator, id: []const u8) Allocator.Error![]const u8 {
+    return scratch.print("plugin {s} is not trusted for the current package content", .{id});
 }
 
 /// `read_manifest` with the name rules of `rules`.
@@ -509,23 +616,6 @@ fn open_inside(
     return error.PathPartsMax;
 }
 
-/// The longest reserved device name, `conout$`.
-const DEVICE_BYTES_MAX = 7;
-
-/// The reserved device names of Windows, in lower case. Source: Microsoft, "Naming Files,
-/// Paths, and Namespaces" (learn.microsoft.com/windows/win32/fileio/naming-a-file): CON, PRN,
-/// AUX, NUL, COM0 to COM9, LPT0 to LPT9 and the superscript digits ¹ ² ³; CONIN$ and CONOUT$
-/// name the console too.
-const RESERVED_NAMES = std.StaticStringMap(void).initComptime(.{
-    .{"con"},         .{"prn"},         .{"aux"},         .{"nul"},         .{"conin$"},
-    .{"conout$"},     .{"com0"},        .{"com1"},        .{"com2"},        .{"com3"},
-    .{"com4"},        .{"com5"},        .{"com6"},        .{"com7"},        .{"com8"},
-    .{"com9"},        .{"com\xc2\xb9"}, .{"com\xc2\xb2"}, .{"com\xc2\xb3"}, .{"lpt0"},
-    .{"lpt1"},        .{"lpt2"},        .{"lpt3"},        .{"lpt4"},        .{"lpt5"},
-    .{"lpt6"},        .{"lpt7"},        .{"lpt8"},        .{"lpt9"},        .{"lpt\xc2\xb9"},
-    .{"lpt\xc2\xb2"}, .{"lpt\xc2\xb3"},
-});
-
 /// True when Windows reads the file name `name` as written: no reserved device name (also
 /// with an extension, as `con.lua`), no trailing dot or space (Windows drops them), none of
 /// `< > : " / \ | ? *` or a control byte, and no `~` before a digit (an 8.3 short name can
@@ -541,9 +631,7 @@ pub fn windows_name_valid(name: []const u8) bool {
     };
     const stem_end = std.mem.findScalar(u8, name, '.') orelse name.len;
     const stem = std.mem.trimEnd(u8, name[0..stem_end], " ");
-    if (stem.len > DEVICE_BYTES_MAX) return true;
-    var lower: [DEVICE_BYTES_MAX]u8 = undefined;
-    return !RESERVED_NAMES.has(std.ascii.lowerString(&lower, stem));
+    return !manifest_module.is_reserved_windows_name(stem);
 }
 
 const testing = std.testing;
@@ -561,9 +649,25 @@ fn write_package(dir: std.Io.Dir, manifest: []const u8) !void {
     try dir.createDirPath(testing.io, "lib");
 }
 
+fn test_trust(scratch: Allocator, dir: std.Io.Dir) !Trust {
+    const read = switch (try admit(scratch, scratch, testing.io, dir, ".", .install)) {
+        .admitted => |admitted| admitted,
+        .refused => return .{ .id = "hello", .runtime = .lua, .fingerprint = @splat('0') },
+    };
+    const print = content_fingerprint(
+        testing.io,
+        dir,
+        read.text,
+        read.manifest,
+        null,
+    ) orelse @as(Fingerprint, @splat('0'));
+    return .{ .id = read.manifest.id, .runtime = read.manifest.runtime, .fingerprint = print };
+}
+
 fn load_test(scratch: Allocator, dir: std.Io.Dir) !?[]const u8 {
     var package: Package = undefined;
     var refused: Diagnostics = .{};
+    const trust = try test_trust(scratch, dir);
     package.load(
         testing.allocator,
         scratch,
@@ -572,7 +676,7 @@ fn load_test(scratch: Allocator, dir: std.Io.Dir) !?[]const u8 {
         ".",
         "{}",
         null,
-        null,
+        trust,
         &refused,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -601,6 +705,7 @@ test "plugin package: a Lua package registers its descriptors" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var package: Package = undefined;
+    const trust = try test_trust(arena.allocator(), tmp.dir);
     try package.load(
         testing.allocator,
         arena.allocator(),
@@ -609,7 +714,7 @@ test "plugin package: a Lua package registers its descriptors" {
         ".",
         "{}",
         null,
-        null,
+        trust,
         null,
     );
     defer package.deinit();
@@ -691,6 +796,7 @@ test "plugin package: a harness call during registration fails the registration"
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var package: Package = undefined;
+    const trust = try test_trust(arena.allocator(), tmp.dir);
     try package.load(
         testing.allocator,
         arena.allocator(),
@@ -699,7 +805,7 @@ test "plugin package: a harness call during registration fails the registration"
         ".",
         "{}",
         null,
-        null,
+        trust,
         null,
     );
     defer package.deinit();
@@ -799,6 +905,44 @@ test "plugin package: a manifest behind a symbolic link is refused" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const read = try read_manifest(a, a, testing.io, package, "pkg");
+    const read = try admit(a, a, testing.io, package, "pkg", .install);
     try testing.expectEqualStrings("pkg: no readable plugin.json of at most 64 KiB", read.refused);
+}
+
+test "plugin package: load refuses a mismatched trust fingerprint or id" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try write_package(tmp.dir, LUA_MANIFEST);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "lib/plugin.lua", .data = LUA_ENTRY });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const good = try test_trust(a, tmp.dir);
+    var bad_print = good;
+    bad_print.fingerprint[0] = if (good.fingerprint[0] == '0') '1' else '0';
+    var package: Package = undefined;
+    try testing.expectError(error.ContentChanged, package.load(
+        testing.allocator,
+        a,
+        testing.io,
+        tmp.dir,
+        ".",
+        "{}",
+        null,
+        bad_print,
+        null,
+    ));
+    var bad_id = good;
+    bad_id.id = "other";
+    try testing.expectError(error.ContentChanged, package.load(
+        testing.allocator,
+        a,
+        testing.io,
+        tmp.dir,
+        ".",
+        "{}",
+        null,
+        bad_id,
+        null,
+    ));
 }

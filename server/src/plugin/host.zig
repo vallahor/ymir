@@ -51,7 +51,7 @@ pins: [NATIVE_PINS_MAX]Pin = undefined,
 pin_count: u32 = 0,
 
 pub const PLUGINS_FOLDER = "plugins";
-const NATIVE_FOLDER = "native";
+const NATIVE_FOLDER = manifest_module.NATIVE_FOLDER;
 const PLUGINS_MAX = Registry.PLUGINS_MAX;
 const DIR_ENTRIES_MAX = PLUGINS_MAX * 8;
 const Location = enum { flat, native };
@@ -302,14 +302,15 @@ pub fn install(
         error.SourceOpen,
     );
     defer source_dir.close(io);
-    const read = switch (try Package.read_manifest(
+    const read = switch (try Package.admit(
         scratch,
         scratch,
         io,
         source_dir,
         source,
+        .install,
     )) {
-        .manifest => |read| read,
+        .admitted => |admitted| admitted,
         .refused => |why| return refuse(
             InstallError,
             diagnostics,
@@ -318,23 +319,6 @@ pub fn install(
         ),
     };
     const id = read.manifest.id;
-    if (std.mem.eql(u8, id, NATIVE_FOLDER)) return refuse(
-        InstallError,
-        diagnostics,
-        .{ .cause = "native is reserved for the native plugin folder" },
-        error.SourceRefused,
-    );
-    // The id names the package folder: a device name such as `con` or `com1` is no folder on
-    // Windows.
-    switch (Package.NAME_RULES) {
-        .posix => {},
-        .windows => if (!Package.windows_name_valid(id)) return refuse(
-            InstallError,
-            diagnostics,
-            .{ .cause = try scratch.print("the id {s} is a reserved Windows name", .{id}) },
-            error.SourceRefused,
-        ),
-    }
     Io.Dir.cwd().createDirPath(io, host.plugins_dir) catch return error.FolderMake;
     const stat = Io.Dir.cwd().statFile(
         io,
@@ -663,8 +647,8 @@ fn find_at(
     };
     defer dir.close(io);
     const path = try host.package_path(arena, id, location);
-    const read = switch (try Package.read_manifest(arena, arena, io, dir, path)) {
-        .manifest => |read| read,
+    const read = switch (try Package.admit(arena, arena, io, dir, path, .install)) {
+        .admitted => |admitted| admitted,
         .refused => |why| return .{ .id = id, .@"error" = why },
     };
     const manifest = read.manifest;
@@ -719,8 +703,8 @@ fn fingerprint_of(host: *Host, scratch: Allocator, found: Found) Allocator.Error
     const path = try host.package_path(scratch, found.id, found.location);
     var dir = host.open_package(found) catch return null;
     defer dir.close(io);
-    const read = switch (try Package.read_manifest(scratch, scratch, io, dir, path)) {
-        .manifest => |read| read,
+    const read = switch (try Package.admit(scratch, scratch, io, dir, path, .install)) {
+        .admitted => |admitted| admitted,
         .refused => return null,
     };
     return Package.content_fingerprint(io, dir, read.text, read.manifest, null);
@@ -774,6 +758,34 @@ pub fn reload(
             error.PluginFolderOpen,
         );
         defer dir.close(host.io);
+        const admitted = switch (try Package.admit(
+            scratch,
+            scratch,
+            host.io,
+            dir,
+            path,
+            .{ .execute = .{ .store_path = host.store_path, .root = host.root } },
+        )) {
+            .admitted => |admitted| admitted,
+            .refused => |why| return refuse(
+                ReloadError,
+                diagnostics,
+                .{ .subject = item.id, .package = .{ .manifest = why } },
+                error.ManifestRefused,
+            ),
+        };
+        const trust = admitted.trust.?;
+        if (!std.mem.eql(u8, trust.id, item.id) or
+            trust.runtime != item.runtime.? or
+            !std.mem.eql(u8, &trust.fingerprint, &item.fingerprint.?))
+        {
+            return refuse(
+                ReloadError,
+                diagnostics,
+                .{ .subject = item.id },
+                error.ContentChanged,
+            );
+        }
         const package_diagnostics = if (diagnostics) |out| &out.package else null;
         const result: (ReloadError || Allocator.Error)!void = switch (item.runtime.?) {
             .lua => host.load_lua(
@@ -832,7 +844,11 @@ fn load_lua(
     diagnostics: ?*Package.Diagnostics,
 ) (ReloadError || Allocator.Error)!void {
     // A selected package was hashed for its trust.
-    const trust: Package.Trust = .{ .runtime = .lua, .fingerprint = item.fingerprint.? };
+    const trust: Package.Trust = .{
+        .id = item.id,
+        .runtime = .lua,
+        .fingerprint = item.fingerprint.?,
+    };
     return package.load(
         host.gpa,
         scratch,
@@ -863,14 +879,17 @@ fn load_native(
     package.arena = .init(host.gpa);
     errdefer package.arena.deinit();
     const arena = package.arena.allocator();
-    const read = switch (try Package.read_manifest(arena, scratch, host.io, dir, root)) {
-        .manifest => |read| read,
+    const read = switch (try Package.admit(arena, scratch, host.io, dir, root, .install)) {
+        .admitted => |admitted| admitted,
         .refused => |why| {
             if (diagnostics) |out| out.* = .{ .manifest = why };
             return error.ManifestRefused;
         },
     };
     const manifest = read.manifest;
+    if (!std.mem.eql(u8, manifest.id, item.id) or manifest.runtime != .native) {
+        return error.ContentChanged;
+    }
     const index = host.pin_index(item.id, fingerprint) orelse index: {
         // Only the bytes with the trusted fingerprint load: content that changed after the
         // check of the scan is refused before any of its code runs.
@@ -2978,6 +2997,61 @@ test "plugin host: a command call of a service plugin sends nothing" {
     defer host_state.deinit();
     _ = try host_state.command(fixture.arena(), "demo", "search", "{}");
     try testing.expectEqual(@as(u32, 0), fake.sends);
+}
+
+test "plugin host: install and policy changes refuse reserved Windows ids and native" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    const arena = fixture.arena();
+    for ([_][]const u8{ "con", "CON", "nul", "com1", "lpt1", "aux", "prn", "native" }) |id| {
+        const manifest = try arena.print(
+            "{{\"id\":\"{s}\",\"version\":\"1\",\"contract\":1,\"experimental\":true," ++
+                "\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}}",
+            .{id},
+        );
+        try fixture.write_source(manifest, ENTRY);
+        try testing.expectError(
+            error.SourceRefused,
+            host.install(arena, try fixture.path("source"), null),
+        );
+        try testing.expectError(error.IdInvalid, host.set(arena, id, .trust, null));
+    }
+}
+
+test "plugin host: a pinned native plugin with a tampered manifest does not load" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    const arena = fixture.arena();
+    try write_native_fixture(&fixture, "state/plugins/hello-c");
+    try host.set(arena, "hello-c", .trust, null);
+    try host.set(arena, "hello-c", .enable, null);
+    try host.reload(arena, null);
+    try testing.expectEqual(1, host.pin_count);
+    const found = try host.scan(arena, .reload);
+    try testing.expectEqual(1, found.len);
+    const tampered = "{\"id\":\"other-id\",\"version\":\"1\",\"contract\":1," ++
+        "\"experimental\":true,\"runtime\":\"native\",\"entry\":\"plugin.so\"," ++
+        "\"roles\":\"server\"}";
+    try fixture.tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "state/plugins/hello-c/plugin.json", .data = tampered },
+    );
+    const root = try host.package_path(arena, found[0].id, found[0].location);
+    var dir = try host.open_package(found[0]);
+    defer dir.close(testing.io);
+    var package: Package = undefined;
+    try testing.expectError(
+        error.ContentChanged,
+        host.load_native(&package, arena, dir, root, found[0], null),
+    );
 }
 
 test "plugin host: a service tool on a host with no service I/O fails" {
