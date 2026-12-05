@@ -3046,6 +3046,9 @@ pub const App = struct {
     pub fn run(app: *App, ctx: *Context) Error!void {
         const frame_metrics = &ctx.metrics;
         if (frame_metrics.unit == .pixel) {
+            if (app.window_themes.editor.save_pending) {
+                try app.window_themes.save_custom(app.gpa, app.status.theme());
+            }
             if (app.window_themes.reload_pending) try app.window_themes.reload(app.gpa);
             ctx.shadows = app.shadows;
             // A startup flag applies until the user makes a choice in Settings.
