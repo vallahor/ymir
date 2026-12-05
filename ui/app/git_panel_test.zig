@@ -345,3 +345,95 @@ test "git_panel: GitParkStore parks per project, tracks held and stale, and boun
     }
     try testing.expectEqual(git_panel.PARK_MAX, store.len);
 }
+
+test "git_panel: every tab shows loading spinner or EmptyState, never empty text while loading" {
+    const Case = struct {
+        tab: git_panel.Tab,
+        loading_tag: []const u8,
+        spinner_tag: []const u8,
+        empty_tag: []const u8,
+        empty_text: []const u8,
+        fetch_tag: ?[]const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .tab = .status,
+            .loading_tag = "git_status_loading",
+            .spinner_tag = "git_status_loading_spinner",
+            .empty_tag = "git_status_empty",
+            .empty_text = git_panel.Strings.no_changes,
+            .fetch_tag = "git_status_empty_fetch",
+        },
+        .{
+            .tab = .files,
+            .loading_tag = "git_files_loading",
+            .spinner_tag = "git_files_loading_spinner",
+            .empty_tag = "git_files_empty",
+            .empty_text = git_panel.Strings.no_changes,
+            .fetch_tag = "git_files_empty_fetch",
+        },
+        .{
+            .tab = .branches,
+            .loading_tag = "git_branches_loading",
+            .spinner_tag = "git_branches_loading_spinner",
+            .empty_tag = "git_branches_empty",
+            .empty_text = git_panel.Strings.no_branches,
+            .fetch_tag = null,
+        },
+        .{
+            .tab = .commits,
+            .loading_tag = "git_commits_loading",
+            .spinner_tag = "git_commits_loading_spinner",
+            .empty_tag = "git_commits_empty",
+            .empty_text = git_panel.Strings.no_commits,
+            .fetch_tag = "git_commits_empty_fetch",
+        },
+        .{
+            .tab = .stash,
+            .loading_tag = "git_stash_loading",
+            .spinner_tag = "git_stash_loading_spinner",
+            .empty_tag = "git_stash_empty",
+            .empty_text = git_panel.Strings.no_stashes,
+            .fetch_tag = null,
+        },
+    };
+    const widths = [_]f32{ 320, 640 };
+    for (widths) |w| {
+        var h: Harness = undefined;
+        try h.init();
+        defer h.deinit();
+        h.t.frame_metrics = .pixels(.{ .width = w, .height = 800 }, 1);
+
+        // No-repo loading vs EmptyState.
+        h.panel.loading = true;
+        try h.draw();
+        try testing.expect(h.ctx.find_tag("git_loading") != null);
+        try testing.expect(h.ctx.find_tag("git_no_repo") == null);
+        h.panel.loading = false;
+        try h.draw();
+        try testing.expect(h.ctx.find_tag("git_no_repo") != null);
+        try testing.expect(h.shows(git_panel.Strings.no_repo));
+
+        h.panel.set_branch("main", false, 0, 0, true);
+        for (cases) |c| {
+            h.panel.set_tab(c.tab);
+            h.panel.loading = true;
+            try h.draw();
+            try testing.expect(h.ctx.find_tag(c.loading_tag) != null);
+            try testing.expect(h.ctx.find_tag(c.spinner_tag) != null);
+            try testing.expect(h.ctx.find_tag(c.empty_tag) == null);
+            try testing.expect(!h.shows(c.empty_text));
+
+            h.panel.loading = false;
+            try h.draw();
+            const empty_box = h.ctx.box_of(h.ctx.find_tag(c.empty_tag).?).?;
+            try testing.expect(empty_box.width > 0);
+            try testing.expect(h.ctx.find_tag(c.loading_tag) == null);
+            try testing.expect(h.shows(c.empty_text));
+            if (c.fetch_tag) |ftag| {
+                try h.click(ftag);
+                try testing.expectEqual(git_panel.Action.fetch, h.panel.take_action().?);
+            }
+        }
+    }
+}

@@ -109,7 +109,9 @@ test "worker breadcrumb: a session with no workers explains the empty roster and
     defer s.deinit();
     try testing.expect(s.ctx.find_tag("crumb_worker") == null);
     try s.click("crumb_session");
-    try s.expect_text("\"No workers\" tag=crumb_empty");
+    try testing.expect(s.ctx.find_tag("crumb_empty") != null);
+    try s.expect_text("\"No workers\"");
+    try s.expect_text("Start a worker from chat to see it here.");
     try s.click("crumb_main");
     try s.t.press_key(.down, .{});
     try s.t.press_key(.enter, .{});
@@ -286,4 +288,30 @@ test "worker breadcrumb: session title menu takes menu keys only and keeps compo
     try testing.expect(s.ctx.find_tag("crumb_choices") != null);
     try s.click("toggle_diff");
     try testing.expect(s.ctx.find_tag("crumb_choices") == null);
+}
+
+test "worker breadcrumb: loading state shows spinner and hides empty text at narrow and wide" {
+    const widths = [_]f32{ 640, 1400 };
+    for (widths) |w| {
+        var s: Screen = undefined;
+        try s.init(&.{});
+        defer s.deinit();
+        s.t.frame_metrics = .pixels(.{ .width = w, .height = 900 }, 1);
+        s.app.workers.loading = true;
+        try s.settle();
+        try s.click("crumb_session");
+        const loading_box = try s.box("crumb_loading");
+        const spin_box = try s.box("crumb_loading_spinner");
+        try testing.expect(spin_box.x >= loading_box.x);
+        try testing.expect(s.ctx.find_tag("crumb_empty") == null);
+        try s.expect_text("Loading workers…");
+        try testing.expect(std.mem.find(u8, s.t.recorded(), "\"No workers\"") == null);
+
+        try testing.expect(!s.app.workers.load(&.{}, &.{}));
+        try s.settle();
+        const empty_box = try s.box("crumb_empty");
+        try testing.expect(empty_box.width > 0);
+        try testing.expect(s.ctx.find_tag("crumb_loading") == null);
+        try s.expect_text("\"No workers\"");
+    }
 }

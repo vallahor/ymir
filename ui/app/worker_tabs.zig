@@ -834,6 +834,7 @@ pub const Tabs = struct {
     own_plans: [WORKERS_MAX]i64 = @splat(0),
     plan_picks: [WORKERS_MAX]i64 = @splat(0),
     plan_popups: [WORKERS_MAX]bool = @splat(false),
+    loading: bool = false,
     count: u16 = 0,
     opened: [WORKERS_MAX]Worker = undefined,
     kinds: [WORKERS_MAX]Kind = undefined,
@@ -1179,6 +1180,7 @@ pub const Tabs = struct {
             if (old_tab.active) self.active = self.open_count;
             self.open_count += 1;
         }
+        self.loading = false;
         return partial;
     }
 
