@@ -947,6 +947,43 @@ test "queue controls: stop restores acknowledged texts and clears before interru
     try s.requests(&.{ &.{"queue/clear"}, &.{"turn/interrupt"} });
 }
 
+test "queue controls: stop keeps local image ownership when it recovers withdrawn text" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    const arena = s.arena.allocator();
+    const composer = &s.app.composer;
+    const png = "\x89PNG\r\n\x1a\n";
+    var scratch: [256]u8 = undefined;
+    const chip = try composer.images.insert(gpa, &scratch, .{
+        .text = "local ",
+        .caret = "local ".len,
+        .source = "dot.png",
+        .data = png,
+    });
+    const local = try arena.print("local {s}", .{chip});
+    try s.enqueue(local);
+
+    // The remote row has an image, but its numbered text does not identify a local chip.
+    try t.expectEqual(.applied, try s.event(
+        \\{"session":"s_1","type":"queue.updated","seq":5,"data":[
+        \\{"id":"u_42","mode":"steer","text":"remote [Image #1]","image_count":1}]}
+    ));
+    try s.reply(0, "\"result\":{\"seq\":6,\"withdrawn\":[" ++
+        "{\"id\":\"u_42\",\"mode\":\"steer\",\"text\":\"remote [Image #1]\"}]}");
+    try s.reply(1, "\"result\":{\"seq\":7}");
+    try s.key(.escape, .{});
+
+    const restored = try arena.print("remote [Image #1]\n\n{s}", .{local});
+    try t.expectEqualStrings(restored, composer.text());
+    const input = try composer.input_for(arena, composer.text());
+    try t.expectEqualStrings("remote [Image #1]\n\nlocal [Image #1]", input.text);
+    const images = input.images orelse return error.TestUnexpectedResult;
+    try t.expectEqual(1, images.len);
+    try t.expectEqualStrings("iVBORw0KGgo=", images[0].base64);
+    try s.requests(&.{ &.{"queue/clear"}, &.{"turn/interrupt"} });
+}
+
 test "queue controls: a lost send reply holds the prompt for review instead of retrying" {
     var s: Screen = undefined;
     try s.init();
