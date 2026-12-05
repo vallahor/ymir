@@ -40,6 +40,7 @@ const helpers = @import("helpers.zig");
 const net_helper = @import("net_helper.zig");
 const SpecTests = @import("SpecTests.zig");
 const checks_config = @import("checks_config.zig");
+const steps_lane = @import("steps_lane.zig");
 const tool_fields = @import("tool_fields.zig");
 const Trace = @import("trace.zig");
 const failure_module = @import("failure.zig");
@@ -755,6 +756,70 @@ pub fn run(
 
 /// The pre-run check of the literal calls that can run: a call of a tool the catalog does not
 /// have fails at its call, and the name check before the run names it.
+fn normalize_prerun_bash(
+    arena: Allocator,
+    call: prerun_module.LiteralCall,
+) Allocator.Error!prerun_module.LiteralCall {
+    if (!call.native or !std.mem.eql(u8, call.name, "bash")) return call;
+    const parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        call.args,
+        .{},
+    ) catch return call;
+    if (parsed != .object) return call;
+    const cmd_v = parsed.object.get("command") orelse return call;
+    if (cmd_v != .string) return call;
+    const dir_v = parsed.object.get("dir");
+    const env_v = parsed.object.get("env");
+    if (dir_v == null and env_v == null) return call;
+    var dir_opt: ?[]const u8 = null;
+    if (dir_v) |dv| {
+        if (dv != .string or dv.string.len == 0) return call;
+        dir_opt = dv.string;
+    }
+    var env_entries: std.ArrayList(steps_lane.EnvEntry) = .empty;
+    if (env_v) |ev_val| {
+        if (ev_val != .object) return call;
+        var it = ev_val.object.iterator();
+        while (it.next()) |kv| {
+            if (!steps_lane.is_valid_env_name(kv.key_ptr.*)) return call;
+            if (kv.value_ptr.* != .string) return call;
+            try env_entries.append(arena, .{ .key = kv.key_ptr.*, .val = kv.value_ptr.*.string });
+        }
+    }
+    const composed = try steps_lane.compose_bash_command(
+        arena,
+        cmd_v.string,
+        dir_opt,
+        env_entries.items,
+    );
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(arena, '{');
+    var first = true;
+    var it = parsed.object.iterator();
+    while (it.next()) |kv| {
+        const k = kv.key_ptr.*;
+        if (std.mem.eql(u8, k, "dir") or std.mem.eql(u8, k, "env")) continue;
+        if (!first) try out.append(arena, ',');
+        first = false;
+        try out.print(arena, "{f}:", .{std.json.fmt(k, .{})});
+        if (std.mem.eql(u8, k, "command")) {
+            try out.print(arena, "{f}", .{std.json.fmt(composed, .{})});
+        } else {
+            try out.print(arena, "{f}", .{std.json.fmt(kv.value_ptr.*, .{})});
+        }
+    }
+    try out.append(arena, '}');
+    var next = call;
+    next.args = out.items;
+    return next;
+}
+
+fn path_env_of(env: ?std.process.Environ.Map) []const u8 {
+    return if (env) |*m| m.get("PATH") orelse "" else "";
+}
+
 fn prerun_refusal(
     arena: Allocator,
     check: Prerun,
@@ -764,7 +829,7 @@ fn prerun_refusal(
     var known: std.ArrayList(prerun_module.LiteralCall) = try .initCapacity(arena, calls.len);
     for (calls) |call| {
         if (call.native and !has_tool(tools, call.name)) continue;
-        known.appendAssumeCapacity(call);
+        known.appendAssumeCapacity(try normalize_prerun_bash(arena, call));
     }
     return check.check(check.context, arena, known.items, check.parent_id);
 }
@@ -1046,6 +1111,9 @@ fn resume_run(
         options.checks,
         options.log_dir,
         options.root,
+        options.io,
+        path_env_of(options.env),
+        options.gate,
         options.coordination,
         if (options.explore) |state| state.finder else null,
         resolve_net(gpa, catalog, options),
@@ -1947,6 +2015,9 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.options.log_dir,
         runner.options.spec,
         runner.options.root,
+        runner.options.io,
+        path_env_of(runner.options.env),
+        runner.options.gate,
         runner.options.coordination,
         if (runner.options.explore) |state| state.finder else null,
         runner.options.net,
@@ -2897,13 +2968,18 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
     if (fields.kind == .table) {
         form.status_only = value.truthy(value.raw_get_str(&ev.o, fields.u.t, "status_only"));
     }
+    const bash_command: ?[]const u8 = if (fields.kind == .table and
+        std.mem.eql(u8, tool.name, "bash"))
+        try compose_bash_tool_command(ev, runner, fields.u.t)
+    else
+        null;
     // The check helper forwards a non-table argument unchanged (reference tools.odin:946).
     const scalar_check = runner.helper_call and given.kind != .nil and given.kind != .table and
         std.meta.stringToEnum(enum { check }, tool.name) != null;
     const args_json = if (scalar_check)
         try ev.arena.dupe(u8, try json.encode(ev, &.{given}))
     else
-        try call_args(ev, &tool, fields, &form, dropped);
+        try call_args(ev, &tool, fields, &form, dropped, bash_command);
     const target: catalog_module.CallName = .decode(tool.name);
     if (tool.nested_refusal) |why| {
         if (runner.start_op(target, args_json.len)) |i| runner.ops[i].outcome = .refused;
@@ -5365,6 +5441,65 @@ fn read_expect(ev: *Eval, name: []const u8, e: Value, form: *CallForm) LuaFailur
     form.explicit = true;
 }
 
+/// Validates codemode-only `dir` and `env` on `tools.bash{}` and returns the composed
+/// `cd 'DIR' && K='V' ... COMMAND` string, or null when neither field is set.
+fn compose_bash_tool_command(
+    ev: *Eval,
+    runner: *Runner,
+    t: TableId,
+) LuaFailure!?[]const u8 {
+    const dir_v = value.raw_get_str(&ev.o, t, "dir");
+    const env_v = value.raw_get_str(&ev.o, t, "env");
+    if (dir_v.kind == .nil and env_v.kind == .nil) return null;
+    const cmd_v = value.raw_get_str(&ev.o, t, "command");
+    if (cmd_v.kind != .string) {
+        return eval.throw(ev, "bash: dir and env require command");
+    }
+    var dir_opt: ?[]const u8 = null;
+    if (dir_v.kind != .nil) {
+        if (dir_v.kind != .string) return eval.throw(ev, "bash: dir must be a string");
+        const dir_str = value.as_str(&ev.o, dir_v);
+        if (dir_str.len == 0) return eval.throw(ev, "bash: dir \"\" is not a folder");
+        if (runner.options.io) |io| {
+            if (!try steps_lane.dir_exists(ev.arena, io, runner.options.root, dir_str)) {
+                return eval.throw(ev, try ev.arena.print(
+                    "bash: dir \"{s}\" is not a folder",
+                    .{dir_str},
+                ));
+            }
+        }
+        dir_opt = dir_str;
+    }
+    var env_entries: std.ArrayList(steps_lane.EnvEntry) = .empty;
+    if (env_v.kind != .nil) {
+        if (env_v.kind != .table) return eval.throw(ev, "bash: env must be a table");
+        var key = NIL;
+        // A table has fewer than 2^32 keys: the loop ends at its last one.
+        while (value.table_next(&ev.o, env_v.u.t, key)) |next| {
+            if (next.k.kind == .nil) break;
+            key = next.k;
+            if (next.k.kind != .string) return eval.throw(ev, "bash: env keys must be strings");
+            const k = value.as_str(&ev.o, next.k);
+            if (!steps_lane.is_valid_env_name(k)) {
+                return eval.throw(ev, try ev.arena.print(
+                    "bash: invalid env name \"{s}\" (must match [A-Za-z_][A-Za-z0-9_]*)",
+                    .{k},
+                ));
+            }
+            if (next.v.kind != .string) {
+                return eval.throw(ev, try ev.arena.print("bash: env.{s} must be a string", .{k}));
+            }
+            try env_entries.append(ev.arena, .{ .key = k, .val = value.as_str(&ev.o, next.v) });
+        }
+    }
+    return try steps_lane.compose_bash_command(
+        ev.arena,
+        value.as_str(&ev.o, cmd_v),
+        dir_opt,
+        env_entries.items,
+    );
+}
+
 /// The arguments as one JSON object, without the codemode fields (expect, always).
 fn call_args(
     ev: *Eval,
@@ -5372,6 +5507,7 @@ fn call_args(
     fields: Value,
     form: *CallForm,
     dropped: []const []const u8,
+    bash_command: ?[]const u8,
 ) LuaFailure![]const u8 {
     // reference: src/native_eval/host.odin:817
     const scout_json = form.structured and catalog_module.CallName.decode(tool.name) == .scout;
@@ -5407,6 +5543,21 @@ fn call_args(
             .expect => if (next.v.kind == .string) continue,
         };
         if (is_dropped(dropped, k)) continue;
+        if (std.mem.eql(u8, name, "bash") and
+            (std.mem.eql(u8, k, "dir") or std.mem.eql(u8, k, "env"))) continue;
+        if (bash_command) |cmd_override| {
+            if (std.mem.eql(u8, k, "command")) {
+                try value.raw_set(
+                    &ev.o,
+                    ev.arena,
+                    copy,
+                    next.k,
+                    try value.str_copy(&ev.o, ev.arena, cmd_override),
+                );
+                count += 1;
+                continue;
+            }
+        }
         try value.raw_set(&ev.o, ev.arena, copy, next.k, try args_value(ev, next.v, 0));
         count += 1;
     }

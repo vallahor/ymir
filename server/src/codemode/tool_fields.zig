@@ -127,7 +127,15 @@ const Fields = struct {
 /// Raises the problems as one error, after the fixes went into `t`.
 pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) LuaFailure!Fixed {
     const intent_tool = std.meta.stringToEnum(Intent, name);
-    const schema = try helpers.schema_fields(ev.arena, schema_json) orelse return .{};
+    var schema = try helpers.schema_fields(ev.arena, schema_json) orelse return .{};
+    // Codemode tools.bash accepts dir and env without changing the direct bash tool schema.
+    if (std.mem.eql(u8, name, "bash")) {
+        var extra: std.ArrayList([]const u8) = try .initCapacity(ev.arena, schema.names.len + 2);
+        extra.appendSliceAssumeCapacity(schema.names);
+        if (!contains(schema.names, "dir")) extra.appendAssumeCapacity("dir");
+        if (!contains(schema.names, "env")) extra.appendAssumeCapacity("env");
+        schema.names = extra.items;
+    }
     var fields: Fields = .{};
     if (t) |table| {
         try positional(ev, table, schema);

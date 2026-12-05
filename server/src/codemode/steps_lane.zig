@@ -8,6 +8,7 @@ const check_config = @import("../checks/config.zig");
 const test_report = @import("test_report.zig");
 const risk_review = @import("../workers/risk_review.zig");
 const failure_lines = @import("../harness/failure_lines.zig");
+const build_gate = @import("../harness/build_gate.zig");
 
 const SPACE = " \t\r\n\x0b\x0c";
 /// Most changed files collected for formatting checks.
@@ -353,4 +354,213 @@ pub fn failure_lines_of_report(
     }
     if (lines.items.len > 0) return lines.items;
     return failure_lines_of_text(arena, fallback_text);
+}
+
+/// One environment assignment passed via `env = {K = V}` on `steps{}` or `tools.bash{}`.
+pub const EnvEntry = struct {
+    key: []const u8,
+    val: []const u8,
+};
+
+/// True when `name` matches `[A-Za-z_][A-Za-z0-9_]*`.
+pub fn is_valid_env_name(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (!std.ascii.isAlphabetic(name[0]) and name[0] != '_') return false;
+    for (name[1..]) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_') return false;
+    }
+    return true;
+}
+
+/// Quotes `s` as one single-quoted POSIX shell word; never expands `$`, backticks or globs.
+pub fn shell_quote(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(arena, '\'');
+    for (s) |ch| {
+        if (ch == '\'') try out.appendSlice(arena, "'\\''") else try out.append(arena, ch);
+    }
+    try out.append(arena, '\'');
+    return out.items;
+}
+
+fn env_key_less(_: void, a: EnvEntry, b: EnvEntry) bool {
+    return std.mem.lessThan(u8, a.key, b.key);
+}
+
+/// Composes the exact shell command admitted by policy/bash.zig and run by bash:
+/// `cd 'DIR' && K1='V1' K2='V2' COMMAND` (omitting `cd` or env prefix when absent).
+/// `env` entries are sorted by key for deterministic admission and auditing.
+pub fn compose_bash_command(
+    arena: Allocator,
+    command: []const u8,
+    dir: ?[]const u8,
+    env: []const EnvEntry,
+) Allocator.Error![]const u8 {
+    if (dir == null and env.len == 0) return command;
+    var out: std.ArrayList(u8) = .empty;
+    if (dir) |d| {
+        if (d.len > 0 and d[0] == '-') {
+            try out.appendSlice(arena, "cd -- ");
+        } else {
+            try out.appendSlice(arena, "cd ");
+        }
+        try out.appendSlice(arena, try shell_quote(arena, d));
+        try out.appendSlice(arena, " && ");
+    }
+    if (env.len > 0) {
+        const sorted = try arena.dupe(EnvEntry, env);
+        std.mem.sort(EnvEntry, sorted, {}, env_key_less);
+        for (sorted) |entry| {
+            try out.appendSlice(arena, entry.key);
+            try out.append(arena, '=');
+            try out.appendSlice(arena, try shell_quote(arena, entry.val));
+            try out.append(arena, ' ');
+        }
+    }
+    try out.appendSlice(arena, command);
+    return out.items;
+}
+
+/// True when `dir` (absolute, or relative to `root`) exists on disk and is a directory.
+pub fn dir_exists(
+    arena: Allocator,
+    io: Io,
+    root: []const u8,
+    dir: []const u8,
+) Allocator.Error!bool {
+    if (dir.len == 0) return false;
+    const full = if (std.fs.path.isAbsolute(dir) or root.len == 0)
+        dir
+    else
+        try std.fs.path.join(arena, &.{ root, dir });
+    var opened = Io.Dir.cwd().openDir(io, full, .{}) catch return false;
+    opened.close(io);
+    return true;
+}
+
+/// True when `line` is a shell `command not found` / `: not found` diagnostic.
+pub fn is_not_found_line(line: []const u8) bool {
+    return std.mem.find(u8, line, ": command not found") != null or
+        std.mem.find(u8, line, ": not found") != null;
+}
+
+/// When a step exited 127 because its program was not found, returns a failure line naming
+/// the program and the PATH folders that were tried, in place of `command not found`.
+pub fn not_found_failure_line(
+    arena: Allocator,
+    exit_code: i64,
+    output: []const u8,
+    command: []const u8,
+    path_env: []const u8,
+) Allocator.Error!?[]const u8 {
+    if (exit_code != 127) return null;
+    var prog: []const u8 = "";
+    var saw_not_found = false;
+    var it = std.mem.splitScalar(u8, output, '\n');
+    var scanned: usize = 0;
+    while (it.next()) |raw| {
+        if (scanned >= failure_lines.SCAN_LINES_MAX) break;
+        scanned += 1;
+        const line = std.mem.trim(u8, raw, "\r \t");
+        const suffix_idx = std.mem.find(u8, line, ": command not found") orelse
+            std.mem.find(u8, line, ": not found") orelse continue;
+        saw_not_found = true;
+        const prefix = std.mem.trim(u8, line[0..suffix_idx], " \t");
+        if (std.mem.lastIndexOf(u8, prefix, ": ")) |sep| {
+            prog = std.mem.trim(u8, prefix[sep + 2 ..], " \t");
+        } else {
+            prog = prefix;
+        }
+        if (prog.len > 0) break;
+    }
+    if (!saw_not_found) return null;
+    if (prog.len == 0) {
+        var words = std.mem.tokenizeAny(u8, command, SPACE);
+        while (words.next()) |w| {
+            if (std.mem.findScalar(u8, w, '=') != null) continue;
+            prog = w;
+            break;
+        }
+    }
+    if (prog.len == 0) prog = "command";
+    var folders: std.ArrayList(u8) = .empty;
+    if (path_env.len == 0) {
+        try folders.appendSlice(arena, "(empty)");
+    } else {
+        var pit = std.mem.splitScalar(u8, path_env, ':');
+        var first = true;
+        while (pit.next()) |seg| {
+            if (!first) try folders.appendSlice(arena, ", ");
+            first = false;
+            try folders.appendSlice(arena, if (seg.len == 0) "." else seg);
+        }
+    }
+    return try arena.print("{s}: not found in PATH ({s})", .{ prog, folders.items });
+}
+
+/// Replaces shell `command not found` lines with the PATH-aware diagnostic when applicable.
+pub fn failure_lines_with_not_found(
+    arena: Allocator,
+    exit_code: i64,
+    output: []const u8,
+    command: []const u8,
+    path_env: []const u8,
+) Allocator.Error![]const []const u8 {
+    const base = try failure_lines_of_text(arena, output);
+    const nf = try not_found_failure_line(arena, exit_code, output, command, path_env) orelse
+        return base;
+    var out: std.ArrayList([]const u8) = .empty;
+    var inserted = false;
+    for (base) |line| {
+        if (is_not_found_line(line)) {
+            if (!inserted) {
+                try out.append(arena, nf);
+                inserted = true;
+            }
+            continue;
+        }
+        try out.append(arena, line);
+    }
+    if (!inserted) try out.insert(arena, 0, nf);
+    return out.items;
+}
+
+/// Returns `"disk N GiB free"` only when free disk is below `build_gate.WARN_BYTES_DEFAULT` (16 GiB).
+pub fn disk_warn_line(arena: Allocator, free_bytes_opt: ?u64) Allocator.Error!?[]const u8 {
+    const free = free_bytes_opt orelse return null;
+    if (free >= build_gate.WARN_BYTES_DEFAULT) return null;
+    return try arena.print("disk {d} GiB free", .{free / build_gate.GIB});
+}
+
+test "steps_lane: disk warning shows only below 16 GiB warn level" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expect((try disk_warn_line(arena, null)) == null);
+    try std.testing.expect((try disk_warn_line(arena, build_gate.WARN_BYTES_DEFAULT)) == null);
+    try std.testing.expect((try disk_warn_line(arena, 20 * build_gate.GIB)) == null);
+    const warn = (try disk_warn_line(arena, 11 * build_gate.GIB + 500)).?;
+    try std.testing.expectEqualStrings("disk 11 GiB free", warn);
+}
+
+test "steps_lane: env name validation and bash command composition" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expect(is_valid_env_name("TMPDIR"));
+    try std.testing.expect(is_valid_env_name("_a1"));
+    try std.testing.expect(!is_valid_env_name(""));
+    try std.testing.expect(!is_valid_env_name("1BAD"));
+    try std.testing.expect(!is_valid_env_name("A-B"));
+    try std.testing.expect(!is_valid_env_name("A=B"));
+    const composed = try compose_bash_command(
+        arena,
+        "zig build check",
+        "work/a'b",
+        &.{ .{ .key = "Z", .val = "a $b" }, .{ .key = "A", .val = "1" } },
+    );
+    try std.testing.expectEqualStrings(
+        "cd 'work/a'\\''b' && A='1' Z='a $b' zig build check",
+        composed,
+    );
 }

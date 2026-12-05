@@ -24,6 +24,7 @@ const lua_parsers = @import("lua_parsers.zig");
 const regex_call = @import("../regex/call.zig");
 const net_helper = @import("net_helper.zig");
 const steps_lane = @import("steps_lane.zig");
+const build_gate = @import("../harness/build_gate.zig");
 const red_green_mod = @import("../workers/red_green.zig");
 
 const Eval = eval.Eval;
@@ -788,6 +789,12 @@ const Context = struct {
     spec: ?SpecTests.Link,
     /// The project folder of the frames of a failure's log; "": the frames stay out.
     root: []const u8,
+    /// Io for filesystem checks (e.g. `dir` validation on steps{}); null in pure-fake tests.
+    io: ?std.Io,
+    /// The warm shell's PATH (from codemode.Options.env); "" when absent.
+    path_env: []const u8,
+    /// Optional policy gate for per-step pre-admission in background steps{wait=N}.
+    gate: ?@import("codemode.zig").Gate,
     /// Null: the guide has no record of the calls.
     amend: ?Amend,
     /// Null: the reports of tests{} and headless{} get no outcome note.
@@ -888,6 +895,9 @@ pub fn setup(
     log_dir: []const u8,
     spec: ?SpecTests.Link,
     root: []const u8,
+    io: ?std.Io,
+    path_env: []const u8,
+    gate: ?@import("codemode.zig").Gate,
     coordination: ?Coordination,
     git_finder: ?GitFinder,
     net: net_helper.Runtime,
@@ -907,6 +917,9 @@ pub fn setup(
         .log_dir = log_dir,
         .spec = spec,
         .root = root,
+        .io = io,
+        .path_env = path_env,
+        .gate = gate,
         .amend = amend,
         .outcome_note = outcome_note,
         .coordination = coordination,
@@ -940,6 +953,9 @@ pub fn rebind(
     checks: checks_config.Config,
     log_dir: []const u8,
     root: []const u8,
+    io: ?std.Io,
+    path_env: []const u8,
+    gate: ?@import("codemode.zig").Gate,
     coordination: ?Coordination,
     git_finder: ?GitFinder,
     net: net_helper.Runtime,
@@ -956,6 +972,9 @@ pub fn rebind(
         context.checks = checks;
         context.log_dir = log_dir;
         context.root = root;
+        context.io = io;
+        context.path_env = path_env;
+        context.gate = gate;
         context.coordination = coordination;
         context.git_finder = git_finder;
         context.net = net;
@@ -4855,7 +4874,637 @@ fn step_runner_of(ev: *Eval, runners: Value, command: []const u8) LuaFailure!?St
     return null;
 }
 
-const StepsField = enum { seconds, check, fmt, tests, filters, names, packages, base };
+const STEPS_WAIT_SECONDS: i64 = 270;
+const STEPS_PLAN_MARK = "@@ymir-steps-plan";
+
+const StepsField = enum {
+    seconds,
+    check,
+    fmt,
+    tests,
+    filters,
+    names,
+    packages,
+    base,
+    dir,
+    env,
+    keep_going,
+    wait,
+    job,
+};
+
+/// Whole seconds ("41 s") at >= 1 s, else milliseconds ("40 ms"), or "" when not a number.
+fn step_time_text(arena: Allocator, ms: Value) Allocator.Error![]const u8 {
+    const n: f64 = switch (ms.kind) {
+        .int => @floatFromInt(ms.u.i),
+        .float => if (std.math.isFinite(ms.u.f)) ms.u.f else return "",
+        else => return "",
+    };
+    if (n < std.time.ms_per_s) {
+        if (ms.kind == .int) return arena.print("{d} ms", .{ms.u.i});
+        return arena.print("{d} ms", .{@as(i64, @intFromFloat(@round(n)))});
+    }
+    const secs: i64 = @intFromFloat(@round(n / std.time.ms_per_s));
+    return arena.print("{d} s", .{secs});
+}
+
+fn step_ms_int(ms: Value) i64 {
+    return switch (ms.kind) {
+        .int => ms.u.i,
+        .float => if (std.math.isFinite(ms.u.f)) @intFromFloat(@round(ms.u.f)) else 0,
+        else => 0,
+    };
+}
+
+/// Compact steps{} result text:
+/// - Passed step: `name ok 41 s` (one line; no command or tail)
+/// - Failed step: `name FAILED exit 1, 212 s; log PATH` plus indented failure lines
+/// - `not run: a, b` only when non-empty
+/// - `disk N GiB free` only below build_gate.WARN_BYTES_DEFAULT (16 GiB)
+fn steps_compact_text(
+    ev: *Eval,
+    c: Call,
+    rows: TableId,
+    count: i64,
+    not_run: []const []const u8,
+    dir_opt: ?[]const u8,
+) LuaFailure![]const u8 {
+    var lines: std.ArrayList(u8) = .empty;
+    var i: i64 = 1;
+    while (i <= count) : (i += 1) {
+        if (i > 1) try lines.append(ev.arena, '\n');
+        const row = at(ev, rows, i).u.t;
+        const ok = value.truthy(get(ev, row, "ok"));
+        const name = try tostring(ev, get(ev, row, "name"));
+        const t_str = try step_time_text(ev.arena, get(ev, row, "ms"));
+        if (ok) {
+            if (t_str.len > 0) {
+                try lines.print(ev.arena, "{s} ok {s}", .{ name, t_str });
+            } else {
+                try lines.print(ev.arena, "{s} ok", .{name});
+            }
+            continue;
+        }
+        try lines.print(
+            ev.arena,
+            "{s} FAILED exit {s}",
+            .{ name, try tostring(ev, get(ev, row, "exit")) },
+        );
+        if (t_str.len > 0) try lines.print(ev.arena, ", {s}", .{t_str});
+        const log_v = either(get(ev, row, "log"), get(ev, row, "spill"));
+        if (log_v.kind == .string) {
+            const log_s = value.as_str(&ev.o, log_v);
+            if (log_s.len > 0 and std.mem.findScalar(u8, log_s, '\n') == null) {
+                try lines.print(ev.arena, "; log {s}", .{log_s});
+            }
+        }
+        const flines = get(ev, row, "failure_lines");
+        var wrote_detail = false;
+        if (is_table(ev, flines)) {
+            const n = value.raw_len(&ev.o, flines.u.t);
+            var idx: i64 = 1;
+            while (idx <= n) : (idx += 1) {
+                const line_v = at(ev, flines.u.t, idx);
+                if (line_v.kind == .string) {
+                    try lines.print(ev.arena, "\n  {s}", .{value.as_str(&ev.o, line_v)});
+                    wrote_detail = true;
+                }
+            }
+        }
+        if (!wrote_detail) {
+            const runner = get(ev, row, "runner").kind != .nil;
+            const err_v = get(ev, row, "error");
+            const text_v = get(ev, row, "text");
+            const detail = if (runner and text_v.kind == .string)
+                try text_of(ev, text_v)
+            else if (err_v.kind == .string and value.as_str(&ev.o, err_v).len > 0)
+                value.as_str(&ev.o, err_v)
+            else
+                try last_lines(ev.arena, try text_of(ev, get(ev, row, "tail")), STEP_DETAIL_LINES);
+            var it: LineIter = .{ .s = detail };
+            while (it.next()) |line| try lines.print(ev.arena, "\n  {s}", .{line});
+        }
+        const note = get(ev, row, "note");
+        if (note.kind == .string and value.as_str(&ev.o, note).len > 0) {
+            try lines.print(ev.arena, "\n  {s}", .{value.as_str(&ev.o, note)});
+        }
+    }
+    if (not_run.len > 0) {
+        if (lines.items.len > 0) try lines.append(ev.arena, '\n');
+        try lines.print(ev.arena, "not run: {s}", .{try std.mem.join(ev.arena, ", ", not_run)});
+    }
+    const disk_path: []const u8 = if (dir_opt) |d|
+        (if (std.fs.path.isAbsolute(d)) d else c.context.root)
+    else
+        c.context.root;
+    if (disk_path.len > 0) {
+        if (try steps_lane.disk_warn_line(ev.arena, build_gate.free_bytes(disk_path))) |warn| {
+            if (lines.items.len > 0) try lines.append(ev.arena, '\n');
+            try lines.appendSlice(ev.arena, warn);
+        }
+    }
+    return lines.items;
+}
+
+/// Running-job summary line: `steps running 270 s: check ok 41 s; test running 229 s (job b7)`.
+fn steps_running_text(
+    ev: *Eval,
+    id_text: []const u8,
+    total_ms: Value,
+    rows: TableId,
+    count: i64,
+) LuaFailure![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const total_str = try step_time_text(ev.arena, total_ms);
+    try out.print(ev.arena, "steps running {s}", .{if (total_str.len > 0) total_str else "0 s"});
+    const total_ms_i = step_ms_int(total_ms);
+    var completed_ms: i64 = 0;
+    var i: i64 = 1;
+    while (i <= count) : (i += 1) {
+        const row = at(ev, rows, i).u.t;
+        if (!value.truthy(get(ev, row, "running"))) {
+            completed_ms += step_ms_int(get(ev, row, "ms"));
+        }
+    }
+    if (count > 0) {
+        try out.appendSlice(ev.arena, ": ");
+        i = 1;
+        while (i <= count) : (i += 1) {
+            if (i > 1) try out.appendSlice(ev.arena, "; ");
+            const row = at(ev, rows, i).u.t;
+            const name = try tostring(ev, get(ev, row, "name"));
+            if (value.truthy(get(ev, row, "running"))) {
+                const run_ms: i64 = @max(0, total_ms_i - completed_ms);
+                const run_str = try step_time_text(ev.arena, value.int_value(run_ms));
+                try out.print(ev.arena, "{s} running {s}", .{ name, run_str });
+            } else if (value.truthy(get(ev, row, "ok"))) {
+                const t_str = try step_time_text(ev.arena, get(ev, row, "ms"));
+                if (t_str.len > 0) {
+                    try out.print(ev.arena, "{s} ok {s}", .{ name, t_str });
+                } else {
+                    try out.print(ev.arena, "{s} ok", .{name});
+                }
+            } else {
+                const t_str = try step_time_text(ev.arena, get(ev, row, "ms"));
+                try out.print(
+                    ev.arena,
+                    "{s} FAILED exit {s}",
+                    .{ name, try tostring(ev, get(ev, row, "exit")) },
+                );
+                if (t_str.len > 0) try out.print(ev.arena, ", {s}", .{t_str});
+            }
+        }
+    }
+    try out.print(ev.arena, " (job {s})", .{id_text});
+    return out.items;
+}
+
+const ParsedStepsEnv = struct {
+    entries: []const steps_lane.EnvEntry = &.{},
+    path_override: ?[]const u8 = null,
+};
+
+fn parse_steps_dir(c: Call, list_t: TableId) LuaFailure!?[]const u8 {
+    const ev = c.ev;
+    const dir_v = get(ev, list_t, "dir");
+    if (dir_v.kind == .nil) return null;
+    if (dir_v.kind != .string) return c.fail("steps: dir must be a string");
+    const dir_str = value.as_str(&ev.o, dir_v);
+    if (dir_str.len == 0) return c.fail("steps: dir \"\" is not a folder");
+    if (c.context.io orelse c.context.checks.io) |io| {
+        if (!try steps_lane.dir_exists(ev.arena, io, c.context.root, dir_str)) {
+            return c.failf("steps: dir \"{s}\" is not a folder", .{dir_str});
+        }
+    }
+    return dir_str;
+}
+
+fn parse_steps_env(c: Call, list_t: TableId) LuaFailure!ParsedStepsEnv {
+    const ev = c.ev;
+    const env_v = get(ev, list_t, "env");
+    if (env_v.kind == .nil) return .{};
+    if (!is_table(ev, env_v)) return c.fail("steps: env must be a table");
+    var entries: std.ArrayList(steps_lane.EnvEntry) = .empty;
+    var path_override: ?[]const u8 = null;
+    var key = NIL;
+    // A table has fewer than 2^32 keys: the loop ends at its last one.
+    while (value.table_next(&ev.o, env_v.u.t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        if (next.k.kind != .string) return c.fail("steps: env keys must be strings");
+        const k = value.as_str(&ev.o, next.k);
+        if (!steps_lane.is_valid_env_name(k)) {
+            return c.failf(
+                "steps: invalid env name \"{s}\" (must match [A-Za-z_][A-Za-z0-9_]*)",
+                .{k},
+            );
+        }
+        if (next.v.kind != .string) return c.failf("steps: env.{s} must be a string", .{k});
+        const v = value.as_str(&ev.o, next.v);
+        if (std.mem.eql(u8, k, "PATH")) path_override = v;
+        try entries.append(ev.arena, .{ .key = k, .val = v });
+    }
+    return .{ .entries = entries.items, .path_override = path_override };
+}
+
+fn effective_path_env(c: Call, env_path: ?[]const u8) []const u8 {
+    if (env_path) |p| return p;
+    if (c.context.path_env.len > 0) return c.context.path_env;
+    return "/usr/bin:/bin";
+}
+
+const StepsBgItem = struct {
+    name: []const u8,
+    raw_command: []const u8,
+    admitted_command: []const u8,
+    seconds: Value,
+    refused: []const u8 = "",
+};
+
+fn steps_script(
+    arena: Allocator,
+    items: []const StepsBgItem,
+    keep_going: bool,
+) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (items, 1..) |s, n| {
+        const plan_line = try arena.print("{s} {d} {s}", .{ STEPS_PLAN_MARK, n, s.name });
+        try out.print(arena, "echo {s}\n", .{try quote(arena, plan_line)});
+    }
+    if (keep_going) try out.appendSlice(arena, "fail_rc=0\n");
+    for (items, 1..) |s, n| {
+        const mark = try arena.print("{s} {d} {s} {s} {s}", .{
+            GATE_MARK, n, GATE_COMMAND, GATE_NO_LOG, s.name,
+        });
+        if (s.refused.len > 0) {
+            try out.print(
+                arena,
+                "echo {s}\nprintf '%s\\n' {s}\necho; echo \"{s}-end {d} -1 0\"\n",
+                .{ try quote(arena, mark), try quote(arena, s.refused), GATE_MARK, n },
+            );
+            if (keep_going) {
+                try out.appendSlice(arena, "fail_rc=1\n");
+            } else {
+                try out.appendSlice(arena, "exit 1\n");
+            }
+            continue;
+        }
+        try out.print(arena, "echo {s}; t=$SECONDS\n", .{try quote(arena, mark)});
+        try out.print(arena, "(\n{s}\n)\nrc=$?\n", .{s.admitted_command});
+        if (keep_going) {
+            try out.print(
+                arena,
+                "echo; echo \"{s}-end {d} $rc $((SECONDS-t))\"; [ \"$rc\" = 0 ] || fail_rc=\"$rc\"\n",
+                .{ GATE_MARK, n },
+            );
+        } else {
+            try out.print(
+                arena,
+                "echo; echo \"{s}-end {d} $rc $((SECONDS-t))\"; [ \"$rc\" = 0 ] || exit \"$rc\"\n",
+                .{ GATE_MARK, n },
+            );
+        }
+    }
+    if (keep_going) try out.appendSlice(arena, "exit \"$fail_rc\"\n");
+    return out.items;
+}
+
+fn steps_job_output(c: Call, b: Value) LuaFailure![]const u8 {
+    const ev = c.ev;
+    const spill = try get_field(ev, b, "spill");
+    if (spill.kind == .string and value.as_str(&ev.o, spill).len > 0) {
+        return gate_output(c, spill);
+    }
+    const metadata = try get_field(ev, b, "metadata");
+    const tail = if (metadata.kind == .table) get(ev, metadata.u.t, "tail") else NIL;
+    if (tail.kind == .string) return value.as_str(&ev.o, tail);
+    const t = try get_field(ev, b, "text");
+    if (t.kind == .string) return value.as_str(&ev.o, t);
+    return "";
+}
+
+fn parse_steps_plan_line(s: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, s, STEPS_PLAN_MARK ++ " ")) return null;
+    const rest = s[STEPS_PLAN_MARK.len + 1 ..];
+    const sp = std.mem.findScalar(u8, rest, ' ') orelse return null;
+    if (sp == 0) return null;
+    for (rest[0..sp]) |ch| if (!std.ascii.isDigit(ch)) return null;
+    return rest[sp + 1 ..];
+}
+
+fn steps_bg_row(
+    c: Call,
+    s: GateCur,
+    lines_of_step: []const []const u8,
+    spill: Value,
+    state: []const u8,
+    end: ?GateEnd,
+    path_env: []const u8,
+) LuaFailure!TableId {
+    const ev = c.ev;
+    const step_text = try std.mem.join(ev.arena, "\n", lines_of_step);
+    const ok = end != null and end.?.rc == 0;
+    const rc: i64 = if (end) |e| e.rc else -1;
+    const row = try new_table(ev);
+    try put_text(ev, row, "name", s.name);
+    try put_text(ev, row, "command", s.command);
+    try put(ev, row, "ok", bool_value(ok));
+    try put(ev, row, "exit", value.int_value(rc));
+    if (end) |e| {
+        if (rc != -1 or e.seconds > 0) {
+            try put(ev, row, "ms", value.int_value(e.seconds * std.time.ms_per_s));
+        }
+    }
+    try put(ev, row, "timed_out", bool_value(end == null and run_state(state) == .timeout));
+    if (spill.kind == .string and std.mem.findScalar(u8, value.as_str(&ev.o, spill), '\n') == null) {
+        try put(ev, row, "spill", spill);
+    }
+    try put_text(ev, row, "tail", try last_lines(ev.arena, step_text, STEP_TAIL_LINES));
+    if (end == null and run_state(state) == .running) {
+        try put(ev, row, "running", value.TRUE);
+    } else if (!ok) {
+        if (rc == -1 and step_text.len > 0) try put_text(ev, row, "error", step_text);
+        const flines = try steps_lane.failure_lines_with_not_found(
+            ev.arena,
+            rc,
+            step_text,
+            s.command,
+            path_env,
+        );
+        if (flines.len > 0) {
+            try put(ev, row, "failure_lines", try string_list_table(ev, flines));
+        }
+        const saved = try save_step_log(c, s.name, step_text);
+        if (saved.len > 0) {
+            try put_text(ev, row, "log", saved);
+        } else if (spill.kind == .string) {
+            const sp_s = value.as_str(&ev.o, spill);
+            if (sp_s.len > 0 and std.mem.findScalar(u8, sp_s, '\n') == null) {
+                try put_text(ev, row, "log", sp_s);
+            }
+        }
+    }
+    return row;
+}
+
+fn steps_bg_rows(
+    c: Call,
+    rows: TableId,
+    output: []const u8,
+    spill: Value,
+    state: []const u8,
+    list: []const StepsBgItem,
+    plan_names: *std.ArrayList([]const u8),
+    path_env: []const u8,
+) LuaFailure!i64 {
+    const ev = c.ev;
+    var count: i64 = 0;
+    var cur: ?GateCur = null;
+    var buf: std.ArrayList([]const u8) = .empty;
+    var it: LineIter = .{ .s = output };
+    while (it.next()) |line| {
+        if (cur == null) {
+            if (parse_steps_plan_line(line)) |pname| {
+                try plan_names.append(ev.arena, pname);
+                continue;
+            }
+        }
+        const mark = std.mem.find(u8, line, GATE_MARK);
+        const before = if (mark) |m| line[0..m] else line;
+        if (cur != null and (mark == null or before.len > 0)) try buf.append(ev.arena, before);
+        const m = mark orelse continue;
+        const rest = line[m + GATE_MARK.len ..];
+        const end_mark = "-end ";
+        const end = if (std.mem.startsWith(u8, rest, end_mark))
+            gate_end(rest[end_mark.len..])
+        else
+            null;
+        if (end != null and cur != null) {
+            if (buf.items.len > 0 and buf.items[buf.items.len - 1].len == 0) _ = buf.pop();
+            count += 1;
+            const row = try steps_bg_row(c, cur.?, buf.items, spill, state, end, path_env);
+            try set_at(ev, rows, count, value.table_value(row));
+            cur = null;
+            buf.clearRetainingCapacity();
+            continue;
+        }
+        const start = gate_start(rest) orelse continue;
+        const n = start.n;
+        const command = if (n >= 1 and n <= list.len) list[n - 1].raw_command else "";
+        cur = .{ .kind = start.kind, .log = start.log, .name = start.name, .command = command };
+    }
+    if (cur) |s| {
+        count += 1;
+        const row = try steps_bg_row(c, s, buf.items, spill, state, null, path_env);
+        try set_at(ev, rows, count, value.table_value(row));
+    }
+    return count;
+}
+
+fn steps_job(
+    c: Call,
+    id: Value,
+    wait_value: Value,
+    list: []const StepsBgItem,
+    path_env: []const u8,
+    dir_opt: ?[]const u8,
+) LuaFailure![]const Value {
+    const ev = c.ev;
+    const wait = number_of(value.to_number(&ev.o, wait_value) orelse NIL) orelse
+        return wait_error(c, wait_value);
+    if (wait < 0) return c.fail("steps: wait must be >= 0");
+    var left = wait;
+    var b = try gate_poll(c, id, left);
+    left -= GATE_BG_WAIT_MAX;
+    var polls: u32 = 0;
+    while (run_state(try text_of(ev, try get_field(ev, b, "state"))) == .running and
+        left > 0 and polls < 64) : (polls += 1)
+    {
+        b = try gate_poll(c, id, left);
+        left -= GATE_BG_WAIT_MAX;
+    }
+    const state_value = try get_field(ev, b, "state");
+    const state = if (state_value.kind == .string) value.as_str(&ev.o, state_value) else "";
+    const spill = try get_field(ev, b, "spill");
+    const output = try steps_job_output(c, b);
+    const rows = try new_list(ev);
+    var parsed_plan: std.ArrayList([]const u8) = .empty;
+    const count = try steps_bg_rows(c, rows, output, spill, state, list, &parsed_plan, path_env);
+
+    var failed: ?[]const u8 = null;
+    var i: i64 = 1;
+    while (i <= count) : (i += 1) {
+        const row = at(ev, rows, i).u.t;
+        if (failed == null and !value.truthy(get(ev, row, "ok")) and !value.truthy(
+            get(ev, row, "running"),
+        )) failed = try text_of(ev, get(ev, row, "name"));
+    }
+    const id_text = try tostring(ev, id);
+    const out = try new_table(ev);
+    try put(ev, out, "job", id);
+    try put(ev, out, "state", state_value);
+    try put(ev, out, "steps", value.table_value(rows));
+    const not_run = try new_list(ev);
+    try put(ev, out, "not_run", value.table_value(not_run));
+
+    if (run_state(state) == .running) {
+        const text = try steps_running_text(
+            ev,
+            id_text,
+            try get_field(ev, b, "ms"),
+            rows,
+            count,
+        );
+        if (failed) |name| try put_text(ev, out, "failed", name);
+        try put_text(ev, out, "text", text);
+        return lib.ret1(ev, text_result(ev, out));
+    }
+
+    const ended = run_state(state) == .ended;
+    if (!ended and failed == null) {
+        failed = if (count > 0) try tostring(
+            ev,
+            get(ev, at(ev, rows, count).u.t, "name"),
+        ) else "steps";
+    }
+    const exit_number = number_of(try get_field(ev, b, "exit"));
+    const ok = ended and exit_number != null and exit_number.? == 0 and failed == null;
+
+    var all_names: std.ArrayList([]const u8) = .empty;
+    if (list.len > 0) {
+        for (list) |s| try all_names.append(ev.arena, s.name);
+    } else {
+        for (parsed_plan.items) |name| try all_names.append(ev.arena, name);
+    }
+    var not_run_names: std.ArrayList([]const u8) = .empty;
+    for (all_names.items) |pname| {
+        var seen = false;
+        i = 1;
+        while (i <= count and !seen) : (i += 1) {
+            seen = std.mem.eql(u8, try tostring(ev, get(ev, at(ev, rows, i).u.t, "name")), pname);
+        }
+        if (seen) continue;
+        try not_run_names.append(ev.arena, pname);
+        try set_at(
+            ev,
+            not_run,
+            @intCast(not_run_names.items.len),
+            try value.str_copy(&ev.o, ev.arena, pname),
+        );
+    }
+    const text = try steps_compact_text(ev, c, rows, count, not_run_names.items, dir_opt);
+    try put(ev, out, "ok", bool_value(ok));
+    if (failed) |name| try put_text(ev, out, "failed", name);
+    try put_text(ev, out, "text", text);
+    return lib.ret1(ev, text_result(ev, out));
+}
+
+fn steps_bg_start(
+    c: Call,
+    plan: []const Step,
+    dir_opt: ?[]const u8,
+    env_entries: []const steps_lane.EnvEntry,
+    keep_going: bool,
+    wait_v: Value,
+    path_env: []const u8,
+) LuaFailure![]const Value {
+    const ev = c.ev;
+    const wait_num = number_of(value.to_number(&ev.o, wait_v) orelse NIL) orelse
+        return wait_error(c, wait_v);
+    if (wait_num < 0) return c.fail("steps: wait must be >= 0");
+
+    var items: std.ArrayList(StepsBgItem) = .empty;
+    var any_allowed = false;
+    var limit: f64 = 0;
+    var stopped_early = false;
+    for (plan) |step| {
+        const admitted = try steps_lane.compose_bash_command(
+            ev.arena,
+            step.command,
+            dir_opt,
+            env_entries,
+        );
+        var refused: []const u8 = "";
+        if (!stopped_early) {
+            if (c.context.gate) |g| {
+                const args_json = try ev.arena.print(
+                    "{{\"command\":{f}}}",
+                    .{std.json.fmt(admitted, .{})},
+                );
+                const chk = try g.check(g.context, ev.arena, "bash", args_json, 0);
+                if (chk.refused.len > 0) {
+                    refused = chk.refused;
+                    if (!keep_going) stopped_early = true;
+                }
+            }
+        }
+        if (refused.len == 0 and !stopped_early) {
+            any_allowed = true;
+            const sec_v = either(step.seconds, value.int_value(GATE_STEP_SECONDS));
+            limit += number_of(value.to_number(&ev.o, sec_v) orelse NIL) orelse
+                return eval.throw(
+                    ev,
+                    "attempt to perform arithmetic on a non-number value (field 'seconds')",
+                );
+        }
+        try items.append(ev.arena, .{
+            .name = step.name,
+            .raw_command = step.command,
+            .admitted_command = admitted,
+            .seconds = step.seconds,
+            .refused = refused,
+        });
+        if (stopped_early) break;
+    }
+
+    // If every checked step was refused, return the failed result without starting a background job.
+    if (!any_allowed) {
+        const results = try new_list(ev);
+        const not_run = try new_list(ev);
+        var not_run_names: std.ArrayList([]const u8) = .empty;
+        var failed: ?[]const u8 = null;
+        var ran: i64 = 0;
+        for (items.items) |it| {
+            ran += 1;
+            const row = try new_table(ev);
+            try put_text(ev, row, "name", it.name);
+            try put_text(ev, row, "command", it.raw_command);
+            try put(ev, row, "ok", value.FALSE);
+            try put(ev, row, "exit", value.int_value(-1));
+            try put(ev, row, "timed_out", value.FALSE);
+            try put_text(ev, row, "error", it.refused);
+            try put_text(ev, row, "tail", it.refused);
+            const flines = try steps_lane.failure_lines_of_text(ev.arena, it.refused);
+            if (flines.len > 0) try put(ev, row, "failure_lines", try string_list_table(ev, flines));
+            try set_at(ev, results, ran, value.table_value(row));
+            if (failed == null) failed = it.name;
+        }
+        for (plan[items.items.len..], 1..) |step, idx| {
+            try not_run_names.append(ev.arena, step.name);
+            try set_at(ev, not_run, @intCast(idx), try value.str_copy(&ev.o, ev.arena, step.name));
+        }
+        const text = try steps_compact_text(ev, c, results, ran, not_run_names.items, dir_opt);
+        const out = try new_table(ev);
+        try put(ev, out, "ok", value.FALSE);
+        if (failed) |name| try put_text(ev, out, "failed", name);
+        try put(ev, out, "not_run", value.table_value(not_run));
+        try put(ev, out, "steps", value.table_value(results));
+        try put_text(ev, out, "text", text);
+        return lib.ret1(ev, text_result(ev, out));
+    }
+
+    const bash_args = try new_table(ev);
+    try put_text(ev, bash_args, "command", try steps_script(ev.arena, items.items, keep_going));
+    try put(ev, bash_args, "background", value.TRUE);
+    try put(ev, bash_args, "timeout", num_value(limit));
+    const b = try c.call_tool("bash", value.table_value(bash_args), true);
+    const id = try get_field(ev, b, "job");
+    if (!value.truthy(id)) return c.failf(
+        "steps: the background job did not start: {s}",
+        .{try text_of(ev, try get_field(ev, b, "text"))},
+    );
+    return steps_job(c, id, wait_v, items.items, path_env, dir_opt);
+}
 
 /// Saves step output to the session log directory when bash did not spill it.
 fn save_step_log(c: Call, prefix: []const u8, output: []const u8) Allocator.Error![]const u8 {
@@ -4976,9 +5625,11 @@ fn run_bash_step(
     row: TableId,
     name: []const u8,
     command: []const u8,
+    raw_command: []const u8,
     seconds: Value,
     purpose: catalog_module.BashPurpose,
     mode: StepRowMode,
+    path_env: []const u8,
 ) LuaFailure!BashStepResult {
     const ev = c.ev;
     const bash_args = try new_table(ev);
@@ -4997,13 +5648,13 @@ fn run_bash_step(
         try put(ev, row, "timed_out", value.FALSE);
         try put_text(ev, row, "error", why);
         try put_text(ev, row, "tail", why);
+        const flines = try steps_lane.failure_lines_of_text(ev.arena, why);
+        if (flines.len > 0) {
+            try put(ev, row, "failure_lines", try string_list_table(ev, flines));
+        }
         if (mode == .lane) {
             const log_path = try save_step_log(c, name, why);
             if (log_path.len > 0) try put_text(ev, row, "log", log_path);
-            const flines = try steps_lane.failure_lines_of_text(ev.arena, why);
-            if (flines.len > 0) {
-                try put(ev, row, "failure_lines", try string_list_table(ev, flines));
-            }
             return .{ .ok = false, .exit = -1, .output = why, .log = log_path };
         }
         return .{ .ok = false, .exit = -1, .output = why, .log = "" };
@@ -5028,16 +5679,14 @@ fn run_bash_step(
     const output = try text_of(ev, output_v);
     const full_text = try text_of(ev, try get_field(ev, r, "text"));
     const log_source = if (full_text.len > 0) full_text else output;
-    const log_path = switch (mode) {
-        .positional => "",
-        .lane => blk: {
-            const path = if (spill_v.kind == .string and value.as_str(&ev.o, spill_v).len > 0)
-                value.as_str(&ev.o, spill_v)
-            else
-                try save_step_log(c, name, log_source);
-            if (path.len > 0) try put_text(ev, row, "log", path);
-            break :blk path;
-        },
+    const log_path = blk: {
+        if (mode == .positional and ok) break :blk "";
+        const path = if (spill_v.kind == .string and value.as_str(&ev.o, spill_v).len > 0)
+            value.as_str(&ev.o, spill_v)
+        else
+            try save_step_log(c, name, log_source);
+        if (path.len > 0) try put_text(ev, row, "log", path);
+        break :blk path;
     };
     try put_text(
         ev,
@@ -5051,8 +5700,14 @@ fn run_bash_step(
         "note",
         "timed out at the bash default limit: give the step seconds=N",
     );
-    if (mode == .lane and !ok) {
-        const flines = try steps_lane.failure_lines_of_text(ev.arena, log_source);
+    if (!ok) {
+        const flines = try steps_lane.failure_lines_with_not_found(
+            ev.arena,
+            exit_i,
+            log_source,
+            raw_command,
+            path_env,
+        );
         if (flines.len > 0) try put(ev, row, "failure_lines", try string_list_table(ev, flines));
     }
     return .{ .ok = ok, .exit = exit_i, .output = log_source, .log = log_path };
@@ -5073,6 +5728,10 @@ const LaneStep = struct {
 fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
     const ev = c.ev;
     const arena = ev.arena;
+    const dir_opt = try parse_steps_dir(c, list_t);
+    const parsed_env = try parse_steps_env(c, list_t);
+    const path_env = effective_path_env(c, parsed_env.path_override);
+    const keep_going = value.truthy(get(ev, list_t, "keep_going"));
     c.context.checks = try c.context.checks.reread(arena);
     const io = c.context.checks.io;
     const root = c.context.root;
@@ -5203,7 +5862,7 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
     const has_test_run = get(ev, c.context.tools, "test_run").kind != .nil;
 
     for (plan.items) |step| {
-        if (failed != null) {
+        if (failed != null and !keep_going) {
             skipped += 1;
             try set_at(ev, not_run, skipped, try value.str_copy(&ev.o, arena, step.name));
             try record_step(c, .{
@@ -5269,14 +5928,22 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
                         .from_steps = true,
                     });
                 } else {
+                    const composed = try steps_lane.compose_bash_command(
+                        arena,
+                        step.cmd,
+                        dir_opt,
+                        parsed_env.entries,
+                    );
                     const res = try run_bash_step(
                         c,
                         row,
                         "check",
+                        composed,
                         step.cmd,
                         default_seconds,
                         .tool,
                         .lane,
+                        path_env,
                     );
                     const flines = if (!res.ok)
                         try steps_lane.failure_lines_of_text(arena, res.output)
@@ -5312,14 +5979,22 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
                         .from_steps = true,
                     });
                 } else {
+                    const composed = try steps_lane.compose_bash_command(
+                        arena,
+                        step.cmd,
+                        dir_opt,
+                        parsed_env.entries,
+                    );
                     const res = try run_bash_step(
                         c,
                         row,
                         "fmt",
+                        composed,
                         step.cmd,
                         default_seconds,
                         .tool,
                         .lane,
+                        path_env,
                     );
                     const flines = if (!res.ok)
                         try steps_lane.failure_lines_of_text(arena, res.output)
@@ -5362,14 +6037,22 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
                         .from_steps = true,
                     });
                 } else {
+                    const composed = try steps_lane.compose_bash_command(
+                        arena,
+                        step.cmd,
+                        dir_opt,
+                        parsed_env.entries,
+                    );
                     const res = try run_bash_step(
                         c,
                         row,
                         "tests",
+                        composed,
                         step.cmd,
                         default_seconds,
                         .test_runner,
                         .lane,
+                        path_env,
                     );
                     const report = try test_report.parse(arena, .zig, res.output);
                     const step_ok = res.ok and report.failed == 0 and report.leaks.len == 0;
@@ -5420,20 +6103,18 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
         }
         ran += 1;
         try set_at(ev, results, ran, value.table_value(row));
-        if (!value.truthy(get(ev, row, "ok"))) failed = step.name;
+        if (!value.truthy(get(ev, row, "ok")) and failed == null) failed = step.name;
     }
 
     var not_run_names: std.ArrayList([]const u8) = .empty;
     for (plan.items[@intCast(ran)..]) |step| try not_run_names.append(arena, step.name);
-    const text = try steps_text(
+    const text = try steps_compact_text(
         ev,
-        "steps",
-        failed == null,
-        failed,
+        c,
         results,
         ran,
         not_run_names.items,
-        plan.items.len,
+        dir_opt,
     );
     const out = try new_table(ev);
     try put(ev, out, "ok", bool_value(failed == null));
@@ -5453,6 +6134,8 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const list = lib.arg(args, 0);
     if (!is_table(ev, list)) return c.fail(usage);
     const has_positional = at(ev, list.u.t, 1).kind != .nil;
+    const job_v = get(ev, list.u.t, "job");
+    const has_job = value.truthy(job_v);
     var has_lane_field = false;
     var key = NIL;
     // A table has fewer than 2^32 keys: the loop ends at its last one.
@@ -5465,16 +6148,34 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
             "steps: unknown field {s}; {s}",
             .{ k, usage },
         );
-        if (has_positional) {
-            if (field != .seconds) return c.failf("steps: unknown field {s}; {s}", .{ k, usage });
-        } else if (field != .seconds) {
-            has_lane_field = true;
+        if (has_job) {
+            if (field != .job and field != .wait) return c.fail("steps: job takes only wait");
+        } else if (has_positional) {
+            switch (field) {
+                .seconds, .dir, .env, .keep_going, .wait => {},
+                else => return c.failf("steps: unknown field {s}; {s}", .{ k, usage }),
+            }
+        } else {
+            switch (field) {
+                .check, .fmt, .tests, .filters, .names, .packages, .base => has_lane_field = true,
+                .seconds, .dir, .env, .keep_going, .wait, .job => {},
+            }
         }
+    }
+    if (has_job) {
+        if (has_positional) return c.fail("steps: job takes only wait");
+        const wait_v = either(get(ev, list.u.t, "wait"), value.int_value(STEPS_WAIT_SECONDS));
+        return steps_job(c, job_v, wait_v, &.{}, effective_path_env(c, null), null);
     }
     if (!has_positional) {
         if (has_lane_field) return lua_steps_lane(c, list.u.t);
         return c.fail(usage);
     }
+    const dir_opt = try parse_steps_dir(c, list.u.t);
+    const parsed_env = try parse_steps_env(c, list.u.t);
+    const path_env = effective_path_env(c, parsed_env.path_override);
+    const keep_going = value.truthy(get(ev, list.u.t, "keep_going"));
+    const wait_v = truthy_or_nil(get(ev, list.u.t, "wait"));
     const default_seconds = get(ev, list.u.t, "seconds");
     var plan: std.ArrayList(Step) = .empty;
     const count = value.raw_len(&ev.o, list.u.t);
@@ -5491,15 +6192,29 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         step.seconds = either(step.seconds, default_seconds);
         try plan.append(ev.arena, step);
     }
+    if (wait_v.kind != .nil) {
+        return steps_bg_start(
+            c,
+            plan.items,
+            dir_opt,
+            parsed_env.entries,
+            keep_going,
+            wait_v,
+            path_env,
+        );
+    }
     // The runners of the test_run tool, read once per steps{} call before the first step.
-    const runners = try test_run_runners(c);
+    const runners = if (dir_opt == null and parsed_env.entries.len == 0)
+        try test_run_runners(c)
+    else
+        NIL;
     const results = try new_list(ev);
     const not_run = try new_list(ev);
     var failed: ?[]const u8 = null;
     var ran: i64 = 0;
     var skipped: i64 = 0;
     for (plan.items) |step| {
-        if (failed != null) {
+        if (failed != null and !keep_going) {
             skipped += 1;
             try set_at(ev, not_run, skipped, try value.str_copy(&ev.o, ev.arena, step.name));
             try record_step(c, .{
@@ -5516,7 +6231,7 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         try put_text(ev, row, "name", step.name);
         try put_text(ev, row, "command", step.command);
         // A step whose command is the project's tests or headless runner runs as tests{} or
-        // headless{}: its row has the parsed report.
+        // headless{}: its row has the parsed report (only without dir/env overrides).
         const runner = try step_runner_of(ev, runners, step.command);
         if (runner) |match| {
             const t = try test_run_route(c, match.kind, match.items, &.{}, step.seconds);
@@ -5529,14 +6244,22 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
                 .from_steps = true,
             });
         } else {
+            const composed = try steps_lane.compose_bash_command(
+                ev.arena,
+                step.command,
+                dir_opt,
+                parsed_env.entries,
+            );
             const res = try run_bash_step(
                 c,
                 row,
                 step.name,
+                composed,
                 step.command,
                 step.seconds,
                 .tool,
                 .positional,
+                path_env,
             );
             try record_step(c, .{
                 .kind = .step,
@@ -5548,19 +6271,17 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         }
         ran += 1;
         try set_at(ev, results, ran, value.table_value(row));
-        if (!value.truthy(get(ev, row, "ok"))) failed = step.name;
+        if (!value.truthy(get(ev, row, "ok")) and failed == null) failed = step.name;
     }
     var not_run_names: std.ArrayList([]const u8) = .empty;
     for (plan.items[@intCast(ran)..]) |step| try not_run_names.append(ev.arena, step.name);
-    const text = try steps_text(
+    const text = try steps_compact_text(
         ev,
-        "steps",
-        failed == null,
-        failed,
+        c,
         results,
         ran,
         not_run_names.items,
-        plan.items.len,
+        dir_opt,
     );
     const out = try new_table(ev);
     try put(ev, out, "ok", bool_value(failed == null));
