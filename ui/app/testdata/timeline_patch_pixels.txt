@@ -50,7 +50,7 @@ rectangle 660,80 114x37.5 color=title_bar radius=bubble tag=user_bubble
 text 672,88 88x16 role=ui color=strong "Change them"
 border 660,80 114x37.5 color=border kind=thin radius=bubble width=1,1,1,1 tag=user_bubble
 text 192,154.75 16x16 role=ui color=muted "ϟ" icon=zap
-text 216,154.75 48x16 role=ui color=muted "Script"
+text 216,154.75 48x16 role=ui color=tool "Script"
 scissor_start 268,154.75 446x16
 text 272,154.75 416x16 role=mono color=text "tools.edit{path=\"a.zig\",oldText=\"one\",newText=\"two\"}"
 scissor_end 0,0 0x0
@@ -83,7 +83,7 @@ text 208,436.25 16x16 role=ui color=faint "●" icon=circle_dot
 text 228,437.25 42x14 role=small color=muted "Edited"
 text 274,437.25 35x14 role=small color=faint_text "a.zig"
 text 192,459.75 16x16 role=ui color=muted "✎" icon=square_pen
-text 216,459.75 48x16 role=ui color=muted "Edited"
+text 216,459.75 48x16 role=ui color=tool "Edited"
 text 272,459.75 16x16 role=ui color=muted "▯" icon=file
 text 294,459.75 40x16 role=ui color=text "c.zig"
 text 716,459.75 16x16 role=mono color=success "+1"
@@ -109,7 +109,7 @@ text 192,592.75 16x16 role=ui color=muted "‹" icon=chevron_left
 text 216,592.75 144x16 role=ui color=muted "Hide Work · 1 tool"
 text 759,592.75 16x16 role=ui color=muted "▾" icon=chevron_down
 text 192,616.25 16x16 role=ui color=muted "✎" icon=square_pen
-text 216,616.25 48x16 role=ui color=muted "Edited"
+text 216,616.25 48x16 role=ui color=tool "Edited"
 text 272,616.25 16x16 role=ui color=muted "▯" icon=file
 text 294,616.25 40x16 role=ui color=text "d.zig"
 rectangle 188,637 586x21.5 color=diff_remove radius=none

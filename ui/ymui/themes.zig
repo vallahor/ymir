@@ -246,9 +246,9 @@ pub fn theme_at_contrast(id: ThemeId, percent: i32) Theme {
     const pct = std.math.clamp(percent, 50, 200);
     const surface = result.rgba(.surface);
     for ([_]ColorToken{
-        .text,         .strong, .muted, .faint_text, .faint,       .border,
-        .border_focus, .focus,  .off,   .splitter,   .pane_border, .border_variant,
-        .tab_outline,
+        .text,           .strong,      .muted, .faint_text, .faint,    .border,
+        .border_focus,   .focus,       .tool,  .off,        .splitter, .pane_border,
+        .border_variant, .tab_outline,
     }) |role| {
         const color = result.colors.getPtr(role);
         if (color.a == 0) continue;
@@ -305,6 +305,57 @@ fn with_alpha(color: Rgba, alpha: u8) Rgba {
 }
 
 /// The colors that a theme family names. A null role takes a color made from the others.
+/// The `tool` token (tool row ink in the timeline) per theme. Each value comes from the theme's
+/// own palette (its accent-2, info, or secondary syntax hue) so tool verbs stand apart from
+/// `muted` while staying legible on the canvas:
+///
+/// | Theme               | Value      | Source in palette                  |
+/// |---------------------|------------|------------------------------------|
+/// | terminal            | ANSI_16[6] | ANSI cyan (info hue)               |
+/// | targino             | #c58d5d    | nvim @function warm amber          |
+/// | catppuccin_mocha    | #b4befe    | lavender (accent-2)                |
+/// | catppuccin_macchiato| #b7bdf8    | lavender (accent-2)                |
+/// | catppuccin_frappe   | #babbf1    | lavender (accent-2)                |
+/// | catppuccin_latte    | #8839ef    | mauve (accent-2, >=4.5:1 on base)  |
+/// | rose_pine           | #9ccfd8    | foam (info cyan)                   |
+/// | rose_pine_moon      | #9ccfd8    | foam (info cyan)                   |
+/// | rose_pine_dawn      | #286983    | pine (info teal, >=4.5:1 on base)  |
+/// | nord                | #8fbcbb    | nord7 frost teal                   |
+/// | dracula             | #8be9fd    | cyan (info hue)                    |
+/// | kanagawa_wave       | #7aa89f    | wave_aqua2 (info teal)             |
+/// | everforest_dark     | #83c092    | aqua (accent-2)                    |
+/// | one_dark            | #56b6c2    | cyan (info hue)                    |
+/// | solarized_dark      | #2aa198    | cyan (info hue)                    |
+/// | solarized_light     | #cb4b16    | orange (accent-2, high contrast)   |
+/// | github_dark         | #79c0ff    | syntax_constant (info blue-2)      |
+/// | github_light        | #0550ae    | syntax_constant (info blue-2)      |
+/// | tokyo_night         | #7dcfff    | cyan (info hue)                    |
+/// | tokyo_night_storm   | #7dcfff    | cyan (info hue)                    |
+/// | tokyo_night_day     | #006a83    | blue5 (deep cyan, >=4.5:1 on bg)   |
+/// | gruvbox_dark        | #8ec07c    | aqua (accent-2)                    |
+/// | gruvbox_light       | #8f3f71    | purple (accent-2, >=4.5:1 on bg)   |
+/// | alduin              | #be9a52    | attribute gold                     |
+/// | asciinema           | #54e1b9    | function mint-teal                 |
+/// | aurora_light        | #6f42c1    | type purple                        |
+/// | ayu_dark            | #d2a6ff    | constant lavender                  |
+/// | ayu_light           | #a37acc    | constant lavender                  |
+/// | everforest_light    | #5f6d75    | embedded slate-blue                |
+/// | fahrenheit          | #cda074    | type warm sand                     |
+/// | flexoki_dark        | #4385be    | attribute info blue                |
+/// | flexoki_light       | #205ea6    | attribute info blue                |
+/// | harper              | #f8b63f    | function gold                      |
+/// | hybrid_dark         | #be9a52    | attribute gold                     |
+/// | hybrid_light        | #5f1c51    | keyword/type plum                  |
+/// | jellybeans          | #be9a52    | attribute gold                     |
+/// | macos_classic_dark  | #7faef9    | attribute sky blue                 |
+/// | macos_classic_light | #6f42c1    | type purple                        |
+/// | mellifluous_dark    | #d19a66    | function amber                     |
+/// | mellifluous_light   | #5a6599    | accent indigo                      |
+/// | molokai_dark        | #be9a52    | attribute gold                     |
+/// | molokai_light       | #7058be    | constant violet                    |
+/// | spaceduck           | #00a3cc    | type/info cyan                     |
+/// | tokyo_moon          | #86e1fc    | type/info cyan                     |
+/// | twilight            | #afb97a    | success sage                       |
 const BaseColors = struct {
     none: Rgba,
     background: Rgba,
@@ -314,6 +365,7 @@ const BaseColors = struct {
     text: Rgba,
     muted: Rgba,
     accent: Rgba,
+    tool: Rgba,
     focus: Rgba,
     danger: Rgba,
     success: Rgba,
@@ -480,6 +532,7 @@ const TERMINAL: Preset = .{
         .text = TERMINAL_DEFAULT,
         .muted = ANSI_16[8],
         .accent = ANSI_16[4],
+        .tool = ANSI_16[6],
         .focus = ANSI_16[6],
         .danger = ANSI_16[1],
         .success = ANSI_16[2],
@@ -561,6 +614,7 @@ const TARGINO: Preset = .{
         .text = hex("#a98d92"), // zed text
         .muted = hex("#7e706c"), // zed text.muted
         .accent = hex("#995464"), // zed text.accent
+        .tool = hex("#c58d5d"), // nvim @function warm amber (6.59:1 on canvas)
         .focus = hex("#a98d92"), // zed text: a focus ring (border.focused is too faint)
         .danger = hex("#d98592"),
         .success = hex("#82af5f"),
@@ -757,6 +811,7 @@ fn catppuccin(palette: CatppuccinPalette, name: []const u8, tone: Tone) Preset {
             .text = palette.text,
             .muted = palette.subtext0,
             .accent = palette.blue,
+            .tool = if (tone == .light) palette.mauve else palette.lavender,
             .focus = mix(palette.mantle, palette.blue, 60),
             .border_focus = mix(palette.mantle, palette.text, 23),
             .faint_text = palette.overlay2,
@@ -895,6 +950,7 @@ fn rose_pine(palette: RosePinePalette, name: []const u8, tone: Tone) Preset {
             .text = palette.text,
             .muted = palette.subtle,
             .accent = palette.iris,
+            .tool = if (tone == .light) palette.pine else palette.foam,
             .focus = palette.rose,
             .danger = palette.love,
             .success = palette.foam,
@@ -973,6 +1029,7 @@ const NORD: Preset = nord: {
             .text = nord4,
             .muted = mix(nord0, nord4, 60),
             .accent = nord8,
+            .tool = nord7,
             .focus = nord8,
             .danger = nord11,
             .success = nord14,
@@ -1052,6 +1109,7 @@ const DRACULA: Preset = dracula: {
             .text = fg,
             .muted = comment,
             .accent = purple,
+            .tool = cyan,
             .focus = comment,
             .danger = red,
             .success = green,
@@ -1141,6 +1199,7 @@ const KANAGAWA_WAVE: Preset = kanagawa: {
             .text = fuji_white,
             .muted = old_white,
             .accent = crystal_blue,
+            .tool = wave_aqua2,
             .focus = spring_violet1,
             .danger = samurai_red,
             .success = spring_green,
@@ -1223,6 +1282,7 @@ const EVERFOREST_DARK: Preset = everforest: {
             .text = fg,
             .muted = grey1,
             .accent = blue,
+            .tool = aqua,
             .focus = green,
             .danger = red,
             .success = green,
@@ -1303,6 +1363,7 @@ const ONE_DARK: Preset = one_dark: {
             .text = foreground,
             .muted = mix(background, foreground, 70),
             .accent = blue,
+            .tool = cyan,
             .focus = blue,
             .danger = red,
             .success = green,
@@ -1419,6 +1480,7 @@ fn solarized(base: SolarizedBase, name: []const u8, tone: Tone) Preset {
             .text = base.rebase1,
             .muted = base.rebase0,
             .accent = SOLARIZED_BLUE,
+            .tool = if (tone == .light) SOLARIZED_ORANGE else SOLARIZED_CYAN,
             .focus = SOLARIZED_CYAN,
             .danger = SOLARIZED_RED,
             .success = SOLARIZED_GREEN,
@@ -1573,6 +1635,7 @@ fn github(palette: GitHubPalette, name: []const u8, tone: Tone) Preset {
             .text = palette.fg_default,
             .muted = palette.fg3,
             .accent = palette.accent_fg,
+            .tool = palette.syntax_constant,
             .focus = palette.accent_fg,
             .danger = palette.danger_fg,
             .success = palette.success_fg,
@@ -1750,6 +1813,7 @@ fn tokyo_night(palette: TokyoNightPalette, name: []const u8, tone: Tone) Preset 
             .text = palette.fg,
             .muted = palette.fg_dark,
             .accent = palette.blue,
+            .tool = if (tone == .light) palette.blue5 else palette.cyan,
             .focus = palette.blue1,
             .danger = palette.@"error",
             .success = palette.green,
@@ -1876,6 +1940,7 @@ fn gruvbox(palette: GruvboxPalette, name: []const u8, tone: Tone) Preset {
             .text = palette.fg1,
             .muted = palette.fg4,
             .accent = palette.blue,
+            .tool = if (tone == .light) palette.purple else palette.aqua,
             .focus = palette.blue,
             .danger = palette.red,
             .success = palette.green,

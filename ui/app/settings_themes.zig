@@ -18,13 +18,14 @@ const PRESETS = std.enums.values(ThemeId);
 const ITEMS_MAX = 2 + PRESETS.len + FILE_LABELS_MAX;
 
 const EDITOR_ROLES = [_]UiRole{
-    .canvas,     .surface,  .panel,        .text,           .strong,
-    .dim,        .accent,   .focus,        .danger,         .add,
-    .warn,       .border,   .border_focus, .border_variant, .hover,
-    .sel,        .select,   .input,        .bubble,         .code,
-    .faint_text, .faint_ui, .off,          .splitter,       .pane_border,
-    .title_bar,  .tab_bar,  .tab_active,   .tab_hover,      .tab_outline,
-    .add_bg,     .del_bg,   .add_gut,      .del_gut,        .diff_select_gut,
+    .canvas,          .surface,    .panel,    .text,         .strong,
+    .dim,             .accent,     .tool,     .focus,        .danger,
+    .add,             .warn,       .border,   .border_focus, .border_variant,
+    .hover,           .sel,        .select,   .input,        .bubble,
+    .code,            .faint_text, .faint_ui, .off,          .splitter,
+    .pane_border,     .title_bar,  .tab_bar,  .tab_active,   .tab_hover,
+    .tab_outline,     .add_bg,     .del_bg,   .add_gut,      .del_gut,
+    .diff_select_gut,
 };
 
 comptime {
