@@ -113,8 +113,10 @@ const HEAD_SEARCH =
     "tostring(v) for a boolean or nil), nil (no null), no continue (goto next ... ::next::), " ++
     "local a, b = f(). A field of a result goes inside the call: text(f(x).text), " ++
     "never text(f(x)).text.\n" ++
-    \\Helpers ("-> a, b": several values, not a table): pick, read_lines, around, outline, region, refs, where, check, claim, git, git_data, search, stacks, replace_all, tail, wait_for, procs; me(), parent(), children(), siblings(); db (read-only SELECT: project, session, planner, a run id), transcript{id}.
-;
+    "Helpers (\"-> a, b\": several values, not a table): pick, read_lines, around, outline, " ++
+    "region, refs, where, check, claim, git, git_data, search, stacks, replace_all, tail, " ++
+    "wait_for, procs; me(), parent(), children(), siblings(); db (read-only SELECT: project, " ++
+    "session, planner, a session or run id), transcript{id}.";
 /// The head with every optional line and the parallel-calls clause.
 pub const DESC_HEAD =
     HEAD_CALLS ++ ORDER_FROM ++ HEAD_FAILURES ++ LSP_LINE ++ TS_LINE ++ HEAD_SEARCH;

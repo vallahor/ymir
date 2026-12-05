@@ -1599,3 +1599,190 @@ test "net helper: starting a net at LIVE_RUNS_MAX returns the refusal text" {
     const after_res = try run_script(arena, &fake, net_rt, over_script);
     try testing.expect(!after_res.failed);
 }
+
+test "net helper: peer cross_read lock hides locked runs from list and refuses run ops" {
+    const workers_db = @import("../workers/db.zig");
+    const Coordinator = @import("../workers/tools.zig");
+    const requests = @import("../workers/requests.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.ymir/local/sessions/s_two");
+    try tmp.dir.createDirPath(io, "repo/.ymir/local/sessions/s_three");
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/local/sessions/s_two/settings.json",
+        .data = "{\"cross_read\":false}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/settings.json",
+        .data = "{}",
+    });
+
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const project_path = try std.fs.path.joinZ(arena, &.{ root, ".ymir", "local", "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, ".ymir", "local", "planner.db" });
+    const global_file = try std.fs.path.join(arena, &.{ base, "global", "settings.json" });
+
+    var p_refusal: store.Refusal = .{};
+    var project_db = try store.open(.project, project_path, .read_write, &p_refusal);
+    defer project_db.close();
+    var pl_refusal: store.Refusal = .{};
+    var planner_db = try store.open(.planner, planner_path, .read_write, &pl_refusal);
+    defer planner_db.close();
+
+    try workers_db.run_put(project_db, gpa, &.{
+        .id = "yw_two",
+        .parent = "sup:s_two",
+        .state = .done,
+    }, "s_two", "worker-of-locked-session");
+
+    var clk: clock_module.FakeClock = .{ .wall = 9_000 };
+    const start_tok = [_]engine.StartToken{
+        .{ .place = "prompt", .token = "{q = \"secret-question\"}" },
+    };
+    const seed = struct {
+        fn add(
+            db: store.Db,
+            alloc: std.mem.Allocator,
+            id: []const u8,
+            owner: []const u8,
+            tok: []const engine.StartToken,
+            at: i64,
+        ) ![]const u8 {
+            const started = try engine.start(
+                alloc,
+                alloc,
+                db,
+                id,
+                NET_ASK_USER,
+                tok,
+                owner,
+                at,
+            );
+            var run = switch (started) {
+                .run => |r| r,
+                else => return error.TestUnexpectedResult,
+            };
+            defer run.deinit(alloc);
+            return try alloc.dupe(u8, &run.digest);
+        }
+    }.add;
+
+    const digest_two = try seed(project_db, arena, "nr_two", "sup:s_two", &start_tok, 100);
+    _ = try seed(project_db, arena, "nr_wtwo", "yw_two", &start_tok, 200);
+    _ = try seed(project_db, arena, "nr_three", "sup:s_three", &start_tok, 300);
+    _ = try seed(project_db, arena, "nr_one", "sup:s_one", &start_tok, 400);
+
+    const NoopControl = struct {
+        fn request(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: requests.Request,
+        ) Coordinator.RequestError!requests.Reply {
+            return .{ .ok = true };
+        }
+    };
+    var noop_control: NoopControl = .{};
+    var coord: Coordinator = .{
+        .db = project_db,
+        .planner_db = planner_db,
+        .control = .{ .context = &noop_control, .request_fn = NoopControl.request },
+        .clock = clk.clock(),
+        .caller = .{ .id = "sup:s_one", .session = "s_one", .cwd = root },
+        .seed = 1,
+        .io = io,
+        .root = root,
+        .global_settings = global_file,
+    };
+    var fake: FakeCatalog = .{ .gpa = gpa };
+    defer fake.deinit();
+
+    const net_rt: net_helper.Runtime = .{
+        .db = project_db,
+        .gpa = gpa,
+        .owner = "sup:s_one",
+        .clock = clk.clock(),
+        .io = io,
+        .workspace = root,
+        .coordinator = &coord,
+    };
+
+    const lock_two = "worker: net_nr_two is locked by its session settings (cross_read); " ++
+        "another session cannot read it";
+    const lock_wtwo = "worker: net_nr_wtwo is locked by its session settings (cross_read); " ++
+        "another session cannot read it";
+
+    const list_res = try run_script(arena, &fake, net_rt,
+        \\local l = net{list = true}
+        \\assert(l.count == 2, "got " .. tostring(l.count) .. ": " .. l.text)
+        \\assert(l.truncated == false, "unexpected truncation")
+        \\assert(not l.text:find("nr_two", 1, true), "leaked nr_two: " .. l.text)
+        \\assert(not l.text:find("nr_wtwo", 1, true), "leaked nr_wtwo: " .. l.text)
+        \\assert(l.text:find("nr_one", 1, true), "missing nr_one: " .. l.text)
+        \\assert(l.text:find("nr_three", 1, true), "missing nr_three: " .. l.text)
+        \\return l.text
+    );
+    try testing.expect(!list_res.failed);
+
+    // Locked session runs are refused across status, edit, pause, resume, stop, step, and drive.
+    const locked_ops = [_][]const u8{
+        "return net{status = \"nr_two\"}",
+        try std.fmt.allocPrint(
+            arena,
+            "return net{{edit = \"nr_two\", base = \"{s}\", text = [===[{s}]===]}}",
+            .{ digest_two, NET_ASK_USER },
+        ),
+        "return net{pause = \"nr_two\"}",
+        "return net{resume = \"nr_two\"}",
+        "return net{stop = \"nr_two\"}",
+        "return net{step = \"nr_two\"}",
+        "return net{drive = \"nr_two\"}",
+    };
+    for (locked_ops) |script| {
+        const r = try run_script(arena, &fake, net_rt, script);
+        try testing.expect(r.failed);
+        try testing.expect(std.mem.find(u8, r.text, lock_two) != null);
+        try testing.expect(std.mem.find(u8, r.text, "secret-question") == null);
+    }
+
+    const w_status = try run_script(arena, &fake, net_rt, "return net{status = \"nr_wtwo\"}");
+    try testing.expect(w_status.failed);
+    try testing.expect(std.mem.find(u8, w_status.text, lock_wtwo) != null);
+
+    // Open peer session and own session runs still read; unknown run keeps its refusal text.
+    const open_status = try run_script(arena, &fake, net_rt,
+        \\local s = net{status = "nr_three"}
+        \\assert(s.run == "nr_three", s.text)
+        \\return s.text
+    );
+    try testing.expect(!open_status.failed);
+
+    const own_status = try run_script(arena, &fake, net_rt,
+        \\local s = net{status = "nr_one"}
+        \\assert(s.run == "nr_one", s.text)
+        \\return s.text
+    );
+    try testing.expect(!own_status.failed);
+
+    const missing = try run_script(arena, &fake, net_rt, "return net{status = \"nr_none\"}");
+    try testing.expect(missing.failed);
+    try testing.expect(std.mem.find(u8, missing.text, "net: unknown run \"nr_none\"") != null);
+
+    // Unlocking s_two makes nr_two and nr_wtwo visible in list and readable by status.
+    try tmp.dir.deleteFile(io, "repo/.ymir/local/sessions/s_two/settings.json");
+    const after_unlock = try run_script(arena, &fake, net_rt,
+        \\local l = net{list = true}
+        \\assert(l.count == 4, "expected 4 runs after unlock, got " .. tostring(l.count))
+        \\local s = net{status = "nr_two"}
+        \\assert(s.run == "nr_two", s.text)
+        \\return s.text
+    );
+    try testing.expect(!after_unlock.failed);
+}

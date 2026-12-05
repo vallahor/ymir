@@ -213,42 +213,42 @@ no +=), #t is a length, .. joins text (+ is only for numbers; tostring(v) for a 
  inside the call: text(f(x).text), never text(f(x)).text.\nHelpers (\"-> a, b\": several values,
  not a table): pick, read_lines, around, outline, region, refs, where, check, claim, git, git_da
 ta, search, stacks, replace_all, tail, wait_for, procs; me(), parent(), children(), siblings(); 
-db (read-only SELECT: project, session, planner, a run id), transcript{id}.\nFor isolated implem
-entation, use start{} in its managed worktree; no manual git worktree add.\nBrief: base, scope, 
-dependencies, limits, acceptance checks and report. Main delegates supervision, child questions,
- review and integration; otherwise handle pushed mail.\nPass the code you read in the brief to s
-pare a reread.\ntext(start{task=[=[<goal, scope, check, report>\nEvidence: <path:lines: what the
-y show>\nFirst script: <next call>]=],name=\"<2-5 words>\",scout={{clone=\"<scout id>\"}}})\nNo 
-scout id: scout={{path=\"<file or folder>\"}}, or name the files in the task: start runs their s
-cout. scout_skip=\"<why>\" only for a task with no checkout source.\nUse pushed mail; work or en
-d turn. Wait only on explicit user wait or a blocking dependency with no useful work left; no po
-lling. Verify acceptance, review and integration before closing a step.\nCoordination (implicit 
-run, plan, step, parent; a refusal names the fix): plan{title,steps={{title,kind?,accept?,needs?
-,task?,scout_skip?}}} creates and starts the tasks; plan{step=N,state=?,brief=?} changes a step;
- plan{} shows. start{task,kind?,step?,of?,scout|scout_skip} -> {run,text}.\ndone{status=pass|iss
-ues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a step).\ncl
-ose{step,checks=\"claimed\"|{{n=1,pass=true},...}}: the owner closes a step (a check per criteri
-on). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.\nmsg{to?=parent,text,cal
-l?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{i
-ds?|mail=true}.\nReads: query{from=\"steps\"|\"runs\"|\"mail\"|...}. Also consult{question,hando
-ff}, decisions, ask_user; checkpoint and rewind act after the script.\nOutcomes: every call and 
-helper takes expect=\"ok\" (default), \"fail\" or \"any\". A failure the script does not read (r
-.ok, r.exit, check's ok) stops the run before the next call with effects; reads still run. expec
-t=\"fail\" or \"any\" gives a raising call's error as its value. A call with always=true runs ev
-en after a stop (a restore).","parameters":{"type":"object","properties":{"code":{"type":"string
-","description":"Lua 5.4 code. Write regex, backslashes and multi-line text in long brackets: [=
-[usage\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"required":["code"]},"strict":fals
-e},{"type":"function","name":"check","description":"Check edited code before builds/tests: compi
-ler/type/lint diagnostics, no tests. paths selects files/folders; empty checks changes since the
- last commit.","parameters":{"type":"object","properties":{"paths":{"type":"array","items":{"typ
-e":"string"},"description":"files/folders; empty = uncommitted changes"}}},"strict":false},{"typ
-e":"function","name":"lsp","description":"Navigate before reading or editing: definition (docs, 
-body at path:line), references (callers, uses), hover (types, docs), symbols (outline of path, o
-r query search).","parameters":{"type":"object","required":["action"],"properties":{"action":{"t
-ype":"string","enum":["definition","references","hover","symbols","diagnostics"]},"path":{"type"
-:"string"},"line":{"type":"integer","description":"1-based (default: symbol's line)"},"symbol":{
-"type":"string"},"column":{"type":"integer","description":"1-based, without symbol"},"query":{"t
-ype":"string","description":"symbols: project search"},"server":{"type":"string","description":"
-when a result asks"}}},"strict":false}],"tool_choice":"auto","parallel_tool_calls":true,"include
-":["reasoning.encrypted_content"],"prompt_cache_key":"s_ee1a262a88faa040","reasoning":{"summary"
-:"auto"}}
+db (read-only SELECT: project, session, planner, a session or run id), transcript{id}.\nFor isol
+ated implementation, use start{} in its managed worktree; no manual git worktree add.\nBrief: ba
+se, scope, dependencies, limits, acceptance checks and report. Main delegates supervision, child
+ questions, review and integration; otherwise handle pushed mail.\nPass the code you read in the
+ brief to spare a reread.\ntext(start{task=[=[<goal, scope, check, report>\nEvidence: <path:line
+s: what they show>\nFirst script: <next call>]=],name=\"<2-5 words>\",scout={{clone=\"<scout id>
+\"}}})\nNo scout id: scout={{path=\"<file or folder>\"}}, or name the files in the task: start r
+uns their scout. scout_skip=\"<why>\" only for a task with no checkout source.\nUse pushed mail;
+ work or end turn. Wait only on explicit user wait or a blocking dependency with no useful work 
+left; no polling. Verify acceptance, review and integration before closing a step.\nCoordination
+ (implicit run, plan, step, parent; a refusal names the fix): plan{title,steps={{title,kind?,acc
+ept?,needs?,task?,scout_skip?}}} creates and starts the tasks; plan{step=N,state=?,brief=?} chan
+ges a step; plan{} shows. start{task,kind?,step?,of?,scout|scout_skip} -> {run,text}.\ndone{stat
+us=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a
+ step).\nclose{step,checks=\"claimed\"|{{n=1,pass=true},...}}: the owner closes a step (a check 
+per criterion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.\nmsg{to?=pare
+nt,text,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brie
+f?}. wait{ids?|mail=true}.\nReads: query{from=\"steps\"|\"runs\"|\"mail\"|...}. Also consult{que
+stion,handoff}, decisions, ask_user; checkpoint and rewind act after the script.\nOutcomes: ever
+y call and helper takes expect=\"ok\" (default), \"fail\" or \"any\". A failure the script does 
+not read (r.ok, r.exit, check's ok) stops the run before the next call with effects; reads still
+ run. expect=\"fail\" or \"any\" gives a raising call's error as its value. A call with always=t
+rue runs even after a stop (a restore).","parameters":{"type":"object","properties":{"code":{"ty
+pe":"string","description":"Lua 5.4 code. Write regex, backslashes and multi-line text in long b
+rackets: [=[usage\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"required":["code"]},"s
+trict":false},{"type":"function","name":"check","description":"Check edited code before builds/t
+ests: compiler/type/lint diagnostics, no tests. paths selects files/folders; empty checks change
+s since the last commit.","parameters":{"type":"object","properties":{"paths":{"type":"array","i
+tems":{"type":"string"},"description":"files/folders; empty = uncommitted changes"}}},"strict":f
+alse},{"type":"function","name":"lsp","description":"Navigate before reading or editing: definit
+ion (docs, body at path:line), references (callers, uses), hover (types, docs), symbols (outline
+ of path, or query search).","parameters":{"type":"object","required":["action"],"properties":{"
+action":{"type":"string","enum":["definition","references","hover","symbols","diagnostics"]},"pa
+th":{"type":"string"},"line":{"type":"integer","description":"1-based (default: symbol's line)"}
+,"symbol":{"type":"string"},"column":{"type":"integer","description":"1-based, without symbol"},
+"query":{"type":"string","description":"symbols: project search"},"server":{"type":"string","des
+cription":"when a result asks"}}},"strict":false}],"tool_choice":"auto","parallel_tool_calls":tr
+ue,"include":["reasoning.encrypted_content"],"prompt_cache_key":"s_ee1a262a88faa040","reasoning"
+:{"summary":"auto"}}

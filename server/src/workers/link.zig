@@ -8,6 +8,8 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const sqlite = @import("../store/sqlite.zig");
 const catalog_module = @import("../codemode/catalog.zig");
+const Query = @import("query.zig");
+const peer = @import("../policy/peer.zig");
 const is_print = @import("../lua/support/unicode_print.zig").is_print;
 
 const Result = catalog_module.Result;
@@ -200,11 +202,31 @@ fn string_field(value: std.json.Value, name: []const u8) []const u8 {
     return if (field == .string) field.string else "";
 }
 
+/// The read_link call with session context for cross-session admission.
+pub fn tool_in(
+    arena: Allocator,
+    place: ?Query.Place,
+    runs: []const u8,
+    args_json: []const u8,
+) Allocator.Error!Result {
+    return run_tool(arena, if (place) |p| p.io else null, place, runs, args_json);
+}
+
 /// The read_link call. A worker's session.db keeps no folder, so a read never needs the
 /// user's yes for a session of another project.
 pub fn tool(
     arena: Allocator,
     io: ?std.Io,
+    runs: []const u8,
+    args_json: []const u8,
+) Allocator.Error!Result {
+    return run_tool(arena, io, null, runs, args_json);
+}
+
+fn run_tool(
+    arena: Allocator,
+    io: ?std.Io,
+    place: ?Query.Place,
     runs: []const u8,
     args_json: []const u8,
 ) Allocator.Error!Result {
@@ -225,6 +247,27 @@ pub fn tool(
     const no_session = try arena.print("invalid link: no session {s}", .{link.id});
     const path = (if (io) |found_io| try find(arena, found_io, runs, link.id) else null) orelse
         return failed(no_session);
+    var cross_head: []const u8 = "";
+    if (place) |p| {
+        const folder = std.fs.path.dirname(path) orelse "";
+        const target_id = std.fs.path.basename(folder);
+        const own = Query.conversation_id(p, target_id) catch false;
+        const access = Query.check_peer_read(p, arena, target_id, own) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+            else => Query.PeerAccess{ .locked = .session },
+        };
+        switch (access) {
+            .own => {},
+            .locked => |layer| return failed(try arena.print(
+                "read_link: {s} is locked by its {s} settings (cross_read); " ++
+                    "another session cannot read it",
+                .{ target_id, layer.name() },
+            )),
+            .cross => |info| {
+                cross_head = try peer.data_head(arena, info.session, info.root);
+            },
+        }
+    }
     const message = try read(arena, path, link.entry, link.v);
     switch (message.state) {
         .no_session => return failed(no_session),
@@ -236,6 +279,9 @@ pub fn tool(
     }
     var out: std.Io.Writer.Allocating = .init(arena);
     const writer = &out.writer;
+    if (cross_head.len != 0) {
+        writer.print("{s}\n", .{cross_head}) catch return error.OutOfMemory;
+    }
     writer.print("Session {s} ()", .{message.id}) catch return error.OutOfMemory;
     if (message.state == .changed) {
         writer.writeAll("\nNote: this message changed since the link was made.") catch

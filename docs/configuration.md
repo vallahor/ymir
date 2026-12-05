@@ -122,6 +122,7 @@ Use a fresh session for each experiment. A settings reload does not change this 
 | `checks` | any JSON value | none | global, project shared, project local | The project's checks. |
 | `gate` | any JSON value | none | global, project shared, project local | The gate a worker's result passes before a merge. |
 | `share_policy` | any JSON value | none | global, project shared, project local | What a shared session may show. |
+| `cross_read` | one of "open", "locked" | `"open"` | global, project shared, project local, session | Whether another session may read this session's or project's conversations, runs, mail and plans (open or locked). The shared project file applies it only when it narrows the layers below. |
 | `review_risky` | one of "off", "on" | `"off"` | global, project shared, project local, session | A risky diff in a worker's report gets an independent review. |
 | `review_model` | a string "provider/id" | none | global, project shared, project local, session | The model of that review; unset: the next model of the worker's provider after its own in the agent's model list, else the worker's own model (the notice says so). |
 | `review_timeout` | an integer of 1 or more | `15` | global, project shared, project local, session | Minutes before a review counts as failed. |

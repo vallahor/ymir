@@ -41,6 +41,7 @@ const limits_module = @import("../workers/limits.zig");
 const red_green_run = @import("red_green_run.zig");
 const housekeeping = @import("../workers/housekeeping.zig");
 const worker_query = @import("../workers/query.zig");
+const settings_layers = @import("../settings/layers.zig");
 const agent_module = @import("agent.zig");
 const policy_check = @import("../policy/check.zig");
 const proc_stacks = @import("../platform/proc_stacks.zig");
@@ -118,6 +119,10 @@ pub const Options = struct {
     root: []const u8 = "",
     /// The caller's session.db: its context for a consult with `context=full`; empty: none.
     session_db: []const u8 = "",
+    /// Global settings file path for cross-session lock checks; null: none.
+    global_settings: ?[]const u8 = null,
+    /// Trust state of the project working tree.
+    tree: settings_layers.Tree = .{ .trusted = null },
 };
 
 pub const OpenError = store.OpenError || db_module.Error || std.Io.net.IpAddress.BindError;
@@ -168,6 +173,9 @@ pub fn open(
             .db = db,
             .planner_db = planner_db,
             .session_db = options.session_db,
+            .root = options.root,
+            .global_settings = options.global_settings,
+            .tree = options.tree,
             .io = io,
             .control = .{
                 .context = coordination,
@@ -668,8 +676,17 @@ fn look_result(
     const given = input.object.get("id") orelse std.json.Value.null;
     const id = if (given == .string) given.string else "";
     if (id.len == 0) return .{ .text = "worker_look result: which worker (id)?", .failed = true };
+    if (std.mem.startsWith(u8, id, Coordinator.NET_PREFIX)) {
+        const found_id = coordination.resolve_run_id(arena, id) catch |err|
+            return failed(arena, "worker", err);
+        if (found_id) |run_id| {
+            if (try coordination.admit_peer_run(arena, run_id)) |denied| return denied;
+        }
+        return refused(arena, "worker: no worker {s}", .{id});
+    }
     const found = coordination.run_state(arena, id) catch |err| return failed(arena, "worker", err);
     if (found.state == null) return refused(arena, "worker: no worker {s}", .{id});
+    if (try coordination.admit_peer_run(arena, found.id)) |denied| return denied;
     const data = db_module.result_get(coordination.db, arena, &found.run.?) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -2441,13 +2458,32 @@ fn wait_helper(
     var outcome: WaitOutcome = .{};
     var fingerprint: ?MailFingerprint = null;
     const scope = coordination.coordinator.wait_scope;
+    for (ids) |item| {
+        const id = switch (item) {
+            .string => |s| s,
+            else => return .{
+                .text = "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}",
+                .failed = true,
+            },
+        };
+        const found_id = coordination.resolve_run_id(arena, id) catch |err|
+            return failed(arena, "wait", err);
+        if (found_id) |run_id| {
+            if (try coordination.admit_peer_run(arena, run_id)) |denied| return denied;
+        }
+    }
+    if (scope) |native| {
+        for (native.targets) |name| {
+            const found_id = coordination.resolve_run_id(arena, name) catch |err|
+                return failed(arena, "wait", err);
+            if (found_id) |run_id| {
+                if (try coordination.admit_peer_run(arena, run_id)) |denied| return denied;
+            }
+        }
+    }
     const targets = if (scope) |native| native.targets else for_ids: {
         const names = try arena.alloc([]const u8, ids.len);
         for (ids, names) |id, *name| {
-            if (id != .string) return .{
-                .text = "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}",
-                .failed = true,
-            };
             name.* = id.string;
         }
         break :for_ids names;
@@ -2785,6 +2821,16 @@ fn read_worker_look(
     const caller = coordination.coordinator.caller.id;
     const columns = "SELECT data, answer FROM run ";
     const all = args.id.len == 0;
+    if (!all and std.mem.startsWith(u8, args.id, Coordinator.NET_PREFIX)) {
+        const found_id = try coordination.resolve_run_id(arena, args.id);
+        if (found_id) |run_id| {
+            if (try coordination.admit_peer_run(arena, run_id)) |denied| return denied;
+        }
+        return .{
+            .text = try arena.print("worker: no worker {s}", .{args.id}),
+            .failed = true,
+        };
+    }
     var statement = try coordination.db.prepare(if (all)
         columns ++ "WHERE parent = ?1 AND state IN ('running', 'sleeping') " ++
             "ORDER BY created, id LIMIT ?2"
@@ -2802,10 +2848,13 @@ fn read_worker_look(
             .details_json = "{\"workers\":[],\"text\":\"" ++ NO_LIVE_WORKERS ++ "\"}",
         };
     }
-    if (helper == .brief_of) {
+    if (!all) {
         const run = try parse_args(run_module.Run, arena, statement.column_text(0));
-        const answer = try arena.dupe(u8, statement.column_text(1));
-        return coordination.worker_brief(arena, &run, answer);
+        if (try coordination.admit_peer_run(arena, run.id)) |denied| return denied;
+        if (helper == .brief_of) {
+            const answer = try arena.dupe(u8, statement.column_text(1));
+            return coordination.worker_brief(arena, &run, answer);
+        }
     }
     return coordination.worker_activity(arena, &statement, args);
 }
@@ -3651,6 +3700,13 @@ fn worker(
     };
     // A net run is an actor too: status and cancel take its "net_<run>" address.
     if (std.mem.startsWith(u8, id, Coordinator.NET_PREFIX)) {
+        if (!args.cancel) {
+            const found_id = coordination.resolve_run_id(arena, id) catch |err|
+                return failed(arena, "worker", err);
+            if (found_id) |run_id| {
+                if (try coordination.admit_peer_run(arena, run_id)) |denied| return denied;
+            }
+        }
         const result = try coordination.coordinator.net_worker(arena, id, args.cancel);
         if (args.cancel and !result.failed) coordination.ring_of(requests.SCHEDULER_BELL);
         return result;
@@ -3775,6 +3831,7 @@ fn worker(
         if (brief.failed) return brief;
         return with_text(arena, .{ .text = brief.text }, .{ .text = .{ .text = brief.text } });
     }
+    if (try coordination.admit_peer_run(arena, found.id)) |denied| return denied;
     const shown = coordination.worker_text(arena, &found, .status, 0, "", false) catch |err|
         return failed(arena, "worker", err);
     return with_text(arena, .{ .text = shown.text }, .{ .text = .{ .text = shown.text } });
@@ -6442,6 +6499,33 @@ const WaitOutcome = struct {
 const MailFingerprint = db_module.MailFingerprint;
 
 /// Resolve only names of the caller's own runs. A later nested call still has to pass its gate.
+fn admit_peer_run(
+    coordination: *Coordination,
+    arena: Allocator,
+    run_id: []const u8,
+) Allocator.Error!?catalog_module.Result {
+    return coordination.coordinator.admit_peer_run(arena, run_id);
+}
+
+fn resolve_run_id(
+    coordination: *Coordination,
+    arena: Allocator,
+    name: []const u8,
+) db_module.Error!?[]const u8 {
+    if (std.mem.startsWith(u8, name, Coordinator.NET_PREFIX)) {
+        const place = coordination.coordinator.query_place();
+        if ((try worker_query.net_owner(place, arena, name)) == null) return null;
+        return name;
+    }
+    var statement = try coordination.db.prepare("SELECT id FROM run WHERE id = ?1 OR " ++
+        "(name = ?1 AND parent = ?2) ORDER BY id = ?1 DESC, created DESC LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_text(1, name);
+    try statement.bind_text(2, coordination.coordinator.caller.id);
+    if (!try statement.step()) return null;
+    return try arena.dupe(u8, statement.column_text(0));
+}
+
 fn wait_targets(
     coordination: *Coordination,
     arena: Allocator,
@@ -11926,6 +12010,10 @@ const QueryFixture = struct {
             \\INSERT INTO agent_message (at,data) VALUES (1,'{"role":"user"}');
             \\INSERT INTO setting (key,value,at) VALUES ('model','"secret"',1);
         );
+        try fixture.tmp.dir.writeFile(testing.io, .{
+            .sub_path = "repo/.ymir/local/sessions/s_two/settings.json",
+            .data = "{\"cross_read\":\"locked\"}",
+        });
     }
 
     fn seed_main_session(fixture: *QueryFixture, refusal: *store.Refusal) !void {
@@ -12275,12 +12363,12 @@ const QUERY_REFERENCE_DB = [_]QueryReferenceCase{
     },
     .{
         .code = "db{name=\"s_two\", sql=\"SELECT * FROM setting\"}",
-        .want = "s_two is not of your session tree",
+        .want = "s_two is locked by its session settings (cross_read)",
         .bad = true,
     },
     .{
         .code = "db{name=\"s_two\", sql=\"SELECT * FROM agent_message\"}",
-        .want = "s_two is not of your session tree",
+        .want = "s_two is locked by its session settings (cross_read)",
         .bad = true,
     },
 };
@@ -12517,12 +12605,12 @@ const QUERY_REFERENCE_HIDDEN = [_]QueryReferenceCase{
     },
     .{
         .code = "query{from=\"messages\", of=\"s_two\"}",
-        .want = "query: of=s_two is not of your session tree",
+        .want = "query: of=s_two is locked by its session settings (cross_read)",
         .bad = true,
     },
     .{
         .code = "query{from=\"session_settings\", of=\"yw_x\"}",
-        .want = "query: of=yw_x is not of your session tree",
+        .want = "query: of=yw_x is locked by its session settings (cross_read)",
         .bad = true,
     },
     .{
@@ -12642,12 +12730,12 @@ const QUERY_REFERENCE_HIDDEN = [_]QueryReferenceCase{
     },
     .{
         .code = "db{name=\"s_two\", sql=\"SELECT * FROM setting\"}",
-        .want = "s_two is not of your session tree",
+        .want = "s_two is locked by its session settings (cross_read)",
         .bad = true,
     },
     .{
         .code = "db{name=\"s_two\", sql=\"SELECT * FROM agent_message\"}",
-        .want = "s_two is not of your session tree",
+        .want = "s_two is locked by its session settings (cross_read)",
         .bad = true,
     },
     .{
@@ -12870,7 +12958,7 @@ test "query reference: named message projection checks its owner and preserves t
     try fixture.main_db.exec("UPDATE meta SET id='s_two' WHERE k=0");
     const denied = try fixture.run(script);
     try testing.expect(denied.failed);
-    try testing.expect(std.mem.find(u8, denied.text, "not of your session tree") != null);
+    try testing.expect(std.mem.find(u8, denied.text, "not a readable session database") != null);
 }
 
 test "explicit session paths and aliases require the current owner" {
@@ -12905,6 +12993,10 @@ test "descendant conversation scope through transcript, db and messages" {
     var fixture: QueryFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "repo/.ymir/local/sessions/s_one/settings.json",
+        .data = "{\"cross_read\":\"locked\"}",
+    });
     fixture.worker();
     const arena = fixture.memory.allocator();
     const ids = [_][]const u8{
@@ -12956,7 +13048,12 @@ test "descendant conversation scope through transcript, db and messages" {
                 const result = try fixture.run(code);
                 const allowed = i < 2 or (supervisor and i == 2);
                 const payload = try arena.print("payload-{s}", .{id});
-                const marker = if (allowed) payload else "not of your session tree";
+                const marker = if (allowed)
+                    payload
+                else if (i >= 4)
+                    "not a readable"
+                else
+                    "locked by its session settings (cross_read)";
                 const matched = std.mem.find(u8, result.text, marker) != null;
                 const leaked = !allowed and (std.mem.find(u8, result.text, payload) != null or
                     std.mem.find(u8, result.details_json, payload) != null);
@@ -13049,7 +13146,11 @@ test "query reference: database classification by file" {
             "{{\"name\":\"{s}\",\"sql\":\"SELECT * FROM setting\"}}",
             .{name},
         ));
-        const outside = std.mem.find(u8, result.text, "is not of your session tree") != null;
+        const want = if (std.mem.eql(u8, name, "two_link.db"))
+            "is locked by its session settings (cross_read)"
+        else
+            "not a readable SQLite file of this project or checkout";
+        const outside = std.mem.find(u8, result.text, want) != null;
         if (!result.failed or !outside) {
             std.debug.print("{s}: {s}\n", .{ name, result.text });
             pass = false;
@@ -13790,4 +13891,432 @@ test "runner coordination: worker limit refusal paths give exact Odin texts" {
         "worker: the session host's worker scheduler did not answer",
         no_sched.text,
     );
+}
+
+test "peer: S1 wait refuses a run of a locked session and allows an open session" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    for ([_][]const u8{
+        "repo/.ymir/local/sessions/s_one",
+        "repo/.ymir/local/sessions/s_two",
+        "repo/.ymir/local/sessions/s_three",
+        "global",
+    }) |rel| try tmp.dir.createDirPath(io, rel);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/local/sessions/s_two/settings.json",
+        .data = "{\"cross_read\":\"locked\"}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/settings.json",
+        .data = "{}",
+    });
+
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const project_db = try std.fs.path.joinZ(arena, &.{ root, ".ymir", "local", "project.db" });
+    const planner_db = try std.fs.path.joinZ(arena, &.{ root, ".ymir", "local", "planner.db" });
+    const global_file = try std.fs.path.join(arena, &.{ base, "global", "settings.json" });
+
+    var time: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, time.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_one", .session = "s_one", .cwd = root },
+        .root = root,
+        .global_settings = global_file,
+    });
+    defer coordination.deinit();
+
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_two",
+        .parent = "sup:s_two",
+        .state = .done,
+    }, "s_two", "secret-locked-answer");
+    try db_module.result_put(coordination.db, "yw_two", 10, "{\"secret\":\"locked-result\"}");
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_three",
+        .parent = "sup:s_three",
+        .state = .done,
+    }, "s_three", "open-session-answer");
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    const lock_text = "worker: yw_two is locked by its session settings (cross_read); " ++
+        "another session cannot read it";
+
+    const locked_wait = try coordination.wait_helper(
+        arena,
+        "{\"ids\":[\"yw_two\"],\"seconds\":0}",
+        &stop,
+    );
+    try testing.expect(locked_wait.failed);
+    try testing.expectEqualStrings(lock_text, locked_wait.text);
+    try testing.expect(std.mem.find(u8, locked_wait.text, "secret-locked-answer") == null);
+    try testing.expect(std.mem.find(u8, locked_wait.details_json, "locked-result") == null);
+
+    const locked_result = try coordination.coordinator.call(
+        arena,
+        .worker_look,
+        "{\"action\":\"result\",\"id\":\"yw_two\"}",
+    );
+    try testing.expect(locked_result.failed);
+    try testing.expectEqualStrings(lock_text, locked_result.text);
+    try testing.expect(std.mem.find(u8, locked_result.text, "locked-result") == null);
+
+    const open_wait = try coordination.wait_helper(
+        arena,
+        "{\"ids\":[\"yw_three\"],\"seconds\":0}",
+        &stop,
+    );
+    try testing.expect(!open_wait.failed);
+    try testing.expect(std.mem.find(u8, open_wait.text, "open-session-answer") != null);
+
+    try tmp.dir.deleteFile(io, "repo/.ymir/local/sessions/s_two/settings.json");
+    const unlocked_wait = try coordination.wait_helper(
+        arena,
+        "{\"ids\":[\"yw_two\"],\"seconds\":0}",
+        &stop,
+    );
+    try testing.expect(!unlocked_wait.failed);
+    try testing.expect(std.mem.find(u8, unlocked_wait.text, "secret-locked-answer") != null);
+}
+
+test "peer: S1 net run wait and worker refuse a locked session and allow an open session" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    for ([_][]const u8{
+        "repo/.ymir/local/sessions/s_one",
+        "repo/.ymir/local/sessions/s_two",
+        "repo/.ymir/local/sessions/s_three",
+        "global",
+    }) |rel| try tmp.dir.createDirPath(io, rel);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/local/sessions/s_two/settings.json",
+        .data = "{\"cross_read\":\"locked\"}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/settings.json",
+        .data = "{}",
+    });
+
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const project_db = try std.fs.path.joinZ(arena, &.{ root, ".ymir", "local", "project.db" });
+    const planner_db = try std.fs.path.joinZ(arena, &.{ root, ".ymir", "local", "planner.db" });
+    const global_file = try std.fs.path.join(arena, &.{ base, "global", "settings.json" });
+
+    var time: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, time.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_one", .session = "s_one", .cwd = root },
+        .root = root,
+        .global_settings = global_file,
+    });
+    defer coordination.deinit();
+
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_two",
+        .parent = "sup:s_two",
+        .state = .done,
+    }, "s_two", "worker-of-locked-session");
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_three",
+        .parent = "sup:s_three",
+        .state = .done,
+    }, "s_three", "worker-of-open-session");
+
+    const seed = struct {
+        fn start_stopped(
+            db: sqlite.Db,
+            alloc: Allocator,
+            run_id: []const u8,
+            owner: []const u8,
+        ) !void {
+            const started = try nets.engine.start(
+                alloc,
+                alloc,
+                db,
+                run_id,
+                NET_INBOX_MD,
+                &.{.{ .place = "job", .token = "\"secret-job\"" }},
+                owner,
+                100,
+            );
+            var run = switch (started) {
+                .run => |r| r,
+                else => return error.TestUnexpectedResult,
+            };
+            defer run.deinit(alloc);
+            _ = try nets.engine.control(&run, alloc, db, .stop, owner, 200);
+        }
+    }.start_stopped;
+
+    try seed(coordination.db, arena, "nr_two", "sup:s_two");
+    try seed(coordination.db, arena, "nr_wtwo", "yw_two");
+    try seed(coordination.db, arena, "nr_three", "sup:s_three");
+    try seed(coordination.db, arena, "nr_one", "sup:s_one");
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    const lock_two = "worker: net_nr_two is locked by its session settings (cross_read); " ++
+        "another session cannot read it";
+    const lock_wtwo = "worker: net_nr_wtwo is locked by its session settings (cross_read); " ++
+        "another session cannot read it";
+
+    const locked_wait = try coordination.wait_helper(
+        arena,
+        "{\"ids\":[\"net_nr_two\"],\"seconds\":0}",
+        &stop,
+    );
+    try testing.expect(locked_wait.failed);
+    try testing.expectEqualStrings(lock_two, locked_wait.text);
+    try testing.expect(std.mem.find(u8, locked_wait.text, "state=stopped") == null);
+
+    coordination.coordinator.wait_scope = .{
+        .targets = &.{"net_nr_two"},
+        .deadline_ms = null,
+        .active_until_ms = null,
+    };
+    const scoped_wait = try coordination.wait_helper(
+        arena,
+        "{\"ids\":[\"yw_three\"],\"seconds\":0}",
+        &stop,
+    );
+    coordination.coordinator.wait_scope = null;
+    try testing.expect(scoped_wait.failed);
+    try testing.expectEqualStrings(lock_two, scoped_wait.text);
+
+    const locked_status = try coordination.worker(
+        arena,
+        "{\"id\":\"net_nr_two\"}",
+    );
+    try testing.expect(locked_status.failed);
+    try testing.expectEqualStrings(lock_two, locked_status.text);
+    try testing.expect(std.mem.find(u8, locked_status.text, "state=stopped") == null);
+
+    const direct_net = try coordination.coordinator.net_worker(arena, "net_nr_two", false);
+    try testing.expect(direct_net.failed);
+    try testing.expectEqualStrings(lock_two, direct_net.text);
+
+    for ([_][]const u8{
+        "{\"action\":\"result\",\"id\":\"net_nr_two\"}",
+        "{\"action\":\"brief\",\"id\":\"net_nr_two\"}",
+        "{\"action\":\"activity\",\"id\":\"net_nr_two\"}",
+    }) |args| {
+        const looked = try coordination.coordinator.call(arena, .worker_look, args);
+        try testing.expect(looked.failed);
+        try testing.expectEqualStrings(lock_two, looked.text);
+    }
+
+    // A net run owned by a worker of the locked session resolves to the same locked session.
+    const w_wait = try coordination.wait_helper(
+        arena,
+        "{\"ids\":[\"net_nr_wtwo\"],\"seconds\":0}",
+        &stop,
+    );
+    try testing.expect(w_wait.failed);
+    try testing.expectEqualStrings(lock_wtwo, w_wait.text);
+
+    const w_status = try coordination.worker(arena, "{\"id\":\"net_nr_wtwo\"}");
+    try testing.expect(w_status.failed);
+    try testing.expectEqualStrings(lock_wtwo, w_status.text);
+
+    // An open session's net run and own session's net run still read and wait.
+    const open_wait = try coordination.wait_helper(
+        arena,
+        "{\"ids\":[\"net_nr_three\"],\"seconds\":0}",
+        &stop,
+    );
+    try testing.expect(!open_wait.failed);
+    try testing.expect(
+        std.mem.find(u8, open_wait.text, "net nr_three (inbox) state=stopped") != null,
+    );
+
+    const open_status = try coordination.worker(arena, "{\"id\":\"net_nr_three\"}");
+    try testing.expect(!open_status.failed);
+    try testing.expect(
+        std.mem.find(u8, open_status.text, "net nr_three (inbox) state=stopped") != null,
+    );
+
+    const own_status = try coordination.worker(arena, "{\"id\":\"net_nr_one\"}");
+    try testing.expect(!own_status.failed);
+    try testing.expect(
+        std.mem.find(u8, own_status.text, "net nr_one (inbox) state=stopped") != null,
+    );
+
+    const missing = try coordination.worker(arena, "{\"id\":\"net_nr_none\"}");
+    try testing.expect(missing.failed);
+    try testing.expectEqualStrings("worker: no net run nr_none", missing.text);
+
+    try tmp.dir.deleteFile(io, "repo/.ymir/local/sessions/s_two/settings.json");
+    const unlocked_wait = try coordination.wait_helper(
+        arena,
+        "{\"ids\":[\"net_nr_two\"],\"seconds\":0}",
+        &stop,
+    );
+    try testing.expect(!unlocked_wait.failed);
+    try testing.expect(
+        std.mem.find(u8, unlocked_wait.text, "net nr_two (inbox) state=stopped") != null,
+    );
+}
+
+test "peer: S1 msg to net run refuses a locked session without leaking state or inbox places" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.ymir/local/sessions/s_two");
+    try tmp.dir.createDirPath(io, "repo/.ymir/local/sessions/s_three");
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/local/sessions/s_two/settings.json",
+        .data = "{\"cross_read\":false}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/settings.json",
+        .data = "{}",
+    });
+
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const project_db = try std.fs.path.joinZ(arena, &.{ root, ".ymir", "local", "project.db" });
+    const planner_db = try std.fs.path.joinZ(arena, &.{ root, ".ymir", "local", "planner.db" });
+    const global_file = try std.fs.path.join(arena, &.{ base, "global", "settings.json" });
+
+    var time: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, time.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_one", .session = "s_one", .cwd = root },
+        .root = root,
+        .global_settings = global_file,
+    });
+    defer coordination.deinit();
+
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_two",
+        .parent = "sup:s_two",
+        .state = .done,
+    }, "s_two", "worker-of-locked-session");
+
+    const seed = struct {
+        fn start_net(
+            db: sqlite.Db,
+            alloc: Allocator,
+            run_id: []const u8,
+            owner: []const u8,
+            stop_it: bool,
+        ) !void {
+            const started = try nets.engine.start(
+                alloc,
+                alloc,
+                db,
+                run_id,
+                NET_INBOX_MD,
+                &.{},
+                owner,
+                100,
+            );
+            var run = switch (started) {
+                .run => |r| r,
+                else => return error.TestUnexpectedResult,
+            };
+            defer run.deinit(alloc);
+            if (stop_it) _ = try nets.engine.control(&run, alloc, db, .stop, owner, 200);
+        }
+    }.start_net;
+
+    try seed(coordination.db, arena, "nr_live_two", "sup:s_two", false);
+    try seed(coordination.db, arena, "nr_two", "sup:s_two", true);
+    try seed(coordination.db, arena, "nr_wtwo", "yw_two", false);
+    try seed(coordination.db, arena, "nr_three", "sup:s_three", false);
+    try seed(coordination.db, arena, "nr_one", "sup:s_one", false);
+
+    const lock_live = "worker: net_nr_live_two is locked by its session settings (cross_read); " ++
+        "another session cannot read it";
+    const lock_stopped = "worker: net_nr_two is locked by its session settings (cross_read); " ++
+        "another session cannot read it";
+    const lock_wtwo = "worker: net_nr_wtwo is locked by its session settings (cross_read); " ++
+        "another session cannot read it";
+
+    // Probing a bogus place on a live locked net must not leak its inbox places.
+    const probe_inbox = try coordination.msg(
+        arena,
+        "{\"to\":\"net_nr_live_two\",\"place\":\"bogus\",\"text\":\"probe\"}",
+    );
+    try testing.expect(probe_inbox.failed);
+    try testing.expectEqualStrings(lock_live, probe_inbox.text);
+    try testing.expect(std.mem.find(u8, probe_inbox.text, "inbox places") == null);
+
+    // Sending to a real inbox place on a live locked net must not put a token.
+    const send_locked = try coordination.msg(
+        arena,
+        "{\"to\":\"net_nr_live_two\",\"place\":\"job\",\"text\":\"inject\"}",
+    );
+    try testing.expect(send_locked.failed);
+    try testing.expectEqualStrings(lock_live, send_locked.text);
+
+    // Probing a stopped locked net must not leak its stopped state.
+    const probe_stopped = try coordination.msg(
+        arena,
+        "{\"to\":\"net_nr_two\",\"place\":\"job\",\"text\":\"probe\"}",
+    );
+    try testing.expect(probe_stopped.failed);
+    try testing.expectEqualStrings(lock_stopped, probe_stopped.text);
+    try testing.expect(std.mem.find(u8, probe_stopped.text, "is stopped") == null);
+
+    // Worker-owned net run of the locked session resolves to the same locked session.
+    const probe_worker = try coordination.msg(
+        arena,
+        "{\"to\":\"net_nr_wtwo\",\"place\":\"bogus\",\"text\":\"probe\"}",
+    );
+    try testing.expect(probe_worker.failed);
+    try testing.expectEqualStrings(lock_wtwo, probe_worker.text);
+
+    // Unknown net run keeps its existing refusal.
+    const missing = try coordination.msg(
+        arena,
+        "{\"to\":\"net_nr_none\",\"place\":\"job\",\"text\":\"hi\"}",
+    );
+    try testing.expect(missing.failed);
+    try testing.expectEqualStrings("msg: no net run nr_none", missing.text);
+
+    // Open peer session and own session net runs still accept messages.
+    const open_put = try coordination.msg(
+        arena,
+        "{\"to\":\"net_nr_three\",\"place\":\"job\",\"text\":\"ok\"}",
+    );
+    try testing.expect(!open_put.failed);
+
+    const own_put = try coordination.msg(
+        arena,
+        "{\"to\":\"net_nr_one\",\"place\":\"job\",\"text\":\"ok\"}",
+    );
+    try testing.expect(!own_put.failed);
+
+    // Unlocking s_two allows messaging nr_live_two.
+    try tmp.dir.deleteFile(io, "repo/.ymir/local/sessions/s_two/settings.json");
+    const unlocked_put = try coordination.msg(
+        arena,
+        "{\"to\":\"net_nr_live_two\",\"place\":\"job\",\"text\":\"ok\"}",
+    );
+    try testing.expect(!unlocked_put.failed);
 }

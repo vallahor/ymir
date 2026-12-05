@@ -1167,6 +1167,7 @@ pub fn shared_narrow(
             .sandbox_level,
             .sandbox_net,
             .sandbox_bash,
+            .cross_read,
             .policy,
             .grammar_offer,
             => true,
@@ -1210,7 +1211,14 @@ pub fn shared_narrow(
                 );
                 continue;
             },
-            .mode, .sandbox, .sandbox_level, .sandbox_net, .sandbox_bash, .grammar_offer => {
+            .mode,
+            .sandbox,
+            .sandbox_level,
+            .sandbox_net,
+            .sandbox_bash,
+            .cross_read,
+            .grammar_offer,
+            => {
                 const base = try merge(arena, below, entry.key);
                 // The arm holds only narrowable keys.
                 if (!not_wider(narrowable(known).?, entry.value, base.value orelse "")) {
@@ -1270,13 +1278,24 @@ fn listed(list: []const []const u8, item: []const u8) bool {
 }
 
 /// The keys the shared project file applies only when not wider than the layers below.
-const Narrowable = enum { mode, sandbox, sandbox_level, sandbox_net, sandbox_bash, grammar_offer };
+const Narrowable = enum {
+    mode,
+    sandbox,
+    sandbox_level,
+    sandbox_net,
+    sandbox_bash,
+    cross_read,
+    grammar_offer,
+};
 
 /// The grammar offer from the strictest: `never` shows less.
 const GRAMMAR_OFFER_ORDER = [_][]const u8{ "never", "ask" };
+/// The cross-session read lock from the strictest: `locked` allows less.
+const CROSS_READ_ORDER = [_][]const u8{ "locked", "open" };
 
 comptime {
     assert(GRAMMAR_OFFER_ORDER.len == table.GRAMMAR_OFFER_VALUES.len);
+    assert(CROSS_READ_ORDER.len == table.CROSS_READ_VALUES.len);
 }
 
 /// The narrowable form of `key`; null: a key that does not narrow by an order. A new key
@@ -1288,6 +1307,7 @@ fn narrowable(key: table.Key) ?Narrowable {
         .sandbox_level => .sandbox_level,
         .sandbox_net => .sandbox_net,
         .sandbox_bash => .sandbox_bash,
+        .cross_read => .cross_read,
         .grammar_offer => .grammar_offer,
         .model,
         .fallback,
@@ -1353,6 +1373,7 @@ fn not_wider(key: Narrowable, value: []const u8, base: []const u8) bool {
         .mode => &table.MODES,
         .sandbox_net => &table.SANDBOX_NET_VALUES,
         .sandbox_bash => &table.SANDBOX_BASH_VALUES,
+        .cross_read => &CROSS_READ_ORDER,
         .grammar_offer => &GRAMMAR_OFFER_ORDER,
     };
     const b = plain_string(base) orelse "";

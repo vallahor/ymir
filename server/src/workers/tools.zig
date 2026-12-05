@@ -29,6 +29,7 @@ const approval_module = @import("../policy/approval.zig");
 const age_text = @import("../agent/focus.zig").age_text;
 const clip_utf8 = @import("status_push.zig").clip_utf8;
 const policy_layers = @import("../policy/layers.zig");
+const settings_layers = @import("../settings/layers.zig");
 const link = @import("link.zig");
 const notes_module = @import("../agent/notes.zig");
 const harness_catalog = @import("../harness/catalog.zig");
@@ -45,6 +46,9 @@ const Run = run_module.Run;
 db: db_module.Db,
 planner_db: db_module.Db,
 session_db: []const u8 = "",
+root: []const u8 = "",
+global_settings: ?[]const u8 = null,
+tree: settings_layers.Tree = .{ .trusted = null },
 io: ?std.Io = null,
 scout: ?start_scout.Context = null,
 control: Control,
@@ -876,7 +880,12 @@ fn dispatch(
                 coordinator.stop orelse &NO_STOP,
             );
         },
-        .read_link => link.tool(arena, coordinator.io, try coordinator.runs_dir(arena), args_json),
+        .read_link => link.tool_in(
+            arena,
+            coordinator.query_place(),
+            try coordinator.runs_dir(arena),
+            args_json,
+        ),
     };
 }
 
@@ -2969,6 +2978,12 @@ fn msg_net(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError
         "msg to a net needs place=: msg{{to=\"{s}\", place=\"P\", text=\"...\"}}",
         .{args.to},
     );
+    const summary = nets.store.get_run(coordinator.db, arena, id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return coordinator.refuse(arena, "msg failed: {t}", .{err}),
+    };
+    if (summary == null) return coordinator.refuse(arena, "msg: no net run {s}", .{id});
+    if (try coordinator.admit_peer_run(arena, args.to)) |denied| return denied;
     const put = coordinator.put_net_token(arena, id, args.place, args.text) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -3259,13 +3274,13 @@ fn net_worker_run(
         .text = try arena.print("worker: no net run {s}", .{id}),
         .failed = true,
     };
-    var run = try nets.engine.recover(arena, coordinator.db, id);
-    defer run.deinit(arena);
     if (cancel) {
         if (!std.mem.eql(u8, summary.owner, coordinator.caller.id)) return .{
             .text = try arena.print("worker cancel: {s} is not a run you started", .{address}),
             .failed = true,
         };
+        var run = try nets.engine.recover(arena, coordinator.db, id);
+        defer run.deinit(arena);
         try nets.handlers.cancel_open_workers(arena, coordinator, &run);
         const author = coordinator.caller.id;
         const now = coordinator.clock.wall_ms();
@@ -3278,6 +3293,9 @@ fn net_worker_run(
         };
         return .{ .text = try arena.print("Done: cancel {s}.", .{address}) };
     }
+    if (try coordinator.admit_peer_run(arena, address)) |denied| return denied;
+    var run = try nets.engine.recover(arena, coordinator.db, id);
+    defer run.deinit(arena);
     var receipt: std.Io.Writer.Allocating = .init(arena);
     try net_helper.format_run_receipt(&receipt.writer, &run, null, null);
     return .{ .text = receipt.written() };
@@ -3808,7 +3826,48 @@ pub fn query_place(coordinator: Coordinator) query_module.Place {
         .planner = coordinator.planner_db,
         .session = coordinator.session_db,
         .caller = coordinator.caller,
+        .io = coordinator.io,
+        .root = coordinator.root,
+        .global_settings = coordinator.global_settings,
+        .tree = coordinator.tree,
     };
+}
+
+/// Shared peer read decision for `run_id` (a worker run or `net_<id>`).
+pub fn peer_run_access(
+    coordinator: Coordinator,
+    arena: Allocator,
+    run_id: []const u8,
+) query_module.PeerError!query_module.PeerAccess {
+    const place = coordinator.query_place();
+    const own = try query_module.tree_id(place, run_id);
+    return query_module.check_peer_read(place, arena, run_id, own);
+}
+
+/// Refuses a cross-session read of `run_id` (a worker run or `net_<id>`) when the target session
+/// is locked by `cross_read`. Returns null when the caller may read it.
+pub fn admit_peer_run(
+    coordinator: Coordinator,
+    arena: Allocator,
+    run_id: []const u8,
+) Allocator.Error!?Result {
+    const access = coordinator.peer_run_access(arena, run_id) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        error.Canceled => return .{ .text = "worker: Canceled", .failed = true },
+        else => |e| return .{
+            .text = try arena.print("worker failed: {t}", .{e}),
+            .failed = true,
+        },
+    };
+    if (access == .locked) return .{
+        .text = try arena.print(
+            "worker: {s} is locked by its {s} settings (cross_read); " ++
+                "another session cannot read it",
+            .{ run_id, access.locked.name() },
+        ),
+        .failed = true,
+    };
+    return null;
 }
 
 const Call = struct { sender: []const u8, text: []const u8, kind: db_module.MailKind };

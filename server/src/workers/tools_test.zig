@@ -2733,7 +2733,8 @@ test "workers tools: query projects typed fields and scopes related rows" {
         \\{"from":"messages","of":"yw_other"}
     );
     try testing.expectEqualStrings(
-        "query: of=yw_other is not of your session tree (your session and its runs)",
+        "query: of=yw_other is locked by its session settings (cross_read); " ++
+            "another session cannot read it",
         outside.text,
     );
     const grouped = try query(&rig,
@@ -2823,12 +2824,14 @@ test "workers tools: query on two session trees: neither caller reads the other 
         },
         .{
             .code = "query{from='messages', of='s_two'}",
-            .want = "query: of=s_two is not of your session tree",
+            .want = "query: of=s_two is locked by its session settings (cross_read); " ++
+                "another session cannot read it",
             .bad = true,
         },
         .{
             .code = "query{from='session_settings', of='yw_x'}",
-            .want = "query: of=yw_x is not of your session tree",
+            .want = "query: of=yw_x is locked by its session settings (cross_read); " ++
+                "another session cannot read it",
             .bad = true,
         },
         // plan_runs: a run of another session has no at.

@@ -12,6 +12,7 @@ pub const prerun = @import("prerun.zig");
 pub const section = @import("section.zig");
 pub const PolicyGate = @import("gate.zig");
 pub const approval = @import("approval.zig");
+pub const peer = @import("peer.zig");
 
 pub const Kind = action.Kind;
 pub const Action = action.Action;
@@ -38,5 +39,6 @@ test {
     _ = section;
     _ = PolicyGate;
     _ = approval;
+    _ = peer;
     _ = @import("policy_test.zig");
 }

@@ -5,6 +5,8 @@ const Result = @import("../codemode/catalog.zig").Result;
 const Caller = @import("tools.zig").Caller;
 const planner = @import("planner.zig");
 const quote_alloc = @import("link.zig").quote_alloc;
+const settings_layers = @import("../settings/layers.zig");
+const peer = @import("../policy/peer.zig");
 const SCHEDULER_ENDPOINT = @import("requests.zig").HOST;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -483,6 +485,13 @@ pub const Place = struct {
     planner: sqlite.Db,
     session: []const u8,
     caller: Caller,
+    io: ?std.Io = null,
+    /// Project root (where `.ymir/settings.json` lives); empty falls back to `caller.cwd`.
+    root: []const u8 = "",
+    /// Global settings file path; null: no global file is read.
+    global_settings: ?[]const u8 = null,
+    /// Trust state of the project working tree.
+    tree: settings_layers.Tree = .{ .trusted = null },
 };
 
 const ROWS_MAX = 200;
@@ -598,6 +607,8 @@ const Builder = struct {
     caller: Caller,
     step: i64 = 0,
     scope_text: []const u8 = "",
+    cross_read: bool = false,
+    cross_head: []const u8 = "",
 
     fn invalid(builder: *Builder, message: []const u8) BuildError {
         builder.problem = message;
@@ -1033,6 +1044,9 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
     var tail: Writer.Allocating = .init(arena);
     const condition_text = try scope(builder.from, "t", arena);
     try tail.writer.print(" WHERE {s}", .{condition_text orelse "1"});
+    if (builder.cross_read and (builder.from == .session_settings or builder.from == .settings)) {
+        try tail.writer.writeAll(" AND lower(t.\"key\") NOT IN ('env', 'secrets')");
+    }
     if (builder.scope_text.len == 0) builder.scope_text = if (condition_text == null)
         "project-wide"
     else
@@ -1045,7 +1059,7 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
     for (try sorted_keys(builder, where)) |name| {
         try condition(builder, &tail.writer, name, where.get(name).?);
     }
-    try defaults(builder, &tail.writer, where);
+    if (!builder.cross_read) try defaults(builder, &tail.writer, where);
     if (group.len != 0) {
         try tail.writer.writeAll(" GROUP BY ");
         for (group.names[0..group.len], 0..) |name, index| {
@@ -1147,16 +1161,58 @@ pub fn tree_root_sql(comptime database: []const u8) []const u8 {
         ".run WHERE id=?1),''),?1) END";
 }
 
-pub fn tree_id(place: Place, id: []const u8) sqlite.Error!bool {
-    if (std.mem.eql(u8, id, place.caller.session)) return true;
-    if (std.mem.eql(u8, id, place.caller.id)) return true;
+const NET_PREFIX = "net_";
+
+fn net_run_table_exists(project: sqlite.Db) sqlite.Error!bool {
+    var table = try project.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='net_run'",
+    );
+    defer table.finalize();
+    return table.step();
+}
+
+/// The owning actor id of a net run (`net_<id>`), or null when `net_run` has no such row.
+pub fn net_owner(
+    place: Place,
+    arena: Allocator,
+    address: []const u8,
+) (sqlite.Error || Allocator.Error)!?[]const u8 {
+    if (!std.mem.startsWith(u8, address, NET_PREFIX)) return null;
+    if (!try net_run_table_exists(place.project)) return null;
+    var statement = try place.project.prepare("SELECT owner FROM main.net_run WHERE id=?1 LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_text(1, address[NET_PREFIX.len..]);
+    if (!try statement.step()) return null;
+    return try arena.dupe(u8, statement.column_text(0));
+}
+
+fn tree_id_actor(place: Place, actor: []const u8) sqlite.Error!bool {
+    if (actor.len == 0) return false;
+    if (std.mem.eql(u8, actor, place.caller.session)) return true;
+    if (std.mem.eql(u8, actor, place.caller.id)) return true;
+    const bare = if (std.mem.startsWith(u8, actor, "sup:")) actor["sup:".len..] else actor;
+    if (bare.len != 0 and std.mem.eql(u8, bare, place.caller.session)) return true;
     var statement = try place.project.prepare("WITH root(id) AS (SELECT " ++
         (comptime tree_root_sql("main")) ++ ") SELECT 1 WHERE ?2 IN root OR " ++
         "EXISTS (SELECT 1 FROM main.run WHERE id=?2 AND supervisor IN root)");
     defer statement.finalize();
     try statement.bind_text(1, place.caller.id);
-    try statement.bind_text(2, id);
+    try statement.bind_text(2, bare);
     return statement.step();
+}
+
+pub fn tree_id(place: Place, id: []const u8) sqlite.Error!bool {
+    if (std.mem.startsWith(u8, id, NET_PREFIX)) {
+        if (!try net_run_table_exists(place.project)) return false;
+        var statement = try place.project.prepare(
+            "SELECT owner FROM main.net_run WHERE id=?1 LIMIT 1",
+        );
+        defer statement.finalize();
+        try statement.bind_text(1, id[NET_PREFIX.len..]);
+        if (!try statement.step()) return false;
+        return tree_id_actor(place, statement.column_text(0));
+    }
+    return tree_id_actor(place, id);
 }
 
 /// Project rows have a common supervisor. A worker's conversation grant follows parent
@@ -1210,6 +1266,119 @@ pub fn session_path(place: Place, arena: Allocator, id: []const u8) Allocator.Er
     return std.fs.path.join(arena, &.{ folder, kind, id, "session.db" });
 }
 
+/// Resolves a session or run id to its owning session id; empty when a run has no owner row.
+fn session_of_actor(place: Place, arena: Allocator, actor: []const u8) ReadError![]const u8 {
+    const bare = if (std.mem.startsWith(u8, actor, "sup:")) actor["sup:".len..] else actor;
+    if (std.mem.startsWith(u8, bare, "s_")) return arena.dupe(u8, bare);
+    var statement = try place.project.prepare(
+        "SELECT supervisor FROM main.run WHERE id=?1 LIMIT 1",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, bare);
+    if (!try statement.step()) return "";
+    const raw = statement.column_text(0);
+    if (raw.len == 0) return "";
+    const trimmed = if (std.mem.startsWith(u8, raw, "sup:")) raw["sup:".len..] else raw;
+    return arena.dupe(u8, trimmed);
+}
+
+pub fn session_of_id(place: Place, arena: Allocator, id: []const u8) ReadError![]const u8 {
+    if (std.mem.startsWith(u8, id, NET_PREFIX)) {
+        const owner = (try net_owner(place, arena, id)) orelse return "";
+        return session_of_actor(place, arena, owner);
+    }
+    return session_of_actor(place, arena, id);
+}
+
+/// The project root of `place`: explicit `root`, or derived from `<root>/.ymir/local/project.db`,
+/// else `caller.cwd`.
+pub fn peer_root(place: Place) []const u8 {
+    if (place.root.len != 0) return place.root;
+    const project_file = place.project.filename();
+    if (std.fs.path.dirname(project_file)) |local_dir| {
+        if (std.ascii.eqlIgnoreCase(std.fs.path.basename(local_dir), "local")) {
+            if (std.fs.path.dirname(local_dir)) |ymir_dir| {
+                if (std.ascii.eqlIgnoreCase(std.fs.path.basename(ymir_dir), ".ymir")) {
+                    if (std.fs.path.dirname(ymir_dir)) |root| {
+                        if (root.len != 0) return root;
+                    }
+                }
+            }
+        }
+    }
+    return place.caller.cwd;
+}
+
+pub const PeerAccess = union(enum) {
+    own,
+    cross: struct { session: []const u8, root: []const u8 },
+    locked: peer.LockedBy,
+};
+
+pub const PeerError = ReadError || std.Io.Cancelable;
+
+/// Shared read admission for another session or run id. Calls `policy/peer.peer_access`.
+pub fn check_peer_read(
+    place: Place,
+    arena: Allocator,
+    target_id: []const u8,
+    own_tree: bool,
+) PeerError!PeerAccess {
+    if (own_tree) return .own;
+    const io = place.io orelse return .{ .locked = .session };
+    const root = peer_root(place);
+    const local = std.fs.path.dirname(place.project.filename()) orelse "";
+    const target_session = try session_of_id(place, arena, target_id);
+    if (target_session.len == 0) {
+        // Owning session is unknown: check project/global locks, then fail closed.
+        const project_decision = try peer.peer_access(
+            io,
+            arena,
+            .{
+                .id = place.caller.id,
+                .session = place.caller.session,
+                .root = root,
+                .same_tree = false,
+            },
+            .{
+                .root = root,
+                .session = "",
+                .local = local,
+                .global = place.global_settings,
+                .tree = place.tree,
+            },
+            .read,
+        );
+        return switch (project_decision) {
+            .locked => |layer| .{ .locked = layer },
+            .allow, .ask => .{ .locked = .session },
+        };
+    }
+    const decision = try peer.peer_access(
+        io,
+        arena,
+        .{
+            .id = place.caller.id,
+            .session = place.caller.session,
+            .root = root,
+            .same_tree = false,
+        },
+        .{
+            .root = root,
+            .session = target_session,
+            .local = local,
+            .global = place.global_settings,
+            .tree = place.tree,
+        },
+        .read,
+    );
+    return switch (decision) {
+        .allow => .{ .cross = .{ .session = target_session, .root = root } },
+        .locked => |layer| .{ .locked = layer },
+        .ask => .{ .locked = .session },
+    };
+}
+
 fn read(place: Place, builder: *Builder, args: Args, sql: []const u8, limit: u32) ReadError!Result {
     const arena = builder.arena;
     const path = try arena.dupeSentinel(u8, place.project.filename(), 0);
@@ -1224,7 +1393,7 @@ fn read(place: Place, builder: *Builder, args: Args, sql: []const u8, limit: u32
         try attach(db, "ATTACH DATABASE ? AS conversation", session);
         if (id.len != 0) {
             try db.exec("BEGIN");
-            if (!try session_owner(db, "conversation", id)) return conversation_refusal(arena, id);
+            if (!try session_owner(db, "conversation", id)) return owner_refusal(arena, id);
         }
     }
     var statement = db.prepare(sql) catch |err| {
@@ -1281,22 +1450,44 @@ fn read(place: Place, builder: *Builder, args: Args, sql: []const u8, limit: u32
     };
     defer statement.finalize();
     try bind(statement, builder.args.items);
-    return render_rows(arena, statement, limit, builder.scope_text, builder.from);
+    return render_rows(
+        arena,
+        statement,
+        limit,
+        builder.scope_text,
+        builder.cross_head,
+        builder.from,
+    );
 }
 
 fn read_sql(db: sqlite.Db, builder: *Builder, sql: []const u8, limit: u32) ReadError!Result {
     var statement = try db.prepare(sql);
     defer statement.finalize();
     try bind(statement, builder.args.items);
-    return render_rows(builder.arena, statement, limit, builder.scope_text, builder.from);
+    return render_rows(
+        builder.arena,
+        statement,
+        limit,
+        builder.scope_text,
+        builder.cross_head,
+        builder.from,
+    );
 }
 
 pub const NO_SESSION = "db: this agent keeps no session.db (a jsonl session); " ++
     "give a session or run id, or a path";
 
-fn conversation_refusal(arena: Allocator, id: []const u8) Allocator.Error!Result {
+fn locked_refusal(arena: Allocator, id: []const u8, layer: peer.LockedBy) Allocator.Error!Result {
     return .{ .failed = true, .text = try arena.print(
-        "query: of={s} is not of your session tree (your session and its runs)",
+        "query: of={s} is locked by its {s} settings (cross_read); " ++
+            "another session cannot read it",
+        .{ id, layer.name() },
+    ) };
+}
+
+fn owner_refusal(arena: Allocator, id: []const u8) Allocator.Error!Result {
+    return .{ .failed = true, .text = try arena.print(
+        "query: of={s} is not a readable session database",
         .{id},
     ) };
 }
@@ -1326,24 +1517,52 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
         .text = "query: limit is an integer from 1 to 200",
     };
     const limit: u32 = @intCast(cap.integer);
+    var target_place = place;
     if (args.of) |value| {
-        if (entities.get(from).database != .session) return .{
-            .failed = true,
-            .text = try arena.print(
-                "query: of is for messages and session_settings; {t} is in the {t} database",
-                .{ from, entities.get(from).database },
-            ),
-        };
         if (value != .string or !valid_id(value.string)) return .{
             .failed = true,
             .text = "query: of is a session or run id (s_... or yw_...)",
         };
-        const allowed = conversation_id(place, value.string) catch |err|
-            return read_failure(arena, err);
-        if (!allowed) return conversation_refusal(arena, value.string);
-        builder.scope_text = try arena.print("session {s} (of your tree)", .{value.string});
+        const is_session = entities.get(from).database == .session;
+        const own = (if (is_session)
+            conversation_id(place, value.string)
+        else
+            tree_id(place, value.string)) catch |err| return read_failure(arena, err);
+        const access = check_peer_read(place, arena, value.string, own) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+            error.Canceled => return .{ .failed = true, .text = "query failed: Canceled" },
+            else => |e| return read_failure(arena, e),
+        };
+        switch (access) {
+            .own => {
+                if (is_session) {
+                    builder.scope_text = try arena.print(
+                        "session {s} (of your tree)",
+                        .{value.string},
+                    );
+                }
+            },
+            .locked => |layer| return locked_refusal(arena, value.string, layer),
+            .cross => |info| {
+                builder.cross_read = true;
+                builder.cross_head = try peer.data_head(arena, info.session, info.root);
+                builder.scope_text = try arena.print(
+                    "session {s}'s tree (another session, read-only)",
+                    .{info.session},
+                );
+                target_place.caller = .{
+                    .id = try arena.print("sup:{s}", .{info.session}),
+                    .session = info.session,
+                    .cwd = place.caller.cwd,
+                    .role = .main,
+                };
+                builder.caller = target_place.caller;
+            },
+        }
     } else if (entities.get(from).database == .session) builder.scope_text = "your session";
-    caller_step(place, &builder) catch |err| return read_failure(arena, err);
+    if (!builder.cross_read) {
+        caller_step(target_place, &builder) catch |err| return read_failure(arena, err);
+    }
     const sql = build(&builder, args, limit) catch |err| switch (err) {
         error.InvalidQuery => return .{ .failed = true, .text = builder.problem },
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
@@ -1438,7 +1657,17 @@ pub fn render(
     limit: u32,
     scope_text: []const u8,
 ) ReadError!Result {
-    return render_rows(arena, statement, limit, scope_text, null);
+    return render_rows(arena, statement, limit, scope_text, "", null);
+}
+
+pub fn render_with_head(
+    arena: Allocator,
+    statement: sqlite.Statement,
+    limit: u32,
+    scope_text: []const u8,
+    cross_head: []const u8,
+) ReadError!Result {
+    return render_rows(arena, statement, limit, scope_text, cross_head, null);
 }
 
 fn render_rows(
@@ -1446,6 +1675,7 @@ fn render_rows(
     statement: sqlite.Statement,
     limit: u32,
     scope_text: []const u8,
+    cross_head: []const u8,
     source: ?From,
 ) ReadError!Result {
     const columns = statement.column_count();
@@ -1454,6 +1684,7 @@ fn render_rows(
     var text: Writer.Allocating = .init(arena);
     var rows: Writer.Allocating = .init(arena);
     var ops_column: ?usize = null;
+    if (cross_head.len != 0) try text.writer.print("{s}\n", .{cross_head});
     if (scope_text.len != 0) try text.writer.print("scope: {s}\n", .{scope_text});
     for (0..columns) |index| {
         if (index != 0) try text.writer.writeByte('\t');
@@ -1976,8 +2207,6 @@ const BAD = [_][2][]const u8{
     .{ "{\"from\":\"runs\",\"limit\":0}", "query: limit is an integer from 1 to 200" },
     .{ "{\"from\":\"runs\",\"limit\":201}", "query: limit is an integer from 1 to 200" },
     .{ "{\"from\":\"runs\",\"limit\":\"5\"}", "query: limit is an integer from 1 to 200" },
-    .{ "{\"from\":\"runs\",\"of\":\"s_one\"}", "query: of is for messages and " ++
-        "session_settings; runs is in the project database" },
     .{ "{\"from\":\"messages\",\"of\":\"../x\"}", "query: of is a session or run id" },
 };
 
