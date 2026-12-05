@@ -1,19 +1,22 @@
 # real --text PONG
 # The host has no session until the first send. Save the launch choices to the project.
 size 1400 900
-wait "Send a prompt to start"
+wait "=Start chat"
 expect "Auto · sandbox ▾"
 expect "Select model ▾"
 expect-not "Open a main session to change its settings"
 key cmd+,
 wait "Search settings"
+expect "Open a main session to change its settings"
+click "=Appearance"
+wait "=Display"
 expect-not "Open a main session to change its settings"
 key escape
 click "Auto · sandbox ▾"
 wait "=Ask"
 click "=Ask"
 wait "Ask · sandbox ▾"
-expect "Send a prompt to start"
+expect "=Start chat"
 click "Select model ▾"
 wait "=m"
 type "fake m"
@@ -24,7 +27,9 @@ wait "=adaptive"
 click "=adaptive"
 wait "m · adaptive · Project ▾"
 key escape
-expect "Send a prompt to start"
+expect "=Start chat"
+click "=Start chat"
+wait "Send a prompt to start"
 type "First prompt with project settings"
 key enter
 wait "=PONG" 20000

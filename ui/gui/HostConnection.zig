@@ -9,7 +9,11 @@ const wire = ymir_client.wire;
 const Client = ymir_client.Client;
 const App = ymir_app.App;
 const link = ymir_app.link;
-const Startup = @import("startup.zig").Session;
+const startup_file = @import("startup.zig");
+const Startup = startup_file.Session;
+comptime {
+    if (@import("builtin").is_test) _ = startup_file;
+}
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
