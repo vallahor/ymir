@@ -2297,14 +2297,26 @@ pub const VcsDiffParams = struct {
     worker: ?[]const u8 = null,
 };
 
+pub const VcsDiffOmitted = struct {
+    path: []const u8,
+    old_path: ?[]const u8 = null,
+    added: i64 = 0,
+    removed: i64 = 0,
+    binary: bool = false,
+    is_test: bool = false,
+    pub const omit_empty = .{ "added", "removed", "binary", "is_test" };
+};
+
 pub const VcsDiffResult = struct {
     diff: []const u8,
     files: []const VcsDiffFile = &.{},
+    omitted: []const VcsDiffOmitted = &.{},
+    truncated: bool = false,
     worktree: ?[]const u8 = null,
     base: ?[]const u8 = null,
     shared: bool = false,
     removed: bool = false,
-    pub const omit_empty = .{ "files", "shared", "removed" };
+    pub const omit_empty = .{ "files", "omitted", "truncated", "shared", "removed" };
 };
 
 pub const XSessionTrashParams = struct {

@@ -3127,10 +3127,50 @@
       "required": ["session"],
       "type": "object"
     },
+    "Vcs_Diff_Omitted": {
+      "properties": {
+        "added": {
+          "type": "integer"
+        },
+        "binary": {
+          "type": "boolean"
+        },
+        "is_test": {
+          "type": "boolean"
+        },
+        "old_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "removed": {
+          "type": "integer"
+        }
+      },
+      "required": ["path"],
+      "type": "object"
+    },
     "Vcs_Diff_Result": {
       "properties": {
         "diff": {
           "type": "string"
+        },
+        "omitted": {
+          "items": {
+            "$ref": "#/$defs/Vcs_Diff_Omitted"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "type": "boolean"
         }
       },
       "required": ["diff"],

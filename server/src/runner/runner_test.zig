@@ -10089,6 +10089,117 @@ test "runner: vcs/diff lists untracked files as added; binary, big and linked on
     try testing.expect(std.mem.find(u8, result.diff, "hidden") == null);
 }
 
+test "runner: vcs/diff past cap keeps fitting patches and lists omitted files with counts" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const run_git = struct {
+        fn call(a: std.mem.Allocator, dir: []const u8, argv: []const []const u8) !void {
+            var full: std.ArrayList([]const u8) = .empty;
+            try full.appendSlice(a, &.{ "git", "-C", dir });
+            try full.appendSlice(a, argv);
+            const r = try std.process.run(a, testing.io, .{ .argv = full.items });
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+        }
+    }.call;
+    const dir = fixture.tmp.dir;
+    try run_git(arena, fixture.root, &.{ "init", "-q", "-b", "main" });
+    try run_git(arena, fixture.root, &.{ "config", "user.email", "t@example.com" });
+    try run_git(arena, fixture.root, &.{ "config", "user.name", "Test" });
+    try dir.writeFile(testing.io, .{ .sub_path = "a_small.txt", .data = "old1\nkeep\n" });
+    try dir.writeFile(testing.io, .{ .sub_path = "b_big.txt", .data = "" });
+    try dir.writeFile(testing.io, .{ .sub_path = "c_after.txt", .data = "r1\nr2\nkeep\n" });
+    try dir.writeFile(testing.io, .{ .sub_path = "d_bin.dat", .data = "\x00\x01\x02" });
+    try dir.writeFile(testing.io, .{ .sub_path = "e_test.zig", .data = "const a = 1;\n" });
+    try run_git(arena, fixture.root, &.{ "add", "-A" });
+    try run_git(arena, fixture.root, &.{ "commit", "-q", "-m", "init" });
+
+    // Modify a_small.txt (+2 -1) so it fits inside the 512 KiB output cap.
+    try dir.writeFile(testing.io, .{ .sub_path = "a_small.txt", .data = "new1\nnew2\nkeep\n" });
+    // Generate > 600 KiB tracked diff in b_big.txt (10000 lines * 64 bytes = 640 KiB).
+    var big: std.ArrayList(u8) = .empty;
+    try big.ensureTotalCapacity(arena, 10000 * 64);
+    const pad: [51]u8 = @splat('x');
+    for (0..10000) |i| {
+        try big.print(arena, "line_{d:0>6}_{s}\n", .{ i, pad });
+    }
+    try dir.writeFile(testing.io, .{ .sub_path = "b_big.txt", .data = big.items });
+    // Modify files sorted after b_big.txt: text (+3 -2), binary, and test (+1 -0).
+    try dir.writeFile(testing.io, .{ .sub_path = "c_after.txt", .data = "n1\nn2\nn3\nkeep\n" });
+    try dir.writeFile(testing.io, .{ .sub_path = "d_bin.dat", .data = "\x00\x01\x03\x04" });
+    try dir.writeFile(testing.io, .{
+        .sub_path = "e_test.zig",
+        .data = "const a = 1;\nconst b = 2;\n",
+    });
+
+    var runner = try Runner.open(
+        testing.allocator,
+        testing.io,
+        &fixture.out.writer,
+        fixture.options(fixture.root, null),
+    );
+    defer runner.close();
+    const Reply = struct { result: protocol.VcsDiffResult };
+    const raw = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"vcs/diff\"," ++
+            "\"params\":{\"session\":\"s_1\",\"against\":\"HEAD\"}}",
+    );
+    defer testing.allocator.free(raw);
+    const result = (try codec.decode(Reply, arena, raw, null)).result;
+    try testing.expect(result.truncated);
+    try testing.expect(result.diff.len <= 512 * 1024);
+    try testing.expectEqual(@as(usize, 1), result.files.len);
+    try testing.expectEqualStrings("a_small.txt", result.files[0].path);
+    try testing.expectEqual(@as(i64, 2), result.files[0].added);
+    try testing.expectEqual(@as(i64, 1), result.files[0].deleted);
+    try testing.expect(std.mem.find(u8, result.diff, "+new1\n+new2\n") != null);
+    try testing.expect(std.mem.find(u8, result.diff, "b_big.txt") == null);
+
+    try testing.expectEqual(@as(usize, 4), result.omitted.len);
+    try testing.expectEqualStrings("b_big.txt", result.omitted[0].path);
+    try testing.expectEqual(@as(i64, 10000), result.omitted[0].added);
+    try testing.expectEqual(@as(i64, 0), result.omitted[0].removed);
+    try testing.expect(!result.omitted[0].binary);
+    try testing.expect(!result.omitted[0].is_test);
+
+    try testing.expectEqualStrings("c_after.txt", result.omitted[1].path);
+    try testing.expectEqual(@as(i64, 3), result.omitted[1].added);
+    try testing.expectEqual(@as(i64, 2), result.omitted[1].removed);
+    try testing.expect(!result.omitted[1].binary);
+
+    try testing.expectEqualStrings("d_bin.dat", result.omitted[2].path);
+    try testing.expectEqual(@as(i64, 0), result.omitted[2].added);
+    try testing.expectEqual(@as(i64, 0), result.omitted[2].removed);
+    try testing.expect(result.omitted[2].binary);
+
+    try testing.expectEqualStrings("e_test.zig", result.omitted[3].path);
+    try testing.expectEqual(@as(i64, 1), result.omitted[3].added);
+    try testing.expectEqual(@as(i64, 0), result.omitted[3].removed);
+    try testing.expect(!result.omitted[3].binary);
+    try testing.expect(result.omitted[3].is_test);
+
+    // Edge case: when the very first file exceeds the cap, diff is empty and every file is omitted.
+    try dir.writeFile(testing.io, .{ .sub_path = "a_small.txt", .data = "old1\nkeep\n" });
+    const raw_first = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"vcs/diff\"," ++
+            "\"params\":{\"session\":\"s_1\",\"against\":\"HEAD\"}}",
+    );
+    defer testing.allocator.free(raw_first);
+    const first_over = (try codec.decode(Reply, arena, raw_first, null)).result;
+    try testing.expect(first_over.truncated);
+    try testing.expectEqual(@as(usize, 0), first_over.diff.len);
+    try testing.expectEqual(@as(usize, 0), first_over.files.len);
+    try testing.expectEqual(@as(usize, 4), first_over.omitted.len);
+    try testing.expectEqualStrings("b_big.txt", first_over.omitted[0].path);
+    try testing.expectEqual(@as(i64, 10000), first_over.omitted[0].added);
+}
+
 // no reference test: git grep -n 'session/items' a0301b53d -- src (the reference does not serve it)
 test "runner: session/items serves the page before a cursor and refuses a bad limit or cursor" {
     const fixture = try Fixture.init();

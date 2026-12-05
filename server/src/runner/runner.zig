@@ -6352,6 +6352,12 @@ pub fn grammar_poll(runner: *Runner) !void {
 
 /// The leading `git` arguments of `vcs_diff` that make a read-only Git call safe before trust.
 const GIT_SAFE_ARGS = 15;
+/// Output byte cap for `vcs/diff` patches. `server/src/wire/frame.zig:12` fixes
+/// `MESSAGE_BYTES_MAX = 4 * 1024 * 1024`: at worst-case 6-byte JSON escapes, 512 KiB
+/// expands to 3 MiB, leaving 1 MiB for file metadata, omitted rows, spans and framing.
+const DIFF_BYTES_MAX: usize = 512 * 1024;
+const DIFF_TIMEOUT_MS: u32 = 2000;
+const DIFF_OMITTED_MAX: usize = 1024;
 
 fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     const params = try runner.params_of(protocol.VcsDiffParams, arena, message) orelse return;
@@ -6458,16 +6464,13 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
     var list_memory: std.heap.ArenaAllocator = .init(runner.gpa);
     defer list_memory.deinit();
     var listing = runner.io.async(run_diff_git, .{ list_memory.allocator(), runner.io, &ls_args });
-    const tracked = run_diff_git(arena, runner.io, args[0..len]);
+    const tracked = run_diff_patch(arena, runner.io, args[0..len], DIFF_BYTES_MAX);
     const use_list = if (tracked) |patch| patch.term.success() else |_| false;
     const list_result = if (use_list) listing.await(runner.io) else listing.cancel(runner.io);
     const out = tracked catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return runner.reply_kind(
-            message.id,
-            .internal,
-            "Git diff failed, timed out, or exceeded its output limit.",
-        ),
+        error.Timeout => return runner.reply_kind(message.id, .internal, "Git diff timed out."),
+        else => return runner.reply_kind(message.id, .internal, "Git diff failed."),
     };
     if (!out.term.success()) {
         // Plain projects have no Git source. Keep a bad ref in a repository an error.
@@ -6482,24 +6485,78 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
             "The working tree or comparison revision is unavailable.",
         );
     }
-    // Untracked files are no part of the tracked diff: add them as new files after it.
     var text: std.ArrayList(u8) = .fromOwnedSlice(out.stdout);
+    var untracked_omitted: std.ArrayList(protocol.VcsDiffOmitted) = .empty;
+    var truncated = out.truncated;
+    // Untracked files are no part of the tracked diff: add them as new files after it.
     const listed = list_result catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // The tracked diff stands alone when the list fails.
         else => null,
     };
-    if (listed) |names| if (names.term.success()) try untracked.append_patches(
-        runner.io,
-        arena,
-        target_dir,
-        names.stdout,
-        &text,
-        512 * 1024,
-    );
+    if (listed) |names| if (names.term.success()) {
+        if (try untracked.append_patches(
+            runner.io,
+            arena,
+            target_dir,
+            names.stdout,
+            &text,
+            DIFF_BYTES_MAX,
+            &untracked_omitted,
+            DIFF_OMITTED_MAX,
+        )) truncated = true;
+    };
     const diff_text = try display_patch(arena, text.items);
     // Count the original hunks, even for files whose content cannot go on the wire.
     const parsed_files = try diff_meta.parse_diff_files(arena, text.items);
+    var omitted: std.ArrayList(protocol.VcsDiffOmitted) = .empty;
+    if (out.truncated) {
+        var numstat_args: [GIT_SAFE_ARGS + 9][]const u8 = undefined;
+        @memcpy(numstat_args[0..GIT_SAFE_ARGS], fixed[0..GIT_SAFE_ARGS]);
+        numstat_args[GIT_SAFE_ARGS..][0..6].* = .{
+            if (against == null) "diff-files" else "diff-index",
+            "--numstat",
+            "-z",
+            "--relative",
+            "-M",
+            "--ignore-submodules=all",
+        };
+        var numstat_len: usize = GIT_SAFE_ARGS + 6;
+        if (against) |base| {
+            numstat_args[numstat_len] = base;
+            numstat_len += 1;
+        }
+        numstat_args[numstat_len..][0..2].* = .{ "--", params.path orelse "." };
+        numstat_len += 2;
+        const numstat = run_diff_bounded(
+            arena,
+            runner.io,
+            numstat_args[0..numstat_len],
+            DIFF_BYTES_MAX,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Timeout => return runner.reply_kind(
+                message.id,
+                .internal,
+                "Git diff timed out.",
+            ),
+            else => return runner.reply_kind(message.id, .internal, "Git diff failed."),
+        };
+        if (!numstat.term.success()) {
+            return runner.reply_kind(message.id, .internal, "Git diff failed.");
+        }
+        try diff_meta.parse_numstat_z(
+            arena,
+            numstat.stdout,
+            parsed_files,
+            &omitted,
+            DIFF_OMITTED_MAX,
+        );
+    }
+    for (untracked_omitted.items) |entry| {
+        if (omitted.items.len >= DIFF_OMITTED_MAX) break;
+        try omitted.append(arena, entry);
+    }
     const diff_files = if (runner.highlighter) |highlighter|
         try highlight.attach_diff_highlights(highlighter, arena, diff_text, parsed_files)
     else
@@ -6507,6 +6564,8 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
     try runner.reply(message.id, protocol.VcsDiffResult{
         .diff = diff_text,
         .files = diff_files,
+        .omitted = omitted.items,
+        .truncated = truncated,
         .worktree = worktree_out,
         .base = base_out,
         .shared = shared,
@@ -6558,22 +6617,108 @@ fn display_patch(arena: std.mem.Allocator, patch: []u8) std.mem.Allocator.Error!
     return display.items;
 }
 
+const DiffRunResult = struct {
+    term: std.process.Child.Term,
+    stdout: []u8,
+    truncated: bool,
+};
+
 fn run_diff_git(
     arena: std.mem.Allocator,
     io: std.Io,
     argv: []const []const u8,
 ) std.process.RunError!std.process.RunResult {
     const timeout: std.Io.Timeout = .{ .duration = .{
-        .raw = .fromMilliseconds(2000),
+        .raw = .fromMilliseconds(DIFF_TIMEOUT_MS),
         .clock = .awake,
     } };
     return std.process.run(arena, io, .{
         .argv = argv,
-        // Leave room for the JSON envelope even if each byte needs a six-byte escape.
-        .stdout_limit = .limited(512 * 1024),
+        .stdout_limit = .limited(DIFF_BYTES_MAX),
         .stderr_limit = .limited(4096),
         .timeout = timeout.toDeadline(io),
     });
+}
+
+/// Runs a read-only Git command, reading stdout up to `bytes_max`. Past the cap, stops Git
+/// and returns the bounded prefix with `truncated = true`.
+fn run_diff_bounded(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    argv: []const []const u8,
+    bytes_max: usize,
+) std.process.RunError!DiffRunResult {
+    const timeout: std.Io.Timeout = .{ .duration = .{
+        .raw = .fromMilliseconds(DIFF_TIMEOUT_MS),
+        .clock = .awake,
+    } };
+    const deadline = timeout.toDeadline(io);
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer child.kill(io);
+
+    var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var multi_reader: std.Io.File.MultiReader = undefined;
+    multi_reader.init(arena, io, multi_reader_buffer.toStreams(), &.{
+        child.stdout.?,
+        child.stderr.?,
+    });
+    defer multi_reader.deinit();
+
+    const stdout_reader = multi_reader.reader(0);
+    const stderr_reader = multi_reader.reader(1);
+
+    var truncated = false;
+    while (multi_reader.fill(64, deadline)) |_| {
+        if (stdout_reader.buffered().len > bytes_max) {
+            truncated = true;
+            break;
+        }
+        if (stderr_reader.buffered().len > 4096) return error.StreamTooLong;
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        else => |e| return e,
+    }
+
+    if (truncated) {
+        const kept = try arena.dupe(u8, stdout_reader.buffered()[0..bytes_max]);
+        return .{
+            .term = .{ .exited = 0 },
+            .stdout = kept,
+            .truncated = true,
+        };
+    }
+    try multi_reader.checkAnyError();
+    const term = try child.wait(io);
+    return .{
+        .term = term,
+        .stdout = try multi_reader.toOwnedSlice(0),
+        .truncated = false,
+    };
+}
+
+/// Runs a unified-diff Git command and keeps only complete whole-file sections inside `bytes_max`.
+fn run_diff_patch(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    argv: []const []const u8,
+    bytes_max: usize,
+) std.process.RunError!DiffRunResult {
+    var result = try run_diff_bounded(arena, io, argv, bytes_max);
+    if (result.truncated) {
+        result.stdout = result.stdout[0..trim_whole_files(result.stdout).len];
+    }
+    return result;
+}
+
+/// Drops the trailing incomplete file section from a truncated unified patch.
+fn trim_whole_files(patch: []const u8) []const u8 {
+    const at = std.mem.findLast(u8, patch, "\ndiff --git ") orelse return patch[0..0];
+    return patch[0 .. at + 1];
 }
 
 // A rendezvous at the process boundary detects serial Git reads without a speed threshold.
@@ -6653,6 +6798,64 @@ test "runner: vcs/diff overlaps Git reads and preserves patch and spans" {
     ++
         \\"spans":[[89,5,1],[97,1,18],[99,1,10]]}]}}
     ++ "\n", out.written());
+}
+
+test "runner: vcs/diff timeout names the time limit" {
+    // skip: requires POSIX sleep binary.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const SlowGit = struct {
+        fn spawn(
+            userdata: ?*anyopaque,
+            opts: std.process.SpawnOptions,
+        ) std.process.SpawnError!std.process.Child {
+            if (opts.argv.len > GIT_SAFE_ARGS and
+                std.mem.eql(u8, opts.argv[GIT_SAFE_ARGS], "diff-files"))
+            {
+                var slow = opts;
+                slow.argv = &.{ "sleep", "5" };
+                return t.io.vtable.processSpawn(userdata, slow);
+            }
+            return t.io.vtable.processSpawn(userdata, opts);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const init = try std.process.run(t.allocator, t.io, .{
+        .argv = &.{ "git", "-C", root, "init", "-q" },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } },
+    });
+    defer t.allocator.free(init.stdout);
+    defer t.allocator.free(init.stderr);
+    try t.expect(init.term.success());
+
+    var fake: agent_module.FakeAgent = .init(t.allocator);
+    defer fake.deinit();
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var out: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var runner = try Runner.open(t.allocator, t.io, &out.writer, .{
+        .root = root,
+        .launch_folder = root,
+        .session = "s_1",
+        .agent = fake.agent(),
+        .clock = clock.clock(),
+        .settings_files = .{},
+    });
+    defer runner.close();
+    out.clearRetainingCapacity();
+    var threaded: std.Io.Threaded = .init(t.allocator, .{ .async_limit = .limited(1) });
+    defer threaded.deinit();
+    var vtable = threaded.io().vtable.*;
+    vtable.processSpawn = SlowGit.spawn;
+    runner.io = .{ .userdata = threaded.io().userdata, .vtable = &vtable };
+    defer runner.io = t.io;
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"vcs/diff\"," ++
+        "\"params\":{\"session\":\"s_1\"}}");
+    try t.expect(std.mem.find(u8, out.written(), "\"Git diff timed out.\"") != null);
+    try t.expect(std.mem.find(u8, out.written(), "output limit") == null);
 }
 
 const WorkerWorktree = struct {

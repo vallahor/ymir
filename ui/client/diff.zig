@@ -19,6 +19,10 @@ pub const FileInput = struct {
     spans: []const timeline.CodeSpan = &.{},
     /// Independent recorded patches. Git inputs use `patch` and `spans` instead.
     parts: []const Patch = &.{},
+    /// Patch was omitted because the diff exceeded the output limit.
+    omitted: bool = false,
+    /// Omitted file is binary.
+    binary: bool = false,
 };
 
 pub const DiffFiles = struct {
@@ -167,10 +171,13 @@ pub fn files_from_result(
 ) Error!DiffFiles {
     const parsed_all = try files(arena, result.diff, limit);
     const parsed = parsed_all.files;
-    if (result.files.len == 0) return parsed_all;
+    if (result.files.len == 0 and result.omitted.len == 0) {
+        return .{ .files = parsed, .truncated = parsed_all.truncated or result.truncated };
+    }
     var out: std.ArrayList(FileInput) = .empty;
-    try out.ensureTotalCapacity(arena, @min(@max(parsed.len, result.files.len), limit));
-    var truncated = parsed_all.truncated;
+    const needed = @max(parsed.len, result.files.len) + result.omitted.len;
+    try out.ensureTotalCapacity(arena, @min(needed, limit));
+    var truncated = parsed_all.truncated or result.truncated;
     for (result.files) |meta| {
         if (out.items.len >= limit) {
             truncated = true;
@@ -207,6 +214,30 @@ pub fn files_from_result(
             }
         }
         if (!seen) out.appendAssumeCapacity(item);
+    }
+    for (result.omitted) |item| {
+        var seen = false;
+        for (out.items) |existing| {
+            if (std.mem.eql(u8, existing.path, item.path)) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) continue;
+        if (out.items.len >= limit) {
+            truncated = true;
+            break;
+        }
+        out.appendAssumeCapacity(.{
+            .path = item.path,
+            .old_path = item.old_path orelse "",
+            .status = if (item.old_path != null) .renamed else .modified,
+            .is_test = item.is_test,
+            .add = if (item.added > 0) @intCast(@min(item.added, std.math.maxInt(u32))) else 0,
+            .del = if (item.removed > 0) @intCast(@min(item.removed, std.math.maxInt(u32))) else 0,
+            .omitted = true,
+            .binary = item.binary,
+        });
     }
     return .{ .files = out.items, .truncated = truncated };
 }

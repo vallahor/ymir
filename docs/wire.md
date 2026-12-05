@@ -190,7 +190,7 @@ later `initialize` replies.
 | `fs/read` | view | runner | `session`, `path`, `worker?`, `range?`, `line_range?` | `{text or base64, size, first_line?, last_line?, total_lines?, truncated?, spans?}` |
 | `fs/write` | drive | unsupported | `session`, `path`, `base64` | `{}` |
 | `vcs/status` | view | unsupported | `session` | `{kind, branch, changes}` |
-| `vcs/diff` | view | runner | `session`, `path?`, `against?`, `worker?` | `{diff, files?, worktree?, base?, shared?, removed?}` |
+| `vcs/diff` | view | runner | `session`, `path?`, `against?`, `worker?` | `{diff, files?, omitted?, truncated?, worktree?, base?, shared?, removed?}` |
 | `x-ymir/session/trash` | admin | host | `session`, `project` or `root`, `force` | `{trashed, trash_path, ended, held, held_outside, lock}` |
 | `x-ymir/session/untrash` | admin | host | `session`, `project` or `root` | `{restored}` |
 | `x-ymir/sessions/open` | drive | host | `op` (`get` or `set`), `sessions` | `{sessions}` |
@@ -206,17 +206,22 @@ later `initialize` replies.
 | `x-ymir/continue_at` | drive | unsupported | `session`, `value` | `{value}` |
 | `x-ymir/usage` | view | unsupported | `session`, `value` | `{value}` |
 
-`vcs/diff` reads tracked Git changes in the session's working folder, or in a worker's
-worktree when `worker` names a worker run id (the reply adds `worktree`, `base`, `shared`
-when the worker shares the main folder, and `removed` when its worktree is gone). Omit
-`path` for all files, or name a literal relative path. Omit `against` to compare with the
-index (or with the worker's `base` when `worker` is set); pass `HEAD`, a commit ID or a ref
-name to compare with that revision. Untracked files and submodule contents are not included.
-The reply contains one UTF-8 unified patch (`diff`, empty for no changes) and `files`, each
-with `path`, optional `old_path`, `status` (`added`, `modified`, `deleted`, `renamed`),
-`is_test`, `added` and `deleted`. The runner refuses untrusted trees, non-UTF-8 patches and
-output over 512 KiB. Recorded tool edits retain their event patches and `x-ymir/highlight`
-spans independently of this request.
+`vcs/diff` reads Git changes in the session's working folder, or in a worker's worktree
+when `worker` names a worker run id (the reply adds `worktree`, `base`, `shared` when the
+worker shares the main folder, and `removed` when its worktree is gone). Omit `path` for all
+files, or name a literal relative path. Omit `against` to compare with the index (or with
+the worker's `base` when `worker` is set); pass `HEAD`, a commit ID or a ref name to compare
+with that revision. Submodule contents are not included; readable untracked text files up to
+256 KiB are appended as added patches. The reply contains one UTF-8 unified patch (`diff`,
+empty for no changes) and `files`, each with `path`, optional `old_path`, `status` (`added`,
+`modified`, `deleted`, `renamed`), `is_test`, `added` and `deleted`. The patch output cap is
+512 KiB (so worst-case 6-byte JSON escapes fit inside the 4 MiB wire frame limit). When a
+diff exceeds 512 KiB, the reply keeps the complete whole-file patches that fit, sets
+`truncated: true`, and lists the left-out files in `omitted` (`path`, optional `old_path`,
+`added`, `removed`, `binary`, `is_test`). The runner refuses untrusted trees, replaces
+non-UTF-8 file sections with a binary marker, and returns an `internal` error on timeout
+(`"Git diff timed out."`). Recorded tool edits retain their event patches and
+`x-ymir/highlight` spans independently of this request.
 
 `fs/read` normally reads a path relative to the session's project root. To read a worker's
 file, pass the parent `session` and the worker run id in `worker`. The path is then relative

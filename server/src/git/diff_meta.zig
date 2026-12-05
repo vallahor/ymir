@@ -149,6 +149,79 @@ fn strip_prefix(text: []const u8, prefix: []const u8) []const u8 {
     return if (std.mem.startsWith(u8, text, prefix)) text[prefix.len..] else text;
 }
 
+/// Replaces invalid UTF-8 bytes with `?` so a path is safe in JSON strings.
+fn sanitize_utf8_path(
+    arena: std.mem.Allocator,
+    raw: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    if (std.unicode.utf8ValidateSlice(raw)) return raw;
+    const copy = try arena.dupe(u8, raw);
+    for (copy) |*byte| {
+        if (byte.* >= 0x80) byte.* = '?';
+    }
+    return copy;
+}
+
+/// Parses `git diff-index --numstat -z -M` output and appends every entry whose path is not in
+/// `kept` to `out`, up to `omitted_max`. Stops cleanly on any incomplete trailing record.
+pub fn parse_numstat_z(
+    arena: std.mem.Allocator,
+    data: []const u8,
+    kept: []const protocol.VcsDiffFile,
+    out: *std.ArrayList(protocol.VcsDiffOmitted),
+    omitted_max: usize,
+) std.mem.Allocator.Error!void {
+    if (data.len == 0 or out.items.len >= omitted_max) return;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    try seen.ensureTotalCapacity(arena, @intCast(kept.len));
+    for (kept) |file| seen.putAssumeCapacity(file.path, {});
+
+    var offset: usize = 0;
+    while (offset < data.len and out.items.len < omitted_max) {
+        const tab1 = std.mem.findScalarPos(u8, data, offset, '\t') orelse break;
+        const added_str = data[offset..tab1];
+        const tab2 = std.mem.findScalarPos(u8, data, tab1 + 1, '\t') orelse break;
+        const removed_str = data[tab1 + 1 .. tab2];
+        var pos = tab2 + 1;
+        if (pos >= data.len) break;
+
+        var raw_path: []const u8 = "";
+        var raw_old: ?[]const u8 = null;
+        if (data[pos] == 0) {
+            // Rename or copy under `-z`: empty path followed by `old\0new\0`.
+            pos += 1;
+            const end_old = std.mem.findScalarPos(u8, data, pos, 0) orelse break;
+            raw_old = data[pos..end_old];
+            pos = end_old + 1;
+            const end_new = std.mem.findScalarPos(u8, data, pos, 0) orelse break;
+            raw_path = data[pos..end_new];
+            pos = end_new + 1;
+        } else {
+            const end_path = std.mem.findScalarPos(u8, data, pos, 0) orelse break;
+            raw_path = data[pos..end_path];
+            pos = end_path + 1;
+        }
+        offset = pos;
+        if (raw_path.len == 0) continue;
+
+        const path = try sanitize_utf8_path(arena, raw_path);
+        if (seen.contains(path)) continue;
+        const old_path = if (raw_old) |old| try sanitize_utf8_path(arena, old) else null;
+
+        const binary = std.mem.eql(u8, added_str, "-") and std.mem.eql(u8, removed_str, "-");
+        const added: i64 = if (binary) 0 else std.fmt.parseInt(i64, added_str, 10) catch 0;
+        const removed: i64 = if (binary) 0 else std.fmt.parseInt(i64, removed_str, 10) catch 0;
+        try out.append(arena, .{
+            .path = path,
+            .old_path = old_path,
+            .added = added,
+            .removed = removed,
+            .binary = binary,
+            .is_test = is_test_file(path),
+        });
+    }
+}
+
 /// True when `path` is a test or test-support file (mocks, fixtures, snapshots) by naming
 /// convention. Generated files and lockfiles return false.
 pub fn is_test_file(path: []const u8) bool {
@@ -363,4 +436,35 @@ test "diff_meta: a path with a space has no tab from the +++ line" {
     try testing.expectEqualStrings("my file.zig", files[0].path);
     try testing.expectEqualStrings("moved big.txt", files[1].path);
     try testing.expectEqualStrings("big.txt", files[1].old_path.?);
+}
+
+test "diff_meta: parse_numstat_z parses text, binary, rename, skips kept, and obeys cap" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const raw =
+        "2\t1\tkept.zig\x00" ++
+        "10\t4\tsrc/big.zig\x00" ++
+        "-\t-\tassets/bin.dat\x00" ++
+        "3\t0\t\x00old_test.zig\x00new_test.zig\x00" ++
+        "5\t5\textra.zig\x00";
+    const kept = [_]protocol.VcsDiffFile{
+        .{ .path = "kept.zig", .status = .modified, .added = 2, .deleted = 1 },
+    };
+    var out: std.ArrayList(protocol.VcsDiffOmitted) = .empty;
+    try parse_numstat_z(arena, raw, &kept, &out, 3);
+    try testing.expectEqual(@as(usize, 3), out.items.len);
+    try testing.expectEqualStrings("src/big.zig", out.items[0].path);
+    try testing.expectEqual(@as(i64, 10), out.items[0].added);
+    try testing.expectEqual(@as(i64, 4), out.items[0].removed);
+    try testing.expect(!out.items[0].binary);
+    try testing.expect(!out.items[0].is_test);
+
+    try testing.expectEqualStrings("assets/bin.dat", out.items[1].path);
+    try testing.expect(out.items[1].binary);
+
+    try testing.expectEqualStrings("new_test.zig", out.items[2].path);
+    try testing.expectEqualStrings("old_test.zig", out.items[2].old_path.?);
+    try testing.expectEqual(@as(i64, 3), out.items[2].added);
+    try testing.expect(out.items[2].is_test);
 }
