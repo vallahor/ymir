@@ -1880,26 +1880,26 @@ fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Err
     if (current and i >= app.worker_count()) return;
     if (!current and i >= app.side.background.count) return;
     const run = if (current) app.workers.session_id(i) else app.side.background.ids[i].get();
-    const bg_name = if (!current) app.side.background.meta[i].name.get() else "";
-    const title = if (current) app.worker_label(i) else if (bg_name.len > 0)
-        bg_name
-    else if (app.find_session(run)) |s|
-        app.session_title(s)
+    var derived_buf: [worker_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+    const title = if (current)
+        app.worker_display_title(i, &derived_buf)
     else
-        "";
+        app.background_worker_display_title(i, &derived_buf);
     const state = if (current) app.workers.states[i] else app.side.background.states[i];
     var now_buffers: worker_activity.NowBuffers = .{};
     var worker: sidebar_card.Worker = .{
-        .title = if (title.len > 0) title else "Unnamed worker",
+        .title = title,
         .id = run,
         .state = state,
         .now_s = now_seconds(app),
     };
     if (current) {
         const identity = &app.workers.identities[i];
-        worker.display = identity.display_len > 0;
         if (identity.name_len) |len| worker.name = identity.name[0..len];
+        worker.display = identity.display_len > 0 or
+            (worker.name.len > 0 and !std.mem.eql(u8, title, worker.name));
         worker.description = app.workers.description(i);
+        worker.task = app.workers.meta[i].task.get();
         worker.snapshot = app.workers.snapshot(i);
         worker.result = app.workers.meta[i].result.get();
         worker.progress = app.workers.meta[i].plan_summary.get();
@@ -1912,9 +1912,13 @@ fn draw_worker_card(app: *App, ctx: *Context, row: Rect, owner: u32, i: u32) Err
         }
     } else {
         const bg = &app.side.background.meta[i];
+        worker.task = bg.task.get();
+        worker.name = bg.name.get();
+        worker.display = worker.name.len > 0 and !std.mem.eql(u8, title, worker.name);
         worker.snapshot = .{
             .state = state,
             .role = bg.role,
+            .specialty = bg.specialty,
             .needs_you = bg.needs_you,
             .paused = bg.paused,
         };
@@ -2186,14 +2190,7 @@ fn draw_line(
         .session => |session| try draw_session(app, ctx, sizes, session, item.card, frame),
         .child => |child| try draw_child(app, ctx, sizes, frame.width, child, item.card),
         .btw => |btw| try draw_btw(app, ctx, sizes, btw, item.card),
-        .rest => |rest| {
-            var line: PlainLine = .{
-                .sizes = sizes,
-                .line = .{ .rest = .{ .rest = rest, .card = item.card } },
-                .at = at,
-            };
-            try elements.mount(ctx, PlainLine, &line, PlainLine.render);
-        },
+        .rest => |rest| try draw_rest(app, ctx, sizes, rest, item.card, at),
         .more => |more| try draw_more(app, ctx, sizes, more, item.card, at),
         .gap => {
             var tree = elements.open(ctx);
@@ -2220,7 +2217,7 @@ const PlainLine = struct {
         more: struct { more: More, card: bool, less: bool },
     },
     at: usize,
-    picked: enum { none, more, less } = .none,
+    picked: enum { none, more, less, need_you } = .none,
     name: [TAG_BYTES_MAX]u8 = undefined,
     tag: [TAG_BYTES_MAX]u8 = undefined,
 
@@ -2249,6 +2246,13 @@ const PlainLine = struct {
                     .more => elements.fmt_text("+{d} more", .{count}),
                     .need_you => elements.fmt_text("{d} need you", .{count}),
                 };
+                if (line.rest.kind == .need_you) {
+                    const link = kit.TextLink.new(text).tag(tag)
+                        .on_click(cx.listener(pick_need_you));
+                    return row.h(.{ .fixed = s.more })
+                        .child(kit.Gap.w(s.more_left + if (line.card) s.card_indent else 0))
+                        .child(link);
+                }
                 return row.tag(tag).h(.{ .fixed = s.more })
                     .child(kit.Gap.w(s.more_left + if (line.card) s.card_indent else 0))
                     .child(text.text_role(.small).text_color(.muted).whitespace_nowrap());
@@ -2277,6 +2281,10 @@ const PlainLine = struct {
 
     fn pick_less(plain: *PlainLine, _: *Cx) void {
         plain.picked = .less;
+    }
+
+    fn pick_need_you(plain: *PlainLine, _: *Cx) void {
+        plain.picked = .need_you;
     }
 };
 
@@ -2844,7 +2852,8 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
             .tag = "target_menu",
             .direction = .column,
             .width = .fit,
-            .padding = .sm,
+            .padding = .menu_hover_inset,
+            .gap = .menu_row_gap,
             .fill = .surface,
             .border = .thin,
             .radius = .round,
@@ -3056,13 +3065,11 @@ fn draw_child(
     const current = app.is_current(child.owner);
     const i = child.index;
     const run = if (current) app.workers.session_id(i) else app.side.background.ids[i].get();
-    const bg_name = if (!current) app.side.background.meta[i].name.get() else "";
-    const title = if (current) app.worker_label(i) else if (bg_name.len > 0)
-        bg_name
-    else if (app.find_session(run)) |s|
-        app.session_title(s)
+    var derived_buf: [worker_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+    const title = if (current)
+        app.worker_display_title(i, &derived_buf)
     else
-        "";
+        app.background_worker_display_title(i, &derived_buf);
     const state = if (current) app.workers.states[i] else app.side.background.states[i];
     const role: worker_activity.WorkerRole = if (current)
         app.workers.meta[i].role
@@ -3654,7 +3661,8 @@ pub fn draw_session_menu_card(
             .tag = "view_menu",
             .direction = .column,
             .width = if (can_dismiss) .{ .fixed = width } else .fit,
-            .padding = .sm,
+            .padding = .menu_hover_inset,
+            .gap = .menu_row_gap,
             .fill = .surface,
             .border = .thin,
             .radius = .round,
@@ -3725,6 +3733,37 @@ pub fn draw_session_menu_card(
     }
 }
 
+/// An owner's worker count row: "+N more" (plain) or "N need you" (opens project cleanup).
+fn draw_rest(
+    app: *App,
+    ctx: *Context,
+    sizes: Sizes,
+    rest: WorkerRest,
+    card: bool,
+    at: usize,
+) Error!void {
+    var line: PlainLine = .{
+        .sizes = sizes,
+        .line = .{ .rest = .{ .rest = rest, .card = card } },
+        .at = at,
+    };
+    try elements.mount(ctx, PlainLine, &line, PlainLine.render);
+    if (rest.kind != .need_you) return;
+    var tag_buf: [TAG_BYTES_MAX]u8 = undefined;
+    const tag = std.mem.print(&tag_buf, "worker_need_you_{d}", .{rest.owner}) catch unreachable;
+    if (ctx.find_tag(tag)) |id| {
+        if (ctx.target_of(id)) |target| {
+            if (ctx.hovered(target)) ctx.extras.pointer = .hand;
+        }
+    }
+    if (line.picked != .need_you) return;
+    assert(rest.owner < app.sessions.items.len);
+    const project = app.sessions.items[rest.owner].project;
+    var waiting_buf: [CleanupDialog.RUNS_MAX]CleanupDialog.WorkerInput = undefined;
+    app.cleanup.open_project(cleanup_waiting_in(app, project, &waiting_buf), "");
+    ctx.refresh(@src());
+}
+
 /// "Show N more" under a project's rows, and "Show less" once it shows more.
 fn draw_more(app: *App, ctx: *Context, sizes: Sizes, more: More, card: bool, at: usize) Error!void {
     const shown_ptr: *u32 = if (more.loose)
@@ -3738,7 +3777,7 @@ fn draw_more(app: *App, ctx: *Context, sizes: Sizes, more: More, card: bool, at:
     };
     try elements.mount(ctx, PlainLine, &line, PlainLine.render);
     switch (line.picked) {
-        .none => {},
+        .none, .need_you => {},
         .more => if (more.count > 0) {
             shown_ptr.* = (if (shown_ptr.* > 0) shown_ptr.* else PROJECT_ROWS) +| PROJECT_MORE;
             ctx.refresh(@src());

@@ -712,6 +712,267 @@ pub fn worker_center_label(
     }
 }
 
+/// Maximum byte length of a derived worker display title, matching DISPLAY_TITLE_MAX_BYTES
+/// (src/worker_data/display.odin:8).
+pub const DISPLAY_TITLE_BYTES_MAX: usize = 96;
+/// Caller buffer size for `derived_display_title`: `DISPLAY_TITLE_BYTES_MAX` plus `"…"`.
+pub const DISPLAY_TITLE_BUF_MAX: usize = DISPLAY_TITLE_BYTES_MAX + "…".len;
+/// Maximum byte length of a codeless target label in `"review of <TARGET>"`.
+const TARGET_REF_BYTES_MAX: usize = 24;
+/// Maximum whitespace-delimited tokens scanned while normalizing a reviewer name.
+const TITLE_TOKENS_MAX: usize = 32;
+/// Maximum input bytes scanned by `normalize_title_name`.
+const TITLE_SCAN_BYTES_MAX: usize = 512;
+
+/// Inputs for `derived_display_title`, owned by the client alongside `WorkerRole`.
+pub const DisplayTitleInput = struct {
+    role: WorkerRole = .unknown,
+    specialty: WorkerSpecialty = .unknown,
+    /// Validated explicit `display_title` from session metadata; when non-empty it wins.
+    display_title: []const u8 = "",
+    /// Raw worker `name` from the wire (never the run id).
+    name: []const u8 = "",
+    /// Fallback plan step label (e.g. `"P7 step 2"`).
+    plan_label: []const u8 = "",
+    /// For a reviewer targeting another run (`of` or worker parent): that target's title/name.
+    target_title: []const u8 = "",
+};
+
+/// Derive one standardized GUI display title for a run:
+/// - Validated explicit `display_title` passes through unchanged.
+/// - Whitespace/control runs collapse to one space; leading `CODE: topic` or `CODE-topic`
+///   normalizes to `CODE topic`.
+/// - Reviewers with a target derive `"review of <TARGET>"`, `"re-review of <TARGET>"`, or
+///   `"review of <TARGET> · <topic>"` where `<TARGET>` is the target's lane code (else its
+///   short name).
+/// - Empty names fall back to `plan_label`, else a role-specific title (`"Supervisor"`,
+///   `"Oracle"`, `"Reviewer"`, `"Unnamed worker"`).
+pub fn derived_display_title(
+    input: DisplayTitleInput,
+    buffer: *[DISPLAY_TITLE_BUF_MAX]u8,
+) []const u8 {
+    if (input.display_title.len > 0) return input.display_title;
+
+    var clean_buf: [DISPLAY_TITLE_BUF_MAX * 2]u8 = undefined;
+    const clean_name = normalize_title_name(input.name, &clean_buf);
+
+    if (input.specialty == .review and input.target_title.len > 0) {
+        var target_buf: [TARGET_REF_BYTES_MAX + "…".len]u8 = undefined;
+        const target_ref = extract_target_ref(input.target_title, &target_buf);
+        if (target_ref.len > 0) {
+            return format_review_title(clean_name, target_ref, buffer);
+        }
+    }
+
+    if (clean_name.len > 0) return clip_display_title(clean_name, buffer);
+    if (input.plan_label.len > 0) return input.plan_label;
+
+    return switch (input.role) {
+        .oracle => "Oracle",
+        .supervisor => "Supervisor",
+        .worker, .unknown => if (input.specialty == .review) "Reviewer" else "Unnamed worker",
+    };
+}
+
+/// True when `token` is a lane code: 2..5 ASCII alphanumerics starting with `A..Z`, either
+/// `[A-Z0-9]+` with at least one uppercase letter and no lowercase (e.g. `DX`, `NM`, `MPK`,
+/// `WC2`, `K24`, `PROF1`), or `[A-Z][0-9]+[a-z]` (e.g. `U2b`).
+fn is_lane_code(token: []const u8) bool {
+    if (token.len < 2 or token.len > 5) return false;
+    if (!std.ascii.isUpper(token[0])) return false;
+    var digits: usize = 0;
+    var lowers: usize = 0;
+    for (token[1..]) |byte| {
+        if (std.ascii.isUpper(byte)) {
+            if (lowers > 0) return false;
+        } else if (std.ascii.isDigit(byte)) {
+            if (lowers > 0) return false;
+            digits += 1;
+        } else if (std.ascii.isLower(byte)) {
+            lowers += 1;
+        } else {
+            return false;
+        }
+    }
+    if (lowers == 0) return true;
+    return digits > 0 and lowers == 1 and std.ascii.isLower(token[token.len - 1]);
+}
+
+/// Collapse whitespace and control characters into single spaces, trim outer spaces, and
+/// normalize a leading `CODE: rest` or `CODE-rest` into `CODE rest`.
+fn normalize_title_name(raw: []const u8, out: []u8) []const u8 {
+    var collapsed_len: usize = 0;
+    var pending_space = false;
+    var index: usize = 0;
+    const scan_end = @min(raw.len, TITLE_SCAN_BYTES_MAX);
+    while (index < scan_end and collapsed_len < out.len) {
+        const seq = std.unicode.utf8ByteSequenceLength(raw[index]) catch 1;
+        const end = @min(raw.len, index + seq);
+        const slice = raw[index..end];
+        index = end;
+        const cp = std.unicode.utf8Decode(slice) catch 0x20;
+        const blank = cp <= 0x20 or (cp >= 0x7f and cp <= 0x9f) or
+            cp == 0x2028 or cp == 0x2029;
+        if (blank) {
+            if (collapsed_len > 0) pending_space = true;
+            continue;
+        }
+        if (pending_space) {
+            if (collapsed_len + 1 + slice.len > out.len) break;
+            out[collapsed_len] = ' ';
+            collapsed_len += 1;
+            pending_space = false;
+        }
+        if (collapsed_len + slice.len > out.len) break;
+        @memcpy(out[collapsed_len..][0..slice.len], slice);
+        collapsed_len += slice.len;
+    }
+    const text = out[0..collapsed_len];
+    if (text.len < 3) return text;
+
+    // Look for a leading lane code followed by ':' or '-' and non-empty text.
+    var sep: ?usize = null;
+    const scan_limit = @min(text.len, 6);
+    for (0..scan_limit) |i| {
+        if (text[i] == ' ') break;
+        if (text[i] == ':' or text[i] == '-') {
+            sep = i;
+            break;
+        }
+    }
+    const pos = sep orelse return text;
+    if (!is_lane_code(text[0..pos])) return text;
+    const rest = std.mem.trimStart(u8, text[pos + 1 ..], " ");
+    if (rest.len == 0) return text[0..pos];
+    out[pos] = ' ';
+    std.mem.copyForwards(u8, out[pos + 1 ..][0..rest.len], rest);
+    return out[0 .. pos + 1 + rest.len];
+}
+
+/// Extract the target's leading lane code if present, else its normalized name bounded to
+/// `TARGET_REF_BYTES_MAX` bytes on a UTF-8 codepoint boundary.
+fn extract_target_ref(
+    target_title: []const u8,
+    out: *[TARGET_REF_BYTES_MAX + "…".len]u8,
+) []const u8 {
+    var clean_buf: [DISPLAY_TITLE_BUF_MAX * 2]u8 = undefined;
+    const clean = normalize_title_name(target_title, &clean_buf);
+    if (clean.len == 0) return "";
+    const space = std.mem.findScalar(u8, clean, ' ') orelse clean.len;
+    const first = clean[0..space];
+    if (is_lane_code(first)) {
+        @memcpy(out[0..first.len], first);
+        return out[0..first.len];
+    }
+    return clip_utf8_ellipsis(clean, TARGET_REF_BYTES_MAX, out);
+}
+
+fn format_review_title(
+    clean_name: []const u8,
+    target_ref: []const u8,
+    buffer: *[DISPLAY_TITLE_BUF_MAX]u8,
+) []const u8 {
+    if (starts_with_ascii_ci(clean_name, "review of ") or
+        starts_with_ascii_ci(clean_name, "re-review of "))
+    {
+        return clip_display_title(clean_name, buffer);
+    }
+
+    var is_rereview = false;
+    var topic_buf: [DISPLAY_TITLE_BUF_MAX * 2]u8 = undefined;
+    var topic_len: usize = 0;
+
+    var iter = std.mem.tokenizeScalar(u8, clean_name, ' ');
+    var token_index: usize = 0;
+    while (iter.next()) |tok| : (token_index += 1) {
+        if (token_index >= TITLE_TOKENS_MAX) break;
+        if (std.ascii.eqlIgnoreCase(tok, "re-review") or
+            std.ascii.eqlIgnoreCase(tok, "rereview"))
+        {
+            is_rereview = true;
+            continue;
+        }
+        if (std.ascii.eqlIgnoreCase(tok, "review") or
+            std.ascii.eqlIgnoreCase(tok, "reviewer"))
+        {
+            continue;
+        }
+        if (token_index == 0 and matches_target_token(tok, target_ref, &is_rereview)) {
+            continue;
+        }
+        if (topic_len > 0) {
+            if (topic_len + 1 + tok.len > topic_buf.len) break;
+            topic_buf[topic_len] = ' ';
+            topic_len += 1;
+        }
+        const take = @min(tok.len, topic_buf.len - topic_len);
+        @memcpy(topic_buf[topic_len..][0..take], tok[0..take]);
+        topic_len += take;
+    }
+
+    const prefix = if (is_rereview) "re-review of " else "review of ";
+    var assembled: [DISPLAY_TITLE_BUF_MAX * 2]u8 = undefined;
+    const text = if (topic_len == 0)
+        std.mem.print(&assembled, "{s}{s}", .{ prefix, target_ref }) catch prefix
+    else
+        std.mem.print(&assembled, "{s}{s} · {s}", .{
+            prefix,
+            target_ref,
+            topic_buf[0..topic_len],
+        }) catch prefix;
+    return clip_display_title(text, buffer);
+}
+
+fn matches_target_token(tok: []const u8, target_ref: []const u8, is_rereview: *bool) bool {
+    const trimmed = std.mem.trimEnd(u8, tok, ":-");
+    if (std.ascii.eqlIgnoreCase(trimmed, target_ref)) return true;
+    if (tok.len <= target_ref.len + 1) return false;
+    if (!starts_with_ascii_ci(tok, target_ref)) return false;
+    const sep = tok[target_ref.len];
+    if (sep != '-' and sep != ':') return false;
+    const suffix = tok[target_ref.len + 1 ..];
+    if (std.ascii.eqlIgnoreCase(suffix, "review") or
+        std.ascii.eqlIgnoreCase(suffix, "reviewer"))
+    {
+        return true;
+    }
+    if (std.ascii.eqlIgnoreCase(suffix, "rereview") or
+        std.ascii.eqlIgnoreCase(suffix, "re-review"))
+    {
+        is_rereview.* = true;
+        return true;
+    }
+    return false;
+}
+
+fn starts_with_ascii_ci(haystack: []const u8, prefix: []const u8) bool {
+    if (haystack.len < prefix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
+}
+
+fn clip_display_title(text: []const u8, buffer: *[DISPLAY_TITLE_BUF_MAX]u8) []const u8 {
+    return clip_utf8_ellipsis(text, DISPLAY_TITLE_BYTES_MAX, buffer);
+}
+
+fn clip_utf8_ellipsis(text: []const u8, limit: usize, out: []u8) []const u8 {
+    std.debug.assert(out.len >= limit + "…".len);
+    if (text.len <= limit) {
+        @memcpy(out[0..text.len], text);
+        return out[0..text.len];
+    }
+    var cut: usize = 0;
+    while (cut < text.len) {
+        const seq = std.unicode.utf8ByteSequenceLength(text[cut]) catch 1;
+        if (cut + seq > limit) break;
+        cut += seq;
+    }
+    const trimmed = std.mem.trimEnd(u8, text[0..cut], " ");
+    const ell = "…";
+    @memcpy(out[0..trimmed.len], trimmed);
+    @memcpy(out[trimmed.len..][0..ell.len], ell);
+    return out[0 .. trimmed.len + ell.len];
+}
+
 /// The icon of a worker's role, in its sidebar row, its card and its tab (user decisions
 /// 2026-12-04, lesson 206): supervisor `diamond`, worker `square` (the reference's
 /// worker_role_icon, src/gui/app_worker_metadata.odin:10-19), reviewer `circle`, oracle
@@ -1116,6 +1377,121 @@ test "worker role icon: each role has its own shape" {
     try testing.expectEqual(Icon.square, worker_role_icon(.worker, .scout));
     try testing.expectEqual(Icon.circle, worker_role_icon(.worker, .review));
     try testing.expectEqual(Icon.triangle, worker_role_icon(.oracle, .unknown));
+}
+
+test "derived display title: normalizes codes, reviews, long names and fallbacks" {
+    var buf: [DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+
+    // Explicit validated display_title always wins.
+    try testing.expectEqualStrings("Review the doorbell", derived_display_title(.{
+        .role = .worker,
+        .specialty = .review,
+        .display_title = "Review the doorbell",
+        .name = "doorbell-review",
+        .target_title = "Build the doorbell",
+    }, &buf));
+
+    // Short code forms normalize ":" and "-" to space; non-codes stay untouched.
+    try testing.expectEqualStrings("NM worker display names", derived_display_title(.{
+        .name = "NM worker display names",
+    }, &buf));
+    try testing.expectEqualStrings("DX diff budgets", derived_display_title(.{
+        .name = "DX: diff budgets",
+    }, &buf));
+    try testing.expectEqualStrings("K24 elements API gaps", derived_display_title(.{
+        .name = "K24-elements API gaps",
+    }, &buf));
+    try testing.expectEqualStrings("U2b settings caret", derived_display_title(.{
+        .name = "  U2b:\t settings\ncaret  ",
+    }, &buf));
+    try testing.expectEqualStrings("worker: Waiting", derived_display_title(.{
+        .name = "worker: Waiting",
+    }, &buf));
+    try testing.expectEqualStrings("entry-store", derived_display_title(.{
+        .name = "entry-store",
+    }, &buf));
+
+    // Reviewer of a coded target derives "review of <CODE>" or "review of <CODE> · <topic>".
+    try testing.expectEqualStrings("review of DX", derived_display_title(.{
+        .role = .worker,
+        .specialty = .review,
+        .name = "",
+        .target_title = "DX: diff budgets and width",
+    }, &buf));
+    try testing.expectEqualStrings("review of DX", derived_display_title(.{
+        .role = .worker,
+        .specialty = .review,
+        .name = "DX review",
+        .target_title = "DX diff budgets",
+    }, &buf));
+    try testing.expectEqualStrings("review of DX", derived_display_title(.{
+        .role = .worker,
+        .specialty = .review,
+        .name = "DX-review",
+        .target_title = "DX diff budgets",
+    }, &buf));
+    try testing.expectEqualStrings("review of DX", derived_display_title(.{
+        .role = .worker,
+        .specialty = .review,
+        .name = "review of DX",
+        .target_title = "DX diff budgets",
+    }, &buf));
+    try testing.expectEqualStrings("review of DX · sandbox", derived_display_title(.{
+        .role = .worker,
+        .specialty = .review,
+        .name = "DX sandbox review",
+        .target_title = "DX diff budgets",
+    }, &buf));
+    try testing.expectEqualStrings("re-review of WE2", derived_display_title(.{
+        .role = .worker,
+        .specialty = .review,
+        .name = "WE2 re-review",
+        .target_title = "WE2 purge",
+    }, &buf));
+    try testing.expectEqualStrings("re-review of WE2 · purge", derived_display_title(.{
+        .role = .worker,
+        .specialty = .review,
+        .name = "WE2 purge re-review",
+        .target_title = "WE2 purge",
+    }, &buf));
+
+    // Reviewer of a codeless target uses the target's short name.
+    try testing.expectEqualStrings("review of doorbell", derived_display_title(.{
+        .role = .worker,
+        .specialty = .review,
+        .name = "doorbell-review",
+        .target_title = "doorbell",
+    }, &buf));
+    try testing.expectEqualStrings("re-review of doorbell", derived_display_title(.{
+        .role = .worker,
+        .specialty = .review,
+        .name = "doorbell-rereview",
+        .target_title = "doorbell",
+    }, &buf));
+
+    // Long name clips cleanly to DISPLAY_TITLE_BYTES_MAX + ellipsis.
+    const long_in = "K24: elements API gaps (dashed border, tab shapes, child_offset scroll," ++
+        " paint_inset_y/fill_alpha_max) and their old boxes";
+    const long_out = derived_display_title(.{ .name = long_in }, &buf);
+    try testing.expect(std.mem.startsWith(u8, long_out, "K24 elements API gaps "));
+    try testing.expect(std.mem.endsWith(u8, long_out, "…"));
+    try testing.expect(long_out.len <= DISPLAY_TITLE_BUF_MAX);
+
+    // Role-aware empty fallbacks and plan step fallback.
+    try testing.expectEqualStrings("Supervisor", derived_display_title(.{
+        .role = .supervisor,
+    }, &buf));
+    try testing.expectEqualStrings("Oracle", derived_display_title(.{
+        .role = .oracle,
+    }, &buf));
+    try testing.expectEqualStrings("Reviewer", derived_display_title(.{
+        .role = .worker,
+        .specialty = .review,
+    }, &buf));
+    try testing.expectEqualStrings("P7 step 2", derived_display_title(.{
+        .plan_label = "P7 step 2",
+    }, &buf));
+    try testing.expectEqualStrings("Unnamed worker", derived_display_title(.{}, &buf));
 }
 
 // no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04.

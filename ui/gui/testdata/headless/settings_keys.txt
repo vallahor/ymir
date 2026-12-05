@@ -8,9 +8,9 @@ click "<Oct_Gear>"
 wait "Prefer codemode"
 expect-not "<Rotate_Ccw>"
 click "Search settings"
-# the 19 pages after the field (General first), then the General page's first two stops: Agent's pills, Prefer codemode's switch
-key tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab
-key tab tab
+# the 17 visible pages after the field (General first), then the General page's first stop: Prefer codemode's switch
+key tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab
+key tab
 key space
 wait "<Rotate_Ccw>"
 # the row's ↺ comes before its switch
@@ -21,8 +21,8 @@ click "Search settings"
 key tab tab tab tab tab tab tab tab tab tab tab tab tab
 key enter
 wait "=Context summary"
-# the pages after Context (6), Summarize at, Keep
-key tab tab tab tab tab tab tab tab
+# the visible pages after Context (4), Summarize at, Keep
+key tab tab tab tab tab tab
 key enter
 wait "=15K (default)"
 key esc

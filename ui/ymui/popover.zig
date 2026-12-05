@@ -285,7 +285,7 @@ fn place(
             .direction = .column,
             .width = .{ .fixed = size.width },
             .height = .{ .fixed = size.height },
-            .padding = .sm,
+            .padding = .menu_hover_inset,
             .gap = .sm,
             .fill = .raised,
             .border = .thin,

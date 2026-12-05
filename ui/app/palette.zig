@@ -1443,10 +1443,11 @@ pub const Palette = struct {
         const pad = 6 * scale;
         const row_height = 32 * scale;
         const head_height = 24 * scale;
+        const row_gap = ctx.metrics.gap(.menu_row_gap);
         var buffer: [ROWS_MAX]Row = undefined;
         const rows_now = palette.rows(status, &buffer);
         palette.cursor = @min(palette.cursor, @as(u32, @intCast(rows_now.len -| 1)));
-        const list = model_list_size(rows_now, palette.cursor, row_height, head_height);
+        const list = model_list_size(rows_now, palette.cursor, row_height, head_height, row_gap);
         var title_buffer: [status_file.THINKING_LABEL_BYTES_MAX]u8 = undefined;
         const column: ThinkingColumn = .init(ctx, status, scale, &title_buffer);
         // The list keeps its 400-point card; the thinking column adds its own width beside it.
@@ -1509,10 +1510,13 @@ pub const Palette = struct {
         const window = ctx.metrics.size;
         const edge = 8 * scale;
         const gap = 4 * scale;
-        const pad = 4 * scale;
+        const pad = ctx.metrics.gap(.menu_hover_inset);
+        const row_gap = ctx.metrics.gap(.menu_row_gap);
         const row_height = 50 * scale;
         const width = @min(460 * scale, window.width - 2 * edge);
-        const wanted = @as(f32, @floatFromInt(status_file.MODE_NAMES.len)) * row_height + 2 * pad;
+        const gaps: f32 = @floatFromInt(status_file.MODE_NAMES.len - 1);
+        const wanted = @as(f32, @floatFromInt(status_file.MODE_NAMES.len)) * row_height +
+            gaps * row_gap + 2 * pad;
         const below = window.height - chip.y - chip.height - gap - edge;
         const above = chip.y - gap - edge;
         const down = wanted <= below or below >= above;
@@ -1530,7 +1534,8 @@ pub const Palette = struct {
                 .direction = .column,
                 .width = .{ .fixed = width },
                 .height = .{ .fixed = height },
-                .padding = .sm,
+                .padding = .menu_hover_inset,
+                .gap = .menu_row_gap,
                 .fill = .raised,
                 .border = .thin,
                 .overlay_border = true,
@@ -1659,10 +1664,12 @@ pub const Palette = struct {
         };
         offset = std.math.clamp(offset, 0, @max(0, view.content.height - height));
         palette.model_offset = offset;
+        const row_gap = ctx.metrics.gap(.menu_row_gap);
         const options: ymui.element.BoxOptions = .{
             .direction = .column,
             .width = .grow,
             .height = .{ .fixed = height },
+            .gap = .menu_row_gap,
             .clip_y = true,
         };
         var declaration = ymui.element.box_declaration(ctx, options);
@@ -1679,20 +1686,31 @@ pub const Palette = struct {
             return null;
         }
         var y: f32 = 0;
+        var has_any = false;
         var started = false;
         var picked: ?Action = null;
         for (rows_now, 0..) |row, index| {
             if (y >= offset + height) break;
             if (picker_heading(rows_now, index)) |provider| {
+                if (has_any) y += row_gap;
+                has_any = true;
                 if (y + head_height > offset) {
-                    if (!started) try Gap.put_h(ctx, @src(), y);
+                    if (!started and y > 0) try Gap.put_h(ctx, @src(), @max(0, y - row_gap));
                     started = true;
-                    try palette.draw_picker_heading(ctx, status, provider, @intCast(index), head_height);
+                    try palette.draw_picker_heading(
+                        ctx,
+                        status,
+                        provider,
+                        @intCast(index),
+                        head_height,
+                    );
                 }
                 y += head_height;
             }
+            if (has_any) y += row_gap;
+            has_any = true;
             if (y + row_height > offset and y < offset + height) {
-                if (!started) try Gap.put_h(ctx, @src(), y);
+                if (!started and y > 0) try Gap.put_h(ctx, @src(), @max(0, y - row_gap));
                 started = true;
                 if (try palette.draw_picker_row(ctx, row, @intCast(index), row_height)) {
                     picked = row.action;
@@ -1954,7 +1972,7 @@ pub const Palette = struct {
     ) Error!?Row {
         // The rows mount views with listeners: the column frees the builders.
         var tree = elements.open(ctx);
-        const column = try tree.begin_free(ctx, div().flex_col().w(.grow).p(.sm));
+        const column = try tree.begin_free(ctx, div().flex_col().w(.grow).p(.menu_hover_inset));
         defer column.end(ctx);
         if (listing.count() == 0) {
             try command_heading(ctx, @src(), "No match", row_height);
@@ -1964,14 +1982,16 @@ pub const Palette = struct {
         const groups = @as(usize, @intFromBool(listing.sessions.len > 0)) +
             @intFromBool(listing.actions.len > 0);
         const count = listing.count() + groups;
+        const row_gap = ctx.metrics.gap(.menu_row_gap);
         const available = ctx.metrics.size.height - (COMMAND_TOP + 24) * scale - header;
-        const fit = @max(3, @floor(available / row_height));
+        const fit = @max(3, @floor((available + row_gap) / (row_height + row_gap)));
         const count_f: f32 = @floatFromInt(count);
         const visible: u16 = @intFromFloat(@min(count_f, fit));
         const window = try ymui.scroll.scroll_list_begin(ctx, @src(), @intCast(count), .{
             .tag = "palette_results",
             .rows = visible,
             .row_height = row_height,
+            .gap = .menu_row_gap,
             .reveal = @intCast(listing.display_index(palette.cursor)),
             .force_reveal = palette.command_reveal,
         });
@@ -2059,7 +2079,7 @@ pub const Palette = struct {
                 .text_color(.faint).whitespace_nowrap());
         }
         const body = try tree.begin_free(ctx, div().flex_col().tag("palette_body")
-            .w(.{ .fixed = width }).child(crumbs));
+            .gap(.menu_row_gap).w(.{ .fixed = width }).child(crumbs));
         if (palette.level == .edit) {
             const about = palette.edit_about();
             _ = try ymui.label(ctx, @src(), about, .{ .color = .muted, .wrap = .none });
@@ -2115,7 +2135,8 @@ pub const Palette = struct {
             const row_id = try ctx.make_id(@src(), .{ .number = @intCast(index) });
             var row_tree = elements.open(ctx);
             const row_div = div().with_id(row_id).w(.grow).h(.{ .fixed = row_height }).gap(.sm)
-                .overflow_x_hidden().bg(if (selected) .selection else .none);
+                .overflow_x_hidden().bg(if (selected) .selection else .none)
+                .rounded(if (ctx.metrics.unit == .pixel) .round else .none);
             if (selected) _ = row_div.tag("palette_selected");
             // Give the rounded label ink room above the cap band.
             if (command and ctx.metrics.unit == .pixel) _ = row_div.pt(.label_overhang);
@@ -2544,10 +2565,23 @@ fn draw_thinking(ctx: *Context, status: *const Status, width: f32) Error!?Action
 const ModelListSize = struct { height: f32, cursor_top: f32 };
 const ModelView = struct { scale: f32, height: f32, content: ModelListSize };
 
-fn model_list_size(rows_now: []const Row, cursor: u32, row: f32, head: f32) ModelListSize {
+fn model_list_size(
+    rows_now: []const Row,
+    cursor: u32,
+    row: f32,
+    head: f32,
+    row_gap: f32,
+) ModelListSize {
     var size: ModelListSize = .{ .height = 0, .cursor_top = 0 };
+    var has_any = false;
     for (rows_now, 0..) |_, index| {
-        if (picker_heading(rows_now, index) != null) size.height += head;
+        if (picker_heading(rows_now, index) != null) {
+            if (has_any) size.height += row_gap;
+            has_any = true;
+            size.height += head;
+        }
+        if (has_any) size.height += row_gap;
+        has_any = true;
         if (index == cursor) size.cursor_top = size.height;
         size.height += row;
     }

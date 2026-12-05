@@ -21,7 +21,7 @@ click "=Appearance"
 wait "Contrast"
 expect "=100%" #2
 # The workspace under the Settings modal draws its <Plus> icons first: click Contrast's +.
-click "=Contrast" x=1243
+click "=Contrast" x=1134
 expect "=110%"
 shot build/headless-shots/toasts-contrast110.png
 click "−" #2

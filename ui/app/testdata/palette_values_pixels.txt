@@ -65,22 +65,22 @@ scissor_end 0,0 0x0
 border 268,390 622x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-popup_shadow 158,0 584x104 z=20
-rectangle 158,0 584x104 z=20 color=raised radius=card tag=palette
+popup_shadow 158,0 584x112 z=20
+rectangle 158,0 584x112 z=20 color=raised radius=card tag=palette
 text 162,4 136x16 z=20 role=ui color=accent "Settings › search" tag=palette_path
 text 306,4 8x16 z=20 role=ui color=focus "▏"
-scissor_start 162,24 576x20 z=20
-rectangle 162,24 576x20 z=20 color=selection radius=none tag=palette_selected
-text 162,24 8x0 z=20 role=ui color=accent " "
-text 174,24 24x16 z=20 role=ui color=strong "fff"
+scissor_start 162,26 576x20 z=20
+rectangle 162,26 576x20 z=20 color=selection radius=round tag=palette_selected
+text 162,26 8x0 z=20 role=ui color=accent " "
+text 174,26 24x16 z=20 role=ui color=strong "fff"
 scissor_end 0,0 0x0
-scissor_start 162,44 576x20 z=20
-text 162,44 8x0 z=20 role=ui color=accent " "
-text 174,44 16x16 z=20 role=ui color=text "rg"
+scissor_start 162,48 576x20 z=20
+text 162,48 8x0 z=20 role=ui color=accent " "
+text 174,48 16x16 z=20 role=ui color=text "rg"
 scissor_end 0,0 0x0
-scissor_start 162,64 576x20 z=20
-text 162,64 8x0 z=20 role=ui color=accent " "
-text 174,64 56x16 z=20 role=ui color=text "builtin"
+scissor_start 162,70 576x20 z=20
+text 162,70 8x0 z=20 role=ui color=accent " "
+text 174,70 56x16 z=20 role=ui color=text "builtin"
 scissor_end 0,0 0x0
-text 162,84 360x16 z=20 role=ui color=faint "type to filter · ↑↓ · Enter choose · Esc back"
-border 158,0 584x104 color=border_focus kind=thin radius=card width=1,1,1,1 tag=palette
+text 162,92 360x16 z=20 role=ui color=faint "type to filter · ↑↓ · Enter choose · Esc back"
+border 158,0 584x112 color=border_focus kind=thin radius=card width=1,1,1,1 tag=palette

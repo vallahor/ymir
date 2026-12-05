@@ -984,12 +984,17 @@ pub const AskCard = struct {
         if (q.kind == .number) h += line_h * 1.6 + gap;
         const shown = card.shown_slice();
         const text_w = layouts_text_w(width, scale, cells);
+        const opt_inset = if (cells) 0 else ctx.metrics.gap(.menu_hover_inset);
+        const opt_gap = if (cells) 0 else ctx.metrics.gap(.menu_row_gap);
+        const has_options = shown.len > 0 or q.allow_other;
+        if (has_options) h += opt_inset;
         var prev_sec: []const u8 = "";
-        for (shown) |opt_idx| {
+        for (shown, 0..) |opt_idx, pos| {
+            if (pos > 0) h += opt_gap;
             const opt = q.options[opt_idx];
             const new_section = q.kind != .rank and opt.section.len > 0 and
                 !std.mem.eql(u8, opt.section, prev_sec);
-            const sec_h: f32 = if (new_section) line_h else 0;
+            const sec_h: f32 = if (new_section) line_h + opt_gap else 0;
             prev_sec = opt.section;
             const row_layout = measure_option_row(ctx, opt, text_w, scale, cells);
             const total_row_h = sec_h + row_layout.height;
@@ -1001,6 +1006,7 @@ pub const AskCard = struct {
             h += total_row_h;
         }
         if (q.allow_other) {
+            if (shown.len > 0) h += opt_gap;
             const other_lines = field_lines(ctx, card.drafts[card.cur].text(), text_w);
             const extra_line: u32 = if (other_lines > 1) 1 else 0;
             const other_h = @as(f32, @floatFromInt(other_lines + extra_line)) * line_h + 3 * gap;
@@ -1012,6 +1018,7 @@ pub const AskCard = struct {
             }
             h += other_h;
         }
+        if (has_options) h += opt_inset;
         if (pv_md.len > 0) {
             h += estimate_text_height(ctx, .mono, pv_md, width) + line_h + gap;
         }
@@ -1468,7 +1475,8 @@ pub const AskCard = struct {
         const text_w = layouts_text_w(width, scale, cells);
         var options_tree = elements.open(ctx);
         const options_box = try options_tree.begin_free(ctx, div().at(@src()).tag("ask_options")
-            .flex_col().w(.grow).border(.thin).rounded(.inner).overlay_border());
+            .flex_col().w(.grow).p(.menu_hover_inset).gap(.menu_row_gap)
+            .border(.thin).rounded(.inner).overlay_border());
         var prev_sec: []const u8 = "";
         for (shown, 0..) |index, position| {
             const opt = q.options[index];

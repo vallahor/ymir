@@ -170,7 +170,7 @@ test "worker breadcrumb: a new modal takes priority without taking the menu Ente
     try s.click("crumb_worker");
     try s.t.press_key(.down, .{});
     try s.settle();
-    try s.expect_text("color=selection radius=none tag=crumb_pick_w_first");
+    try s.expect_text("color=selection radius=round tag=crumb_pick_w_first");
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -277,7 +277,7 @@ test "worker breadcrumb: session title menu takes menu keys only and keeps compo
     // Menu keys still navigate and Esc closes the menu.
     try s.t.press_key(.down, .{});
     try s.settle();
-    try s.expect_text("color=selection radius=none tag=crumb_pick_w_first");
+    try s.expect_text("color=selection radius=round tag=crumb_pick_w_first");
     try s.t.press_key(.escape, .{});
     try s.settle();
     try testing.expect(s.ctx.find_tag("crumb_choices") == null);

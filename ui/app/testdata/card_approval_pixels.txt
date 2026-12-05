@@ -64,15 +64,15 @@ scissor_end 0,0 0x0
 border 268,390 622x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-popup_shadow 268,238 622x152 z=20
-rectangle 268,238 622x152 z=20 color=raised radius=card tag=card
-scissor_start 272,242 614x144 z=20
-text 272,242 168x16 z=20 role=bold color=warning "Allow this tool call?"
-text 272,258 144x16 z=20 role=ui color=text "bash: rm -rf build" tag=card_reason
-rectangle 272,274 614x32 z=20 color=selection radius=round
-text 280,282 104x16 z=20 role=ui color=strong "y  Allow once"
-text 280,314 200x16 z=20 role=ui color=text "s  Allow for this session"
+popup_shadow 268,234 622x156 z=20
+rectangle 268,234 622x156 z=20 color=raised radius=card tag=card
+scissor_start 272,238 614x148 z=20
+text 272,238 168x16 z=20 role=bold color=warning "Allow this tool call?"
+text 272,254 144x16 z=20 role=ui color=text "bash: rm -rf build" tag=card_reason
+rectangle 272,270 614x32 z=20 color=selection radius=round
+text 280,278 104x16 z=20 role=ui color=strong "y  Allow once"
+text 280,312 200x16 z=20 role=ui color=text "s  Allow for this session"
 text 280,346 56x16 z=20 role=ui color=text "n  Deny"
 text 272,370 224x16 z=20 role=ui color=faint "↑↓ Enter choose · Esc cancel"
 scissor_end 0,0 0x0
-border 268,238 622x152 color=border_focus kind=thin radius=card width=1,1,1,1 tag=card
+border 268,234 622x156 color=border_focus kind=thin radius=card width=1,1,1,1 tag=card

@@ -1081,7 +1081,7 @@ pub const Menu = struct {
         const width = slash_menu_file.menu_width(ctx);
         const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
         const body = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .tag("mention_body").w(.{ .fixed = width }));
+            .tag("mention_body").gap(.menu_row_gap).w(.{ .fixed = width }));
         defer body.end(ctx);
         if (menu.status(listed.len)) |status_text| {
             var tree = elements.open(ctx);
@@ -1111,7 +1111,8 @@ pub const Menu = struct {
             const line_box = try elements.open(ctx).begin_and_close(ctx, div().with_id(id)
                 .tag(if (selected) "mention_selected" else "").w(.grow).h(.{ .fixed = line })
                 .items_center().gap(.sm).overflow_x_hidden()
-                .bg(if (selected) .selection else .none));
+                .bg(if (selected) .selection else .none)
+                .rounded(if (ctx.metrics.unit == .pixel) .round else .none));
             defer line_box.end(ctx);
             if (row.kind == .file) {
                 menu.file_ids[menu.file_count] = id;

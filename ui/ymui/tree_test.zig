@@ -101,14 +101,15 @@ test "ymui tree: pixels record rows; arrows, lazy load, and Enter use original i
     var probe: Probe = try .init(frame);
     defer probe.deinit();
     try probe.settle();
-    try equal(metrics.Rect{ .width = 300, .height = 5 * 28 }, probe.box("tree"));
+    const gap = frame.gap(.menu_row_gap);
+    try equal(metrics.Rect{ .width = 300, .height = 5 * 28 + 4 * gap }, probe.box("tree"));
     try equal(16, probe.box("root_arrow").width);
     try probe.key(.tab);
     try probe.key(.down);
     try equal(0, probe.screen.state.selected.?);
     try probe.key(.right);
     try equal(0, probe.screen.got.toggled.?);
-    try equal(28, probe.box("leaf").y);
+    try equal(28 + gap, probe.box("leaf").y);
     try expect(std.mem.find(u8, probe.runner.recorded(), "Leaf") != null);
     try probe.key(.right);
     try equal(1, probe.screen.state.selected.?);

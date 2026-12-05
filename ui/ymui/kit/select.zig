@@ -705,8 +705,8 @@ fn draw_list(
             .semantic = .menu,
             .direction = .column,
             .width_min = min_width,
-            .padding = .sm,
-            .gap = .xs,
+            .padding = .menu_hover_inset,
+            .gap = .menu_row_gap,
             .fill = .raised,
             .border = .thin,
             .border_color = .border,
@@ -830,6 +830,7 @@ fn draw_rows(
         const window = try scroll.scroll_list_begin(ctx, @src(), display.count, .{
             .rows = rows_visible_max,
             .row_height = height,
+            .gap = .menu_row_gap,
             .reveal = display.highlight,
         });
         first = window.first;
