@@ -568,7 +568,11 @@ fn lua_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     const id = harness.catalog.start_with(
         name,
         args_json,
-        .{ .structured = false, .write_target = checked.write_target },
+        .{
+            .structured = false,
+            .write_target = checked.write_target,
+            .bound_mode = harness.gate.bound_mode,
+        },
         harness.stop,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

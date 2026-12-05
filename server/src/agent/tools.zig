@@ -60,6 +60,8 @@ pub const Call = struct {
     show: ?Show = null,
     /// Policy-checked write target borrowed for the duration of synchronous `run`.
     write_target: ?seam.WriteTarget = null,
+    /// When `.required`, a policy gate ran and native writes refuse if `write_target` is null.
+    bound_mode: seam.BoundMode = .optional,
 };
 
 /// Sends a call's start to the client. False: it did not show.

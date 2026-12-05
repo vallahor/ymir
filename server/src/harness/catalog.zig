@@ -7,7 +7,9 @@ const std = @import("std");
 const assert = std.debug.assert;
 const types = @import("../providers/types.zig");
 const agent_tools = @import("../agent/tools.zig");
-const WriteTarget = @import("../platform/write_target.zig").WriteTarget;
+const write_target_module = @import("../platform/write_target.zig");
+const WriteTarget = write_target_module.WriteTarget;
+const BoundMode = write_target_module.BoundMode;
 
 /// What a call may change, for the caller's run order.
 pub const Effect = enum(u8) {
@@ -113,6 +115,8 @@ pub const StartOptions = struct {
     parent_call_id: []const u8 = "",
     /// Policy-checked write target borrowed until `wait` completes; null when unbound.
     write_target: ?WriteTarget = null,
+    /// When `.required`, a policy gate ran and native writes refuse if `write_target` is null.
+    bound_mode: BoundMode = .optional,
 };
 
 pub const Catalog = struct {

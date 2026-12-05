@@ -851,7 +851,12 @@ pub const NestedPolicy = struct {
 
     /// The check as the evaluator takes it (`codemode.Options.gate`).
     pub fn evaluator_gate(policy: *NestedPolicy) codemode.Gate {
-        return .{ .context = policy, .check = check, .ended = ended };
+        return .{
+            .context = policy,
+            .check = check,
+            .ended = ended,
+            .bound_mode = if (policy.gate.check_fn != null) .required else .optional,
+        };
     }
 
     fn check(

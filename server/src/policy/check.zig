@@ -335,7 +335,8 @@ pub const Actions = struct {
     actions: []const Action = &.{},
     refusal: ?Refusal = null,
     write_target: ?write_target.WriteTarget = null,
-    leaf_is_link: bool = false,
+    needs_handle: bool = false,
+    target_is_dir: bool = false,
 };
 
 const UNRESOLVED_LINK_LOCK: Refusal = .{
@@ -345,11 +346,26 @@ const UNRESOLVED_LINK_LOCK: Refusal = .{
     .unseen = "cannot resolve link target (link loop or too many links)",
 };
 
-const SYMLINK_LEAF_LOCK: Refusal = .{
-    .rule = "symlink",
-    .why = "cannot write through a symbolic link",
+const CANNOT_BIND_LOCK: Refusal = .{
+    .rule = "write_target",
+    .why = "cannot bind write target to its parent folder",
     .lock = true,
-    .unseen = "cannot write through a symbolic link",
+    .unseen = "cannot bind write target to its parent folder",
+};
+
+const BAD_PATH_REFUSAL: Refusal = .{
+    .rule = "path",
+    .why = "invalid file path",
+};
+
+const PATH_TOO_DEEP_REFUSAL: Refusal = .{
+    .rule = "path",
+    .why = "file path is too long or too deep",
+};
+
+const IS_DIR_REFUSAL: Refusal = .{
+    .rule = "path",
+    .why = "target path is a folder, not a file",
 };
 
 /// `lock`: a hard lock of the bash parse; its deny text is the hard-lock text with `why`.
@@ -674,7 +690,7 @@ pub fn actions_of_bound(
             const lexical = try path_target(arena, policy, path);
             var target: []const u8 = "";
             var bound_target: ?write_target.WriteTarget = null;
-            var leaf_is_link = false;
+            var target_is_dir = false;
             var target_handed_off = false;
             defer if (!target_handed_off) {
                 if (bound_target) |*bt| if (resolver.io) |io| bt.deinit(io);
@@ -689,10 +705,16 @@ pub fn actions_of_bound(
                 );
                 switch (resolved) {
                     .unresolved_link => return .{ .refusal = UNRESOLVED_LINK_LOCK },
+                    .cannot_bind => return .{ .refusal = CANNOT_BIND_LOCK },
+                    .bad_path => return .{ .refusal = BAD_PATH_REFUSAL },
+                    .path_too_deep => return .{ .refusal = PATH_TOO_DEEP_REFUSAL },
+                    .is_dir => |vol| {
+                        target = vol;
+                        target_is_dir = true;
+                    },
                     .bound => |info| {
                         target = info.policy_path;
                         bound_target = info.target;
-                        leaf_is_link = info.leaf_is_link;
                     },
                 }
             } else {
@@ -719,7 +741,8 @@ pub fn actions_of_bound(
             return .{
                 .actions = out.items,
                 .write_target = bound_target,
-                .leaf_is_link = leaf_is_link,
+                .needs_handle = keep_handle and kind == .file_write and resolver.io != null,
+                .target_is_dir = target_is_dir,
             };
         },
         .bash => {
@@ -1004,14 +1027,18 @@ pub fn check_bound(
         };
     }
     var outcome = try decide_actions(arena, policy, call, session, grants, found.actions, .all);
-    if (outcome.decision == .deny) return outcome;
-    if (found.leaf_is_link) {
+    const escalated_ask = session == .worker and
+        outcome.decision == .deny and
+        outcome.verdict.decision == .ask;
+    if (outcome.decision == .deny and !escalated_ask) return outcome;
+    if (found.needs_handle and found.write_target == null) {
+        const refusal = if (found.target_is_dir) IS_DIR_REFUSAL else CANNOT_BIND_LOCK;
         const verdict: Verdict = .{
             .decision = .deny,
-            .rule = SYMLINK_LEAF_LOCK.rule,
+            .rule = refusal.rule,
             .layer = .floor,
-            .why = SYMLINK_LEAF_LOCK.why,
-            .lock = SYMLINK_LEAF_LOCK.why,
+            .why = refusal.why,
+            .lock = if (refusal.lock) refusal.why else "",
         };
         return .{
             .decision = .deny,
@@ -4235,4 +4262,133 @@ test "worker confinement: refuse an unresolved dangling chain" {
     const call: Call = .{ .tool = "write", .args = "{\"path\":\"link0\"}" };
     const actions = try actions_of(arena, &policy, call, .{ .io = io });
     try testing.expect(actions.refusal != null);
+}
+
+test "pw3 b1: policy path uses real on-disk case for parent folder and existing leaf" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "work/docs");
+    // skip: requires a case-insensitive volume (macOS APFS / Windows NTFS).
+    if (tmp.dir.openDir(io, "work/DOCS", .{})) |opened| {
+        opened.close(io);
+    } else |_| return error.SkipZigTest;
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/secrets.env", .data = "KEY=1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/Note.txt", .data = "hi\n" });
+    const work = try std.fs.path.join(arena, &.{ base, "work" });
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"allow\":\"file.write **\"}," ++
+            "{\"deny\":\"file.write docs/**\",\"why\":\"docs are generated\"}," ++
+            "{\"deny\":\"file.write secrets.env\",\"why\":\"secrets stay manual\"}]}"},
+        .{ .workspace = work, .home = base },
+    );
+    defer policy.deinit();
+
+    // Parent folder case variant (`DOCS` vs `docs`) must match the `docs/**` deny rule.
+    const docs_upper = try arena.print("{s}/work/DOCS/b.md", .{base});
+    const docs_real = try arena.print("{s}/work/docs/b.md", .{base});
+    const docs_args = try arena.print("{{\"path\":\"{s}\",\"content\":\"x\"}}", .{docs_upper});
+    var docs_out = try check_bound(
+        arena,
+        &policy,
+        .{ .tool = "write", .args = docs_args },
+        .main,
+        .{ .io = io },
+        .{},
+        true,
+    );
+    defer if (docs_out.write_target) |*t| t.deinit(io);
+    try testing.expectEqual(Decision.deny, docs_out.decision);
+    try testing.expectEqualStrings(docs_real, docs_out.actions[0].target);
+    try testing.expect(docs_out.write_target == null);
+
+    // Existing leaf case variant (`SECRETS.ENV` vs `secrets.env`) must match `secrets.env` deny.
+    const leaf_upper = try arena.print("{s}/work/SECRETS.ENV", .{base});
+    const leaf_real = try arena.print("{s}/work/secrets.env", .{base});
+    const leaf_args = try arena.print("{{\"path\":\"{s}\",\"content\":\"x\"}}", .{leaf_upper});
+    var leaf_out = try check_bound(
+        arena,
+        &policy,
+        .{ .tool = "write", .args = leaf_args },
+        .main,
+        .{ .io = io },
+        .{},
+        true,
+    );
+    defer if (leaf_out.write_target) |*t| t.deinit(io);
+    try testing.expectEqual(Decision.deny, leaf_out.decision);
+    try testing.expectEqualStrings(leaf_real, leaf_out.actions[0].target);
+    try testing.expect(leaf_out.write_target == null);
+
+    // Existing allowed leaf preserves its real on-disk name in both policy target and bound leaf.
+    const note_upper = try arena.print("{s}/work/NOTE.TXT", .{base});
+    const note_real = try arena.print("{s}/work/Note.txt", .{base});
+    const note_args = try arena.print("{{\"path\":\"{s}\",\"content\":\"ok\"}}", .{note_upper});
+    var note_out = try check_bound(
+        arena,
+        &policy,
+        .{ .tool = "write", .args = note_args },
+        .main,
+        .{ .io = io },
+        .{},
+        true,
+    );
+    defer if (note_out.write_target) |*t| t.deinit(io);
+    try testing.expectEqual(Decision.allow, note_out.decision);
+    try testing.expectEqualStrings(note_real, note_out.actions[0].target);
+    try testing.expect(note_out.write_target != null);
+    try testing.expectEqualStrings("Note.txt", note_out.write_target.?.leaf);
+}
+
+test "pw3 n1: failed root open refuses file_write instead of falling back" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "work");
+    const work = try std.fs.path.join(arena, &.{ base, "work" });
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"allow\":\"file.write **\"}]}"},
+        .{ .workspace = work, .home = base },
+    );
+    defer policy.deinit();
+
+    const FailRoot = struct {
+        fn open_dir(
+            _: ?*anyopaque,
+            _: std.Io.Dir,
+            _: []const u8,
+            _: std.Io.Dir.OpenOptions,
+        ) std.Io.Dir.OpenError!std.Io.Dir {
+            return error.ProcessFdQuotaExceeded;
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.dirOpenDir = FailRoot.open_dir;
+    const failing_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+
+    const target_path = try arena.print("{s}/work/a.txt", .{base});
+    const args = try arena.print("{{\"path\":\"{s}\",\"content\":\"x\"}}", .{target_path});
+    var outcome = try check_bound(
+        arena,
+        &policy,
+        .{ .tool = "write", .args = args },
+        .main,
+        .{ .io = failing_io },
+        .{},
+        true,
+    );
+    defer if (outcome.write_target) |*t| t.deinit(io);
+    try testing.expectEqual(Decision.deny, outcome.decision);
+    try testing.expect(outcome.write_target == null);
+    try testing.expect(std.mem.find(u8, outcome.text, "cannot bind") != null);
 }

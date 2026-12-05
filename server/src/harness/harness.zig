@@ -250,6 +250,7 @@ fn run_prepared(
     scoped.stop = stop;
     scoped.file_lease = options.file_lease;
     scoped.write_target = options.write_target;
+    scoped.bound_mode = options.bound_mode;
     defer switch (kind) {
         .write, .edit, .bash, .powershell => scoped.file_lease.clear(scoped.io),
         .read, .grep, .find, .ls => {},

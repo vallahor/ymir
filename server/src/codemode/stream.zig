@@ -604,7 +604,12 @@ fn run_main(stream: *Stream) void {
         .parent_call_id = stream.config.call_id,
         .io = stream.io,
         .prerun = stream.config.prerun,
-        .gate = .{ .context = stream, .check = check_gate, .ended = ended_gate },
+        .gate = .{
+            .context = stream,
+            .check = check_gate,
+            .ended = ended_gate,
+            .bound_mode = if (stream.config.gate.check_fn != null) .required else .optional,
+        },
         .coordination = stream.config.coordination,
         .net = stream.config.net,
         .standalone_claims = stream.config.standalone_claims,

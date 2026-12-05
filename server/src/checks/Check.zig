@@ -638,7 +638,9 @@ fn format_file(
         defer bound.deinit(check.io);
         switch (bound.result) {
             .allow => {
-                bound_target = bound.write_target;
+                bound_target = bound.write_target orelse return .{
+                    .failed = .{ .text = "cannot bind write target to its parent folder" },
+                };
                 bound.write_target = null;
             },
             .deny => |why| return .{ .failed = .{ .text = try arena.dupe(u8, why) } },
@@ -656,15 +658,21 @@ fn format_file(
                 .failed = .{ .text = "a parent folder is a symbolic link" },
             },
             error.UnresolvedLink => return .{
-                .failed = .{ .text = "cannot resolve link target" },
+                .failed = .{
+                    .text = "cannot resolve link target (link loop or too many links)",
+                },
+            },
+            error.CannotBind => return .{
+                .failed = .{ .text = "cannot bind write target to its parent folder" },
+            },
+            error.BadPathName => return .{ .failed = .{ .text = "invalid file path" } },
+            error.NameTooLong => return .{
+                .failed = .{ .text = "path is too long or too deep" },
             },
             else => return .{ .failed = .{ .text = @errorName(err) } },
         };
     }
     bound_target.?.write_atomic(check.io, merged.text) catch |err| switch (err) {
-        error.SymLinkLeaf => return .{
-            .failed = .{ .text = "refuses to write through a symbolic link" },
-        },
         error.SymLinkParent => return .{
             .failed = .{ .text = "a parent folder is a symbolic link" },
         },

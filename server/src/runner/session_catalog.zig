@@ -8490,3 +8490,67 @@ test "ledger tools: unanswered diagnostics do not give a clean check" {
     ;
     try reference_success(try project.run("unanswered-check", code, true), "unanswered-not-clean");
 }
+
+test "pw3 n1: native write and edit refuse when gate allowed without a handle" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "existing.txt", .data = "before\n" });
+
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var fake_clock: @import("../clock.zig").FakeClock = .{};
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = fake_clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .home = root,
+        .env = &.{},
+        .spill_dir = root,
+        .bash = "",
+    });
+    defer harness.deinit();
+    var view: HarnessView = try .init(gpa, harness.tool_catalog());
+    defer view.deinit(gpa);
+
+    const StubGate = struct {
+        fn check(_: ?*anyopaque, _: seam.ToolCall) seam.GateResult {
+            return .allow;
+        }
+    };
+    var tool: AgentTool = .{
+        .gpa = gpa,
+        .io = io,
+        .catalog = view.catalog(),
+        .gate = .{ .check_fn = StubGate.check },
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const tools_iface = tool.tools();
+
+    const w_res = tools_iface.run(arena, .{
+        .id = "c1",
+        .name = "codemode",
+        .args_json = "{\"code\":\"tools.write{path='blocked.txt',content='x'}\"}",
+    }, &stop);
+    try testing.expect(w_res.is_error);
+    try testing.expect(std.mem.find(u8, w_res.text, "cannot bind") != null);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "blocked.txt", .{}));
+
+    const e_res = tools_iface.run(arena, .{
+        .id = "c2",
+        .name = "codemode",
+        .args_json = "{\"code\":\"tools.edit{path='existing.txt',oldText='before',newText='after'}\"}",
+    }, &stop);
+    try testing.expect(e_res.is_error);
+    try testing.expect(std.mem.find(u8, e_res.text, "cannot bind") != null);
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("before\n", try tmp.dir.readFile(io, "existing.txt", &buf));
+}

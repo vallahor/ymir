@@ -649,6 +649,7 @@ const Up = struct {
     stop: ?*const std.atomic.Value(bool),
     /// Bound write target held open while waiting for the parent's approval answer.
     write_target: ?WriteTarget = null,
+    needs_write_target: bool = false,
 };
 
 const Decided = union(enum) {
@@ -662,7 +663,10 @@ const Asked = struct {
     nonce: [approval.NONCE_HEX_BYTES]u8,
     begun: approval.Begin,
     write_target: ?WriteTarget = null,
+    needs_write_target: bool = false,
 };
+
+const MISSING_HANDLE_DENY = "Blocked by a hard lock: cannot bind write target to its parent folder";
 
 /// The decision on one call; the texts are valid until the next call. A worker's ask
 /// waits for its chain's answer without the gate's lock.
@@ -941,6 +945,9 @@ fn decide_locked(
         } } };
     }
     if (outcome.decision == .allow) {
+        if (keep_handle and outcome.write_target == null) {
+            return .{ .result = .{ .result = .{ .deny = MISSING_HANDLE_DENY } } };
+        }
         const bound = if (outcome.write_target) |t|
             try t.dupe_paths(target_arena.?)
         else
@@ -956,6 +963,9 @@ fn decide_locked(
     if (gate.session == .worker and gate.asker != null and outcome.decision == .deny and
         outcome.verdict.decision == .ask)
     {
+        if (keep_handle and outcome.write_target == null) {
+            return .{ .result = .{ .result = .{ .deny = MISSING_HANDLE_DENY } } };
+        }
         // The ask goes up: its audit row is an ask that the chain's answer closes.
         var as_ask = outcome;
         as_ask.decision = .ask;
@@ -967,6 +977,7 @@ fn decide_locked(
             gate.policy.ask_timeout_ms,
             gate.policy.unattended,
         );
+        up.needs_write_target = keep_handle;
         if (outcome.write_target) |t| {
             up.write_target = try t.dupe_paths(target_arena.?);
             target_handed_off = true;
@@ -978,6 +989,9 @@ fn decide_locked(
         .model => try gate.guided(arena, &outcome),
         .user => outcome.text,
     } } } };
+    if (keep_handle and outcome.write_target == null) {
+        return .{ .result = .{ .result = .{ .deny = MISSING_HANDLE_DENY } } };
+    }
     assert(gate.session == .main);
     assert(outcome.verdicts.len == outcome.actions.len);
     var asked: std.ArrayList(u8) = .empty;
@@ -1144,6 +1158,7 @@ fn ask_post(gate: *PolicyGate, scratch: std.mem.Allocator, up: Up) std.mem.Alloc
         .nonce = undefined,
         .begun = undefined,
         .write_target = write_target,
+        .needs_write_target = up.needs_write_target,
     };
     const nonce = approval.nonce_new(gate.io, &asked.nonce);
     // The body carries the asker's deadline: the holder's queue ends the ask there too.
@@ -1209,6 +1224,9 @@ fn ask_settle_bound(
         ) catch |err| std.log.warn("policy: the audit answer was not written: {t}", .{err});
     };
     if (got.allowed()) {
+        if (asked.needs_write_target and asked.write_target == null) {
+            return .{ .result = .{ .deny = MISSING_HANDLE_DENY } };
+        }
         const target = asked.write_target;
         asked.write_target = null;
         target_handed_off = true;
@@ -3360,7 +3378,7 @@ test "policy gate: a plugin tool with no rule follows the mode" {
     }) == .ask);
 }
 
-test "policy gate: check_bound binds parent, refuses leaf link, keeps deny reason" {
+test "policy gate: check_bound binds parent, writes through allowed leaf link, keeps deny" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
@@ -3380,6 +3398,8 @@ test "policy gate: check_bound binds parent, refuses leaf link, keeps deny reaso
     const denied_dir = try std.fs.path.join(arena, &.{ base, "denied" });
     try tmp.dir.symLink(io, secret, "work/to_denied.txt", .{});
     try tmp.dir.symLink(io, "real.txt", "work/to_allowed.txt", .{});
+    try tmp.dir.symLink(io, "loop_b", "work/loop_a", .{});
+    try tmp.dir.symLink(io, "loop_a", "work/loop_b", .{});
 
     var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = work_root });
     policy.role = .worker;
@@ -3398,22 +3418,38 @@ test "policy gate: check_bound binds parent, refuses leaf link, keeps deny reaso
     try testing.expect(denied_bound.write_target == null);
     try testing.expect(std.mem.find(u8, denied_bound.result.deny, "role worker") != null);
 
-    // 2. Leaf symlink to an allowed file inside workspace is refused as a symbolic link.
+    // 2. Leaf symlink to an allowed file binds to the real target's parent and writes through.
     var link_bound = gate.agent_gate().check_bound(arena, .{
         .id = "b2",
         .name = "write",
-        .args = "{\"path\":\"to_allowed.txt\",\"content\":\"x\"}",
+        .args = "{\"path\":\"to_allowed.txt\",\"content\":\"updated\"}",
     });
     defer link_bound.deinit(io);
-    try testing.expect(link_bound.result == .deny);
-    try testing.expect(link_bound.write_target == null);
+    try testing.expect(link_bound.result == .allow);
+    try testing.expect(link_bound.write_target != null);
+    try testing.expectEqualStrings("real.txt", link_bound.write_target.?.leaf);
+    try link_bound.write_target.?.write_atomic(io, "updated\n");
+    const link_st = try tmp.dir.statFile(io, "work/to_allowed.txt", .{ .follow_symlinks = false });
+    try testing.expectEqual(std.Io.File.Kind.sym_link, link_st.kind);
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("updated\n", try tmp.dir.readFile(io, "work/real.txt", &buf));
+
+    // 3. Symlink loop is refused with the unresolved-link hard lock.
+    var loop_bound = gate.agent_gate().check_bound(arena, .{
+        .id = "b3",
+        .name = "write",
+        .args = "{\"path\":\"loop_a\",\"content\":\"x\"}",
+    });
+    defer loop_bound.deinit(io);
+    try testing.expect(loop_bound.result == .deny);
+    try testing.expect(loop_bound.write_target == null);
     try testing.expect(
-        std.mem.find(u8, link_bound.result.deny, "cannot write through a symbolic link") != null,
+        std.mem.find(u8, loop_bound.result.deny, "cannot resolve link target") != null,
     );
 
-    // 3. Normal write binds real parent handle; swapping parent after check keeps write off denied.
+    // 4. Normal write binds real parent handle; swapping parent after check keeps write off denied.
     var ok_bound = gate.agent_gate().check_bound(arena, .{
-        .id = "b3",
+        .id = "b4",
         .name = "write",
         .args = "{\"path\":\"sub/out.txt\",\"content\":\"ok\"}",
     });
@@ -3424,6 +3460,5 @@ test "policy gate: check_bound binds parent, refuses leaf link, keeps deny reaso
     try tmp.dir.symLink(io, denied_dir, "work/sub", .{ .is_directory = true });
     try ok_bound.write_target.?.write_atomic(io, "ok\n");
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "denied/out.txt", .{}));
-    var buf: [16]u8 = undefined;
     try testing.expectEqualStrings("ok\n", try tmp.dir.readFile(io, "work/sub_old/out.txt", &buf));
 }

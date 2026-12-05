@@ -147,6 +147,8 @@ pub const Context = struct {
     spill_file: []const u8 = "",
     /// Policy-checked write target borrowed for the call; null when called unbound.
     write_target: ?WriteTarget = null,
+    /// When `.required`, a policy gate ran and native writes refuse if `write_target` is null.
+    bound_mode: write_target.BoundMode = .optional,
 };
 
 /// The arguments of one call: a JSON object.
@@ -489,10 +491,20 @@ pub fn file_error(
         error.FileNotFound => fail(arena, "{s}: no such file", .{path}),
         error.IsDir => fail(arena, "{s} is a folder: use ls", .{path}),
         error.NotDir => fail(arena, "{s}: a part of the path is not a folder", .{path}),
-        error.SymLinkLeaf => fail(arena, "{s}: refuses to write through a symbolic link", .{path}),
         error.SymLinkParent => fail(arena, "{s}: a parent folder is a symbolic link", .{path}),
         error.NotRegularFile => fail(arena, "{s}: not a regular file", .{path}),
-        error.UnresolvedLink => fail(arena, "{s}: cannot resolve link target", .{path}),
+        error.UnresolvedLink => fail(
+            arena,
+            "{s}: cannot resolve link target (link loop or too many links)",
+            .{path},
+        ),
+        error.CannotBind => fail(
+            arena,
+            "{s}: cannot bind write target to its parent folder",
+            .{path},
+        ),
+        error.BadPathName => fail(arena, "{s}: invalid file path", .{path}),
+        error.NameTooLong => fail(arena, "{s}: path is too long or too deep", .{path}),
         error.AccessDenied, error.PermissionDenied => fail(
             arena,
             "{s}: permission denied",
@@ -1212,6 +1224,7 @@ const ActiveTarget = struct {
         full: []const u8,
     ) write_target.UnboundError!ActiveTarget {
         if (context.write_target) |bound| return .{ .target = bound, .owned = false };
+        if (context.bound_mode == .required) return error.CannotBind;
         return .{ .target = try write_target.open(arena, context.io, full), .owned = true };
     }
 
@@ -1461,7 +1474,12 @@ fn edit_batch(
     const full = try resolve(arena, context, path);
     const shown_path = display(context, full);
     var active = ActiveTarget.acquire(arena, context, full) catch |err| switch (err) {
-        error.SymLinkParent, error.UnresolvedLink => return file_error(arena, shown_path, err),
+        error.SymLinkParent,
+        error.UnresolvedLink,
+        error.CannotBind,
+        error.BadPathName,
+        error.NameTooLong,
+        => return file_error(arena, shown_path, err),
         else => return open_error(arena, context, "read", full, err),
     };
     defer active.deinit(context.io);
@@ -5865,7 +5883,7 @@ test "harness files: a patch counts only the changed lines of a long file" {
     try testing.expectEqual(2, counts[1]);
 }
 
-test "harness files: an edit and a write keep the file mode and refuse a link leaf" {
+test "harness files: an edit and a write keep the file mode and write through a link" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -5892,15 +5910,12 @@ test "harness files: an edit and a write keep the file mode and refuse a link le
     try dir.symLink(io, "real/conf.txt", "conf.txt", .{});
     const linked = try fixture.call(edit, "{\"path\":\"conf.txt\",\"oldText\":\"x = 1\"," ++
         "\"newText\":\"x = 2\"}", false);
-    try testing.expect(linked.failed);
-    try testing.expectEqualStrings(
-        "conf.txt: refuses to write through a symbolic link" ++ edit_match.NOTHING_WRITTEN,
-        linked.text,
-    );
+    try testing.expect(!linked.failed);
+    try testing.expectEqualStrings("Edited conf.txt (1 change)", linked.text);
     const link = try dir.statFile(io, "conf.txt", .{ .follow_symlinks = false });
     try testing.expectEqual(Io.File.Kind.sym_link, link.kind);
     var buffer: [16]u8 = undefined;
-    try testing.expectEqualStrings("x = 1\n", try dir.readFile(io, "real/conf.txt", &buffer));
+    try testing.expectEqualStrings("x = 2\n", try dir.readFile(io, "real/conf.txt", &buffer));
 }
 
 test "harness files: the details of a write and an edit carry the unified patch" {
@@ -9593,6 +9608,8 @@ test "harness files: ranked_files handles ../ path queries folders-first without
 test "bound write: leaf symlink to denied file is refused and target stays unchanged" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const Policy = @import("../policy/layers.zig").Policy;
+    const Clock = @import("../clock.zig");
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9606,18 +9623,60 @@ test "bound write: leaf symlink to denied file is refused and target stays uncha
     const work_root = try std.fs.path.join(arena, &.{ base, "work" });
     const secret = try std.fs.path.join(arena, &.{ base, "denied/secret.txt" });
     try tmp.dir.symLink(io, secret, "work/link.txt", .{});
-    const ctx: Context = .{ .io = io, .root = work_root, .home = base };
+
+    var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = work_root });
+    policy.role = .worker;
+    var fake_clock: Clock.FakeClock = .{};
+    var gate = PolicyGate.init(testing.allocator, io, policy, .worker, fake_clock.clock());
+    defer gate.deinit();
+
+    // 1. Existing leaf symlink to denied file is refused by policy gate (no handle returned).
+    var denied_w = gate.agent_gate().check_bound(arena, .{
+        .id = "l1",
+        .name = "write",
+        .args = "{\"path\":\"link.txt\",\"content\":\"pwned\\n\"}",
+    });
+    defer denied_w.deinit(io);
+    try testing.expect(denied_w.result == .deny);
+    try testing.expect(denied_w.write_target == null);
+
+    var denied_e = gate.agent_gate().check_bound(arena, .{
+        .id = "l2",
+        .name = "edit",
+        .args = "{\"path\":\"link.txt\",\"oldText\":\"keep\",\"newText\":\"pwned\"}",
+    });
+    defer denied_e.deinit(io);
+    try testing.expect(denied_e.result == .deny);
+    try testing.expect(denied_e.write_target == null);
+
+    // 2. Leaf swapped for a symlink to denied file AFTER check is refused by bound write/edit.
+    var allowed = gate.agent_gate().check_bound(arena, .{
+        .id = "l3",
+        .name = "write",
+        .args = "{\"path\":\"swapped.txt\",\"content\":\"pwned\\n\"}",
+    });
+    defer allowed.deinit(io);
+    try testing.expect(allowed.result == .allow);
+    try testing.expect(allowed.write_target != null);
+    try tmp.dir.symLink(io, secret, "work/swapped.txt", .{});
+    const ctx: Context = .{
+        .io = io,
+        .root = work_root,
+        .home = base,
+        .write_target = allowed.write_target,
+        .bound_mode = .required,
+    };
     const write_res = try write(
         arena,
         &ctx,
-        Args.parse(arena, "{\"path\":\"link.txt\",\"content\":\"pwned\\n\"}"),
+        Args.parse(arena, "{\"path\":\"swapped.txt\",\"content\":\"pwned\\n\"}"),
         false,
     );
     try testing.expect(write_res.failed);
     const edit_res = try edit(
         arena,
         &ctx,
-        Args.parse(arena, "{\"path\":\"link.txt\",\"oldText\":\"keep\",\"newText\":\"pwned\"}"),
+        Args.parse(arena, "{\"path\":\"swapped.txt\",\"oldText\":\"keep\",\"newText\":\"pwned\"}"),
         false,
     );
     try testing.expect(edit_res.failed);
@@ -9683,4 +9742,28 @@ test "bound write: parent folder swapped for link to denied folder after check" 
     );
     const st = try tmp.dir.statFile(io, "work/sub_old/out.txt", .{});
     try testing.expectEqual(@as(u32, 0o755), @as(u32, st.permissions.toMode() & 0o777));
+}
+
+test "pw3 bad path: over 128 parts or NUL refuses with path error, not is a folder" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const io = testing.io;
+
+    // 130 nested parts exceeds PARTS_MAX (128).
+    var deep: std.ArrayList(u8) = .empty;
+    for (0..130) |_| try deep.appendSlice(arena, "a/");
+    try deep.appendSlice(arena, "f.txt");
+    const args = try arena.print("{{\"path\":\"{s}\",\"content\":\"x\"}}", .{deep.items});
+    const res = try fixture.call(write, args, false);
+    try testing.expect(res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "is a folder") == null);
+    try testing.expect(std.mem.find(u8, res.text, "path is too long or too deep") != null);
+
+    // Direct write_target.open on NUL byte or over 128 parts returns BadPathName / NameTooLong.
+    const with_nul = try arena.print("{s}/bad\x00name.txt", .{fixture.context.root});
+    try testing.expectError(error.BadPathName, write_target.open(arena, io, with_nul));
+    const deep_abs = try std.fs.path.join(arena, &.{ fixture.context.root, deep.items });
+    try testing.expectError(error.NameTooLong, write_target.open(arena, io, deep_abs));
 }

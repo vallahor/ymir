@@ -79,10 +79,19 @@ pub const WriteError = ParentError || error{
     PipeBusy,
 };
 
+/// Whether a native write caller must carry a policy-bound `WriteTarget`.
+pub const BoundMode = enum {
+    /// No policy gate ran: the harness may open an unbound target directly.
+    optional,
+    /// A policy gate ran: a missing `WriteTarget` must be refused instead of reopening by name.
+    required,
+};
+
 /// Errors when opening an unbound target directly from an absolute path.
 pub const UnboundError = ParentError || error{
     OutOfMemory,
     UnresolvedLink,
+    CannotBind,
     IsDir,
 };
 
@@ -175,22 +184,30 @@ pub const ResolveOptions = struct {
 };
 
 pub const BoundInfo = struct {
-    /// Canonical absolute path to check against hard locks and policy rules.
+    /// Canonical absolute path taken from the opened handle to check against policy rules.
     policy_path: []const u8,
-    /// Present when `keep_handle` is true and a parent/ancestor handle was opened.
+    /// Present when `keep_handle` is true.
     target: ?WriteTarget = null,
-    /// True when the leaf entry inside the real parent is a symbolic link or reparse point.
-    leaf_is_link: bool = false,
 };
 
 pub const Resolved = union(enum) {
     bound: BoundInfo,
+    /// Path is a volume root (or a link resolving to a volume root), not a writable file.
+    is_dir: []const u8,
+    /// Path is empty, relative, contains a NUL byte, or has an invalid volume prefix.
+    bad_path,
+    /// Path has more than `PARTS_MAX` components.
+    path_too_deep,
     /// Symlink loop or chain longer than `LINK_HOPS_MAX`.
     unresolved_link,
+    /// Could not open the volume root or query the real path of the opened directory handle.
+    cannot_bind,
 };
 
 /// Resolves `path` for a native write by walking from the volume root with open directory
-/// handles before constructing `policy_path`. When `options.keep_handle` is true, ownership of
+/// handles and querying the kernel real path of the opened handle before constructing
+/// `policy_path`. Leaf symlinks are followed (up to `LINK_HOPS_MAX`) so the returned handle binds
+/// the real target's parent directory. When `options.keep_handle` is true, ownership of
 /// `bound.target.?.base_dir` transfers to the caller.
 pub fn resolve(
     arena: Allocator,
@@ -198,26 +215,23 @@ pub fn resolve(
     path: []const u8,
     options: ResolveOptions,
 ) Allocator.Error!Resolved {
-    if (path.len == 0 or !std.fs.path.isAbsolute(path)) {
-        return .{ .bound = .{ .policy_path = path } };
-    }
+    if (path.len == 0 or !std.fs.path.isAbsolute(path)) return .bad_path;
     const parsed = parse_absolute(arena, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidPath => return .{ .bound = .{ .policy_path = path } },
+        error.BadPathName => return .bad_path,
+        error.NameTooLong => return .path_too_deep,
     };
-    if (parsed.parts.len == 0) {
-        return .{ .bound = .{ .policy_path = parsed.volume } };
-    }
+    if (parsed.parts.len == 0) return .{ .is_dir = parsed.volume };
     var walked = try walk_parent(arena, io, parsed.volume, parsed.parts, 0, options.keep_handle);
     switch (walked) {
         .unresolved_link => return .unresolved_link,
-        .fallback => return .{ .bound = .{ .policy_path = path } },
+        .cannot_bind => return .cannot_bind,
+        .is_dir => |vol| return .{ .is_dir = vol },
         .done => |*info| {
             errdefer if (info.dir) |dir| dir.close(io);
-            const target_real = try build_full_path(
+            const target_real = try build_path_from_base(
                 arena,
-                info.volume,
-                info.canonical,
+                info.base_real,
                 info.missing,
                 info.leaf,
             );
@@ -225,55 +239,32 @@ pub fn resolve(
                 ""
             else
                 try std.mem.join(arena, "/", info.missing);
-            if (!info.leaf_is_link) {
-                const target: ?WriteTarget = if (info.dir) |dir| .{
-                    .base_dir = dir,
-                    .missing_dirs = missing_joined,
-                    .leaf = info.leaf,
-                    .real_path = target_real,
-                } else null;
-                return .{ .bound = .{
-                    .policy_path = target_real,
-                    .target = target,
-                    .leaf_is_link = false,
-                } };
-            }
-            // The leaf itself is a link: resolve where it points so hard locks and policy rules
-            // check its destination, while keeping the handle pinned to the link's parent.
-            const policy_path = try resolve_link_chain(
-                arena,
-                io,
-                info.volume,
-                info.canonical,
-                info.leaf_target,
-                1,
-            ) orelse {
-                if (info.dir) |dir| dir.close(io);
-                return .unresolved_link;
-            };
             const target: ?WriteTarget = if (info.dir) |dir| .{
                 .base_dir = dir,
-                .missing_dirs = "",
+                .missing_dirs = missing_joined,
                 .leaf = info.leaf,
                 .real_path = target_real,
             } else null;
             return .{ .bound = .{
-                .policy_path = policy_path,
+                .policy_path = target_real,
                 .target = target,
-                .leaf_is_link = true,
             } };
         },
     }
 }
 
 /// Opens an unbound `WriteTarget` directly from an absolute path (for callers running without
-/// a policy gate). Refuses unresolved link chains and root paths.
+/// a policy gate). Refuses unresolved link chains, bad paths and root paths.
 pub fn open(arena: Allocator, io: Io, path: []const u8) UnboundError!WriteTarget {
     if (path.len == 0 or !std.fs.path.isAbsolute(path)) return error.BadPathName;
     const resolved = try resolve(arena, io, path, .{ .keep_handle = true });
     return switch (resolved) {
         .unresolved_link => error.UnresolvedLink,
-        .bound => |info| info.target orelse error.IsDir,
+        .cannot_bind => error.CannotBind,
+        .is_dir => error.IsDir,
+        .bad_path => error.BadPathName,
+        .path_too_deep => error.NameTooLong,
+        .bound => |info| info.target.?,
     };
 }
 
@@ -428,19 +419,19 @@ const ParsedPath = struct {
 fn parse_absolute(
     arena: Allocator,
     path: []const u8,
-) (Allocator.Error || error{InvalidPath})!ParsedPath {
-    if (std.mem.findScalar(u8, path, 0) != null) return error.InvalidPath;
+) (Allocator.Error || error{ BadPathName, NameTooLong })!ParsedPath {
+    if (std.mem.findScalar(u8, path, 0) != null) return error.BadPathName;
     const volume = switch (builtin.os.tag) {
         .windows => blk: {
             const parsed = std.fs.path.parsePathWindows(u8, path);
             switch (parsed.kind) {
                 .drive_absolute, .unc_absolute => break :blk parsed.root,
-                else => return error.InvalidPath,
+                else => return error.BadPathName,
             }
         },
         else => std.fs.path.parsePathPosix(path).root,
     };
-    if (volume.len == 0) return error.InvalidPath;
+    if (volume.len == 0) return error.BadPathName;
     const rest = path[volume.len..];
     var list: std.ArrayList([]const u8) = .empty;
     const seps: []const u8 = if (builtin.os.tag == .windows) "/\\" else "/";
@@ -451,7 +442,7 @@ fn parse_absolute(
             _ = list.pop();
             continue;
         }
-        if (list.items.len >= PARTS_MAX) return error.InvalidPath;
+        if (list.items.len >= PARTS_MAX) return error.NameTooLong;
         try list.append(arena, part);
     }
     return .{ .volume = volume, .parts = list.items };
@@ -459,16 +450,14 @@ fn parse_absolute(
 
 const WalkOutcome = union(enum) {
     done: struct {
-        volume: []const u8,
         dir: ?Io.Dir,
-        canonical: []const []const u8,
+        base_real: []const u8,
         missing: []const []const u8,
         leaf: []const u8,
-        leaf_is_link: bool,
-        leaf_target: []const u8,
     },
+    is_dir: []const u8,
     unresolved_link,
-    fallback,
+    cannot_bind,
 };
 
 const FolderStep = union(enum) {
@@ -477,6 +466,11 @@ const FolderStep = union(enum) {
     missing,
     not_dir,
     other_err,
+};
+
+const LeafName = union(enum) {
+    name: []const u8,
+    sym_link,
 };
 
 fn walk_parent(
@@ -498,7 +492,7 @@ fn walk_parent(
         const parent_parts = parts[0 .. parts.len - 1];
         const leaf = parts[parts.len - 1];
 
-        var cur_dir = open_volume_root(io, volume) catch return .fallback;
+        var cur_dir = open_volume_root(io, volume) catch return .cannot_bind;
         var close_cur = true;
         defer if (close_cur) cur_dir.close(io);
 
@@ -528,7 +522,7 @@ fn walk_parent(
                         target_text,
                         parts[idx + 1 ..],
                     ) orelse return .unresolved_link;
-                    if (rebuilt.parts.len == 0) return .fallback;
+                    if (rebuilt.parts.len == 0) return .{ .is_dir = rebuilt.volume };
                     volume = rebuilt.volume;
                     parts = rebuilt.parts;
                     restarted = true;
@@ -542,15 +536,42 @@ fn walk_parent(
         }
         if (restarted) continue;
 
-        var leaf_is_link = false;
-        var leaf_target: []const u8 = "";
         if (missing.len == 0) {
             var link_buf: [std.fs.max_path_bytes]u8 = undefined;
             if (try_read_leaf_link(io, cur_dir, leaf, &link_buf)) |link_text| {
-                leaf_is_link = true;
-                leaf_target = try arena.dupe(u8, link_text);
+                if (hops >= LINK_HOPS_MAX) return .unresolved_link;
+                hops += 1;
+                const rebuilt = try apply_link(
+                    arena,
+                    volume,
+                    canonical.items,
+                    link_text,
+                    &.{},
+                ) orelse return .unresolved_link;
+                if (rebuilt.parts.len == 0) return .{ .is_dir = rebuilt.volume };
+                volume = rebuilt.volume;
+                parts = rebuilt.parts;
+                continue;
             } else if (is_leaf_link_only(io, cur_dir, leaf)) {
                 return .unresolved_link;
+            }
+        }
+
+        // Take the checked directory path directly from the opened handle so case-insensitive
+        // spellings and Windows 8.3 short names resolve to their real on-disk names.
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const base_len = cur_dir.realPath(io, &dir_buf) catch return .cannot_bind;
+        const base_real = try arena.dupe(u8, dir_buf[0..base_len]);
+
+        var real_leaf = leaf;
+        if (missing.len == 0) {
+            switch (try resolve_real_leaf(arena, io, cur_dir, base_real, leaf)) {
+                .name => |name| real_leaf = name,
+                .sym_link => {
+                    if (hops >= LINK_HOPS_MAX) return .unresolved_link;
+                    hops += 1;
+                    continue;
+                },
             }
         }
 
@@ -560,66 +581,61 @@ fn walk_parent(
         } else null;
 
         return .{ .done = .{
-            .volume = volume,
             .dir = out_dir,
-            .canonical = canonical.items,
+            .base_real = base_real,
             .missing = missing,
-            .leaf = leaf,
-            .leaf_is_link = leaf_is_link,
-            .leaf_target = leaf_target,
+            .leaf = real_leaf,
         } };
     }
     return .unresolved_link;
 }
 
-/// Resolves a leaf symlink target (which may itself point through more symlinks or parent links)
-/// to its canonical policy path. Returns `null` when hops exceed `LINK_HOPS_MAX`.
-fn resolve_link_chain(
+/// Returns the on-disk spelling of an existing non-link leaf inside `dir` by querying the kernel
+/// on a no-follow handle. When `leaf` does not exist yet, returns the typed `leaf` unchanged.
+fn resolve_real_leaf(
     arena: Allocator,
     io: Io,
-    parent_volume: []const u8,
-    parent_canonical: []const []const u8,
-    first_target: []const u8,
-    initial_hops: u32,
-) Allocator.Error!?[]const u8 {
-    var volume = parent_volume;
-    var canonical = parent_canonical;
-    var link_target = first_target;
-    var hops = initial_hops;
-
-    while (hops <= LINK_HOPS_MAX) {
-        const rebuilt = try apply_link(arena, volume, canonical, link_target, &.{}) orelse
-            return null;
-        if (rebuilt.parts.len == 0) return rebuilt.volume;
-        const walked = try walk_parent(arena, io, rebuilt.volume, rebuilt.parts, hops, false);
-        switch (walked) {
-            .unresolved_link => return null,
-            .fallback => return try build_full_path(
-                arena,
-                rebuilt.volume,
-                rebuilt.parts[0 .. rebuilt.parts.len - 1],
-                &.{},
-                rebuilt.parts[rebuilt.parts.len - 1],
-            ),
-            .done => |info| {
-                if (!info.leaf_is_link) {
-                    return try build_full_path(
-                        arena,
-                        info.volume,
-                        info.canonical,
-                        info.missing,
-                        info.leaf,
-                    );
-                }
-                if (hops >= LINK_HOPS_MAX) return null;
-                hops += 1;
-                volume = info.volume;
-                canonical = info.canonical;
-                link_target = info.leaf_target;
-            },
-        }
+    dir: Io.Dir,
+    base_real: []const u8,
+    leaf: []const u8,
+) Allocator.Error!LeafName {
+    if (open_read_nofollow_in(io, dir, leaf)) |opened| {
+        defer opened.file.close(io);
+        var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const len = opened.file.realPath(io, &file_buf) catch return .{ .name = leaf };
+        const base = std.fs.path.basename(file_buf[0..len]);
+        if (valid_leaf(base)) return .{ .name = try arena.dupe(u8, base) };
+        return .{ .name = leaf };
+    } else |err| switch (err) {
+        error.SymLinkLeaf => return .sym_link,
+        error.FileNotFound => return .{ .name = leaf },
+        error.IsDir => {
+            const sub = dir.openDir(io, leaf, .{ .follow_symlinks = false }) catch
+                return .{ .name = leaf };
+            defer sub.close(io);
+            if (builtin.os.tag == .windows and is_reparse_handle(sub.handle)) return .sym_link;
+            var sub_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const len = sub.realPath(io, &sub_buf) catch return .{ .name = leaf };
+            const base = std.fs.path.basename(sub_buf[0..len]);
+            if (valid_leaf(base)) return .{ .name = try arena.dupe(u8, base) };
+            return .{ .name = leaf };
+        },
+        error.AccessDenied, error.PermissionDenied => {
+            _ = stat_leaf_nofollow(io, dir, leaf) catch |stat_err| {
+                if (stat_err == error.SymLinkLeaf) return .sym_link;
+                return .{ .name = leaf };
+            };
+            var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const len = dir.realPathFile(io, leaf, &file_buf) catch return .{ .name = leaf };
+            const full = file_buf[0..len];
+            const parent = std.fs.path.dirname(full) orelse return .{ .name = leaf };
+            if (!std.mem.eql(u8, parent, base_real)) return .{ .name = leaf };
+            const base = std.fs.path.basename(full);
+            if (valid_leaf(base)) return .{ .name = try arena.dupe(u8, base) };
+            return .{ .name = leaf };
+        },
+        else => return .{ .name = leaf },
     }
-    return null;
 }
 
 fn apply_link(
@@ -629,13 +645,15 @@ fn apply_link(
     link_target: []const u8,
     tail: []const []const u8,
 ) Allocator.Error!?ParsedPath {
+    // Copy link_target into arena so returned slices outlive the caller's stack readLink buffer.
+    const owned_target = try arena.dupe(u8, link_target);
     var volume = cur_volume;
     var parts: std.ArrayList([]const u8) = .empty;
-    var rest = link_target;
-    if (std.fs.path.isAbsolute(link_target)) {
-        const parsed = parse_absolute(arena, link_target) catch |err| switch (err) {
+    var rest = owned_target;
+    if (std.fs.path.isAbsolute(owned_target)) {
+        const parsed = parse_absolute(arena, owned_target) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidPath => return null,
+            error.BadPathName, error.NameTooLong => return null,
         };
         volume = parsed.volume;
         try parts.appendSlice(arena, parsed.parts);
@@ -666,22 +684,16 @@ fn apply_link(
     return .{ .volume = volume, .parts = parts.items };
 }
 
-fn build_full_path(
+fn build_path_from_base(
     arena: Allocator,
-    volume: []const u8,
-    canonical: []const []const u8,
+    base_real: []const u8,
     missing: []const []const u8,
     leaf: []const u8,
 ) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(arena, volume);
+    try out.appendSlice(arena, base_real);
     const sep: u8 = std.fs.path.sep;
     var need_sep = out.items.len > 0 and !std.fs.path.isSep(out.items[out.items.len - 1]);
-    for (canonical) |part| {
-        if (need_sep) try out.append(arena, sep);
-        try out.appendSlice(arena, part);
-        need_sep = true;
-    }
     for (missing) |part| {
         if (need_sep) try out.append(arena, sep);
         try out.appendSlice(arena, part);
