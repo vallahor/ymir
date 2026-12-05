@@ -512,7 +512,7 @@ test "dismiss workers: the menu hides only this owner's rows and tabs, not its r
     var s = try Screen.init();
     defer s.deinit();
     try dismiss_owner(&s);
-    try s.app.side.background.append("other", &.{OTHER});
+    try s.app.side.background.append("other", &.{OTHER}, &.{});
     try s.load_workers(&.{ RUNNING, DONE });
     try s.click("child_0_1");
     s.app.toggle_worker_tab_pin(s.app.active_worker_tab().?);
@@ -573,7 +573,7 @@ test "dismiss workers: a background owner loses its parked tabs without changing
     try s.click("child_1_0");
     s.app.toggle_worker_tab_pin(0);
     try s.app.set_current("root");
-    try s.app.side.background.append("other", &.{OTHER});
+    try s.app.side.background.append("other", &.{OTHER}, &.{});
     try s.load_workers(&.{RUNNING});
     try s.click("child_0_0");
     try T.expectEqual(.worker_read, s.app.take_intent());
@@ -716,7 +716,7 @@ test "dismiss workers: a background row's ended workers go by wall time, with no
     old.ended_ms = ended_ms;
     var recent: client.wire.WorkerInfo = .{ .session = "recent", .state = "done" };
     recent.ended_ms = ended_ms + 15_000;
-    try s.app.side.background.append("other", &.{ OTHER, old, recent });
+    try s.app.side.background.append("other", &.{ OTHER, old, recent }, &.{});
     s.app.wall_ms = ended_ms + 20_000;
     try s.frame();
     try T.expectEqual(2, s.app.listed_worker_count(1));
@@ -790,7 +790,7 @@ test "sidebar worker rows: a background session's worker and nested children sho
     defer s.deinit();
     try dismiss_owner(&s);
     s.app.wall_ms = NOW_MS;
-    try s.app.side.background.append("other", &.{ LEAD, SUB, SUB_DONE });
+    try s.app.side.background.append("other", &.{ LEAD, SUB, SUB_DONE }, &.{});
     try s.frame();
     try expect_row_times(&s, 1);
 }
@@ -1008,13 +1008,14 @@ test "sidebar: a live worker event with every slot taken counts in the +N more r
     s.app.side.first = std.math.maxInt(u32);
     try s.frame();
     try T.expect(std.mem.find(u8, s.t.recorded(), "+1 more") != null);
-    // Its end takes it out of the count; a need-you end moves it to the need-you row.
+    // A need-you end moves it to the need-you row; another end keeps it in the count, as an
+    // ended worker with no row.
     try s.app.update_worker(.{ .session = "w_new", .state = "done", .needs_you = true });
     try T.expectEqual(0, s.app.worker_counts(0).more);
     try T.expectEqual(1, s.app.worker_counts(0).need_you);
     try s.app.update_worker(.{ .session = "w_gone", .state = "running" });
     try s.app.update_worker(.{ .session = "w_gone", .state = "cancelled" });
-    try T.expectEqual(0, s.app.worker_counts(0).more);
+    try T.expectEqual(1, s.app.worker_counts(0).more);
     try T.expectEqual(1, s.app.worker_counts(0).need_you);
 }
 
@@ -1432,4 +1433,62 @@ test "derived display title: sidebar row, hover card and tab for short, long and
     try s.click("child_0_4");
     const long_tab = try row_text_prefix(&s, "worker_tab_0", "K24 elements API gaps");
     try T.expect(std.mem.endsWith(u8, long_tab, "…"));
+}
+
+// no reference test: the reference roster had no slot rule for dismissed workers (user shots
+//   2026-12-05: "+6 more" and no row while 6 workers ran).
+test "sidebar: a dismissed ended worker takes no slot from a running one" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    try s.load_workers(&.{DONE});
+    try s.dismiss("session_0");
+    const slots = @import("worker_tabs.zig").WORKERS_MAX;
+    var rows: [slots + 1]client.wire.WorkerInfo = undefined;
+    var ids: [slots][16]u8 = undefined;
+    for (rows[0..slots], &ids, 0..) |*row, *bytes, i| {
+        const live = i < 6;
+        row.* = .{
+            .session = try std.mem.print(bytes, "w_{d}", .{i}),
+            .state = if (live) "running" else "done",
+        };
+    }
+    rows[slots] = DONE;
+    const partial = s.app.load_workers(&rows);
+    try s.frame();
+    try T.expectEqual(slots, s.app.worker_count());
+    for (rows[0..6]) |row| try T.expect(s.app.workers.find(row.session) != null);
+    try T.expect(s.app.workers.find(DONE.session) == null);
+    try T.expectEqual(0, s.app.worker_counts(0).more);
+    try T.expect(!partial);
+    // The dismissal holds: the next roster still gives the worker no slot.
+    try T.expect(!s.app.load_workers(&rows));
+    try T.expect(s.app.workers.find(DONE.session) == null);
+    try T.expectEqual(0, s.app.worker_counts(0).more);
+}
+
+// no reference test: the reference cut the roster with no "+N more" row (user shots
+//   2026-12-05: "+6 more" and no row while 6 workers ran).
+test "sidebar: running workers get rows before 70 ended ones; +N more counts the rest" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
+    try s.app.set_current("root");
+    var rows: [76]client.wire.WorkerInfo = undefined;
+    var ids: [rows.len][16]u8 = undefined;
+    for (&rows, &ids, 0..) |*row, *bytes, i| {
+        const live = i < 6;
+        row.* = .{
+            .session = try std.mem.print(bytes, "w_{d}", .{i}),
+            .state = if (live) "running" else "done",
+        };
+    }
+    try T.expect(s.app.load_workers(&rows));
+    try s.frame();
+    try T.expect(s.shown("child_0_0"));
+    for (rows[0..6]) |row| try T.expect(s.app.workers.find(row.session) != null);
+    s.app.side.wheeled = true;
+    s.app.side.first = std.math.maxInt(u32);
+    try s.frame();
+    try T.expect(std.mem.find(u8, s.t.recorded(), "+12 more") != null);
 }

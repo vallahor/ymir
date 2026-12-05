@@ -33,6 +33,7 @@ const toasts_file = @import("toasts.zig");
 const EndSession = @import("EndSession.zig");
 const Btw = @import("Btw.zig");
 const CleanupDialog = @import("CleanupDialog.zig");
+const worker_tabs = @import("worker_tabs.zig");
 const Allocator = std.mem.Allocator;
 const Client = ymir_client.Client;
 const App = app_file.App;
@@ -73,7 +74,8 @@ const Rosters = @FieldType(@FieldType(App, "side"), "background");
 pub const SessionPage = struct {
     sessions: []const wire.SessionSummary,
     next: ?[]const u8 = null,
-    background: Rosters = .{},
+    /// The workers/list replies; the rosters are built at install, with the dismissals.
+    rosters: [Rosters.OWNERS_MAX][]const wire.WorkerInfo = @splat(&.{}),
     received: [Rosters.OWNERS_MAX]bool = @splat(false),
     partial: bool = false,
 };
@@ -131,10 +133,7 @@ fn fetch_rosters(
             if (err != error.Remote) break;
             continue;
         };
-        page.background.append(summary.id, rows.workers) catch {
-            page.partial = true;
-            continue;
-        };
+        page.rosters[index] = rows.workers;
         page.received[index] = true;
     }
     return page;
@@ -149,18 +148,25 @@ fn install_group(app: *App, page: *const SessionPage, group: u8) app_file.Sessio
     try app.set_project_sessions(page.sessions, group);
     app.side.set_next_cursor(page.next);
     app.side.next_group = group;
-    app.side.background = page.background;
+    app.side.background = .{};
     app.side.folded_workers = @splat(false);
-    if (page.partial) app.composer.set_notice(.info, "Worker list is partial", .{});
+    var partial = page.partial;
     for (page.sessions[0..@min(page.sessions.len, Rosters.OWNERS_MAX)], 0..) |summary, index| {
         if (!page.received[index]) continue;
+        const rows = page.rosters[index];
+        const view = app.view_index(summary.id);
+        // A dismissed ended worker takes no slot from a running one.
+        const dismissed: *const worker_tabs.Dismissals =
+            if (view) |found| &app.views.items[found].dismissed else &.{};
+        app.side.background.append(summary.id, rows, dismissed) catch {
+            partial = true;
+            continue;
+        };
         const row = app.find_session(summary.id) orelse continue;
         if (app.is_current(row)) continue;
-        if (app.view_index(summary.id)) |view| {
-            const range = page.background.range(summary.id);
-            app.views.items[view].dismissed.load_background(&page.background, range);
-        }
+        if (view) |found| app.views.items[found].dismissed.load_background(rows);
     }
+    if (partial) app.composer.set_notice(.info, "Worker list is partial", .{});
 }
 
 /// The first page of the project's sessions, newest first.

@@ -644,7 +644,9 @@ test "worker objective: session/read display title wins over the session name an
     try link.perform(&app, &client, arena.allocator(), .{ .id = "project" });
     try testing.expectEqualStrings("root", app.current().?);
     try testing.expectEqualStrings("Check the parser", app.worker_tab_label(0));
-    try testing.expect(!app.workers.load(&.{ .{ .session = "w2", .state = "done" }, worker }));
+    const roster: []const ymir_client.wire.WorkerInfo =
+        &.{ .{ .session = "w2", .state = "done" }, worker };
+    try testing.expect(!app.workers.load(roster, &.{}));
     try testing.expectEqualStrings("Check the parser", app.worker_tab_label(0));
 }
 
@@ -886,7 +888,7 @@ test "worker tabs: snapshot, preview, pin, resync and close follow session ids" 
     var app: App = .init(testing.allocator);
     defer app.deinit();
     try app.set_current(snap.session.id);
-    try testing.expect(!app.workers.load(snap.workers));
+    try testing.expect(!app.workers.load(snap.workers, &.{}));
     try testing.expectEqual(2, app.worker_count());
     try testing.expectEqual(0, app.worker_tab_count());
     app.open_worker(0);
@@ -902,7 +904,7 @@ test "worker tabs: snapshot, preview, pin, resync and close follow session ids" 
     // Leaving the unpinned w_a tab closes it (user decision 2026-12-02).
     try testing.expectEqual(1, app.worker_tab_count());
     app.activate_worker_tab(0);
-    try testing.expect(!app.workers.load(&.{ snap.workers[1], snap.workers[0] }));
+    try testing.expect(!app.workers.load(&.{ snap.workers[1], snap.workers[0] }, &.{}));
     try testing.expect(app.worker_tab_pinned(0));
     try testing.expectEqualStrings("w_b", app.worker_tab_id(app.active_worker_tab().?));
     app.close_worker_tab(0);
@@ -920,7 +922,7 @@ test "worker tabs: snapshot, preview, pin, resync and close follow session ids" 
     for (&workers, &ids, 0..) |*worker, *bytes, i| {
         worker.* = .{ .session = try std.mem.print(bytes, "w_{d}", .{i}), .state = "done" };
     }
-    try testing.expect(app.workers.load(&workers));
+    try testing.expect(app.workers.load(&workers, &.{}));
     try testing.expectEqual(capacity, app.worker_count());
     try testing.expectEqualStrings("w_1", app.workers.session_id(0));
     try testing.expectEqualStrings("s_2", app.current().?);
