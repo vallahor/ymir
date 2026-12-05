@@ -2255,7 +2255,7 @@ fn draw_chip(
     };
     const icon: ymui.command.Icon = switch (chip.kind) {
         .quote => .message_square,
-        .file => .none,
+        .file => .file,
         .image => .image,
     };
     const file_icon: ?ymui.command.FileIcon = if (chip.kind == .file)
@@ -2266,23 +2266,22 @@ fn draw_chip(
     const hot = chip.ok and if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
     var chip_tree = elements.open(ctx);
     const chip_box = try chip_tree.begin_free(ctx, div().with_id(id).tag(tag).max_w(width_max)
-        .px(.sm).py(.xs).gap(if (file_icon != null) .file_icon_gap else .none).items_center()
+        .px(.sm).py(.xs).gap(.file_icon_gap).items_center()
         .bg(if (hot) .hover else .raised).rounded(.inner).overflow_x_hidden());
-    if (file_icon) |fi| {
-        _ = try ymui.label(ctx, @src(), "", .{
-            .key = .{ .number = key + 10_000 },
-            .role = .small,
-            .color = if (hot) .strong else if (chip.ok) .muted else .faint,
-            .wrap = .none,
-            .file_icon = fi,
-        });
-    }
+    _ = try ymui.label(ctx, @src(), icon.glyph(), .{
+        .key = .{ .number = key + 10_000 },
+        .role = .small,
+        .color = if (hot) .strong else if (chip.ok) .muted else .faint,
+        .wrap = .none,
+        .icon = icon,
+        .icon_size = ymui.Tag.ICON_SIZE,
+        .file_icon = file_icon,
+    });
     _ = try ymui.label(ctx, @src(), chip.label, .{
         .key = .{ .number = key },
         .role = .small,
         .color = if (hot) .strong else if (chip.ok) .text else .faint_text,
         .wrap = .none,
-        .icon = icon,
     });
     chip_box.end(ctx);
     try ymui.Tooltip.new(id).text(chip.tip).side(.above).show(ctx);

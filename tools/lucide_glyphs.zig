@@ -59,8 +59,14 @@ fn new_glyphs(arena: std.mem.Allocator) error{OutOfMemory}![]const NewGlyph {
     try arc(arena, &outline, .{ .x = 20, .y = 19 }, 2, std.math.pi / 2.0, -std.math.pi / 6.0);
     try outline.append(arena, top);
     const triangle = try arena.dupe(Shape, &.{.{ .path = outline.items }});
+    // dot: Lucide `<circle cx="12" cy="12" r="1"/>` with stroke width 2 (a solid disc of radius 2
+    // on the 24-unit grid, matching the inner dot of `circle-dot`).
+    const dot = try arena.dupe(Shape, &.{
+        .{ .circle = .{ .center = .{ .x = 12, .y = 12 }, .radius = 1 } },
+    });
     return arena.dupe(NewGlyph, &.{
         .{ .codepoint = 0xe902, .shapes = triangle },
+        .{ .codepoint = 0xe903, .shapes = dot },
     });
 }
 
@@ -164,10 +170,18 @@ fn stroke(
             const center = to_font(c.center);
             const r = c.radius * UNITS_PER_GRID;
             const outer = try circle_contour(arena, center[0], center[1], r + h, RING_SEGMENTS);
-            const inner = try circle_contour(arena, center[0], center[1], r - h, RING_SEGMENTS);
-            std.mem.reverse(FontPoint, inner.items);
             try contours.append(arena, outer.items);
-            try contours.append(arena, inner.items);
+            if (r > h) {
+                const inner = try circle_contour(
+                    arena,
+                    center[0],
+                    center[1],
+                    r - h,
+                    RING_SEGMENTS,
+                );
+                std.mem.reverse(FontPoint, inner.items);
+                try contours.append(arena, inner.items);
+            }
         },
         .path => |points| {
             for (points, 0..) |point, i| {

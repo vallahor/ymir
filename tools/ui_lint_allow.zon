@@ -3,7 +3,7 @@
     .{ .path = "app/Continuation.zig", .raw_scale = 4 },
     .{ .path = "app/ImagePipeline.zig", .raw_scale = 11 },
     .{ .path = "app/ImagePreview.zig", .raw_scale = 1 },
-    .{ .path = "app/Images.zig", .count = 4, .raw_scale = 2, .raw_fixed = 1 },
+    .{ .path = "app/Images.zig", .count = 4, .raw_scale = 1 },
     .{ .path = "app/TerminalTabs.zig", .count = 4 },
     .{ .path = "app/WorkerProfiles.zig", .raw_scale = 3 },
     .{ .path = "app/app.zig", .count = 18 },

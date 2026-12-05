@@ -8,6 +8,9 @@ const element = @import("element.zig");
 const Context = context.Context;
 const ColorToken = command.ColorToken;
 
+/// The icon size shared by every chip across the kit and screens (12 logical px at scale 1).
+pub const CHIP_ICON_SIZE: command.IconSize = .small;
+
 /// The meaning of a badge or a progress bar; each tone but `neutral` is a theme token.
 pub const Tone = enum(u8) { neutral, accent, success, warning, danger };
 
