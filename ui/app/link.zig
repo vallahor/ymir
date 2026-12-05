@@ -621,7 +621,11 @@ fn older_items(
         .session = try arena.dupe(u8, id),
         .before = try arena.dupe(u8, cursor),
     };
-    const page = try client.call(arena, .@"session/items", params);
+    const page = client.call(arena, .@"session/items", params) catch |err| {
+        view.note_older_failed();
+        return err;
+    };
+    view.clear_older_retry();
     const added = try timeline.prepend(arena, page);
     try view.prepend_rows(app.gpa, added);
 }
