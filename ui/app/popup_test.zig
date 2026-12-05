@@ -880,7 +880,7 @@ test "model picker receiver: anchor, bands, and live choices" {
     const heading = try picker_box(&screen, "palette_provider_band");
     const row = try picker_box(&screen, "palette_selected");
     const band = try picker_box(&screen, "model_thinking");
-    // The widest equal segment can make the card wider than its baseline.
+    // The thinking column beside the list makes the card wider than its baseline.
     try testing.expect(card.width >= 400);
     try testing.expectEqual(chip.x, card.x);
     try testing.expectEqual(chip.y - 4, card.y + card.height);
@@ -890,8 +890,10 @@ test "model picker receiver: anchor, bands, and live choices" {
     try testing.expectEqual(search.y + 40, list.y);
     try testing.expectEqual(24, heading.height);
     try testing.expectEqual(32, row.height);
-    try testing.expectEqual(list.y + list.height, band.y);
-    try testing.expectEqual(band.y + band.height + 6, card.y + card.height);
+    try testing.expectEqual(list.y + list.height + 6, card.y + card.height);
+    try testing.expect(band.x >= list.x + list.width);
+    try testing.expectEqual(card.y + 6, band.y);
+    try testing.expectEqual(card.x + card.width - 6, band.x + band.width);
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "icon=oct_search") != null);
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Live GLM Two\"") != null);
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"glm-second\"") != null);
@@ -915,7 +917,8 @@ test "model picker receiver: anchor, bands, and live choices" {
     try testing.expectEqual(.write_setting, std.meta.activeTag(intent));
     const write = app.palette.write_of(intent.write_setting).?;
     try testing.expectEqualStrings("zai/glm-second", write.value.string);
-    try testing.expect(!app.palette.shown);
+    // Enter on a model keeps the picker open for its thinking level.
+    try testing.expect(app.palette.shown);
 }
 
 // reference: src/gui/app_header.odin:279 (the filter is a focused text area; a click puts the
@@ -1067,6 +1070,96 @@ test "model picker: models that come after it opens fill its list" {
     }
 }
 
+// no reference test: user screenshots 2026-12-05: the segmented Thinking row wrapped "xhigh"
+// to a second line, and a model click closed the picker before its level could be chosen.
+test "model picker: a model click keeps it open; each level is a row of a column beside the list" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    try app.palette.fill(gpa, .{}, .{ .models = &.{
+        .{ .provider = "openai-codex", .id = "gpt-a", .name = "GPT A" },
+        .{ .provider = "openai-codex", .id = "gpt-b", .name = "GPT B" },
+    } }, &.{});
+    app.status.set_setting(.{ .key = "model", .value = .{ .string = "openai-codex/gpt-a" } });
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "model");
+    try screen.settle();
+    try testing.expectEqual(Intent.palette_load, app.take_intent());
+    const card = try picker_box(&screen, "palette");
+    const list = try picker_box(&screen, "model_list");
+    const column = try picker_box(&screen, "model_thinking");
+    try testing.expect(column.x >= list.x + list.width);
+    try testing.expect(column.x + column.width <= card.x + card.width);
+    const first = try picker_box(&screen, "model_effort_adaptive");
+    const levels = .{ "adaptive", "low", "medium", "high", "xhigh" };
+    inline for (levels, 0..) |name, index| {
+        const box = try picker_box(&screen, "model_effort_" ++ name);
+        try testing.expectEqual(first.x, box.x);
+        try testing.expectEqual(first.width, box.width);
+        try testing.expectEqual(32, box.height);
+        try testing.expectEqual(first.y + 32 * @as(f32, index), box.y);
+        try testing.expect(box.width > screen.t.measure_text(.ui, name).width);
+        try testing.expect(box.y + box.height <= card.y + card.height);
+    }
+    // The second model row: below the provider heading (24) and the first row (32).
+    try screen.t.click(.{ .x = list.x + 20, .y = list.y + 24 + 32 + 16 });
+    try screen.settle();
+    const intent = app.take_intent();
+    try testing.expectEqual(.write_setting, std.meta.activeTag(intent));
+    const write = app.palette.write_of(intent.write_setting).?;
+    try testing.expectEqualStrings("openai-codex/gpt-b", write.value.string);
+    try testing.expect(app.palette.shown);
+    try testing.expect(screen.ctx.find_tag("palette") != null);
+    try screen.t.click_tag(screen.ctx, "model_effort_xhigh");
+    try screen.settle();
+    try testing.expectEqual(Intent{ .write_setting = .{ .thinking = .xhigh } }, app.take_intent());
+    try testing.expect(app.palette.shown);
+}
+
+// no reference test: user request 2026-12-05: a search field is empty when it opens again after
+// a pick; a dismissal with no pick still keeps the typed text.
+test "model picker: a pick clears its filter for the next open; a dismissal keeps it" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    try app.palette.fill(gpa, .{}, .{ .models = &.{
+        .{ .provider = "anthropic", .id = "claude-a", .name = "Model A" },
+        .{ .provider = "zai", .id = "glm-first", .name = "Live GLM One" },
+    } }, &.{});
+    app.status.set_setting(.{ .key = "model", .value = .{ .string = "anthropic/claude-a" } });
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "model");
+    try screen.settle();
+    try testing.expectEqual(Intent.palette_load, app.take_intent());
+    try screen.t.write_text("glm");
+    try screen.settle();
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    const intent = app.take_intent();
+    try testing.expectEqual(.write_setting, std.meta.activeTag(intent));
+    const write = app.palette.write_of(intent.write_setting).?;
+    try testing.expectEqualStrings("zai/glm-first", write.value.string);
+    try testing.expect(app.palette.shown);
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(!app.palette.shown);
+    try screen.t.click_tag(screen.ctx, "model");
+    try screen.settle();
+    try testing.expect(app.palette.shown);
+    try testing.expectEqualStrings("", app.palette.filter());
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Model A\"") != null);
+    // Closed with no pick, the picker opens again with the text it had.
+    try screen.t.write_text("model");
+    try screen.settle();
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "model");
+    try screen.settle();
+    try testing.expectEqualStrings("model", app.palette.filter());
+}
+
 fn picker_box(screen: *const Screen, tag: []const u8) !ymui.metrics.Rect {
     const id = screen.ctx.find_tag(tag) orelse return error.PickerTagMissing;
     return screen.ctx.box_of(id) orelse error.PickerBoxMissing;
@@ -1088,7 +1181,8 @@ test "app palette: with no model listed the models level says to type provider/i
     try screen.t.write_text("anthropic/claude-x");
     try screen.t.press_key(.enter, .{});
     try screen.settle();
-    try testing.expect(!app.palette.shown);
+    // A typed model keeps the picker open for its thinking level, as a listed one does.
+    try testing.expect(app.palette.shown);
     try testing.expectEqual(Intent{ .write_setting = .typed }, app.take_intent());
     try testing.expectEqualStrings("anthropic/claude-x", app.palette.typed());
 }
