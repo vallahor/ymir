@@ -1,0 +1,29 @@
+test
++- run test 26 pass, 1 fail (27 total)
+error: 'codemode.helpers.test.codemode helpers: every helper has a usage line and a return text' failed:
+       ====== expected this output: =========
+       check{paths={...}}␃
+       
+       ======== instead found this: =========
+       check{paths={"src/a.zig"}}␃
+       
+       ======================================
+       First difference occurs on line 1:
+       expected:
+       check{paths={...}}
+                    ^ ('\x2e')
+       found:
+       check{paths={"src/a.zig"}}
+                    ^ ('\x22')
+       /Users/vallahor/.asdf/installs/zig/0.17.1/lib/std/testing.zig:696:9: 0x105050b37 in expectEqualStrings (test)
+               return error.TestExpectedEqual;
+               ^
+       /Users/vallahor/projects/ymir/.ymir/local/worktrees/yw_0dcaeca71a3ae035/server/src/codemode/helpers.zig:7619:5: 0x10505118f in test.codemode helpers: every helper has a usage line and a return text (test)
+           try std.testing.expectEqualStrings("check{paths={...}}", SPECS.get(.check).usage);
+           ^
+failed command: ./.zig-cache/o/4a685ed30f7591b2e365a93e46ed9b42/test --cache-dir=./.zig-cache --seed=0x1e40f1b1 --listen=-
+
+Build Summary: 195/197 steps succeeded (1 failed); 55/56 tests passed (1 failed)
+test transitive failure
++- run test 26 pass, 1 fail (27 total)
+
