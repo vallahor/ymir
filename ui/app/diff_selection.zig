@@ -13,12 +13,29 @@ pub const Position = struct {
     }
 };
 
+/// Which side of the Diff view owns a selection.
+pub const Side = enum(u8) {
+    stacked,
+    old,
+    new,
+
+    pub fn includes(side: Side, kind: patch.RowKind) bool {
+        return switch (kind) {
+            .context => true,
+            .removed => side != .new,
+            .added => side != .old,
+            .gap, .note => false,
+        };
+    }
+};
+
 pub const Selection = struct {
     file: u32,
     anchor: Position,
     end: Position,
     lines: bool,
     dragging: bool,
+    side: Side = .stacked,
 
     pub fn is_empty(s: Selection) bool {
         return !s.lines and s.anchor.row == s.end.row and s.anchor.byte == s.end.byte;
@@ -46,10 +63,7 @@ pub const Selection = struct {
         var started = false;
         for (first..last + 1) |index| {
             const i: u32 = @intCast(index);
-            switch (store.row(i).kind) {
-                .gap, .note => continue,
-                .context, .added, .removed => {},
-            }
+            if (!s.side.includes(store.row(i).kind)) continue;
             const line = store.original(i);
             const r = s.range(i, @intCast(line.len)).?;
             if (started) bytes.len += (try ctx.add_text("\n")).len;
@@ -135,6 +149,7 @@ pub fn line_range(selection: Selection, store: *const patch.Store) LineRange {
     var range: LineRange = .{ .first = 0, .last = 0, .old = true };
     for (first..last + 1) |i| {
         const row = store.row(@intCast(i));
+        if (!selection.side.includes(row.kind)) continue;
         switch (row.kind) {
             .gap, .note => continue,
             .removed => if (!range.old) continue,
@@ -164,7 +179,9 @@ pub fn reference(
     const last = @max(selection.anchor.row, selection.end.row);
     for (first..last + 1) |index| {
         const i: u32 = @intCast(index);
-        const mark: u8 = switch (store.row(i).kind) {
+        const kind = store.row(i).kind;
+        if (selection.side != .stacked and !selection.side.includes(kind)) continue;
+        const mark: u8 = switch (kind) {
             .context => ' ',
             .removed => '-',
             .added => '+',
