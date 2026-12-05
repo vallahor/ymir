@@ -1365,6 +1365,67 @@ test "workers tools: plan with a create action shows the outline" {
     try testing.expect(!created.failed);
 }
 
+test "workers tools: plan create adds a design step and keeps uses and who" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const created = try rig.go("text(tools.plan{action='create', title='Ship', steps={" ++
+        "{title='build', design=true, accept={'tests pass'}, task='Build it.', " ++
+        "scout_skip='no files'}, {title='docs', uses={1}, who='main'}}})");
+    try testing.expect(!created.failed);
+    // The design step comes before its work step; needs and uses name the work steps.
+    try testing.expectEqualStrings("P1 \"Ship\" (open, 0/3 done)\n" ++
+        "  [>] 1 Design: build · 0/4 criteria passed\n" ++
+        "  [ ] 2 build · needs 1 · 0/1 criteria passed\n" ++
+        "  [ ] 3 docs · main · uses 2\n" ++
+        // The task of input 1 belongs to its work step, which waits for the design.
+        "step 2: worker: not started: step 2 needs step [1] to end first", created.text);
+    const made = (try planner.load(rig.planner_db, rig.arena.allocator(), 1)) orelse
+        return error.TestUnexpectedResult;
+    const design = [_][]const u8{
+        "Invariants listed",
+        "Design recorded in notes",
+        "Tests include failure cases",
+        "Reviewer approved",
+    };
+    try testing.expectEqual(design.len, made.steps[0].criteria.len);
+    for (design, made.steps[0].criteria) |want, criterion| {
+        try testing.expectEqualStrings(want, criterion.text);
+    }
+}
+
+test "workers tools: plan create refusals name the limit and say that no plan was made" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const cases = [_][2][]const u8{
+        .{
+            "{\"action\":\"create\",\"title\":\" \",\"steps\":[\"a\"]}",
+            "plan create needs a title.",
+        },
+        .{
+            // Eight steps and one design step are nine steps.
+            "{\"action\":\"create\",\"title\":\"t\",\"steps\":[{\"title\":\"1\",\"design\":true}," ++
+                "\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\"]}",
+            "plan create: 9 steps (design steps count), the most a plan has is 8: a plan is " ++
+                "one delivery. Split the work into plans of at most 8 steps, or merge steps. " ++
+                "No plan was made and none was replaced.",
+        },
+        .{
+            "{\"action\":\"create\",\"title\":\"t\",\"steps\":[\"a\",{\"title\":\"b\",\"accept\":" ++
+                "[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\"]}]}",
+            "plan create: step 2 has 9 accept criteria, at most 8. No plan was made.",
+        },
+    };
+    for (cases) |case| {
+        const result = try rig.coordinator.call(arena, .plan, case[0]);
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings(case[1], result.text);
+        try testing.expectEqual(0, rig.coordinator.caller.plan);
+    }
+}
+
 test "workers tools: plan lists, records a decision and drops the plan" {
     var rig: Rig = undefined;
     try rig.init();

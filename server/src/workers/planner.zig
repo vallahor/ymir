@@ -49,9 +49,20 @@ pub const StepIn = struct {
     accept: []const []const u8 = &.{},
     /// Steps (1-based) this one needs ended first.
     needs: []const u32 = &.{},
+    /// Steps (1-based) whose work this one builds on.
+    uses: []const u32 = &.{},
     /// The skill names its owner works with, one per line.
     skills: []const u8 = "",
+    /// A design step comes before this step, and this step needs it.
+    design: bool = false,
 };
+
+/// The steps a plan of `steps` gets: each design step counts.
+pub fn expanded_count(steps: []const StepIn) usize {
+    var count = steps.len;
+    for (steps) |step| count += @intFromBool(step.design);
+    return count;
+}
 
 pub const Criterion = struct {
     text: []const u8,
@@ -131,13 +142,16 @@ pub fn create(
 ) Error!Result(i64) {
     const clean_title = std.mem.trim(u8, title, " \t\r\n");
     if (clean_title.len == 0) return .{ .refused = .no_title };
-    if (steps.len == 0 or steps.len > PLAN_STEPS_MAX) return .{ .refused = .too_many_steps };
+    if (steps.len == 0 or expanded_count(steps) > PLAN_STEPS_MAX) {
+        return .{ .refused = .too_many_steps };
+    }
     for (steps, 1..) |step, n| {
         if (std.mem.trim(u8, step.title, " \t").len == 0) return .{ .refused = .no_title };
         if (step.accept.len > CRITERIA_MAX) return .{ .refused = .too_many_criteria };
         for (step.accept) |text| if (!one_line(text, CRITERION_BYTES_MAX))
             return .{ .refused = .bad_criterion };
         for (step.needs) |b| if (b < 1 or b > steps.len or b == n) return .{ .refused = .bad_link };
+        for (step.uses) |b| if (b < 1 or b > steps.len or b == n) return .{ .refused = .bad_link };
     }
     try db.begin_immediate();
     var committed = false;
@@ -177,15 +191,42 @@ pub fn create(
         "INSERT INTO criterion (plan, n, k, text) VALUES (?1, ?2, ?3, ?4)",
     );
     defer criterion_insert.finalize();
+    var design_insert = try db.prepare("INSERT INTO step (plan, n, title, summary, state, who, " ++
+        "updated, skills) VALUES (?1, ?2, 'Design: ' || ?3, '', ?4, ?5, ?6, '')");
+    defer design_insert.finalize();
     var link_insert = try db.prepare(
-        "INSERT OR IGNORE INTO link (plan, a, b, kind) VALUES (?1, ?2, ?3, 0)",
+        "INSERT OR IGNORE INTO link (plan, a, b, kind) VALUES (?1, ?2, ?3, ?4)",
     );
     defer link_insert.finalize();
-    for (steps, 1..) |step, n| {
+    var n: u32 = 0;
+    for (steps, 0..) |step, index| {
+        const step_title = std.mem.trim(u8, step.title, " \t");
+        if (step.design) {
+            n += 1;
+            try design_insert.bind_int(1, id);
+            try design_insert.bind_int(2, n);
+            try design_insert.bind_text(3, step_title);
+            try design_insert.bind_int(4, @backingInt(if (n == 1) StepState.active else StepState.todo));
+            try design_insert.bind_text(5, step.who);
+            try design_insert.bind_int(6, now_ms);
+            _ = try design_insert.step();
+            design_insert.reset();
+            for (DESIGN_CRITERIA, 1..) |text, k| {
+                try criterion_insert.bind_int(1, id);
+                try criterion_insert.bind_int(2, n);
+                try criterion_insert.bind_int(3, @intCast(k));
+                try criterion_insert.bind_text(4, text);
+                _ = try criterion_insert.step();
+                criterion_insert.reset();
+            }
+        }
+        n += 1;
+        assert(n == work_number(steps, index));
+        // A step with a design step is never the first.
         const first = n == 1 and step.needs.len == 0;
         try step_insert.bind_int(1, id);
-        try step_insert.bind_int(2, @intCast(n));
-        try step_insert.bind_text(3, std.mem.trim(u8, step.title, " \t"));
+        try step_insert.bind_int(2, n);
+        try step_insert.bind_text(3, step_title);
         try step_insert.bind_text(4, step.summary);
         try step_insert.bind_int(5, @backingInt(if (first) StepState.active else StepState.todo));
         try step_insert.bind_text(6, step.who);
@@ -195,23 +236,50 @@ pub fn create(
         step_insert.reset();
         for (step.accept, 1..) |text, k| {
             try criterion_insert.bind_int(1, id);
-            try criterion_insert.bind_int(2, @intCast(n));
+            try criterion_insert.bind_int(2, n);
             try criterion_insert.bind_int(3, @intCast(k));
             try criterion_insert.bind_text(4, text);
             _ = try criterion_insert.step();
             criterion_insert.reset();
         }
+        if (step.design) try insert_link(&link_insert, id, n, n - 1, .needs);
         for (step.needs) |b| {
-            try link_insert.bind_int(1, id);
-            try link_insert.bind_int(2, @intCast(n));
-            try link_insert.bind_int(3, b);
-            _ = try link_insert.step();
-            link_insert.reset();
+            try insert_link(&link_insert, id, n, work_number(steps, b - 1), .needs);
+        }
+        for (step.uses) |b| {
+            try insert_link(&link_insert, id, n, work_number(steps, b - 1), .uses);
         }
     }
     try db.commit();
     committed = true;
     return .{ .ok = id };
+}
+
+/// The criteria of a design step: what its reviewer checks before the work step starts.
+const DESIGN_CRITERIA = [_][]const u8{
+    "Invariants listed",
+    "Design recorded in notes",
+    "Tests include failure cases",
+    "Reviewer approved",
+};
+comptime {
+    assert(DESIGN_CRITERIA.len <= CRITERIA_MAX);
+}
+
+/// The step number of input `index` (0-based) of `steps`: each design step up to it, its own
+/// too, moves it by one.
+pub fn work_number(steps: []const StepIn, index: usize) u32 {
+    assert(index < steps.len);
+    return @intCast(expanded_count(steps[0 .. index + 1]));
+}
+
+fn insert_link(statement: anytype, plan: i64, a: u32, b: u32, kind: LinkKind) Error!void {
+    try statement.bind_int(1, plan);
+    try statement.bind_int(2, a);
+    try statement.bind_int(3, b);
+    try statement.bind_int(4, @backingInt(kind));
+    _ = try statement.step();
+    statement.reset();
 }
 
 fn exec_plan(db: Db, sql: []const u8, id: i64) Error!void {
@@ -899,6 +967,36 @@ test "workers planner: create activates the first step; a plan without work is r
         &.{.{ .title = "a", .accept = &.{"two\nlines"} }},
         10,
     )).refused);
+}
+
+test "workers planner: create puts a design step before its work step and maps the links" {
+    var t = try TestPlanner.init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const id = (try create(t.db, "/p", "s1", "Ship", "", &.{
+        .{ .title = "one" },
+        .{ .title = "two", .design = true, .who = "yw_a", .needs = &.{1} },
+        .{ .title = "three", .uses = &.{2} },
+    }, 10)).ok;
+    const plan = (try load(t.db, arena.allocator(), id)).?;
+    try testing.expectEqual(4, plan.steps.len);
+    try testing.expectEqualStrings("Design: two", plan.steps[1].title);
+    try testing.expectEqualStrings("yw_a", plan.steps[1].who);
+    try testing.expectEqual(4, plan.steps[1].criteria.len);
+    try testing.expectEqualStrings("Reviewer approved", plan.steps[1].criteria[3].text);
+    // The design step has no links; its work step needs it and the step the input named.
+    try testing.expectEqual(0, plan.steps[1].needs.len);
+    try testing.expectEqualStrings("two", plan.steps[2].title);
+    try testing.expectEqualSlices(u32, &.{ 1, 2 }, plan.steps[2].needs);
+    try testing.expectEqualSlices(u32, &.{3}, plan.steps[3].uses);
+    try testing.expectEqual(StepState.active, plan.steps[0].state);
+    // Seven steps and two design steps are more than a plan has.
+    var many: [7]StepIn = @splat(.{ .title = "a" });
+    many[0].design = true;
+    many[1].design = true;
+    try testing.expectEqual(9, expanded_count(&many));
+    try testing.expectEqual(Refusal.too_many_steps, (try create(t.db, "/p", "s1", "x", "", &many, 10)).refused);
 }
 
 test "workers planner: acceptance gate, checker rule, next step, and the plan ends" {

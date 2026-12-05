@@ -1614,8 +1614,11 @@ pub fn worktree_base(
 const StepArg = struct {
     title: []const u8,
     summary: []const u8 = "",
+    who: []const u8 = "",
+    design: bool = false,
     accept: []const []const u8 = &.{},
     needs: []const u32 = &.{},
+    uses: []const u32 = &.{},
     task: ?[]const u8 = null,
     name: []const u8 = "",
     model: []const u8 = "",
@@ -1698,6 +1701,30 @@ fn step_skills(
     return kept.items;
 }
 
+/// Why no plan with `title` and `steps` is made, with the limit and what to do; null when the
+/// planner decides.
+fn plan_create_refusal(
+    arena: Allocator,
+    title: []const u8,
+    steps: []const planner.StepIn,
+) Allocator.Error!?[]const u8 {
+    if (std.mem.trim(u8, title, " \t\r\n").len == 0) return "plan create needs a title.";
+    const count = planner.expanded_count(steps);
+    if (count > planner.PLAN_STEPS_MAX) return try arena.print(
+        "plan create: {d} steps (design steps count), the most a plan has is {d}: a plan is " ++
+            "one delivery. Split the work into plans of at most {d} steps, or merge steps. " ++
+            "No plan was made and none was replaced.",
+        .{ count, planner.PLAN_STEPS_MAX, planner.PLAN_STEPS_MAX },
+    );
+    for (steps, 1..) |step, n| {
+        if (step.accept.len > planner.CRITERIA_MAX) return try arena.print(
+            "plan create: step {d} has {d} accept criteria, at most {d}. No plan was made.",
+            .{ n, step.accept.len, planner.CRITERIA_MAX },
+        );
+    }
+    return null;
+}
+
 fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!Result {
     if (args.action == .create and args.steps.len == 0) {
         return coordinator.refuse(
@@ -1709,9 +1736,6 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
     const now = coordinator.clock.wall_ms();
     if (args.steps.len != 0) {
         try coordinator.may_start(arena);
-        if (args.steps.len > planner.PLAN_STEPS_MAX) {
-            return coordinator.refuse(arena, "plan refused: too_many_steps", .{});
-        }
         const steps = try arena.alloc(planner.StepIn, args.steps.len);
         const inputs = try arena.alloc(StepArg, args.steps.len);
         for (args.steps, inputs, steps) |input, *in, *out| {
@@ -1725,13 +1749,19 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             out.* = .{
                 .title = in.title,
                 .summary = in.summary,
+                .who = in.who,
                 .accept = in.accept,
                 .needs = in.needs,
+                .uses = in.uses,
                 .skills = try std.mem.join(arena, "\n", try coordinator.step_skills(
                     arena,
                     in.skills,
                 )),
+                .design = in.design,
             };
+        }
+        if (try plan_create_refusal(arena, args.title, steps)) |why| {
+            return coordinator.refuse(arena, "{s}", .{why});
         }
         const id = switch (try planner.create(
             coordinator.planner_db,
@@ -2168,9 +2198,11 @@ fn start_steps(
     try planner.write_outline(&text.writer, created);
     var items: [planner.PLAN_STEPS_MAX]PlanStart = undefined;
     var len: u32 = 0;
-    for (steps, 1..) |input, index| {
+    var n: u32 = 0;
+    for (steps) |input| {
+        // A design step takes the number before its work step; the task is the work step's.
+        n += 1 + @as(u32, @intFromBool(input.design));
         const task = input.task orelse continue;
-        const n: u32 = @intCast(index);
         const result = coordinator.start(arena, .{
             .task = task,
             .step = n,
