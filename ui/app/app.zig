@@ -3748,6 +3748,11 @@ pub const App = struct {
         for (std.enums.values(Pane)) |pane| {
             app.pane_ids.set(pane, ctx.find_tag(@tagName(pane)) orelse .none);
         }
+        if (worker_view and app.worker_view.last_outer != .none) {
+            app.pane_ids.set(.timeline, app.worker_view.last_outer);
+        } else if (app.view.last_outer != .none) {
+            app.pane_ids.set(.timeline, app.view.last_outer);
+        }
         if (chat.width <= 0 or status_lines == 0 or app.active_worker_tab() != null) {
             app.status.usage_popover.dismiss(&app.status.usage);
             if (app.status.more.card != .none) app.skills.close();
