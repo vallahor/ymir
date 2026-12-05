@@ -28,6 +28,7 @@ pub const Job = struct {
     folder_len: u16 = 0,
     thread: std.Thread = undefined,
     ended_flag: std.atomic.Value(bool) = .init(false),
+    done_event: std.Io.Event = .unset,
     result: RunError!Outcome = error.CannotRun,
 
     /// Starts `run` in `folder` on a thread of its own.
@@ -66,6 +67,7 @@ fn Entry(comptime run: Run) type {
         fn go(job: *Job) void {
             job.result = run(job.gpa, job.io, job.folder_bytes[0..job.folder_len]);
             job.ended_flag.store(true, .release);
+            job.done_event.set(job.io);
         }
     };
 }
@@ -103,12 +105,11 @@ fn fake_missing(gpa: Allocator, io: std.Io, folder: []const u8) RunError!Outcome
     return error.CannotRun;
 }
 
-fn wait_ended(job: *const Job) !void {
-    for (0..1000) |_| {
-        if (job.ended()) return;
-        try testing.io.sleep(.fromMilliseconds(5), .awake);
-    }
-    return error.Timeout;
+fn wait_ended(job: *Job) !void {
+    try job.done_event.waitTimeout(testing.io, .{
+        .duration = .{ .clock = .awake, .raw = .fromSeconds(5) },
+    });
+    try testing.expect(job.ended());
 }
 
 // reference: src/rebuild/rebuild_test.odin:69 (test_jobs: a job ends, its output is read; a

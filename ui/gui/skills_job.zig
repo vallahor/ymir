@@ -591,6 +591,7 @@ pub const SkillJob = struct {
     canceled: bool = false,
     running_child: ?std.process.Child.Id = null,
     done: std.atomic.Value(bool) = .init(false),
+    done_event: std.Io.Event = .unset,
     thread: ?std.Thread = null,
 
     /// Starts one background job (reference: src/gui/app_skills_job.odin:50).
@@ -700,6 +701,7 @@ pub const SkillJob = struct {
     }
 
     fn run(job: *SkillJob) void {
+        defer job.done_event.set(job.io);
         defer job.done.store(true, .release);
         var arena_state: std.heap.ArenaAllocator = .init(job.gpa);
         defer arena_state.deinit();
@@ -1489,6 +1491,22 @@ test "skills job: link parsing, slugs, frontmatter fields, and remove name valid
 
 // reference: src/gui/app_skills_job.odin:130, :139, :152, :206, :234
 // reference: src/gui/app_skills.odin:42, :166, :185
+fn drain_skill_job(
+    ctrl: *Controller,
+    app: *@import("ymir_app").App,
+    ctx: *ymui.Context,
+    io: Io,
+    env: *const std.process.Environ.Map,
+    home: []const u8,
+) !void {
+    if (ctrl.job) |job| {
+        try job.done_event.waitTimeout(io, .{
+            .duration = .{ .clock = .awake, .raw = .fromSeconds(10) },
+        });
+    }
+    _ = try ctrl.tick(app, ctx, io, env, home);
+}
+
 test "skills job: local single and group install, reload, toggle, and remove" {
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -1551,11 +1569,7 @@ test "skills job: local single and group install, reload, toggle, and remove" {
         const job = try SkillJob.start(gpa, io, &env_map, .add, single_src, &.{}, home);
         ctrl.job = job;
         app.install_skills.running = true;
-        var spins: usize = 0;
-        while (ctrl.job != null and spins < 500) : (spins += 1) {
-            _ = try ctrl.tick(&app, ctx, io, &env_map, home);
-            if (ctrl.job != null) try io.sleep(.fromMilliseconds(5), .awake);
-        }
+        try drain_skill_job(&ctrl, &app, ctx, io, &env_map, home);
         try testing.expect(ctrl.job == null);
         try testing.expect(!app.install_skills.running);
         try testing.expectEqual(@as(usize, 1), app.install_skills.srcs.items.len);
@@ -1567,11 +1581,7 @@ test "skills job: local single and group install, reload, toggle, and remove" {
         const job = try SkillJob.start(gpa, io, &env_map, .add, pack_src, &.{}, home);
         ctrl.job = job;
         app.install_skills.running = true;
-        var spins: usize = 0;
-        while (ctrl.job != null and spins < 500) : (spins += 1) {
-            _ = try ctrl.tick(&app, ctx, io, &env_map, home);
-            if (ctrl.job != null) try io.sleep(.fromMilliseconds(5), .awake);
-        }
+        try drain_skill_job(&ctrl, &app, ctx, io, &env_map, home);
         try testing.expect(ctrl.job == null);
         try testing.expectEqual(@as(usize, 2), app.install_skills.srcs.items.len);
     }
@@ -1665,11 +1675,7 @@ test "skills job: Git add, check for updates, and update record new commit" {
         const job = try SkillJob.start(gpa, io, &env_map, .add, file_url, &.{}, home);
         ctrl.job = job;
         app.install_skills.running = true;
-        var spins: usize = 0;
-        while (ctrl.job != null and spins < 1000) : (spins += 1) {
-            _ = try ctrl.tick(&app, ctx, io, &env_map, home);
-            if (ctrl.job != null) try io.sleep(.fromMilliseconds(10), .awake);
-        }
+        try drain_skill_job(&ctrl, &app, ctx, io, &env_map, home);
         try testing.expect(ctrl.job == null);
         try testing.expectEqual(@as(usize, 1), app.install_skills.srcs.items.len);
         try testing.expectEqualStrings("gitdemo", app.install_skills.srcs.items[0].name);
@@ -1683,11 +1689,7 @@ test "skills job: Git add, check for updates, and update record new commit" {
         const job = try SkillJob.start(gpa, io, &env_map, .check, "", &.{}, home);
         ctrl.job = job;
         app.install_skills.running = true;
-        var spins: usize = 0;
-        while (ctrl.job != null and spins < 1000) : (spins += 1) {
-            _ = try ctrl.tick(&app, ctx, io, &env_map, home);
-            if (ctrl.job != null) try io.sleep(.fromMilliseconds(10), .awake);
-        }
+        try drain_skill_job(&ctrl, &app, ctx, io, &env_map, home);
         try testing.expect(ctrl.job == null);
         const st = app.install_skills.states.get("gitdemo") orelse return error.MissingState;
         try testing.expectEqual(EvKind.update_no, st.kind);
@@ -1706,11 +1708,7 @@ test "skills job: Git add, check for updates, and update record new commit" {
         const job = try SkillJob.start(gpa, io, &env_map, .check, "", &.{}, home);
         ctrl.job = job;
         app.install_skills.running = true;
-        var spins: usize = 0;
-        while (ctrl.job != null and spins < 1000) : (spins += 1) {
-            _ = try ctrl.tick(&app, ctx, io, &env_map, home);
-            if (ctrl.job != null) try io.sleep(.fromMilliseconds(10), .awake);
-        }
+        try drain_skill_job(&ctrl, &app, ctx, io, &env_map, home);
         try testing.expect(ctrl.job == null);
         const st = app.install_skills.states.get("gitdemo") orelse return error.MissingState;
         try testing.expectEqual(EvKind.update_yes, st.kind);
@@ -1720,11 +1718,7 @@ test "skills job: Git add, check for updates, and update record new commit" {
         const job = try SkillJob.start(gpa, io, &env_map, .update, "", &.{"gitdemo"}, home);
         ctrl.job = job;
         app.install_skills.running = true;
-        var spins: usize = 0;
-        while (ctrl.job != null and spins < 1000) : (spins += 1) {
-            _ = try ctrl.tick(&app, ctx, io, &env_map, home);
-            if (ctrl.job != null) try io.sleep(.fromMilliseconds(10), .awake);
-        }
+        try drain_skill_job(&ctrl, &app, ctx, io, &env_map, home);
         try testing.expect(ctrl.job == null);
         try testing.expectEqual(@as(usize, 1), app.install_skills.srcs.items.len);
         try testing.expect(!std.mem.eql(u8, commit1, app.install_skills.srcs.items[0].commit));
