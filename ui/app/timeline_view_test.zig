@@ -443,6 +443,37 @@ test "timeline_view: the cache after deltas, new rows, Enter and a parent's patc
     try testing.expectEqual(2, view.stats.rows_laid_out);
     try expect_fresh_equal(&view, &timeline, layout);
 }
+
+// no reference test: the backend MCP route has no reference (port parity ended 2026-12-03).
+// The item is the one the runner stores for the server test "backend_integration: a codemode
+// edit over MCP keeps the nested patch in its tool end": a script on the backend route has
+// no nested tool items, so its card draws the diff from `result.nestedCalls` alone.
+test "timeline_view: a backend script item without nested items draws its edit's diff rows" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    const json =
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+        \\ {"id":"i_1","kind":"tool_call","status":"completed","data":{"tool":"codemode",
+        \\  "args":{"code":"tools.edit{path='owned.txt', oldText='old', newText='new'}"},
+        \\  "output":"product-summary","x-ymir/call_id":"call-1","result":{"ms":3,
+        \\  "nestedCalls":{"calls":[{"arguments":{"path":"owned.txt"},
+        \\  "details":{"patch":"@@ -1,1 +1,1 @@\n-old\n+new\n"},
+        \\  "id":"call-1/1","name":"edit","status":"ok"}],"complete":true,"omitted":0}}}}]}
+    ;
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    try timeline.load(arena, try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, options));
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    var t: Testing = .init(gpa, .cells(80, 24));
+    defer t.deinit();
+    const layout: timeline_view.Layout = .{ .measure = .of(&t), .width = 60, .user_mark = 2 };
+    try view.build(gpa, &timeline, layout);
+    try testing.expectEqual(1, count_kind(&view, 0, .diff_remove));
+    try testing.expectEqual(1, count_kind(&view, 0, .diff_add));
+}
 const MarkdownFrame = struct {
     arena: std.heap.ArenaAllocator = .init(gpa),
     timeline: Timeline = .init(gpa),
