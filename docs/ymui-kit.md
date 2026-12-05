@@ -86,7 +86,7 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `OverlayBar` | kit/overlay_bar.zig | ComponentsPage.zig section_kit_status | 9 |
 | `Picker` | kit/picker.zig | ComponentsPage.zig:283 | 2 |
 | `ToastCard` | kit/toast_card.zig | none | 5 |
-| `Dialog` | kit/dialog.zig | ComponentsPage.zig section_overlays_tabs | — |
+| `Dialog` | kit/dialog.zig | ComponentsPage.zig section_overlays_tabs, gallery_kit.zig:1131 | 2 |
 | `DialogHeader` | kit/dialog_header.zig | ComponentsPage.zig section_kit | 6 |
 | `EditMenu` | kit/edit_menu.zig | ComponentsPage.zig section_kit_status | 3 |
 
@@ -681,6 +681,18 @@ the notice size and a popup shadow.
 const box = ToastCard.new(ctx, border).key(card.at);
 } else _ = box.child(ToastCard.message(toast.text()));
 _ = box.child(ToastCard.action(ctx, "toast_button", label).on_click(listener));
+```
+
+### Dialog
+
+A controlled modal (`begin` / `end`) with optional side sheet (`sheet`) and edge/corner resizing
+(`resizable(&size)`, `min_size`, `max_size`, `inset`). The caller owns `open` and `size`; `begin`
+returns the clamped `size` in `Result` so the body reads one computed size.
+
+```zig
+// ui/ymui/ComponentsPage.zig, ui/app/app.zig
+const modal = Dialog.new().inset(margin).min_size(min).resizable(&size);
+if ((try modal.begin(ctx, @src(), &open)).card != null) { defer modal.end(ctx); ... }
 ```
 
 ### DialogHeader

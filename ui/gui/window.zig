@@ -1377,6 +1377,7 @@ fn system_cursor(shape: PointerShape) c.SDL_SystemCursor {
         .grab => c.SDL_SYSTEM_CURSOR_MOVE,
         .resize_horizontal => c.SDL_SYSTEM_CURSOR_EW_RESIZE,
         .resize_vertical => c.SDL_SYSTEM_CURSOR_NS_RESIZE,
+        .resize_nwse => c.SDL_SYSTEM_CURSOR_NWSE_RESIZE,
     };
 }
 

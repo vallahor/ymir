@@ -134,6 +134,8 @@ overlay_sheet_open: bool = false,
 overlay_popover_open: bool = false,
 overlay_hover_open: bool = false,
 overlay_context_open: bool = false,
+overlay_resizable_open: bool = false,
+overlay_resizable_size: metrics.Size = .{ .width = 440, .height = 280 },
 overlay_dropdown_open: bool = false,
 overlay_checked: bool = true,
 overlay_radio: u8 = 0,
@@ -1141,6 +1143,9 @@ fn overlays(kit: *GalleryKit, ctx: *Context) Error!void {
     {
         defer ctx.close();
         if (try Button.draw(ctx, @src(), "Dialog", .{})) kit.overlay_dialog_open = true;
+        if (try Button.draw(ctx, @src(), "Resizable dialog", .{})) {
+            kit.overlay_resizable_open = true;
+        }
         if (try Button.draw(ctx, @src(), "Alert dialog", .{})) kit.overlay_alert_open = true;
         if (try Button.draw(ctx, @src(), "Sheet", .{})) kit.overlay_sheet_open = true;
     }
@@ -1158,6 +1163,21 @@ fn overlays(kit: *GalleryKit, ctx: *Context) Error!void {
         }
         if (try Button.draw(ctx, @src(), "Cancel", .{})) {
             kit.overlay_dialog_open = false;
+            ctx.refresh(@src());
+        }
+    }
+    const resizable_frame = dialog.Dialog.new()
+        .tag("overlay_resizable")
+        .title("Resizable dialog")
+        .inset(.md)
+        .min_size(.{ .width = 240, .height = 160 })
+        .resizable(&kit.overlay_resizable_size);
+    const resizable_modal = try resizable_frame.begin(ctx, @src(), &kit.overlay_resizable_open);
+    if (resizable_modal.card != null) {
+        defer resizable_frame.end(ctx);
+        _ = try element.label(ctx, @src(), "Drag the corner or edges to resize.", .{});
+        if (try Button.draw(ctx, @src(), "Close", .{})) {
+            kit.overlay_resizable_open = false;
             ctx.refresh(@src());
         }
     }

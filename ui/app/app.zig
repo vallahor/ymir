@@ -3297,12 +3297,22 @@ pub const App = struct {
             ctx.focus = .none;
         }
         const margin = settings_file.modal_inset(frame_metrics);
+        const before_size = settings_file.modal_size(frame_metrics, &app.client_settings);
+        var modal_size = before_size;
         const settings_modal = ymui.components.Dialog.new().inset(margin)
-            .max_size(frame_metrics.modal_max).padding(.none)
+            .min_size(settings_file.min_modal_size(frame_metrics))
+            .resizable(&modal_size).padding(.none)
             .tag("settings_window").close_on_escape(false);
         const settings = try settings_modal.begin(ctx, @src(), &app.settings_window.shown);
         if (settings.card != null) {
             defer settings_modal.end(ctx);
+            app.settings_window.sync_modal_size(
+                frame_metrics,
+                &app.client_settings,
+                before_size,
+                modal_size,
+                settings.size,
+            );
             for (ctx.frame_events()) |*event| {
                 if (event.handled or event.data != .key) continue;
                 const key = event.data.key;
