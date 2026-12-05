@@ -238,6 +238,8 @@ pub const Testing = struct {
     log_duplicate_id: bool = true,
     /// Set to false by tests that intentionally assert `error.NestedSettingsRow`.
     log_nested_settings_row: bool = true,
+    /// Set to false by tests that intentionally assert `error.UnnamedToggle`.
+    log_unnamed_toggle: bool = true,
 
     pub const support_mouse = true;
     pub const support_hover = true;
@@ -302,6 +304,16 @@ pub const Testing = struct {
                 );
             }
             return error.NestedSettingsRow;
+        }
+        if (frame.unnamed_toggle_source) |src| {
+            if (t.log_unnamed_toggle) {
+                std.debug.print(
+                    "{s}:{d}:{d}: Toggle drawn with empty label outside a titled SettingsRow " ++
+                        "in {s}; give it a label or draw it in a titled SettingsRow\n",
+                    .{ src.file, src.line, src.column, src.fn_name },
+                );
+            }
+            return error.UnnamedToggle;
         }
         try record(frame, &t.output.writer);
         t.script.events.clear();
