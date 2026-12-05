@@ -24,13 +24,11 @@ dial: does not draw "Balanced ▾" (line 6)
 diff_copy: does not draw "a.txt" (line 18)
 diff_files: does not draw "a.txt" (line 18)
 diff_select: does not draw "a.txt" (line 20)
-edit_counts: the Show Work toggle: does not draw "Show Work" (line 16)
 error_line: does not draw "retry 1/10: 502 · upstream/network reset" (line 10)
 first_run: the empty timeline draws only "Send a prompt to start": no project name and no "No model provider is set up yet" notice with Set up a provider (line 5)
 footers: does not draw "what time is it" (line 18)
 grammars_notice: needs host state: grammars
 held_continue: UnknownEventType agent (line 7)
-human_agent_cards: planner fixture runs; fails at line 11: not drawn: "=worker" #1
 images: needs a fixture: no images builder in tools/gate/headless_fixture.zig (the session with the images is not made): does not draw "Done." (line 7)
 memory_release: sidebar: no "Show N more" row (line 6)
 mention_nav: timeline: no mention navigation: does not draw "Deferred" (line 6)
@@ -89,7 +87,6 @@ tabs_scroll: a worker tab opens on a click and can be pinned, but the tab strip 
 tabs_scroll_reverse: workers fixture runs; fails at line 8: not drawn: "Reverse tab scrolling" #1
 terminal_select: word and drag copy pass; wheel scrollback leaves "=200" visible (line 21)
 themes_targino_source: expect-fill runs; fails at line 15: pixel (1640,1470) #121112, want #191319 (Appearance Interface theme menu draws around x=923..1026 y=436..685, not 820 735); right pane also has no Files view (line 24)
-themes_workers: the Interface theme control reads "Server theme", the reference "Classic (default)" (line 11); open user question
 tool_output: drawn 1 times, want none (line 16)
 tooltip: sidebar: the session … menu: does not draw "<Ellipsis>" (line 6)
 usage_gpt: needs host state: usage

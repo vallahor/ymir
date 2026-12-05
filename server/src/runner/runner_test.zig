@@ -3,6 +3,7 @@
 //! the working folder of `session_start`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const Runner = @import("runner.zig");
 const agent_seam = @import("agent.zig");
@@ -5051,6 +5052,8 @@ test "public provider usage: claude-code and claude-subscription keep windows on
 // no reference test: Antigravity quota comes from `agy usage --output-format json` (agy 1.5.22);
 // decision antigravity-terms-acp-only: ymir asks the official CLI and sends no HTTP itself.
 test "public provider usage: an Antigravity session reads the quota from the agy CLI" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var http: FakeUsageHttp = .{};
     const fixture = try UsageFixture.init(http.transport(), "antigravity/gemini-4-neon");
     defer fixture.deinit();

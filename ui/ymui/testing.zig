@@ -234,6 +234,8 @@ pub const Testing = struct {
     inset: f32 = 0,
     /// The window drag rectangles of the last frame.
     drag: command.WindowDrag = .{},
+    /// Set to false by tests that intentionally assert `error.DuplicateId`.
+    log_duplicate_id: bool = true,
 
     pub const support_mouse = true;
     pub const support_hover = true;
@@ -282,9 +284,11 @@ pub const Testing = struct {
 
     pub fn end_frame(t: *Testing, frame: *const Frame) !void {
         if (frame.duplicate_source) |src| {
-            std.debug.print("{s}:{d}:{d}: duplicate id in {s}; give the call a key\n", .{
-                src.file, src.line, src.column, src.fn_name,
-            });
+            if (t.log_duplicate_id) {
+                std.debug.print("{s}:{d}:{d}: duplicate id in {s}; give the call a key\n", .{
+                    src.file, src.line, src.column, src.fn_name,
+                });
+            }
             return error.DuplicateId;
         }
         try record(frame, &t.output.writer);

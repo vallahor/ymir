@@ -1281,6 +1281,14 @@ fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
         proc.state = .free;
         return;
     };
+    if (!project.scheduler.ensure_persisted(index, "pre-launch")) {
+        const entry = &project.scheduler.actor.entries.items[index];
+        entry.run.state = .queued;
+        entry.run.attempts -|= 1;
+        entry.dirty = true;
+        proc.state = .free;
+        return;
+    }
     const run = project.scheduler.actor.get(index);
     if (project.source) |source| {
         pin_exe(h, project, h.projects.items[project.index].root);

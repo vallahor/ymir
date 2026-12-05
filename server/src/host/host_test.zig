@@ -75,7 +75,7 @@ const LineIn = struct {
 
 /// Uses a socket pair for the runner wire. A child gate adds a real exit callback.
 const StubStarter = struct {
-    runner_fd: std.atomic.Value(c.fd_t) = .init(-1),
+    runner_fd: std.atomic.Value(c.fd_t) = .init(host.FD_NONE),
     starts: std.atomic.Value(u32) = .init(0),
     /// The session of the last start; read after `starts` changes.
     session: [32]u8 = undefined,
@@ -98,6 +98,7 @@ const StubStarter = struct {
     }
 
     fn start(context: *anyopaque, request: host.StartRequest) ?host.Started {
+        if (builtin.os.tag == .windows) return null;
         const self: *StubStarter = @ptrCast(@alignCast(context));
         const pair = host.runners.socket_pair() orelse return null;
         const pid = if (self.child_gate) |gate|
