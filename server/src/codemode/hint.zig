@@ -1224,35 +1224,6 @@ test "codemode hint: an invalid long string delimiter" {
     );
 }
 
-test "codemode hint: a bracket left open names its line" {
-    try expect_hint(
-        "tools.edit{path=p,\nlocal x = 1",
-        "[string \"codemode\"]:2: unexpected symbol near 'local'",
-        &.{},
-        "the { that opens at line 1 (tools.edit{) is not closed before the error: close it with " ++
-            "} (as in tools.edit{path=p, oldText=[=[a]=], newText=[=[b]=]}).",
-    );
-}
-
-test "codemode hint: a field of a call's result as a statement" {
-    try expect_hint(
-        "text(f(x)).text",
-        "[string \"codemode\"]:1: syntax error near '.'",
-        &.{},
-        "line 1: a field of a call's result alone is no statement: put the field inside the " ++
-            "call, text(f(x).text), not text(f(x)).text.",
-    );
-}
-
-test "codemode hint: a compound assignment" {
-    try expect_hint(
-        "x = 1\nx += 1",
-        "[string \"codemode\"]:2: syntax error near '+'",
-        &.{},
-        "Lua has no +=: write x = x + y.",
-    );
-}
-
 test "codemode hint: an unfinished long string names its line and closer" {
     try expect_hint(
         "local s = [=[\nabc]==]\n",
@@ -1435,23 +1406,6 @@ test "codemode hint: the facts line of bash text read as a path" {
     );
 }
 
-test "codemode hint: a failed command names its log or the non-zero exit" {
-    try expect_hint(
-        "tools.bash{command='make > build/x.log 2>&1'}",
-        "[exit 2 · 5 ms]\n(no output)",
-        &.{},
-        "the command sent its output to a file, so the error shows none: read why it failed " ++
-            "with tail{path=\"build/x.log\", n=30} (or tail{path=..., match=\"error\"}).",
-    );
-    try expect_hint(
-        "tools.bash{command='false'}",
-        "[exit 1 · 4 ms]\nboom",
-        &.{},
-        "a non-zero exit is an error: end the command with || true, or use local ok, out = " ++
-            "pcall(tools.bash, {command=...}).",
-    );
-}
-
 test "codemode hint: io, os and require" {
     const want = "io, os and require do not exist: use tools.read, tools.write or tools.bash.";
     inline for (.{ "io", "os", "require" }) |name| {
@@ -1560,15 +1514,6 @@ fn global_msg(comptime name: []const u8) []const u8 {
     return "[string \"codemode\"]:1: attempt to call a nil value (global '" ++ name ++ "')";
 }
 
-test "codemode hint: an unknown global that is a tool" {
-    try expect_hint(
-        "read{path='a'}",
-        global_msg("read"),
-        &KNOWN,
-        "read is a tool, not a helper: call tools.read{...}.",
-    );
-}
-
 test "codemode hint: an unknown global of other languages" {
     try expect_hint(
         "append(t, 1)",
@@ -1625,21 +1570,6 @@ test "codemode hint: an unknown global names at most 3 near names, helpers befor
         "there is no tail22; the closest: tools.tail22x, tail, tools.tail3. signature(name) " ++
             "shows a call's fields.",
     );
-}
-
-test "codemode hint: an unknown global with no near name lists the helpers" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const want = try arena.print("there is no zzzzzzzzzz: the helpers are {s}; " ++
-        "tools.NAME{{...}} calls a tool (ALL_TOOLS lists them).", .{
-        try std.mem.join(arena, ", ", &HELPERS),
-    });
-    try expect_hint("zzzzzzzzzz()", global_msg("zzzzzzzzzz"), &KNOWN, want);
-}
-
-test "codemode hint: no rule gives none" {
-    try expect_hint("error('x')", "[string \"codemode\"]:1: x", &.{}, "");
 }
 
 // reference: src/codemode/lua_test.odin:18

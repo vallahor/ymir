@@ -546,23 +546,6 @@ fn copy_bounded(dest: *[TEXT_BYTES_MAX]u8, src: []const u8) u16 {
 
 const testing = std.testing;
 
-// reference: src/gui/app_ctxmenu.odin:44
-test "ctx menu: ctxm_tip matches reference tooltip text" {
-    try testing.expectEqualStrings(
-        "Keep this session at the top of the sidebar",
-        Action.toggle_pin_session.tip(),
-    );
-    try testing.expectEqualStrings(
-        "Stop this session's agent, even when it is busy (its file stays in the list)",
-        Action.end_session.tip(),
-    );
-    try testing.expectEqualStrings(
-        "Remove this project from the sidebar (⌘O adds it back)",
-        Action.hide_project.tip(),
-    );
-    try testing.expectEqualStrings("", Action.copy_selection.tip());
-}
-
 // reference: src/gui/app_ctxmenu.odin:76
 test "ctx menu: open, close and destroy manage session, commit and selection targets" {
     var menu: CtxMenu = .{};

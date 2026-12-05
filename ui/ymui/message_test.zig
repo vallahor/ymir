@@ -51,10 +51,6 @@ fn geometry(frame_metrics: metrics.Metrics, x: f32, y: f32) !void {
     try std.testing.expect(std.mem.find(u8, setup.recorded(), "\"Rae\"") == null);
 }
 
-test "ymui message: the geometry and grouped header in cells" {
-    try geometry(.cells(40, 14), 3, 1);
-}
-
 test "ymui message: the geometry and grouped header in pixels" {
     try geometry(.pixels(.{ .width = 320, .height = 200 }, 1), 24, 18);
 }

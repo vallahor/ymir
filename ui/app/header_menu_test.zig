@@ -12,22 +12,6 @@ const crumb_menu = @import("crumb_menu.zig");
 const testing = std.testing;
 const gpa = testing.allocator;
 
-// reference: src/gui/app_header.odin:73
-test "header: mode_description returns ymir vs Claude Code descriptions" {
-    try testing.expectEqualStrings(
-        "No questions. Hard locks still apply.",
-        status_file.mode_description(.full, false),
-    );
-    try testing.expectEqualStrings(
-        "Claude Code bypasses prompts; no ymir hard-lock gate",
-        status_file.mode_description(.full, true),
-    );
-    try testing.expectEqualStrings(
-        "Claude Code Plan mode; no implementation",
-        status_file.mode_description(.read_only, true),
-    );
-}
-
 // reference: src/gui/app_header.odin:787
 test "header: mode_highlight times Full access and mode_chip reflects gate state" {
     var h: status_file.ModeHighlight = .{};

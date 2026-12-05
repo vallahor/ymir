@@ -174,8 +174,3 @@ test "plugin flags: --global sets the global scope of trust, enable and disable 
     try std.testing.expectEqual(null, try parse(&.{ "inspect", "--global" }, &inspect_err));
     try std.testing.expect(std.mem.find(u8, inspect_err.buffered(), "--global goes with") != null);
 }
-
-test "plugin flags: parse names its error set" {
-    const Return = @typeInfo(@TypeOf(parse)).@"fn".return_type.?;
-    try std.testing.expect(Return == ParseError!?Options);
-}

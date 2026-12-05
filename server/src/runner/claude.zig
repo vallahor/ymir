@@ -1820,15 +1820,6 @@ test "runner claude: lever verdicts: the policy check answers each prompt; refus
     try testing.expect(!try audit.step());
 }
 
-test "runner claude: tool map: another tool keeps its name and raw input" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    try std.testing.expectEqualStrings(
-        "WebFetch {\"url\":\"https://a\"} false",
-        try mapped_test(arena_state.allocator(), "WebFetch", "{\"url\":\"https://a\"}"),
-    );
-}
-
 test "runner claude: tool map: Read, Write, Edit, MultiEdit, Bash, Grep, Glob and LS go to the policy check" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();

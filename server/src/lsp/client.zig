@@ -226,6 +226,16 @@ pub const Options = struct {
     scout_ns: u64 = SCOUT_NS,
 };
 
+comptime {
+    assert(INIT_NS == 60 * std.time.ns_per_s);
+    assert(REQUEST_NS == 20 * std.time.ns_per_s);
+    assert(PUSH_NS == 3 * std.time.ns_per_s);
+    assert(SETTLE_NS == 300 * std.time.ns_per_ms);
+    assert(PULL_NS == 5 * std.time.ns_per_s);
+    // A server lives until the session's agent closes: the servers have no idle setting.
+    assert(!@hasField(Servers.Options, "idle_ns"));
+}
+
 const Doc = struct {
     uri: []u8,
     version: u32,

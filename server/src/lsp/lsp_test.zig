@@ -1492,25 +1492,6 @@ fn wide_workspace_args(fixture: *Fixture, path: []const u8) ![]const u8 {
     , .{ std.json.fmt(path, .{}), std.json.fmt(search_text, .{}) });
 }
 
-test "lsp client: the timeouts and diagnostics waits of the doc, and no idle timer" {
-    const options: client_module.Options = .{
-        .gpa = testing.allocator,
-        .io = testing.io,
-        .clock = undefined,
-        .servers = undefined,
-        .admission = undefined,
-        .workspace = "/",
-        .path_env = "",
-    };
-    try testing.expectEqual(60 * std.time.ns_per_s, options.init_ns);
-    try testing.expectEqual(20 * std.time.ns_per_s, options.request_ns);
-    try testing.expectEqual(3 * std.time.ns_per_s, options.push_ns);
-    try testing.expectEqual(300 * std.time.ns_per_ms, options.settle_ns);
-    try testing.expectEqual(5 * std.time.ns_per_s, options.pull_ns);
-    // A server lives until the session's agent closes: the servers have no idle setting.
-    try testing.expect(!@hasField(Servers.Options, "idle_ns"));
-}
-
 test "lsp tool E05: malformed JSON is not an empty answer" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;

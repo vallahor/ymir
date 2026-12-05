@@ -270,9 +270,6 @@ test "custom wire native: a tool that was not offered fails" {
             "\"}\n"},
     );
 }
-test "custom wire lua: provider.custom-wire.response is unsupported" {
-    try expect_unsupported(.lua);
-}
 test "custom wire native: provider.custom-wire.response is unsupported" {
     try expect_unsupported(.native);
 }

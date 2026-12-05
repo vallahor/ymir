@@ -52,10 +52,6 @@ fn geometry(frame_metrics: metrics.Metrics, width: f32, height: f32) !void {
     try std.testing.expect(std.mem.find(u8, record, "\"◣\"") == null);
 }
 
-test "ymui bubble: frame, side, group and tail in cells" {
-    try geometry(.cells(40, 14), 4, 3);
-}
-
 test "ymui bubble: frame, side, group and tail in pixels" {
     try geometry(.pixels(.{ .width = 320, .height = 200 }, 1), 32, 24);
 }

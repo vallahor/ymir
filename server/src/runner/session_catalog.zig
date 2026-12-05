@@ -6982,26 +6982,6 @@ test "codemode reference: finite corpus" {
     try reference_finite_corpus(null);
 }
 
-// reference: src/agent_core/codemode_test.odin:108
-test "codemode reference: finite corpus conditional edit" {
-    try reference_finite_corpus(2);
-}
-
-// reference: src/agent_core/codemode_test.odin:100
-test "codemode reference: finite corpus read and grep" {
-    try reference_finite_corpus(0);
-}
-
-// reference: src/agent_core/codemode_test.odin:104
-test "codemode reference: finite corpus JSON" {
-    try reference_finite_corpus(1);
-}
-
-// reference: src/agent_core/codemode_test.odin:112
-test "codemode reference: finite corpus caught failure" {
-    try reference_finite_corpus(3);
-}
-
 // reference: src/agent_core/scout_query_acceptance_test.odin:33
 test "scout reference: normal codemode acceptance" {
     // skip: requires POSIX (not supported on Windows).

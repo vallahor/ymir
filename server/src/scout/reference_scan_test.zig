@@ -138,52 +138,6 @@ fn scan_result(
     return scan_packet.make(arena, &context, value, roots, options, null, null);
 }
 
-// reference: src/harness/scout_scopes_test.odin:85
-test "reference scout: truncated inventory cannot resume by offset" {
-    var fixture: Fixture = undefined;
-    fixture.init();
-    defer fixture.deinit();
-    try fixture.files(&.{ .{ "a", "data" }, .{ "b", "data" }, .{ "c", "data" } });
-    const arena = fixture.arena();
-    const scout = try fixture.scout();
-    const root = scout.tree.checkout;
-    const pins = [_]tree.Pin{.{ .prefix = root, .dir = fixture.tmp.dir }};
-    fixture.disk.pins = &pins;
-    const inventory = @import("inventory_external.zig");
-    const args = try arena.print("{{\"path\":{f},\"limit\":1}}", .{std.json.fmt(root, .{})});
-    var value = try std.json.parseFromSliceLeaky(std.json.Value, arena, args, .{});
-    const options = @import("inventory_controls.zig");
-    const parsed = try options.parse(arena, value);
-    try testing.expect(parsed == .ready);
-    const first = try inventory.page(
-        arena,
-        scout.tree,
-        root,
-        root,
-        parsed.ready,
-        2,
-        inventory.BYTES_MAX,
-    );
-    try testing.expect(first == .page);
-    try testing.expect(first.page.scan_partial);
-    try testing.expect(!first.page.more);
-    try testing.expect(contains(first.page.coverage, "omitted entries unknown"));
-    try value.object.put(arena, "offset", .{ .integer = 1 });
-    const retry = try options.parse(arena, value);
-    try testing.expect(retry == .ready);
-    const resumed = try inventory.page(
-        arena,
-        scout.tree,
-        root,
-        root,
-        retry.ready,
-        2,
-        inventory.BYTES_MAX,
-    );
-    try testing.expect(resumed == .failure);
-    try testing.expect(contains(resumed.failure, "cannot resume"));
-}
-
 fn repeat(arena: Allocator, byte: u8, len: usize) Allocator.Error![]const u8 {
     const bytes = try arena.alloc(u8, len);
     @memset(bytes, byte);

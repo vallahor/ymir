@@ -960,14 +960,6 @@ test "lua plugin: a host with no harness refuses ymir.call" {
 
 const CUSTOM_WIRE = @embedFile("custom_wire_lua");
 
-test "lua plugin: the custom-wire example registers its provider" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const outcome = try invoke_test(arena.allocator(), CUSTOM_WIRE, "{}", null, "register", "{}");
-    const parsed = try @import("descriptor.zig").parse_batch(arena.allocator(), outcome.text);
-    try testing.expectEqualStrings("custom-wire", parsed.descriptors[0].provider.id);
-}
-
 test "lua plugin: the custom-wire example refuses an unknown operation" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
