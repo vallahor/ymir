@@ -51,7 +51,13 @@ pub const PROMPT_MAIN = "\n\n" ++
     \\Do not block or poll workers by default. Use pushed mail; continue independent work or end your turn. Wait when the user explicitly asks you to wait.
     \\If no supervisor is available, including on old servers, handle routine supervision directly from pushed mail without polling.
     \\For an ambiguous request, state your reading in one line, then act. Ask the user only when readings differ in result and a wrong guess is costly.
-;
+++ PROMPT_START_SCOUT;
+
+/// Main and supervisors: the roles that start workers. A start with no scout makes the worker
+/// find again the code that its sender read.
+pub const PROMPT_START_SCOUT = "\nSend scout with every start that touches code: explore with " ++
+    "scout first so its id can be cloned, or name the files in the task. scout_skip is only " ++
+    "for a task with no checkout source.";
 
 pub const PROMPT_STYLE =
     \\<language_style>
@@ -64,7 +70,8 @@ pub const PROMPT_STYLE =
 
 /// The role texts of the agents a run starts: fixed text in the cached head, not a change of
 /// tool authority. Each ends with the scratch rule.
-pub const PROMPT_SUPERVISOR = "\n\n" ++ @embedFile("roles/supervisor.txt") ++ PROMPT_SCRATCH;
+pub const PROMPT_SUPERVISOR = "\n\n" ++ @embedFile("roles/supervisor.txt") ++
+    PROMPT_START_SCOUT ++ PROMPT_SCRATCH;
 pub const PROMPT_ORACLE = "\n\n" ++ @embedFile("roles/oracle.txt");
 pub const PROMPT_WORKER = "\n\n" ++ @embedFile("roles/worker.txt") ++ PROMPT_SCRATCH;
 pub const PROMPT_REVIEWER = "\n\n" ++ @embedFile("roles/reviewer.txt") ++ PROMPT_SCRATCH;

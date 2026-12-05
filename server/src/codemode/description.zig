@@ -127,7 +127,7 @@ pub const DELEGATE =
     \\text(start{task=[=[<goal, scope, check, report>
     \\Evidence: <path:lines: what they show>
     \\First script: <next call>]=],name="<2-5 words>",scout={{clone="<scout id>"}}})
-    \\No scout id: scout_skip="<why>" instead.
+    \\No scout id: scout={{path="<file or folder>"}}, or name the files in the task: start runs their scout. scout_skip="<why>" only for a task with no checkout source.
     \\Use pushed mail; work or end turn. Wait only on explicit user wait or a blocking dependency with no useful work left; no polling. Verify acceptance, review and integration before closing a step.
 ;
 pub const TAIL =

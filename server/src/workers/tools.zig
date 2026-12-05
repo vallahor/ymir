@@ -126,10 +126,12 @@ const WORKER_SCHEMA =
     "opped\"," ++
     "\"type\":\"object\"},\"display_title\":{\"description\":\"UI title, ≤96 bytes; no" ++
     "t task text\"," ++
-    "\"type\":\"string\"},\"scout_skip\":{\"description\":\"start: nonempty reason why r" ++
-    "eceiver-local scout is unnecessary; mutually exclusive with scout\"," ++
+    "\"type\":\"string\"},\"scout_skip\":{\"description\":\"start: nonempty reason for a" ++
+    " task with no checkout source; refused when the task names checkout files; mutually" ++
+    " exclusive with scout\"," ++
     "\"type\":\"string\",\"minLength\":1,\"maxLength\":8192},\"scout\":{" ++
-    "\"description\":\"start: required unless scout_skip gives a reason. 1..4 receiver-l" ++
+    "\"description\":\"start: required unless the task names checkout files (start runs " ++
+    "their scout) or scout_skip gives a reason. 1..4 receiver-l" ++
     "ocal executable recipes (legacy text alone is insufficient); 8 KiB request; 24 KiB " ++
     "bounded result. Runs in receiver checkout before first request; no inheritance. Pas" ++
     "s selected context to supervisors.\"," ++
