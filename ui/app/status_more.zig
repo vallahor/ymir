@@ -470,17 +470,18 @@ fn draw_plugins(
     const name = native_subscription.name;
     const width = @min(row.width, @max(260 * scale, ctx.text_size(.ui, name).width + 24 * scale));
     const height = 28 * scale;
-    const gap: f32 = @floatFromInt(ctx.metrics.space(.tab_gap));
+    const inset = ctx.metrics.gap(.menu_hover_inset);
     menu.list = try ymui.Overlay.new()
         .origin(.{
             .x = std.math.clamp(center_x - width / 2, row.x, row.x + (row.width - width)),
-            .y = @max(0, bar_top - BAR_GAP * scale - height - 2 * gap),
+            .y = @max(0, bar_top - BAR_GAP * scale - height - 2 * inset),
         })
         .card(.{
             .tag = "status_plugins",
             .direction = .column,
             .width = .{ .fixed = width },
-            .padding = .tab_gap,
+            .padding = .menu_hover_inset,
+            .gap = .menu_row_gap,
             .fill = .surface,
             .border = .thin,
             .border_color = .border_focus,

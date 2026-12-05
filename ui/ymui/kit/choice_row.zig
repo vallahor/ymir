@@ -23,5 +23,5 @@ pub fn new(look: Look) Element {
     std.debug.assert(look.height > 0);
     const fill: ColorToken = if (look.hot) .hover else if (look.keyed) .selection else .none;
     return div().semantic(.list_item).w(.grow).h(.{ .fixed = look.height }).items_center()
-        .gap(.sm).px(.sm).overflow_x_hidden().bg(fill);
+        .gap(.sm).px(.sm).overflow_x_hidden().bg(fill).rounded(.round);
 }

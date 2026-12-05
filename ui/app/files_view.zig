@@ -618,7 +618,8 @@ fn draw_menu(files: *Files, ctx: *ymui.Context, index: Path) Error!void {
         .trap(true)
         .card(.{
             .direction = .column,
-            .padding = .sm,
+            .padding = .menu_hover_inset,
+            .gap = .menu_row_gap,
             .fill = .surface,
             .border = .thin,
             .radius = .round,

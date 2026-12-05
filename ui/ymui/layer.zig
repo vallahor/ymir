@@ -147,7 +147,7 @@ pub const Spec = struct {
     /// The card: its key, tag, direction, padding and look.
     card: element.BoxOptions = .{
         .direction = .column,
-        .padding = .sm,
+        .padding = .menu_hover_inset,
         .fill = .raised,
         .border = .thin,
         .border_color = .border_focus,

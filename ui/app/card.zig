@@ -381,6 +381,10 @@ pub const Card = struct {
             card.input_len = buffer.len;
             if (typed.submitted) answer = .text;
         } else {
+            var list_tree = elements.open(ctx);
+            const list_box = try list_tree.begin_free(ctx, div().at(@src()).flex_col().w(.grow)
+                .gap(.menu_row_gap));
+            defer list_box.end(ctx);
             var buffer: [CHOICES_MAX]Choice = undefined;
             const listed = choices(view, &buffer);
             for (listed, 0..) |choice, index| {
