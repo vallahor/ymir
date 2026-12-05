@@ -190,6 +190,7 @@ const Answer = struct {
 
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
 test "nets handlers: a bash command gives its exit code, counts, output end and git facts" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -257,6 +258,7 @@ const CheckThread = struct {
 // no reference test: git -C /Users/vallahor/projects/odin/ymir grep -n net_drive a0301b53d
 // -- src (none: the reference has no background net drive thread)
 test "nets handlers: a check waits for the session's check lock" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -303,6 +305,7 @@ test "nets handlers: a check waits for the session's check lock" {
 
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
 test "nets handlers: a bash command in a clean subfolder passes with no counts" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -333,6 +336,7 @@ test "nets handlers: a bash command in a clean subfolder passes with no counts" 
 
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
 test "nets handlers: a denied or unanswered bash runs nothing and is refused with the reason" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -392,6 +396,7 @@ test "nets handlers: a denied or unanswered bash runs nothing and is refused wit
 
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
 test "nets handlers: a bash command past its time limit is a timeout with no exit code" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -542,6 +547,7 @@ fn codemode_bash(fixture: *Fixture, recorder: *Recorder) ![]const u8 {
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
 // The expected texts come from the codemode route itself: the net must match the script.
 test "nets handlers: a denied bash gives the refusal record of the same codemode call" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -579,6 +585,7 @@ test "nets handlers: a denied bash gives the refusal record of the same codemode
 test "inbox lane handoff checks the send and link at the returned clean tip" {
     const engine = @import("engine.zig");
     const store = @import("../store/store.zig");
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -685,6 +692,7 @@ test "inbox lane handoff checks the send and link at the returned clean tip" {
 test "pinned verifier checks NW1 at two commits without a worker" {
     const engine = @import("engine.zig");
     const store = @import("../store/store.zig");
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();

@@ -486,6 +486,7 @@ test "skill install rolls back a staged copy that exceeds the file size limit" {
 }
 
 test "skill install rejects source and destination symlinks" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;

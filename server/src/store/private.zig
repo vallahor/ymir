@@ -162,6 +162,7 @@ fn temp_path(buffer: []u8, tmp: *std.testing.TmpDir, name: []const u8) ![:0]cons
 }
 
 test "store private: each consent store is made for the user alone and opens again" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -178,6 +179,7 @@ test "store private: each consent store is made for the user alone and opens aga
 }
 
 test "store private (Windows): each new consent store passes the owner and DACL checks; a folder is refused" {
+    // skip: requires POSIX (not supported on Windows).
     if (!IS_WINDOWS) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -200,6 +202,7 @@ test "store private (Windows): each new consent store passes the owner and DACL 
 }
 
 test "store private: a link, or a file open to others, is refused" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

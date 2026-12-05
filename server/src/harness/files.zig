@@ -3,6 +3,7 @@
 //! checked the call against the policy before it came here.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Io = std.Io;
 const catalog = @import("catalog.zig");
@@ -95,6 +96,12 @@ pub const Search = struct {
     hint_from: ?Searcher.Backend = null,
     refs_scan: bool = false,
     script: bool = false,
+    /// User home folder for `@~/` path queries; empty disables `~` expansion.
+    home: []const u8 = "",
+    /// Policy gate for path-query read checks; outlives the search call. Null skips filtering.
+    policy_gate: ?*PolicyGate = null,
+    /// Pre-resolved and policy-checked path query from the caller; avoids a second parse.
+    path_query: ?PathQuery = null,
 };
 
 const PolicyGate = @import("../policy/gate.zig");
@@ -1784,7 +1791,9 @@ fn canonical_search_admits(
 ) error{OutOfMemory}!bool {
     if (rules.env_file(real)) return false;
     if (context.search_scope orelse context.library_scope) |scope| {
-        if (roots) |memo| return context.policy_gate.?.allows_read_in(arena, memo, real);
+        if (roots) |memo| {
+            return path_query_admits(arena, context.io, context.policy_gate.?, memo, real);
+        }
         if ((try scope.check(scope.context, arena, real)).len > 0) return false;
     }
     return true;
@@ -1920,13 +1929,20 @@ fn walk_until_with(
     var result: Walk = .{};
     // The walk enters no link: the real path of an entry is the real start, the folders
     // between and the name. Resolved once; null admits no entry, as each lookup would fail.
-    const real_start: ?[]const u8 = if (access == null) null else Io.Dir.cwd().realPathFileAlloc(
-        io,
-        start,
-        arena,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => null,
+    const real_start: ?[]const u8 = if (access == null) null else blk: {
+        const resolved = Io.Dir.cwd().realPathFileAlloc(io, start, arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break :blk null,
+        };
+        const disp = platform_paths.display_path(
+            arena,
+            platform_paths.Os.native,
+            resolved,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break :blk null,
+        };
+        break :blk canonical_real_path(io, disp);
     };
     const found = if (access) |context| try search_roots(arena, context) else null;
     const roots = if (found) |*memo| memo else null;
@@ -2257,6 +2273,246 @@ fn search_files_finder(
     return result;
 }
 
+const PATH_LS_MAX: u32 = 5000;
+const MACOS_DATA_VOLUME = "/System/Volumes/Data";
+
+/// Parsed path query (`~/`, `/`, `../`, `~`, `..`) with its canonical real base folder.
+pub const PathQuery = struct {
+    base: []const u8,
+    prefix: []const u8,
+    rest: []const u8,
+    wide: bool,
+};
+
+/// Result of resolving a mention query as a filesystem path query.
+pub const PathQueryResolution = union(enum) {
+    not_path,
+    unavailable,
+    resolved: struct {
+        query: PathQuery,
+        /// Real path before macOS firmlink normalization, when different from `query.base`.
+        raw_real: ?[]const u8 = null,
+    },
+};
+
+/// On macOS, `/System/Volumes/Data/<rest>` aliases `/<rest>` across APFS firmlinks. When both
+/// paths resolve to the same inode, return `/<rest>` so policy locks and rules apply uniformly.
+fn canonical_real_path(io: Io, real: []const u8) []const u8 {
+    if (builtin.os.tag != .macos) return real;
+    if (!std.mem.startsWith(u8, real, MACOS_DATA_VOLUME ++ "/")) return real;
+    const alias = real[MACOS_DATA_VOLUME.len..];
+    const real_stat = Io.Dir.cwd().statFile(io, real, .{}) catch return real;
+    const alias_stat = Io.Dir.cwd().statFile(io, alias, .{}) catch return real;
+    if (real_stat.inode == alias_stat.inode) return alias;
+    return real;
+}
+
+/// Resolves a path query (`~/`, `/`, `../`, `~`, `..`) to the canonical real path of its base
+/// folder and splits the typed prefix from the remaining filter.
+pub fn resolve_path_query(
+    arena: std.mem.Allocator,
+    io: Io,
+    root: []const u8,
+    home: []const u8,
+    query: []const u8,
+) error{OutOfMemory}!PathQueryResolution {
+    const is_path = std.mem.startsWith(u8, query, "~/") or
+        std.mem.startsWith(u8, query, "/") or
+        std.mem.startsWith(u8, query, "../") or
+        std.mem.eql(u8, query, "~") or
+        std.mem.eql(u8, query, "..");
+    if (!is_path) return .not_path;
+    const prefix, const rest = if (std.mem.findScalarLast(u8, query, '/')) |cut|
+        .{ query[0 .. cut + 1], query[cut + 1 ..] }
+    else
+        .{ try std.fmt.allocPrint(arena, "{s}/", .{query}), "" };
+    const raw = if (std.mem.startsWith(u8, prefix, "~/")) blk: {
+        if (home.len == 0) return .unavailable;
+        break :blk try std.fmt.allocPrint(arena, "{s}{s}", .{ home, prefix[1..] });
+    } else if (std.mem.startsWith(u8, prefix, "/"))
+        prefix
+    else
+        try std.fmt.allocPrint(arena, "{s}/{s}", .{ root, prefix });
+    if (std.mem.findScalar(u8, raw, 0) != null) return .unavailable;
+    const lexical = try std.fs.path.resolve(arena, &.{raw});
+    const resolved = Io.Dir.cwd().realPathFileAlloc(io, lexical, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .unavailable,
+    };
+    const disp = platform_paths.display_path(
+        arena,
+        platform_paths.Os.native,
+        resolved,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .unavailable,
+    };
+    const base = canonical_real_path(io, disp);
+    const raw_real: ?[]const u8 = if (base.ptr != disp.ptr) disp else null;
+    const real_home: []const u8 = if (home.len == 0) "" else blk: {
+        const home_res = Io.Dir.cwd().realPathFileAlloc(io, home, arena) catch break :blk home;
+        const home_disp = platform_paths.display_path(
+            arena,
+            platform_paths.Os.native,
+            home_res,
+        ) catch break :blk home;
+        break :blk canonical_real_path(io, home_disp);
+    };
+    const wide = rest.len == 0 or
+        (home.len > 0 and (std.mem.eql(u8, base, home) or std.mem.eql(u8, base, real_home))) or
+        std.mem.eql(u8, base, "/") or
+        (builtin.os.tag == .macos and std.mem.eql(u8, base, MACOS_DATA_VOLUME));
+    return .{ .resolved = .{
+        .query = .{ .base = base, .prefix = prefix, .rest = rest, .wide = wide },
+        .raw_real = raw_real,
+    } };
+}
+
+fn path_query_admits(
+    arena: std.mem.Allocator,
+    io: Io,
+    gate: *PolicyGate,
+    roots: *const PolicyGate.ReadRoots,
+    real: []const u8,
+) error{OutOfMemory}!bool {
+    if (rules.env_file(real)) return false;
+    if (!try gate.allows_read_in(arena, roots, real)) return false;
+    const alias = canonical_real_path(io, real);
+    if (alias.ptr != real.ptr) {
+        if (rules.env_file(alias)) return false;
+        if (!try gate.allows_read_in(arena, roots, alias)) return false;
+    }
+    return true;
+}
+
+fn path_gate_refusal(
+    ptr: *anyopaque,
+    scratch: std.mem.Allocator,
+    path: []const u8,
+) error{OutOfMemory}![]const u8 {
+    const gate: *PolicyGate = @ptrCast(@alignCast(ptr));
+    return if (try gate.allows_read(scratch, path)) "" else "denied";
+}
+
+const LsEntry = struct {
+    name: []const u8,
+    dir: bool,
+};
+
+fn ls_entry_less(_: void, a: LsEntry, b: LsEntry) bool {
+    if (a.dir != b.dir) return a.dir;
+    return std.mem.order(u8, a.name, b.name) == .lt;
+}
+
+fn ranked_path_query(
+    arena: std.mem.Allocator,
+    io: Io,
+    search: Search,
+    q: PathQuery,
+    limit: u32,
+) Searcher.Error!Ranked {
+    if (q.wide) {
+        var dir = Io.Dir.cwd().openDir(io, q.base, .{ .iterate = true }) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return .{ .paths = &.{}, .backend = .builtin },
+        };
+        defer dir.close(io);
+        const roots: ?PolicyGate.ReadRoots = if (search.policy_gate) |gate|
+            try gate.read_roots(arena)
+        else
+            null;
+        const roots_ptr: ?*const PolicyGate.ReadRoots = if (roots) |*memo| memo else null;
+        var entries: std.ArrayList(LsEntry) = .empty;
+        var it = dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            try search.stop.check();
+            if (entries.items.len >= PATH_LS_MAX) break;
+            if (rules.env_file(entry.name)) continue;
+            if (entry.kind == .sym_link) continue;
+            const full = try std.fs.path.join(arena, &.{ q.base, entry.name });
+            var is_dir = entry.kind == .directory;
+            if (entry.kind == .unknown) {
+                const st = Io.Dir.cwd().statFile(io, full, .{ .follow_symlinks = false }) catch
+                    continue;
+                if (st.kind == .sym_link) continue;
+                is_dir = st.kind == .directory;
+            }
+            if (search.policy_gate) |gate| {
+                if (!try path_query_admits(arena, io, gate, roots_ptr.?, full)) continue;
+            }
+            try entries.append(arena, .{
+                .name = try arena.dupe(u8, entry.name),
+                .dir = is_dir,
+            });
+        }
+        std.mem.sort(LsEntry, entries.items, {}, ls_entry_less);
+        const hidden = std.mem.startsWith(u8, q.rest, ".");
+        var names: std.ArrayList([]const u8) = .empty;
+        var map: std.ArrayList(usize) = .empty;
+        for (entries.items, 0..) |e, idx| {
+            if (!hidden and std.mem.startsWith(u8, e.name, ".")) continue;
+            try names.append(arena, e.name);
+            try map.append(arena, idx);
+        }
+        var out: std.ArrayList([]const u8) = .empty;
+        if (q.rest.len == 0) {
+            const count = @min(names.items.len, limit);
+            try out.ensureTotalCapacity(arena, count);
+            for (0..count) |i| {
+                const e = entries.items[map.items[i]];
+                const suffix: []const u8 = if (e.dir) "/" else "";
+                out.appendAssumeCapacity(
+                    try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ q.prefix, e.name, suffix }),
+                );
+            }
+            return .{ .paths = out.items, .backend = .builtin };
+        }
+        const best = try rank.best(arena, q.rest, names.items, limit);
+        try out.ensureTotalCapacity(arena, best.len);
+        for (best) |matched_name| {
+            var is_dir = false;
+            for (names.items, map.items) |n, idx| {
+                if (n.ptr == matched_name.ptr) {
+                    is_dir = entries.items[idx].dir;
+                    break;
+                }
+            }
+            const suffix: []const u8 = if (is_dir) "/" else "";
+            out.appendAssumeCapacity(
+                try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ q.prefix, matched_name, suffix }),
+            );
+        }
+        return .{ .paths = out.items, .backend = .builtin };
+    }
+    var access_ctx: Context = undefined;
+    const access: ?*const Context = if (search.policy_gate) |gate| blk: {
+        access_ctx = .{
+            .io = io,
+            .root = q.base,
+            .home = search.home,
+            .policy_gate = gate,
+            .search_scope = .{ .context = gate, .check = path_gate_refusal },
+        };
+        break :blk &access_ctx;
+    } else null;
+    const walked = try walk_until_with(
+        arena,
+        io,
+        q.base,
+        q.base,
+        search.stop,
+        access,
+        null,
+        .visible,
+    );
+    const best = try rank.best(arena, q.rest, walked.files.items, limit);
+    var out = try arena.alloc([]const u8, best.len);
+    for (best, 0..) |rel, i| {
+        out[i] = try std.fmt.allocPrint(arena, "{s}{s}", .{ q.prefix, rel });
+    }
+    return .{ .paths = out, .backend = walked.backend };
+}
+
 pub fn ranked_files(
     arena: std.mem.Allocator,
     io: Io,
@@ -2267,6 +2523,26 @@ pub fn ranked_files(
 ) Searcher.Error!Ranked {
     assert(limit >= 1);
     assert(query.len <= rank.QUERY_BYTES_MAX);
+    if (search.path_query) |pq| {
+        return ranked_path_query(arena, io, search, pq, limit);
+    }
+    switch (try resolve_path_query(arena, io, root, search.home, query)) {
+        .not_path => {},
+        .unavailable => return .{ .paths = &.{}, .backend = .builtin },
+        .resolved => |res| {
+            if (search.policy_gate) |gate| {
+                if (!try gate.allows_read(arena, res.query.base)) {
+                    return .{ .paths = &.{}, .backend = .builtin };
+                }
+                if (res.raw_real) |raw_real| {
+                    if (!try gate.allows_read(arena, raw_real)) {
+                        return .{ .paths = &.{}, .backend = .builtin };
+                    }
+                }
+            }
+            return ranked_path_query(arena, io, search, res.query, limit);
+        },
+    }
     if (search.searcher) |searcher| {
         if (try searcher.ranked(arena, query, limit, search.stop)) |paths| covered: {
             if (!try fff_covers_finder(arena, io, searcher, root, search.stop)) break :covered;
@@ -4422,6 +4698,7 @@ test "reference search: scope and failure contract" {
 
 // reference: src/harness/search_regression_test.odin:129
 test "reference search: wildcard directory fallback" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -5483,6 +5760,7 @@ test "harness files: a patch counts only the changed lines of a long file" {
 }
 
 test "harness files: an edit and a write keep the file mode and write through a link" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -6309,6 +6587,7 @@ fn search_gate_refusal(
 }
 
 test "harness files: a floor-only directory grep tries fff then launches rg once" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -6353,6 +6632,7 @@ test "harness files: a floor-only directory grep tries fff then launches rg once
 }
 
 test "harness files: grep admits ignore inputs before applying them" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -6375,6 +6655,7 @@ test "harness files: grep admits ignore inputs before applying them" {
         .order = .rg,
         .path_env = try testing.environ.getAlloc(arena, "PATH"),
     });
+    // skip: missing rg binary on PATH.
     if (searcher.rg == null) return error.SkipZigTest;
     const args = Args.parse(arena,
         \\{"path":"src","pattern":"123","expand":"none"}
@@ -6388,6 +6669,7 @@ test "harness files: grep admits ignore inputs before applying them" {
 }
 
 test "harness files: a nested recursive exclusion starts one directory search" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -6434,6 +6716,7 @@ test "harness files: a nested recursive exclusion starts one directory search" {
 }
 
 test "harness files: a refused rg hit changes no count" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -6619,6 +6902,7 @@ test "harness files: searches omit a refused descendant and keep the admitted si
     try fixture.put("repo/own", "project\n");
     try fixture.put(".docs/token.zig", "const credential = 123;\n");
     try fixture.put("external.zig", "const external = 123;\n");
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     try fixture.tmp.dir.setFilePermissions(io, ".docs", .fromMode(0o755), .{});
     try fixture.tmp.dir.setFilePermissions(io, ".docs/token.zig", .fromMode(0o600), .{});
@@ -6668,6 +6952,7 @@ test "harness files: searches omit a refused descendant and keep the admitted si
     defer searcher.deinit();
     try searcher.configure(.{ .path_env = try testing.environ.getAlloc(arena, "PATH") });
     for ([_]Searcher.Order{ .builtin, .rg }) |order| {
+        // skip: missing rg binary on PATH.
         if (order == .rg and searcher.rg == null) return error.SkipZigTest;
         searcher.set_order(order);
         fixture.context.searcher = &searcher;
@@ -6766,6 +7051,7 @@ test "harness files: combined invalid search arguments follow validation order" 
 }
 
 test "harness files: public find selects rg and reports its glob error" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -6778,6 +7064,7 @@ test "harness files: public find selects rg and reports its glob error" {
         .path_env = try testing.environ.getAlloc(arena, "PATH"),
         .order = .rg,
     });
+    // skip: missing rg binary on PATH.
     if (searcher.rg == null) return error.SkipZigTest;
     const search: Search = .{ .searcher = &searcher, .stop = .{ .io = testing.io } };
     for ([_][]const u8{ "*.txt", "*.miss", "[" }, 0..) |pattern, index| {
@@ -6913,6 +7200,7 @@ test "harness files: a read under a library root quotes its path line as the abs
 }
 
 test "harness files: the folded miss hint uses the answering line search once" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7017,6 +7305,7 @@ test "harness files: refused directory entries consume the visit budget" {
 }
 
 test "harness files: scoped find reports failures from its admission walk" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7029,6 +7318,7 @@ test "harness files: scoped find reports failures from its admission walk" {
         .order = .rg,
         .path_env = try testing.environ.getAlloc(arena, "PATH"),
     });
+    // skip: missing rg binary on PATH.
     if (searcher.rg == null) return error.SkipZigTest;
     var canceled: std.atomic.Value(bool) = .init(false);
     fixture.context.search_scope = .{ .context = &canceled, .check = struct {
@@ -7078,6 +7368,7 @@ test "harness files: scoped find reports failures from its admission walk" {
 }
 
 test "harness files: find failures report the backend that answered" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7090,6 +7381,7 @@ test "harness files: find failures report the backend that answered" {
         .order = .rg,
         .path_env = try testing.environ.getAlloc(arena, "PATH"),
     });
+    // skip: missing rg binary on PATH.
     if (searcher.rg == null) return error.SkipZigTest;
     const args = Args.parse(arena, "{\"pattern\":\"*\"}");
     var canceled: std.atomic.Value(bool) = .init(true);
@@ -7151,6 +7443,7 @@ test "harness files: find failures report the backend that answered" {
 }
 
 test "harness files: rg deadline after EOF and folder listing failures reach the caller" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7223,6 +7516,7 @@ fn expect_no_hidden_bytes(results: RouteResults) !void {
 }
 
 test "harness files: search routes leave out links, denied files and link loops" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7258,6 +7552,7 @@ test "harness files: search routes leave out links, denied files and link loops"
         .order = .rg,
         .path_env = try testing.environ.getAlloc(arena, "PATH"),
     });
+    // skip: missing rg binary on PATH.
     if (searcher.rg == null) return error.SkipZigTest;
     const grep_json =
         \\{"path":"src","pattern":"needle","glob":"*","expand":"none"}
@@ -7297,6 +7592,7 @@ test "harness files: search routes leave out links, denied files and link loops"
 }
 
 test "harness files: a search resolves the policy roots once per call" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7341,6 +7637,7 @@ test "harness files: a search resolves the policy roots once per call" {
         .order = .rg,
         .path_env = try testing.environ.getAlloc(arena, "PATH"),
     });
+    // skip: missing rg binary on PATH.
     if (searcher.rg == null) return error.SkipZigTest;
     const counts = [_]u32{ 2, 6 };
     var resolved: [counts.len][3]u32 = undefined;
@@ -7379,6 +7676,7 @@ test "harness files: a search resolves the policy roots once per call" {
 }
 
 test "harness files: find resolves no real path per file that rg lists" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7496,6 +7794,7 @@ test "harness files: the walk resolves no real path per file it lists" {
 }
 
 test "harness files: rg records survive the enrichment limit with their context" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7521,6 +7820,7 @@ test "harness files: rg records survive the enrichment limit with their context"
 }
 
 test "harness files: walk grep skips a file gone before its open under a held folder" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7562,6 +7862,7 @@ test "harness files: real rg keeps sample names and excludes protected names" {
         .order = .rg,
         .path_env = try testing.environ.getAlloc(arena, "PATH"),
     });
+    // skip: missing rg binary on PATH.
     if (searcher.rg == null) return error.SkipZigTest;
     const keep = [_][]const u8{
         ".env.sample",
@@ -7586,6 +7887,7 @@ test "harness files: real rg keeps sample names and excludes protected names" {
 }
 
 test "harness files: rg supplies the matched lines and its errors" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -7929,6 +8231,7 @@ test "harness files: outside a git repository a .gitignore hides nothing on ever
         "a.log:1:word\nkeep.log:1:word\nsrc/drop.txt:1:word\nsrc/main.zig:1:word\n",
         walk_texts[0],
     );
+    // skip: neither rg nor fff backend is available.
     if (try expect_backends_agree(&fixture, &calls, &walk_texts) == 0) return error.SkipZigTest;
 }
 
@@ -7956,6 +8259,7 @@ test "harness files: the file finder skips the files an ignore rule excludes, fr
     try testing.expectEqualStrings("main.txt", walked.paths[0]);
     // fff's ranked list gets the same rules; the fff part runs only with YMIR_FFF_LIB.
     const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        // skip: missing YMIR_FFF_LIB shared library.
         error.EnvironmentVariableMissing => return error.SkipZigTest,
         else => return err,
     };
@@ -7975,6 +8279,7 @@ test "harness files: the file finder skips the files an ignore rule excludes, fr
 }
 
 test "harness files: the file finder leaves out a link outside and a file under a linked folder" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -8961,6 +9266,7 @@ test "read: a limit below 1 shows no line, a limit over the default shows more" 
     try testing.expect(std.mem.startsWith(u8, long.text, "path: a\nlines: 1-5000 of 40000\n"));
 }
 test "harness files: a search root or a folder read that does not open fails as the stat" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -8975,6 +9281,7 @@ test "harness files: a search root or a folder read that does not open fails as 
     // A user who reads every file (root) opens them.
     if (fixture.tmp.dir.openFile(testing.io, "f000.odin", .{})) |file| {
         file.close(testing.io);
+        // skip: privileged process ignores chmod 0o000 permissions.
         return error.SkipZigTest;
     } else |_| {}
     const Case = struct { tool: enum { grep, find }, args: []const u8, want: []const u8 };
@@ -9092,6 +9399,7 @@ test "harness reference: indexed search" {
     var searcher: Searcher = .init(testing.allocator, testing.io, root);
     defer searcher.deinit();
     const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        // skip: missing YMIR_FFF_LIB shared library.
         error.EnvironmentVariableMissing => return error.SkipZigTest,
         else => |rest| return rest,
     };
@@ -9137,4 +9445,29 @@ test "harness reference: indexed search" {
     const find_args = Args.parse(arena, "{\"pattern\":\"*.odin\",\"limit\":1000}");
     const listing = try find(arena, &fixture.context, find_args, false, search);
     try testing.expect(std.mem.find(u8, listing.details_json, "\"search\":\"fff\"") == null);
+}
+
+test "harness files: ranked_files handles ../ path queries folders-first without hidden entries" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "launch");
+    try tmp.dir.createDirPath(io, "files/notes");
+    try tmp.dir.createDirPath(io, "files/deep/nested");
+    try tmp.dir.createDirPath(io, "files/.hidden");
+    try tmp.dir.writeFile(io, .{ .sub_path = "files/report-2026.pdf", .data = "r\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "files/deep/nested/target.txt", .data = "t\n" });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const launch = try tmp.dir.realPathFileAlloc(io, "launch", arena);
+    const search: Search = .{ .stop = .{ .io = io } };
+    const listed = try ranked_files(arena, io, search, launch, "../files/", 20);
+    try testing.expectEqual(@as(usize, 3), listed.paths.len);
+    try testing.expectEqualStrings("../files/deep/", listed.paths[0]);
+    try testing.expectEqualStrings("../files/notes/", listed.paths[1]);
+    try testing.expectEqualStrings("../files/report-2026.pdf", listed.paths[2]);
+    const deep = try ranked_files(arena, io, search, launch, "../files/tgt", 20);
+    try testing.expectEqual(@as(usize, 1), deep.paths.len);
+    try testing.expectEqualStrings("../files/deep/nested/target.txt", deep.paths[0]);
 }

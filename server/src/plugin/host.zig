@@ -1659,6 +1659,7 @@ fn expect_refused(
 }
 
 fn skip_on_windows() !void {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
 }
 

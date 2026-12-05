@@ -233,6 +233,7 @@ const Fixture = struct {
 const CLOSE_NORMAL: []const u8 = &.{ 0x03, 0xe8 };
 
 test "websocket: the upgrade request, a text message each way and the close handshake" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -270,6 +271,7 @@ test "websocket: the upgrade request, a text message each way and the close hand
 }
 
 test "websocket: a ping gets a pong with its payload, also after the close was sent" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -289,6 +291,7 @@ test "websocket: a ping gets a pong with its payload, also after the close was s
 }
 
 test "websocket: a close of the peer first is echoed and ends with the messages so far" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -302,6 +305,7 @@ test "websocket: a close of the peer first is echoed and ends with the messages 
 }
 
 test "websocket: fragments with a ping between them are one message" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -317,6 +321,7 @@ test "websocket: fragments with a ping between them are one message" {
 }
 
 test "websocket: text after the close was sent is dropped; empty and long-form texts count" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -333,6 +338,7 @@ test "websocket: text after the close was sent is dropped; empty and long-form t
 }
 
 test "websocket: receive 0 sends the messages, then the close" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -347,6 +353,7 @@ test "websocket: receive 0 sends the messages, then the close" {
 }
 
 test "websocket: a text of exactly 256 KiB is a message" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -362,6 +369,7 @@ test "websocket: a text of exactly 256 KiB is a message" {
 }
 
 test "websocket: a connect that the origin refuses is a transport failure" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -383,6 +391,7 @@ test "websocket: a connect that the origin refuses is a transport failure" {
 }
 
 test "websocket: a stop during the exchange cancels it" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -394,6 +403,7 @@ test "websocket: a stop during the exchange cancels it" {
 }
 
 test "websocket: no close of the peer before the deadline is a timeout" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -533,6 +543,7 @@ fn failure_cases(arena: Allocator) ![]const Case {
 }
 
 test "websocket: each failure of the exchange" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

@@ -460,6 +460,7 @@ pub const Choices = struct {
     rows_seen: u32 = 0,
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     groups_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    groups_touched: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     turn_folds_open: turn_fold.OpenSet = .empty,
     calls_closed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     output_closed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
@@ -507,6 +508,8 @@ pub const View = struct {
     cursor_pointed: bool = false,
     /// The rows whose output shows; `set_open` changes it.
     groups_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    /// Groups the user toggled; their turn keeps group rows instead of collapsing on close.
+    groups_touched: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// Finished turns whose turn fold the user opened (keyed by 1-based turn).
     turn_folds_open: turn_fold.OpenSet = .empty,
     /// Per-row finished-turn fold state (`turn_fold.compute`).
@@ -821,9 +824,19 @@ pub const View = struct {
             view.goto_pending = null;
             return null;
         }
+        if (target.row < view.folds.items.len and view.folds.items[target.row].hidden) {
+            const turn = view.folds.items[target.row].turn;
+            if (turn < turn_fold.ROWS_MAX and !view.turn_folds_open.isSet(turn)) {
+                view.turn_folds_open.set(turn);
+                view.starts_valid = 0;
+                ctx.refresh(@src());
+                return null;
+            }
+        }
         if (view.rows.items[target.row].group.get()) |head| {
             if (!view.groups_open.isSet(head)) {
                 view.groups_open.set(head);
+                view.groups_touched.set(head);
                 view.starts_valid = @min(view.starts_valid, head);
                 ctx.refresh(@src());
                 return null;
@@ -1131,6 +1144,7 @@ pub const View = struct {
         view.cite_len = 0;
         view.open = .empty;
         view.groups_open = .empty;
+        view.groups_touched = .empty;
         view.turn_folds_open = .empty;
         view.output_wrap_set = .empty;
         view.input_executed = .empty;
@@ -1193,10 +1207,10 @@ pub const View = struct {
         try shift_blocks(bool, gpa, &view.fence_wrap, added);
         try shift_blocks(markdown.CodeScroll, gpa, &view.code_scrolls, added);
         const sets = [_]*RowSet{
-            &view.open,                &view.groups_open,    &view.calls_closed,
-            &view.output_closed,       &view.output_full,    &view.output_wrap,
-            &view.output_wrap_set,     &view.input_executed, &view.diff_full,
-            &view.notice_details_open,
+            &view.open,         &view.groups_open,         &view.groups_touched,
+            &view.calls_closed, &view.output_closed,       &view.output_full,
+            &view.output_wrap,  &view.output_wrap_set,     &view.input_executed,
+            &view.diff_full,    &view.notice_details_open,
         };
         for (sets) |set| shift_set(set, added);
         view.turn_folds_open = .empty;
@@ -1449,11 +1463,25 @@ pub const View = struct {
         else
             null;
         switch (key_command) {
-            .up => view.cursor = if (view.cursor) |row| row -| 1 else count - 1,
+            .up => {
+                var next: u32 = if (view.cursor) |row| row -| 1 else count - 1;
+                while (next > 0 and next < view.folds.items.len and
+                    view.folds.items[next].hidden) : (next -= 1)
+                {}
+                view.cursor = next;
+            },
             .down => if (view.cursor) |row| {
-                view.cursor = if (row + 1 < count) row + 1 else null;
+                var next: u32 = row + 1;
+                while (next < count and next < view.folds.items.len and
+                    view.folds.items[next].hidden) : (next += 1)
+                {}
+                view.cursor = if (next < count) next else null;
             },
             .enter => if (view.cursor) |row| {
+                if (row < view.folds.items.len and view.folds.items[row].head) {
+                    view.toggle_turn_fold(row);
+                    return;
+                }
                 if (group) |head| {
                     if (!view.groups_open.isSet(head)) {
                         view.toggle_group(head);
@@ -1669,8 +1697,8 @@ pub const View = struct {
             view.starts_valid < count or changes == null;
         if (folds_dirty) {
             turn_fold.compute(timeline, busy, true, &view.turn_folds_open, view.folds.items);
-            turn_fold.clear_tool_turns(timeline, view.folds.items);
-            if (busy_changed or count != old_count) view.starts_valid = 0;
+            turn_fold.clear_tool_turns(timeline, view.folds.items, &view.groups_touched);
+            view.starts_valid = 0;
         }
         if (changes) |found| {
             var rows = found;
@@ -1848,7 +1876,11 @@ pub const View = struct {
         if (row.kind == .user_message and layout.pixel_scale > 0) {
             var arena: std.heap.ArenaAllocator = .init(gpa);
             defer arena.deinit();
-            const chips: ContextChips = try .of(arena.allocator(), row.body);
+            const chips: ContextChips = try .of(
+                arena.allocator(),
+                row.body,
+                row.mention_original_bytes,
+            );
             // Cache the width of the wrapped message, not just its visible suffix.
             for (view.cached.items[start..]) |line| {
                 if (line.kind != .user) continue;
@@ -1945,7 +1977,11 @@ pub const View = struct {
                 view.rows.items[row.index].user_full_lines = user_lines;
                 var arena: std.heap.ArenaAllocator = .init(gpa);
                 defer arena.deinit();
-                const chips: ContextChips = try .of(arena.allocator(), row.body);
+                const chips: ContextChips = try .of(
+                    arena.allocator(),
+                    row.body,
+                    row.mention_original_bytes,
+                );
                 const can_fold = timeline_layout.user_collapses(chips.prose()) and
                     layout.pixel_scale > 0 and user_lines > 0;
                 if (can_fold) {
@@ -2485,7 +2521,7 @@ pub const View = struct {
             // A call goes with the row that runs it: it never heads a group of its own.
             // reference: src/gui/app_tool_groups.odin:29-31 (nested calls live in their item)
             const call = parent_row(timeline.row(first)) != null;
-            if (!entry.foldable or call or calls_failed(timeline, first)) {
+            if (!entry.foldable or call or fold.unfolded or calls_failed(timeline, first)) {
                 const first_row = timeline.row(first);
                 if (!call and first_row.kind == .tool_call and first_row.state == .failed) {
                     var scan = first;
@@ -2561,6 +2597,7 @@ pub const View = struct {
     pub fn toggle_group(view: *View, head: u32) void {
         assert(view.rows.items[head].group.get() == head);
         view.groups_open.toggle(head);
+        view.groups_touched.set(head);
         view.starts_valid = @min(view.starts_valid, head);
         view.cursor = head;
     }
@@ -2608,7 +2645,10 @@ pub const View = struct {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         // A sent context block does not show: its markers are chips in the prose.
-        const chips: ContextChips = if (user) try .of(arena.allocator(), row.body) else .{};
+        const chips: ContextChips = if (user)
+            try .of(arena.allocator(), row.body, row.mention_original_bytes)
+        else
+            .{};
         var lines: markdown.Lines = .init(if (user) chips.prose() else row.body, !user);
         var block_index: u8 = 0;
         var diagnostic: ?Line = null;
@@ -3413,13 +3453,28 @@ fn measure_width(measure: MeasureText, bytes: []const u8) f32 {
 /// The runs of a bubble line: its text, and its image and context markers as chips.
 const BUBBLE_RUNS_MAX = 2 * (Images.COUNT_MAX + context_block.MARKERS_MAX) + 1;
 
-/// The context chips of a sent user message: its valid block (`context_block.zig`), or none.
+/// The context chips and validated mention records of a sent user message.
 const ContextChips = struct {
     body: []const u8 = "",
     block: ?context_block.Block = null,
+    records: []const mention_chips.MentionRecord = &.{},
 
-    fn of(arena: Allocator, body: []const u8) Allocator.Error!ContextChips {
-        return .{ .body = body, .block = try context_block.parse(arena, body) };
+    fn of(
+        arena: Allocator,
+        body: []const u8,
+        mention_original_bytes: ?u64,
+    ) Allocator.Error!ContextChips {
+        const orig_bytes: usize = if (mention_original_bytes) |n|
+            @intCast(@min(n, body.len))
+        else
+            0;
+        const env = try mention_chips.parse_envelope(arena, body, orig_bytes);
+        const original = if (env.ok) env.original else body;
+        return .{
+            .body = original,
+            .block = try context_block.parse(arena, original),
+            .records = if (env.ok) env.records else &.{},
+        };
     }
 
     /// The text that shows: the prose before the block.
@@ -3451,21 +3506,41 @@ const ContextChips = struct {
 const BubbleChip = struct {
     start: u32,
     end: u32,
-    kind: union(enum) { image: Images.SentMarker, context: context_block.Record },
+    kind: union(enum) {
+        image: Images.SentMarker,
+        context: context_block.Record,
+        file: []const u8,
+    },
 };
 
-/// The first image or context marker of `text` at or after `from`.
+/// The first image, context, or plain `@path` file chip of `text` at or after `from`.
 fn next_bubble_chip(text: []const u8, from: u32, chips: *const ContextChips) ?BubbleChip {
     const context = chips.next(text, from);
     const image: ?BubbleChip = if (Images.sent_marker(text, from)) |marker|
         .{ .start = marker.start, .end = marker.end, .kind = .{ .image = marker } }
     else
         null;
-    if (context) |c| {
-        if (image) |i| return if (i.start < c.start) i else c;
-        return c;
-    }
-    return image;
+    const file: ?BubbleChip = if (mention_file.next_file_chip(
+        text,
+        from,
+        &@import("state.zig").TRIGGERS_DEFAULT,
+        null,
+        null,
+    )) |range| blk: {
+        const path = mention_file.file_chip_path(
+            text[range.start..range.end],
+            &@import("state.zig").TRIGGERS_DEFAULT,
+        ) orelse break :blk null;
+        break :blk .{ .start = range.start, .end = range.end, .kind = .{ .file = path } };
+    } else null;
+    var best: ?BubbleChip = context;
+    if (image) |cand| if (best == null or cand.start < best.?.start) {
+        best = cand;
+    };
+    if (file) |cand| if (best == null or cand.start < best.?.start) {
+        best = cand;
+    };
+    return best;
 }
 
 /// The advance of a context chip: the composer's token measure of its label.
@@ -3504,6 +3579,7 @@ fn bubble_runs(
                     marker.label(&buffer),
                 ),
                 .context => |record| context_advance(layout.measure, layout.density, record.label),
+                .file => |path| context_advance(layout.measure, layout.density, path),
             },
         };
         count += 1;
@@ -4627,7 +4703,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     .output, .diff_add, .diff_remove, .diff_context => .none,
                     // reference: src/gui/app_notices.odin:61 and 69 (the header and the body
                     // start at one x: the indent only)
-                    .auto_notice_body, .auto_notice_more => .none,
+                    .auto_notice_body, .auto_notice_more, .turn_fold => .none,
                     else => .sm,
                 }).bg(fill);
             switch (line.kind) {
@@ -4644,7 +4720,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 else => {},
             }
             const row_tree = try row_open.begin_and_close(ctx, row_box);
-            const row_hot = if (!cells and line.kind == .tool) hot: {
+            const row_hot = if (!cells and (line.kind == .tool or line.kind == .turn_fold)) hot: {
                 const target = ctx.target_of(row_id) orelse break :hot false;
                 break :hot ctx.hovered(target);
             } else false;
@@ -6414,7 +6490,11 @@ fn bubble(
     const body = ctx.metrics.chat.body_line;
     var chips_arena: std.heap.ArenaAllocator = .init(gpa);
     defer chips_arena.deinit();
-    const chips: ContextChips = try .of(chips_arena.allocator(), row.body);
+    const chips: ContextChips = try .of(
+        chips_arena.allocator(),
+        row.body,
+        row.mention_original_bytes,
+    );
     const sent_quote = if (ctx.metrics.unit == .pixel) quote_find(chips.prose()) else null;
     if (sent_quote) |q| {
         const quote_slice = row.body[q.lo..q.hi];
@@ -6842,21 +6922,57 @@ fn bubble_text_images(
                 });
             },
             .context => |record| {
-                try Images.draw_chip(ctx, id, record.label, .{
-                    .pitch = ctx.metrics.chat.body_line,
-                    .advance = context_advance(ctx.measure.?, ctx.metrics.density, record.label),
-                    .ink = .strong,
-                    .tag = "message_context_chip",
-                    .file_icon = if (record.path.len > 0)
-                        ymui.command.FileIcon.from_path(record.path)
-                    else
-                        .text,
-                });
+                const advance = context_advance(ctx.measure.?, ctx.metrics.density, record.label);
+                const look: Images.ChipLook = switch (record.kind) {
+                    .quote, .worker => .{
+                        .pitch = ctx.metrics.chat.body_line,
+                        .advance = advance,
+                        .ink = .strong,
+                        .tag = "message_context_chip",
+                        .icon = .message_square,
+                        .file_icon = null,
+                    },
+                    .diff, .file, .symbol => .{
+                        .pitch = ctx.metrics.chat.body_line,
+                        .advance = advance,
+                        .ink = .strong,
+                        .tag = "message_context_chip",
+                        .file_icon = if (record.path.len > 0)
+                            ymui.command.FileIcon.from_path(record.path)
+                        else
+                            .default,
+                    },
+                    .image => .{
+                        .pitch = ctx.metrics.chat.body_line,
+                        .advance = advance,
+                        .ink = .strong,
+                        .tag = "message_context_chip",
+                        .file_icon = .image,
+                    },
+                    .paste, .text => .{
+                        .pitch = ctx.metrics.chat.body_line,
+                        .advance = advance,
+                        .ink = .strong,
+                        .tag = "message_context_chip",
+                        .icon = .file,
+                        .file_icon = null,
+                    },
+                };
+                try Images.draw_chip(ctx, id, record.label, look);
                 if (context_block.diff_ref(record.body)) |ref| {
                     if (ctx.target_of(id)) |target| {
                         if (ctx.hovered(target)) try draw_ref_card(ctx, target.box, ref);
                     }
                 }
+            },
+            .file => |path| {
+                try Images.draw_chip(ctx, id, path, .{
+                    .pitch = ctx.metrics.chat.body_line,
+                    .advance = context_advance(ctx.measure.?, ctx.metrics.density, path),
+                    .ink = .strong,
+                    .tag = "message_file_chip",
+                    .file_icon = ymui.command.FileIcon.from_path(path),
+                });
             },
         }
         start = chip.end;
@@ -6883,7 +6999,12 @@ fn bubble_text(
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const tokens = mention_chips.bubble_user_tokens(alloc, text, 0, true) catch {
+    const tokens = mention_chips.bubble_mention_tokens(
+        alloc,
+        text,
+        &.{},
+        chips.records,
+    ) catch {
         return bubble_text_images(ctx, marks, chips, text);
     };
     if (tokens.spans.len == 0) {
@@ -6906,6 +7027,7 @@ fn bubble_text(
             label,
             .{ .number = chip_key },
         );
+        if (res.id != .none) view.selection.add_skip(res.id);
         if (res.activated and span.path.len > 0) {
             const resolved = mention_chips.mention_chip_path(
                 alloc,
@@ -6951,6 +7073,121 @@ fn work_caption(
     return w.buffered();
 }
 
+/// Kit-built finished-turn fold summary row:
+/// "── Show Work · 15m 50s · edited 2 files +12 -3 · ran 4 commands · 1 failed › ──"
+/// Drops commands, then files (and their counts) when narrower than `tw - 2 * 40 * S`.
+/// reference: a0301b53d:src/gui/app_markdown.odin:1143-1190 (fold_row),
+/// src/i18n/i18n.odin:810-811, 825-828, 851
+fn draw_turn_fold_row(
+    tree: *elements.Tree,
+    ctx: *Context,
+    fold: turn_fold.Fold,
+    row_width: f32,
+    hot: bool,
+) Error!void {
+    const pixels = ctx.metrics.unit == .pixel;
+    const scale = rich_scale(ctx);
+    const hairline_gap: f32 = if (pixels) 16 * scale else 1;
+    const count_gap: f32 = if (pixels) 6 * scale else 1;
+    const chevron_gap: f32 = if (pixels) 4 * scale else 1;
+    const chevron_w: f32 = if (pixels) 14 * scale else 1;
+    const rule_h: f32 = if (pixels) @max(scale, 1) else 1;
+
+    var dur_buf: [turn_fold.DURATION_BYTES_MAX]u8 = undefined;
+    var base_buf: [WORK_CAPTION_BYTES_MAX]u8 = undefined;
+    var base_w: std.Io.Writer = .fixed(&base_buf);
+    if (fold.dur_ms > 0) {
+        const dur = turn_fold.format_duration(&dur_buf, fold.dur_ms);
+        base_w.print("Show Work · {s}", .{dur}) catch unreachable;
+    } else {
+        base_w.writeAll("Show Work") catch unreachable;
+    }
+    const base_text = base_w.buffered();
+
+    var files_buf: [48]u8 = undefined;
+    const files_text: []const u8 = if (fold.files > 0) blk: {
+        var fw: std.Io.Writer = .fixed(&files_buf);
+        fw.print(" · edited {d} {s}", .{
+            fold.files,
+            if (fold.files == 1) "file" else "files",
+        }) catch unreachable;
+        break :blk fw.buffered();
+    } else "";
+
+    var cmds_buf: [48]u8 = undefined;
+    const cmds_text: []const u8 = if (fold.cmds > 0) blk: {
+        var cw: std.Io.Writer = .fixed(&cmds_buf);
+        cw.print(" · ran {d} {s}", .{
+            fold.cmds,
+            if (fold.cmds == 1) "command" else "commands",
+        }) catch unreachable;
+        break :blk cw.buffered();
+    } else "";
+
+    var fail_buf: [32]u8 = undefined;
+    const fail_text: []const u8 = if (fold.failed > 0) blk: {
+        var ew: std.Io.Writer = .fixed(&fail_buf);
+        ew.print(" · {d} failed", .{fold.failed}) catch unreachable;
+        break :blk ew.buffered();
+    } else "";
+
+    const has_counts = fold.files > 0 and (fold.add > 0 or fold.del > 0);
+    const counts_w: f32 = if (has_counts) blk: {
+        var add_buf: [kit.DiffStat.COUNT_BYTES_MAX]u8 = undefined;
+        var del_buf: [kit.DiffStat.COUNT_BYTES_MAX]u8 = undefined;
+        var total: f32 = 0;
+        if (fold.add > 0) {
+            total += ctx.text_size(.mono, kit.DiffStat.signed(&add_buf, '+', fold.add)).width;
+        }
+        if (fold.del > 0) {
+            if (fold.add > 0) total += count_gap;
+            total += ctx.text_size(.mono, kit.DiffStat.signed(&del_buf, '-', fold.del)).width;
+        }
+        break :blk total;
+    } else 0;
+
+    const lw = ctx.text_size(.small, base_text).width;
+    var filew: f32 = if (files_text.len > 0)
+        ctx.text_size(.small, files_text).width + (if (counts_w > 0) counts_w + count_gap else 0)
+    else
+        0;
+    var cmdw: f32 = if (cmds_text.len > 0) ctx.text_size(.small, cmds_text).width else 0;
+    const failw: f32 = if (fail_text.len > 0) ctx.text_size(.small, fail_text).width else 0;
+    const room: f32 = if (pixels) row_width - 2 * 40 * scale else row_width - 4;
+    var show_cmds = cmds_text.len > 0;
+    var show_files = files_text.len > 0;
+    if (show_cmds and lw + filew + cmdw + failw + chevron_gap + chevron_w > room) {
+        show_cmds = false;
+        cmdw = 0;
+    }
+    if (show_files and lw + filew + failw + chevron_gap + chevron_w > room) {
+        show_files = false;
+        filew = 0;
+    }
+
+    const color: ColorToken = if (hot) .text else .faint_text;
+    try tree.lower(ctx, if (pixels) kit.Rule.h(rule_h) else rule_line(ctx));
+    try tree.lower(ctx, kit.Gap.w(hairline_gap));
+    try tree.lower(ctx, small_text(elements.text(base_text), color));
+    if (show_files) {
+        try tree.lower(ctx, small_text(elements.text(files_text), color));
+        if (has_counts) {
+            try tree.lower(ctx, kit.Gap.w(count_gap));
+            try tree.lower(ctx, kit.DiffStat.new(fold.add, fold.del, count_gap));
+        }
+    }
+    if (show_cmds) {
+        try tree.lower(ctx, small_text(elements.text(cmds_text), color));
+    }
+    if (fail_text.len > 0) {
+        try tree.lower(ctx, small_text(elements.text(fail_text), .danger));
+    }
+    try tree.lower(ctx, kit.Gap.w(chevron_gap));
+    try tree.lower(ctx, kit.Chevron.new(!fold.folded).icon_size(.medium).text_color(color));
+    try tree.lower(ctx, kit.Gap.w(hairline_gap));
+    try tree.lower(ctx, if (pixels) kit.Rule.h(rule_h) else rule_line(ctx));
+}
+
 fn draw_line(
     view: *View,
     gpa: Allocator,
@@ -6988,30 +7225,13 @@ fn draw_line(
         // `draw_card` draws the card.
         .blank, .card_head, .card_node => {},
         .rule => try tree.lower(ctx, rule_line(ctx)),
-        .turn_fold => {
-            const fold = if (line.row < view.folds.items.len)
-                view.folds.items[line.row]
-            else
-                turn_fold.Fold{};
-            var dur_buf: [turn_fold.DURATION_BYTES_MAX]u8 = undefined;
-            var cap_buf: [WORK_CAPTION_BYTES_MAX]u8 = undefined;
-            var w: std.Io.Writer = .fixed(&cap_buf);
-            if (fold.dur_ms > 0) {
-                const dur = turn_fold.format_duration(&dur_buf, fold.dur_ms);
-                w.print("Show Work · {s}", .{dur}) catch unreachable;
-            } else {
-                w.writeAll("Show Work") catch unreachable;
-            }
-            if (fold.failed > 0) {
-                w.print(" · {d} failed", .{fold.failed}) catch unreachable;
-            }
-            const chevron = kit.Chevron.icon_of(!fold.folded);
-            const color: ColorToken = if (fold.failed > 0) .danger else .muted;
-            try tree.lower(ctx, rule_line(ctx));
-            try tree.lower(ctx, small_text(elements.text(w.buffered()), color));
-            try tree.lower(ctx, kit.IconTile.lane(chevron).text_color(.muted).at(@src()));
-            try tree.lower(ctx, rule_line(ctx));
-        },
+        .turn_fold => try draw_turn_fold_row(
+            &tree,
+            ctx,
+            if (line.row < view.folds.items.len) view.folds.items[line.row] else turn_fold.Fold{},
+            view.wrap_width,
+            row_hot or (draw_options.focused and view.cursor == line.row),
+        ),
         .empty_response => try tree.lower(ctx, muted_text("(empty response)")),
         .work => {
             const entry = view.rows.items[line.row];

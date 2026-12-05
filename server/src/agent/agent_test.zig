@@ -445,6 +445,7 @@ fn expect_guide_head(native: *const Native, id: []const u8, phase: guide_phase.P
 
 // reference: src/agent_core/guide_test.odin:243
 test "ledger guide: refused calls keep the changed phase" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var project: GuideProject = undefined;
     try project.init(false);
@@ -531,6 +532,7 @@ const EXPECTED_INLINE_PYTHON_REFUSAL =
 
 // reference: src/agent_core/codemode_test.odin:44
 test "ledger native refusals: direct and computed Lua calls agree" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const policy_check = @import("../policy/check.zig");
     const codec = @import("../wire/codec.zig");
@@ -634,6 +636,7 @@ const EXPECTED_MANUAL_WORKTREE_HINT = "[ymir worktree] For isolated implementati
 
 // reference: src/agent_core/codemode_output_test.odin:110
 test "ledger worktree hint: only executed creation is noted once" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const commands = [_][2]types.ToolCall{
         .{
@@ -728,6 +731,7 @@ const REFERENCE_CATALOG_CALL =
     "return 'native-catalog'\n";
 // reference: src/agent_core/tool_catalog_test.odin:253
 test "ledger catalog dispatch: edit, one confirmation and cancel" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var project: GuideProject = undefined;
     var coordination: GuideProject.Coordination = undefined;
@@ -821,6 +825,7 @@ test "ledger catalog dispatch: edit, one confirmation and cancel" {
 // reference: src/agent_core/guide_test.odin:183
 // A shell write outside Git counts before the same batch's verification.
 test "guide phase reference: bash outside git" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var project: GuideProject = undefined;
     try project.init(false);
@@ -865,6 +870,7 @@ test "guide phase reference: bash outside git" {
 // reference: src/agent_core/guide_test.odin:206
 // In Git, the shell change follows the command; a commit preserves Done without another line.
 test "guide phase reference: git phases" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var project: GuideProject = undefined;
     try project.init(true);
@@ -4979,7 +4985,7 @@ test "agent core: finishing a streamed result keeps the tree observed at batch s
         const git = std.process.run(testing.allocator, testing.io, .{
             .argv = &.{ "git", "-C", root, "init", "-q" },
             .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
-        }) catch return error.SkipZigTest;
+        }) catch return error.SkipZigTest; // skip: missing git binary on PATH.
         defer testing.allocator.free(git.stdout);
         defer testing.allocator.free(git.stderr);
         try testing.expect(git.term.success());
@@ -6142,7 +6148,7 @@ fn start_undo(
         testing.allocator,
         testing.io,
         .{ .argv = &.{ "git", "--version" } },
-    ) catch return error.SkipZigTest;
+    ) catch return error.SkipZigTest; // skip: missing git binary on PATH.
     testing.allocator.free(version.stdout);
     testing.allocator.free(version.stderr);
     // A `.git` entry makes the temporary folder the store's root.
@@ -7635,6 +7641,7 @@ fn fold_turn(native: *Native, text: []const u8, id: []const u8) !void {
 // reference: src/agent_core/fold_regions_test.odin:75
 // A real second fold hides its predecessor and replaces the summarizer's bogus block.
 test "fold regions reference: a second note replaces the previous regions" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var project: FoldProject = undefined;
     try project.init();
@@ -7736,6 +7743,7 @@ fn outline_padding(
 // A fold's summary ends with the outline of the files edited in the folded run; the next fold
 // carries the paths over and builds it again with the current line ranges.
 test "fold outline reference: the outline is kept and rebuilt on the next fold" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const outline_head = @import("fold_outline.zig").HEAD;
     var project: FoldProject = undefined;
@@ -8602,6 +8610,7 @@ test "runner: foreground bash does not replay status for a held nested item" {
 const StatusRoute = enum { direct, nested, held };
 
 fn foreground_status(route: StatusRoute) !void {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -10608,6 +10617,7 @@ fn record_reference_calls(arena: std.mem.Allocator, calls: []const ReferenceCall
 // reference: src/harness/harness_test.odin:236
 // Only the dependent bash results: wire End order is not internal completion order.
 test "harness reference: batch bash commands see earlier bash writes" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

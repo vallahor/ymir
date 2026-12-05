@@ -994,9 +994,10 @@ fn need_git() !void {
         testing.allocator,
         testing.io,
         .{ .argv = &.{ "git", "--version" } },
-    ) catch return error.SkipZigTest;
+    ) catch return error.SkipZigTest; // skip: missing git binary on PATH.
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
+    // skip: missing git binary on PATH.
     if (!result.term.success()) return error.SkipZigTest;
 }
 

@@ -209,8 +209,11 @@ test "cached SDL frames match full paint through edits, overlays and target loss
 
 // Opt in on a Mac with a display: SDL_RENDER_DRIVER=metal and -Dfilter="Metal toast".
 test "Metal toast shadow matches the software capture after a clipped repaint" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
+    // skip: SDL Metal render driver not selected.
     const driver = sdl.SDL_GetHint(sdl.SDL_HINT_RENDER_DRIVER) orelse return error.SkipZigTest;
+    // skip: SDL Metal render driver not selected.
     if (!std.mem.eql(u8, std.mem.span(driver), "metal")) return error.SkipZigTest;
     var renderer: Renderer = undefined;
     try renderer.init(gpa, testing.io, .{ .width = 480, .height = 360 });

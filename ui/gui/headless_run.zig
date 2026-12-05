@@ -2158,11 +2158,11 @@ const Runner = struct {
             }
             if (follow_ups.items.len > 0) {
                 var cont = false;
-                app.composer.restore(&follow_ups, &cont);
+                app.composer.restore(runner.gpa, &follow_ups, &cont);
             }
             if (action.kind == .edit and edit_key != .none) {
                 try ymir_app.queue_link.prepare_edit(app, edit_body);
-                app.composer.begin_edit(.{ .steer = edit_key }, edit_body);
+                app.composer.begin_edit(runner.gpa, .{ .steer = edit_key }, edit_body);
                 app.focus = .composer;
             }
             q.reset();
@@ -2350,7 +2350,9 @@ const Runner = struct {
                 _ = app.plan.take_read();
                 try runner.apply_scripted_plan(arena);
             },
-            .find_files => {
+            .find_files => if (runner.files_host) |host| {
+                try link.find_files_for(app, host.client, arena, host.session);
+            } else {
                 app.mention.asked = true;
                 try app.mention.set_paths(runner.gpa, app.mention.query(), &.{});
             },
@@ -3313,7 +3315,8 @@ const Runner = struct {
                 if (item.has.len > 0) {
                     const has = runner.text(item.has);
                     const ok = switch (item.match) {
-                        .contains => std.mem.find(u8, line, has) != null,
+                        .contains => std.mem.find(u8, line, has) != null or
+                            try contains_json_escaped(runner.scratch(), line, has),
                         .equal => std.mem.eql(u8, line, has),
                     };
                     if (!ok) {
@@ -3808,9 +3811,38 @@ fn inject_item_at(arena: Allocator, lines: []const u8, epoch_s: i64) Allocator.E
     return out.items;
 }
 
+fn contains_json_escaped(
+    arena: Allocator,
+    line: []const u8,
+    needle: []const u8,
+) Allocator.Error!bool {
+    const quoted = std.json.Stringify.valueAlloc(arena, needle, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    if (quoted.len < 2) return false;
+    return std.mem.find(u8, line, quoted[1 .. quoted.len - 1]) != null;
+}
+
 fn report_views(out: *Writer, counts: ymui.view.Counts) Writer.Error!void {
     try out.print("views: {d} builds, {d} replays, {d} compares, {d} mismatches\n", .{
         counts.builds, counts.replays, counts.compares, counts.mismatches,
     });
     try out.flush();
+}
+
+test "headless run: contains_json_escaped matches decoded prompt text inside JSON wire line" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const wire_line = "{\"type\":\"prompt\",\"message\":\"<diff-ref file=\\\"src/main.txt\\\" " ++
+        "lines=\\\"3-7\\\">\\n line 3 of main\\n</diff-ref>\"}";
+    try std.testing.expect(try contains_json_escaped(
+        arena.allocator(),
+        wire_line,
+        "<diff-ref file=\"src/main.txt\" lines=\"3-7\">\n line 3 of main",
+    ));
+    try std.testing.expect(!try contains_json_escaped(
+        arena.allocator(),
+        wire_line,
+        "<diff-ref file=\"src/other.txt\" lines=\"3-7\">\n line 3 of main",
+    ));
 }

@@ -930,6 +930,7 @@ fn write_fake_exe(
     name: []const u8,
     body: []const u8,
 ) ![:0]u8 {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var f = try dir.createFile(io, name, .{ .permissions = .fromMode(0o755) });
     defer f.close(io);
@@ -1113,6 +1114,7 @@ test "backend_descriptor: semver parsing, ordering and argv placeholder resoluti
 // no reference test: `git grep -n "DiscoveryCache\|find_executable" a0301b53d` finds nothing;
 // executable discovery with exe_paths-then-PATH precedence is new for layer 0.
 test "backend_descriptor: discovery prefers exe_paths over PATH and caches version probes" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1185,6 +1187,7 @@ test "backend_descriptor: discovery prefers exe_paths over PATH and caches versi
 // no reference test: `git grep -n "is older than\|is not installed" a0301b53d` finds nothing;
 // layer 0 below-minimum and missing refusal messages are new in P8.
 test "backend_descriptor: below-minimum version, missing executable and probe timeout refusals" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1265,6 +1268,7 @@ test "backend_descriptor: below-minimum version, missing executable and probe ti
 // no reference test: `git grep -n "LoopExists" a0301b53d` finds nothing;
 // Zig runner threads own a Loop, so version probing during session model/list must not create one.
 test "backend_descriptor: discovery succeeds while current thread already owns a Loop" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     const Loop = @import("../loop/loop.zig");
     const gpa = testing.allocator;

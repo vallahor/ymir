@@ -443,6 +443,7 @@ pub fn mention_chip_path(
 }
 
 pub const ChipResult = struct {
+    id: ymui.Id = .none,
     activated: bool = false,
 };
 
@@ -491,7 +492,7 @@ pub fn draw_chip(
         .size = .compact,
         .interaction = hit,
     });
-    return .{ .activated = clicked };
+    return .{ .id = chip_id, .activated = clicked };
 }
 
 fn dup_unchanged(

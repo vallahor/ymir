@@ -420,6 +420,7 @@ fn settle_online(connection: *HostConnection, app: *App, arena: Allocator, now: 
 // host_conn.connect (src/host_conn/host_conn_unix.odin:49-61), which dials the host first and
 // starts one only when none answers. A search of src/gui for "reconnect" found nothing.
 test "host connection: a lost link attaches again to the running host" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -457,6 +458,7 @@ test "host connection: a lost link attaches again to the running host" {
 // unhide_project; no host call decides it.
 // reference: src/gui/main.odin:526 (a picked folder becomes dir_action)
 test "host connection: a folder picked while the link is down joins the sidebar" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -502,6 +504,7 @@ test "host connection: a folder picked while the link is down joins the sidebar"
 // folder. A view state saved by an older build (the right item "terminal", gone from
 // dock.Item) made the whole saved state fail to decode, so the saved projects were lost.
 test "host connection: a restart lists every saved project that still exists" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -553,6 +556,7 @@ test "host connection: a restart lists every saved project that still exists" {
 // src/gui/app_project_list.odin:17-31 (the launch folder, then each saved project), and
 // src/gui/app_ctxmenu.odin:278 (a project's New session starts in that project's folder).
 test "host connection: a bare launch lists the saved projects and starts a chat in the second" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -612,6 +616,7 @@ test "host connection: a bare launch lists the saved projects and starts a chat 
 // reference: src/host_conn/host_conn_unix.odin:49-61 (each link dials the host's socket and
 // starts a host when none answers), src/host_conn/host_conn_unix.odin:158-177 (start_host)
 test "host connection: a lost link starts a new host when the old one is gone" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -711,6 +716,7 @@ fn answer_late(io: Io, peer: Io.net.Stream, delay_ms: u32) !void {
 // 180 to 370 ms, because its trust check starts `git rev-parse`.
 // no reference test: `git grep -n -i 'REPLY_DEADLINE' a0301b53d -- 'src/*_test.odin'` (none).
 test "host connection: the first attach waits for a project settings reply of 400 ms" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -744,6 +750,7 @@ test "host connection: the first attach waits for a project settings reply of 40
 // reference: src/host_conn/host_conn_unix.odin:163 (start_host passes --host --state STATE
 // with no --project), src/gui/app_project_list.odin:17-31 (saved projects load on bare launch)
 test "host connection: bare launch from refused folder starts host and loads saved projects" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;

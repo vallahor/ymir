@@ -561,6 +561,7 @@ test "session: the snapshot has a turn only when its turn.started is at most the
 }
 
 test "session: a plain folder owns its session and rejects a bad id" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -717,6 +718,7 @@ test "session: a project opens read-only only after a read-write open made it; r
 }
 
 test "session: a read-only project folder gets no id and no .ymir folder" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var dir = try TestDir.init();

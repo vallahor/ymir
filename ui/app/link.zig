@@ -2298,6 +2298,7 @@ pub fn read_path(app: *App, client: *Client, arena: Allocator, session: ?[]const
         .range = .{ .offset = 0, .length = @import("files_view.zig").SOURCE_BYTES_MAX },
     }) catch |err| {
         app.files.missing();
+        if (err == error.Remote) return;
         return err;
     };
     if (result.size < 0) return app.files.missing();
@@ -2317,6 +2318,15 @@ pub fn read_path(app: *App, client: *Client, arena: Allocator, session: ?[]const
 /// shows its reason; the popup asks again when the path changes.
 fn find_files(app: *App, client: *Client, arena: Allocator) Error!void {
     const session = try arena.dupe(u8, app.current() orelse return);
+    try find_files_for(app, client, arena, session);
+}
+
+pub fn find_files_for(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+) Error!void {
     if (!app.mention.active or app.mention.in_selector) return;
     app.mention.asked = true;
     const query = try arena.dupe(u8, app.mention.query());

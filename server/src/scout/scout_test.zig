@@ -2697,6 +2697,7 @@ test "scout core: tree skips .git, hidden and ignored paths and marks unread lin
 }
 
 test "scout inventory: report a listing refusal for an admitted directory" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2709,6 +2710,7 @@ test "scout inventory: report a listing refusal for an admitted directory" {
     defer dir.setPermissions(io, mode) catch |err| std.debug.panic("restore: {t}", .{err});
     if (tmp.dir.openDir(io, "blocked", .{ .iterate = true })) |opened| {
         opened.close(io);
+        // skip: privileged process ignores chmod 0o000 permissions.
         return error.SkipZigTest;
     } else |err| try testing.expectEqual(error.AccessDenied, err);
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -2821,6 +2823,7 @@ test "scout tool: a denied ignore file is not read and stops the scan as partial
 }
 
 test "scout tool: a linked ignore file leaves the visible hit and marks the scan partial" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4388,6 +4391,7 @@ fn huge_read_scope(context: *anyopaque, _: Allocator, path: []const u8) Allocato
 
 // reference: src/harness/scout_query_boundary_test.odin:92
 test "scout reference: orientation, targeted read and watch stop" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();

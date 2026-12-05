@@ -20,6 +20,10 @@ pub const Selection = struct {
     lines: bool,
     dragging: bool,
 
+    pub fn is_empty(s: Selection) bool {
+        return !s.lines and s.anchor.row == s.end.row and s.anchor.byte == s.end.byte;
+    }
+
     pub fn range(s: Selection, row: u32, len: u32) ?[2]u32 {
         const reverse = s.end.before(s.anchor);
         const lo = if (reverse) s.end else s.anchor;
@@ -54,7 +58,68 @@ pub const Selection = struct {
         }
         if (bytes.len > 0) ctx.extras.clipboard = bytes;
     }
+
+    /// Copies the selected bytes of a plain source file (`lines` holds row byte starts).
+    pub fn copy_lines(
+        s: Selection,
+        source: []const u8,
+        lines: []const u32,
+        ctx: *ymui.Context,
+    ) ymui.context.Error!void {
+        if (lines.len < 2) return;
+        const count: u32 = @intCast(lines.len - 1);
+        const first = @min(s.anchor.row, s.end.row);
+        const last = @min(@max(s.anchor.row, s.end.row), count - 1);
+        if (first > last) return;
+        var bytes = try ctx.add_text("");
+        var started = false;
+        for (first..last + 1) |index| {
+            const i: u32 = @intCast(index);
+            const line = line_slice(source, lines, i);
+            const r = s.range(i, @intCast(line.len)) orelse continue;
+            if (started) bytes.len += (try ctx.add_text("\n")).len;
+            bytes.len += (try ctx.add_text(line[r[0]..r[1]])).len;
+            started = true;
+        }
+        if (bytes.len > 0) ctx.extras.clipboard = bytes;
+    }
 };
+
+pub fn line_slice(source: []const u8, lines: []const u32, row: u32) []const u8 {
+    std.debug.assert(row + 1 < lines.len);
+    const start = lines[row];
+    const end = lines[row + 1];
+    return std.mem.trimEnd(u8, source[start..end], "\r\n");
+}
+
+pub fn file_line_range(selection: Selection) LineRange {
+    std.debug.assert(selection.lines);
+    const first = @min(selection.anchor.row, selection.end.row);
+    const last = @max(selection.anchor.row, selection.end.row);
+    return .{ .first = first + 1, .last = last + 1, .old = false };
+}
+
+pub fn file_reference(
+    selection: Selection,
+    source: []const u8,
+    lines: []const u32,
+    path: []const u8,
+    range: LineRange,
+    out: *std.Io.Writer,
+) std.Io.Writer.Error!void {
+    std.debug.assert(lines.len >= 2);
+    try out.print("<diff-ref file=\"{s}\" lines=\"{d}-{d}\">\n", .{
+        path, range.first, range.last,
+    });
+    const count: u32 = @intCast(lines.len - 1);
+    const first = @min(selection.anchor.row, selection.end.row);
+    const last = @min(@max(selection.anchor.row, selection.end.row), count - 1);
+    for (first..last + 1) |index| {
+        const i: u32 = @intCast(index);
+        try out.print(" {s}\n", .{line_slice(source, lines, i)});
+    }
+    try out.writeAll("</diff-ref>");
+}
 
 pub const LineRange = struct {
     first: u32,

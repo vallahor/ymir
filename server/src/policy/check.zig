@@ -3336,6 +3336,7 @@ fn lock_reason(
 }
 
 test "one check: a file only its owner can read is a secret for every tool outside the project" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -3415,6 +3416,7 @@ test "one check: a file only its owner can read is a secret for every tool outsi
 }
 
 test "one check: the shells' writable trees and the tool caches are never secret" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const Profile = @import("../sandbox/profile.zig");
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);

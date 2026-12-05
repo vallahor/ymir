@@ -14,12 +14,17 @@ const Wake = @import("agent.zig").Wake;
 const symbols = @import("symbols.zig");
 const Store = @import("../syntax/installer.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
+const PolicyGate = @import("../policy/gate.zig");
 
 gpa: std.mem.Allocator,
 io: std.Io,
 searcher: ?*Searcher,
+/// Policy gate for path-query read checks; outlives the finds (threads join in `destroy`).
+gate: ?*PolicyGate,
 /// The project folder; owned.
 root: []const u8,
+/// User home folder for `@~/` queries; owned.
+home: []const u8,
 /// The outlines of the symbol finds; shared by their threads.
 trees: TreeFinder,
 /// Set at `destroy`: every running find ends at its next stop check.
@@ -50,6 +55,8 @@ pub const Request = struct {
     limit: u32,
     /// `symbols`: the mention's path, relative to the root; empty: the whole project.
     path: []const u8 = "",
+    /// `files`: pre-resolved and policy-checked path query; null for normal project search.
+    path_query: ?harness_files.PathQuery = null,
 };
 
 pub const StartError = error{ OutOfMemory, Busy };
@@ -75,15 +82,23 @@ pub fn create(
     searcher: ?*Searcher,
     store: ?*Store,
     root: []const u8,
+    home: []const u8,
+    gate: ?*PolicyGate,
 ) error{OutOfMemory}!*Finds {
     assert(root.len > 0);
     const finds = try gpa.create(Finds);
     errdefer gpa.destroy(finds);
+    const root_copy = try gpa.dupe(u8, root);
+    errdefer gpa.free(root_copy);
+    const home_copy = try gpa.dupe(u8, home);
+    errdefer gpa.free(home_copy);
     finds.* = .{
         .gpa = gpa,
         .io = io,
         .searcher = searcher,
-        .root = try gpa.dupe(u8, root),
+        .gate = gate,
+        .root = root_copy,
+        .home = home_copy,
         .trees = .{ .io = io, .store = store },
         .slots = undefined,
     };
@@ -99,6 +114,7 @@ pub fn destroy(finds: *Finds) void {
         slot.arena.deinit();
     }
     finds.trees.deinit();
+    finds.gpa.free(finds.home);
     finds.gpa.free(finds.root);
     finds.gpa.destroy(finds);
 }
@@ -114,12 +130,19 @@ pub fn start(finds: *Finds, request: Request, wake: Wake) StartError!void {
     assert(slot.thread == null);
     const arena = slot.arena.allocator();
     errdefer _ = slot.arena.reset(.retain_capacity);
+    const path_query: ?harness_files.PathQuery = if (request.path_query) |pq| .{
+        .base = try arena.dupe(u8, pq.base),
+        .prefix = try arena.dupe(u8, pq.prefix),
+        .rest = try arena.dupe(u8, pq.rest),
+        .wide = pq.wide,
+    } else null;
     slot.request = .{
         .id = try arena.dupe(u8, request.id),
         .kind = request.kind,
         .query = try arena.dupe(u8, request.query),
         .limit = request.limit,
         .path = try arena.dupe(u8, request.path),
+        .path_query = path_query,
     };
     // The deadline counts from the request, not from the thread's start.
     slot.stop = .after_ms(finds.io, &finds.cancel, FIND_MS_MAX);
@@ -173,6 +196,9 @@ fn run(finds: *Finds, index: u32) void {
             const search: harness_files.Search = .{
                 .searcher = finds.searcher,
                 .stop = slot.stop,
+                .home = finds.home,
+                .policy_gate = finds.gate,
+                .path_query = request.path_query,
             };
             break :files if (harness_files.ranked_files(
                 arena,

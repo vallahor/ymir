@@ -795,6 +795,7 @@ const CASES = [_]Case{
 };
 
 fn run_table(runtime: Runtime) !void {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init(runtime);
@@ -842,6 +843,7 @@ const Live = enum { exchange, cancel };
 
 /// One WebSocket tool call through the plugin and the production client to a local server.
 fn run_live(runtime: Runtime, live: Live) !void {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var fixture: Fixture = undefined;

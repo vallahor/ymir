@@ -53,6 +53,8 @@ pub const PUSH_NS: u64 = 3 * std.time.ns_per_s;
 pub const SETTLE_NS: u64 = 300 * std.time.ns_per_ms;
 /// A pull request waits this long; past it the push wait answers.
 pub const PULL_NS: u64 = 5 * std.time.ns_per_s;
+/// Bounded scout navigation over a page waits this long at most.
+pub const SCOUT_NS: u64 = 1 * std.time.ns_per_s;
 /// Files whose lines an answer reads for its rows.
 const FILES_READ_MAX: u32 = 32;
 const SOURCE_LINE_BYTES_MAX: u32 = 160;
@@ -221,6 +223,7 @@ pub const Options = struct {
     push_ns: u64 = PUSH_NS,
     settle_ns: u64 = SETTLE_NS,
     pull_ns: u64 = PULL_NS,
+    scout_ns: u64 = SCOUT_NS,
 };
 
 const Doc = struct {

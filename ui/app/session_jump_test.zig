@@ -48,6 +48,7 @@ fn put_reply(app: *App, client: *client_file.Client, arena: std.mem.Allocator) !
 }
 
 fn reopen(case: Case) !void {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;

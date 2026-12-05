@@ -227,8 +227,12 @@ pub const Composer = struct {
     caret_to: ?u32 = null,
     /// The change from outside is an undo step (`apply`): the undo steps stay.
     undo_kept: bool = false,
-    /// The chips of the run (big pastes) and the texts they stand for.
+    /// The chips of the run (big pastes, diffs, quotes, files) and the texts they stand for.
     tokens: mention_file.Tokens = .{},
+    /// Composer trigger table for drawing inline `@path` file chips.
+    triggers: @import("state.zig").TriggerTable = @import("state.zig").TRIGGERS_DEFAULT,
+    /// Byte offset of an open `@` mention popup; suppresses file-chip drawing while picking.
+    mention_popup_start: ?u32 = null,
     /// The caret of the box after the last frame.
     caret: u32 = 0,
     /// The prompts of the open session, oldest first.
@@ -490,8 +494,30 @@ pub const Composer = struct {
         composer.undo_kept = false;
     }
 
+    /// Restores any validated context block in `value` back to composer chips before setting the
+    /// draft (reference: src/gui/app_history.odin:39-51, app_context_tokens.odin:234-255).
+    pub fn set_restored_text(
+        composer: *Composer,
+        gpa: Allocator,
+        value: []const u8,
+        caret: ?u32,
+    ) Allocator.Error!void {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        var mapped: u32 = caret orelse @intCast(value.len);
+        const restored = try composer.tokens.restore_context(
+            gpa,
+            arena_state.allocator(),
+            value,
+            &mapped,
+        );
+        composer.set_text(restored);
+        if (caret != null) composer.caret_to = @min(mapped, composer.len);
+    }
+
     pub fn begin_edit(
         composer: *Composer,
+        gpa: Allocator,
         editor: @import("queue.zig").Editor,
         body: []const u8,
     ) void {
@@ -503,7 +529,7 @@ pub const Composer = struct {
         composer.stash_caret = composer.caret_to orelse composer.caret;
         composer.stash_exclude = composer.exclude;
         composer.editing = editor;
-        composer.set_text(body);
+        composer.set_restored_text(gpa, body, null) catch composer.set_text(body);
         composer.set_notice(.info, "Editing queued message: Enter saves, Escape cancels", .{});
     }
 
@@ -518,11 +544,27 @@ pub const Composer = struct {
 
     pub fn restore(
         composer: *Composer,
+        gpa: Allocator,
         remaining: *std.ArrayList(u8),
         continuation: *bool,
     ) void {
         if (remaining.items.len == 0) return;
         if (composer.history_cursor != null) composer.history_cancel();
+        if (!continuation.*) {
+            var arena_state: std.heap.ArenaAllocator = .init(gpa);
+            defer arena_state.deinit();
+            if (composer.tokens.restore_context(
+                gpa,
+                arena_state.allocator(),
+                remaining.items,
+                null,
+            )) |restored| {
+                if (restored.ptr != remaining.items.ptr and restored.len <= remaining.items.len) {
+                    @memcpy(remaining.items[0..restored.len], restored);
+                    remaining.items.len = restored.len;
+                }
+            } else |_| {}
+        }
         const sep: []const u8 = if (composer.len == 0 or continuation.*) "" else "\n\n";
         const space = TEXT_BYTES_MAX - composer.len;
         const part = markdown.clip_utf8(remaining.items, space -| sep.len);
@@ -609,7 +651,7 @@ pub const Composer = struct {
         return true;
     }
 
-    /// Attach the selected source to the draft, without sending it or changing its prefix.
+    /// Attach the selected diff lines to the draft, without sending or changing its prefix.
     pub fn append_diff(
         composer: *Composer,
         gpa: Allocator,
@@ -621,6 +663,40 @@ pub const Composer = struct {
     ) (Allocator.Error || std.Io.Writer.Error)!bool {
         const diff = @import("diff_selection.zig");
         const lines = diff.line_range(selection, store);
+        var reference: std.Io.Writer.Allocating = .init(gpa);
+        defer reference.deinit();
+        try diff.reference(selection, store, path, lines, &reference.writer);
+        return composer.append_line_ref(gpa, path, lines, reference.written(), comment, now_ms);
+    }
+
+    /// Attach picked lines of a plain file to the draft using the diff-ref chip format.
+    pub fn append_file_lines(
+        composer: *Composer,
+        gpa: Allocator,
+        source: []const u8,
+        line_starts: []const u32,
+        selection: @import("diff_selection.zig").Selection,
+        path: []const u8,
+        comment: []const u8,
+        now_ms: u64,
+    ) (Allocator.Error || std.Io.Writer.Error)!bool {
+        const diff = @import("diff_selection.zig");
+        const lines = diff.file_line_range(selection);
+        var reference: std.Io.Writer.Allocating = .init(gpa);
+        defer reference.deinit();
+        try diff.file_reference(selection, source, line_starts, path, lines, &reference.writer);
+        return composer.append_line_ref(gpa, path, lines, reference.written(), comment, now_ms);
+    }
+
+    fn append_line_ref(
+        composer: *Composer,
+        gpa: Allocator,
+        path: []const u8,
+        lines: @import("diff_selection.zig").LineRange,
+        body: []const u8,
+        comment: []const u8,
+        now_ms: u64,
+    ) Allocator.Error!bool {
         var label_buffer: [mention_file.LABEL_BYTES_MAX - 8]u8 = undefined;
         var line_buffer: [48]u8 = undefined;
         const suffix = if (lines.old) " (old)" else "";
@@ -640,11 +716,7 @@ pub const Composer = struct {
         const comment_space = comment.len + @intFromBool(comment.len != 0);
         const capacity = TEXT_BYTES_MAX - draft.len;
         if (capacity < mention_file.CHIP_BYTES_MAX + comment_space + 2) return false;
-        var reference: std.Io.Writer.Allocating = .init(gpa);
-        defer reference.deinit();
-        try diff.reference(selection, store, path, lines, &reference.writer);
         try composer.undo.reserve(gpa);
-        const body = reference.written();
         const chip = try composer.tokens.add_diff(gpa, label, body, path, lines) orelse
             return false;
         if (composer.history_cursor != null) composer.history_cancel();
@@ -726,14 +798,19 @@ pub const Composer = struct {
         kind: ymui.metrics.LabelType,
     ) ymui.context.Error!bool {
         const composer: *Composer = @ptrCast(@alignCast(context));
-        const image = composer.images.image_id(chip) orelse
+        const image = if (std.mem.startsWith(u8, chip, mention_file.TOK_PAD) and
+            std.mem.endsWith(u8, chip, mention_file.TOK_END))
+            composer.images.image_id(chip)
+        else
+            null;
+        const resolved_image = image orelse
             return composer.text_chip_draw(ctx, chip, id, kind);
-        composer.image_preview.add(id, image);
+        composer.image_preview.add(id, resolved_image);
         if (ctx.metrics.unit != .pixel) return false;
         const remove = if (ctx.target_of(id)) |target| hit: {
             if (!ctx.hovered(target)) break :hit null;
             const button = try ctx.make_id(@src(), .{ .number = start });
-            composer.remove_image = .{ .id = button, .image = image, .start = start };
+            composer.remove_image = .{ .id = button, .image = resolved_image, .start = start };
             break :hit button;
         } else null;
         try Images.draw_chip(ctx, id, Images.chip_label(chip), .{
@@ -745,8 +822,51 @@ pub const Composer = struct {
         return true;
     }
 
-    /// A known chip of text or of a diff: its icon fills the room that `TOK_PAD` leaves at the
-    /// left (reference: src/gui/app_tokens.odin:348-353).
+    /// Visual advance of a file-path `@mention` chip: room for `TOK_PAD` + `path` + `TOK_END`.
+    fn file_chip_advance(
+        ctx: *const Context,
+        role: ymui.metrics.TextRole,
+        path: []const u8,
+    ) f32 {
+        return ctx.text_size(role, mention_file.TOK_PAD).width +
+            ctx.text_size(role, path).width +
+            ctx.text_size(role, mention_file.TOK_END).width;
+    }
+
+    fn visual_chip_find(
+        context: *anyopaque,
+        draft: []const u8,
+        from: u32,
+        caret: u32,
+    ) ?ymui.text_edit.Range {
+        const composer: *const Composer = @ptrCast(@alignCast(context));
+        return mention_file.next_file_chip(
+            draft,
+            from,
+            &composer.triggers,
+            composer.mention_popup_start,
+            caret,
+        );
+    }
+
+    fn chip_width(
+        context: *anyopaque,
+        ctx: *const Context,
+        role: ymui.metrics.TextRole,
+        token: []const u8,
+    ) f32 {
+        const composer: *const Composer = @ptrCast(@alignCast(context));
+        if (std.mem.startsWith(u8, token, mention_file.TOK_PAD)) {
+            return ctx.text_size(role, token).width;
+        }
+        if (mention_file.file_chip_path(token, &composer.triggers)) |path| {
+            return file_chip_advance(ctx, role, path);
+        }
+        return ctx.text_size(role, token).width;
+    }
+
+    /// A known context token chip (quote, diff, file, paste, text) or an inline `@path` file
+    /// reference chip (reference: src/gui/app_tokens.odin:348-355).
     fn text_chip_draw(
         composer: *Composer,
         ctx: *Context,
@@ -755,14 +875,50 @@ pub const Composer = struct {
         kind: ymui.metrics.LabelType,
     ) ymui.context.Error!bool {
         if (ctx.metrics.unit != .pixel) return false;
-        const path = composer.tokens.path_of(chip) orelse return false;
-        try Images.draw_chip(ctx, id, mention_file.chip_label(chip), .{
-            .pitch = @max(ctx.metrics.chat.body_line, ctx.label_size(kind, " ").height),
-            .advance = ctx.text_size(kind.role, chip).width,
-            .ink = .accent,
-            .file_icon = if (path.len > 0) .from_path(path) else .default,
-        });
-        return true;
+        const pitch = @max(ctx.metrics.chat.body_line, ctx.label_size(kind, " ").height);
+        if (composer.tokens.info_of(chip)) |info| {
+            const look: Images.ChipLook = switch (info.kind) {
+                .quote, .worker => .{
+                    .pitch = pitch,
+                    .advance = ctx.text_size(kind.role, chip).width,
+                    .ink = .accent,
+                    .icon = .message_square,
+                    .file_icon = null,
+                },
+                .diff, .file, .symbol => .{
+                    .pitch = pitch,
+                    .advance = ctx.text_size(kind.role, chip).width,
+                    .ink = .accent,
+                    .file_icon = if (info.path.len > 0) .from_path(info.path) else .default,
+                },
+                .image => .{
+                    .pitch = pitch,
+                    .advance = ctx.text_size(kind.role, chip).width,
+                    .ink = .accent,
+                    .file_icon = .image,
+                },
+                .paste, .text => .{
+                    .pitch = pitch,
+                    .advance = ctx.text_size(kind.role, chip).width,
+                    .ink = .accent,
+                    .icon = .file,
+                    .file_icon = null,
+                },
+            };
+            try Images.draw_chip(ctx, id, mention_file.chip_label(chip), look);
+            return true;
+        }
+        if (mention_file.file_chip_path(chip, &composer.triggers)) |path| {
+            try Images.draw_chip(ctx, id, path, .{
+                .pitch = pitch,
+                .advance = file_chip_advance(ctx, kind.role, path),
+                .ink = .accent,
+                .tag = "file_mention_chip",
+                .file_icon = .from_path(path),
+            });
+            return true;
+        }
+        return false;
     }
 
     /// The chips of the draft for the input: the caret skips them, a delete takes one whole, and
@@ -939,10 +1095,25 @@ pub const Composer = struct {
     ) Allocator.Error!void {
         composer.history.clearRetainingCapacity();
         composer.history_bytes.clearRetainingCapacity();
+        const mention_chips = @import("mention_chips.zig");
+        const context_block = @import("context_block.zig");
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
         for (0..timeline.row_count()) |index| {
             const row = timeline.row(@intCast(index));
             if (row.kind != .user_message or row.automatic) continue;
-            const prompt = std.mem.trim(u8, row.body, " \t\r\n");
+            _ = arena_state.reset(.retain_capacity);
+            const arena = arena_state.allocator();
+            const original_bytes: usize = if (row.mention_original_bytes) |n|
+                @intCast(@min(n, row.body.len))
+            else
+                0;
+            const env = mention_chips.parse_envelope(arena, row.body, original_bytes) catch null;
+            const base = if (env) |e| if (e.ok) e.original else row.body else row.body;
+            // Preserve exact leading bytes when a valid context block is present so `at` offsets
+            // stay valid for restoration (reference: src/gui/app_history.odin:66-73).
+            const has_ctx = (context_block.parse(arena, base) catch null) != null;
+            const prompt = if (has_ctx) base else std.mem.trim(u8, base, " \t\r\n");
             try composer.push_history(gpa, markdown.clip_utf8(prompt, TEXT_BYTES_MAX));
         }
     }
@@ -961,7 +1132,7 @@ pub const Composer = struct {
             composer.draft_typed_prefix = composer.typed_prefix;
             composer.history_cursor = count - 1;
         }
-        composer.set_text(composer.history_text(composer.history_cursor.?));
+        try composer.set_restored_text(gpa, composer.history_text(composer.history_cursor.?), null);
     }
 
     /// Down: the prompt after the one in the box, and after the newest the user's own text.
@@ -970,6 +1141,17 @@ pub const Composer = struct {
         if (cursor + 1 < composer.history_count()) {
             composer.history_cursor = cursor + 1;
             composer.set_text(composer.history_text(cursor + 1));
+        } else {
+            composer.history_cancel();
+        }
+    }
+
+    /// Down with context-block restoration for recalled prompts that carry context chips.
+    pub fn history_down_restore(composer: *Composer, gpa: Allocator) Allocator.Error!void {
+        const cursor = composer.history_cursor orelse return;
+        if (cursor + 1 < composer.history_count()) {
+            composer.history_cursor = cursor + 1;
+            try composer.set_restored_text(gpa, composer.history_text(cursor + 1), null);
         } else {
             composer.history_cancel();
         }
@@ -1357,7 +1539,12 @@ pub const Composer = struct {
                 .undo(&composer.undo)
                 .word_scope(mention_file.word_scope)
                 .chips(composer.chips())
-                .chip_hook(.{ .context = composer, .draw = chip_draw })
+                .chip_hook(.{
+                    .context = composer,
+                    .draw = chip_draw,
+                    .find = if (pixels) visual_chip_find else null,
+                    .width = if (pixels) chip_width else null,
+                })
                 .drop_hook(if (options.allow_drop) .{
                     .target_id = card_id,
                     .context = &drop,
@@ -1441,7 +1628,7 @@ pub const Composer = struct {
                     if (composer.history_cursor == null) try composer.load_history(gpa, timeline);
                     try composer.history_up(gpa);
                 },
-                .down => composer.history_down(),
+                .down => try composer.history_down_restore(gpa),
                 .escape => {
                     if (composer.history_cursor == null) continue;
                     composer.history_cancel();

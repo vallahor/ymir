@@ -75,8 +75,8 @@ A strategy is a named net that a start can use instead of a net text.
 - A name resolves in this order, the first hit wins: the session, the project (a saved net file or
   a project.db row), a plugin, then the strategies baked into the binary. A name that the model or
   the user made overrides a baked one with the same name.
-- Built: the project's net files. The strategy NAME is the file `.ymir/nets/NAME.md` under the
-  caller's working folder; it starts as `start{net = TEXT}` with the same receipt and refusals.
+- Built: the project's net files. The strategy NAME is the file `WORK/.ymir/nets/NAME.md`, where
+  WORK is the caller's working folder; it starts as `start{net = TEXT}` with the same receipt and refusals.
   The session, project.db, plugin and baked layers have no store yet.
 - A name is `a-z` first, then `a-z`, `0-9`, `_` and `-`, at most 64 bytes. Another name refuses
   with `start: net_strategy is a name of a-z, 0-9, _ and -, at most 64 bytes:

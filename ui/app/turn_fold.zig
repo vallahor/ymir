@@ -3,7 +3,9 @@
 
 const std = @import("std");
 const ymir_client = @import("ymir_client");
+const plan_view = @import("plan_view.zig");
 const replies = @import("turn_fold_replies.zig");
+const tool_row = @import("tool_row.zig");
 
 const timeline_file = ymir_client.timeline;
 const Timeline = timeline_file.Timeline;
@@ -32,6 +34,8 @@ pub const Fold = struct {
     head: bool = false,
     /// On a head row: true when the fold is closed.
     folded: bool = false,
+    /// True on a work row inside a turn fold the user opened (shown directly, not regrouped).
+    unfolded: bool = false,
     /// True on the last settled blank assistant message when a turn has no real reply.
     empty_response: bool = false,
     /// 1-based turn index; 0 means before the first prompt.
@@ -42,6 +46,14 @@ pub const Fold = struct {
     failed: u32 = 0,
     /// On a head row: the turn's prompt or wake boundary row index.
     first: u32 = 0,
+    /// On a head row: unique files edited or written (excluding failed calls).
+    files: u32 = 0,
+    /// On a head row: added lines summed across successful edits and writes.
+    add: u32 = 0,
+    /// On a head row: deleted lines summed across successful edits and writes.
+    del: u32 = 0,
+    /// On a head row: bash commands run (excluding read/search/list forms and `!cmd`).
+    cmds: u32 = 0,
 };
 
 /// Set of expanded turn folds, keyed by the head's turn boundary (`first`) or 1-based turn.
@@ -115,20 +127,28 @@ pub fn compute(
     compute_into(timeline, live, turn_seen, open, out, 0);
 }
 
-/// Shows each finished turn with a tool row, a notice or a blank reply whole: its routine tools
-/// fold into a compact group row instead of the turn fold (reference:
-/// src/gui/app_compact_live.odin:85-87, 108 and 122, compact_project_into). A settled blank
-/// reply stays dropped and "(empty response)" stays (user decision
-/// turn-fold-keeps-real-replies-visible).
-pub fn clear_tool_turns(timeline: *const Timeline, out: []Fold) void {
+/// Keeps turns with failed tools, notices (including `x-ymir/notice` automatic rows), mid-turn
+/// user steers, workers, visible comm/plan tools, or a live group the user opened out of the turn
+/// fold so their answers, groups, and failures stay directly visible (reference:
+/// a0301b53d:src/gui/app_compact_live.odin:81-83, 121-122; src/agent/fold.odin:53-59). Normal
+/// finished turns keep their turn fold summary row. A settled blank reply stays dropped and
+/// "(empty response)" stays (user decision turn-fold-keeps-real-replies-visible).
+pub fn clear_tool_turns(
+    timeline: *const Timeline,
+    out: []Fold,
+    groups_open: *const OpenSet,
+) void {
     const count = timeline.row_count();
     assert(out.len == count);
     var turns: OpenSet = .empty;
     for (out, 0..) |fold, index| {
         const row = timeline.row(@intCast(index));
-        const marks = switch (row.kind) {
-            .tool_call, .command, .file_change, .worker, .notice => true,
-            .agent_message => trim_ws(row.body).len == 0,
+        const open_group = index < ROWS_MAX and groups_open.isSet(index);
+        const marks = open_group or is_failed_tool(row) or switch (row.kind) {
+            .worker, .notice => true,
+            .user_message => row.automatic or row.steer,
+            .tool_call => tool_row.is_visible_comm_tool(row.title) or
+                plan_view.is_plan_tool(row.title),
             else => false,
         };
         if (marks and fold.turn < ROWS_MAX) turns.set(fold.turn);
@@ -359,9 +379,19 @@ fn fold_segment(
 
     var has_work = false;
     var failed: u32 = 0;
+    var summary: tool_row.GroupSummary = .{};
     var i: u32 = first + 1;
     while (i < final) : (i += 1) {
         const row = timeline.row(i);
+        const row_failed = row.state == .failed;
+        switch (row.kind) {
+            .tool_call => summary.add_with_patch(row.title, row.subject, row_failed, row.patch),
+            .command => if (row.detail != .command or !row.detail.command.bypass) {
+                summary.add("bash", row.title, row_failed);
+            },
+            .file_change => summary.add_with_patch("edit", row.title, row_failed, row.patch),
+            else => {},
+        }
         if (is_work_item(row) or (row.kind == .agent_message and
             (row.body.len > 0 or row.extra.len > 0)))
         {
@@ -376,7 +406,17 @@ fn fold_segment(
     out[final].first = first;
     out[final].dur_ms = dur_ms;
     out[final].failed = failed;
-    if (open) return;
+    out[final].files = summary.files();
+    out[final].add = summary.added;
+    out[final].del = summary.deleted;
+    out[final].cmds = summary.cmds;
+    if (open) {
+        var j: u32 = first + 1;
+        while (j < final) : (j += 1) {
+            if (is_work_item(timeline.row(j))) out[j].unfolded = true;
+        }
+        return;
+    }
 
     var entries_buf: [SEGMENT_ENTRIES_MAX]replies.Entry = undefined;
     const entries = collect_entries(timeline, first, final + 1, &entries_buf);
@@ -476,10 +516,9 @@ test "turn_fold: folds finished turn work and respects open and live" {
     try testing.expect(!f1[1].hidden and !f1[2].hidden and !f1[3].hidden and !f1[4].head);
 }
 
-// reference: src/gui/app_compact_live.odin:122: no reference test (rg compact_project_into
-// over a0301b53d tests finds none); the reference headless scripts copy_turn_md.txt:22 and
-// steering_answers_plain.txt:26 show the replies of a finished turn with tools.
-test "turn_fold: a finished turn with tools is shown whole, a turn without tools folds" {
+// reference: a0301b53d:src/gui/app_compact_live.odin:81-83, 121-122 (failed tools and
+// user-opened live groups keep their turn unfolded; routine finished turns fold).
+test "turn_fold: failed turn stays whole, routine finished turn folds with summary" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -489,36 +528,47 @@ test "turn_fold: a finished turn with tools is shown whole, a turn without tools
     try load_snapshot(
         &tl,
         arena,
-        TURN_A ++
-            \\,{"id":"u2","kind":"user_message","status":"completed","at":"1970-01-01T00:33:20Z",
-            \\"data":{"text":"think"}},
-            \\{"id":"r2","kind":"reasoning","status":"completed","at":"1970-01-01T00:33:21Z",
-            \\"data":{"text":"hm"}},
-            \\{"id":"a3","kind":"agent_message","status":"completed","at":"1970-01-01T00:33:21Z",
-            \\"data":{"text":"first thought"}},
-            \\{"id":"a4","kind":"agent_message","status":"completed","at":"1970-01-01T00:33:30Z",
-            \\"data":{"text":"answer"}}
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"build"}},
+        \\{"id":"t1","kind":"tool_call","status":"failed",
+        \\"data":{"tool":"bash","args":{"command":"make"}}},
+        \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":"failed"}},
+        \\{"id":"u2","kind":"user_message","status":"completed","data":{"text":"fix"}},
+        \\{"id":"e1","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\"args":{"path":"a.zig"},"result":{"patch":"@@ -1,1 +1,2 @@\n-x\n+y\n+z\n"}}},
+        \\{"id":"c1","kind":"tool_call","status":"completed","data":{"tool":"bash",
+        \\"args":{"command":"zig test"}}},
+        \\{"id":"a2","kind":"agent_message","status":"completed","data":{"text":"done"}}
         ,
     );
     var open: OpenSet = .empty;
-    var f: [9]Fold = undefined;
+    var groups_open: OpenSet = .empty;
+    var f: [7]Fold = undefined;
     compute(&tl, false, true, &open, &f);
-    clear_tool_turns(&tl, &f);
-    // Turn 1 (rows 0 to 4) has a tool: nothing hidden, no head.
-    for (f[0..5]) |fold| {
+    clear_tool_turns(&tl, &f, &groups_open);
+    // Turn 1 (rows 0 to 2) has a failed tool: nothing hidden, no head.
+    for (f[0..3]) |fold| {
         try testing.expect(!fold.hidden);
         try testing.expect(!fold.head);
         try testing.expectEqual(@as(u32, 1), fold.turn);
     }
-    // Turn 2 (rows 5 to 8) has no tool: its fold stays.
-    try testing.expect(f[6].hidden and f[7].hidden);
-    try testing.expect(f[8].head and f[8].folded);
-    try testing.expectEqual(@as(u32, 2), f[8].turn);
+    // Turn 2 (rows 3 to 6) has only routine tools: folds with edit + command totals.
+    try testing.expect(f[4].hidden and f[5].hidden);
+    try testing.expect(f[6].head and f[6].folded);
+    try testing.expectEqual(@as(u32, 1), f[6].files);
+    try testing.expectEqual(@as(u32, 2), f[6].add);
+    try testing.expectEqual(@as(u32, 1), f[6].del);
+    try testing.expectEqual(@as(u32, 1), f[6].cmds);
+
+    // An explicitly opened live group keeps turn 2 unfolded too.
+    groups_open.set(5);
+    compute(&tl, false, true, &open, &f);
+    clear_tool_turns(&tl, &f, &groups_open);
+    try testing.expect(!f[4].hidden and !f[5].hidden and !f[6].head);
 }
 
 // no reference test: user-approved difference from a0301b53d (turn fold rule,
 // turn-fold-keeps-real-replies-visible); a turn shown whole still drops a settled blank reply.
-test "turn_fold: a turn with tools shown whole keeps the blank reply rules" {
+test "turn_fold: a turn with failed tool shown whole keeps the blank reply rules" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -529,16 +579,17 @@ test "turn_fold: a turn with tools shown whole keeps the blank reply rules" {
         &tl,
         arena,
         \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"Audit PRs"}},
-        \\{"id":"w1","kind":"tool_call","status":"completed","data":{"tool":"bash"}},
+        \\{"id":"w1","kind":"tool_call","status":"failed","data":{"tool":"bash"}},
         \\{"id":"a1","kind":"agent_message","status":"completed",
         \\"data":{"text":"Found two duplicate PRs."}},
         \\{"id":"a2","kind":"agent_message","status":"completed","data":{"text":"   "}}
         ,
     );
     var open: OpenSet = .empty;
+    var groups_open: OpenSet = .empty;
     var f: [4]Fold = undefined;
     compute(&tl, false, true, &open, &f);
-    clear_tool_turns(&tl, &f);
+    clear_tool_turns(&tl, &f, &groups_open);
     try testing.expect(!f[1].hidden);
     try testing.expect(!f[2].hidden and !f[2].head);
     try testing.expect(f[3].hidden and !f[3].empty_response);
@@ -547,13 +598,13 @@ test "turn_fold: a turn with tools shown whole keeps the blank reply rules" {
         &tl,
         arena,
         \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"Audit PRs"}},
-        \\{"id":"w1","kind":"tool_call","status":"completed","data":{"tool":"bash"}},
+        \\{"id":"w1","kind":"tool_call","status":"failed","data":{"tool":"bash"}},
         \\{"id":"a1","kind":"agent_message","status":"completed","data":{"text":""}}
         ,
     );
     var f2: [3]Fold = undefined;
     compute(&tl, false, true, &open, &f2);
-    clear_tool_turns(&tl, &f2);
+    clear_tool_turns(&tl, &f2, &groups_open);
     try testing.expect(!f2[2].hidden and f2[2].empty_response);
 }
 
@@ -848,4 +899,80 @@ test "turn_fold: keeps reply before answered ask_user and before mid-turn steer"
     try testing.expect(!f[5].hidden);
     try testing.expect(f[6].hidden);
     try testing.expect(f[7].head and !f[7].hidden);
+}
+
+test "turn_fold: mid-turn automatic notice and steer keep their turn unfolded" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tl: Timeline = .init(testing.allocator);
+    defer tl.deinit();
+    try load_snapshot(
+        &tl,
+        arena,
+        // Turn 1: mid-turn automatic notice (x-ymir/notice: true).
+        \\{"id":"u1","turn":"turn-1","kind":"user_message","status":"completed",
+        \\"data":{"text":"Check the answer"}},
+        \\{"id":"t1","turn":"turn-1","kind":"tool_call","status":"completed",
+        \\"data":{"tool":"bash","args":{"command":"echo before"}}},
+        \\{"id":"a1","turn":"turn-1","kind":"agent_message","status":"completed",
+        \\"data":{"text":"First complete answer."}},
+        \\{"id":"n1","turn":"turn-1","kind":"user_message","status":"completed",
+        \\"data":{"text":"#1066 from yw_1:\nThe lexer is ready.","x-ymir/notice":true}},
+        \\{"id":"t2","turn":"turn-1","kind":"tool_call","status":"completed",
+        \\"data":{"tool":"bash","args":{"command":"echo after"}}},
+        \\{"id":"a2","turn":"turn-1","kind":"agent_message","status":"completed",
+        \\"data":{"text":"Second complete answer."}},
+        // Turn 2: mid-turn user steering message (same turn id, non-automatic).
+        \\{"id":"u2","turn":"turn-2","kind":"user_message","status":"completed",
+        \\"data":{"text":"Check again"}},
+        \\{"id":"t3","turn":"turn-2","kind":"tool_call","status":"completed",
+        \\"data":{"tool":"bash","args":{"command":"echo before"}}},
+        \\{"id":"a3","turn":"turn-2","kind":"agent_message","status":"completed",
+        \\"data":{"text":"First complete answer."}},
+        \\{"id":"s2","turn":"turn-2","kind":"user_message","status":"completed",
+        \\"data":{"text":"Please check again"}},
+        \\{"id":"t4","turn":"turn-2","kind":"tool_call","status":"completed",
+        \\"data":{"tool":"bash","args":{"command":"echo after"}}},
+        \\{"id":"a4","turn":"turn-2","kind":"agent_message","status":"completed",
+        \\"data":{"text":"Second complete answer."}},
+        // Turn 3: uninterrupted routine 2-bash turn (folds).
+        \\{"id":"u3","turn":"turn-3","kind":"user_message","status":"completed",
+        \\"data":{"text":"Plain check"}},
+        \\{"id":"t5","turn":"turn-3","kind":"tool_call","status":"completed",
+        \\"data":{"tool":"bash","args":{"command":"echo before"}}},
+        \\{"id":"a5","turn":"turn-3","kind":"agent_message","status":"completed",
+        \\"data":{"text":"First complete answer."}},
+        \\{"id":"t6","turn":"turn-3","kind":"tool_call","status":"completed",
+        \\"data":{"tool":"bash","args":{"command":"echo after"}}},
+        \\{"id":"a6","turn":"turn-3","kind":"agent_message","status":"completed",
+        \\"data":{"text":"Second complete answer."}}
+        ,
+    );
+    try testing.expect(tl.row(3).automatic);
+    try testing.expect(!tl.row(3).steer);
+    try testing.expect(tl.row(9).steer);
+    try testing.expect(!tl.row(9).automatic);
+
+    var open: OpenSet = .empty;
+    var groups_open: OpenSet = .empty;
+    var f: [17]Fold = undefined;
+    compute(&tl, false, true, &open, &f);
+    clear_tool_turns(&tl, &f, &groups_open);
+
+    // Turn 1 (notice): unfolded, intermediate answer and both tools visible.
+    for (f[0..6]) |fold| {
+        try testing.expect(!fold.hidden);
+        try testing.expect(!fold.head);
+    }
+    // Turn 2 (steer): unfolded, intermediate answer and both tools visible.
+    for (f[6..12]) |fold| {
+        try testing.expect(!fold.hidden);
+        try testing.expect(!fold.head);
+    }
+    // Turn 3 (plain routine): folded behind summary row with 2 commands.
+    try testing.expect(f[13].hidden and f[14].hidden and f[15].hidden);
+    try testing.expect(f[16].head and f[16].folded);
+    try testing.expectEqual(@as(u32, 2), f[16].cmds);
 }

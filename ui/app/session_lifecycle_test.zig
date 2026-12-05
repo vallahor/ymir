@@ -134,6 +134,7 @@ test "session end: end_lock_step, end_lock_decide, and format_in_use" {
 
 // reference: src/gui/app_end_session.odin:108
 test "session end: end_session closes open current session and handles unavailable trash RPC" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     var host: FakeHost = try .init(io);

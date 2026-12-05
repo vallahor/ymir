@@ -1226,6 +1226,7 @@ test "search backends: a missing rg and a missing fff fall back to the walk" {
 }
 
 test "search backends: rg's exit after its output ends is waited for without a sleep" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const Probe = struct {
         threadlocal var sleeps: u32 = 0;
@@ -1303,6 +1304,7 @@ test "search backends: a cancel and the deadline end an fff search (YMIR_FFF_LIB
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        // skip: missing YMIR_FFF_LIB shared library.
         error.EnvironmentVariableMissing => return error.SkipZigTest,
         else => return err,
     };

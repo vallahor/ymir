@@ -475,6 +475,7 @@ test "paths: real path and display form" {
 }
 
 test "account home: missing HOME does not change the default POSIX startup rule" {
+    // skip: requires POSIX (not supported on Windows).
     if (Os.native == .windows) return error.SkipZigTest;
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();

@@ -102,6 +102,7 @@ const MoveRoot = struct {
 };
 
 test "library roots: a replacement during admission cannot supply returned bytes" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init(false);
@@ -118,6 +119,7 @@ test "library roots: a replacement during admission cannot supply returned bytes
 }
 
 test "library roots: only the outside user file can run a command" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init(false);
@@ -220,6 +222,7 @@ test "library roots: a build collection supplies logical paths to the path tools
 }
 
 test "library roots: site packages, dependencies, settings and bash supply roots" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init(true);
@@ -310,6 +313,7 @@ test "library roots: glob and listing stop at an aggregate entry limit" {
 }
 
 test "library roots: a language marker runs its built-in resolver" {
+    // skip: requires POSIX (not supported on Windows).
     if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init(false);
@@ -491,6 +495,7 @@ test "library roots: a project roots file made after the session start is not lo
 }
 
 test "library roots: a changed roots.d file must pass the handle check again" {
+    // skip: requires POSIX (not supported on Windows).
     if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init(false);
@@ -529,6 +534,7 @@ test "library roots: a changed roots.d file must pass the handle check again" {
 }
 
 test "library roots: a roots file swapped with the same size and mtime is checked again" {
+    // skip: requires POSIX (not supported on Windows).
     if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init(false);

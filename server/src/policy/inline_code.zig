@@ -991,6 +991,7 @@ test "inline code: Python" {
 }
 
 test "inline code: stdin path metadata" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

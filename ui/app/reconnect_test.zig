@@ -52,6 +52,7 @@ const Screen = struct {
     arena: std.heap.ArenaAllocator,
 
     fn init(s: *Screen) !void {
+        // skip: requires POSIX (not supported on Windows).
         if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
         s.host = try .init(io);
         errdefer s.host.deinit(io);

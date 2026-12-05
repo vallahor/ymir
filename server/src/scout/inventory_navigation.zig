@@ -40,7 +40,7 @@ pub fn append(
     var entries: std.ArrayList(pages.Lsp) = .empty;
     var edges: std.ArrayList(pages.Relation) = .empty;
     const base = sources.base;
-    const deadline = if (client) |c| c.options.clock.monotonic_ns() +| std.time.ns_per_s else 0;
+    const deadline = if (client) |c| c.options.clock.monotonic_ns() +| c.options.scout_ns else 0;
     const locked = if (client) |c| c.mutex.tryLock() else false;
     defer if (locked) client.?.mutex.unlock(client.?.options.io);
     for (page.items) |row| {

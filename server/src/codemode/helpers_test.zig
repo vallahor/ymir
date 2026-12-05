@@ -3706,6 +3706,7 @@ fn private_shell(arena: Allocator, root: []const u8, command: []const u8) !Resul
 }
 
 test "codemode helpers: git case 43 reads one private repository with direct git launches" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3851,6 +3852,7 @@ test "codemode helpers: git case 43 reads one private repository with direct git
 }
 
 test "codemode helpers: git blame gives runs of one commit for lines and symbols" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4038,6 +4040,7 @@ test "codemode helpers: git blame gives runs of one commit for lines and symbols
 
 // reference: src/git/blame_test.odin:11
 test "git item B: reference blame on a private repository" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4178,6 +4181,7 @@ test "git item B: reference blame on a private repository" {
 
 // no reference test: git grep -n -F 'git log -L' at a0301b53d; approved item B.
 test "git item B: symbol history tracks the committed definition" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4338,6 +4342,7 @@ test "codemode helpers: a Git ref that looks like an option is refused before gi
 }
 
 test "codemode helpers: a Git query adds no shell trace, but direct bash does" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4392,6 +4397,7 @@ test "codemode helpers: a Git query adds no shell trace, but direct bash does" {
 }
 
 test "codemode helpers: git files bounds commit file lists" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4460,6 +4466,7 @@ test "codemode helpers: git files bounds commit file lists" {
 }
 
 test "codemode helpers: git audit returns classified hunks" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4508,6 +4515,7 @@ test "codemode helpers: git audit returns classified hunks" {
 
 // reference: src/git/symbols_test.odin:12
 test "reference: git state symbols across committed and worktree changes" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4581,6 +4589,7 @@ test "reference: git state symbols across committed and worktree changes" {
 }
 
 test "codemode helpers: git symbols reports changed definitions and committed outlines" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4639,6 +4648,7 @@ test "codemode helpers: git symbols reports changed definitions and committed ou
 // no reference test: git grep -n -e "cur.head" a0301b53d -- src/git
 // Expected heads follow inventory A and the approved tree-sitter decision.
 test "git item A: hunk heads and names use the enclosing definition" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4733,6 +4743,7 @@ test "codemode helpers: git rejects invalid fields before bash" {
 }
 
 test "codemode helpers: git data reports counts without an upstream" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

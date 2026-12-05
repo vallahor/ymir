@@ -1208,7 +1208,7 @@ pub fn panel_strip(
             if (beside_diff) {
                 view.file_shown = false;
             } else if (opened != null or view.pull_tab != null) {
-                if (files) |state| state.open_len = 0;
+                if (files) |state| state.close();
                 view.pull_tab = null;
             }
             ctx.refresh(@src());
@@ -1229,7 +1229,7 @@ pub fn panel_strip(
         switch (file_tab.end(ctx)) {
             .none => {},
             .close => {
-                if (files) |state| state.open_len = 0;
+                if (files) |state| state.close();
                 view.file_shown = false;
                 ctx.refresh(@src());
             },

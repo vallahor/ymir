@@ -115,6 +115,7 @@ fn refused(output: *const process.Child.Output) bool {
 }
 
 test "sandbox macos: resolve the agent link before the listener starts" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     var f: Fixture = undefined;
     try testing.expect(try f.init());
@@ -142,6 +143,7 @@ test "sandbox macos: resolve the agent link before the listener starts" {
 
 test "sandbox macos: a socket directory can appear after child start" {
     var f: Fixture = undefined;
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!try f.init()) return error.SkipZigTest;
     defer f.deinit();
     const arena = f.arena_state.allocator();
@@ -174,6 +176,7 @@ test "sandbox macos: a socket directory can appear after child start" {
 
 test "sandbox macos: a missing temp target does not grant its parent" {
     var f: Fixture = undefined;
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!try f.init()) return error.SkipZigTest;
     defer f.deinit();
     const arena = f.arena_state.allocator();
@@ -198,6 +201,7 @@ test "sandbox macos: a missing temp target does not grant its parent" {
 
 test "sandbox macos: retry an unresolved denial at child start" {
     var f: Fixture = undefined;
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!try f.init()) return error.SkipZigTest;
     defer f.deinit();
     const arena = f.arena_state.allocator();
@@ -212,6 +216,7 @@ test "sandbox macos: retry an unresolved denial at child start" {
         std.debug.panic("could not restore fixture permissions: {t}", .{err});
     };
     const alias = try std.fs.path.join(arena, &.{ f.root, "locked/alias" });
+    // skip: privileged process ignores chmod 0o000 permissions.
     if (paths.real_path(arena, io, alias)) |_| return error.SkipZigTest else |err| {
         try testing.expectEqual(error.AccessDenied, err);
     }
@@ -240,6 +245,7 @@ test "sandbox macos: retry an unresolved denial at child start" {
 
 test "sandbox macos: select a recovered hide against own at launch" {
     var f: Fixture = undefined;
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!try f.init()) return error.SkipZigTest;
     defer f.deinit();
     const arena = f.arena_state.allocator();
@@ -254,6 +260,7 @@ test "sandbox macos: select a recovered hide against own at launch" {
         std.debug.panic("could not restore fixture permissions: {t}", .{err});
     };
     const name = try std.fs.path.join(arena, &.{ f.root, "locked/name" });
+    // skip: privileged process ignores chmod 0o000 permissions.
     if (paths.real_path(arena, io, name)) |_| return error.SkipZigTest else |err| {
         try testing.expectEqual(error.AccessDenied, err);
     }
@@ -283,6 +290,7 @@ test "sandbox macos: select a recovered hide against own at launch" {
 
 test "sandbox macos: derived own trees select a recovered hide" {
     var f: Fixture = undefined;
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!try f.init()) return error.SkipZigTest;
     defer f.deinit();
     const arena = f.arena_state.allocator();
@@ -317,6 +325,7 @@ test "sandbox macos: derived own trees select a recovered hide" {
 
 test "sandbox macos: an own alias does not remove an explicit hide" {
     var f: Fixture = undefined;
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!try f.init()) return error.SkipZigTest;
     defer f.deinit();
     const io = testing.io;
@@ -342,6 +351,7 @@ test "sandbox macos: an own alias does not remove an explicit hide" {
 
 test "sandbox macos: writes stay in the root" {
     var fixture: Fixture = undefined;
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!try fixture.init()) return error.SkipZigTest;
     defer fixture.deinit();
     const p = try fixture.profile(.{ .mode = .off });
@@ -369,6 +379,7 @@ test "sandbox macos: writes stay in the root" {
 
 test "sandbox macos: ps runs in the sandbox from the signed copy first on PATH" {
     var fixture: Fixture = undefined;
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!try fixture.init()) return error.SkipZigTest;
     defer fixture.deinit();
     const p = try fixture.profile(.{ .mode = .off });
@@ -404,6 +415,7 @@ test "sandbox macos: ps runs in the sandbox from the signed copy first on PATH" 
 }
 
 test "sandbox macos: failure to allocate the ps path fails setup" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const sb: guard.Guard = .{ .kind = .seatbelt, .available = true };
     var empty: std.heap.FixedBufferAllocator = .init(&.{});
@@ -418,6 +430,7 @@ test "sandbox macos: failure to allocate the ps path fails setup" {
 
 test "sandbox macos: the first sandboxed start uses the completed ps copy" {
     var fixture: Fixture = undefined;
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!try fixture.init()) return error.SkipZigTest;
     defer fixture.deinit();
     const p = try fixture.profile(.{ .mode = .off });
@@ -446,6 +459,7 @@ test "sandbox macos: the first sandboxed start uses the completed ps copy" {
 
 test "sandbox macos: python, nested bash and a link do not leave the root" {
     var fixture: Fixture = undefined;
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!try fixture.init()) return error.SkipZigTest;
     defer fixture.deinit();
     const p = try fixture.profile(.{ .mode = .off });
@@ -486,6 +500,7 @@ test "sandbox macos: python, nested bash and a link do not leave the root" {
 
 test "sandbox macos: hidden paths, deny rules and git hooks" {
     var fixture: Fixture = undefined;
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!try fixture.init()) return error.SkipZigTest;
     defer fixture.deinit();
     const p = try fixture.profile(.{ .mode = .off });
@@ -529,6 +544,7 @@ test "sandbox macos: hidden paths, deny rules and git hooks" {
 
 test "sandbox macos: git commits and branches work; a new hook, a hooks move and config fail" {
     var fixture: Fixture = undefined;
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!try fixture.init()) return error.SkipZigTest;
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
@@ -571,6 +587,7 @@ test "sandbox macos: git commits and branches work; a new hook, a hooks move and
 
 test "sandbox macos: library roots protection keeps files readable but unchanged" {
     var fixture: Fixture = undefined;
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!try fixture.init()) return error.SkipZigTest;
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
@@ -648,6 +665,7 @@ fn http_serve(server: *Io.net.Server, io: Io, count: u32) void {
 
 test "sandbox macos: the network is closed, or open only through the proxy" {
     var fixture: Fixture = undefined;
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!try fixture.init()) return error.SkipZigTest;
     defer fixture.deinit();
     const io = testing.io;
@@ -711,6 +729,7 @@ test "sandbox macos: the network is closed, or open only through the proxy" {
 
 test "sandbox macos: start time per shell" {
     var fixture: Fixture = undefined;
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!try fixture.init()) return error.SkipZigTest;
     defer fixture.deinit();
     const p = try fixture.profile(.{ .mode = .off });

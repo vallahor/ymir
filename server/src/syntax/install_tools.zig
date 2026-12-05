@@ -419,6 +419,7 @@ test "syntax install tools: the compile runs with the network off and writes onl
 
 test "syntax install tools: live sandbox: zig cc builds the grammar in the writable folder and cannot write outside it" {
     const builtin = @import("builtin");
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -426,15 +427,17 @@ test "syntax install tools: live sandbox: zig cc builds the grammar in the writa
     const io = testing.io;
     var system: @import("../clock.zig").SystemClock = .init(io);
     const seatbelt = guard_module.detect(testing.allocator, io, .seatbelt);
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!seatbelt.available) return error.SkipZigTest;
     // The zig of this build first: a zig found on PATH can be a shim that needs HOME.
     const zig_folder = std.fs.path.dirname(
         @import("build_options").zig_exe,
-    ) orelse return error.SkipZigTest;
+    ) orelse return error.SkipZigTest; // skip: missing zig binary on PATH.
     const path_env = try arena.print(
         "{s}:{s}",
         .{ zig_folder, testing.environ.getAlloc(arena, "PATH") catch "" },
     );
+    // skip: missing zig binary on PATH.
     if (try lsp_config.find_program(arena, io, path_env, "zig") == null) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

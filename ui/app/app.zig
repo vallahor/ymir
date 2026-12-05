@@ -1416,9 +1416,19 @@ pub const App = struct {
     /// reference: src/gui/app_queue.odin:937 (refresh_title)
     pub fn window_title(app: *const App, buffer: *[WINDOW_TITLE_BYTES_MAX]u8) []const u8 {
         const project = app.project_name();
+        const sidebar_mod = @import("sidebar.zig");
+        var clean_buf: [sidebar_mod.TEXT_BYTES_MAX]u8 = undefined;
         var title: []const u8 = "";
         if (app.current()) |id| {
-            if (app.find_session(id)) |index| title = app.session_title(index);
+            if (app.find_session(id)) |index| {
+                const raw = app.session_title(index);
+                if (raw.len > 0) {
+                    title = sidebar_mod.title_prose(raw, &clean_buf);
+                } else {
+                    const prompt = app.first_user_prompt();
+                    if (prompt.len > 0) title = sidebar_mod.new_title(prompt, &clean_buf);
+                }
+            }
         }
         return if (title.len == 0)
             std.mem.print(buffer, "ymir — {s}", .{project}) catch unreachable
@@ -2135,7 +2145,7 @@ pub const App = struct {
                 slot.watching = false;
                 app.set_shell_item(slot.shell[0..slot.shell_len]);
                 std.mem.swap(queue_file.Queue, &slot.pending, &app.pending);
-                app.composer.restore(&slot.queue.recovered, &slot.queue.continuation);
+                app.composer.restore(app.gpa, &slot.queue.recovered, &slot.queue.continuation);
             }
             app.clear_session_view();
             app.load_session_panel_keep(id);
@@ -2468,7 +2478,9 @@ pub const App = struct {
     }
 
     fn keep_crumb_title(app: *App, value: []const u8) void {
-        const prefix = markdown.clip_utf8(value, TITLE_BYTES_MAX);
+        var clean_buf: [sidebar.TEXT_BYTES_MAX]u8 = undefined;
+        const prose = sidebar.title_prose(value, &clean_buf);
+        const prefix = markdown.clip_utf8(prose, TITLE_BYTES_MAX);
         const trimmed = std.mem.trim(u8, prefix, " \t\r\n");
         const end = std.mem.findAny(u8, trimmed, "\r\n") orelse trimmed.len;
         const line = std.mem.trimEnd(u8, trimmed[0..end], " \t");
@@ -3314,9 +3326,13 @@ pub const App = struct {
             // A queue edit turns both finds off (app_state.odin:355, keys_blocked).
             const blocked = app.shortcuts_blocked();
             if (!blocked and app.focus == .diff_view and app.panels.shown(.right) and
-                app.terminals.selected == null and app.diff.surface == .diff)
+                app.terminals.selected == null)
             {
-                app.diff.find.open_keys(ctx);
+                if (app.files_source_active(ctx)) {
+                    app.files.find.open_keys(ctx);
+                } else if (app.diff.surface == .diff) {
+                    app.diff.find.open_keys(ctx);
+                }
             }
             const finding = app.current() != null and !app.panel_maxed and !app.skills.shown and
                 !blocked and try timeline_view.Find.keys(&app.view, ctx, &app.focus);
@@ -4230,15 +4246,7 @@ pub const App = struct {
             .root = app.project_root(),
             .wrap_lines = app.client_settings.wrap_lines,
         });
-        if (app.files.markdown.take_source()) |target| app.open_source(ctx, target);
-        if (app.files.take_mention()) |path| try app.add_file_mention(ctx, path);
-        if (app.diff.surface == .files or app.diff.file_shown) {
-            if (app.files.wanted_path() != null) {
-                app.ask(.read_path);
-            } else if (app.files.result == .loading and app.files.open_len == 0) {
-                app.ask(.list_paths);
-            }
-        }
+        try app.finish_files_frame(ctx);
         return strip;
     }
 
@@ -4428,6 +4436,9 @@ pub const App = struct {
         }
         switch (item) {
             .files, .file => {
+                const view = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                    .tag("diff_view").flex_col().size_full());
+                defer view.end(ctx);
                 try app.files.draw(app.gpa, ctx, rect.width, .{
                     .font = app.code_font,
                     .focused = app.focus == .diff_view,
@@ -4438,13 +4449,7 @@ pub const App = struct {
                     .root = app.project_root(),
                     .wrap_lines = app.client_settings.wrap_lines,
                 });
-                if (app.files.markdown.take_source()) |target| app.open_source(ctx, target);
-                if (app.files.take_mention()) |path| try app.add_file_mention(ctx, path);
-                if (app.files.wanted_path() != null) {
-                    app.ask(.read_path);
-                } else if (app.files.result == .loading and app.files.open_len == 0) {
-                    app.ask(.list_paths);
-                }
+                try app.finish_files_frame(ctx);
             },
             .plan => try app.draw_plan_body(ctx, rect.width),
             .worker => {
@@ -5393,7 +5398,7 @@ pub const App = struct {
                             if (same_draft) {
                                 q.hold.bytes.clearRetainingCapacity();
                             } else {
-                                app.composer.restore(&q.hold.bytes, &q.hold.continuing);
+                                app.composer.restore(app.gpa, &q.hold.bytes, &q.hold.continuing);
                             }
                             if (q.hold.bytes.items.len == 0) q.hold.kind = .none;
                         }
@@ -5407,7 +5412,7 @@ pub const App = struct {
                     "queue_restore",
                 )) {
                     if (app.composer.editing == .none) {
-                        app.composer.restore(&q.recovered, &q.continuation);
+                        app.composer.restore(app.gpa, &q.recovered, &q.continuation);
                     }
                     ctx.refresh(@src());
                 }
@@ -5471,6 +5476,12 @@ pub const App = struct {
                 }
             }
         }
+        app.composer.triggers = app.client_settings.triggers;
+        app.composer.mention_popup_start = if (app.mention.visible() or
+            (app.mention.active and !app.mention.dismissed))
+            app.mention.start
+        else
+            null;
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .allow_drop = popup == .none and !app.attach_blocked(),
             .can_find_files = app.current() != null,
@@ -6679,6 +6690,65 @@ pub const App = struct {
         ctx.refresh(@src());
     }
 
+    fn dock_item_shown(app: *const App, item: dock_file.Item) bool {
+        const place = app.dock.find_opt(item) orelse return false;
+        return app.dock.nodes[@backingInt(place.leaf)].leaf.active == place.slot;
+    }
+
+    fn files_source_active(app: *const App, ctx: *const Context) bool {
+        const on_files = app.diff.surface == .files or
+            (app.diff.surface == .diff and app.diff.file_shown) or
+            app.dock_item_shown(.files) or app.dock_item_shown(.file);
+        return on_files and app.files.showing_source(ctx);
+    }
+
+    fn finish_files_frame(app: *App, ctx: *Context) Error!void {
+        if (app.files.markdown.take_source()) |target| app.open_source(ctx, target);
+        if (app.files.take_mention()) |path| try app.add_file_mention(ctx, path);
+        switch (app.files.body.pick) {
+            .none => {},
+            .add => try app.add_file_selection(ctx),
+            .send => {
+                try app.add_file_selection(ctx);
+                if (app.files.body.selection == null) try app.ask_submit(ctx, .queue);
+            },
+        }
+        if (app.files.wanted_path() != null) {
+            app.ask(.read_path);
+        } else if (app.files.result == .loading and app.files.open_len == 0) {
+            app.ask(.list_paths);
+        }
+    }
+
+    fn add_file_selection(app: *App, ctx: *Context) Error!void {
+        const selection = app.files.body.selection orelse return;
+        const path = app.files.open_path() orelse return;
+        const added = app.composer.append_file_lines(
+            app.gpa,
+            app.files.source.items,
+            app.files.lines.items,
+            selection,
+            path,
+            app.files.body.comment(),
+            ctx.now_ms,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WriteFailed => {
+                app.composer.set_notice(.failure, "Cannot add selected lines", .{});
+                return;
+            },
+        };
+        if (added) {
+            app.files.body.clear_selection();
+            app.panel_maxed = false;
+            app.focus = .composer;
+            ctx.focus = .none;
+        } else {
+            app.composer.set_notice(.info, "Make room in the draft to add these lines", .{});
+        }
+        ctx.refresh(@src());
+    }
+
     fn add_diff_selection(app: *App, ctx: *Context) Error!void {
         const selection = app.diff.body.selection orelse return;
         const added = app.composer.append_diff(
@@ -6964,7 +7034,9 @@ pub const App = struct {
                     .sidebar => app.sidebar_key(key_command),
                     .timeline => app.view.key(&app.timeline, key_command),
                     // The composer's keys go to its text input.
-                    .diff_view => if (app.diff.body.selection) |selection| {
+                    .diff_view => if (app.files_source_active(ctx)) {
+                        try app.files.copy_selection(ctx);
+                    } else if (app.diff.body.selection) |selection| {
                         try selection.copy(&app.diff.rows, ctx);
                     },
                     .composer => unreachable,
@@ -7063,7 +7135,11 @@ pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
         .right => if (pane == .timeline) .right else null,
         .codepoint => switch (pane) {
             .sidebar => if (key.codepoint == 'n') .new_session else null,
-            .timeline => if (key.codepoint == 'c') .copy else null,
+            .timeline => switch (key.codepoint) {
+                'c' => .copy,
+                ' ' => .enter,
+                else => null,
+            },
             .composer, .diff_view => null,
         },
         else => null,

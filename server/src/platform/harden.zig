@@ -190,6 +190,7 @@ test "harden: only macOS release builds deny a debugger" {
 }
 
 test "harden: a child started on the hardened Init has no injection variable and no core files" {
+    // skip: requires POSIX (not supported on Windows).
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

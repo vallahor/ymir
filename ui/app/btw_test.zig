@@ -40,6 +40,7 @@ fn finish_turn(app: *App, client: *client_file.Client, arena: std.mem.Allocator)
 // copy, session/fork side "btw"; reopen its last), src/gui/app_input.odin:288 (K_N with Cmd: btw,
 // K_T with Cmd+Shift: btw_reopen), src/gui/main.odin:891 (the "/btw question" send).
 test "btw: Cmd+N forks a side session out of the list; Cmd+N and Cmd+Shift+T show it again" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;

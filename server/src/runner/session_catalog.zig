@@ -1568,6 +1568,7 @@ const Policy = @import("../policy/layers.zig").Policy;
 const FakeClock = @import("../clock.zig").FakeClock;
 
 test "session catalog: Scout expansion refuses a source under a hard lock" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1730,6 +1731,7 @@ const GrantProbe = struct {
 };
 
 test "session catalog: a library root passes the locks of its real path, owner-only too" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1990,6 +1992,7 @@ test "session catalog: a library root passes the locks of its real path, owner-o
 }
 
 test "session catalog: Scout on an owner-only library root asks; a deny shows no file" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2159,6 +2162,7 @@ test "scout watch: replay admits each current directory member" {
 }
 
 test "session catalog: rooted Scout handles use the receiver's current read policy" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2418,6 +2422,7 @@ fn put_scout_root(dir: Io.Dir, name: []const u8, source: []const u8) PutScoutRoo
 }
 
 test "session catalog: rooted Scout reads the pinned root after replacement" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -2440,6 +2445,7 @@ test "session catalog: rooted Scout reads the pinned root after replacement" {
 }
 
 test "session catalog: rooted Scout will not traverse a Windows junction" {
+    // skip: Windows-only test.
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -2482,6 +2488,7 @@ test "session catalog: rooted Scout will not traverse a Windows junction" {
 }
 
 test "session catalog: rooted Scout reads a Windows UNC library root" {
+    // skip: Windows-only test.
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -2495,10 +2502,12 @@ test "session catalog: rooted Scout reads a Windows UNC library root" {
     const real = try tmp.dir.realPathFileAlloc(io, "lib", arena);
     const drive_path = try paths.display_path(arena, .windows, real);
     const parsed = std.fs.path.parsePathWindows(u8, drive_path);
+    // skip: Windows drive-absolute or UNC localhost share unavailable.
     if (parsed.kind != .drive_absolute) return error.SkipZigTest;
     // A Windows host can disable its drive shares or deny the test account access.
     const unc = try arena.print("\\\\localhost\\{c}${s}", .{ drive_path[0], drive_path[2..] });
     const unc_file = try std.fs.path.join(arena, &.{ unc, "value.zig" });
+    // skip: Windows drive-absolute or UNC localhost share unavailable.
     Io.Dir.cwd().access(io, unc_file, .{}) catch return error.SkipZigTest;
 
     const config = try std.json.Stringify.valueAlloc(arena, .{ .roots = .{ .public = unc } }, .{});
@@ -2730,6 +2739,7 @@ const PLUGIN_ENTRY =
 ;
 
 test "session catalog: plugin calls in a codemode script pass the policy gate on their final arguments" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2886,6 +2896,7 @@ test "session catalog: skill runs in codemode but is not a provider tool" {
 }
 
 test "session catalog: the plugin tool list follows a reload" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2928,6 +2939,7 @@ test "session catalog: the plugin tool list follows a reload" {
 }
 
 test "session catalog: tool order: the codemode catalog lists harness, then plugin, then MCP tools" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2956,6 +2968,7 @@ test "session catalog: tool order: the codemode catalog lists harness, then plug
 }
 
 test "session catalog: model tool order puts extensions after built-in tools" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3000,6 +3013,7 @@ test "Windows review: an inactive PowerShell slot leaves the POSIX plugin alias"
         .plugin = "demo",
         .descriptor = .{ .tool = .{ .id = "powershell", .description = "", .input_schema = "{}" } },
     }};
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var echo: EchoCatalog = .{ .arena = .init(gpa) };
@@ -3056,6 +3070,7 @@ fn schema_names(arena: Allocator, schemas: []const types.ToolSchema) ![]const u8
 }
 
 test "session catalog: a direct plugin call joins the model's tools and passes the policy gate as mcp plugin/tool" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3496,6 +3511,7 @@ fn wire_details(arena: std.mem.Allocator, code: []const u8) !WireDetails {
 // reference: src/native_eval/executed.odin:284–322
 // expected from: the reference binary, WIRECASE / c1 (completed result).
 test "harness codemode wire: executed text" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -3513,6 +3529,7 @@ test "harness codemode wire: executed text" {
 // no reference test: git grep -n 'result_peak\|patch_details(' a0301b53d -- '*_test.odin'
 // expected from: the reference binary, WIRECASE / c1 (completed result).
 test "harness codemode wire: retained result bytes" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -3523,6 +3540,7 @@ test "harness codemode wire: retained result bytes" {
 // reference: src/codemode/lua_json.odin:12–29
 // The reference reserves an arena. This evaluator reuses its JSON byte buffer instead.
 test "harness codemode wire: native scratch capacity" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -3587,6 +3605,7 @@ test "session catalog: a job argument allocation failure leaves no admitted call
 // gives only shell_hint_test.odin:38 (a direct run, no tests{} call before it).
 // fixture: the runner words follow src/harness/bash_known.odin:113-121 (equal second word).
 test "session catalog: tests do not consume the runner hint for direct bash" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -3648,10 +3667,12 @@ test "session catalog: tests do not consume the runner hint for direct bash" {
 }
 
 test "session catalog: a refused tools.bash shows the sandbox hint in codemode" {
+    // skip: macOS-only test.
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     const seatbelt = guard_module.detect(gpa, io, .seatbelt);
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!seatbelt.available) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(gpa);
     defer memory.deinit();
@@ -3853,10 +3874,12 @@ const GrantMode = enum { native, codemode };
 /// A sandbox that hides two files; the user allows the first and denies the second. Each
 /// bash command runs as `mode` runs it.
 fn grant_case(mode: GrantMode) !void {
+    // skip: macOS-only test.
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     const seatbelt = guard_module.detect(gpa, io, .seatbelt);
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!seatbelt.available) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(gpa);
     defer memory.deinit();
@@ -4701,6 +4724,7 @@ test "spec tests: no tests runner in checks.json starts nothing" {
 
 // reference: src/agent_core/spec_tests_test.odin:157
 test "spec tests: the log is 0600 in the spill folder; a new edit ends the run's group" {
+    // skip: requires POSIX (not supported on Windows).
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     var project: SpecProject = undefined;
     try project.init(false);
@@ -4997,6 +5021,7 @@ fn expect_receiver_text(result: tools_module.Result, failed: bool, expected: []c
 
 // reference: src/agent_core/git_state_test.odin:81-98
 test "reference receivers: stacks on an owned shell child" {
+    // skip: requires macOS or Linux.
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
     const io = testing.io;
     var project: ReferenceProject = undefined;
@@ -5204,6 +5229,7 @@ test "reference receivers: git and git_data on a real repository" {
 
 // reference: src/agent_core/nav_hint_test.odin:14
 test "reference: navigation hints arrive after script output" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var project: ReferenceProject = undefined;
     try project.init(.auto);
@@ -5282,6 +5308,7 @@ test "reference: navigation hints arrive after script output" {
 
 // reference: src/agent_core/outcome_test.odin:131
 test "reference: outcome pass follows actual workspace changes" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const pass = outcome_pieces.Pieces.initOne(.pass);
     const check = "local ok, rep = check{paths={\"a.txt\"}}; assert(ok, rep); text(rep)";
@@ -5389,6 +5416,7 @@ fn outcome_pass_text(
 
 // reference: src/agent_core/outcome_test.odin:64
 test "reference: failures get source context only with the context piece" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var project: ReferenceProject = undefined;
     try project.init(.auto);
@@ -5462,6 +5490,7 @@ test "reference: failures get source context only with the context piece" {
 
 // reference: src/agent_core/spill_test.odin:14
 test "reference: read and grep admit an external session spill" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var fixture = testing.tmpDir(.{});
@@ -5672,6 +5701,7 @@ test "reference: settings file refreshes the prepared catalog for each role" {
 
 // reference: src/agent_core/codemode_output_test.odin:63
 test "reference: real bash output text keeps its UTF-8 bytes" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var project: ReferenceProject = undefined;
     try project.init(.auto);
@@ -5695,6 +5725,7 @@ test "reference: real bash output text keeps its UTF-8 bytes" {
 
 // reference: src/agent_core/project_notes_test.odin:13
 test "reference: project notes describe only their project and give hints once" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var plain: ReferenceProject = undefined;
     try plain.init_at(.auto, "without");
@@ -5881,6 +5912,7 @@ test "reference: the tool payload omits guidance for unavailable tooling" {
 
 // reference: src/agent_core/codemode_output_test.odin:286
 test "reference: codemode spill preserves the full UTF-8 output" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var project: ReferenceProject = undefined;
     try project.init(.auto);
@@ -6679,6 +6711,7 @@ test "codemode reference: real OLS definition after edit" {
 
 // reference: src/agent_core/code_test.odin:15
 test "reference: bash changes from below the repository root close the open document" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var project: ReferenceProject = undefined;
     try project.init_at(.auto, "sub");
@@ -6687,6 +6720,7 @@ test "reference: bash changes from below the repository root close the open docu
     const arena = project.memory.allocator();
     const path_env = try testing.environ.getAlloc(arena, "PATH");
     const config = @import("../lsp/config.zig");
+    // skip: missing ols language server on PATH.
     if (try config.find_program(arena, io, path_env, "ols") == null) return error.SkipZigTest;
     try project.write("target.odin", "package sample\nhelper :: proc() {}\n");
     // A real index lets native bash report the deletion instead of fabricating a trailer.
@@ -6727,6 +6761,7 @@ test "reference: bash changes from below the repository root close the open docu
 
 // reference: src/agent_core/code_test.odin:44
 test "reference: a read clears its format note during a running check" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var project: ReferenceProject = undefined;
     try project.init(.auto);
@@ -6871,6 +6906,7 @@ test "codemode reference: finite corpus caught failure" {
 
 // reference: src/agent_core/scout_query_acceptance_test.odin:33
 test "scout reference: normal codemode acceptance" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var project: ReferenceProject = undefined;
     try project.init(.auto);
@@ -7516,6 +7552,7 @@ const ScoutTestProvider = struct {
 
 // reference: src/agent_core/scout_lsp_test.odin:16
 test "reference scout: host LSP rows are bounded and busy does not wait" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const Lsp = @import("../scout/inventory_page.zig").Lsp;
     var project: ReferenceProject = undefined;
@@ -7590,8 +7627,10 @@ test "ledger harness reference: installed OLS confirms a source reference throug
         .stderr_limit = .limited(4096),
         .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(3), .clock = .awake }) },
     });
+    // skip: missing ols language server on PATH.
     if (!lookup.term.success()) return error.SkipZigTest;
     const ols = std.mem.trim(u8, lookup.stdout, " \t\r\n");
+    // skip: missing ols language server on PATH.
     if (!std.fs.path.isAbsolute(ols)) return error.SkipZigTest;
     try project.write("input.odin", "package fixture\nNoise_A :: 1\nNoise_B :: 2\n" ++
         "Noise_C :: 3\nNoise_D :: 4\nNoise_E :: 5\n" ++
@@ -7813,6 +7852,7 @@ const PLANNER_CONTRACT_SCRIPT =
 
 // reference: src/agent_core/contract_test.odin:46
 test "reference contracts: Scout modes and recipes" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var project: ReferenceProject = undefined;
     try project.init(.auto);
@@ -7914,6 +7954,7 @@ const NATIVE_CONTRACT_SCRIPT =
 
 // reference: src/agent_core/contract_test.odin:147
 test "reference contracts: live native tool results" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var project: ReferenceProject = undefined;
     try project.init(.auto);
@@ -7947,6 +7988,7 @@ test "reference contracts: live native tool results" {
 
 // reference: src/agent_core/contract_test.odin:228
 test "reference contracts: live planner and test reports" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var project: ReferenceProject = undefined;
     try project.init(.auto);
@@ -8241,30 +8283,35 @@ fn ledger_tooling_case(
 
 // reference: src/agent_core/tooling_test.odin:38
 test "ledger tools: tooling without a grammar or server" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     try ledger_tooling_case(&ledger_tooling_none, false, "", "");
 }
 
 // reference: src/agent_core/tooling_test.odin:39
 test "ledger tools: tooling with a Lua grammar only" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     try ledger_tooling_case(&ledger_tooling_lua, false, ".lua", "");
 }
 
 // reference: src/agent_core/tooling_test.odin:40
 test "ledger tools: tooling with a Haskell server only" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     try ledger_tooling_case(&.{.{ "a.hs", "main = 1\n" }}, true, "", ".hs");
 }
 
 // reference: src/agent_core/tooling_test.odin:41
 test "ledger tools: tooling with a Lua grammar and Haskell server" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     try ledger_tooling_case(&ledger_tooling_both, true, ".lua", ".hs");
 }
 
 // reference: src/agent_core/tooling_test.odin:28
 test "ledger tools: tooling with an outline-free grammar and outside a checkout" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     try ledger_tooling_case(&ledger_tooling_shell, false, "", "");
     var project: ReferenceProject = undefined;
@@ -8308,6 +8355,7 @@ fn ledger_language_table(
 
 // reference: src/agent_core/codemode_navigation_test.odin:114
 test "ledger tools: edit moves an LSP definition in the same script" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var project: ReferenceProject = undefined;
     try project.init(.auto);
@@ -8339,6 +8387,7 @@ test "ledger tools: edit moves an LSP definition in the same script" {
 
 // reference: src/agent_core/codemode_navigation_test.odin:59
 test "ledger tools: initialize failure hint stays out of caught Lua text" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var project: ReferenceProject = undefined;
     try project.init(.auto);
@@ -8371,6 +8420,7 @@ test "ledger tools: initialize failure hint stays out of caught Lua text" {
 
 // reference: src/agent_core/codemode_navigation_test.odin:257
 test "ledger tools: unanswered diagnostics do not give a clean check" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     var project: ReferenceProject = undefined;
     try project.init(.auto);

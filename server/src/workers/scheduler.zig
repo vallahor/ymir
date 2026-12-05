@@ -907,7 +907,23 @@ fn run_effect(scheduler: *Scheduler, effect: Effect, save_now: ?u32) Error!void 
             try scheduler.persist(index);
         },
         .prepare => |index| scheduler.options.preparer.begin(index, scheduler.actor.get(index)),
-        .spawn => |index| scheduler.options.runners.spawn(scheduler.actor.get(index)),
+        .spawn => |index| {
+            const entry = &scheduler.actor.entries.items[index];
+            // A worker runner reads its row from project.db at startup. Flush a save deferred by
+            // save_waits (e.g. a crash restart or report nudge within SAVE_EVERY_MS) first, and
+            // never spawn a run whose row has never reached project.db.
+            if (entry.dirty) scheduler.persist(index) catch |err| std.log.warn(
+                "workers: pre-spawn save of {s} failed: {t}",
+                .{ entry.run.id, err },
+            );
+            if (entry.saved == null) {
+                entry.run.state = .queued;
+                entry.run.attempts -|= 1;
+                entry.dirty = true;
+                return;
+            }
+            scheduler.options.runners.spawn(scheduler.actor.get(index));
+        },
         .kill => |index| scheduler.options.runners.kill(scheduler.actor.get(index)),
         .end_notice => |index| {
             scheduler.end_event(index);
@@ -3043,6 +3059,38 @@ test "workers scheduler: a row write that fails keeps the change; a later tick w
     try testing.expect(!s.actor.entries.items[w].unsaved);
     try testing.expectEqual(run_module.State.cancelled, try row_state(rig.t.db, "yw_w"));
     try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(rig.t.db, "sup:s1"));
+}
+
+test "workers scheduler: spawn flushes deferred save and refuses an unpersisted run" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
+    // 1. A crash restart within SAVE_EVERY_MS must write attempts=2 before spawning.
+    const w = try s.start(try new_run("yw_fast", "sup:s1", false));
+    s.send_end(.{ .exited = .{ .run = w, .code = 9 } });
+    try testing.expectEqual(@as(u32, 2), rig.runners.spawned.items.len);
+    var saved = (try db_module.run_get(rig.t.db, testing.allocator, "yw_fast")) orelse
+        return error.NoRow;
+    defer saved.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 2), saved.attempts);
+    // 2. An entry whose row has never reached project.db (saved == null) must not spawn.
+    const unsaved: u32 = @intCast(s.actor.entries.items.len);
+    try s.actor.entries.append(testing.allocator, .{
+        .run = try new_run("yw_unwritten", "sup:s1", false),
+    });
+    try rig.t.db.exec("CREATE TRIGGER no_new_run BEFORE INSERT ON run " ++
+        "WHEN NEW.id = 'yw_unwritten' BEGIN SELECT RAISE(ABORT, 'busy'); END");
+    try s.send(.tick);
+    try testing.expectEqual(@as(u32, 2), rig.runners.spawned.items.len);
+    try testing.expectEqual(run_module.State.queued, s.actor.get(unsaved).state);
+    try testing.expectEqual(@as(u32, 0), s.actor.get(unsaved).attempts);
+    try rig.t.db.exec("DROP TRIGGER no_new_run");
+    try s.send(.tick);
+    try testing.expectEqual(@as(u32, 3), rig.runners.spawned.items.len);
+    try testing.expectEqual(run_module.State.running, try row_state(rig.t.db, "yw_unwritten"));
 }
 
 /// The input tokens of the usage on the row of run `id`.

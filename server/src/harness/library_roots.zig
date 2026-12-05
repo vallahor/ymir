@@ -1415,6 +1415,7 @@ fn translate(
 }
 
 test "library roots: a changed configuration link cannot authorize the opened bytes" {
+    // skip: requires POSIX (not supported on Windows).
     if (confine.NATIVE == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
