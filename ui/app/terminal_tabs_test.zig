@@ -149,3 +149,28 @@ test "terminal: Ctrl and Cmd with Backspace and Delete send the shell's kill key
         try testing.expectEqualSlices(u8, case.bytes, screen.tab().input.items);
     }
 }
+
+test "terminal: first unlaid frame leaves grid null and settled frame computes real size" {
+    const Error = ymui.context.Error || std.mem.Allocator.Error;
+    const Host = struct {
+        tabs: TerminalTabs = .{},
+        pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+            try self.tabs.draw(c, gpa, true);
+        }
+    };
+    var host: Host = .{};
+    defer host.tabs.deinit(gpa);
+    try host.tabs.open();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
+    defer t.deinit();
+    const first_frame = try ymui.renderer.run_frame(ctx, &t, &host);
+    try testing.expectEqual(@as(?TerminalTabs.Grid, null), host.tabs.active().?.grid);
+    try testing.expect(first_frame.refresh != null);
+
+    _ = try t.settle(ctx, &host);
+    const grid = host.tabs.active().?.grid orelse return error.TestUnexpectedResult;
+    try testing.expect(grid.columns > 2);
+    try testing.expect(grid.rows > 1);
+}

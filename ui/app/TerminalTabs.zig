@@ -335,10 +335,12 @@ pub fn draw(tabs: *TerminalTabs, ctx: *ymui.Context, gpa: Allocator, focused: bo
     const pitch = @max(1, cell.height);
     const advance = @max(1, ctx.text_advance(.mono, "M"));
     if (ctx.box_of(view)) |box| {
-        tab.grid = .{
-            .columns = grid_count(box.width - 2 * inset, advance, 2, COLUMNS_MAX),
-            .rows = grid_count(box.height - 2 * inset - pitch, pitch, 1, ROWS_MAX),
-        };
+        if (box.width > 0 and box.height > 0) {
+            tab.grid = .{
+                .columns = grid_count(box.width - 2 * inset, advance, 2, COLUMNS_MAX),
+                .rows = grid_count(box.height - 2 * inset - pitch, pitch, 1, ROWS_MAX),
+            };
+        } else ctx.refresh(@src());
     } else ctx.refresh(@src());
     if (focused and tab.state == .running) {
         if (tab.cursor) |cursor| ctx.set_caret(view, .{
