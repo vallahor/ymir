@@ -836,3 +836,69 @@ test "sandbox macos: hidden sibling beside own reveal stays denied while atomic 
         try testing.expect(fixture.exists("home/.claude.x/secret"));
     }
 }
+
+test "sandbox macos: hidden home keeps sibling folders denied while atomic rename works" {
+    var fixture: Fixture = undefined;
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
+    if (!try fixture.init()) return error.SkipZigTest;
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const io = testing.io;
+
+    const own_dir = try std.fs.path.join(arena, &.{ fixture.home, ".claude" });
+    const own_json = try std.fs.path.join(arena, &.{ fixture.home, ".claude.json" });
+    const sib_d = try std.fs.path.join(arena, &.{ fixture.home, ".claude.d" });
+    const sib_d_secret = try std.fs.path.join(arena, &.{ sib_d, "secret" });
+    const sib_bak = try std.fs.path.join(arena, &.{ fixture.home, ".claude.bak" });
+    const sib_bak_secret = try std.fs.path.join(arena, &.{ sib_bak, "secret" });
+    const sib_new = try std.fs.path.join(arena, &.{ fixture.home, ".claude.newdir" });
+    for ([_][]const u8{ own_dir, sib_d, sib_bak }) |dir| {
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+    }
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = own_json, .data = "{}" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = sib_d_secret, .data = "secret-d\n" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = sib_bak_secret, .data = "secret-bak\n" });
+
+    const script = try arena.print(
+        "status='ok'\n" ++
+            "ls '{s}' >/dev/null 2>&1 && status=\"$status,listed-d\"\n" ++
+            "cat '{s}' >/dev/null 2>&1 && status=\"$status,read-d\"\n" ++
+            "mv '{s}' '{s}/moved-d' 2>/dev/null && status=\"$status,moved-d\"\n" ++
+            "cat '{s}/moved-d/secret' >/dev/null 2>&1 && status=\"$status,read-moved-d\"\n" ++
+            "ls '{s}' >/dev/null 2>&1 && status=\"$status,listed-bak\"\n" ++
+            "mv '{s}' '{s}/moved-bak' 2>/dev/null && status=\"$status,moved-bak\"\n" ++
+            "cat '{s}/moved-bak/secret' >/dev/null 2>&1 && status=\"$status,read-moved-bak\"\n" ++
+            "mkdir '{s}' 2>/dev/null && status=\"$status,mkdir\"\n" ++
+            "(echo '{{\"ok\":true}}' > '{s}.tmp.$$' && mv '{s}.tmp.$$' '{s}') 2>/dev/null" ++
+            " || status=\"$status,no-atomic\"\n" ++
+            "printf '%s' \"$status\"\n",
+        .{
+            sib_d,    sib_d_secret, sib_d,   own_dir, own_dir,  sib_bak,
+            sib_bak,  own_dir,      own_dir, sib_new, own_json, own_json,
+            own_json,
+        },
+    );
+
+    const read_cases = [_]?[]const []const u8{ null, Profile.SYSTEM_READS };
+    for (read_cases) |read_roots| {
+        const p: Profile = .{
+            .write_roots = &.{fixture.root},
+            .own = &.{ own_dir, own_json },
+            .read_roots = read_roots,
+            .hide = &.{.{ .path = fixture.home, .tree = true }},
+            .reveal = &.{
+                .{ .path = own_dir, .write = true },
+                .{ .path = own_json, .write = true },
+            },
+            .net = .{ .mode = .off },
+        };
+        var out = try fixture.bash(&p, script);
+        defer out.deinit(testing.allocator);
+        try testing.expect(out.end.success());
+        try testing.expectEqualStrings("ok", out.stdout);
+        try testing.expect(fixture.exists("home/.claude.d/secret"));
+        try testing.expect(fixture.exists("home/.claude.bak/secret"));
+        try testing.expect(!fixture.exists("home/.claude/moved-d"));
+        try testing.expect(!fixture.exists("home/.claude/moved-bak"));
+    }
+}

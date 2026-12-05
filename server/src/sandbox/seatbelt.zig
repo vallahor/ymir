@@ -273,9 +273,9 @@ fn write_sibling_guards(w: *Writer, profile: *const Profile) Writer.Error!void {
     }
 }
 
-/// Reopens `name.*` atomic-write siblings for writable reveals of own trees whose parent folder
-/// is covered by a hide, deny or read-only rule, then re-denies any hidden or denied path that
-/// matches or sits under a sibling so a hide or deny always wins.
+/// Reopens `name.*` atomic-write regular-file siblings for writable reveals of own trees whose
+/// parent folder is covered by a hide, deny or read-only rule, then re-denies any hidden or
+/// denied path that matches or sits under a sibling so a hide or deny always wins.
 fn write_reveal_siblings(w: *Writer, profile: *const Profile) Writer.Error!void {
     var any = false;
     for (profile.reveal) |item| {
@@ -284,7 +284,7 @@ fn write_reveal_siblings(w: *Writer, profile: *const Profile) Writer.Error!void 
             try w.writeAll("(allow file-read* file-write*");
             any = true;
         }
-        try write_siblings(w, item.path);
+        try write_regular_siblings(w, item.path);
     }
     if (!any) return;
     try w.writeAll(")\n");
@@ -321,6 +321,15 @@ fn write_reveal_siblings(w: *Writer, profile: *const Profile) Writer.Error!void 
             },
         }
     }
+}
+
+/// The regex filter of a tree's `name.*` regular-file siblings: atomic temp writes beside an own
+/// file without reopening sibling folders inside a hidden parent.
+fn write_regular_siblings(w: *Writer, path: []const u8) Writer.Error!void {
+    if (std.mem.findAny(u8, path, "\"\n") != null) return;
+    try w.writeAll(" (require-all (vnode-type REGULAR-FILE)");
+    try write_siblings(w, path);
+    try w.writeByte(')');
 }
 
 /// The regex filter of a tree's `name.*` siblings (atomic writes beside an own file). A path
@@ -571,7 +580,8 @@ test "sandbox seatbelt: read roots, hidden sockets, socket prefixes and the own 
     try testing.expect(std.mem.find(
         u8,
         own_rev_text,
-        "(allow file-read* file-write* (regex #\"^/h/\\.claude\\.json\\.[^/]*$\"))\n" ++
+        "(allow file-read* file-write* (require-all (vnode-type REGULAR-FILE)" ++
+            " (regex #\"^/h/\\.claude\\.json\\.[^/]*$\")))\n" ++
             "(allow file-read* file-write* (subpath \"/h/.claude.json\"))\n",
     ) != null);
 
@@ -626,7 +636,7 @@ test "sandbox seatbelt: writable own reveal does not reopen a hidden sibling" {
     const regex_at = std.mem.findLast(
         u8,
         nested_text,
-        "(regex #\"^/h/\\.claude\\.[^/]*$\")",
+        "(require-all (vnode-type REGULAR-FILE) (regex #\"^/h/\\.claude\\.[^/]*$\"))",
     ) orelse return error.TestUnexpectedResult;
     const redeny_at = std.mem.findLast(
         u8,
@@ -648,10 +658,6 @@ test "sandbox seatbelt: writable own reveal does not reopen a hidden sibling" {
         u8,
         child_text,
         "(deny file-write-unlink (literal \"/h/.claude.x\"))\n",
-    ) != null or std.mem.find(
-        u8,
-        child_text,
-        "(deny file-write* (literal \"/h/.claude.x\"))\n",
     ) != null);
 }
 
