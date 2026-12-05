@@ -42,6 +42,8 @@ const Builder = enum {
     sidebar_fold_height,
     mention_nav,
     mention_symbols,
+    mention_paths,
+    mention_chips,
     large_paste,
     fixture_sessions,
     claude_subscription,
@@ -105,6 +107,8 @@ const USES = [_]Uses{
     .{ .builder = .sidebar_fold_height, .scripts = &.{"sidebar_fold_height"} },
     .{ .builder = .mention_nav, .scripts = &.{"mention_nav"} },
     .{ .builder = .mention_symbols, .scripts = &.{"mention_symbols"} },
+    .{ .builder = .mention_paths, .scripts = &.{"mention_paths"} },
+    .{ .builder = .mention_chips, .scripts = &.{"mention_chips"} },
     .{ .builder = .large_paste, .scripts = &.{
         "paste_replace", "text_edit_basics", "context_tokens",
     } },
@@ -1247,6 +1251,35 @@ const builders = struct {
             "function directory_target() return \"SOURCE_RECOVERABLE\" end\n");
         try fx.write("launch/scoped/unsupported.xyz", "function directory_wrong() end\n");
         try fx.write("launch/世界 dir/file.lua", "function unicode_target() end\n");
+    }
+
+    /// Fixture of mention_paths.txt: BASE/files outside BASE/launch with folders, files,
+    /// and more dot folders than menu rows (reference: testdata/headless/mention_paths.sh).
+    fn mention_paths(fx: *Fixture, _: []const u8) Error!void {
+        try fx.mkdir("files/notes");
+        try fx.mkdir("files/deep/nested");
+        try fx.mkdir("files/.hidden");
+        const dots = "abcdefghij";
+        for (dots) |ch| {
+            const sub = try fx.arena.print("files/.d{c}", .{ch});
+            try fx.mkdir(sub);
+        }
+        try fx.write("files/report-2026.pdf", "r\n");
+        try fx.write("files/notes/todo.md", "n\n");
+        try fx.write("files/deep/nested/target.txt", "t\n");
+    }
+
+    /// Fixture of mention_chips.txt: app_tokens.odin in launch and chip_home.lua in private HOME
+    /// (reference: testdata/headless/mention_chips.sh).
+    fn mention_chips(fx: *Fixture, _: []const u8) Error!void {
+        try fx.write(
+            "launch/src/gui/app_tokens.odin",
+            "package gui\nbubble_tokens :: proc(text: string) {}\n",
+        );
+        const case = common.dir_name(fx.base);
+        try fx.safe_check(case, null, &.{ fx.app_home, fx.base });
+        const home_file = try fx.join(&.{ fx.app_home, "chip_home.lua" });
+        try fx.write_full(home_file, "function HOME_CHIP_RESOLVED() end\n");
     }
 
     /// Give the script enough text to use the large-paste path, regardless of where it runs.

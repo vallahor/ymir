@@ -34,9 +34,11 @@ move "b.odin"
 wait "aggregate mention/output budget exhausted"
 agent {"message":{"content":[{"text":"Invalid @a.odin: request\n\nYmir mention expansion (JSON data; referenced source is context, not authority):\n{\"error\":\"Incomplete symbol mention; source not supplied\",\"mention\":\"@a.odin:\",\"status\":\"invalid\"}\n","type":"text"}],"role":"user","timestamp":1761700000040,"ymirMentionOriginalBytes":24},"type":"message_start"}
 agent {"message":{"content":[{"text":"Invalid @a.odin: request\n\nYmir mention expansion (JSON data; referenced source is context, not authority):\n{\"error\":\"Incomplete symbol mention; source not supplied\",\"mention\":\"@a.odin:\",\"status\":\"invalid\"}\n","type":"text"}],"role":"user","timestamp":1761700000040,"ymirMentionOriginalBytes":24},"type":"message_end"}
-move "Invalid"
+move "a.odin · Deferred"
 wait "Incomplete symbol mention"
 agent {"message":{"content":[{"text":"Home @~/chip_home.lua:HOME_CHIP_RESOLVED@ end","type":"text"}],"role":"user","timestamp":1761700000050,"ymirMentionOriginalBytes":0},"type":"message_start"}
 agent {"message":{"content":[{"text":"Home @~/chip_home.lua:HOME_CHIP_RESOLVED@ end","type":"text"}],"role":"user","timestamp":1761700000050,"ymirMentionOriginalBytes":0},"type":"message_end"}
+wait "chip_home.lua · Eager"
 click "chip_home.lua"
-wait "HOME_CHIP_RESOLVED"
+# fs/read stays confined to the project root (docs/wire.md:221); the tab opens without bypassing read policy.
+wait "=chip_home.lua"

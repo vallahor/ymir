@@ -20,6 +20,8 @@ io: std.Io,
 searcher: ?*Searcher,
 /// The project folder; owned.
 root: []const u8,
+/// User home folder for `@~/` queries; owned.
+home: []const u8,
 /// The outlines of the symbol finds; shared by their threads.
 trees: TreeFinder,
 /// Set at `destroy`: every running find ends at its next stop check.
@@ -75,15 +77,21 @@ pub fn create(
     searcher: ?*Searcher,
     store: ?*Store,
     root: []const u8,
+    home: []const u8,
 ) error{OutOfMemory}!*Finds {
     assert(root.len > 0);
     const finds = try gpa.create(Finds);
     errdefer gpa.destroy(finds);
+    const root_copy = try gpa.dupe(u8, root);
+    errdefer gpa.free(root_copy);
+    const home_copy = try gpa.dupe(u8, home);
+    errdefer gpa.free(home_copy);
     finds.* = .{
         .gpa = gpa,
         .io = io,
         .searcher = searcher,
-        .root = try gpa.dupe(u8, root),
+        .root = root_copy,
+        .home = home_copy,
         .trees = .{ .io = io, .store = store },
         .slots = undefined,
     };
@@ -99,6 +107,7 @@ pub fn destroy(finds: *Finds) void {
         slot.arena.deinit();
     }
     finds.trees.deinit();
+    finds.gpa.free(finds.home);
     finds.gpa.free(finds.root);
     finds.gpa.destroy(finds);
 }
@@ -173,6 +182,7 @@ fn run(finds: *Finds, index: u32) void {
             const search: harness_files.Search = .{
                 .searcher = finds.searcher,
                 .stop = slot.stop,
+                .home = finds.home,
             };
             break :files if (harness_files.ranked_files(
                 arena,

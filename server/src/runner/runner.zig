@@ -6033,6 +6033,19 @@ fn files_find(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
     const asked = params.limit orelse FIND_LIMIT_DEFAULT;
     if (asked < 1) return runner.reply_path(message.id, "limit", "limit: at least 1");
     const limit: u32 = @intCast(@min(asked, FIND_LIMIT_MAX));
+    if (try @import("../harness/files.zig").path_query_base(
+        arena,
+        runner.root,
+        runner.home,
+        query,
+    )) |base| {
+        if (!try runner.policy.allows_read(arena, base)) {
+            return runner.reply(
+                message.id,
+                protocol.XFilesFindResult{ .paths = &.{}, .backend = .builtin },
+            );
+        }
+    }
     const finds = try runner.finds_of();
     finds.start(
         .{ .id = message.id.json, .query = query, .limit = limit },
@@ -6054,6 +6067,7 @@ fn finds_of(runner: *Runner) error{OutOfMemory}!*Finds {
         runner.search,
         runner.grammar_store,
         runner.root,
+        runner.home,
     );
     runner.finds = made;
     return made;

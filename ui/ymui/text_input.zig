@@ -130,6 +130,9 @@ const Rows = struct {
     folded_after: bool = false,
     fold_index: u32 = 0,
     view: FoldView = .{},
+    chips: ?text_edit.Chips = null,
+    chip_hook: ?ChipHook = null,
+    caret: u32 = 0,
 
     fn init(text: []const u8) Rows {
         return .{ .hard_end = line_end(text, 0) };
@@ -137,6 +140,9 @@ const Rows = struct {
 
     fn projected(text: []const u8, options: InputOptions, caret: u32) Rows {
         var rows = Rows.init(text);
+        rows.chips = options.chips;
+        rows.chip_hook = options.chip_hook;
+        rows.caret = caret;
         if (options.code) |code| {
             rows.view = .{ .folds = code.folds, .match = code.match, .caret = caret };
         }
@@ -154,7 +160,17 @@ const Rows = struct {
         const start = rows.start;
         rows.folded_after = false;
         const end = if (width) |w|
-            soft_end(ctx, text, role, start, rows.hard_end, w)
+            soft_end(
+                ctx,
+                text,
+                role,
+                start,
+                rows.hard_end,
+                w,
+                rows.chips,
+                rows.chip_hook,
+                rows.caret,
+            )
         else
             rows.hard_end;
         if (end < rows.hard_end) {
@@ -219,12 +235,25 @@ fn soft_end(
     start: u32,
     end: u32,
     width: f32,
+    chips: ?text_edit.Chips,
+    hook: ?ChipHook,
+    caret: u32,
 ) u32 {
+    const custom_w = hook != null and hook.?.width != null;
     var at = start;
     var word = start;
     while (at < end) {
-        const next = grapheme_after(ctx, role, text, at, end);
-        if (ctx.text_size(role, text[start..next]).width > width) {
+        var next = grapheme_after(ctx, role, text, at, end);
+        if (custom_w) {
+            if (next_visual_chip(chips, hook, text, at, caret)) |chip| {
+                if (chip.start == at and chip.end <= end) next = chip.end;
+            }
+        }
+        const used = if (custom_w)
+            span_width(ctx, role, text, start, next, false, chips, hook, caret)
+        else
+            ctx.text_size(role, text[start..next]).width;
+        if (used > width) {
             if (at == start) return next;
             // The spaces after the last glyph that fits stay on its line; the next line
             // starts at the next word (reference: src/ui/widgets.odin:107-109, next_line).
@@ -450,9 +479,13 @@ pub const PasteHook = struct {
 };
 
 /// Draws a complete token in place of the default chip when it returns true.
+/// Optional `find` surfaces inline reference chips without altering the edit buffer; optional
+/// `width` reports a chip's drawn visual advance for caret, wrap and hit-test alignment.
 pub const ChipHook = struct {
     context: *anyopaque,
     draw: *const fn (*anyopaque, *Context, []const u8, Id, u32, metrics.LabelType) Error!bool,
+    find: ?*const fn (*anyopaque, []const u8, u32, u32) ?text_edit.Range = null,
+    width: ?*const fn (*anyopaque, *const Context, metrics.TextRole, []const u8) f32 = null,
 };
 
 /// During this call the owner formats a matched path for insertion at the current caret.
@@ -940,7 +973,17 @@ fn draw_input(
 
     if (hit.focused) {
         const start = if (visual) |v| v.piece.start else line_start(shown, edit.caret);
-        const prefix = display_width(ctx, options.role, shown[start..edit.caret], masked);
+        const prefix = span_width(
+            ctx,
+            options.role,
+            shown,
+            start,
+            edit.caret,
+            masked,
+            view.chips,
+            view.chip_hook,
+            edit.caret,
+        );
         // The pixel viewport already moves the row and its caret.
         const scroll_x = if (caret_owner != id and ctx.metrics.unit == .pixel) 0 else edit.scroll_x;
         ctx.set_caret(caret_owner, .{ .role = options.role, .box = .{
@@ -1016,9 +1059,66 @@ fn composition_fit(composition: []const u8, room: usize) []const u8 {
     return composition[0..len];
 }
 
-fn display_width(ctx: *Context, role: metrics.TextRole, bytes: []const u8, masked: bool) f32 {
+fn display_width(ctx: *const Context, role: metrics.TextRole, bytes: []const u8, masked: bool) f32 {
     if (!masked) return ctx.text_size(role, bytes).width;
     return ctx.text_advance(role, MASK_GLYPH) * @as(f32, @floatFromInt(codepoints(bytes)));
+}
+
+/// Earliest chip starting at or after `from` from atomic `chips` and visual `hook.find`.
+fn next_visual_chip(
+    chips: ?text_edit.Chips,
+    hook: ?ChipHook,
+    text: []const u8,
+    from: u32,
+    caret: u32,
+) ?text_edit.Range {
+    const atomic = if (chips) |c| c.next(text, from) else null;
+    const visual = if (hook) |h|
+        if (h.find) |find_fn| find_fn(h.context, text, from, caret) else null
+    else
+        null;
+    const a = atomic orelse return visual;
+    const b = visual orelse return a;
+    if (a.start != b.start) return if (a.start < b.start) a else b;
+    return if (a.end >= b.end) a else b;
+}
+
+/// Visual width of `text[start..end]`, substituting `hook.width` for complete rendered chips.
+fn span_width(
+    ctx: *const Context,
+    role: metrics.TextRole,
+    text: []const u8,
+    start: u32,
+    end: u32,
+    masked: bool,
+    chips: ?text_edit.Chips,
+    hook: ?ChipHook,
+    caret: u32,
+) f32 {
+    if (start >= end) return 0;
+    const h = hook orelse return display_width(ctx, role, text[start..end], masked);
+    const width_fn = h.width orelse return display_width(ctx, role, text[start..end], masked);
+    if (masked) return display_width(ctx, role, text[start..end], true);
+    var chip = next_visual_chip(chips, hook, text, start, caret) orelse
+        return ctx.text_size(role, text[start..end]).width;
+    if (chip.start >= end) return ctx.text_size(role, text[start..end]).width;
+    var total: f32 = 0;
+    var at = start;
+    for (0..(end - start) + 1) |_| {
+        if (chip.start >= end) break;
+        if (chip.start > at) total += ctx.text_size(role, text[at..chip.start]).width;
+        if (chip.end <= end) {
+            total += width_fn(h.context, ctx, role, text[chip.start..chip.end]);
+            at = chip.end;
+        } else {
+            total += ctx.text_size(role, text[chip.start..end]).width;
+            at = end;
+            break;
+        }
+        chip = next_visual_chip(chips, hook, text, chip.end, caret) orelse break;
+    }
+    if (at < end) total += ctx.text_size(role, text[at..end]).width;
+    return total;
 }
 
 const MaskRound = enum { up, nearest };
@@ -1195,6 +1295,7 @@ fn draw_lines(
                     try draw_code_part(ctx, part, starts[index], color, options);
                 } else {
                     const chips = if (index == 1 and caret_here) null else options.chips;
+                    const hook = if (index == 1 and caret_here) null else options.chip_hook;
                     try draw_part(
                         ctx,
                         src,
@@ -1210,7 +1311,8 @@ fn draw_lines(
                             .wrap = .none,
                         },
                         chips,
-                        options.chip_hook,
+                        hook,
+                        edit.caret,
                     );
                 }
                 if (chosen) element.box_end(ctx);
@@ -1331,10 +1433,14 @@ fn draw_part(
     label: element.LabelOptions,
     chips_or_null: ?text_edit.Chips,
     hook: ?ChipHook,
+    caret: u32,
 ) Error!void {
     const end: u32 = start + @as(u32, @intCast(part.len));
-    const chips = chips_or_null orelse return plain_part(ctx, src, part, index, label);
-    var chip = chips.next(text, start) orelse return plain_part(ctx, src, part, index, label);
+    if (chips_or_null == null and (hook == null or hook.?.find == null)) {
+        return plain_part(ctx, src, part, index, label);
+    }
+    var chip = next_visual_chip(chips_or_null, hook, text, start, caret) orelse
+        return plain_part(ctx, src, part, index, label);
     if (chip.start >= end) return plain_part(ctx, src, part, index, label);
     var at = start;
     // Each pass draws one chip or the rest: at most a chip per byte, and the rest.
@@ -1359,7 +1465,7 @@ fn draw_part(
             element.box_end(ctx);
         }
         at = chip_end;
-        chip = chips.next(text, chip.end) orelse break;
+        chip = next_visual_chip(chips_or_null, hook, text, chip.end, caret) orelse break;
         if (chip.start >= end) break;
     }
     if (at < end) try plain_part(ctx, src, text[at..end], at, label);
@@ -1393,7 +1499,14 @@ fn byte_at(
     const limit: f32 = @floatFromInt(text.len);
     const wanted = edit.top_line +| @as(u32, @intFromFloat(@min(rows, limit)));
     const piece = row_at(ctx, text, options, view_caret, wanted);
-    const at = nearest(ctx, text, options, piece, position.x - origin.x + edit.scroll_x);
+    const at = nearest(
+        ctx,
+        text,
+        options,
+        piece,
+        position.x - origin.x + edit.scroll_x,
+        view_caret,
+    );
     edit.move(at, extend);
     edit.trailing = options.wrap_width != null and at == piece.end;
 }
@@ -1404,6 +1517,7 @@ fn nearest(
     options: InputOptions,
     piece: text_wrap.Piece,
     x: f32,
+    caret: u32,
 ) u32 {
     const role = options.role;
     const start = piece.start;
@@ -1412,14 +1526,26 @@ fn nearest(
         const at, _ = mask_edge(ctx, role, text[start..end], x, .nearest);
         return start + at;
     }
+    const custom_w = options.chip_hook != null and options.chip_hook.?.width != null;
     var at = start;
     while (at < end) {
-        const next = if (options.wrap_width != null)
+        var next = if (options.wrap_width != null)
             grapheme_after(ctx, role, text, at, end)
         else
             next_boundary(text, at);
-        const left = ctx.text_size(role, text[start..at]).width;
-        const right = ctx.text_size(role, text[start..next]).width;
+        if (custom_w) {
+            if (next_visual_chip(options.chips, options.chip_hook, text, at, caret)) |chip| {
+                if (chip.start == at and chip.end <= end) next = chip.end;
+            }
+        }
+        const left = if (custom_w)
+            span_width(ctx, role, text, start, at, false, options.chips, options.chip_hook, caret)
+        else
+            ctx.text_size(role, text[start..at]).width;
+        const right = if (custom_w)
+            span_width(ctx, role, text, start, next, false, options.chips, options.chip_hook, caret)
+        else
+            ctx.text_size(role, text[start..next]).width;
         if (x < (left + right) / 2) break;
         at = next;
     }
@@ -1860,7 +1986,24 @@ fn key_edit(
                     const to = row_at(ctx, text, options, edit.caret, index);
                     const prefix = text[here.piece.start..edit.caret];
                     const at = if (options.wrap_width != null)
-                        nearest(ctx, text, options, to, ctx.text_size(options.role, prefix).width)
+                        nearest(
+                            ctx,
+                            text,
+                            options,
+                            to,
+                            span_width(
+                                ctx,
+                                options.role,
+                                text,
+                                here.piece.start,
+                                edit.caret,
+                                false,
+                                options.chips,
+                                options.chip_hook,
+                                edit.caret,
+                            ),
+                            edit.caret,
+                        )
                     else
                         at_column(text, to.start, codepoints(prefix));
                     edit.move(at, extend);

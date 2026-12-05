@@ -70,12 +70,14 @@ popup_shadow 268,342 584x48 z=10
 rectangle 268,342 584x48 z=10 color=raised radius=card tag=mention
 scissor_start 272,346 576x20 z=10
 rectangle 272,346 576x20 z=10 color=selection radius=none tag=mention_selected
-text 272,346 16x16 z=10 role=mono color=accent "sr" tag=palette_match
-text 288,346 80x16 z=10 role=mono color=strong "c/main.zig"
+text 272,348 16x16 z=10 role=ui color=faint_text "▯" icon=file
+text 292,346 16x16 z=10 role=mono color=accent "sr" tag=palette_match
+text 308,346 80x16 z=10 role=mono color=strong "c/main.zig"
 scissor_end 0,0 0x0
 scissor_start 272,366 576x20 z=10
-text 272,366 16x16 z=10 role=mono color=accent "sr" tag=palette_match
-text 288,366 72x16 z=10 role=mono color=text "c/app.zig"
+text 272,368 16x16 z=10 role=ui color=faint_text "▯" icon=file
+text 292,366 16x16 z=10 role=mono color=accent "sr" tag=palette_match
+text 308,366 72x16 z=10 role=mono color=text "c/app.zig"
 scissor_end 0,0 0x0
 border 268,342 584x48 color=border_focus kind=thin radius=card width=1,1,1,1 tag=mention
 caret 336,400 1x16 shape=bar

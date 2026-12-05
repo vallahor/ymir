@@ -95,6 +95,8 @@ pub const Search = struct {
     hint_from: ?Searcher.Backend = null,
     refs_scan: bool = false,
     script: bool = false,
+    /// User home folder for `@~/` path queries; empty disables `~` expansion.
+    home: []const u8 = "",
 };
 
 const PolicyGate = @import("../policy/gate.zig");
@@ -2257,6 +2259,147 @@ fn search_files_finder(
     return result;
 }
 
+const PATH_LS_MAX: u32 = 5000;
+
+const PathQuery = struct {
+    base: []const u8,
+    prefix: []const u8,
+    rest: []const u8,
+    wide: bool,
+};
+
+/// A path query (`@~/`, `@/`, `@../`, `@~`, `@..`): resolves its folder and splits the typed
+/// prefix from the remaining filter (reference: src/gui/app_mention.odin:389-410).
+pub fn path_query_base(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    home: []const u8,
+    query: []const u8,
+) error{OutOfMemory}!?[]const u8 {
+    const pq = (try path_query_of(arena, root, home, query)) orelse return null;
+    return pq.base;
+}
+
+fn path_query_of(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    home: []const u8,
+    query: []const u8,
+) error{OutOfMemory}!?PathQuery {
+    const is_path = std.mem.startsWith(u8, query, "~/") or
+        std.mem.startsWith(u8, query, "/") or
+        std.mem.startsWith(u8, query, "../") or
+        std.mem.eql(u8, query, "~") or
+        std.mem.eql(u8, query, "..");
+    if (!is_path) return null;
+    const prefix, const rest = if (std.mem.findScalarLast(u8, query, '/')) |cut|
+        .{ query[0 .. cut + 1], query[cut + 1 ..] }
+    else
+        .{ try std.fmt.allocPrint(arena, "{s}/", .{query}), "" };
+    const raw = if (std.mem.startsWith(u8, prefix, "~/")) blk: {
+        if (home.len == 0) return null;
+        break :blk try std.fmt.allocPrint(arena, "{s}{s}", .{ home, prefix[1..] });
+    } else if (std.mem.startsWith(u8, prefix, "/"))
+        prefix
+    else
+        try std.fmt.allocPrint(arena, "{s}/{s}", .{ root, prefix });
+    const base = try std.fs.path.resolve(arena, &.{raw});
+    const wide = rest.len == 0 or
+        (home.len > 0 and std.mem.eql(u8, base, home)) or
+        std.mem.eql(u8, base, "/");
+    return .{ .base = base, .prefix = prefix, .rest = rest, .wide = wide };
+}
+
+const LsEntry = struct {
+    name: []const u8,
+    dir: bool,
+};
+
+fn ls_entry_less(_: void, a: LsEntry, b: LsEntry) bool {
+    if (a.dir != b.dir) return a.dir;
+    return std.mem.order(u8, a.name, b.name) == .lt;
+}
+
+fn ranked_path_query(
+    arena: std.mem.Allocator,
+    io: Io,
+    search: Search,
+    q: PathQuery,
+    limit: u32,
+) Searcher.Error!Ranked {
+    if (q.wide) {
+        var dir = Io.Dir.cwd().openDir(io, q.base, .{ .iterate = true }) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return .{ .paths = &.{}, .backend = .builtin },
+        };
+        defer dir.close(io);
+        var entries: std.ArrayList(LsEntry) = .empty;
+        var it = dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            try search.stop.check();
+            if (entries.items.len >= PATH_LS_MAX) break;
+            try entries.append(arena, .{
+                .name = try arena.dupe(u8, entry.name),
+                .dir = entry.kind == .directory,
+            });
+        }
+        std.mem.sort(LsEntry, entries.items, {}, ls_entry_less);
+        const hidden = std.mem.startsWith(u8, q.rest, ".");
+        var names: std.ArrayList([]const u8) = .empty;
+        var map: std.ArrayList(usize) = .empty;
+        for (entries.items, 0..) |e, idx| {
+            if (!hidden and std.mem.startsWith(u8, e.name, ".")) continue;
+            try names.append(arena, e.name);
+            try map.append(arena, idx);
+        }
+        var out: std.ArrayList([]const u8) = .empty;
+        if (q.rest.len == 0) {
+            const count = @min(names.items.len, limit);
+            try out.ensureTotalCapacity(arena, count);
+            for (0..count) |i| {
+                const e = entries.items[map.items[i]];
+                const suffix: []const u8 = if (e.dir) "/" else "";
+                out.appendAssumeCapacity(
+                    try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ q.prefix, e.name, suffix }),
+                );
+            }
+            return .{ .paths = out.items, .backend = .builtin };
+        }
+        const best = try rank.best(arena, q.rest, names.items, limit);
+        try out.ensureTotalCapacity(arena, best.len);
+        for (best) |matched_name| {
+            var is_dir = false;
+            for (names.items, map.items) |n, idx| {
+                if (n.ptr == matched_name.ptr) {
+                    is_dir = entries.items[idx].dir;
+                    break;
+                }
+            }
+            const suffix: []const u8 = if (is_dir) "/" else "";
+            out.appendAssumeCapacity(
+                try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ q.prefix, matched_name, suffix }),
+            );
+        }
+        return .{ .paths = out.items, .backend = .builtin };
+    }
+    const walked = try walk_until_with(
+        arena,
+        io,
+        q.base,
+        q.base,
+        search.stop,
+        null,
+        null,
+        .visible,
+    );
+    const best = try rank.best(arena, q.rest, walked.files.items, limit);
+    var out = try arena.alloc([]const u8, best.len);
+    for (best, 0..) |rel, i| {
+        out[i] = try std.fmt.allocPrint(arena, "{s}{s}", .{ q.prefix, rel });
+    }
+    return .{ .paths = out, .backend = walked.backend };
+}
+
 pub fn ranked_files(
     arena: std.mem.Allocator,
     io: Io,
@@ -2267,6 +2410,9 @@ pub fn ranked_files(
 ) Searcher.Error!Ranked {
     assert(limit >= 1);
     assert(query.len <= rank.QUERY_BYTES_MAX);
+    if (try path_query_of(arena, root, search.home, query)) |pq| {
+        return ranked_path_query(arena, io, search, pq, limit);
+    }
     if (search.searcher) |searcher| {
         if (try searcher.ranked(arena, query, limit, search.stop)) |paths| covered: {
             if (!try fff_covers_finder(arena, io, searcher, root, search.stop)) break :covered;
@@ -9137,4 +9283,29 @@ test "harness reference: indexed search" {
     const find_args = Args.parse(arena, "{\"pattern\":\"*.odin\",\"limit\":1000}");
     const listing = try find(arena, &fixture.context, find_args, false, search);
     try testing.expect(std.mem.find(u8, listing.details_json, "\"search\":\"fff\"") == null);
+}
+
+test "harness files: ranked_files handles ../ path queries folders-first without hidden entries" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "launch");
+    try tmp.dir.createDirPath(io, "files/notes");
+    try tmp.dir.createDirPath(io, "files/deep/nested");
+    try tmp.dir.createDirPath(io, "files/.hidden");
+    try tmp.dir.writeFile(io, .{ .sub_path = "files/report-2026.pdf", .data = "r\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "files/deep/nested/target.txt", .data = "t\n" });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const launch = try tmp.dir.realPathFileAlloc(io, "launch", arena);
+    const search: Search = .{ .stop = .{ .io = io } };
+    const listed = try ranked_files(arena, io, search, launch, "../files/", 20);
+    try testing.expectEqual(@as(usize, 3), listed.paths.len);
+    try testing.expectEqualStrings("../files/deep/", listed.paths[0]);
+    try testing.expectEqualStrings("../files/notes/", listed.paths[1]);
+    try testing.expectEqualStrings("../files/report-2026.pdf", listed.paths[2]);
+    const deep = try ranked_files(arena, io, search, launch, "../files/tgt", 20);
+    try testing.expectEqual(@as(usize, 1), deep.paths.len);
+    try testing.expectEqualStrings("../files/deep/nested/target.txt", deep.paths[0]);
 }
