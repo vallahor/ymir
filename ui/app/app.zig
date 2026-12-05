@@ -4067,11 +4067,17 @@ pub const App = struct {
             &app.files,
             &app.terminals,
         );
-        try app.files.draw(ctx, width, .{
+        try app.files.draw(app.gpa, ctx, width, .{
             .font = app.code_font,
             .focused = app.focus == .diff_view,
             .composer = ctx.find_tag("prompt_card") orelse .none,
+            .diff = &app.diff,
+            .paths = &app.paths,
+            .session = app.current(),
+            .root = app.project_root(),
+            .wrap_lines = app.client_settings.wrap_lines,
         });
+        if (app.files.markdown.take_source()) |target| app.open_source(ctx, target);
         if (app.files.take_mention()) |path| try app.add_file_mention(ctx, path);
         if (app.diff.surface == .files or app.diff.file_shown) {
             if (app.files.wanted_path() != null) {
@@ -4269,11 +4275,17 @@ pub const App = struct {
         }
         switch (item) {
             .files, .file => {
-                try app.files.draw(ctx, rect.width, .{
+                try app.files.draw(app.gpa, ctx, rect.width, .{
                     .font = app.code_font,
                     .focused = app.focus == .diff_view,
                     .composer = ctx.find_tag("prompt_card") orelse .none,
+                    .diff = &app.diff,
+                    .paths = &app.paths,
+                    .session = app.current(),
+                    .root = app.project_root(),
+                    .wrap_lines = app.client_settings.wrap_lines,
                 });
+                if (app.files.markdown.take_source()) |target| app.open_source(ctx, target);
                 if (app.files.take_mention()) |path| try app.add_file_mention(ctx, path);
                 if (app.files.wanted_path() != null) {
                     app.ask(.read_path);

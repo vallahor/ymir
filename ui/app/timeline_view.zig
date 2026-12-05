@@ -57,6 +57,7 @@ const Selection = @import("timeline_selection.zig");
 const SelectionPosition = Selection.Position;
 pub const Find = find_file.Find;
 const markdown = @import("markdown.zig");
+const mermaid = @import("mermaid.zig");
 const PathCache = @import("PathCache.zig");
 const rich_block = @import("rich_block.zig");
 const rich_view = @import("rich_block_view.zig");
@@ -249,6 +250,17 @@ pub const LineKind = enum(u8) {
     turn_fold,
     /// Settled turn with only a blank assistant reply (`(empty response)`).
     empty_response,
+    /// A valid closed mermaid fence rendered as a diagram with a source toggle (document mode).
+    mermaid,
+};
+
+const MERMAID_BLOCKS_MAX: u16 = 64;
+const MERMAID_LINES_MAX: u32 = 128;
+const MERMAID_LABEL_BYTES_MAX: usize = 2048;
+
+const MermaidEntry = struct {
+    diagram_height: f32 = 0,
+    source_height: f32 = 0,
 };
 
 /// A line: its row, and its part of the row's body (of its extra for `failure`, of its block
@@ -290,6 +302,7 @@ pub const Line = struct {
         none,
         block: struct { info: rich_block.Info, index: u8 },
         failure: struct { info: rich_block.Info, reason: rich_block.Reason },
+        mermaid: u16,
     } = .none,
 };
 
@@ -668,6 +681,12 @@ pub const View = struct {
     /// Per-session last-seen row counts persisted across `reset()` so background updates show
     /// the "New since" divider upon returning to a session.
     session_seen: std.ArrayList(SessionSeen) = .empty,
+    /// Measured mermaid diagram blocks in document preview mode, indexed by `Line.rich.mermaid`.
+    mermaid_entries: [MERMAID_BLOCKS_MAX]MermaidEntry = undefined,
+    mermaid_count: u16 = 0,
+    mermaid_source: std.bit_set.Static(MERMAID_BLOCKS_MAX) = .empty,
+    /// True while drawing a standalone Markdown document preview (no chat chrome or bottom pin).
+    document: bool = false,
 
     pub const SessionSeen = struct {
         id: [96]u8 = undefined,
@@ -1139,6 +1158,8 @@ pub const View = struct {
         view.open_diff_turn = 0;
         view.link_epoch +%= 1;
         view.rich_reset = true;
+        view.mermaid_count = 0;
+        view.mermaid_source = .empty;
         view.web_len = 0;
         view.source_len = 0;
         view.shift = 0;
@@ -1509,6 +1530,7 @@ pub const View = struct {
             .table_body,
             .rich_block,
             .rich_failure,
+            .mermaid,
             => false,
         };
     }
@@ -1550,6 +1572,16 @@ pub const View = struct {
         gpa: Allocator,
         timeline: *const Timeline,
         layout: Layout,
+    ) Allocator.Error!void {
+        return view.build_with(gpa, timeline, layout, null);
+    }
+
+    fn build_with(
+        view: *View,
+        gpa: Allocator,
+        timeline: *const Timeline,
+        layout: Layout,
+        mermaid_ctx: ?*const Context,
     ) Allocator.Error!void {
         view.stats = .{};
         if (view.rich_reset) {
@@ -1609,17 +1641,19 @@ pub const View = struct {
         if (changes) |found| {
             var rows = found;
             while (rows.next()) |row| {
-                if (row < old_count) try view.lay_out(gpa, timeline, row, layout, running);
+                if (row < old_count) {
+                    try view.lay_out(gpa, timeline, row, layout, running, mermaid_ctx);
+                }
             }
         }
         // The rows new since the last build; then the rows to check. A row the check lays out
         // again can move `check_from` only past itself.
         for (old_count..count) |row| {
-            try view.lay_out(gpa, timeline, @intCast(row), layout, running);
+            try view.lay_out(gpa, timeline, @intCast(row), layout, running, mermaid_ctx);
         }
         if (view.check_from < old_count) {
             for (view.check_from..old_count) |row| {
-                try view.lay_out(gpa, timeline, @intCast(row), layout, running);
+                try view.lay_out(gpa, timeline, @intCast(row), layout, running, mermaid_ctx);
             }
         }
         view.check_from = CHECK_NONE;
@@ -1675,6 +1709,7 @@ pub const View = struct {
         index: u32,
         layout: Layout,
         running: []const u8,
+        mermaid_ctx: ?*const Context,
     ) Allocator.Error!void {
         view.stats.rows_checked += 1;
         const row = timeline.row(index);
@@ -1737,10 +1772,11 @@ pub const View = struct {
         view.row_start = start;
         const empty_message = row.kind == .agent_message and row.body.len == 0 and
             row.extra.len == 0 and !fresh_key.empty_response;
+        if (view.document) view.mermaid_count = 0;
         if (fresh_key.empty_response) {
             _ = try view.add(gpa, .{ .row = index, .kind = .empty_response, .first = true });
         } else if (!empty_message) {
-            try view.add_row(gpa, timeline, row, layout, fresh_key);
+            try view.add_row(gpa, timeline, row, layout, fresh_key, mermaid_ctx);
         }
         if (fresh_key.card) try view.add_card(gpa, timeline, index, layout.root);
         if (view.cached.items.len - start > LINES_MAX) {
@@ -1842,6 +1878,7 @@ pub const View = struct {
         row: RowView,
         layout: Layout,
         entry: RowLines,
+        mermaid_ctx: ?*const Context,
     ) Allocator.Error!void {
         switch (row.kind) {
             .user_message => {
@@ -1866,7 +1903,7 @@ pub const View = struct {
                 }
                 if (row.index > 0) _ = try view.add(gpa, .{ .row = row.index, .kind = .blank });
                 const user_start = view.cached.items.len;
-                try view.wrap_message(gpa, row, layout);
+                try view.wrap_message(gpa, row, layout, null);
                 var user_lines: u32 = 0;
                 for (view.cached.items[user_start..]) |l| {
                     if (l.kind == .user) user_lines += 1;
@@ -1904,7 +1941,7 @@ pub const View = struct {
             },
             .agent_message => {
                 if (row.index > 0) _ = try view.add(gpa, .{ .row = row.index, .kind = .blank });
-                try view.wrap_message(gpa, row, layout);
+                try view.wrap_message(gpa, row, layout, mermaid_ctx);
             },
             .tool_call, .command, .file_change => {
                 const script = script_of(timeline, row);
@@ -1966,7 +2003,7 @@ pub const View = struct {
                     measure_width(layout.measure, "  ");
                 thought_layout.width = @max(0, layout.width - indent_width);
                 const body_start = view.cached.items.len;
-                try view.wrap_message(gpa, row, thought_layout);
+                try view.wrap_message(gpa, row, thought_layout, null);
                 // The head line is the row's first line.
                 if (view.cached.items.len > body_start) view.cached.items[body_start].first = false;
             },
@@ -1987,7 +2024,7 @@ pub const View = struct {
                     .first = true,
                 });
                 if (entry.open and std.mem.trim(u8, row.body, " \t\r\n\x0b\x0c").len > 0) {
-                    try view.wrap_message(gpa, row, layout);
+                    try view.wrap_message(gpa, row, layout, null);
                 }
             },
         }
@@ -2525,6 +2562,7 @@ pub const View = struct {
         gpa: Allocator,
         row: RowView,
         layout: Layout,
+        mermaid_ctx: ?*const Context,
     ) Allocator.Error!void {
         const user = row.kind == .user_message;
         const kind: LineKind = if (user) .user else .text;
@@ -2561,6 +2599,31 @@ pub const View = struct {
                     const language = std.mem.trim(u8, part, " `\t");
                     block_start = line.start;
                     base.block_start = block_start;
+                    if (mermaid_ctx) |mctx| {
+                        if (std.ascii.eqlIgnoreCase(language, "mermaid") and
+                            view.mermaid_count < MERMAID_BLOCKS_MAX)
+                        {
+                            if (lines.closed_fence(MERMAID_LINES_MAX)) |fence| {
+                                const from = lines.position;
+                                const body = lines.text[from..fence.end];
+                                if (measure_mermaid_diagram(mctx, body)) |size| {
+                                    const idx = view.mermaid_count;
+                                    view.mermaid_entries[idx] = .{
+                                        .diagram_height = size.height,
+                                        .source_height = measure_mermaid_source(mctx, body),
+                                    };
+                                    view.mermaid_count += 1;
+                                    base.kind = .mermaid;
+                                    base.start = from;
+                                    base.len = fence.end - from;
+                                    base.rich = .{ .mermaid = idx };
+                                    try view.cached.append(gpa, base);
+                                    lines = fence.after;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     if (view.rich_enabled and block_index < rich_view.BLOCKS_PER_ROW_MAX) {
                         const word = std.mem.trim(u8, std.mem.trimStart(u8, part, " `"), " \t");
                         if (rich_block.info_of(word)) |info| {
@@ -3617,6 +3680,11 @@ pub const DrawOptions = struct {
     /// The session runs. A worker run read from its run folder has no runner, so its
     /// timeline names no running turn: its last turn runs while this is set.
     live: bool = false,
+    /// Render as a standalone Markdown file preview: full width, top-anchored scroll, mermaid
+    /// diagram support, no chat reply footer, minimap rail, or Cite pill.
+    document: bool = false,
+    /// Scroll state key in `document` mode (typically the open file path).
+    document_key: []const u8 = "",
 };
 
 /// What `user_images` needs of the draw options.
@@ -3837,6 +3905,15 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             b.body = s.action_line;
         },
         .rich_block => b.body = rich_height,
+        .mermaid => {
+            const idx = line.rich.mermaid;
+            const entry = view.mermaid_entries[idx];
+            const body_h = if (view.mermaid_source.isSet(idx))
+                entry.source_height
+            else
+                entry.diagram_height;
+            b.body = body_h + 40 * scale;
+        },
         .table_head, .table_body => {
             const lines: f32 = @floatFromInt(@max(line.table_lines, 1));
             b.body = lines * s.body_line + 2 * rich.TABLE_PAD_Y * scale;
@@ -3854,7 +3931,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
     }
     const message = switch (line.kind) {
         .text, .list, .rule, .heading, .code, .language, .quote, .table_head, .table_body => true,
-        .rich_block, .rich_failure, .failure => true,
+        .rich_block, .rich_failure, .failure, .mermaid => true,
         else => false,
     };
     if (message) {
@@ -3880,7 +3957,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
         // reference: src/gui/app_thinking.odin:51 (an open thought: 8 px after, no footer)
         if (last and view.rows.items[line.row].thought) {
             b.after += 8 * scale;
-        } else if (last and !line.input) {
+        } else if (last and !line.input and !view.document) {
             b.after += s.reply;
             b.action = s.action_line;
         }
@@ -3953,22 +4030,39 @@ fn empty_hint(ctx: *Context, open: bool, height: f32, text: ?[]const u8) Error!v
 
 pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Context, options: DrawOptions) Error!void {
     assert(options.lines > 0);
+    view.document = options.document;
+    if (options.document and !view.ctx_menu.open) try view.selection.input(
+        ctx,
+        view.selection_sources(timeline),
+        view.last_list,
+        &view.cursor,
+        &view.cursor_pointed,
+        !options.has_dialog,
+    );
     view.selection.begin(ctx);
     const cells = ctx.metrics.unit == .cell;
-    const inset = @min(options.width / 8, if (cells) @as(f32, 1) else ctx.metrics.line * 1.2);
+    const inset = if (options.document)
+        @as(f32, 0)
+    else
+        @min(options.width / 8, if (cells) @as(f32, 1) else ctx.metrics.line * 1.2);
     const column = options.column_width - 32.0;
-    const max_column: f32 = if (cells) std.math.inf(f32) else column * rich_scale(ctx);
+    const max_column: f32 = if (cells or options.document)
+        std.math.inf(f32)
+    else
+        column * rich_scale(ctx);
     const width = @min(@max(1, options.width - 2 * inset), max_column);
     const empty = timeline.row_count() == 0 and timeline.turn_status != .running;
-    const top = if (cells or empty) @as(f32, 0) else ctx.metrics.line * 0.8;
+    const top = if (cells or empty or options.document) @as(f32, 0) else ctx.metrics.line * 0.8;
     const outer_height = options.height orelse @as(f32, @floatFromInt(options.lines)) *
         ctx.metrics.line;
     const full_budget = options.lines - @as(u16, @intFromBool(top > 0 and options.lines > 1));
     var row_budget = full_budget;
     const outer = try ctx.make_id(@src(), .none);
-    const outer_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(outer)
-        .flex_col().w(.grow).items_center().h(.{ .fixed = outer_height })
-        .child(div().h(.{ .fixed = top })));
+    const outer_open = elements.open(ctx);
+    var outer_box = div().with_id(outer).flex_col().w(.grow).h(.{ .fixed = outer_height });
+    if (!options.document) outer_box = outer_box.items_center();
+    outer_box = outer_box.child(div().h(.{ .fixed = top }));
+    const outer_tree = try outer_open.begin_and_close(ctx, outer_box);
     defer outer_tree.end(ctx);
     if (view.find.shown) {
         try Find.bar(view, timeline, ctx);
@@ -4027,7 +4121,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         else
             width * (1 - BUBBLE_FRACTION) + bubble_padding(ctx),
     };
-    try view.build(gpa, timeline, layout);
+    try view.build_with(gpa, timeline, layout, if (options.document) ctx else null);
     if (view.prepended > 0) {
         // The rows put before the first row push the line at the top down by their lines:
         // the list offset moves by as many, so the same row stays at the top.
@@ -4059,10 +4153,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     } else view.working_since_ms = null;
     const count = message_count + @intFromBool(running);
     if (count == 0) {
-        const empty_tree = try elements.open(ctx).begin_and_close(ctx, div().tag("timeline")
+        const tag = if (options.document) "markdown_body" else "timeline";
+        const empty_tree = try elements.open(ctx).begin_and_close(ctx, div().tag(tag)
             .w(.grow).h(.{ .fixed = height }).flex_col());
         // A session whose rows draw no line (an open request: its card shows it) has started.
-        const hint = if (timeline.row_count() > 0) "" else options.empty;
+        const hint = if (options.document or timeline.row_count() > 0) "" else options.empty;
         try empty_hint(ctx, options.open, height, hint);
         empty_tree.end(ctx);
         return;
@@ -4082,7 +4177,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
     }
     if (!view.restore_top or rows_now != 0) view.rows_seen = rows_now;
-    if (view.follow_requested) view.away = false;
+    if (options.document) {
+        view.away = true;
+        view.follow_requested = false;
+    } else if (view.follow_requested) view.away = false;
     if (view.pulse) |p| {
         if (ctx.now_ms -| p.started_ms >= View.PULSE_MS) view.pulse = null;
     }
@@ -4191,12 +4289,13 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     var window = window: {
         defer rich_view.WheelRouter.unmask_inner(ctx, wheel_mask);
         break :window try ymui.scroll.scroll_list_begin(ctx, @src(), count, .{
-            .tag = "timeline",
+            .key = if (options.document) .{ .text = options.document_key } else .none,
+            .tag = if (options.document) "markdown_body" else "timeline",
             .rows = row_budget,
             .row_height = height / @as(f32, @floatFromInt(row_budget)),
             .width = .{ .fixed = width },
-            .force_reveal = view.follow_requested or force,
-            .reveal = reveal,
+            .force_reveal = if (options.document) false else (view.follow_requested or force),
+            .reveal = if (options.document) null else reveal,
             // reference: src/gui/app_layout.odin:932 (the scroll region is the whole pane)
             .wheel_area = outer,
             .nudge = edge_rows(ctx, view.selection.edge),
@@ -4303,7 +4402,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         const row = timeline.row(line.row);
         if (last_row != line.row) {
             view.stats.rows_drawn += 1;
-            if (!cells and row.kind == .agent_message and !entry.empty_message) {
+            if (!cells and !options.document and row.kind == .agent_message and
+                !entry.empty_message)
+            {
                 const group = try ctx.make_id(@src(), .{ .number = row.index });
                 reply = group;
                 reply_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(group)
@@ -4385,6 +4486,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             if (line.kind == .card_head or line.kind == .card_node) {
                 index = try draw_card(view, gpa, ctx, timeline, line.row, index, end, options.root);
                 break :body band(view, ctx, index);
+            }
+            if (line.kind == .mermaid) {
+                try draw_mermaid(view, ctx, row, line, index, width, b.body);
+                break :body b;
             }
             if (line.kind == .rich_block) {
                 const parsed = view.rich_result(gpa, row, line);
@@ -4611,7 +4716,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         ctx.wake_at(ctx.now_ms +| (1000 - elapsed % 1000), @src());
     }
     if (shifted_rows) |content| content.end(ctx);
-    if (window.end < count) {
+    if (!options.document and window.end < count) {
         if (try scroll_to_end(ctx, options.queued)) {
             view.cursor = null;
             view.follow_requested = true;
@@ -4625,7 +4730,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         ctx.refresh(@src());
     }
     ymui.scroll.scroll_list_end(ctx);
-    if (!cells) {
+    if (!cells and !options.document) {
         const area = if (ctx.target_of(outer)) |target| target.box else null;
         const list = if (ctx.target_of(window.id)) |target| target.box else null;
         if (area != null and list != null and message_count > 0) {
@@ -4654,7 +4759,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if (at_top and !view.at_top and timeline.history_cursor() != null) view.older_wanted = true;
     view.at_top = at_top;
     view.last_list = window.id;
-    if (!cells and !view.ctx_menu.open and view.selection.is_citable(sources)) {
+    if (!cells and !options.document and !view.ctx_menu.open and
+        view.selection.is_citable(sources))
+    {
         if (ctx.target_of(window.id)) |target| {
             try draw_cite_button(view, timeline, ctx, target.box);
         }
@@ -6903,7 +7010,7 @@ fn draw_line(
             }
         },
         .user => unreachable, // A bubble holds all its visible lines.
-        .rich_block, .rich_failure => unreachable, // The list draws these bands directly.
+        .rich_block, .rich_failure, .mermaid => unreachable, // Drawn directly by the list.
         .quote => {
             try tree.lower(ctx, elements.text("│ ").text_color(.faint).whitespace_nowrap());
             const from = line.piece_start;
@@ -8887,4 +8994,87 @@ fn state_color(state: timeline_file.State) ColorToken {
         .completed => .success,
         .failed => .danger,
     };
+}
+
+fn measure_mermaid_diagram(ctx: *const Context, text: []const u8) ?ymui.metrics.Size {
+    return mermaid.draw(ctx, text, .{}) catch return null;
+}
+
+fn measure_mermaid_source(ctx: *const Context, text: []const u8) f32 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var height: f32 = 0;
+    for (0..MERMAID_LINES_MAX) |_| {
+        _ = lines.next() orelse break;
+        height += ctx.metrics.line;
+    }
+    return height;
+}
+
+fn draw_mermaid(
+    view: *View,
+    ctx: *Context,
+    row: RowView,
+    line: Line,
+    index: u32,
+    width: f32,
+    height: f32,
+) Error!void {
+    const idx = line.rich.mermaid;
+    const source = view.mermaid_source.isSet(idx);
+    const scale = ctx.metrics.line / 20;
+    const body = row.body[line.start..][0..line.len];
+    var tree = elements.open(ctx);
+    defer tree.close();
+    const card_id = try ctx.make_id(@src(), .{ .number = index });
+    view.selection.add_skip(card_id);
+    var column = try tree.begin(ctx, div().with_id(card_id).flex_col().w(.{ .fixed = width })
+        .h(.{ .fixed = height }).bg(.code).rounded(.card).overflow_hidden());
+    defer column.end(ctx);
+    const header = div().at(@src()).w(.grow).h(.{ .fixed = 34 * scale }).px(.sm).items_center()
+        .child(elements.text("mermaid").text_role(.small).text_color(.muted))
+        .child(div().w(.grow).h(.grow));
+    const head_row = try column.begin(ctx, header);
+    const action = if (source) "Show diagram" else "Show diagram source";
+    if (try ymui.IconButton.button(ctx, @src(), .eye, .{
+        .tag = "diagram_mode",
+        .accessible_label = action,
+        .tooltip_text = action,
+        .on = !source,
+    })) {
+        view.mermaid_source.toggle(idx);
+        view.invalidate_offset(index);
+        ctx.refresh(@src());
+    }
+    head_row.end(ctx);
+    if (!source) {
+        const canvas = ymui.canvas_begin(ctx, @src(), .{
+            .tag = "markdown_diagram",
+            .label = "Mermaid diagram",
+            .height = .{ .fixed = @max(1, height - 40 * scale) },
+        }) catch |err| switch (err) {
+            error.CanvasFull, error.InvalidGeometry, error.OutOfMemory => return error.CommandsFull,
+            else => |rest| return rest,
+        };
+        defer ymui.canvas_end(ctx);
+        _ = mermaid.draw(ctx, body, .{ .canvas = canvas, .width = width }) catch |err|
+            switch (err) {
+                error.Unsupported, error.InvalidDiagram, error.DiagramTooLarge => unreachable,
+                error.CanvasFull, error.InvalidGeometry, error.OutOfMemory => {
+                    return error.CommandsFull;
+                },
+                else => |rest| return rest,
+            };
+    } else {
+        var lines = std.mem.splitScalar(u8, body, '\n');
+        for (0..MERMAID_LINES_MAX) |line_no| {
+            const raw = lines.next() orelse break;
+            const trimmed = std.mem.trimEnd(u8, raw, "\r");
+            const clean = markdown.clip_utf8(trimmed, MERMAID_LABEL_BYTES_MAX);
+            _ = try ymui.label(ctx, @src(), clean, .{
+                .key = .{ .number = line_no },
+                .role = .mono,
+                .wrap = .none,
+            });
+        }
+    }
 }

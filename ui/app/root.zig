@@ -133,4 +133,5 @@ test {
     _ = @import("ctx_held_continue_test.zig");
     _ = @import("session_lifecycle_test.zig");
     _ = @import("header_menu_test.zig");
+    _ = @import("markdown_preview_test.zig");
 }
