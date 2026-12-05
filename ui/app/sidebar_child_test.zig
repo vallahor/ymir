@@ -262,7 +262,7 @@ test "sidebar worker card: hover shows the card beside the row, line by line" {
         "Worker",
         "Unnamed worker",
         "Failed",
-        "Why it failed: No current activity.",
+        "Why it failed: No error details recorded.",
         "Click to open its transcript",
     };
     try T.expectError(
