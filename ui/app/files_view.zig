@@ -58,6 +58,7 @@ find: DiffFind = .{},
 scroll_x: f32 = 0,
 widest: u32 = 0,
 bar_grab: f32 = 0,
+vbar_grab: f32 = 0,
 preview: Preview = .loading,
 markdown: MarkdownPreview = .{},
 source: std.ArrayList(u8) = .empty,
@@ -835,6 +836,7 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
     const digits: u8 = if (count > 0) @intCast(std.math.log10_int(count) + 1) else 1;
     const code_x = g.gutter(digits) + g.separator + g.text_pad;
     const bar_id = try ctx.make_id(@src(), .none);
+    const vbar_id = try ctx.make_id(@src(), .none);
     const list_target = ctx.target_of(list);
     const visible: ymui.metrics.Rect = if (list_target) |target|
         target.clip orelse target.box
@@ -899,6 +901,16 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
         } else ctx.refresh(@src());
     }
     files.body.first = @min(files.body.first, count -| visible_rows);
+    if (count > visible_rows) {
+        var vbar: ymui.scroll.VerticalBar = .{
+            .offset = @floatFromInt(files.body.first),
+            .view_height = @floatFromInt(visible_rows),
+            .content_height = @floatFromInt(count),
+        };
+        if (ymui.scroll.VerticalBar.drag(&files.vbar_grab, ctx, vbar_id, visible, &vbar)) {
+            files.body.first = @intFromFloat(@round(vbar.offset));
+        }
+    }
     var y: f32 = 0;
     var drawn: u32 = 0;
     for (files.body.first..count) |line| {
@@ -932,6 +944,13 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
     try files.body.draw_hover_plus(ctx, list, g);
     if (list_target) |target| {
         try kit.OverlayBar.draw(ctx, bar_id, "file_hbar", visible, ctx.hovered(target), bar);
+        if (count > visible_rows) {
+            try ymui.scroll.VerticalBar.draw(ctx, vbar_id, "file_vbar", visible, .{
+                .offset = @floatFromInt(files.body.first),
+                .view_height = @floatFromInt(visible_rows),
+                .content_height = @floatFromInt(count),
+            });
+        }
     }
     column.end(ctx);
     if (ctx.box_of(list)) |area| {

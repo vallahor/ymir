@@ -479,6 +479,7 @@ pub const DiffView = struct {
     /// The file of the sideways bar: the last one hovered or scrolled.
     bar_file: ?u32 = null,
     bar_grab: f32 = 0,
+    vbar_grab: f32 = 0,
     find: DiffFind = .{},
     request: ?@import("DiffPending.zig") = null,
     /// A diff load waits: Refresh spins (src/gui/app_panel.odin:387).
@@ -635,6 +636,7 @@ pub const DiffView = struct {
         view.copied = null;
         view.reveal = null;
         view.picked_file = null;
+        view.bar_file = null;
     }
 
     /// A timeline path chip opens its matching section even if it was already visible.
@@ -1850,6 +1852,7 @@ fn toggle_all(pass: *ToolbarPass, _: *ToolbarCx) void {
         if (file.omitted or (view.hide_tests and file.is_test)) continue;
         file.open = !open;
     }
+    if (open) view.bar_file = null;
     view.body.clear_selection();
 }
 
@@ -2468,10 +2471,11 @@ fn draw_files(
     }
     const list_target = ctx.target_of(list);
     const bar_id = try ctx.make_id(@src(), .none);
+    const vbar_id = try ctx.make_id(@src(), .none);
     if (view.wrap) {
         view.bar_file = null;
     } else if (view.bar_file) |file| {
-        if (file >= view.count) {
+        if (!file_bar_eligible(view, file)) {
             view.bar_file = null;
         } else if (list_target) |target| {
             var bar = file_bar(view, file, g, left_w);
@@ -2569,6 +2573,16 @@ fn draw_files(
     }
     const max_first = total -| @max(1, tail);
     body.first = @min(body.first, max_first);
+    if (pixel and max_first > 0) if (list_target) |target| {
+        var vbar: ymui.scroll.VerticalBar = .{
+            .offset = @floatFromInt(body.first),
+            .view_height = @floatFromInt(total - max_first),
+            .content_height = @floatFromInt(total),
+        };
+        if (ymui.scroll.VerticalBar.drag(&view.vbar_grab, ctx, vbar_id, target.box, &vbar)) {
+            body.first = @intFromFloat(@round(vbar.offset));
+        }
+    };
     const at_end = max_first > 0 and body.first >= max_first;
     var skip = body.first;
     var y: f32 = 0;
@@ -2689,6 +2703,13 @@ fn draw_files(
     if (!view.wrap) {
         if (list_target) |target| try draw_bar(view, ctx, target, bar_id, g, left_w);
     }
+    if (pixel and max_first > 0) if (list_target) |target| {
+        try ymui.scroll.VerticalBar.draw(ctx, vbar_id, "diff_vbar", target.box, .{
+            .offset = @floatFromInt(body.first),
+            .view_height = @floatFromInt(total - max_first),
+            .content_height = @floatFromInt(total),
+        });
+    };
     column.end(ctx);
     if (ctx.box_of(list)) |area| {
         try view.find.bar(ctx, &view.rows, area);
@@ -2722,12 +2743,24 @@ fn draw_bar(
         }
     }
     if (ctx.capture != bar_id) {
-        if (hovered) |file| view.bar_file = file;
+        if (hovered) |file| {
+            if (file_bar_eligible(view, file)) view.bar_file = file;
+        }
     }
     const file = view.bar_file orelse return;
+    if (!file_bar_eligible(view, file)) {
+        view.bar_file = null;
+        return;
+    }
     const bar = file_bar(view, file, g, side_width);
     const shown = ctx.hovered(target);
     try ymui.components.OverlayBar.draw(ctx, bar_id, "diff_hbar", target.box, shown, bar);
+}
+
+fn file_bar_eligible(view: *const DiffView, index: u32) bool {
+    if (index >= view.count) return false;
+    const file = view.files[index];
+    return file.open and !(view.hide_tests and file.is_test);
 }
 
 /// The sideways scroll of file `index`: its widest line against the code column of a list
@@ -2777,7 +2810,10 @@ fn file_row(view: *DiffView, ctx: *Context, index: u32, percent: u8) Error!enum 
         .toggle => {
             if (file.omitted) return .none;
             file.open = !file.open;
-            if (!file.open) view.body.clear_selection();
+            if (!file.open) {
+                view.body.clear_selection();
+                if (view.bar_file == index) view.bar_file = null;
+            }
         },
         .copy => {
             try ctx.copy(view.path(index));

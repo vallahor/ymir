@@ -1767,6 +1767,7 @@ const POSITION_SRC = position_src();
 const NAME_SRC = name_src();
 const MARGIN_SRC = margin_src();
 const SCROLL_SRC = scroll_src();
+const SCROLL_VBAR_SRC = scroll_vbar_src();
 
 fn position_at(position: u32) SourceLocation {
     var src = POSITION_SRC;
@@ -1785,8 +1786,10 @@ fn margin_src() SourceLocation {
 fn scroll_src() SourceLocation {
     return @src();
 }
-
-const ScrollState = struct { offset: f32 = 0, remainder: f32 = 0 };
+fn scroll_vbar_src() SourceLocation {
+    return @src();
+}
+const ScrollState = struct { offset: f32 = 0, remainder: f32 = 0, grab: f32 = 0 };
 const STATE_HOVER: u32 = 0x454c_0001;
 const STATE_SCROLL: u32 = 0x454c_0002;
 
@@ -2518,10 +2521,24 @@ fn queue_events(
 fn open_scroll(ctx: *Context, node: *const Node, id: Id, options: element.BoxOptions) Error!void {
     const state = try ctx.state(ScrollState, id, STATE_SCROLL, .{});
     const content_id = id_file.make(id, SCROLL_SRC, .none);
+    const outer_box = ctx.box_of(id);
+    const inner_box = ctx.box_of(content_id);
+    if (outer_box == null or inner_box == null) ctx.refresh(@src());
     // The limit comes from the last layout: the content box against the visible box.
-    var limit: f32 = 0;
-    if (ctx.box_of(id)) |outer| {
-        if (ctx.box_of(content_id)) |inner| limit = @max(0, inner.height - outer.height);
+    const view_height = if (outer_box) |box| box.height else 0;
+    const content_height = if (inner_box) |box| box.height else 0;
+    const limit: f32 = @max(0, content_height - view_height);
+    const bar_id = id_file.make(id, SCROLL_VBAR_SRC, .none);
+    if (outer_box) |box| {
+        var vbar: scroll.VerticalBar = .{
+            .offset = state.offset,
+            .view_height = view_height,
+            .content_height = content_height,
+        };
+        if (scroll.VerticalBar.drag(&state.grab, ctx, bar_id, box, &vbar)) {
+            state.offset = vbar.offset;
+            state.remainder = 0;
+        }
     }
     if (ctx.target_of(id)) |target| {
         for (ctx.frame_events()) |*event| {
@@ -2555,6 +2572,13 @@ fn open_scroll(ctx: *Context, node: *const Node, id: Id, options: element.BoxOpt
         .radius = outer.radius,
         .tag = try ctx.add_tag(id, options.tag),
     });
+    if (outer_box) |box| {
+        try scroll.VerticalBar.draw(ctx, try ctx.make_id(SCROLL_VBAR_SRC, .none), "", box, .{
+            .offset = state.offset,
+            .view_height = view_height,
+            .content_height = content_height,
+        });
+    }
     var inner = options;
     inner.tag = "";
     inner.semantic = .none;

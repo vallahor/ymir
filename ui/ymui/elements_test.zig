@@ -1541,3 +1541,37 @@ test "elements: nested dismiss_outside closes only the inner popup on Escape" {
     _ = try t.settle(ctx, root);
     try expect(!view.outer_open);
 }
+
+const ScrollThumbView = struct {
+    rows: u32 = 12,
+    const Cx = elements.Cx(ScrollThumbView);
+
+    pub fn render(view: *ScrollThumbView, _: *elements.Window, _: *Cx) Element {
+        var box = div().tag("scroll_box").flex_col().w(.{ .fixed = 200 }).h(.{ .fixed = 80 })
+            .overflow_y_scroll();
+        for (0..view.rows) |_| {
+            box = box.child(div().w(.grow).h(.{ .fixed = 20 }).child(text("row")));
+        }
+        return div().size_full().child(box);
+    }
+};
+
+test "elements: overflow_y_scroll draws a vertical thumb when content overflows" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 240, .height = 120 }, 1));
+    defer t.deinit();
+    var view: ScrollThumbView = .{ .rows = 12 };
+    const root: elements.Root(ScrollThumbView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    try expect(std.mem.find(u8, t.recorded(), " tag=vbar_thumb\n") != null);
+    const area = ctx.box_of(ctx.find_tag("scroll_box").?).?;
+    const thumb_box = ctx.box_of(ctx.find_tag("vbar_thumb").?).?;
+    try expect(thumb_box.x >= area.x and thumb_box.x + thumb_box.width <= area.x + area.width);
+    try expect(thumb_box.height > 0 and thumb_box.height < area.height);
+    // When content fits in the viewport, no vertical thumb is drawn.
+    view.rows = 2;
+    _ = try t.settle(ctx, root);
+    _ = try t.settle(ctx, root);
+    try expect(std.mem.find(u8, t.recorded(), " tag=vbar_thumb\n") == null);
+}

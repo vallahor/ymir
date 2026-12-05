@@ -36,6 +36,7 @@ const Options = struct {
 const Scroll = struct {
     offset: f32 = 0,
     remainder: f32 = 0,
+    grab: f32 = 0,
 };
 
 pub fn new() PageColumn {
@@ -93,6 +94,10 @@ fn content_src() Source {
     return @src();
 }
 
+fn bar_src() Source {
+    return @src();
+}
+
 /// Opens the viewport and the content column; returns the viewport's id. Close with `end`.
 pub fn begin(column: PageColumn, ctx: *Context, src: Source) Error!Id {
     const options = column.options;
@@ -100,6 +105,24 @@ pub fn begin(column: PageColumn, ctx: *Context, src: Source) Error!Id {
     const viewport = try ctx.make_id(src, options.key);
     const state = try ctx.state(Scroll, viewport, 0, .{});
     if (!options.scrolls) state.offset = 0;
+    const content = id_file.make(viewport, content_src(), .none);
+    const bar_id = id_file.make(viewport, bar_src(), .none);
+    const view = ctx.box_of(viewport);
+    const content_box = ctx.box_of(content);
+    if (options.scrolls and (view == null or content_box == null)) ctx.refresh(src);
+    const view_height = if (view) |box| box.height else m.size.height;
+    const content_height = if (content_box) |box| box.height else 0;
+    if (options.scrolls) if (view) |box| {
+        var vbar: scroll.VerticalBar = .{
+            .offset = state.offset,
+            .view_height = view_height,
+            .content_height = content_height,
+        };
+        if (scroll.VerticalBar.drag(&state.grab, ctx, bar_id, box, &vbar)) {
+            state.offset = vbar.offset;
+            state.remainder = 0;
+        }
+    };
     if (options.scrolls) if (ctx.target_of(viewport)) |target| for (ctx.frame_events()) |*event| {
         const wheel = switch (event.data) {
             .wheel => |wheel| wheel,
@@ -113,18 +136,14 @@ pub fn begin(column: PageColumn, ctx: *Context, src: Source) Error!Id {
         const lines = if (m.unit == .pixel) 1 else WHEEL_LINES;
         state.offset += @as(f32, @floatFromInt(rows)) * lines * m.line;
     };
-    const content = id_file.make(viewport, content_src(), .none);
-    const view = ctx.box_of(viewport);
-    const view_height = if (view) |box| box.height else m.size.height;
     if (options.reveal) |row_id| {
-        if (ctx.box_of(row_id)) |row| if (ctx.box_of(content)) |page| {
+        if (ctx.box_of(row_id)) |row| if (content_box) |page| {
             const top = row.y - page.y;
             if (top < state.offset) state.offset = top;
             if (top + row.height > state.offset + view_height)
                 state.offset = top + row.height - view_height;
         };
     }
-    const content_height = if (ctx.box_of(content)) |box| box.height else 0;
     const margin = m.px_u16(24, 1);
     state.offset = std.math.clamp(state.offset, 0, @max(0, content_height - view_height));
     try element.box_open_exact(ctx, viewport, .{
@@ -137,6 +156,13 @@ pub fn begin(column: PageColumn, ctx: *Context, src: Source) Error!Id {
         .clip_y = options.scrolls,
     }, .{ .left = margin, .right = margin, .offset_y = -state.offset });
     errdefer ctx.close();
+    if (options.scrolls) if (view) |box| {
+        try scroll.VerticalBar.draw(ctx, try ctx.make_id(bar_src(), .none), "page_vbar", box, .{
+            .offset = state.offset,
+            .view_height = view_height,
+            .content_height = content_height,
+        });
+    };
     // Clay sizes the column in this frame: a width from the last layout would lag a resize.
     const made = try ctx.make_id(content_src(), .none);
     assert(made == content);
