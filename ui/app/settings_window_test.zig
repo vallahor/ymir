@@ -2018,6 +2018,29 @@ test "settings keyboard: key text off macOS" {
     try testing.expectEqualStrings("plain", keyboard.key_text_other(&buffer, "plain"));
 }
 
+test "settings nav: caret stays in search and disappears on every page button" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1400 }, 1);
+    try s.settle();
+    try s.click("settings_search_input");
+    const field = try s.rect("settings_search_input");
+    const caret = (s.ctx.extras.caret orelse return error.MissingSearchCaret).box;
+    try testing.expect(caret.x >= field.x and caret.y >= field.y);
+    try testing.expect(caret.x + caret.width <= field.x + field.width);
+    try testing.expect(caret.y + caret.height <= field.y + field.height);
+
+    try s.nav("about");
+    try testing.expectEqual(null, s.app.settings_window.schema_page);
+    try testing.expectEqual(null, s.ctx.extras.caret);
+    for (std.enums.values(@import("settings_index.zig").Page)) |page| {
+        try s.nav(@tagName(page));
+        try testing.expectEqual(page, s.app.settings_window.schema_page);
+        try testing.expectEqual(null, s.ctx.extras.caret);
+    }
+}
+
 // reference: src/gui/app_sidebar_detail.odin:85-86 (THEME.add is the add ink, THEME.del the
 // remove ink): the role dots take the ink tokens, not the diff fills.
 test "settings workers: reviewer and planner dots use ink tokens, not diff fills" {
