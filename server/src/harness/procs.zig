@@ -652,6 +652,51 @@ const Output = struct {
         }
     }
 
+    /// Moves accumulated stderr bytes into `output` when a running split command becomes a
+    /// merged background job: updates `total`, `newlines`, `tail`, and the spill file, then
+    /// releases `err`.
+    fn merge_err(output: *Output, err: *Output, procs: *Procs) void {
+        defer {
+            err.drop_spill(procs.io);
+            err.deinit(procs.gpa, procs.io);
+            err.* = .{};
+        }
+        if (err.total == 0) return;
+        if (output.total > 0 and output.tail.items.len > 0 and
+            output.tail.items[output.tail.items.len - 1] != '\n')
+        {
+            output.append(procs, "\n");
+        }
+        if (!err.has_spill()) {
+            if (err.total != err.head.items.len) output.spill_incomplete = true;
+            output.append(procs, err.head.items);
+            return;
+        }
+        err.finish(procs);
+        if (err.spill_incomplete) output.spill_incomplete = true;
+        const file = Io.Dir.cwd().openFile(procs.io, err.spill_path.items, .{}) catch |open_err| {
+            std.log.debug("procs: stderr merge: {t}", .{open_err});
+            output.spill_incomplete = true;
+            return;
+        };
+        defer file.close(procs.io);
+        var buffer: [READ_CHUNK]u8 = undefined;
+        var offset: u64 = 0;
+        while (offset < err.spill_written) {
+            const n = file.readPositionalAll(procs.io, &buffer, offset) catch |read_err| {
+                std.log.debug("procs: stderr merge: {t}", .{read_err});
+                output.spill_incomplete = true;
+                return;
+            };
+            if (n == 0) {
+                output.spill_incomplete = true;
+                break;
+            }
+            output.append(procs, buffer[0..n]);
+            offset += n;
+        }
+    }
+
     fn notice_bytes(output: *const Output) []const u8 {
         if (output.total == output.head.items.len) return output.head.items;
         return output.tail.items[output.tail.items.len -| TAIL_MAX..];
@@ -1767,7 +1812,12 @@ pub fn owns_process(procs: *Procs, process_identity: proc_stacks.Identity) bool 
     defer procs.mutex.unlock(procs.io);
     const group = process_identity.group;
     for (&procs.slots) |*slot| {
-        if (slot.job and slot.pid.load(.acquire) == group) return true;
+        if (!slot.job) continue;
+        if (slot.pid.load(.acquire) == group or
+            (slot.pooled and slot.pool_job > 1 and slot.pool_job == group))
+        {
+            return true;
+        }
     }
     const session = process_identity.session;
     for (&procs.groups) |*entry| {
@@ -1878,6 +1928,42 @@ pub fn retire(procs: *Procs, id: SlotId) void {
         @memcpy(record.spill_buffer[0..path.len], path);
         record.spill_len = @intCast(path.len);
     }
+}
+
+pub const PromoteResult = union(enum) {
+    promoted: u32,
+    already_ended,
+    too_many_jobs,
+};
+
+/// Turns a running foreground command into a background job of this session without
+/// stopping it. Counts against `JOBS_MAX`. Returns `.already_ended` if the command
+/// finished before the lock was taken.
+pub fn promote_to_job(procs: *Procs, id: SlotId) PromoteResult {
+    const slot = &procs.slots[@backingInt(id)];
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    if (slot.phase == .ended or slot.done.isSet()) return .already_ended;
+    assert(!slot.job);
+    var jobs: u32 = 0;
+    for (procs.slots) |other| {
+        if (other.job and other.phase != .free) jobs += 1;
+    }
+    if (jobs >= JOBS_MAX) return .too_many_jobs;
+    procs.job_counter += 1;
+    slot.job_number = procs.job_counter;
+    slot.job = true;
+    slot.add_stderr = false;
+    slot.keep_group = false;
+    slot.direct = false;
+    if (slot.job_sent.load(.acquire)) {
+        if (!slot.output.has_spill() and slot.output.spill_path.items.len == 0) {
+            slot.output.open_spill(procs);
+        }
+        slot.output.merge_err(&slot.err_output, procs);
+        slot.streams = .merged;
+    }
+    return .{ .promoted = slot.job_number };
 }
 
 pub fn job_number(procs: *Procs, id: SlotId) u32 {
@@ -2633,6 +2719,7 @@ fn send_command(procs: *Procs, index: usize) void {
             procs.start_shell(index);
         }
     }
+    procs.mutex.lockUncancelable(procs.io);
     slot.output.direct = slot.direct;
     slot.err_output.direct = slot.direct;
     slot.output.spill_name = slot.spill_name;
@@ -2646,11 +2733,12 @@ fn send_command(procs: *Procs, index: usize) void {
     // A job's whole output goes to a file from its start: its status read names that file.
     // This thread reads the output only after this call, so the file gets every byte.
     if (slot.job and slot.failed == null) {
-        procs.mutex.lockUncancelable(procs.io);
-        if (!slot.output.has_spill()) slot.output.open_spill(procs);
-        procs.mutex.unlock(procs.io);
+        if (!slot.output.has_spill() and slot.output.spill_path.items.len == 0)
+            slot.output.open_spill(procs);
+        slot.streams = .merged;
     }
-    if (slot.job) slot.job_sent.store(true, .release);
+    slot.job_sent.store(true, .release);
+    procs.mutex.unlock(procs.io);
     if (slot.timeout_ns > 0 and slot.child_live and slot.child.end == null) {
         slot.timer = timer_or_null(
             procs.loop.timer_after(slot.timeout_ns, token(index, PART_TIMER)),

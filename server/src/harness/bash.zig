@@ -27,8 +27,8 @@ const Args = files.Args;
 
 pub const TIMEOUT_S_DEFAULT: u32 = bash_facts.TIMEOUT_S_DEFAULT;
 pub const TIMEOUT_S_MAX: u32 = 3600;
-/// The longest wait on a job in one call: a longer wait is several calls.
-pub const WAIT_S_MAX: u32 = 120;
+/// The longest wait on a job in one call: stays under the 5-minute prompt cache lifetime.
+pub const WAIT_S_MAX: u32 = 270;
 comptime {
     // A command's own time limit ends it before a wait with no limit gives up.
     assert(@as(u64, TIMEOUT_S_MAX) * std.time.ns_per_s < Procs.WAIT_NS_MAX);
@@ -509,16 +509,18 @@ const Limit = struct {
     /// No timeout was given: the default applies.
     default: bool = false,
 
-    fn of(args: Args, command: []const u8) Limit {
+    fn of(args: Args, command: []const u8, allow_sleep_bump: bool) Limit {
         // A limit that is not a number above 0 is no limit given: the default applies.
         const given = args.number("timeout") orelse 0;
         var limit: Limit = .{ .seconds = given, .default = !(given > 0) };
         if (limit.default) limit.seconds = TIMEOUT_S_DEFAULT;
         // `sleep 150; echo x` with no timeout: the wait it asks for and room for the rest.
-        const sleeps = bash_facts.plain_sleeps(command);
-        if (limit.default and sleeps >= limit.seconds) limit = .{
-            .seconds = sleeps + bash_facts.SLEEP_ROOM_S,
-        };
+        if (allow_sleep_bump) {
+            const sleeps = bash_facts.plain_sleeps(command);
+            if (limit.default and sleeps >= limit.seconds) limit = .{
+                .seconds = sleeps + bash_facts.SLEEP_ROOM_S,
+            };
+        }
         limit.seconds = @min(limit.seconds, @as(f64, TIMEOUT_S_MAX));
         return limit;
     }
@@ -1140,7 +1142,7 @@ pub fn run(
             call_id,
             command,
             unavailable,
-            .of(args, command),
+            .of(args, command, true),
             want,
             "",
             presentation,
@@ -1171,8 +1173,10 @@ pub fn run(
     const command = args.string("command") orelse "";
     if (std.mem.trim(u8, command, " \t\r\n\x0b\x0c").len == 0)
         return files.fail(arena, "command is empty", .{});
-    const limit: Limit = .of(args, command);
     const background = args.boolean("background");
+    const shell_result = reuse.harness.prompt_variant == .shell_result and presentation != .user;
+    const promote_on_limit = shell_result and !background and reuse.options.bash_purpose == .tool;
+    const limit: Limit = .of(args, command, !promote_on_limit);
     if (command.len > Procs.COMMAND_MAX)
         return files.fail(arena, "the command is longer than {d} bytes", .{Procs.COMMAND_MAX});
     if (std.mem.findScalar(u8, command, 0) != null)
@@ -1296,7 +1300,7 @@ pub fn run(
         error.BadCommand => files.fail(arena, "the command has a NUL byte", .{}),
     };
     if (background) return job_started(arena, shells, id, job_limit_s, structured, stop);
-    const stack = try wait_foreground(
+    const stack = switch (try wait_foreground(
         arena,
         shells,
         id,
@@ -1305,8 +1309,15 @@ pub fn run(
         changed.io,
         &call,
         want.status,
-    ) orelse
-        return files.fail(arena, outcome.NOT_WATCHED, .{});
+        promote_on_limit,
+    )) {
+        .ended => |s| s,
+        .promoted => |number| {
+            const peek = try shells.peek(id, arena);
+            return promoted_job_result(arena, shells.io, number, limit, peek, structured);
+        },
+        .not_watched => return files.fail(arena, outcome.NOT_WATCHED, .{}),
+    };
     const finished = result: {
         defer shells.release_ended(id);
         const input = shells.notice_input(id);
@@ -1357,9 +1368,16 @@ pub fn run(
     return result;
 }
 
-/// Waits for a foreground command until its limit. Post the timeout before attempting
-/// a diagnostic, so diagnostic failure cannot leave a command or its slot behind. Gives the
-/// stack ("" when the command ended in time or no tool read it); null: the wait gave up.
+const ForegroundWait = union(enum) {
+    ended: []const u8,
+    promoted: u32,
+    not_watched,
+};
+
+/// Waits for a foreground command until its limit. When `promote_on_limit` and `limit.default`
+/// hold, promotes the running command to a background job instead of killing it. Otherwise
+/// posts the timeout before attempting a diagnostic, so diagnostic failure cannot leave a
+/// command or its slot behind.
 fn wait_foreground(
     arena: std.mem.Allocator,
     shells: *Procs,
@@ -1369,17 +1387,25 @@ fn wait_foreground(
     io: std.Io,
     call: *status.Call,
     observer: ?status.Observer,
-) error{OutOfMemory}!?[]const u8 {
-    if (shells.wait_status(id, stop, limit.ns(), true, call, observer)) return "";
+    promote_on_limit: bool,
+) error{OutOfMemory}!ForegroundWait {
+    if (shells.wait_status(id, stop, limit.ns(), true, call, observer)) return .{ .ended = "" };
     var stack: []const u8 = "";
     // A stop asked an interrupt already: the command ends by it, with no stack.
     if (!stop.load(.acquire)) {
+        if (promote_on_limit and limit.default) {
+            switch (shells.promote_to_job(id)) {
+                .promoted => |number| return .{ .promoted = number },
+                .already_ended => return .{ .ended = "" },
+                .too_many_jobs => {},
+            }
+        }
         const pid = shells.timeout_stack_pid(id);
         defer shells.cancel(id, .timeout);
         stack = proc_stacks.hang_stack(arena, io, pid) catch "";
     }
-    if (!shells.wait(id, stop, null, true)) return null;
-    return stack;
+    if (!shells.wait(id, stop, null, true)) return .not_watched;
+    return .{ .ended = stack };
 }
 
 test "harness bash: timeout ends the slot if stack allocation fails" {
@@ -1415,7 +1441,7 @@ test "harness bash: timeout ends the slot if stack allocation fails" {
         if (shells.shell_pid(id) > 1) break;
         try io.sleep(.fromMilliseconds(10), .awake);
     } else return error.TestUnexpectedResult;
-    const stack = try wait_foreground(
+    const waited = try wait_foreground(
         testing.failing_allocator,
         &shells,
         id,
@@ -1424,8 +1450,9 @@ test "harness bash: timeout ends the slot if stack allocation fails" {
         io,
         &call,
         null,
+        false,
     );
-    try testing.expectEqualStrings("", stack.?);
+    try testing.expectEqualStrings("", waited.ended);
     try testing.expectEqual(Procs.Stop.timeout, (try shells.take(id, arena)).stop);
     const next = try shells.submit(.{ .command = "echo ready" });
     try testing.expect(shells.wait(next, &stop, std.time.ns_per_s, true));
@@ -1515,7 +1542,9 @@ fn run_job(
     );
     if (!structured) result.details_json = "";
     if (done) shells.retire(job.slot);
-    if (peek.end == null and wait_s > @as(f64, @floatFromInt(WAIT_S_MAX))) {
+    if (prompt_variant != .shell_result and peek.end == null and
+        wait_s > @as(f64, @floatFromInt(WAIT_S_MAX)))
+    {
         result.text = try arena.print(
             "{s}[a call waits at most {d} s: call bash{{job=\"b{d}\", wait=N}} again]\n",
             .{ result.text, WAIT_S_MAX, number },
@@ -1523,6 +1552,9 @@ fn run_job(
     }
     return result;
 }
+
+/// Maximum UTF-8 bytes kept from a running job's last output line in the one-line summary.
+const LAST_LINE_MAX: usize = 200;
 
 /// What a job read took from the job's output file.
 const JobRead = struct {
@@ -1533,6 +1565,89 @@ const JobRead = struct {
     /// Its lines; null when the read took only its end.
     lines: ?u64,
 };
+
+fn last_non_empty_line(text: []const u8) []const u8 {
+    var end = text.len;
+    while (end > 0) {
+        const line_start = if (std.mem.lastIndexOfScalar(u8, text[0..end], '\n')) |nl|
+            nl + 1
+        else
+            0;
+        const trimmed = std.mem.trim(u8, text[line_start..end], " \t\r");
+        if (trimmed.len > 0) return trimmed;
+        if (line_start == 0) break;
+        end = line_start - 1;
+    }
+    return "";
+}
+
+fn write_last_line(writer: *std.Io.Writer, line: []const u8) std.Io.Writer.Error!void {
+    if (line.len == 0) return;
+    try writer.writeAll(", last: ");
+    if (line.len <= LAST_LINE_MAX) return writer.writeAll(line);
+    var cut = LAST_LINE_MAX;
+    while (cut > 0 and (line[cut] & 0xc0) == 0x80) cut -= 1;
+    try writer.writeAll(line[0..cut]);
+    try writer.writeAll("...");
+}
+
+fn job_line_count(read: ?JobRead, peek: Procs.Peek) u64 {
+    if (peek.spill.len > 0) {
+        if (read) |r| {
+            if (r.lines) |n| return n;
+        }
+    }
+    if (peek.total == 0) return 0;
+    const last_nl = peek.tail.len > 0 and peek.tail[peek.tail.len - 1] == '\n';
+    return peek.newlines + @intFromBool(!last_nl);
+}
+
+/// Result of a foreground command without `timeout` that reached the default limit under
+/// `shell_result` and continues as a background job of the same session.
+fn promoted_job_result(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    number: u32,
+    limit: Limit,
+    peek: Procs.Peek,
+    structured: bool,
+) error{OutOfMemory}!Result {
+    const end = try read_end(arena, io, peek.spill);
+    const cleaned = (try model_text.clean(arena, end.bytes)).text;
+    const read: JobRead = .{
+        .bytes = end.size,
+        .tail = bash_facts.text_tail(cleaned, bash_facts.TAIL_LINES, bash_facts.TAIL_BYTES),
+        .lines = if (end.bytes.len == end.size) cap.Size.of_text(cleaned).lines else null,
+    };
+    const total_lines = job_line_count(read, peek);
+    const last = last_non_empty_line(cleaned);
+    const after_s: u64 = @intFromFloat(limit.seconds);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const writer = &out.writer;
+    writer.print(
+        "running after {d} s: job b{d}, {d} {s}",
+        .{ after_s, number, total_lines, if (total_lines == 1) "line" else "lines" },
+    ) catch return error.OutOfMemory;
+    write_last_line(writer, last) catch return error.OutOfMemory;
+    writer.writeByte('\n') catch return error.OutOfMemory;
+    var details: std.Io.Writer.Allocating = .init(arena);
+    if (structured) {
+        write_job_details(&details.writer, .{
+            .number = number,
+            .state = null,
+            .code = bash_facts.EXIT_UNKNOWN,
+            .ms = peek.ms,
+            .spill = peek.spill,
+            .read = read,
+            .killed = "",
+        }) catch return error.OutOfMemory;
+    }
+    return .{
+        .text = out.written(),
+        .details_json = details.written(),
+        .failed = false,
+    };
+}
 
 /// A job read as a result: the tail of its output (none for a status read), then its facts
 /// line; the details have job, state, exit (-1 while it runs), ms, spill, then bytes, tail and
@@ -1561,9 +1676,11 @@ fn job_result(
     }
     const killed: []const u8 = if (state) |s| killed_of(s) orelse "" else "";
     var read: ?JobRead = null;
+    var last_line: []const u8 = "";
     if (!status_only) {
         const end = try read_end(arena, io, peek.spill);
         const text = (try model_text.clean(arena, end.bytes)).text;
+        last_line = last_non_empty_line(text);
         read = .{
             .bytes = end.size,
             .tail = bash_facts.text_tail(text, bash_facts.TAIL_LINES, bash_facts.TAIL_BYTES),
@@ -1598,11 +1715,44 @@ fn job_result(
         }
     }
     if (!used_failure_block) {
-        if (read) |r| {
-            if (r.tail.len > 0) writer.print("{s}\n", .{r.tail}) catch return error.OutOfMemory;
+        if (prompt_variant == .shell_result) {
+            const secs = peek.ms / std.time.ms_per_s;
+            if (state) |ended| {
+                switch (ended) {
+                    .timed_out => writer.print(
+                        "b{d} timed out, {d} s\n",
+                        .{ number, secs },
+                    ) catch return error.OutOfMemory,
+                    .killed, .interrupted => writer.print(
+                        "b{d} cancelled, {d} s\n",
+                        .{ number, secs },
+                    ) catch return error.OutOfMemory,
+                    .passed, .failed, .not_started, .machine_error => writer.print(
+                        "b{d} exit {d}, {d} s\n",
+                        .{ number, code, secs },
+                    ) catch return error.OutOfMemory,
+                }
+                if (read) |r| {
+                    if (r.tail.len > 0) writer.print("{s}\n", .{r.tail}) catch
+                        return error.OutOfMemory;
+                }
+            } else {
+                const total_lines = job_line_count(read, peek);
+                writer.print(
+                    "b{d} running {d} s, {d} {s}",
+                    .{ number, secs, total_lines, if (total_lines == 1) "line" else "lines" },
+                ) catch return error.OutOfMemory;
+                write_last_line(writer, last_line) catch return error.OutOfMemory;
+                writer.writeByte('\n') catch return error.OutOfMemory;
+            }
+        } else {
+            if (read) |r| {
+                if (r.tail.len > 0) writer.print("{s}\n", .{r.tail}) catch
+                    return error.OutOfMemory;
+            }
+            write_status(writer, number, state, code, peek.ms, peek.limit_ns, peek.spill) catch
+                return error.OutOfMemory;
         }
-        write_status(writer, number, state, code, peek.ms, peek.limit_ns, peek.spill) catch
-            return error.OutOfMemory;
     }
     var details: std.Io.Writer.Allocating = .init(arena);
     write_job_details(&details.writer, .{
@@ -2255,7 +2405,7 @@ test "harness reference bash: fresh shell times out after closing its streams" {
     var call: status.Call = .{};
     const start = std.Io.Timestamp.now(io, .awake);
     const id = try shells.submit(.{ .command = "exec >&- 2>&-; sleep 20" });
-    const stack = (try wait_foreground(
+    const stack = switch (try wait_foreground(
         arena,
         &shells,
         id,
@@ -2264,7 +2414,11 @@ test "harness reference bash: fresh shell times out after closing its streams" {
         io,
         &call,
         null,
-    )) orelse return error.TestUnexpectedResult;
+        false,
+    )) {
+        .ended => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
     const stopped = try shells.take(id, arena);
     try testing.expectEqual(.timeout, stopped.stop);
     try testing.expect(stopped.end == .signaled);
@@ -2272,7 +2426,7 @@ test "harness reference bash: fresh shell times out after closing its streams" {
         try testing.expectStringStartsWith(stack, "stack of sleep (pid ");
     try testing.expect(start.untilNow(io, .awake).toMilliseconds() < 5000);
     const next = try shells.submit(.{ .command = "echo hi; exit 3" });
-    const next_stack = (try wait_foreground(
+    const next_stack = switch (try wait_foreground(
         arena,
         &shells,
         next,
@@ -2281,7 +2435,11 @@ test "harness reference bash: fresh shell times out after closing its streams" {
         io,
         &call,
         null,
-    )) orelse return error.TestUnexpectedResult;
+        false,
+    )) {
+        .ended => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
     try testing.expectEqualStrings("", next_stack);
     const ended = try shells.take(next, arena);
     try testing.expectEqualStrings("hi\n", ended.output);
@@ -2320,7 +2478,7 @@ test "harness reference: reap a fresh bash" {
     var call: status.Call = .{};
     const started = std.Io.Timestamp.now(io, .awake);
     const id = try shells.submit(.{ .command = "exec >&- 2>&-; sleep 20", .keep_group = true });
-    const stack = (try wait_foreground(
+    const stack = switch (try wait_foreground(
         arena,
         &shells,
         id,
@@ -2329,7 +2487,11 @@ test "harness reference: reap a fresh bash" {
         io,
         &call,
         null,
-    )) orelse return error.TestUnexpectedResult;
+        false,
+    )) {
+        .ended => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
     try testing.expectEqual(Procs.Stop.timeout, (try shells.take(id, arena)).stop);
     if (builtin.os.tag == .macos) {
         errdefer std.debug.print("stack: {s}\n", .{stack});

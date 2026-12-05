@@ -17,6 +17,7 @@ const agent_tools = @import("agent_tools.zig");
 const tools_module = @import("../agent/tools.zig");
 const guard = @import("../sandbox/guard.zig");
 const Profile = @import("../sandbox/profile.zig");
+const Clock = @import("../clock.zig").Clock;
 const SystemClock = @import("../clock.zig").SystemClock;
 const paths = @import("../platform/paths.zig");
 const languages = @import("../settings/languages.zig");
@@ -51,12 +52,27 @@ const Fixture = struct {
         return fixture.init_at_root(bash_path, profiles, scratch_path, null);
     }
 
+    fn init_with_clock(fixture: *Fixture, clock: Clock) !void {
+        return fixture.init_full("/bin/bash", &.{null}, "", null, clock);
+    }
+
     fn init_at_root(
         fixture: *Fixture,
         bash_path: []const u8,
         profiles: []const ?Profile,
         scratch_path: []const u8,
         shared_root: ?[]const u8,
+    ) !void {
+        return fixture.init_full(bash_path, profiles, scratch_path, shared_root, null);
+    }
+
+    fn init_full(
+        fixture: *Fixture,
+        bash_path: []const u8,
+        profiles: []const ?Profile,
+        scratch_path: []const u8,
+        shared_root: ?[]const u8,
+        custom_clock: ?Clock,
     ) !void {
         const io = testing.io;
         fixture.system = .init(io);
@@ -87,7 +103,7 @@ const Fixture = struct {
         try fixture.harness.init(.{
             .gpa = testing.allocator,
             .io = io,
-            .clock = fixture.system.clock(),
+            .clock = custom_clock orelse fixture.system.clock(),
             .guard = if (profiles.len > 1)
                 @import("../sandbox/guard.zig").detect(arena, io, .seatbelt)
             else
@@ -4648,4 +4664,358 @@ test "bash: the variant reference gives the old text" {
     try testing.expect(sr_res.failed);
     try testing.expect(std.mem.startsWith(u8, sr_res.text, "exit 1, "));
     try testing.expect(std.mem.find(u8, sr_res.text, "; 1 error; log ") != null);
+}
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+const FifoGate = struct {
+    fd: std.c.fd_t,
+
+    fn create_in(
+        arena: std.mem.Allocator,
+        dir: []const u8,
+        name: []const u8,
+        nonblock: bool,
+    ) !FifoGate {
+        const joined = try std.fs.path.join(arena, &.{ dir, name });
+        const path = try arena.allocSentinel(u8, joined.len, 0);
+        @memcpy(path, joined);
+        return create(path, nonblock);
+    }
+
+    fn create(path: [:0]const u8, nonblock: bool) !FifoGate {
+        if (mkfifo(path.ptr, 0o600) != 0) return error.MkfifoFailed;
+        var flags: std.c.O = .{ .ACCMODE = .RDWR };
+        if (nonblock) flags.NONBLOCK = true;
+        const fd = std.c.open(path.ptr, flags);
+        if (fd < 0) return error.OpenFifoFailed;
+        return .{ .fd = fd };
+    }
+
+    fn close(gate: *FifoGate) void {
+        if (gate.fd >= 0) {
+            _ = std.c.close(gate.fd);
+            gate.fd = -1;
+        }
+    }
+
+    fn signal(gate: *const FifoGate) void {
+        if (gate.fd < 0) return;
+        const msg = "go\n";
+        _ = std.c.write(gate.fd, msg.ptr, msg.len);
+    }
+
+    fn wait_ready(gate: *const FifoGate) !void {
+        var byte: [1]u8 = undefined;
+        while (true) {
+            const n = std.c.read(gate.fd, &byte, 1);
+            if (n > 0) return;
+            if (n < 0 and std.c.errno(n) == .INTR) continue;
+            return error.ReadFifoFailed;
+        }
+    }
+
+    fn poll_ready(gate: *const FifoGate) bool {
+        var byte: [1]u8 = undefined;
+        const n = std.c.read(gate.fd, &byte, 1);
+        return n > 0;
+    }
+};
+
+/// Thread-safe virtual clock driven by `Procs.wait_status` checks: zero real sleeps or test polls.
+const StepClock = struct {
+    const Step = struct {
+        at_ns: u64,
+        signal_gate: ?*const FifoGate = null,
+    };
+
+    now_ns: std.atomic.Value(u64) = .init(0),
+    armed: std.atomic.Value(bool) = .init(false),
+    wait_thread: std.Thread.Id = 0,
+    deadline_read: bool = false,
+    ready_gate: ?*const FifoGate = null,
+    ready_seen: bool = false,
+    ready_settled: bool = false,
+    steps: []const Step = &.{},
+    step_index: usize = 0,
+
+    fn clock(self: *StepClock) Clock {
+        return .{ .context = self, .vtable = &vtable };
+    }
+
+    fn set_s(self: *StepClock, seconds: u64) void {
+        self.now_ns.store(seconds * std.time.ns_per_s, .release);
+    }
+
+    fn arm(self: *StepClock, ready_gate: ?*const FifoGate, steps: []const Step) void {
+        self.wait_thread = std.Thread.getCurrentId();
+        self.deadline_read = false;
+        self.ready_gate = ready_gate;
+        self.ready_seen = ready_gate == null;
+        self.ready_settled = ready_gate == null;
+        self.steps = steps;
+        self.step_index = 0;
+        self.armed.store(true, .release);
+    }
+
+    fn disarm(self: *StepClock) void {
+        self.armed.store(false, .release);
+    }
+
+    const vtable: Clock.VTable = .{
+        .monotonic_ns = read_monotonic_ns,
+        .wall_ms = read_wall_ms,
+    };
+
+    fn read_monotonic_ns(context: *anyopaque) u64 {
+        const self: *StepClock = @ptrCast(@alignCast(context));
+        if (self.armed.load(.acquire) and std.Thread.getCurrentId() == self.wait_thread) {
+            if (!self.deadline_read) {
+                self.deadline_read = true;
+                return self.now_ns.load(.acquire);
+            }
+            if (!self.ready_seen) {
+                if (self.ready_gate) |gate| {
+                    if (gate.poll_ready()) self.ready_seen = true;
+                }
+                return self.now_ns.load(.acquire);
+            }
+            if (!self.ready_settled) {
+                // One Procs poll tick after ready lets the loop thread drain output into the slot.
+                self.ready_settled = true;
+                return self.now_ns.load(.acquire);
+            }
+            if (self.step_index < self.steps.len) {
+                const step = self.steps[self.step_index];
+                self.step_index += 1;
+                self.now_ns.store(step.at_ns, .release);
+                if (step.signal_gate) |gate| gate.signal();
+                return step.at_ns;
+            }
+        }
+        return self.now_ns.load(.acquire);
+    }
+
+    fn read_wall_ms(context: *anyopaque) i64 {
+        const self: *StepClock = @ptrCast(@alignCast(context));
+        return @intCast(@divFloor(self.now_ns.load(.acquire), std.time.ns_per_ms));
+    }
+};
+
+test "bash job: one wait of 270 s gets the end of a 200 s job" {
+    try skip_windows();
+    var step_clock: StepClock = .{};
+    var fixture: Fixture = undefined;
+    try fixture.init_with_clock(step_clock.clock());
+    defer fixture.deinit();
+    fixture.harness.prompt_variant = .shell_result;
+    const arena = fixture.arena_state.allocator();
+
+    var ready = try FifoGate.create_in(arena, fixture.root, "ready", false);
+    defer ready.close();
+    var go = try FifoGate.create_in(arena, fixture.root, "go", false);
+    defer go.close();
+    defer go.signal();
+
+    const start_args = try std.json.Stringify.valueAlloc(arena, .{
+        .command = "printf 'started\\n'; printf 'r' > ready; read _ < go; printf 'finished\\n'",
+        .background = true,
+    }, .{});
+    const started = fixture.bash(start_args);
+    try testing.expect(!started.failed);
+    const job_id = try background_detail(arena, started, "job");
+    try ready.wait_ready();
+
+    // Advance past the old 120 s cap first (150 s), then finish at 200 s inside one 270 s wait.
+    step_clock.arm(null, &.{
+        .{ .at_ns = 150 * std.time.ns_per_s },
+        .{ .at_ns = 200 * std.time.ns_per_s, .signal_gate = &go },
+    });
+    defer step_clock.disarm();
+    const wait_args = try arena.print("{{\"job\":\"{s}\",\"wait\":270}}", .{job_id});
+    const ended = fixture.bash(wait_args);
+    errdefer std.debug.print("ended:\n{s}\ndetails:\n{s}\n", .{ ended.text, ended.details_json });
+    try testing.expect(!ended.failed);
+    try testing.expectEqualStrings("ended", try background_detail(arena, ended, "state"));
+    try testing.expectEqualStrings("b1 exit 0, 200 s\nstarted\nfinished\n", ended.text);
+
+    // Another session cannot read this session's job.
+    var other: Fixture = undefined;
+    try other.init_at_root("/bin/bash", &.{null}, "", fixture.root);
+    defer other.deinit();
+    other.harness.prompt_variant = .shell_result;
+    const isolated = other.bash(wait_args);
+    try testing.expect(isolated.failed);
+    try testing.expect(std.mem.find(u8, isolated.text, "no background job") != null);
+}
+
+test "bash: a foreground command past the default limit goes on as a job" {
+    try skip_windows();
+    var step_clock: StepClock = .{};
+    var fixture: Fixture = undefined;
+    try fixture.init_with_clock(step_clock.clock());
+    defer fixture.deinit();
+    fixture.harness.prompt_variant = .shell_result;
+    const arena = fixture.arena_state.allocator();
+
+    var ready = try FifoGate.create_in(arena, fixture.root, "ready", true);
+    defer ready.close();
+    var go = try FifoGate.create_in(arena, fixture.root, "go", false);
+    defer go.close();
+    defer go.signal();
+
+    step_clock.arm(&ready, &.{
+        .{ .at_ns = 120 * std.time.ns_per_s },
+    });
+    const fg = fixture.bash(
+        \\{"command":"printf 'step 1\\nstep 2\\n[112/340] kit: Menu scroll\\n' >&2; printf 'r' > ready; read _ < go; printf 'all done\\n'"}
+    );
+    step_clock.disarm();
+    errdefer std.debug.print("fg:\n{s}\ndetails:\n{s}\n", .{ fg.text, fg.details_json });
+    try testing.expect(!fg.failed);
+    try testing.expectEqualStrings(
+        "running after 120 s: job b1, 3 lines, last: [112/340] kit: Menu scroll\n",
+        fg.text,
+    );
+    try testing.expectEqualStrings("b1", try background_detail(arena, fg, "job"));
+    try testing.expectEqualStrings("running", try background_detail(arena, fg, "state"));
+
+    // The promoted job counts in Procs.JOB_NUMBERS_MAX and finishes on a wait.
+    const shells = fixture.harness.shells() orelse return error.TestUnexpectedResult;
+    var numbers: [@import("procs.zig").JOB_NUMBERS_MAX]u32 = undefined;
+    try testing.expectEqualSlices(u32, &.{1}, shells.job_numbers(&numbers));
+
+    step_clock.arm(null, &.{
+        .{ .at_ns = 180 * std.time.ns_per_s, .signal_gate = &go },
+    });
+    defer step_clock.disarm();
+    const ended = fixture.bash(
+        \\{"job":"b1","wait":270}
+    );
+    errdefer std.debug.print("ended:\n{s}\n", .{ended.text});
+    try testing.expect(!ended.failed);
+    try testing.expectEqualStrings("ended", try background_detail(arena, ended, "state"));
+    try testing.expect(std.mem.startsWith(u8, ended.text, "b1 exit 0, 180 s\n"));
+    try testing.expect(std.mem.find(u8, ended.text, "all done") != null);
+
+    // Under reference, a foreground command past the default limit is still killed.
+    fixture.harness.prompt_variant = .reference;
+    var ready2 = try FifoGate.create_in(arena, fixture.root, "ready2", true);
+    defer ready2.close();
+    var go2 = try FifoGate.create_in(arena, fixture.root, "go2", false);
+    defer go2.close();
+    defer go2.signal();
+
+    step_clock.set_s(0);
+    step_clock.arm(&ready2, &.{
+        .{ .at_ns = 120 * std.time.ns_per_s },
+    });
+    const ref_fg = fixture.bash(
+        \\{"command":"printf 'r' > ready2; read _ < go2"}
+    );
+    step_clock.disarm();
+    errdefer std.debug.print("ref_fg:\n{s}\n", .{ref_fg.text});
+    try testing.expect(ref_fg.failed);
+    try testing.expect(std.mem.find(u8, ref_fg.text, "timed out after 120 s") != null);
+}
+
+test "bash: timeout=N still ends the command" {
+    try skip_windows();
+    var step_clock: StepClock = .{};
+    var fixture: Fixture = undefined;
+    try fixture.init_with_clock(step_clock.clock());
+    defer fixture.deinit();
+    fixture.harness.prompt_variant = .shell_result;
+    const arena = fixture.arena_state.allocator();
+
+    var ready = try FifoGate.create_in(arena, fixture.root, "ready", true);
+    defer ready.close();
+    var go = try FifoGate.create_in(arena, fixture.root, "go", false);
+    defer go.close();
+    defer go.signal();
+
+    step_clock.arm(&ready, &.{
+        .{ .at_ns = 10 * std.time.ns_per_s },
+    });
+    const res = fixture.bash(
+        \\{"command":"printf 'r' > ready; read _ < go","timeout":10}
+    );
+    step_clock.disarm();
+    errdefer std.debug.print("timeout res:\n{s}\ndetails:\n{s}\n", .{ res.text, res.details_json });
+    try testing.expect(res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "timed out after 10 s") != null);
+    try testing.expect(std.mem.find(u8, res.text, "running after ") == null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, res.details_json, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("timeout", parsed.value.object.get("killed").?.string);
+    try testing.expect(parsed.value.object.get("job") == null);
+    const shells = fixture.harness.shells() orelse return error.TestUnexpectedResult;
+    var numbers: [@import("procs.zig").JOB_NUMBERS_MAX]u32 = undefined;
+    try testing.expectEqual(@as(usize, 0), shells.job_numbers(&numbers).len);
+}
+
+test "bash job: a read of a running job is one line" {
+    try skip_windows();
+    var step_clock: StepClock = .{};
+    var fixture: Fixture = undefined;
+    try fixture.init_with_clock(step_clock.clock());
+    defer fixture.deinit();
+    fixture.harness.prompt_variant = .shell_result;
+    const arena = fixture.arena_state.allocator();
+
+    var ready = try FifoGate.create_in(arena, fixture.root, "ready", true);
+    defer ready.close();
+    var go = try FifoGate.create_in(arena, fixture.root, "go", false);
+    defer go.close();
+    defer go.signal();
+
+    const started = fixture.bash(
+        \\{"command":"printf 'line 1\\nline 2\\n[301/340] kit: TextField caret\\n'; printf 'r' > ready; read _ < go","background":true}
+    );
+    try testing.expect(!started.failed);
+
+    // A wait past WAIT_S_MAX (300 > 270) that ends while running still produces strictly one line.
+    step_clock.arm(&ready, &.{
+        .{ .at_ns = 271 * std.time.ns_per_s },
+    });
+    const running = fixture.bash(
+        \\{"job":"b1","wait":300}
+    );
+    step_clock.disarm();
+    errdefer std.debug.print("running:\n{s}\ndetails:\n{s}\n", .{ running.text, running.details_json });
+    try testing.expect(!running.failed);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, running.text, "\n"));
+    try testing.expectEqualStrings(
+        "b1 running 271 s, 3 lines, last: [301/340] kit: TextField caret\n",
+        running.text,
+    );
+    try testing.expect(std.mem.find(u8, running.text, "line 1") == null);
+    try testing.expect(std.mem.find(u8, running.text, "at most") == null);
+    try testing.expectEqualStrings("running", try background_detail(arena, running, "state"));
+
+    // Under reference, reading a running job keeps the tail, facts line, and cap notice (with 270 s).
+    fixture.harness.prompt_variant = .reference;
+    step_clock.set_s(0);
+    step_clock.arm(null, &.{
+        .{ .at_ns = 271 * std.time.ns_per_s },
+    });
+    const ref_running = fixture.bash(
+        \\{"job":"b1","wait":300}
+    );
+    step_clock.disarm();
+    errdefer std.debug.print("ref_running:\n{s}\n", .{ref_running.text});
+    try testing.expect(!ref_running.failed);
+    try testing.expect(std.mem.find(u8, ref_running.text, "line 1\nline 2\n") != null);
+    try testing.expect(std.mem.find(u8, ref_running.text, "[job b1 · running · ") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        ref_running.text,
+        "[a call waits at most 270 s: call bash{job=\"b1\", wait=N} again]\n",
+    ) != null);
+
+    // End the job cleanly.
+    go.signal();
+    _ = fixture.bash(
+        \\{"job":"b1","wait":5}
+    );
 }
