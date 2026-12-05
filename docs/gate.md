@@ -27,7 +27,8 @@ script: they work the same on macOS, Linux and Windows. Run them from a checkout
    (`tools/gate/headless_check.zig`, each with its reason) run alone. The check prints each script's
    time, the sum/wall/parallel ratio and the 10 slowest scripts, writes every script's time to
    `headless-times.txt` in the gate run folder (`-Dheadless_times=FILE`), fails any script over its
-   30 s budget (with both numbers) or whose GUI stderr reports a `SafeAllocator` leak, and lists any
+   per-mode budget (30 s in ReleaseSafe/Fast/Small, 240 s in Debug, with both numbers) or whose GUI
+   stderr reports a `SafeAllocator` leak, and lists any
    `ui/gui/testdata/headless/SKIP` line older than 14 days (each line has `NAME: YYYY-MM-DD CLASS: reason`).
 5. With `-Dgate_tag`, a gate where every default step ran and passed makes the local tag `green/SHA`
    (the full SHA of REV) in the source repository. It does not push. A failed step, or a
