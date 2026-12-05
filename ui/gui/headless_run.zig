@@ -80,6 +80,8 @@ const SENT_MAX = 10_000;
 const POLL_MS = 16;
 /// The pause between the frames of a settle.
 const SETTLE_POLL_MS = 4;
+/// Starting virtual clock for scripted runs: above zero so `0` keeps its unset meaning in timers.
+const VIRTUAL_CLOCK_START_MS: u64 = 1_000_000;
 /// The frames a settle runs before SETTLE_MS can end it: the frame that takes the input, the
 /// frame that draws its result and a redo. A Debug frame over the Settings modal can take
 /// longer than SETTLE_MS, and the drawn frame must still show what the input changed.
@@ -224,10 +226,17 @@ const Screen = struct {
     text_bytes: std.ArrayList(u8) = .empty,
     /// The texts top to bottom, then left to right: indices into `texts`.
     order: std.ArrayList(u32) = .empty,
-    /// What `advance` added to the app's clock.
+    /// The app's clock: real time for a real host, or a virtual clock for a scripted run.
+    clock: Clock = .{ .virtual = VIRTUAL_CLOCK_START_MS },
+    /// What `advance` added to a real clock.
     skew_ms: u64 = 0,
     /// `window hide`: the frames draw nothing until `window show`.
     hidden: bool = false,
+
+    const Clock = union(enum) {
+        real,
+        virtual: u64,
+    };
 
     pub const support_mouse = true;
     pub const support_hover = true;
@@ -291,9 +300,19 @@ const Screen = struct {
         screen.event_list.clear();
     }
 
-    /// The app's clock: the real one plus what `advance` added.
+    /// The app's clock: the virtual value for a scripted run, or real time plus `skew_ms`.
     pub fn now_ms(screen: *const Screen) u64 {
-        return screen.inner.now_ms() + screen.skew_ms;
+        return switch (screen.clock) {
+            .real => screen.inner.now_ms() + screen.skew_ms,
+            .virtual => |ms| ms,
+        };
+    }
+
+    fn advance(screen: *Screen, ms: u64) void {
+        switch (screen.clock) {
+            .real => screen.skew_ms +|= ms,
+            .virtual => |*now| now.* +|= ms,
+        }
     }
 
     pub fn events(screen: *const Screen) *const ymui.EventList {
@@ -677,12 +696,27 @@ const Runner = struct {
         return runner.script.text(span);
     }
 
-    /// The real time, for the waits: `advance` does not end them.
+    /// The runner's clock for waits and settles: virtual in scripted runs, real with a real host.
     fn now_ms(runner: *const Runner) u64 {
-        return runner.screen.inner.now_ms();
+        return switch (runner.screen.clock) {
+            .real => runner.screen.inner.now_ms(),
+            .virtual => |ms| ms,
+        };
+    }
+
+    /// True when live external work needs wall time during a scripted wait.
+    fn real_work_pending(runner: *const Runner) bool {
+        if (runner.real != null) return true;
+        if (runner.terminals.running()) return true;
+        if (runner.usage_host != null) return true;
+        return false;
     }
 
     fn sleep(runner: *Runner, ms: u32) !void {
+        if (runner.screen.clock == .virtual) {
+            runner.screen.advance(ms);
+            if (!runner.real_work_pending()) return;
+        }
         try runner.io.sleep(.fromMilliseconds(ms), .awake);
     }
 
@@ -3439,7 +3473,7 @@ const Runner = struct {
             },
             .clip => try runner.out.print("{s}\n", .{runner.screen.clipboard.items}),
             .advance => |ms| {
-                runner.screen.skew_ms += ms;
+                runner.screen.advance(ms);
                 if (runner.usage_host) |*host| {
                     host.clock.unix_ms += ms;
                     host.clock.elapsed_ms += ms;
@@ -3636,7 +3670,11 @@ pub fn run(
     };
     defer script.deinit(gpa);
 
-    var screen: Screen = .{ .inner = undefined, .gpa = gpa };
+    var screen: Screen = .{
+        .inner = undefined,
+        .gpa = gpa,
+        .clock = if (options.real) .real else .{ .virtual = VIRTUAL_CLOCK_START_MS },
+    };
     try screen.inner.init(gpa, io, .{
         .title = "ymir headless",
         .width = headless.SIZE_WIDTH,
@@ -3925,4 +3963,222 @@ test "headless run: contains_json_escaped matches decoded prompt text inside JSO
         wire_line,
         "<diff-ref file=\"src/other.txt\" lines=\"3-7\">\n line 3 of main",
     ));
+}
+
+const SleepProbe = struct {
+    threadlocal var calls: u32 = 0;
+
+    fn sleep(p: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+        calls += 1;
+        return std.testing.io.vtable.sleep(p, timeout);
+    }
+
+    fn init(vtable: *std.Io.VTable) std.Io {
+        calls = 0;
+        vtable.* = std.testing.io.vtable.*;
+        vtable.sleep = sleep;
+        return .{ .userdata = std.testing.io.userdata, .vtable = vtable };
+    }
+};
+
+test "headless run: scripted wait 2000 advances clock without real sleep" {
+    const gpa = std.testing.allocator;
+    var vtable: std.Io.VTable = undefined;
+    const io = SleepProbe.init(&vtable);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const project_root = root_buf[0..root_len];
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    try environ.put("HOME", project_root);
+
+    var diagnostics: headless.Diagnostics = .{};
+    var script = try headless.parse(gpa, io, "wait 2000\nquit\n", project_root, &diagnostics);
+    defer script.deinit(gpa);
+    var screen: Screen = .{ .inner = undefined, .gpa = gpa };
+    try screen.inner.init(gpa, io, .{
+        .title = "ymir test",
+        .width = 400,
+        .height = 300,
+        .target = .offscreen,
+        .density = 1,
+    });
+    defer screen.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.set_project_root(project_root);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var runner: Runner = .{
+        .gpa = gpa,
+        .io = io,
+        .out = &out.writer,
+        .script = &script,
+        .screen = &screen,
+        .ctx = ctx,
+        .app = &app,
+        .arena_state = .init(gpa),
+        .options = .{ .script = "wait.txt", .folder = project_root, .environ_map = &environ },
+        .state_dir = null,
+        .project_root = project_root,
+        .github = .{ .mode = .{ .fixtures = .missing }, .origin = .{ .project = project_root } },
+        .width = 400,
+        .height = 300,
+        .density = 1,
+    };
+    defer runner.github.deinit();
+    defer runner.deinit();
+    const index = try runner.scripted_add(SESSION_PREFIX ++ "1", false);
+    try runner.open_session(index, .created);
+    try runner.settle();
+
+    SleepProbe.calls = 0;
+    const before_ms = screen.now_ms();
+    try runner.exec(script.entries.items(.command)[0]);
+    const after_ms = screen.now_ms();
+    try std.testing.expectEqual(0, SleepProbe.calls);
+    try std.testing.expect(after_ms >= before_ms + 2000);
+}
+
+test "headless run: wait with a live terminal sleeps until closed" {
+    // skip: PTY terminal runtime unsupported on this OS.
+    if (!@import("TerminalRuntime.zig").supported) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var vtable: std.Io.VTable = undefined;
+    const io = SleepProbe.init(&vtable);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const project_root = root_buf[0..root_len];
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    try environ.put("HOME", project_root);
+
+    var diagnostics: headless.Diagnostics = .{};
+    var script = try headless.parse(gpa, io, "wait 48\nquit\n", project_root, &diagnostics);
+    defer script.deinit(gpa);
+    var screen: Screen = .{ .inner = undefined, .gpa = gpa };
+    try screen.inner.init(gpa, io, .{
+        .title = "ymir test",
+        .width = 400,
+        .height = 300,
+        .target = .offscreen,
+        .density = 1,
+    });
+    defer screen.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.terminals.available = true;
+    app.set_project_root(project_root);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var runner: Runner = .{
+        .gpa = gpa,
+        .io = io,
+        .out = &out.writer,
+        .script = &script,
+        .screen = &screen,
+        .ctx = ctx,
+        .app = &app,
+        .arena_state = .init(gpa),
+        .options = .{ .script = "term.txt", .folder = project_root, .environ_map = &environ },
+        .state_dir = null,
+        .project_root = project_root,
+        .github = .{ .mode = .{ .fixtures = .missing }, .origin = .{ .project = project_root } },
+        .width = 400,
+        .height = 300,
+        .density = 1,
+    };
+    defer runner.github.deinit();
+    defer runner.deinit();
+    const index = try runner.scripted_add(SESSION_PREFIX ++ "1", false);
+    try runner.open_session(index, .created);
+    try runner.app.terminals.open();
+    const tab_id = runner.app.terminals.selected.?;
+    runner.app.terminals.active().?.grid = .{ .columns = 60, .rows = 12 };
+    _ = try runner.step();
+    try std.testing.expect(runner.terminals.running());
+
+    SleepProbe.calls = 0;
+    const before_ms = screen.now_ms();
+    try runner.exec(.{ .wait_ms = 48 });
+    try std.testing.expect(SleepProbe.calls > 0);
+    try std.testing.expect(screen.now_ms() >= before_ms + 48);
+
+    runner.app.terminals.close(gpa, tab_id);
+    _ = try runner.step();
+    try std.testing.expect(!runner.terminals.running());
+    SleepProbe.calls = 0;
+    const closed_before_ms = screen.now_ms();
+    try runner.exec(.{ .wait_ms = 64 });
+    try std.testing.expectEqual(0, SleepProbe.calls);
+    try std.testing.expect(screen.now_ms() >= closed_before_ms + 64);
+}
+
+test "headless run: two runs of a spinner script emit identical shot bytes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const project_root = root_buf[0..root_len];
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    try environ.put("HOME", project_root);
+
+    const shot_path = try std.fs.path.join(gpa, &.{ project_root, "spinner.png" });
+    defer gpa.free(shot_path);
+    const script_path = try std.fs.path.join(gpa, &.{ project_root, "spinner.txt" });
+    defer gpa.free(script_path);
+    const script_body = try std.fmt.allocPrint(
+        gpa,
+        "size 600 400\n" ++
+            "wait \"Send a prompt to start\"\n" ++
+            "agent {{\"type\":\"agent_start\"}}\n" ++
+            "wait \"Working for\"\n" ++
+            "shot \"{s}\"\n" ++
+            "quit\n",
+        .{shot_path},
+    );
+    defer gpa.free(script_body);
+    try tmp.dir.writeFile(io, .{ .sub_path = "spinner.txt", .data = script_body });
+
+    var out1: std.Io.Writer.Allocating = .init(gpa);
+    defer out1.deinit();
+    var err1: std.Io.Writer.Allocating = .init(gpa);
+    defer err1.deinit();
+    const code1 = try run(gpa, io, &out1.writer, &err1.writer, .{
+        .script = script_path,
+        .folder = project_root,
+        .environ_map = &environ,
+    });
+    try std.testing.expectEqual(0, code1);
+    const first = try tmp.dir.readFileAlloc(io, "spinner.png", gpa, .limited(4 << 20));
+    defer gpa.free(first);
+    try std.testing.expect(first.len > 0);
+
+    // Move the real clock so a real-clock runner draws a different animation phase.
+    try io.sleep(.fromMilliseconds(250), .awake);
+
+    var out2: std.Io.Writer.Allocating = .init(gpa);
+    defer out2.deinit();
+    var err2: std.Io.Writer.Allocating = .init(gpa);
+    defer err2.deinit();
+    const code2 = try run(gpa, io, &out2.writer, &err2.writer, .{
+        .script = script_path,
+        .folder = project_root,
+        .environ_map = &environ,
+    });
+    try std.testing.expectEqual(0, code2);
+    const second = try tmp.dir.readFileAlloc(io, "spinner.png", gpa, .limited(4 << 20));
+    defer gpa.free(second);
+    try std.testing.expectEqualSlices(u8, first, second);
 }
