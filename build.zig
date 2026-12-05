@@ -627,7 +627,7 @@ pub fn build(b: *std.Build) void {
     } else {
         diff_lint.dependOn(&b.addFail("diff_lint needs -Dbase=BASE (e.g. main)").step);
     }
-    b.step("verify_table", "Print the check, test steps and filters by area (-Dbase: changed areas)")
+    b.step("verify_table", "Print the check, test steps and filters by area (-Dbase=BASE)")
         .dependOn(&verify_table.step);
     b.step("test_times", "Time each test of the test step alone, the slowest first")
         .dependOn(&test_times.step);

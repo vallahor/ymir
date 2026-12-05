@@ -247,7 +247,8 @@ test "verify table: a name with no colon or a long first part has no prefix" {
 }
 
 test "verify table: a changed path touches its folder and not a sibling folder" {
-    try std.testing.expect(touches("docs/a.md\x00server/src/runner/process.zig\x00", "server/src/runner"));
+    const names = "docs/a.md\x00server/src/runner/process.zig\x00";
+    try std.testing.expect(touches(names, "server/src/runner"));
     try std.testing.expect(!touches("server/src/runner2/a.zig\x00", "server/src/runner"));
     try std.testing.expect(!touches("server/src/runner\x00", "server/src/runner"));
 }
@@ -258,7 +259,10 @@ test "verify table: each area folder selects the steps of test_impact" {
         const path = try std.mem.print(&buffer, "{s}/", .{area.folder});
         try std.testing.expect(impact.path_roots(path).count() != 0);
     }
-    try std.testing.expectEqual(impact.Roots.initOne(.server), impact.path_roots("server/src/runner/"));
+    try std.testing.expectEqual(
+        impact.Roots.initOne(.server),
+        impact.path_roots("server/src/runner/"),
+    );
     try std.testing.expectEqual(
         impact.Roots.initMany(&.{ .ymui, .app, .gui }),
         impact.path_roots("ui/ymui/"),
