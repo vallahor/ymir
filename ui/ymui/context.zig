@@ -303,6 +303,11 @@ pub const Context = struct {
     duplicate_ids: u32 = 0,
     /// The first duplicate outside the legacy list. The testing renderer rejects the frame.
     duplicate_source: ?SourceLocation = null,
+    /// The first SettingsRow opened inside another SettingsRow. Rejected by the testing renderer.
+    nested_settings_row_source: ?SourceLocation = null,
+    /// Open SettingsRow depth in this frame and a bitmask of child-indented open rows.
+    settings_row_depth: u8 = 0,
+    settings_row_child_mask: u16 = 0,
     /// The first element of this frame that did not fit `Options.elements_max`.
     overflow_source: ?SourceLocation = null,
     /// The overflow is logged once per context, not once per frame.
@@ -1171,6 +1176,9 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.scope.clearRetainingCapacity();
     ctx.duplicate_ids = 0;
     ctx.duplicate_source = null;
+    ctx.nested_settings_row_source = null;
+    ctx.settings_row_depth = 0;
+    ctx.settings_row_child_mask = 0;
     ctx.overflow_source = null;
     ctx.build_zones.len = 0;
     ctx.build_zones.dropped = 0;
@@ -1364,6 +1372,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
         .refresh = ctx.refresh_source,
         .wake_at_ms = ctx.wake_at_ms,
         .duplicate_source = ctx.duplicate_source,
+        .nested_settings_row_source = ctx.nested_settings_row_source,
     };
 }
 
