@@ -25,6 +25,7 @@ const WIDTH_MIN: f32 = 180;
 const PAD: f32 = 12;
 const MARGIN: f32 = 8;
 const DESCRIPTION_LINES_MAX = 3;
+const TASK_LINES_MAX = 2;
 /// "Description: " or a heading, a text of the host's limits, and "…".
 const LINE_BYTES_MAX = 512;
 /// The wrapped lines of one description or progress block; the bytes of the wrapper's list.
@@ -45,6 +46,9 @@ pub const AWAITING_YOU_PREFIX = "awaiting cleanup · needs you: ";
 /// Discriminator for a deferred sidebar hover card (src/gui/app_sidebar_card.odin:14).
 pub const CardKind = enum(u8) { worker, oracle };
 
+/// Source of the hover card's summary block: explicit description, start brief, or absent.
+pub const DescriptionKind = enum(u8) { none, description, task };
+
 pub const View = struct {
     kind: []const u8,
     /// The role's icon before `kind`, in `status_color`; `.none`: no icon.
@@ -53,7 +57,8 @@ pub const View = struct {
     identity: []const u8,
     stats: []const u8 = "",
     metadata: []const u8,
-    description: []const u8,
+    description: []const u8 = "",
+    description_kind: DescriptionKind = .description,
     progress: []const u8 = "",
     /// The plan step and the net of the worker.
     detail: []const u8 = "",
@@ -81,6 +86,8 @@ pub const Worker = struct {
     name: []const u8 = "",
     id: []const u8,
     description: []const u8 = "",
+    /// Start brief shown in place of description when no explicit description is set.
+    task: []const u8 = "",
     state: workers.State,
     /// Full lifecycle and usage snapshot when S8 fields are available.
     snapshot: ?worker_activity.Snapshot = null,
@@ -192,6 +199,16 @@ pub fn worker_view(worker: Worker, buffers: *Buffers) View {
 
     if (body.len == 0) body = "No current activity.";
 
+    const desc = trim_blank(worker.description);
+    const task = trim_blank(worker.task);
+    const summary = if (desc.len > 0) desc else task;
+    const summary_kind: DescriptionKind = if (desc.len > 0)
+        .description
+    else if (task.len > 0)
+        .task
+    else
+        .none;
+
     return .{
         .kind = worker_activity.worker_metadata_label(snap, &buffers.kind),
         .role_icon = worker_activity.worker_role_icon(snap.role, snap.specialty),
@@ -199,10 +216,8 @@ pub fn worker_view(worker: Worker, buffers: *Buffers) View {
         .identity = identity,
         .stats = stats,
         .metadata = metadata,
-        .description = if (worker.description.len > 0)
-            worker.description
-        else
-            "No description available.",
+        .description = summary,
+        .description_kind = summary_kind,
         .progress = worker.progress,
         .detail = worker.now.detail,
         .detail_color = if (worker.now.net_failed) .danger else .muted,
@@ -308,6 +323,7 @@ pub fn oracle_view(oracle: Oracle, buffers: *Buffers) View {
     }
     if (body.len == 0) body = "No current activity.";
 
+    const desc = trim_blank(oracle.description);
     return .{
         .kind = "Oracle",
         .role_icon = worker_activity.worker_role_icon(.oracle, .unknown),
@@ -315,10 +331,8 @@ pub fn oracle_view(oracle: Oracle, buffers: *Buffers) View {
         .identity = identity,
         .stats = buffers.stats[0..stats_len],
         .metadata = metadata,
-        .description = if (oracle.description.len > 0)
-            oracle.description
-        else
-            "No description available.",
+        .description = desc,
+        .description_kind = if (desc.len > 0) .description else .none,
         .heading = heading,
         .body = body,
         .footer = "Click to open conversation",
@@ -387,25 +401,63 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
     const small = ctx.label_size(.{ .role = .small }, "H").height;
     const medium = ctx.label_size(.{ .role = .medium }, "H").height;
     const identity_height: f32 = if (view.identity.len > 0) small else 0;
+    const detail_height: f32 = if (view.detail.len > 0) small else 0;
     const chrome = 2 * pad + medium + identity_height +
-        @as(f32, @floatFromInt(4 + stats_lines.count)) * small + 2 * gap_run + gap_reply;
+        @as(f32, @floatFromInt(4 + stats_lines.count)) * small +
+        gap_run + gap_reply + detail_height;
     const available = frame.height - 2 * margin - chrome;
-    if (available < small) return;
+    if (available < 0) return;
 
     var description_buffer: [LINE_BYTES_MAX]u8 = undefined;
-    const description = joined(&description_buffer, "Description", view.description);
+    var description: []const u8 = "";
     var wrap_bytes: [WRAP_BYTES_MAX]u8 = undefined;
     var wrap_memory: std.heap.FixedBufferAllocator = .init(&wrap_bytes);
     const scratch = wrap_memory.allocator();
     var pieces: std.ArrayList(Piece) = .empty;
-    const runs = [_]ymui.text_wrap.Run{.{
-        .start = 0,
-        .len = @intCast(description.len),
-        .role = .small,
-    }};
-    try ymui.text_wrap.wrap(scratch, ctx.measure.?, description, &runs, inner, &pieces);
-    const fit_lines: usize = @intFromFloat(@floor(available / small));
-    const count = @min(pieces.items.len, DESCRIPTION_LINES_MAX, fit_lines);
+    var count: usize = 0;
+    var desc_more = false;
+    const has_desc = view.description.len > 0 and view.description_kind != .none;
+    if (has_desc and available >= gap_run + small) {
+        const desc_avail = available - gap_run;
+        const fit_lines: usize = @intFromFloat(@floor(desc_avail / small));
+        switch (view.description_kind) {
+            .task => {
+                const wrapped_task = try wrap_task(
+                    scratch,
+                    ctx.measure.?,
+                    &description_buffer,
+                    view.description,
+                    inner,
+                    &pieces,
+                );
+                description = wrapped_task.bytes;
+                count = @min(pieces.items.len, TASK_LINES_MAX, fit_lines);
+                desc_more = wrapped_task.more or count < pieces.items.len;
+            },
+            .description, .none => {
+                description = joined(&description_buffer, "Description", view.description);
+                const runs = [_]ymui.text_wrap.Run{.{
+                    .start = 0,
+                    .len = @intCast(description.len),
+                    .role = .small,
+                }};
+                try ymui.text_wrap.wrap(
+                    scratch,
+                    ctx.measure.?,
+                    description,
+                    &runs,
+                    inner,
+                    &pieces,
+                );
+                count = @min(pieces.items.len, DESCRIPTION_LINES_MAX, fit_lines);
+                desc_more = count < pieces.items.len;
+            },
+        }
+    }
+    const desc_height: f32 = if (count > 0)
+        gap_run + @as(f32, @floatFromInt(count)) * small
+    else
+        0;
 
     var prog_pieces: std.ArrayList(Piece) = .empty;
     var prog_count: usize = 0;
@@ -415,8 +467,15 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
             .len = @intCast(view.progress.len),
             .role = .small,
         }};
-        ymui.text_wrap.wrap(scratch, ctx.measure.?, view.progress, &prog_runs, inner, &prog_pieces) catch {};
-        const remaining = available - @as(f32, @floatFromInt(count)) * small - gap_run;
+        ymui.text_wrap.wrap(
+            scratch,
+            ctx.measure.?,
+            view.progress,
+            &prog_runs,
+            inner,
+            &prog_pieces,
+        ) catch {};
+        const remaining = available - desc_height - gap_run;
         if (remaining >= small) {
             const prog_fit: usize = @intFromFloat(@floor(remaining / small));
             prog_count = @min(prog_pieces.items.len, prog_fit);
@@ -427,9 +486,7 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
     else
         0;
 
-    const detail_height: f32 = if (view.detail.len > 0) small else 0;
-    const height = chrome + @as(f32, @floatFromInt(count)) * small + progress_height +
-        detail_height;
+    const height = chrome + desc_height + progress_height;
     const y = std.math.clamp(row.y, margin, @max(margin, frame.height - margin - height));
 
     _ = try ymui.Overlay.new()
@@ -456,7 +513,7 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
         .stats = &stats_lines,
         .description = description,
         .pieces = pieces.items[0..count],
-        .more = count < pieces.items.len,
+        .more = desc_more,
         .progress = prog_pieces.items[0..prog_count],
         .progress_more = prog_count < prog_pieces.items.len,
     };
@@ -466,6 +523,55 @@ pub fn draw(ctx: *Context, row: Rect, view: View, gap_run: f32, gap_reply: f32) 
 fn trim_prefix(text: []const u8, prefix: []const u8) []const u8 {
     if (std.mem.startsWith(u8, text, prefix)) return text[prefix.len..];
     return text;
+}
+
+fn trim_blank(text: []const u8) []const u8 {
+    return std.mem.trim(u8, text, " \t\r\n");
+}
+
+const WrappedTask = struct {
+    bytes: []const u8,
+    more: bool,
+};
+
+/// Wrap the first 1 or 2 non-empty lines of a worker start brief as "Task: …", keeping
+/// line breaks and marking truncation when more text remains.
+fn wrap_task(
+    scratch: std.mem.Allocator,
+    measure: ymui.context.MeasureText,
+    buffer: *[LINE_BYTES_MAX]u8,
+    task: []const u8,
+    inner: f32,
+    pieces: *std.ArrayList(Piece),
+) std.mem.Allocator.Error!WrappedTask {
+    var used: usize = 0;
+    var more = false;
+    var line_idx: usize = 0;
+    var it = std.mem.splitScalar(u8, task, '\n');
+    while (it.next()) |raw_line| {
+        const trimmed = trim_blank(raw_line);
+        if (trimmed.len == 0) continue;
+        if (pieces.items.len >= TASK_LINES_MAX) {
+            more = true;
+            break;
+        }
+        const start = used;
+        if (line_idx == 0) {
+            const head = std.mem.print(buffer[used..], "Task: ", .{}) catch break;
+            used += head.len;
+        }
+        const rest = inline_text(buffer[used..], trimmed);
+        if (rest.len < trimmed.len) more = true;
+        used += rest.len;
+        const runs = [_]ymui.text_wrap.Run{.{
+            .start = @intCast(start),
+            .len = @intCast(used - start),
+            .role = .small,
+        }};
+        try ymui.text_wrap.wrap(scratch, measure, buffer[0..used], &runs, inner, pieces);
+        line_idx += 1;
+    }
+    return .{ .bytes = buffer[0..used], .more = more };
 }
 
 /// The content of one card; the slices live until `mount` returns.
@@ -500,9 +606,11 @@ const Card = struct {
         for (0..card.stats.count) |index| {
             _ = column.child(line(ctx, card.stats.slice(index), .small, .muted, true, inner));
         }
-        _ = column.child(line(ctx, view.metadata, .small, view.status_color, true, inner))
-            .child(space(card.gap_run));
-        wrapped(ctx, column, card.description, card.pieces, card.more, inner);
+        _ = column.child(line(ctx, view.metadata, .small, view.status_color, true, inner));
+        if (card.pieces.len > 0) {
+            _ = column.child(space(card.gap_run));
+            wrapped(ctx, column, card.description, card.pieces, card.more, inner);
+        }
         if (card.progress.len > 0) {
             _ = column.child(space(card.gap_run));
             wrapped(ctx, column, view.progress, card.progress, card.progress_more, inner);
@@ -747,7 +855,8 @@ test "sidebar_card: real adapters give the reference card texts" {
     };
     var v = worker_view(w, &bufs);
     try testing.expectEqualStrings("supervisor", v.kind);
-    try testing.expectEqualStrings("No description available.", v.description);
+    try testing.expectEqualStrings("", v.description);
+    try testing.expectEqual(.none, v.description_kind);
     try testing.expectEqualStrings("Original result", v.body);
     try testing.expectEqualStrings("Result", v.heading);
 
@@ -777,7 +886,8 @@ test "sidebar_card: real adapters give the reference card texts" {
     }, &bufs);
     try testing.expectEqualStrings("Worker", v.kind);
     try testing.expectEqualStrings("cost unknown", v.stats);
-    try testing.expectEqualStrings("No description available.", v.description);
+    try testing.expectEqualStrings("", v.description);
+    try testing.expectEqual(.none, v.description_kind);
     try testing.expectEqual(.muted, v.status_color);
 
     var oracle: Oracle = .{
@@ -794,7 +904,8 @@ test "sidebar_card: real adapters give the reference card texts" {
     try testing.expectEqualStrings("Oracle", v.kind);
     try testing.expectEqualStrings("Oracle's actual name", v.title);
     try testing.expectEqualStrings("No current activity.", v.body);
-    try testing.expectEqualStrings("No description available.", v.description);
+    try testing.expectEqualStrings("", v.description);
+    try testing.expectEqual(.none, v.description_kind);
     try testing.expectEqualStrings("estimated <$0.01 · ctx 38% · 12k in / 1.1k out", v.stats);
     try testing.expectEqualStrings("Click to open conversation", v.footer);
     oracle.failed = true;
@@ -834,4 +945,39 @@ test "sidebar_card: pack_stats wraps logical parts without splitting numbers fro
     try testing.expectEqual(@as(usize, 2), lines.count);
     try testing.expectEqualStrings("…", lines.slice(0));
     try testing.expectEqualStrings("$0.05", lines.slice(1));
+}
+
+test "sidebar_card: worker_view falls back to task brief and omits empty description" {
+    var bufs: Buffers = .{};
+    const from_task = worker_view(.{
+        .title = "Cleanup",
+        .id = "yw_task",
+        .task = "  Find stale worktrees\nKeep uncommitted edits  ",
+        .state = .running,
+    }, &bufs);
+    try testing.expectEqual(.task, from_task.description_kind);
+    try testing.expectEqualStrings(
+        "Find stale worktrees\nKeep uncommitted edits",
+        from_task.description,
+    );
+
+    const explicit = worker_view(.{
+        .title = "Cleanup",
+        .id = "yw_desc",
+        .description = "Explicit description",
+        .task = "Ignored when description is set",
+        .state = .running,
+    }, &bufs);
+    try testing.expectEqual(.description, explicit.description_kind);
+    try testing.expectEqualStrings("Explicit description", explicit.description);
+
+    const blank = worker_view(.{
+        .title = "Cleanup",
+        .id = "yw_blank",
+        .description = "   ",
+        .task = "\n\t  ",
+        .state = .running,
+    }, &bufs);
+    try testing.expectEqual(.none, blank.description_kind);
+    try testing.expectEqualStrings("", blank.description);
 }

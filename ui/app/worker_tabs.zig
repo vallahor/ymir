@@ -107,6 +107,8 @@ const TITLE_BYTES_MAX = @import("app.zig").TITLE_BYTES_MAX;
 const DISPLAY_BYTES_MAX = 96;
 /// The host's limit of `display_description` (server/src/workers/tools.zig: "≤320 bytes").
 const DESCRIPTION_BYTES_MAX = 320;
+/// Bounded start brief kept per worker for hover cards and task-only plan popups.
+const TASK_BYTES_MAX = 512;
 const PLAN_LABEL_BYTES_MAX = "P step ".len + 2 * 19; // Two positive i64 values.
 const AGENT_BYTES_MAX = 32;
 const MODEL_BYTES_MAX = 64;
@@ -169,6 +171,7 @@ pub const Meta = struct {
     thinking: InlineText(THINKING_BYTES_MAX) = .{},
     of: InlineText(ID_MAX) = .{},
     parent_id: InlineText(ID_MAX) = .{},
+    task: InlineText(TASK_BYTES_MAX) = .{},
     result: InlineText(RESULT_BYTES_MAX) = .{},
     tool_call: InlineText(TOOL_CALL_BYTES_MAX) = .{},
     tool_since_ms: i64 = 0,
@@ -217,6 +220,7 @@ pub const Meta = struct {
         if (data.model.len > 0) meta.model.set(data.model);
         if (data.of.len > 0) meta.of.set(data.of);
         if (data.parent_id.len > 0) meta.parent_id.set(data.parent_id);
+        if (data.task.len > 0) meta.task.set(data.task);
         const held_by = worker_activity.HeldBy.parse(data.held_by);
         if (held_by != .none and held_by != .user) meta.held.set(data.held_reason);
         if (data.step) |step| meta.step = @intCast(std.math.clamp(step, 0, std.math.maxInt(u32)));
@@ -345,6 +349,7 @@ pub const BackgroundMeta = struct {
     name: InlineText(AGENT_BYTES_MAX) = .{},
     of: InlineText(ID_MAX) = .{},
     parent_id: InlineText(ID_MAX) = .{},
+    task: InlineText(DESCRIPTION_BYTES_MAX) = .{},
 };
 
 const Identity = struct {
@@ -667,6 +672,7 @@ pub const Background = struct {
             if (entry.name.len > 0) bg_meta.name.set(entry.name);
             if (entry.of.len > 0) bg_meta.of.set(entry.of);
             if (entry.parent_id.len > 0) bg_meta.parent_id.set(entry.parent_id);
+            if (entry.task.len > 0) bg_meta.task.set(entry.task);
             self.meta[self.count] = bg_meta;
             self.count += 1;
         }
@@ -870,8 +876,12 @@ pub const Tabs = struct {
             self.cleanup_plan[i] = false;
         }
         self.states[i] = next;
+        const prev_task = self.meta[i].task;
         const incoming_meta = Meta.from_wire(data);
         self.meta[i] = incoming_meta;
+        if (self.meta[i].task.len == 0 and prev_task.len > 0) {
+            self.meta[i].task = prev_task;
+        }
         if (self.meta[i].ctx_window <= 0 and self.meta[i].model.len > 0) {
             self.meta[i].ctx_window = worker_activity.model_window(&.{}, self.meta[i].model.get());
         }

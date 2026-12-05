@@ -257,16 +257,18 @@ test "sidebar worker card: hover shows the card beside the row, line by line" {
     // margin 8 to the right of the row, at the row's top.
     try T.expectApproxEqAbs(row.x + row.width + 8, card.x, 1);
     try T.expectApproxEqAbs(row.y, card.y, 1);
-    // i18n: wk_role_worker, wtip_unnamed_worker, wbar_status, wtip_description,
-    // wtip_no_description, wtip_failed, wtip_no_activity, wtip_click (src/i18n/i18n.odin).
+    // Without description or task brief, no Description row is shown.
     const lines = [_][]const u8{
         "Worker",
         "Unnamed worker",
         "Failed",
-        "Description: No description available.",
         "Why it failed: No current activity.",
         "Click to open its transcript",
     };
+    try T.expectError(
+        error.TextNotFound,
+        s.text_box("worker_card", "Description: No description available."),
+    );
     var bottom = card.y;
     for (lines) |line| {
         const box = try s.text_box("worker_card", line);
@@ -1181,4 +1183,40 @@ test "sidebar worker rows: a running worker shows its git counts; no counts show
     try T.expectEqual(.danger, try text_color(&s, "child_0_0", "-8"));
     try T.expectError(error.TextNotFound, s.text_box("child_0_0", "—"));
     _ = try s.text_box("child_0_1", "—");
+}
+
+test "sidebar worker card: task brief replaces empty description up to 2 lines" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try s.app.set_current("root");
+    try s.load_workers(&.{
+        .{
+            .session = "with_task",
+            .state = "running",
+            .task = "Investigate stale worktrees\nKeep uncommitted edits safe\nThird line cut",
+        },
+        .{
+            .session = "empty_task",
+            .state = "failed",
+        },
+    });
+    try s.t.move_to(s.ctx, "child_0_0");
+    try s.frame();
+    try T.expect(s.shown("worker_card"));
+    _ = try s.text_box("worker_card", "Task: Investigate stale worktrees");
+    _ = try s.text_box("worker_card", "Keep uncommitted edits safe…");
+    try T.expectError(error.TextNotFound, s.text_box("worker_card", "Third line cut"));
+    try T.expectError(
+        error.TextNotFound,
+        s.text_box("worker_card", "Description: No description available."),
+    );
+
+    try s.t.move_to(s.ctx, "child_0_1");
+    try s.frame();
+    try T.expect(s.shown("worker_card"));
+    try T.expectError(
+        error.TextNotFound,
+        s.text_box("worker_card", "Description: No description available."),
+    );
 }
