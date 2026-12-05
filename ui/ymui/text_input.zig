@@ -40,6 +40,8 @@ pub const TextBuffer = struct {
     /// The caller recorded its change of the text as an undo step: with `caret_to` the undo
     /// steps stay.
     undo_kept: bool = false,
+    /// Monotonic counter incremented on every buffer mutation to avoid redundant chip syncs.
+    version: u64 = 0,
 
     pub fn init(bytes: []u8) TextBuffer {
         assert(bytes.len <= std.math.maxInt(u32));
@@ -56,6 +58,7 @@ pub const TextBuffer = struct {
         buffer.len = @intCast(value.len);
         buffer.caret_to = buffer.len;
         buffer.typed_prefix = 0;
+        buffer.version +%= 1;
     }
 
     /// Replaces the bytes from `start` to `end` with `value`, cut at a codepoint boundary to
@@ -87,6 +90,7 @@ pub const TextBuffer = struct {
             buffer.typed_prefix = if (origin == .typing or fit == 0) new_end + tail else start;
         }
         assert(buffer.typed_prefix <= buffer.len);
+        buffer.version +%= 1;
         return fit;
     }
 
@@ -133,6 +137,7 @@ const Rows = struct {
     chips: ?text_edit.Chips = null,
     chip_hook: ?ChipHook = null,
     caret: u32 = 0,
+    chip_cursor: ChipCursor = .{},
 
     fn init(text: []const u8) Rows {
         return .{ .hard_end = line_end(text, 0) };
@@ -170,6 +175,7 @@ const Rows = struct {
                 rows.chips,
                 rows.chip_hook,
                 rows.caret,
+                &rows.chip_cursor,
             )
         else
             rows.hard_end;
@@ -228,6 +234,74 @@ fn grapheme_after(
 
 /// Keep whitespace editable (unlike display-only wrapping). Break after the last fitting
 /// separator, or between renderer graphemes in a word wider than the field.
+/// Forward cursor for atomic and visual chip lookups across monotonically advancing rows.
+/// Falls back cleanly when a word-wrap break rewinds `from` before `queried_from`.
+const ChipCursor = struct {
+    atomic_known: bool = false,
+    atomic_from: u32 = 0,
+    atomic: ?text_edit.Range = null,
+    visual_known: bool = false,
+    visual_from: u32 = 0,
+    visual: ?text_edit.Range = null,
+
+    fn peek_atomic(
+        cursor: *ChipCursor,
+        chips: ?text_edit.Chips,
+        text: []const u8,
+        from: u32,
+    ) ?text_edit.Range {
+        const c = chips orelse return null;
+        if (cursor.atomic_known and from >= cursor.atomic_from) {
+            const chip = cursor.atomic orelse return null;
+            if (chip.start >= from) return chip;
+        }
+        cursor.atomic = c.next(text, from);
+        cursor.atomic_from = from;
+        cursor.atomic_known = true;
+        return cursor.atomic;
+    }
+
+    fn peek_visual(
+        cursor: *ChipCursor,
+        hook: ?ChipHook,
+        text: []const u8,
+        from: u32,
+        caret: u32,
+    ) ?text_edit.Range {
+        const h = hook orelse return null;
+        const find_fn = h.find orelse return null;
+        if (cursor.visual_known and from >= cursor.visual_from) {
+            const chip = cursor.visual orelse return null;
+            if (chip.start >= from) return chip;
+        }
+        cursor.visual = find_fn(h.context, text, from, caret);
+        cursor.visual_from = from;
+        cursor.visual_known = true;
+        return cursor.visual;
+    }
+
+    fn peek(
+        cursor: *ChipCursor,
+        chips: ?text_edit.Chips,
+        hook: ?ChipHook,
+        text: []const u8,
+        from: u32,
+        caret: u32,
+    ) ?text_edit.Range {
+        return earliest_chip(
+            cursor.peek_atomic(chips, text, from),
+            cursor.peek_visual(hook, text, from, caret),
+        );
+    }
+};
+
+fn earliest_chip(a_opt: ?text_edit.Range, b_opt: ?text_edit.Range) ?text_edit.Range {
+    const a = a_opt orelse return b_opt;
+    const b = b_opt orelse return a;
+    if (a.start != b.start) return if (a.start < b.start) a else b;
+    return if (a.end >= b.end) a else b;
+}
+
 fn soft_end(
     ctx: *const Context,
     text: []const u8,
@@ -238,19 +312,25 @@ fn soft_end(
     chips: ?text_edit.Chips,
     hook: ?ChipHook,
     caret: u32,
+    cursor: *ChipCursor,
 ) u32 {
     const custom_w = hook != null and hook.?.width != null;
+    const first_atomic = if (custom_w) cursor.peek_atomic(chips, text, start) else null;
+    const first_visual = if (custom_w) cursor.peek_visual(hook, text, start, caret) else null;
+    const first_chip = earliest_chip(first_atomic, first_visual);
+    const line_has_chip = first_chip != null and first_chip.?.start < end;
+    const span_chips = if (first_atomic != null and first_atomic.?.start < end) chips else null;
     var at = start;
     var word = start;
     while (at < end) {
         var next = grapheme_after(ctx, role, text, at, end);
-        if (custom_w) {
-            if (next_visual_chip(chips, hook, text, at, caret)) |chip| {
+        if (line_has_chip) {
+            if (cursor.peek(span_chips, hook, text, at, caret)) |chip| {
                 if (chip.start == at and chip.end <= end) next = chip.end;
             }
         }
-        const used = if (custom_w)
-            span_width(ctx, role, text, start, next, false, chips, hook, caret)
+        const used = if (line_has_chip and next > first_chip.?.start)
+            span_width(ctx, role, text, start, next, false, span_chips, hook, caret)
         else
             ctx.text_size(role, text[start..next]).width;
         if (used > width) {
@@ -486,7 +566,21 @@ pub const ChipHook = struct {
     draw: *const fn (*anyopaque, *Context, []const u8, Id, u32, metrics.LabelType) Error!bool,
     find: ?*const fn (*anyopaque, []const u8, u32, u32) ?text_edit.Range = null,
     width: ?*const fn (*anyopaque, *const Context, metrics.TextRole, []const u8) f32 = null,
+    sync: ?*const fn (*anyopaque, []const u8) void = null,
 };
+
+fn sync_visual_chips(
+    hook: ?ChipHook,
+    text: []const u8,
+    version: u64,
+    synced_version: *?u64,
+) void {
+    if (synced_version.* == version) return;
+    const h = hook orelse return;
+    const sync_fn = h.sync orelse return;
+    sync_fn(h.context, text);
+    synced_version.* = version;
+}
 
 /// During this call the owner formats a matched path for insertion at the current caret.
 /// Null refuses the drop. The supplied scratch never aliases the text being edited.
@@ -793,6 +887,7 @@ fn draw_input(
     const inset_y: f32 = @floatFromInt(element.box_padding(&ctx.metrics, padding_y, border));
     const caret_width: f32 = @floatFromInt(ctx.metrics.border(.thin));
     var gutter = gutter_width(ctx, options, buffer);
+    var synced_version: ?u64 = null;
     if (hit.target) |target| {
         const origin: Point = .{
             .x = target.box.x + inset_x + gutter,
@@ -801,6 +896,7 @@ fn draw_input(
         var previous = options;
         previous.wrap_width = edit.previous_wrap_width;
         previous.presentation = if (edit.previous_masked) .password else .plain;
+        sync_visual_chips(previous.chip_hook, buffer.text(), buffer.version, &synced_version);
         pointer(ctx, src, target, buffer.text(), edit, origin, line_height, previous);
     }
     edit.previous_wrap_width = options.wrap_width;
@@ -812,7 +908,7 @@ fn draw_input(
             result.prefix_since = @intCast(ctx.frame_events().len);
         }
     } else if (hit.focused or (!options.disabled and options.drop_hook != null)) {
-        result = keys(ctx, src, buffer, edit, options, hit.focused);
+        result = keys(ctx, src, buffer, edit, options, hit.focused, &synced_version);
         if (result.changed) gutter = gutter_width(ctx, options, buffer);
     }
     result.id = id;
@@ -835,11 +931,15 @@ fn draw_input(
             buffer.bytes[pending_start..][0..pending_tail],
         );
         @memcpy(buffer.bytes[pending_start..][0..pending.len], pending);
+        buffer.version +%= 1;
     }
-    defer if (pending.len > 0) @memmove(
-        buffer.bytes[pending_start..][0..pending_tail],
-        buffer.bytes[pending_start + pending.len ..][0..pending_tail],
-    );
+    defer if (pending.len > 0) {
+        @memmove(
+            buffer.bytes[pending_start..][0..pending_tail],
+            buffer.bytes[pending_start + pending.len ..][0..pending_tail],
+        );
+        buffer.version +%= 1;
+    };
     const shown = buffer.bytes[0 .. buffer.len + pending.len];
     // The view and the caret stand at the IME's cursor in the composition.
     const caret_kept = edit.caret;
@@ -855,6 +955,7 @@ fn draw_input(
     // The view follows the caret.
     var view = if (result.changed) unfolded(options) else options;
     if (!masked) view.presentation = .plain;
+    sync_visual_chips(view.chip_hook, shown, buffer.version, &synced_version);
     if (frame.grow) |bounds| {
         view.lines = fitted_lines(ctx, shown, view, bounds, edit.caret);
     }
@@ -1077,10 +1178,7 @@ fn next_visual_chip(
         if (h.find) |find_fn| find_fn(h.context, text, from, caret) else null
     else
         null;
-    const a = atomic orelse return visual;
-    const b = visual orelse return a;
-    if (a.start != b.start) return if (a.start < b.start) a else b;
-    return if (a.end >= b.end) a else b;
+    return earliest_chip(atomic, visual);
 }
 
 /// Visual width of `text[start..end]`, substituting `hook.width` for complete rendered chips.
@@ -1527,23 +1625,35 @@ fn nearest(
         return start + at;
     }
     const custom_w = options.chip_hook != null and options.chip_hook.?.width != null;
+    var cursor: ChipCursor = .{};
+    const first_atomic = if (custom_w) cursor.peek_atomic(options.chips, text, start) else null;
+    const first_visual = if (custom_w)
+        cursor.peek_visual(options.chip_hook, text, start, caret)
+    else
+        null;
+    const first_chip = earliest_chip(first_atomic, first_visual);
+    const line_has_chip = first_chip != null and first_chip.?.start < end;
+    const span_chips = if (first_atomic != null and first_atomic.?.start < end)
+        options.chips
+    else
+        null;
     var at = start;
     while (at < end) {
         var next = if (options.wrap_width != null)
             grapheme_after(ctx, role, text, at, end)
         else
             next_boundary(text, at);
-        if (custom_w) {
-            if (next_visual_chip(options.chips, options.chip_hook, text, at, caret)) |chip| {
+        if (line_has_chip) {
+            if (cursor.peek(span_chips, options.chip_hook, text, at, caret)) |chip| {
                 if (chip.start == at and chip.end <= end) next = chip.end;
             }
         }
-        const left = if (custom_w)
-            span_width(ctx, role, text, start, at, false, options.chips, options.chip_hook, caret)
+        const left = if (line_has_chip and at > first_chip.?.start)
+            span_width(ctx, role, text, start, at, false, span_chips, options.chip_hook, caret)
         else
             ctx.text_size(role, text[start..at]).width;
-        const right = if (custom_w)
-            span_width(ctx, role, text, start, next, false, options.chips, options.chip_hook, caret)
+        const right = if (line_has_chip and next > first_chip.?.start)
+            span_width(ctx, role, text, start, next, false, span_chips, options.chip_hook, caret)
         else
             ctx.text_size(role, text[start..next]).width;
         if (x < (left + right) / 2) break;
@@ -1620,6 +1730,7 @@ fn keys(
     edit: *Edit,
     options: InputOptions,
     focused: bool,
+    synced_version: *?u64,
 ) InputResult {
     var result: InputResult = .{};
     var composing = ctx.composing_at_begin;
@@ -1710,6 +1821,12 @@ fn keys(
                     composing = false;
                 }
                 const current = if (result.changed) unfolded(options) else options;
+                sync_visual_chips(
+                    current.chip_hook,
+                    buffer.text(),
+                    buffer.version,
+                    synced_version,
+                );
                 if (key_edit(ctx, buffer, edit, key, current, &result)) ctx.handle(event, src);
             },
             else => {},
