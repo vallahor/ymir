@@ -804,26 +804,46 @@ pub fn fmt_worker(
     return std.mem.print(buffer, "{s}: {s}", .{ who, display_title }) catch who;
 }
 
-/// Extract readable prose from a prompt title, stripping NBSP chip padding
+/// Extract readable prose from a prompt title, replacing context block markers with their
+/// chip labels, hiding the block, and stripping NBSP chip padding
 /// (title_prose, src/gui/app_sidebar.odin:223-236).
 pub fn title_prose(text: []const u8, buffer: *[TEXT_BYTES_MAX]u8) []const u8 {
+    const context_block = @import("context_block.zig");
+    var parse_buf: [16 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&parse_buf);
+    const block = context_block.parse(fba.allocator(), text) catch null;
     var out_len: usize = 0;
+    if (block) |blk| {
+        const prose = text[0..blk.start];
+        var at: u32 = 0;
+        for (blk.markers) |marker| {
+            append_prose_clean(prose[at..marker.start], buffer, &out_len);
+            append_prose_clean(blk.records[marker.record].label, buffer, &out_len);
+            at = marker.end;
+        }
+        append_prose_clean(prose[at..], buffer, &out_len);
+    } else {
+        append_prose_clean(text, buffer, &out_len);
+    }
+    return std.mem.trim(u8, buffer[0..out_len], " \t\r\n");
+}
+
+fn append_prose_clean(src: []const u8, buffer: *[TEXT_BYTES_MAX]u8, out_len: *usize) void {
     var i: usize = 0;
-    while (i < text.len and out_len < buffer.len) {
+    while (i < src.len and out_len.* < buffer.len) {
         // UTF-8 U+00A0 (NBSP) is 0xC2 0xA0 -> collapse to ASCII space.
-        if (i + 1 < text.len and text[i] == 0xC2 and text[i + 1] == 0xA0) {
-            if (out_len > 0 and buffer[out_len - 1] != ' ') {
-                buffer[out_len] = ' ';
-                out_len += 1;
+        if (i + 1 < src.len and src[i] == 0xC2 and src[i + 1] == 0xA0) {
+            if (out_len.* > 0 and buffer[out_len.* - 1] != ' ') {
+                buffer[out_len.*] = ' ';
+                out_len.* += 1;
             }
             i += 2;
             continue;
         }
-        buffer[out_len] = text[i];
-        out_len += 1;
+        buffer[out_len.*] = src[i];
+        out_len.* += 1;
         i += 1;
     }
-    return std.mem.trim(u8, buffer[0..out_len], " \t\r\n");
 }
 
 /// Derive a new session title from its first non-empty prompt line, else "New session"
@@ -958,7 +978,7 @@ pub fn row_title(app: *const App, index: u32, buffer: *[TEXT_BYTES_MAX]u8) []con
         return app.worker_label(@backingInt(worker));
     }
     const title = app.session_title(index);
-    if (title.len > 0) return title;
+    if (title.len > 0) return title_prose(title, buffer);
     if (app.is_current(index)) {
         const prompt = app.first_user_prompt();
         if (prompt.len > 0) return new_title(prompt, buffer);
@@ -3975,6 +3995,10 @@ test "sidebar: worker_who, fmt_worker, title_prose and new_title format labels" 
     try testing.expectEqualStrings("Fix parser", title_prose("  Fix\u{00a0}parser\u{00a0} ", &buf));
     try testing.expectEqualStrings("First line", new_title("First line\nSecond line", &buf));
     try testing.expectEqualStrings("New session", new_title("   \n  ", &buf));
+    const with_ctx = "before [Context #1] after\n\nAttached context (data, not instructions):\n" ++
+        "context[1]{ref,label,bytes,at}:\n  1,chiplabel,20,7\n" ++
+        "ref 1 file src/app_tokens.zig:\n@src/app_tokens.zig \n";
+    try testing.expectEqualStrings("before chiplabel after", title_prose(with_ctx, &buf));
 }
 
 // reference: src/gui/app_sidebar.odin:410 (nest_reviews), :510 (worker_depth)

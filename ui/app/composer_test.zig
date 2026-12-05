@@ -2364,3 +2364,135 @@ test "composer pixels: the text after a cite chip keeps one gap in every layout"
     try testing.expectEqual(wide.y, (screen.ctx.box_of(wide_id) orelse
         return error.MissingChip).y);
 }
+
+test "composer chips: file path @reference draws chip with language icon and aligned caret" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 640, .height = 400 }, 1));
+    defer screen.deinit();
+    try screen.t.write_text("check @ui/app/timeline_view_test.zig ");
+    try screen.settle();
+    try testing.expectEqualStrings(
+        "check @ui/app/timeline_view_test.zig ",
+        screen.app.composer.text(),
+    );
+    const chip_id = screen.ctx.find_tag("file_mention_chip") orelse return error.MissingChip;
+    const chip = screen.ctx.box_of(chip_id) orelse return error.MissingChip;
+    var saw_zig = false;
+    for (screen.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        const data = screen.ctx.data.items[@backingInt(cmd.data)];
+        if (data.file_icon == .zig) saw_zig = true;
+    }
+    try testing.expect(saw_zig);
+    const caret = (screen.ctx.extras.caret orelse return error.MissingCaret).box;
+    try testing.expectApproxEqAbs(chip.x + chip.width + 2 + 8, caret.x, 1.0);
+}
+
+test "composer chips: quote chip draws message_square icon and restores on recall and edit" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 640, .height = 400 }, 1));
+    defer screen.deinit();
+    _ = try screen.app.composer.append_cite(gpa, "> quoted alpha\n\n", 0);
+    try screen.settle();
+    var saw_msg_icon = false;
+    for (screen.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        const data = screen.ctx.data.items[@backingInt(cmd.data)];
+        if (data.icon == .message_square and data.file_icon == null) saw_msg_icon = true;
+    }
+    try testing.expect(saw_msg_icon);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const sent = try screen.app.composer.send_text(arena_state.allocator());
+    try testing.expect(std.mem.find(u8, sent, "ref 1 quote:\n") != null);
+    try screen.app.composer.push_history(gpa, sent);
+    screen.app.composer.sent();
+    try screen.app.composer.history_up(gpa);
+    try testing.expect(std.mem.find(u8, screen.app.composer.text(), "[Context #1]") == null);
+    try testing.expect(std.mem.find(u8, screen.app.composer.text(), "Quote") != null);
+}
+
+test "composer chips: diff line range chip draws language icon and restores on recall" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 640, .height = 400 }, 1));
+    defer screen.deinit();
+    const env = "<diff-ref file=\"src/main.zig\" lines=\"3-4\">\n+a\n b\n</diff-ref>";
+    const chip = (try screen.app.composer.tokens.add_diff(
+        gpa,
+        "main.zig L3–4",
+        env,
+        "src/main.zig",
+        .{ .first = 3, .last = 4, .old = false },
+    )).?;
+    screen.app.composer.set_text(chip);
+    try screen.settle();
+    var saw_zig = false;
+    for (screen.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        const data = screen.ctx.data.items[@backingInt(cmd.data)];
+        if (data.file_icon == .zig) saw_zig = true;
+    }
+    try testing.expect(saw_zig);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const sent = try screen.app.composer.send_text(arena_state.allocator());
+    try screen.app.composer.push_history(gpa, sent);
+    screen.app.composer.sent();
+    try screen.app.composer.history_up(gpa);
+    try testing.expect(std.mem.find(u8, screen.app.composer.text(), "[Context #1]") == null);
+    try testing.expect(std.mem.find(u8, screen.app.composer.text(), "main.zig") != null);
+}
+
+test "composer chips: image chip draws image icon and queue edit/restore restores context chips" {
+    const png_1x1 = "\x89PNG\r\n\x1a\n" ++
+        "\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde" ++
+        "\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef" ++
+        "\x00\x00\x00\x00IEND\xaeB`\x82";
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 640, .height = 400 }, 1));
+    defer screen.deinit();
+    _ = try screen.app.composer.append_cite(gpa, "> first quote\n\n", 0);
+    var img_buf: [256]u8 = undefined;
+    const img_tok = try screen.app.composer.images.insert(gpa, &img_buf, .{
+        .source = "shot.png",
+        .data = png_1x1,
+        .text = screen.app.composer.text(),
+        .caret = screen.app.composer.len,
+    });
+    try testing.expect(try screen.app.composer.insert_at_caret(gpa, img_tok, 0));
+    try screen.settle();
+    var saw_image_icon = false;
+    var saw_quote_icon = false;
+    for (screen.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        const data = screen.ctx.data.items[@backingInt(cmd.data)];
+        if (data.file_icon == .image) saw_image_icon = true;
+        if (data.icon == .message_square and data.file_icon == null) saw_quote_icon = true;
+    }
+    try testing.expect(saw_image_icon);
+    try testing.expect(saw_quote_icon);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const input = try screen.app.composer.input_for(
+        arena_state.allocator(),
+        screen.app.composer.text(),
+    );
+    try testing.expect(std.mem.find(u8, input.text, "[Context #1]") != null);
+    try testing.expect(std.mem.find(u8, input.text, "[Image #1]") != null);
+    try testing.expect(std.mem.find(u8, input.text, "ref 1 quote:\n") != null);
+    // Queue begin_edit and steer restore both convert [Context #1] back to chips.
+    const sent = try screen.app.composer.send_text(arena_state.allocator());
+    try screen.app.composer.stash.ensureTotalCapacity(gpa, @import("composer.zig").TEXT_BYTES_MAX);
+    screen.app.composer.begin_edit(gpa, .{ .queue = @fromBackingInt(@intCast(1)) }, sent);
+    try testing.expect(std.mem.find(u8, screen.app.composer.text(), "[Context #1]") == null);
+    try testing.expect(std.mem.find(u8, screen.app.composer.text(), "Quote") != null);
+    screen.app.composer.end_edit();
+    screen.app.composer.set_text("");
+    var recovered: std.ArrayList(u8) = .empty;
+    defer recovered.deinit(gpa);
+    try recovered.appendSlice(gpa, sent);
+    var cont = false;
+    screen.app.composer.restore(gpa, &recovered, &cont);
+    try testing.expect(std.mem.find(u8, screen.app.composer.text(), "[Context #1]") == null);
+    try testing.expect(std.mem.find(u8, screen.app.composer.text(), "Quote") != null);
+}

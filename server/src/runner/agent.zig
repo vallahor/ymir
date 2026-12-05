@@ -18,6 +18,7 @@ const rewind_module = @import("../agent/rewind.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 const guard = @import("../sandbox/guard.zig");
 const model_catalog = @import("../catalog/model_catalog.zig");
+const PolicyGate = @import("../policy/gate.zig");
 
 pub const Notice = struct {
     text: []const u8,
@@ -225,6 +226,9 @@ pub const PolicySink = struct {
         arena: std.mem.Allocator,
         path: []const u8,
     ) error{OutOfMemory}!bool = null,
+    /// Policy gate behind this sink for thread-safe cached-root read checks; outlives the runner
+    /// and its background finds. Null for `PolicySink.none`.
+    gate: ?*PolicyGate = null,
 
     pub const none: PolicySink = .{};
     pub const ROOTS_FILE_REFUSAL = "roots_file: the shell sandbox did not protect this file " ++

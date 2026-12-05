@@ -1848,7 +1848,11 @@ pub const View = struct {
         if (row.kind == .user_message and layout.pixel_scale > 0) {
             var arena: std.heap.ArenaAllocator = .init(gpa);
             defer arena.deinit();
-            const chips: ContextChips = try .of(arena.allocator(), row.body);
+            const chips: ContextChips = try .of(
+                arena.allocator(),
+                row.body,
+                row.mention_original_bytes,
+            );
             // Cache the width of the wrapped message, not just its visible suffix.
             for (view.cached.items[start..]) |line| {
                 if (line.kind != .user) continue;
@@ -1945,7 +1949,11 @@ pub const View = struct {
                 view.rows.items[row.index].user_full_lines = user_lines;
                 var arena: std.heap.ArenaAllocator = .init(gpa);
                 defer arena.deinit();
-                const chips: ContextChips = try .of(arena.allocator(), row.body);
+                const chips: ContextChips = try .of(
+                    arena.allocator(),
+                    row.body,
+                    row.mention_original_bytes,
+                );
                 const can_fold = timeline_layout.user_collapses(chips.prose()) and
                     layout.pixel_scale > 0 and user_lines > 0;
                 if (can_fold) {
@@ -2608,7 +2616,10 @@ pub const View = struct {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         // A sent context block does not show: its markers are chips in the prose.
-        const chips: ContextChips = if (user) try .of(arena.allocator(), row.body) else .{};
+        const chips: ContextChips = if (user)
+            try .of(arena.allocator(), row.body, row.mention_original_bytes)
+        else
+            .{};
         var lines: markdown.Lines = .init(if (user) chips.prose() else row.body, !user);
         var block_index: u8 = 0;
         var diagnostic: ?Line = null;
@@ -3413,13 +3424,28 @@ fn measure_width(measure: MeasureText, bytes: []const u8) f32 {
 /// The runs of a bubble line: its text, and its image and context markers as chips.
 const BUBBLE_RUNS_MAX = 2 * (Images.COUNT_MAX + context_block.MARKERS_MAX) + 1;
 
-/// The context chips of a sent user message: its valid block (`context_block.zig`), or none.
+/// The context chips and validated mention records of a sent user message.
 const ContextChips = struct {
     body: []const u8 = "",
     block: ?context_block.Block = null,
+    records: []const mention_chips.MentionRecord = &.{},
 
-    fn of(arena: Allocator, body: []const u8) Allocator.Error!ContextChips {
-        return .{ .body = body, .block = try context_block.parse(arena, body) };
+    fn of(
+        arena: Allocator,
+        body: []const u8,
+        mention_original_bytes: ?u64,
+    ) Allocator.Error!ContextChips {
+        const orig_bytes: usize = if (mention_original_bytes) |n|
+            @intCast(@min(n, body.len))
+        else
+            0;
+        const env = try mention_chips.parse_envelope(arena, body, orig_bytes);
+        const original = if (env.ok) env.original else body;
+        return .{
+            .body = original,
+            .block = try context_block.parse(arena, original),
+            .records = if (env.ok) env.records else &.{},
+        };
     }
 
     /// The text that shows: the prose before the block.
@@ -3451,21 +3477,41 @@ const ContextChips = struct {
 const BubbleChip = struct {
     start: u32,
     end: u32,
-    kind: union(enum) { image: Images.SentMarker, context: context_block.Record },
+    kind: union(enum) {
+        image: Images.SentMarker,
+        context: context_block.Record,
+        file: []const u8,
+    },
 };
 
-/// The first image or context marker of `text` at or after `from`.
+/// The first image, context, or plain `@path` file chip of `text` at or after `from`.
 fn next_bubble_chip(text: []const u8, from: u32, chips: *const ContextChips) ?BubbleChip {
     const context = chips.next(text, from);
     const image: ?BubbleChip = if (Images.sent_marker(text, from)) |marker|
         .{ .start = marker.start, .end = marker.end, .kind = .{ .image = marker } }
     else
         null;
-    if (context) |c| {
-        if (image) |i| return if (i.start < c.start) i else c;
-        return c;
-    }
-    return image;
+    const file: ?BubbleChip = if (mention_file.next_file_chip(
+        text,
+        from,
+        &@import("state.zig").TRIGGERS_DEFAULT,
+        null,
+        null,
+    )) |range| blk: {
+        const path = mention_file.file_chip_path(
+            text[range.start..range.end],
+            &@import("state.zig").TRIGGERS_DEFAULT,
+        ) orelse break :blk null;
+        break :blk .{ .start = range.start, .end = range.end, .kind = .{ .file = path } };
+    } else null;
+    var best: ?BubbleChip = context;
+    if (image) |cand| if (best == null or cand.start < best.?.start) {
+        best = cand;
+    };
+    if (file) |cand| if (best == null or cand.start < best.?.start) {
+        best = cand;
+    };
+    return best;
 }
 
 /// The advance of a context chip: the composer's token measure of its label.
@@ -3504,6 +3550,7 @@ fn bubble_runs(
                     marker.label(&buffer),
                 ),
                 .context => |record| context_advance(layout.measure, layout.density, record.label),
+                .file => |path| context_advance(layout.measure, layout.density, path),
             },
         };
         count += 1;
@@ -6414,7 +6461,11 @@ fn bubble(
     const body = ctx.metrics.chat.body_line;
     var chips_arena: std.heap.ArenaAllocator = .init(gpa);
     defer chips_arena.deinit();
-    const chips: ContextChips = try .of(chips_arena.allocator(), row.body);
+    const chips: ContextChips = try .of(
+        chips_arena.allocator(),
+        row.body,
+        row.mention_original_bytes,
+    );
     const sent_quote = if (ctx.metrics.unit == .pixel) quote_find(chips.prose()) else null;
     if (sent_quote) |q| {
         const quote_slice = row.body[q.lo..q.hi];
@@ -6842,21 +6893,57 @@ fn bubble_text_images(
                 });
             },
             .context => |record| {
-                try Images.draw_chip(ctx, id, record.label, .{
-                    .pitch = ctx.metrics.chat.body_line,
-                    .advance = context_advance(ctx.measure.?, ctx.metrics.density, record.label),
-                    .ink = .strong,
-                    .tag = "message_context_chip",
-                    .file_icon = if (record.path.len > 0)
-                        ymui.command.FileIcon.from_path(record.path)
-                    else
-                        .text,
-                });
+                const advance = context_advance(ctx.measure.?, ctx.metrics.density, record.label);
+                const look: Images.ChipLook = switch (record.kind) {
+                    .quote, .worker => .{
+                        .pitch = ctx.metrics.chat.body_line,
+                        .advance = advance,
+                        .ink = .strong,
+                        .tag = "message_context_chip",
+                        .icon = .message_square,
+                        .file_icon = null,
+                    },
+                    .diff, .file, .symbol => .{
+                        .pitch = ctx.metrics.chat.body_line,
+                        .advance = advance,
+                        .ink = .strong,
+                        .tag = "message_context_chip",
+                        .file_icon = if (record.path.len > 0)
+                            ymui.command.FileIcon.from_path(record.path)
+                        else
+                            .default,
+                    },
+                    .image => .{
+                        .pitch = ctx.metrics.chat.body_line,
+                        .advance = advance,
+                        .ink = .strong,
+                        .tag = "message_context_chip",
+                        .file_icon = .image,
+                    },
+                    .paste, .text => .{
+                        .pitch = ctx.metrics.chat.body_line,
+                        .advance = advance,
+                        .ink = .strong,
+                        .tag = "message_context_chip",
+                        .icon = .file,
+                        .file_icon = null,
+                    },
+                };
+                try Images.draw_chip(ctx, id, record.label, look);
                 if (context_block.diff_ref(record.body)) |ref| {
                     if (ctx.target_of(id)) |target| {
                         if (ctx.hovered(target)) try draw_ref_card(ctx, target.box, ref);
                     }
                 }
+            },
+            .file => |path| {
+                try Images.draw_chip(ctx, id, path, .{
+                    .pitch = ctx.metrics.chat.body_line,
+                    .advance = context_advance(ctx.measure.?, ctx.metrics.density, path),
+                    .ink = .strong,
+                    .tag = "message_file_chip",
+                    .file_icon = ymui.command.FileIcon.from_path(path),
+                });
             },
         }
         start = chip.end;
@@ -6883,7 +6970,12 @@ fn bubble_text(
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const tokens = mention_chips.bubble_user_tokens(alloc, text, 0, true) catch {
+    const tokens = mention_chips.bubble_mention_tokens(
+        alloc,
+        text,
+        &.{},
+        chips.records,
+    ) catch {
         return bubble_text_images(ctx, marks, chips, text);
     };
     if (tokens.spans.len == 0) {
@@ -6906,6 +6998,7 @@ fn bubble_text(
             label,
             .{ .number = chip_key },
         );
+        if (res.id != .none) view.selection.add_skip(res.id);
         if (res.activated and span.path.len > 0) {
             const resolved = mention_chips.mention_chip_path(
                 alloc,
