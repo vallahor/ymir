@@ -74,10 +74,11 @@ Keep a candidate only when it has all of these:
 In this order, and stop at the first that fits:
 
 1. Nothing (the cost is low, or one run explains it).
-2. A line in an existing skill or `AGENTS.md`.
-3. A lesson (`lesson{}`), when the user decided something or a cause needs a record.
-4. A project script in `tools/*.lua` or a check.
-5. A new skill, only when 3 or more distinct lines belong together.
+2. A type or an API change that makes the fault impossible to write.
+3. A check: a lint, a test or a build step (a Zig program in `tools/` that `build.zig` runs).
+4. A lesson (`lesson{}`), when the user decided something or a cause needs a record.
+5. A line in an existing skill or `AGENTS.md`, only for what a type or a check cannot hold.
+6. A new skill, only when 3 or more distinct lines belong together.
 
 A change to the model-visible head, a tool text or the provider payload needs the user's
 approval and a same-task bench (decisions "The provider payload of Zig is the same as the

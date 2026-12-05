@@ -58,6 +58,30 @@ description: Plan parallel work, verify lane results, and check commits before a
   cause. Test that changing the wording or inserting a status-like number in a message leaves
   the retry and failure cause unchanged for the same structured input.
 
+## Verify a change
+
+The table is generated, not written here. `zig build verify_table -Dbase=<base>` reads the diff
+and prints, for each changed area: the type check, the test steps that `tools/test_impact.zig`
+selects, the test name filters found in the area's files, and the contract tests. Without
+`-Dbase` it prints every area.
+
+- Cheapest proof first: `zig build check` (with `-Dgui` when the table says so) after each
+  edit; the filters of the area once, when the change is done; nothing wider in a lane.
+- **Contract tests.** A contract test compares model-visible bytes with a stored text. A change
+  to a tool text, a hint or a refusal in a server area runs them, also when the test is in
+  another folder than the text: `-Dfilter="bench request: "` and
+  `-Dfilter="the recorded scripts give the recorded text and calls"`. The program fails when
+  one of its contract filters matches no test.
+- A filter proves nothing without its count: read the summary for the test name and a nonzero
+  pass count (zig-lang T1, T2).
+- The table does not cover these yet:
+  - docs: `zig build doc_check` when the diff touches `docs/` or a file that a doc cites;
+  - drawn pixels or cells: the `ymir-ui` skill, sections 2 and 3;
+  - code for Windows only (`builtin.os.tag`): `zig build check_windows`;
+  - a build or gate program: `zig build test_tools -Dfilter=NAME`.
+- A new area or a new contract is a row of `AREAS` or `Contract` in `tools/verify_table.zig`,
+  not a line in this skill.
+
 ## Review: refute first
 
 Use this for policy, sandbox and trust reviews (the only reviews AGENTS.md requires). Read the
@@ -99,9 +123,6 @@ code and the brief; do not trust the author's reasoning.
 - **Isolate mutable paths per lane.** Check that caches, outputs and temporary roots resolve
   to disjoint paths even on a shared source archive. Prune only the lane's own inactive cache
   as a whole; check for live jobs or open files first.
-- **Pin the reference by SHA.** Record the full source commit and SHA-256 of each reference
-  executable and helper. Compare the actual files the driver will use to the recorded hashes
-  before each run; stop if any are missing or differ.
 - **Check disk at build start.** Measure free space on the build volumes and the lane cache
   size after you get the build slot. Stop if free space is below the floor or cache size meets
   or exceeds the cap. Record both readings and recheck after cleanup.

@@ -296,8 +296,8 @@ review commands are in performance-memory.md section 3.
   makes its own `.git` boundary and ends its children at teardown.
 - T6. A skipped test is listed with its reason. A skip for a missing component (a library, a
   tool, a variable) is a gap, not a pass.
-- T7. A test of ported behavior carries `// reference: <file>:<line>`, with the reference's fixture
-  and expected string. Without one: `// no reference test: <the search that found none>`.
+- T7. `[ymir]` Retired on 2026-12-03 (AGENTS.md "Handoff and review"): a new test needs no origin
+  marker. The markers in the tree stay.
 - T8. `try std.testing.expectEqual(3, actual);`: expected first; a literal takes the type of
   `actual`.
 - T9. Use `std.testing.expect*`, not `assert`: a release test run does not detect a failed `assert`.
@@ -312,12 +312,14 @@ review commands are in performance-memory.md section 3.
 
 ### Before handoff: read your own diff
 
-Reviews of this project found the same faults again and again. Read `git diff <base>...HEAD`
-once before you report, and fix each of these (H1 to H9) in the changed lines. rules.md "Find a
-break in a diff" has a command for H1 to H5 and H7:
+Reviews of this project found the same faults again and again. `[ymir]` Run
+`zig build diff_lint -Dbase=<base>` first: it fails on H1 and on `catch {}`, and it lists the
+candidates of H2 and H4 (fix each, or name it with the reason in the report). Then read
+`git diff <base>...HEAD` once and fix each of the others (H1 to H9) in the changed lines.
+rules.md "Find a break in a diff" has a command for H3, H5 and H7:
 
-1. A line over 100 bytes, also a test name or a string literal (split it with `++`).
-   `zig fmt` does not split it: check with `awk 'length > 100'` on the added lines.
+1. A line over 100 bytes, also a test name or a string literal (split it with `++`; `zig fmt`
+   does not split it).
 2. A new `anytype`, `anyerror`, `catch {}`, or a `pub fn` with an inferred error set (`!T`).
 3. A new field that holds a pointer, a slice of pointers or a callback.
 4. A new `std.mem.eql` decision on a closed set, or a kind, state or id stored as text.
