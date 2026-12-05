@@ -1402,6 +1402,68 @@ test "gui paint: the measure generation changes with the density, the ui scale o
     try std.testing.expectEqual(4, state.generation);
 }
 
+test "gui paint: a family change shapes the cached runs again from the new face" {
+    var fonts = try font.Fonts.init_system();
+    defer fonts.deinit();
+    // CoreText supplies the families. The bundled faces have one family each.
+    if (fonts.native == null) return error.SkipZigTest;
+    var atlas: font.Atlas = try .init(gpa);
+    defer atlas.deinit(gpa);
+    var cache: paint.PlacedRunCache = try .init(gpa);
+    defer cache.deinit(gpa);
+    const scale = scale_of(2);
+    var state: paint.MeasureState = .of(&fonts, scale);
+    const text = "Hamburgefonstiv";
+    const commands = [_]Command{.{
+        .box = .{ .x = 4, .y = 8, .width = 300, .height = 22 },
+        .data = @fromBackingInt(0),
+        .kind = .{ .text = .{ .text = .{ .start = 0, .len = text.len }, .color = WHITE } },
+    }};
+    const data = [_]ymui.command.UserData{.{ .role = .ui }};
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 400, .height = 300 }, 1),
+        .commands = &commands,
+        .data = &data,
+        .text = text,
+    };
+    const resources: paint.Resources = .{ .fonts = &fonts, .atlas = &atlas, .placed_runs = &cache };
+    var system_run: Recorder = .init();
+    defer system_run.deinit();
+    try paint.paint(&frame, &system_run, resources, scale, RED);
+    cache.finish_frame();
+
+    // The window's frame order: set the family, reset the atlas, then begin the frame.
+    const picked = fonts.set_family(false, "Courier");
+    try std.testing.expect(picked.found);
+    try std.testing.expect(picked.changed);
+    atlas.reset();
+    const before = state.generation;
+    state.update(&fonts, scale);
+    if (state.generation != before) cache.clear();
+    var cached: Recorder = .init();
+    defer cached.deinit();
+    try paint.paint(&frame, &cached, resources, scale, RED);
+
+    // The same text from a new face set with that family and no run cache.
+    var fresh = try font.Fonts.init_system();
+    defer fresh.deinit();
+    _ = fresh.set_family(false, "Courier");
+    var fresh_atlas: font.Atlas = try .init(gpa);
+    defer fresh_atlas.deinit(gpa);
+    var uncached: Recorder = .init();
+    defer uncached.deinit();
+    try paint.paint(&frame, &uncached, .{ .fonts = &fresh, .atlas = &fresh_atlas }, scale, RED);
+
+    try std.testing.expect(uncached.targets.items.len > 0);
+    try std.testing.expectEqualSlices(PixelRect, uncached.targets.items, cached.targets.items);
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        std.mem.sliceAsBytes(system_run.targets.items),
+        std.mem.sliceAsBytes(cached.targets.items),
+    ));
+    try std.testing.expect(state.generation != before);
+}
+
 test "gui paint: a fill with a radius takes its corners from a disc mask" {
     var fixture: Fixture = try .init();
     defer fixture.deinit();

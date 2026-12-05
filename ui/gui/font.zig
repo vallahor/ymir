@@ -141,6 +141,9 @@ pub const Fonts = struct {
     roles: std.EnumArray(TextRole, RoleFont) = ROLES_DEFAULT,
     /// The advance of a cell of the code face, in its font units: the width of a shape.
     cell_units: f32 = 0,
+    /// Counts the family changes. A native slot keeps its number when the family changes, so a
+    /// glyph key shaped before the change names a glyph of another face.
+    family_generation: u32 = 0,
 
     pub fn init_system() Error!Fonts {
         var fonts = try init();
@@ -223,6 +226,7 @@ pub const Fonts = struct {
             const empty: [1]u8 = .{0};
             const ptr: [*]const u8 = if (len > 0) name.ptr else &empty;
             const bits = system.ym_fonts_set_family(set, code, ptr, len);
+            if ((bits & 2) != 0) fonts.family_generation +%= 1;
             return .{
                 .found = (bits & 1) != 0,
                 .changed = (bits & 2) != 0,
