@@ -3314,9 +3314,13 @@ pub const App = struct {
             // A queue edit turns both finds off (app_state.odin:355, keys_blocked).
             const blocked = app.shortcuts_blocked();
             if (!blocked and app.focus == .diff_view and app.panels.shown(.right) and
-                app.terminals.selected == null and app.diff.surface == .diff)
+                app.terminals.selected == null)
             {
-                app.diff.find.open_keys(ctx);
+                if (app.files_source_active(ctx)) {
+                    app.files.find.open_keys(ctx);
+                } else if (app.diff.surface == .diff) {
+                    app.diff.find.open_keys(ctx);
+                }
             }
             const finding = app.current() != null and !app.panel_maxed and !app.skills.shown and
                 !blocked and try timeline_view.Find.keys(&app.view, ctx, &app.focus);
@@ -4223,15 +4227,7 @@ pub const App = struct {
             .root = app.project_root(),
             .wrap_lines = app.client_settings.wrap_lines,
         });
-        if (app.files.markdown.take_source()) |target| app.open_source(ctx, target);
-        if (app.files.take_mention()) |path| try app.add_file_mention(ctx, path);
-        if (app.diff.surface == .files or app.diff.file_shown) {
-            if (app.files.wanted_path() != null) {
-                app.ask(.read_path);
-            } else if (app.files.result == .loading and app.files.open_len == 0) {
-                app.ask(.list_paths);
-            }
-        }
+        try app.finish_files_frame(ctx);
         return strip;
     }
 
@@ -4421,6 +4417,9 @@ pub const App = struct {
         }
         switch (item) {
             .files, .file => {
+                const view = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                    .tag("diff_view").flex_col().size_full());
+                defer view.end(ctx);
                 try app.files.draw(app.gpa, ctx, rect.width, .{
                     .font = app.code_font,
                     .focused = app.focus == .diff_view,
@@ -4431,13 +4430,7 @@ pub const App = struct {
                     .root = app.project_root(),
                     .wrap_lines = app.client_settings.wrap_lines,
                 });
-                if (app.files.markdown.take_source()) |target| app.open_source(ctx, target);
-                if (app.files.take_mention()) |path| try app.add_file_mention(ctx, path);
-                if (app.files.wanted_path() != null) {
-                    app.ask(.read_path);
-                } else if (app.files.result == .loading and app.files.open_len == 0) {
-                    app.ask(.list_paths);
-                }
+                try app.finish_files_frame(ctx);
             },
             .plan => try app.draw_plan_body(ctx, rect.width),
             .worker => {
@@ -6672,6 +6665,65 @@ pub const App = struct {
         ctx.refresh(@src());
     }
 
+    fn dock_item_shown(app: *const App, item: dock_file.Item) bool {
+        const place = app.dock.find_opt(item) orelse return false;
+        return app.dock.nodes[@backingInt(place.leaf)].leaf.active == place.slot;
+    }
+
+    fn files_source_active(app: *const App, ctx: *const Context) bool {
+        const on_files = app.diff.surface == .files or
+            (app.diff.surface == .diff and app.diff.file_shown) or
+            app.dock_item_shown(.files) or app.dock_item_shown(.file);
+        return on_files and app.files.showing_source(ctx);
+    }
+
+    fn finish_files_frame(app: *App, ctx: *Context) Error!void {
+        if (app.files.markdown.take_source()) |target| app.open_source(ctx, target);
+        if (app.files.take_mention()) |path| try app.add_file_mention(ctx, path);
+        switch (app.files.body.pick) {
+            .none => {},
+            .add => try app.add_file_selection(ctx),
+            .send => {
+                try app.add_file_selection(ctx);
+                if (app.files.body.selection == null) try app.ask_submit(ctx, .queue);
+            },
+        }
+        if (app.files.wanted_path() != null) {
+            app.ask(.read_path);
+        } else if (app.files.result == .loading and app.files.open_len == 0) {
+            app.ask(.list_paths);
+        }
+    }
+
+    fn add_file_selection(app: *App, ctx: *Context) Error!void {
+        const selection = app.files.body.selection orelse return;
+        const path = app.files.open_path() orelse return;
+        const added = app.composer.append_file_lines(
+            app.gpa,
+            app.files.source.items,
+            app.files.lines.items,
+            selection,
+            path,
+            app.files.body.comment(),
+            ctx.now_ms,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WriteFailed => {
+                app.composer.set_notice(.failure, "Cannot add selected lines", .{});
+                return;
+            },
+        };
+        if (added) {
+            app.files.body.clear_selection();
+            app.panel_maxed = false;
+            app.focus = .composer;
+            ctx.focus = .none;
+        } else {
+            app.composer.set_notice(.info, "Make room in the draft to add these lines", .{});
+        }
+        ctx.refresh(@src());
+    }
+
     fn add_diff_selection(app: *App, ctx: *Context) Error!void {
         const selection = app.diff.body.selection orelse return;
         const added = app.composer.append_diff(
@@ -6957,7 +7009,9 @@ pub const App = struct {
                     .sidebar => app.sidebar_key(key_command),
                     .timeline => app.view.key(&app.timeline, key_command),
                     // The composer's keys go to its text input.
-                    .diff_view => if (app.diff.body.selection) |selection| {
+                    .diff_view => if (app.files_source_active(ctx)) {
+                        try app.files.copy_selection(ctx);
+                    } else if (app.diff.body.selection) |selection| {
                         try selection.copy(&app.diff.rows, ctx);
                     },
                     .composer => unreachable,

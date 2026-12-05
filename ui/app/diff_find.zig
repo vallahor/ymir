@@ -5,6 +5,7 @@
 const std = @import("std");
 const ymui = @import("ymui");
 const patch = @import("diff_patch.zig");
+const sel = @import("diff_selection.zig");
 
 const DiffFind = @This();
 const Context = ymui.Context;
@@ -60,8 +61,13 @@ pub fn invalidate(find: *DiffFind) void {
     find.synced = false;
 }
 
-/// The hits of the query in the store, made again when the query or the rows change.
-fn sync(find: *DiffFind, store: *const patch.Store) void {
+const Source = union(enum) {
+    diff: *const patch.Store,
+    file: struct { source: []const u8, lines: []const u32 },
+};
+
+/// The hits of the query in `src`, made again when the query or the rows change.
+fn sync(find: *DiffFind, src: Source) void {
     if (find.synced) return;
     find.synced = true;
     find.count = 0;
@@ -71,25 +77,52 @@ fn sync(find: *DiffFind, store: *const patch.Store) void {
         find.go = false;
         return;
     }
-    for (0..store.section_count) |file_index| {
-        const section = store.section(@intCast(file_index));
-        for (section.first..section.first + section.count) |row_index| {
-            const row: u32 = @intCast(row_index);
-            if (store.row(row).kind == .gap) continue;
-            const text = store.text(row);
-            var at: usize = 0;
-            while (find.count < HITS_MAX) {
-                const start = std.ascii.findIgnoreCasePos(text, at, query) orelse break;
-                at = start + query.len;
-                find.hits[find.count] = .{
-                    .file = @intCast(file_index),
-                    .row = row,
-                    .start = @intCast(start),
-                    .end = @intCast(at),
-                };
-                find.count += 1;
+    switch (src) {
+        .diff => |store| {
+            for (0..store.section_count) |file_index| {
+                const section = store.section(@intCast(file_index));
+                for (section.first..section.first + section.count) |row_index| {
+                    const row: u32 = @intCast(row_index);
+                    if (store.row(row).kind == .gap) continue;
+                    const text = store.text(row);
+                    var at: usize = 0;
+                    while (find.count < HITS_MAX) {
+                        const start = std.ascii.findIgnoreCasePos(text, at, query) orelse break;
+                        at = start + query.len;
+                        find.hits[find.count] = .{
+                            .file = @intCast(file_index),
+                            .row = row,
+                            .start = @intCast(start),
+                            .end = @intCast(at),
+                        };
+                        find.count += 1;
+                    }
+                }
             }
-        }
+        },
+        .file => |file| {
+            if (file.lines.len < 2) {
+                find.go = false;
+                return;
+            }
+            const count = file.lines.len - 1;
+            for (0..count) |row_index| {
+                const row: u32 = @intCast(row_index);
+                const text = sel.line_slice(file.source, file.lines, row);
+                var at: usize = 0;
+                while (find.count < HITS_MAX) {
+                    const start = std.ascii.findIgnoreCasePos(text, at, query) orelse break;
+                    at = start + query.len;
+                    find.hits[find.count] = .{
+                        .file = 0,
+                        .row = row,
+                        .start = sel.display_byte(text, @intCast(start)),
+                        .end = sel.display_byte(text, @intCast(at)),
+                    };
+                    find.count += 1;
+                }
+            }
+        },
     }
     find.go = find.count > 0;
 }
@@ -164,17 +197,43 @@ fn close(find: *DiffFind, ctx: *Context) void {
     ctx.refresh(@src());
 }
 
-/// The bar over the top right of the list's box `area`.
+/// The bar over the top right of the Changes list box `area`.
 pub fn bar(
     find: *DiffFind,
     ctx: *Context,
     store: *const patch.Store,
     area: ymui.metrics.Rect,
 ) Error!void {
+    return find.draw_bar(ctx, .{ .diff = store }, area, "Find in changes");
+}
+
+/// The bar over the top right of a File view box `area` (src/gui/app_files.odin:734-740).
+pub fn bar_lines(
+    find: *DiffFind,
+    ctx: *Context,
+    source: []const u8,
+    lines: []const u32,
+    area: ymui.metrics.Rect,
+) Error!void {
+    return find.draw_bar(
+        ctx,
+        .{ .file = .{ .source = source, .lines = lines } },
+        area,
+        "Find in file",
+    );
+}
+
+fn draw_bar(
+    find: *DiffFind,
+    ctx: *Context,
+    src: Source,
+    area: ymui.metrics.Rect,
+    placeholder: []const u8,
+) Error!void {
     if (!find.shown) return;
     var direction = find.keys(ctx);
     if (!find.shown) return find.close(ctx);
-    find.sync(store);
+    find.sync(src);
     const pixels = ctx.metrics.unit == .pixel;
     const scale = ctx.metrics.line / 20;
     const width = if (pixels) @min(WIDTH * scale, area.width - 16 * scale) else @min(
@@ -207,7 +266,7 @@ pub fn bar(
     var buffer: ymui.text_input.TextBuffer = .{ .bytes = &find.query, .len = find.len };
     const edited = try ymui.Input.new(.none).value(&buffer)
         .tag("diff_find_query")
-        .placeholder("Find in changes")
+        .placeholder(placeholder)
         .placeholder_focused(true)
         .embedded(true)
         .height(.grow)
@@ -217,7 +276,7 @@ pub fn bar(
     find.field = edited.id;
     find.len = buffer.len;
     if (edited.changed) find.synced = false;
-    find.sync(store);
+    find.sync(src);
     var bytes: [32]u8 = undefined; // Two u32 counts and their separators.
     const count = std.mem.print(&bytes, "{d}/{d}{s}", .{
         find.current + 1,

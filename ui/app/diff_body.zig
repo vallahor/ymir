@@ -108,6 +108,18 @@ pub const Body = struct {
     sideways_file: ?u32 = null,
     sideways: f32 = 0,
 
+    const InputSource = union(enum) {
+        diff: *const patch.Store,
+        file: struct { source: []const u8, lines: []const u32, active: *?u32 },
+
+        fn row_bytes(src: InputSource, row: u32) []const u8 {
+            return switch (src) {
+                .diff => |store| store.original(row),
+                .file => |file| sel.line_slice(file.source, file.lines, row),
+            };
+        }
+    };
+
     pub fn input(
         body: *Body,
         ctx: *Context,
@@ -115,9 +127,36 @@ pub const Body = struct {
         store: *const patch.Store,
         g: Geometry,
     ) void {
+        body.input_source(ctx, id, .{ .diff = store }, g);
+    }
+
+    /// Pointer and wheel input for a plain source file (src/gui/app_files.odin:655-696, 743-777).
+    pub fn input_file(
+        body: *Body,
+        ctx: *Context,
+        id: ymui.Id,
+        source: []const u8,
+        lines: []const u32,
+        g: Geometry,
+        active_line: *?u32,
+    ) void {
+        body.input_source(
+            ctx,
+            id,
+            .{ .file = .{ .source = source, .lines = lines, .active = active_line } },
+            g,
+        );
+    }
+
+    fn input_source(body: *Body, ctx: *Context, id: ymui.Id, src: InputSource, g: Geometry) void {
         const target = ctx.target_of(id) orelse return;
         if (body.comment_open) return;
         for (ctx.frame_events()) |*event| {
+            if (event.data == .focus_lost and ctx.capture == id) {
+                if (body.selection) |*s| s.dragging = false;
+                ctx.capture_release(id);
+                continue;
+            }
             if (ctx.match(event, target, @src()) != .yes) continue;
             const position = switch (event.data) {
                 .wheel => |wheel| {
@@ -142,17 +181,41 @@ pub const Body = struct {
                 .motion => |motion| if (motion.button == .left) motion.position else continue,
                 else => continue,
             };
-            const y = position.y - target.box.y;
+            const is_press = event.data == .mouse and event.data.mouse.action == .press;
+            if (is_press) {
+                if (body.selection_card) |card| {
+                    const lx = position.x - target.box.x;
+                    const ly = position.y - target.box.y;
+                    if (card.contains(.{ .x = lx, .y = ly })) continue;
+                }
+            }
+            const dragging = if (body.selection) |s| s.dragging else false;
+            var y = position.y - target.box.y;
+            if (dragging and event.data == .motion and body.count > 0) {
+                // Dragging past the pane edge clamps to the edge row and scrolls the list
+                // (reference: src/gui/app_files.odin:692, 770-775).
+                if (position.y < target.box.y and body.first > 0) {
+                    body.first -= 1;
+                    ctx.refresh(@src());
+                } else if (position.y >= target.box.y + target.box.height) {
+                    body.first += 1;
+                    ctx.refresh(@src());
+                }
+                const first_y = body.hits[0].y;
+                const last_y = body.hits[body.count - 1].y + g.pitch - 0.5;
+                y = std.math.clamp(y, first_y, @max(first_y, last_y));
+            }
             for (body.hits[0..body.count]) |hit| {
                 if (y < hit.y or y >= hit.y + g.pitch) continue;
                 const x = position.x - target.box.x - hit.text_x;
                 const col: u32 = @intFromFloat(@round((@max(0, x) + hit.skip_x) / g.advance));
-                const source = store.original(hit.row);
+                const source = src.row_bytes(hit.row);
                 const pos: sel.Position = .{ .row = hit.row, .byte = sel.byte_at(source, col) };
-                if (event.data == .mouse and event.data.mouse.action == .press) {
+                if (is_press) {
                     const mouse = event.data.mouse;
+                    if (src == .file and x >= 0) src.file.active.* = hit.row;
                     if (mouse.mods.shift and body.selection != null and
-                        body.selection.?.file == hit.file)
+                        body.selection.?.file == hit.file and body.selection.?.lines == (x < 0))
                     {
                         body.selection.?.end = pos;
                     } else if (body.selection) |s| {
@@ -220,18 +283,24 @@ pub const Body = struct {
         body.selection_card = null;
         body.pick = .none;
         const selection = body.selection orelse return;
-        if (!selection.lines or ctx.metrics.unit != .pixel) return;
+        if (ctx.metrics.unit != .pixel) return;
         for (ctx.frame_events()) |*event| {
             if (event.handled or event.data != .key) continue;
             const key = event.data.key;
             if (key.action != .press) continue;
             if (key.code == .escape and key.mods.is_none()) {
-                if (body.comment_open) body.close_comment() else body.clear_selection();
+                if (body.comment_open) {
+                    body.close_comment();
+                } else if (selection.lines or !selection.is_empty()) {
+                    body.clear_selection();
+                } else continue;
                 ctx.handle(event, @src());
                 ctx.refresh(@src());
                 return;
             }
-            if (body.comment_open and key.code == .enter and key.mods.is_command()) {
+            if (selection.lines and body.comment_open and key.code == .enter and
+                key.mods.is_command())
+            {
                 ctx.handle(event, @src());
                 // The primary button's action; Prompt needs a comment
                 // (reference: src/gui/app_diff_sel.odin:296-297).
@@ -240,7 +309,7 @@ pub const Body = struct {
                 } else if (body.comment().len > 0) body.pick = .send;
             }
         }
-        if (selection.dragging or body.comment_open) return;
+        if (!selection.lines or selection.dragging or body.comment_open) return;
         const box = ctx.box_of(list) orelse return;
         const last = @max(selection.anchor.row, selection.end.row);
         for (body.hits[0..body.count]) |hit| {
@@ -593,7 +662,171 @@ pub const Body = struct {
             body.count += 1;
         }
     }
+
+    /// Draws one plain source file row with the same gutter, separator, selection tint and find
+    /// highlights as the diff body (reference: src/gui/app_files.odin:651-717, app_diff.odin:1049).
+    pub fn draw_file_line(
+        body: *Body,
+        ctx: *Context,
+        g: Geometry,
+        row: u32,
+        digits: u8,
+        raw_line: []const u8,
+        line_offset: u32,
+        spans: []const patch.Span,
+        y: f32,
+        marks: Marks,
+        shift: f32,
+        active: bool,
+        pulse_percent: u8,
+    ) Error!void {
+        const gutter = g.gutter(digits);
+        const pixels = ctx.metrics.unit == .pixel;
+        const selected = if (body.selection) |s|
+            if (!s.is_empty()) s.range(row, @intCast(raw_line.len)) else null
+        else
+            null;
+        const line_selected = selected != null and body.selection.?.lines;
+        const height: ymui.element.Sizing = .{ .fixed = g.pitch };
+        var tag_buf: [24]u8 = undefined;
+        const tag = std.mem.print(&tag_buf, "file_line_{d}", .{row}) catch unreachable;
+        const theme = &ctx.options.theme;
+        const row_fill: Color = if (line_selected)
+            .selection
+        else if (active)
+            .line_active_bg
+        else
+            .none;
+        const row_tint: ?Rgba = if (line_selected and pixels)
+            theme.diff_selection_bg
+        else if (pulse_percent > 0)
+            ymui.themes.mix(theme.rgba(.code), theme.rgba(.accent), pulse_percent)
+        else
+            null;
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var line_box = div().id(tag).tag(tag).flex_row().w(.{ .percent = 1 }).h(height)
+            .bg(row_fill);
+        if (row_tint) |tint| line_box = line_box.fill_override(tint);
+        var line_row = try tree.begin(ctx, line_box);
+        const bar: Color = if (line_selected) .accent else .none;
+        const pixel_bar = @min(g.bar, 2 * ctx.metrics.line / 20);
+        const solid = if (pixels) pixel_bar else g.bar;
+        try line_row.lower(ctx, stripe(solid, g.pitch, bar, null));
+        try line_row.lower(ctx, stripe(g.bar - solid, g.pitch, .none, null));
+        const number = try line_row.begin(ctx, div().at(@src()).flex_row()
+            .w(.{ .fixed = gutter - g.bar - g.number_pad }).justify_end().h(height));
+        var num_buf: [10]u8 = undefined;
+        const n = std.mem.print(&num_buf, "{d}", .{row + 1}) catch unreachable;
+        _ = try ymui.label(ctx, @src(), n, .{
+            .role = .mono,
+            .color = if (active) .line_number_active else .line_number,
+            .wrap = .none,
+        });
+        number.end(ctx);
+        try line_row.lower(ctx, stripe(g.number_pad, g.pitch, .none, null));
+        try line_row.lower(ctx, stripe(g.separator, g.pitch, .border, null));
+        try line_row.lower(ctx, stripe(g.text_pad, g.pitch, .none, null));
+        var tab_buf: [FILE_LINE_BYTES_MAX]u8 = undefined;
+        var tab_spans: [FILE_LINE_SPANS_MAX]patch.Span = undefined;
+        const has_tabs = std.mem.findScalar(u8, raw_line, '\t') != null;
+        const expanded = if (has_tabs)
+            expand_file_tabs(raw_line, line_offset, spans, &tab_buf, &tab_spans)
+        else
+            ExpandedLine{ .text = raw_line, .spans = spans, .base = line_offset };
+        const skip = ymui.text_wrap.cut_start(ctx.measure.?, .mono, expanded.text, shift);
+        if (selected) |range| {
+            const lo = @min(
+                expanded.text.len,
+                @max(skip, sel.display_byte(raw_line, range[0])),
+            );
+            const hi = @min(
+                expanded.text.len,
+                @max(lo, sel.display_byte(raw_line, range[1])),
+            );
+            try code(ctx, expanded.text[skip..lo], expanded.base + skip, expanded.spans, .none);
+            try code(
+                ctx,
+                expanded.text[lo..hi],
+                expanded.base + lo,
+                expanded.spans,
+                if (line_selected) .none else .text_selection,
+            );
+            try code(ctx, expanded.text[hi..], expanded.base + hi, expanded.spans, .none);
+        } else try marked_code_at(ctx, expanded.text, skip, expanded.base, expanded.spans, marks);
+        line_row.end(ctx);
+        if (body.count < VISIBLE_MAX) {
+            body.hits[body.count] = .{
+                .row = row,
+                .file = 0,
+                .y = y,
+                .text_x = gutter + g.separator + g.text_pad,
+                .skip_x = if (skip == 0) 0 else ctx.text_advance(.mono, expanded.text[0..skip]),
+            };
+            body.count += 1;
+        }
+    }
 };
+
+const FILE_LINE_BYTES_MAX = 4096;
+const FILE_LINE_SPANS_MAX = 256;
+
+const ExpandedLine = struct {
+    text: []const u8,
+    spans: []const patch.Span,
+    base: u32,
+};
+
+fn expand_file_tabs(
+    raw: []const u8,
+    line_offset: u32,
+    spans: []const patch.Span,
+    out_bytes: *[FILE_LINE_BYTES_MAX]u8,
+    out_spans: *[FILE_LINE_SPANS_MAX]patch.Span,
+) ExpandedLine {
+    var used: u32 = 0;
+    var span_count: u32 = 0;
+    var active = false;
+    var cursor = std.sort.partitionPoint(patch.Span, spans, line_offset, span_ends_before);
+    for (raw, 0..) |c, j| {
+        const pos = line_offset + @as(u32, @intCast(j));
+        while (cursor < spans.len and spans[cursor].start + spans[cursor].len <= pos) {
+            cursor += 1;
+            active = false;
+        }
+        const width: u32 = if (c == '\t') 4 else 1;
+        if (used + width > out_bytes.len) break;
+        const start_col = used;
+        for (0..width) |_| {
+            out_bytes[used] = if (c == '\t') ' ' else c;
+            used += 1;
+        }
+        if (cursor < spans.len and spans[cursor].start <= pos) {
+            if (!active) {
+                if (span_count < out_spans.len) {
+                    out_spans[span_count] = .{
+                        .start = start_col,
+                        .len = width,
+                        .role = spans[cursor].role,
+                    };
+                    span_count += 1;
+                    active = true;
+                }
+            } else {
+                out_spans[span_count - 1].len += width;
+            }
+        }
+    }
+    return .{
+        .text = out_bytes[0..used],
+        .spans = out_spans[0..span_count],
+        .base = 0,
+    };
+}
+
+fn span_ends_before(offset: u32, span: patch.Span) bool {
+    return span.start + span.len <= offset;
+}
 
 /// The theme's own ink of an added or removed row: its bar and its line number.
 fn diff_ink(theme: *const ymui.command.Theme, kind: patch.RowKind) ?Rgba {
@@ -658,13 +891,24 @@ fn marked_code(
     spans: []const patch.Span,
     marks: Marks,
 ) Error!void {
+    return marked_code_at(ctx, line, from, 0, spans, marks);
+}
+
+fn marked_code_at(
+    ctx: *Context,
+    line: []const u8,
+    from: u32,
+    base_offset: u32,
+    spans: []const patch.Span,
+    marks: Marks,
+) Error!void {
     var at: u32 = from;
     const pixels = ctx.metrics.unit == .pixel;
     for (marks.hits, 0..) |hit, n| {
         const start = @max(from, @min(hit.start, line.len));
         const end = @min(hit.end, line.len);
         if (start < at or end <= start) continue;
-        try code(ctx, line[at..start], at, spans, .none);
+        try code(ctx, line[at..start], base_offset + at, spans, .none);
         const current = if (marks.current) |c| c == n else false;
         if (pixels) {
             const base = ctx.options.theme.rgba(.warning);
@@ -681,15 +925,23 @@ fn marked_code(
             const mark = try elements.open(ctx).begin_and_close(ctx, div().key(start).flex_row()
                 .bg(if (current) .text_selection else .selection).fill_override(fill)
                 .border(if (current) .thin else .none).border_rgba(border).rounded(.inner));
-            try timeline_view.draw_code(.{}, ctx, line[start..end], 0, start, spans, .text);
+            try timeline_view.draw_code(
+                .{},
+                ctx,
+                line[start..end],
+                0,
+                base_offset + start,
+                spans,
+                .text,
+            );
             mark.end(ctx);
         } else {
             const tint: ymui.command.ColorToken = if (current) .text_selection else .selection;
-            try code(ctx, line[start..end], start, spans, tint);
+            try code(ctx, line[start..end], base_offset + start, spans, tint);
         }
         at = end;
     }
-    try code(ctx, line[at..], at, spans, .none);
+    try code(ctx, line[at..], base_offset + at, spans, .none);
 }
 
 fn new_selection(file: u32, point: sel.Position, x: f32, clicks: u8) sel.Selection {
