@@ -470,7 +470,7 @@ fn page_failed(
     return fail(arena, "{s}: read failed", .{shown_path});
 }
 
-pub const LoadError = Io.Dir.ReadFileAllocError;
+pub const LoadError = Io.Dir.ReadFileAllocError || error{NotRegularFile};
 const StoreError = Io.Dir.CreateDirPathError || Io.Dir.WriteFileError;
 /// The failures of a file tool that the model reads as one line.
 pub const FileError = LoadError || StoreError || Io.Dir.OpenError || Io.Dir.StatFileError;
@@ -484,6 +484,7 @@ pub fn file_error(
         error.FileNotFound => fail(arena, "{s}: no such file", .{path}),
         error.IsDir => fail(arena, "{s} is a folder: use ls", .{path}),
         error.NotDir => fail(arena, "{s}: a part of the path is not a folder", .{path}),
+        error.NotRegularFile => fail(arena, "{s} is not a regular file", .{path}),
         error.AccessDenied, error.PermissionDenied => fail(
             arena,
             "{s}: permission denied",
@@ -603,15 +604,7 @@ fn load_stamped(
     max: usize,
     stamp: ?*?Stamp,
 ) LoadError![]u8 {
-    const direct = stamp == null and context.library_root == null;
-    if (direct and context.file_lease == .none)
-        return Io.Dir.cwd().readFileAlloc(context.io, full, arena, .limited(max + 1));
-    const file = if (direct)
-        try Io.Dir.cwd().openFile(context.io, full, .{
-            .allow_directory = @import("builtin").os.tag != .windows,
-        })
-    else
-        try open_read(arena, context, full);
+    const file = try open_read(arena, context, full);
     defer file.close(context.io);
     return load_opened(arena, context, full, file, max, stamp, null);
 }
@@ -651,6 +644,7 @@ fn load_opened_with_size(
         }
     };
     const size = if (before) |stat| (if (stat.kind == .file) stat.size else null) else null;
+    if (size) |known| if (size_mode == .known and known > max) return error.FileTooBig;
     var reader: Io.File.Reader = .initSize(file, context.io, &.{}, size);
     // For a text page, a zero size does not establish EOF. Read the stream to find it.
     if (size == null or (size_mode == .zero_is_unknown and size == 0))
@@ -800,12 +794,80 @@ fn confine_error(err: confine.OpenError) LoadError {
     };
 }
 
+const OPEN_EINTR_MAX: u8 = 8;
+
+/// Opens `full` without blocking on FIFOs or special devices and rejects non-regular files.
+fn open_regular_file(io: Io, full: []const u8) LoadError!Io.File {
+    assert(full.len > 0);
+    if (builtin.os.tag == .windows) {
+        const file = try Io.Dir.cwd().openFile(io, full, .{});
+        errdefer file.close(io);
+        const stat = file.stat(io) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return error.Unexpected,
+        };
+        if (stat.kind == .directory) return error.IsDir;
+        if (stat.kind != .file) return error.NotRegularFile;
+        return file;
+    }
+    const c = std.c;
+    const path_z = std.posix.toPosixPath(full) catch return error.NameTooLong;
+    const flags: c.O = .{ .CLOEXEC = true, .NONBLOCK = true };
+    var fd: c_int = -1;
+    for (0..OPEN_EINTR_MAX) |_| {
+        fd = c.open(&path_z, flags);
+        if (fd >= 0) break;
+        switch (c.errno(fd)) {
+            .INTR => continue,
+            .NOENT => return error.FileNotFound,
+            .ACCES, .PERM => return error.AccessDenied,
+            .ISDIR => return error.IsDir,
+            .NOTDIR => return error.NotDir,
+            .NAMETOOLONG => return error.NameTooLong,
+            .LOOP => return error.SymLinkLoop,
+            .NXIO, .OPNOTSUPP, .NODEV => return error.NotRegularFile,
+            .MFILE => return error.ProcessFdQuotaExceeded,
+            .NFILE => return error.SystemFdQuotaExceeded,
+            .NOMEM => return error.SystemResources,
+            else => return error.Unexpected,
+        }
+    }
+    if (fd < 0) return error.Unexpected;
+    const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    errdefer file.close(io);
+    const mode = posix_fd_mode(fd) orelse return error.Unexpected;
+    switch (mode & c.S.IFMT) {
+        c.S.IFDIR => return error.IsDir,
+        c.S.IFREG => {
+            const status_flags = c.fcntl(fd, c.F.GETFL);
+            if (status_flags < 0) return error.Unexpected;
+            const nonblock: c_int = @bitCast(@as(u32, @bitCast(c.O{ .NONBLOCK = true })));
+            if (c.fcntl(fd, c.F.SETFL, status_flags & ~nonblock) < 0) return error.Unexpected;
+            return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+        },
+        else => return error.NotRegularFile,
+    }
+}
+
+fn posix_fd_mode(fd: std.c.fd_t) ?u32 {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var status: linux.Statx = undefined;
+        const mask: linux.STATX = .{ .TYPE = true, .MODE = true };
+        if (std.c.statx(fd, "", linux.AT.EMPTY_PATH, mask, &status) != 0) return null;
+        return status.mode;
+    }
+    var status: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &status) != 0) return null;
+    return @intCast(status.mode);
+}
+
 fn open_read(
     arena: std.mem.Allocator,
     context: *const Context,
     full: []const u8,
 ) LoadError!Io.File {
-    const root = context.library_root orelse return Io.Dir.cwd().openFile(context.io, full, .{});
+    const root = context.library_root orelse return open_regular_file(context.io, full);
     const rel = LibraryRoots.relative(root, full) orelse return error.AccessDenied;
     try admitted(arena, context, full);
     const base = context.library_handle orelse return error.AccessDenied;
@@ -945,7 +1007,7 @@ fn read_piece(
     defer file.close(context.io);
     const stat = file.stat(context.io) catch |err| return file_error(arena, shown, err);
     if (stat.kind == .directory) return folder_read(arena, shown);
-    if (stat.kind != .file) return file_error(arena, shown, error.AccessDenied);
+    if (stat.kind != .file) return file_error(arena, shown, error.NotRegularFile);
     if (stat.size > RAW_BYTES_MAX) return oversized_read(arena, shown, stat.size);
     const count: usize = @intCast(@min(stat.size -| at, RAW_PAGE_BYTES_MAX));
     const header = try arena.print("{d}\n", .{stat.size});
@@ -9470,4 +9532,52 @@ test "harness files: ranked_files handles ../ path queries folders-first without
     const deep = try ranked_files(arena, io, search, launch, "../files/tgt", 20);
     try testing.expectEqual(@as(usize, 1), deep.paths.len);
     try testing.expectEqualStrings("../files/deep/nested/target.txt", deep.paths[0]);
+}
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "harness files: whole-file bytes read refuses a FIFO without blocking" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const fifo_full = try arena.print("{s}/pipe.fifo", .{root});
+    const fifo_z = try std.posix.toPosixPath(fifo_full);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(&fifo_z, 0o600));
+
+    const Watch = struct {
+        io: Io,
+        fifo: [*:0]const u8,
+        done: Io.Event = .unset,
+        timed_out: std.atomic.Value(bool) = .init(false),
+
+        fn run(w: *@This()) void {
+            w.done.waitTimeout(w.io, .{ .duration = .{
+                .raw = .fromMilliseconds(250),
+                .clock = .awake,
+            } }) catch {
+                w.timed_out.store(true, .release);
+                const fd = std.c.open(w.fifo, .{ .ACCMODE = .WRONLY, .NONBLOCK = true });
+                if (fd >= 0) _ = std.c.close(fd);
+            };
+        }
+    };
+    var watch: Watch = .{ .io = io, .fifo = &fifo_z };
+    const thread = try std.Thread.spawn(.{}, Watch.run, .{&watch});
+    const context: Context = .{ .io = io, .root = root };
+    const args = Args.parse(
+        arena,
+        "{\"path\":\"pipe.fifo\",\"whole\":true,\"byte\":0,\"bytes\":true}",
+    );
+    const res = try read(arena, &context, args, false);
+    watch.done.set(io);
+    thread.join();
+    try testing.expect(!watch.timed_out.load(.acquire));
+    try testing.expect(res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "not a regular file") != null);
 }

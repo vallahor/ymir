@@ -894,29 +894,53 @@ fn publish_change(scheduler: *Scheduler, sink: UpdateSink, index: u32) void {
     sink.publish(&entry.run, scheduler.actor.session_of(index));
 }
 
+/// Flushes any deferred or failed row write so project.db holds the entry's current row
+/// before a consumer sees its id. Never allows a run whose row has never reached project.db
+/// or whose initial start/worktree row has not committed yet; already-started wakes still
+/// proceed after attempting to persist.
+pub fn ensure_persisted(scheduler: *Scheduler, index: u32, stage: []const u8) bool {
+    assert(index < scheduler.actor.entries.items.len);
+    const entry = &scheduler.actor.entries.items[index];
+    if (entry.dirty or entry.unsaved or entry.saved == null) {
+        scheduler.persist(index) catch |err| {
+            std.log.warn(
+                "workers: {s} save of {s} failed: {t}",
+                .{ stage, entry.run.id, err },
+            );
+            return entry.saved != null and entry.run.attempts > 1;
+        };
+        if (scheduler.options.updated) |sink| scheduler.publish_change(sink, index);
+    }
+    return entry.saved != null and (!entry.unsaved or entry.run.attempts > 1);
+}
+
 fn run_effect(scheduler: *Scheduler, effect: Effect, save_now: ?u32) Error!void {
     switch (effect) {
         .persist => |index| {
-            defer if (scheduler.options.updated) |sink| scheduler.publish_change(sink, index);
             const entry = &scheduler.actor.entries.items[index];
             if (save_now != index and save_waits(entry, scheduler.clock.wall_ms())) {
                 // A tick writes it when the interval passes; a change of state writes it now.
                 entry.dirty = true;
+                if (scheduler.options.updated) |sink| scheduler.publish_change(sink, index);
                 return;
             }
             try scheduler.persist(index);
+            if (scheduler.options.updated) |sink| scheduler.publish_change(sink, index);
         },
-        .prepare => |index| scheduler.options.preparer.begin(index, scheduler.actor.get(index)),
+        .prepare => |index| {
+            const entry = &scheduler.actor.entries.items[index];
+            if (!scheduler.ensure_persisted(index, "pre-prepare")) {
+                entry.preparing = false;
+                entry.dirty = true;
+                return;
+            }
+            scheduler.options.preparer.begin(index, scheduler.actor.get(index));
+        },
         .spawn => |index| {
             const entry = &scheduler.actor.entries.items[index];
-            // A worker runner reads its row from project.db at startup. Flush a save deferred by
-            // save_waits (e.g. a crash restart or report nudge within SAVE_EVERY_MS) first, and
-            // never spawn a run whose row has never reached project.db.
-            if (entry.dirty) scheduler.persist(index) catch |err| std.log.warn(
-                "workers: pre-spawn save of {s} failed: {t}",
-                .{ entry.run.id, err },
-            );
-            if (entry.saved == null) {
+            // A worker runner reads its row from project.db at startup. Flush any deferred or
+            // failed save first, and never spawn a run whose latest row is not committed.
+            if (!scheduler.ensure_persisted(index, "pre-spawn")) {
                 entry.run.state = .queued;
                 entry.run.attempts -|= 1;
                 entry.dirty = true;
@@ -1983,7 +2007,7 @@ pub fn find_for_resume(scheduler: *Scheduler, id: []const u8) Error!?u32 {
     var run = try Run.decode(scheduler.gpa, row.column_text(0));
     errdefer run.deinit(scheduler.gpa);
     const index: u32 = @intCast(scheduler.actor.entries.items.len);
-    try scheduler.actor.entries.append(scheduler.gpa, .{ .run = run });
+    try scheduler.actor.entries.append(scheduler.gpa, .{ .run = run, .saved = run.state });
     return index;
 }
 
@@ -2008,7 +2032,7 @@ pub fn adopt(scheduler: *Scheduler) Error!u32 {
             continue;
         }
         if (scheduler.actor.entries.items.len >= actor_module.RUNS_MAX) return error.RunsFull;
-        try scheduler.actor.entries.append(gpa, .{ .run = row.* });
+        try scheduler.actor.entries.append(gpa, .{ .run = row.*, .saved = row.state });
         taken += 1;
         adopted += 1;
         const index: u32 = @intCast(scheduler.actor.entries.items.len - 1);
@@ -2056,7 +2080,7 @@ pub fn recover(scheduler: *Scheduler) Error!u32 {
     const first = scheduler.actor.entries.items.len;
     for (live) |run| {
         if (scheduler.actor.entries.items.len >= actor_module.RUNS_MAX) return error.RunsFull;
-        try scheduler.actor.entries.append(gpa, .{ .run = run });
+        try scheduler.actor.entries.append(gpa, .{ .run = run, .saved = run.state });
         live_taken += 1;
     }
     for (held) |*run| {
@@ -2068,7 +2092,7 @@ pub fn recover(scheduler: *Scheduler) Error!u32 {
             continue;
         }
         if (scheduler.actor.entries.items.len >= actor_module.RUNS_MAX) return error.RunsFull;
-        try scheduler.actor.entries.append(gpa, .{ .run = run.* });
+        try scheduler.actor.entries.append(gpa, .{ .run = run.*, .saved = run.state });
         held_taken += 1;
         try scheduler.held.append(gpa, @intCast(scheduler.actor.entries.items.len - 1));
     }
@@ -3091,6 +3115,124 @@ test "workers scheduler: spawn flushes deferred save and refuses an unpersisted 
     try s.send(.tick);
     try testing.expectEqual(@as(u32, 3), rig.runners.spawned.items.len);
     try testing.expectEqual(run_module.State.running, try row_state(rig.t.db, "yw_unwritten"));
+}
+
+test "workers scheduler: row is visible in project.db before any consumer sees the run id" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var path_buf: [256]u8 = undefined;
+    const db_path = try std.mem.printSentinel(
+        &path_buf,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&rig.t.tmp.sub_path},
+        0,
+    );
+    const Consumer = struct {
+        db_path: [:0]const u8,
+        updates: u32 = 0,
+        preps: u32 = 0,
+        spawns: u32 = 0,
+        missing: u32 = 0,
+        stale: u32 = 0,
+
+        fn check_visible(self: *@This(), run: *const Run) void {
+            var refusal: store.Refusal = .{};
+            var ro = store.open(.project, self.db_path, .read_only, &refusal) catch {
+                self.missing += 1;
+                return;
+            };
+            defer ro.close();
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const got = db_module.run_get(ro, arena_state.allocator(), run.id) catch {
+                self.missing += 1;
+                return;
+            } orelse {
+                self.missing += 1;
+                return;
+            };
+            if (got.state != run.state or !std.mem.eql(u8, got.wt_path, run.wt_path)) {
+                self.stale += 1;
+            }
+        }
+
+        fn publish(ctx: *anyopaque, run: *const Run, _: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.updates += 1;
+            self.check_visible(run);
+        }
+
+        fn begin(ctx: *anyopaque, _: u32, run: *const Run) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.preps += 1;
+            self.check_visible(run);
+        }
+
+        fn spawn(ctx: *anyopaque, run: *const Run) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.spawns += 1;
+            self.check_visible(run);
+        }
+
+        fn kill(_: *anyopaque, _: *const Run) void {}
+    };
+    var consumer: Consumer = .{ .db_path = db_path };
+    var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .runners = .{
+            .context = &consumer,
+            .vtable = &.{ .spawn = Consumer.spawn, .kill = Consumer.kill },
+        },
+        .preparer = .{ .context = &consumer, .begin_fn = Consumer.begin },
+        .updated = .{ .context = &consumer, .publish_fn = Consumer.publish },
+    });
+    defer s.deinit();
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
+
+    // 1. A failed initial persist must never publish, prepare or spawn the run id.
+    try rig.t.db.exec("CREATE TRIGGER block_insert BEFORE INSERT ON run " ++
+        "WHEN NEW.id = 'yw_uncommitted' BEGIN SELECT RAISE(ABORT, 'busy'); END");
+    try testing.expectError(
+        error.Constraint,
+        s.start(try new_run("yw_uncommitted", "sup:s1", false)),
+    );
+    try testing.expectEqual(@as(u32, 0), consumer.updates);
+    try testing.expectEqual(@as(u32, 0), consumer.preps);
+    try testing.expectEqual(@as(u32, 0), consumer.spawns);
+    try testing.expectEqual(@as(u32, 0), consumer.missing);
+    try rig.t.db.exec("DROP TRIGGER block_insert");
+
+    // 2. A worktree start commits before update/prepare consumers run.
+    const w = try s.start(try new_run("yw_wt_race", "sup:s1", true));
+    try testing.expectEqual(@as(u32, 1), consumer.preps);
+    try testing.expectEqual(@as(u32, 0), consumer.spawns);
+    try testing.expectEqual(@as(u32, 0), consumer.missing);
+    try testing.expectEqual(@as(u32, 0), consumer.stale);
+
+    // 3. A failed persist on prepared must not spawn or publish uncommitted wt_path/running.
+    try rig.t.db.exec("CREATE TRIGGER block_update BEFORE UPDATE ON run " ++
+        "WHEN NEW.id = 'yw_wt_race' BEGIN SELECT RAISE(ABORT, 'busy'); END");
+    const updates_before = consumer.updates;
+    try s.send(.{ .prepared = .{
+        .run = w,
+        .outcome = .{ .ready = .{
+            .path = "/wt/a",
+            .branch = "ymir/yw_wt_race",
+            .base = "main",
+            .notice = "",
+        } },
+    } });
+    try testing.expectEqual(@as(u32, 0), consumer.spawns);
+    try testing.expectEqual(updates_before, consumer.updates);
+    try testing.expectEqual(@as(u32, 0), consumer.missing);
+    try testing.expectEqual(@as(u32, 0), consumer.stale);
+
+    // 4. Once the DB accepts writes again, tick commits and spawns with visible wt_path.
+    try rig.t.db.exec("DROP TRIGGER block_update");
+    try s.send(.tick);
+    try testing.expectEqual(@as(u32, 1), consumer.spawns);
+    try testing.expectEqual(@as(u32, 0), consumer.missing);
+    try testing.expectEqual(@as(u32, 0), consumer.stale);
 }
 
 /// The input tokens of the usage on the row of run `id`.
