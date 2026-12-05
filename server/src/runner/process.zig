@@ -107,6 +107,7 @@ const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const BackendDriver = @import("backend_driver.zig");
 const model_catalog = @import("../catalog/model_catalog.zig");
 const api_catalog = @import("api_catalog.zig");
+const codex_catalog = @import("codex_catalog.zig");
 const backend_descriptor = @import("../backend/descriptor.zig");
 const backend_products = @import("../backend/products.zig");
 
@@ -1356,13 +1357,8 @@ pub fn run(
         BackendDriver.ANTIGRAVITY_PROVIDER ++ "/",
     )) effective_start_model else "";
 
-    // A test run reads a catalog only from its own `YMIR_CATALOGS_DIR`: it never runs the
-    // user's claude to refresh a list.
-    const claude_catalogs_dir = if (builtin.is_test and
-        init.environ_map.get(model_catalog.CATALOGS_ENV) == null)
-        ""
-    else
-        try model_catalog.catalogs_dir(arena, init.environ_map, layout.root);
+    const catalogs_dir = try catalogs_dir_of(arena, init.environ_map, layout.root);
+    models.catalogs_dir = catalogs_dir;
     var claude_driver = BackendDriver.init(gpa, io, system_clock.clock(), .{
         .product = .@"claude-code",
         .cwd = launch,
@@ -1381,7 +1377,7 @@ pub fn run(
         .fold_at_tokens = context.at,
         .fold_keep_tokens = context.keep,
         .default_model = claude_default_model,
-        .catalogs_dir = claude_catalogs_dir,
+        .catalogs_dir = catalogs_dir,
         .thinking_level = thinking_name,
         .start_refusal = claude_refusal,
         .notes = note_sources.sources(),
@@ -1665,6 +1661,7 @@ pub fn run(
     runner.signin = &chatgpt_signin;
     // A test build sends no key to a real provider.
     runner.key_check = if (builtin.is_test) null else service_http.transport();
+    runner.catalogs_dir = catalogs_dir;
     try runner.write_ready();
     try out.flush();
 
@@ -2703,6 +2700,7 @@ pub fn project_models(
     if (files.read_layer(arena, io, .cwd(), global_settings_path)) |read| {
         settings_stack.set(.global, read.values);
     } else |_| {}
+    models.catalogs_dir = try catalogs_dir_of(arena, &keys.env, options.state);
     models.backend_discovery = &backend_cache;
     models.backend_overrides = try BackendDriver.BackendOverrides.from_stack(arena, &settings_stack);
     return model_info(arena, try models.model_rows(arena, .project));
@@ -2771,6 +2769,9 @@ pub fn project_providers(
         .sign_in = true,
         // A test build sends no key to a real provider.
         .transport = if (builtin.is_test) null else service_http.transport(),
+        .catalogs_dir = try catalogs_dir_of(arena, &keys.env, options.state),
+        .io = io,
+        .clock = options.clock,
     };
     const wanted = change orelse {
         var list = try Runner.providers_of(arena, sources);
@@ -2782,6 +2783,17 @@ pub fn project_providers(
         .custom => |custom| try Runner.provider_custom_set(arena, sources, custom),
         .models => |provider| try Runner.provider_models_get(arena, sources, provider),
     };
+}
+
+/// The shared model catalog folder. A test build reads a catalog only from `YMIR_CATALOGS_DIR`
+/// so tests never touch the user's home cache or start real CLIs.
+fn catalogs_dir_of(
+    arena: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    state_root: []const u8,
+) error{OutOfMemory}![]const u8 {
+    if (builtin.is_test and env.get(model_catalog.CATALOGS_ENV) == null) return "";
+    return model_catalog.catalogs_dir(arena, env, state_root);
 }
 
 fn model_info(
@@ -3528,6 +3540,10 @@ const Models = struct {
     registry: ?*const plugin.Registry = null,
     /// The registry generation of `selected`; a new one selects again.
     generation: u32 = 0,
+    /// The shared model catalog folder; empty skips cached catalog reads.
+    catalogs_dir: []const u8 = "",
+    /// Cached `openai-codex` list in memory, reloaded when its file changes.
+    codex_catalog_shown: ?model_catalog.Shown = null,
     /// The provider keys that `env` reads; a changed key selects again.
     keys: ?*const provider_keys.Keys = null,
     keys_generation: u32 = 0,
@@ -3685,6 +3701,7 @@ const Models = struct {
         models.fake.deinit();
         models.model_arena.deinit();
         models.clear_provider_catalogs();
+        if (models.codex_catalog_shown) |*shown| shown.deinit();
         models.tools_arena.deinit();
         models.selected.deinit(models.gpa);
         models.gpa.free(models.policy_text);
@@ -4115,7 +4132,36 @@ const Models = struct {
                 try list.append(arena, row);
             }
         }
+        if (try models.codex_catalog_list()) |cached| {
+            for (cached.entries) |entry| {
+                const exists = for (list.items) |prior| {
+                    if (std.mem.eql(u8, prior.provider, codex_catalog.ROUTE) and
+                        std.mem.eql(u8, prior.id, entry.id)) break true;
+                } else false;
+                if (exists) continue;
+                try list.append(arena, .{
+                    .provider = codex_catalog.ROUTE,
+                    .id = try arena.dupe(u8, entry.id),
+                    .name = try arena.dupe(u8, entry.name),
+                    .context_window = if (entry.window > 0)
+                        entry.window
+                    else
+                        model_catalog.WINDOW_DEFAULT,
+                    .efforts = entry.efforts,
+                });
+            }
+        }
         return list.items;
+    }
+
+    fn codex_catalog_list(models: *Models) error{OutOfMemory}!?*const model_catalog.List {
+        if (models.catalogs_dir.len == 0) return null;
+        if (models.codex_catalog_shown == null) {
+            models.codex_catalog_shown = .init(models.gpa);
+        }
+        const shown = &models.codex_catalog_shown.?;
+        try shown.reload(models.io, models.catalogs_dir, codex_catalog.ROUTE);
+        return shown.get();
     }
 
     fn clear_provider_catalogs(models: *Models) void {

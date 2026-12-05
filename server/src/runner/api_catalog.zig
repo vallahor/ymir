@@ -236,6 +236,8 @@ fn window_of(value: std.json.Value, name: []const u8) u32 {
 }
 
 const provider_keys = @import("provider_keys.zig");
+const model_catalog = @import("../catalog/model_catalog.zig");
+const process_module = @import("process.zig");
 const Runner = @import("runner.zig");
 const testing = std.testing;
 
@@ -441,4 +443,61 @@ test "api catalog: the ChatGPT logins list their models with the login headers" 
         "ChatGPT-Account-Id: fixture-account\n", fake.headers);
     try testing.expectEqualStrings("Codex", codex.models.models[0].name);
     try testing.expectEqualStrings("", codex.models.message);
+}
+
+test "api catalog: Refresh models caches openai-codex and model/list shows it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const token = "codex-refresh-fixture-token";
+    const env_body = try std.mem.concat(arena, u8, &.{ "YMIR_CODEX_ACCESS_TOKEN=", token, "\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "env", .data = env_body });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const env_path = try std.fs.path.join(arena, &.{ base, "env" });
+    const catalogs_dir = try std.fs.path.join(arena, &.{ base, model_catalog.CATALOGS_FOLDER });
+    var shell: std.process.Environ.Map = .init(gpa);
+    defer shell.deinit();
+    var keys: provider_keys.Keys = try .init(gpa, io, &shell, env_path);
+    defer keys.deinit();
+    var fake: FakeListing = .{
+        .status = 200,
+        .body = "{\"models\":[{\"slug\":\"gpt-6.2-sol\",\"display_name\":\"GPT-6.2-Sol\"," ++
+            "\"context_window\":272000}]}",
+    };
+    const sources: Runner.ProviderSources = .{
+        .keys = &keys,
+        .plugins = null,
+        .sign_in = false,
+        .transport = fake.transport(),
+        .catalogs_dir = catalogs_dir,
+        .io = io,
+    };
+    const codex = try Runner.provider_models_get(arena, sources, "openai-codex");
+    try testing.expectEqual(1, codex.models.models.len);
+    const cached = (try model_catalog.read(arena, io, catalogs_dir, "openai-codex")) orelse
+        return error.TestExpectedEqual;
+    try testing.expectEqual(model_catalog.Source.codex_http, cached.list.source);
+    try testing.expectEqual(1, cached.list.entries.len);
+    try testing.expectEqualStrings("gpt-6.2-sol", cached.list.entries[0].id);
+
+    const env_arg_dir = try std.mem.concat(arena, u8, &.{ "YMIR_CATALOGS_DIR=", catalogs_dir });
+    const env_arg_file = try std.mem.concat(arena, u8, &.{ "YMIR_ENV_FILE=", env_path });
+    const env_arg_home = try std.mem.concat(arena, u8, &.{ "HOME=", base });
+    var sys_clock: @import("../clock.zig").SystemClock = .{ .io = io };
+    const listed = try process_module.project_models(arena, io, .{
+        .root = base,
+        .state = base,
+        .clock = sys_clock.clock(),
+        .env = &.{ env_arg_dir, env_arg_file, env_arg_home },
+    });
+    const found = for (listed) |row| {
+        if (std.mem.eql(u8, row.provider, "openai-codex") and
+            std.mem.eql(u8, row.id, "gpt-6.2-sol")) break row;
+    } else return error.TestExpectedEqual;
+    try testing.expectEqualStrings("GPT-6.2-Sol", found.name);
+    try testing.expectEqual(@as(i64, 272_000), found.context_window);
 }
