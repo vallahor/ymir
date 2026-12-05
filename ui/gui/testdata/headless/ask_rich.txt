@@ -12,7 +12,7 @@ wait "Which database?"
 expect "=Embedded"
 expect "=Server"
 expect "=Recommended"
-expect "=CREATE" # the preview (highlighted: one text per token)
+expect "=CREATE TABLE notes (id INTEGER);" # the preview drawn through kit.Markdown
 # SQLite is preselected (recommended): Next skips the pool question (only for Postgres) to the yes/no one
 click "Next question"
 wait "Ship it today?"
@@ -20,7 +20,7 @@ expect-not "Pool size?"
 click "=Previous"
 wait "Which database?"
 click "=Postgres"
-wait-gone "=CREATE" # Postgres has no preview: SQLite's is not shown for it
+wait-gone "=CREATE TABLE notes (id INTEGER);" # Postgres has no preview: SQLite's is not shown for it
 click "Next question"
 wait "Pool size?"
 expect "=4 conns"

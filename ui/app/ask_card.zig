@@ -40,7 +40,6 @@ const IMAGES_MAX = 64;
 const OTHER_LINES_MAX: u16 = 256;
 const NOTICE_BYTES_MAX = 256;
 const PREVIEW_LINES_MAX = 64;
-const PREVIEW_TOKENS_MAX = 256;
 const WRAP_SCRATCH_BYTES = 8192;
 
 /// Body and question scroll caps in logical pixels (`app_ask.odin:27-28`).
@@ -2033,153 +2032,18 @@ fn draw_fade_edge(
     }
 }
 
-/// Draws the formatted Markdown preview of the active option (`app_ask.odin:542`, `773`).
+/// Draws the formatted Markdown preview of the active option through `kit.Markdown`.
 fn draw_preview(ctx: *Context, preview_md: []const u8) Error!void {
     var preview_tree = elements.open(ctx);
     const preview = try preview_tree.begin_free(ctx, div().at(@src()).tag("ask_preview")
         .flex_col().w(.grow).p(.sm).gap(.xs).bg(.code).border(.thin).rounded(.inner));
-    var lines: markdown.Lines = .init(preview_md, true);
-    var drawn: u32 = 0;
-    var is_diff = false;
-    while (lines.next()) |line| {
-        if (drawn >= PREVIEW_LINES_MAX) break;
-        const bytes = lines.bytes(line);
-        switch (line.kind) {
-            .fence => {
-                const info = std.mem.trim(u8, bytes, "` \t\r");
-                is_diff = std.mem.eql(u8, info, "diff");
-                continue;
-            },
-            .code => {
-                if (is_diff) {
-                    const color: ymui.command.ColorToken = if (bytes.len > 0)
-                        switch (bytes[0]) {
-                            '+' => .success,
-                            '-' => .danger,
-                            else => .text,
-                        }
-                    else
-                        .text;
-                    _ = try ymui.label(ctx, @src(), bytes, .{
-                        .key = .{ .number = drawn },
-                        .role = .mono,
-                        .color = color,
-                        .wrap = .words,
-                    });
-                } else {
-                    try draw_code_tokens(ctx, bytes, drawn);
-                }
-            },
-            else => {
-                var plain_buf: [512]u8 = undefined;
-                const bold = std.mem.startsWith(u8, bytes, "**") and
-                    std.mem.endsWith(u8, bytes, "**") and bytes.len > 4;
-                const shown = if (bold) ask.plain_slice(bytes, &plain_buf) else bytes;
-                _ = try ymui.label(ctx, @src(), shown, .{
-                    .key = .{ .number = drawn },
-                    .role = if (bold) .medium else .small,
-                    .color = if (bold) .strong else .text,
-                    .wrap = .words,
-                });
-            },
-        }
-        drawn += 1;
-    }
-    preview.end(ctx);
-}
-
-const PreviewTokenKind = enum { plain, keyword, string, number, comment, punct };
-const PreviewToken = struct { end: usize, kind: PreviewTokenKind };
-
-fn draw_code_tokens(ctx: *Context, line: []const u8, line_key: u32) Error!void {
-    var row_tree = elements.open(ctx);
-    const row = try row_tree.begin_free(ctx, div().key(line_key).w(.grow).gap(.none)
-        .overflow_x_hidden());
-    defer row.end(ctx);
-    if (line.len == 0) {
-        _ = try ymui.label(ctx, @src(), " ", .{ .role = .mono, .wrap = .none });
-        return;
-    }
-    var pos: usize = 0;
-    var count: u32 = 0;
-    while (pos < line.len and count < PREVIEW_TOKENS_MAX) : (count += 1) {
-        const tok = next_preview_token(line, pos);
-        const color: ymui.command.ColorToken = switch (tok.kind) {
-            .keyword => .accent,
-            .string => .success,
-            .comment, .punct => .muted,
-            .number, .plain => .text,
-        };
-        _ = try ymui.label(ctx, @src(), line[pos..tok.end], .{
-            .key = .{ .number = line_key * PREVIEW_TOKENS_MAX + count },
-            .role = .mono,
-            .color = color,
-            .wrap = .none,
-        });
-        pos = tok.end;
-    }
-}
-
-fn next_preview_token(line: []const u8, start: usize) PreviewToken {
-    const b = line[start];
-    if (b == ' ' or b == '\t') {
-        var i = start + 1;
-        while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
-        return .{ .end = i, .kind = .plain };
-    }
-    if ((b == '-' and start + 1 < line.len and line[start + 1] == '-') or
-        (b == '/' and start + 1 < line.len and line[start + 1] == '/') or
-        b == '#')
-    {
-        return .{ .end = line.len, .kind = .comment };
-    }
-    if (b == '\'' or b == '"' or b == '`') {
-        var i = start + 1;
-        while (i < line.len) : (i += 1) {
-            if (line[i] == '\\' and i + 1 < line.len) {
-                i += 1;
-                continue;
-            }
-            if (line[i] == b) {
-                i += 1;
-                break;
-            }
-        }
-        return .{ .end = i, .kind = .string };
-    }
-    if (std.ascii.isDigit(b)) {
-        var i = start + 1;
-        while (i < line.len and (std.ascii.isAlphanumeric(line[i]) or line[i] == '_' or
-            line[i] == '.')) : (i += 1)
-        {}
-        return .{ .end = i, .kind = .number };
-    }
-    if (std.ascii.isAlphabetic(b) or b == '_') {
-        var i = start + 1;
-        while (i < line.len and (std.ascii.isAlphanumeric(line[i]) or line[i] == '_')) : (i += 1) {}
-        const word = line[start..i];
-        return .{ .end = i, .kind = if (is_preview_keyword(word)) .keyword else .plain };
-    }
-    return .{ .end = start + 1, .kind = .punct };
-}
-
-const PREVIEW_KEYWORDS = std.StaticStringMap(void).initComptime(.{
-    .{ "SELECT", {} },   .{ "FROM", {} },    .{ "WHERE", {} },  .{ "CREATE", {} },
-    .{ "TABLE", {} },    .{ "INDEX", {} },   .{ "INSERT", {} }, .{ "INTO", {} },
-    .{ "VALUES", {} },   .{ "UPDATE", {} },  .{ "DELETE", {} }, .{ "DROP", {} },
-    .{ "ALTER", {} },    .{ "PRIMARY", {} }, .{ "KEY", {} },    .{ "INTEGER", {} },
-    .{ "TEXT", {} },     .{ "REAL", {} },    .{ "BLOB", {} },   .{ "NULL", {} },
-    .{ "NOT", {} },      .{ "AND", {} },     .{ "OR", {} },     .{ "JOIN", {} },
-    .{ "select", {} },   .{ "from", {} },    .{ "where", {} },  .{ "create", {} },
-    .{ "table", {} },    .{ "const", {} },   .{ "var", {} },    .{ "fn", {} },
-    .{ "pub", {} },      .{ "return", {} },  .{ "if", {} },     .{ "else", {} },
-    .{ "for", {} },      .{ "while", {} },   .{ "struct", {} }, .{ "enum", {} },
-    .{ "switch", {} },   .{ "def", {} },     .{ "class", {} },  .{ "import", {} },
-    .{ "function", {} }, .{ "let", {} },     .{ "true", {} },   .{ "false", {} },
-});
-
-fn is_preview_keyword(word: []const u8) bool {
-    return PREVIEW_KEYWORDS.has(word);
+    defer preview.end(ctx);
+    _ = try ymui.Markdown.draw(ctx, @src(), preview_md, .{
+        .tag = "ask_preview_markdown",
+        .fence_copy = false,
+        .wrap_lines = true,
+        .max_blocks = PREVIEW_LINES_MAX,
+    });
 }
 
 fn needs_space(text: []const u8, caret: u32) bool {

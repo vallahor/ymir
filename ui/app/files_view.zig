@@ -247,10 +247,7 @@ pub fn receive_source(
     try files.spans.ensureTotalCapacity(gpa, decoded.len);
     if (files.open_path()) |name| {
         if (MarkdownPreview.supports(name) and text.len <= MarkdownPreview.BYTES_MAX) {
-            files.markdown.set_source(gpa, text, decoded) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {},
-            };
+            try files.markdown.set_source(gpa, text, decoded);
         }
     }
     errdefer comptime unreachable;
