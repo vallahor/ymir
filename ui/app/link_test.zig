@@ -2536,3 +2536,124 @@ test "worker diff: a row counts the worker's vcs/diff read and keeps it after a 
     try testing.expectEqual(33, kept.deleted);
     try testing.expect(kept.ready and kept.pending);
 }
+
+fn worker_questions(out: *std.Io.Writer, first: u32, end: u32) !void {
+    for (first..end) |index| {
+        if (index > first) try out.writeByte(',');
+        try out.print(
+            "{{\"id\":\"w_{d}\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+                "\"data\":{{\"text\":\"Worker Q {d}\"}}}}",
+            .{ index, index },
+        );
+    }
+}
+
+test "worker timeline: the tab opens with the auto tail and loads older items at the top" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{
+        .name = "worker-tail",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    client.served.insert(.@"session/read");
+    client.served.insert(.@"session/subscribe");
+    client.served.insert(.@"session/unsubscribe");
+    client.served.insert(.@"session/items");
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var replies: std.Io.Writer.Allocating = .init(scratch);
+    try replies.writer.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{" ++
+            "\"session\":{\"id\":\"w\",\"title\":\"Worker\",\"status\":\"idle\"," ++
+            "\"last_seq\":140}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":140,\"snapshot\":{" ++
+            "\"snapshot_seq\":140,\"session\":{\"id\":\"w\",\"status\":\"idle\"," ++
+            "\"last_seq\":140},\"items\":[",
+    );
+    try worker_questions(&replies.writer, 100, 140);
+    try replies.writer.writeAll(
+        "],\"history_cursor\":\"100\"}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"items\":[",
+    );
+    try worker_questions(&replies.writer, 60, 100);
+    try replies.writer.writeAll(
+        "],\"next\":\"60\"}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{" ++
+            "\"session\":{\"id\":\"w2\",\"title\":\"W2\",\"status\":\"idle\",\"last_seq\":1}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
+            "\"snapshot_seq\":1,\"session\":{\"id\":\"w2\",\"status\":\"idle\",\"last_seq\":1}," ++
+            "\"items\":[]}}}\n",
+    );
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(replies.written());
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.workers.update(.{ .session = "w", .state = "done" });
+    try app.workers.update(.{ .session = "w2", .state = "done" });
+    app.open_worker(0);
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqualStrings("", app.composer.notice());
+    try testing.expectEqual(40, app.worker_timeline.row_count());
+    try testing.expectEqualStrings("100", app.worker_timeline.history_cursor().?);
+
+    var rbuf: [4096]u8 = undefined;
+    var reader = peer.reader(io, &rbuf);
+    const req1 = try reader.interface.takeDelimiterExclusive('\n');
+    reader.interface.toss(1);
+    try testing.expect(std.mem.find(u8, req1, "\"method\":\"session/read\"") != null);
+    const req2 = try reader.interface.takeDelimiterExclusive('\n');
+    reader.interface.toss(1);
+    try testing.expect(std.mem.find(u8, req2, "\"method\":\"session/subscribe\"") != null);
+    try testing.expect(std.mem.find(u8, req2, "\"snapshot\":\"auto\"") != null);
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(100, 24));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(app_file.Intent.none, app.intent);
+
+    const pos = try Testing.center_of(ctx, "timeline");
+    try t.push(.{ .wheel = .{ .position = pos, .delta = .{ .x = 0, .y = -1000 } } });
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(0, app.worker_view.last_first);
+    try testing.expectEqual(app_file.Intent{ .older_items = .worker }, app.intent);
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqualStrings("", app.composer.notice());
+
+    const req3 = try reader.interface.takeDelimiterExclusive('\n');
+    reader.interface.toss(1);
+    try testing.expect(std.mem.find(u8, req3, "\"method\":\"session/items\"") != null);
+    try testing.expect(std.mem.find(u8, req3, "\"session\":\"w\"") != null);
+    try testing.expect(std.mem.find(u8, req3, "\"before\":\"100\"") != null);
+    try testing.expectEqual(80, app.worker_timeline.row_count());
+    try testing.expectEqual(0, app.timeline.row_count());
+    try testing.expectEqualStrings("60", app.worker_timeline.history_cursor().?);
+
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(40, app.worker_view.line_at(app.worker_view.last_first).row);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Worker Q 100") != null);
+
+    // A host without session/items still gets a full worker snapshot.
+    client.served.remove(.@"session/items");
+    app.open_worker(1);
+    try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try testing.expectEqualStrings("", app.composer.notice());
+    _ = try reader.interface.takeDelimiterExclusive('\n');
+    reader.interface.toss(1); // session/read w2
+    const req5 = try reader.interface.takeDelimiterExclusive('\n');
+    reader.interface.toss(1);
+    try testing.expect(std.mem.find(u8, req5, "\"method\":\"session/subscribe\"") != null);
+    try testing.expect(std.mem.find(u8, req5, "\"snapshot\":\"full\"") != null);
+}
