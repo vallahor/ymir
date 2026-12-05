@@ -30,11 +30,167 @@ pub const WHEEL_ROWS_MAX: f32 = 1024;
 const ScrollState = struct {
     offset: u32 = 0,
     remainder: f32 = 0,
+    /// Drag anchor along the vertical scrollbar thumb.
+    grab: f32 = 0,
     /// The wheel moved the list since `reveal` or `rows` last changed: `reveal` waits.
     wheeled: bool = false,
     /// The `reveal` and the `rows` of the last frame.
     revealed: ?u32 = null,
     rows: u16 = 0,
+};
+
+const VBAR_W: f32 = 12;
+const VBAR_THUMB: f32 = 6;
+const VBAR_INSET: f32 = 4;
+const VBAR_RIGHT_INSET: f32 = 3;
+const VBAR_THUMB_MIN: f32 = 24;
+const VBAR_SRC = vbar_src();
+
+fn vbar_src() SourceLocation {
+    return @src();
+}
+
+/// Thin vertical overlay scrollbar for pixel frames. Floats on the right edge of its parent
+/// without changing layout; drags proportionally when grabbed.
+pub const VerticalBar = struct {
+    offset: f32 = 0,
+    view_height: f32 = 0,
+    content_height: f32 = 0,
+
+    pub fn max_offset(bar: VerticalBar) f32 {
+        return @max(0, bar.content_height - bar.view_height);
+    }
+
+    pub fn needs_scrollbar(bar: VerticalBar) bool {
+        return bar.view_height > 0 and bar.content_height > bar.view_height + 0.5;
+    }
+
+    pub fn clamp_offset(bar: *VerticalBar, next: f32) void {
+        bar.offset = std.math.clamp(next, 0, bar.max_offset());
+    }
+
+    const Track = struct {
+        y: f32,
+        height: f32,
+        thumb: f32,
+
+        fn of(ctx: *const Context, box: metrics.Rect, bar: VerticalBar) Track {
+            const scale = ctx.metrics.line / 20;
+            const inset = VBAR_INSET * scale;
+            const height = @max(0, box.height - 2 * inset);
+            return .{
+                .y = inset,
+                .height = height,
+                .thumb = @min(height, @max(
+                    height * bar.view_height / bar.content_height,
+                    VBAR_THUMB_MIN * scale,
+                )),
+            };
+        }
+
+        fn thumb_y(track: Track, bar: VerticalBar) f32 {
+            const ratio = std.math.clamp(bar.offset / bar.max_offset(), 0, 1);
+            return track.y + (track.height - track.thumb) * ratio;
+        }
+    };
+
+    /// Handle left-button drag on the thumb hit box `id`. Returns true when `bar.offset` moved.
+    pub fn drag(
+        grab: *f32,
+        ctx: *Context,
+        id: Id,
+        box: metrics.Rect,
+        bar: *VerticalBar,
+    ) bool {
+        if (ctx.metrics.unit != .pixel or !bar.needs_scrollbar()) return false;
+        const target = ctx.target_of(id) orelse return false;
+        const track = Track.of(ctx, box, bar.*);
+        const events = ctx.frame_events();
+        assert(events.len <= ctx.options.events_max);
+        var moved = false;
+        for (events) |*event| {
+            if (ctx.match(event, target, @src()) != .yes) continue;
+            const y = switch (event.data) {
+                .mouse => |mouse| mouse: {
+                    if (mouse.button != .left) continue;
+                    switch (mouse.action) {
+                        .press => {
+                            ctx.capture_set(id);
+                            grab.* = mouse.position.y - target.box.y;
+                        },
+                        .release => {
+                            if (ctx.capture != id) continue;
+                            ctx.capture_release(id);
+                        },
+                    }
+                    break :mouse mouse.position.y;
+                },
+                .motion => |motion| if (ctx.capture == id) motion.position.y else continue,
+                else => continue,
+            };
+            ctx.handle(event, @src());
+            const thumb_y = y - grab.* - box.y;
+            const travel = @max(track.height - track.thumb, 1);
+            bar.clamp_offset((thumb_y - track.y) / travel * bar.max_offset());
+            ctx.refresh(@src());
+            moved = true;
+        }
+        return moved;
+    }
+
+    /// Draw the floating vertical thumb at the right edge of `box` inside the current parent.
+    pub fn draw(
+        ctx: *Context,
+        id: Id,
+        tag: []const u8,
+        box: metrics.Rect,
+        bar: VerticalBar,
+    ) Error!void {
+        if (ctx.metrics.unit != .pixel or !bar.needs_scrollbar()) return;
+        if (box.width <= 0 or box.height <= 0) return;
+        const held = ctx.capture == id;
+        const over = if (ctx.target_of(id)) |target| ctx.hovered(target) else false;
+        const lit = held or over;
+        const scale = ctx.metrics.line / 20;
+        const track = Track.of(ctx, box, bar);
+        if (track.thumb <= 0) return;
+        const y = track.thumb_y(bar);
+        var grab_decl = element.box_declaration(ctx, .{
+            .width = .{ .fixed = VBAR_W * scale },
+            .height = .{ .fixed = track.thumb },
+        });
+        grab_decl.floating = .{
+            .attach_to = .parent,
+            .clip_to = .attached_parent,
+            .offset = .{ .x = box.width - VBAR_W * scale, .y = y },
+        };
+        try ctx.open(id, grab_decl, .{ .tag = try ctx.add_tag(id, tag) });
+        ctx.close();
+        const thumb_id = try ctx.make_id(@src(), .{ .number = @backingInt(id) });
+        const color: @import("command.zig").ColorToken = if (lit) .text else .muted;
+        const alpha: u8 = if (lit) 220 else 150;
+        var decl = element.box_declaration(ctx, .{
+            .width = .{ .fixed = VBAR_THUMB * scale },
+            .height = .{ .fixed = track.thumb },
+            .fill = color,
+            .radius = .pill,
+        });
+        decl.floating = .{
+            .attach_to = .parent,
+            .clip_to = .attached_parent,
+            .offset = .{ .x = box.width - (VBAR_THUMB + VBAR_RIGHT_INSET) * scale, .y = y },
+            .pointer_capture_mode = .passthrough,
+        };
+        var fill = ctx.options.theme.rgba(color);
+        fill.a = @intCast(@as(u16, fill.a) * alpha / 255);
+        try ctx.open(thumb_id, decl, .{
+            .color = color,
+            .fill_override = fill,
+            .radius = .pill,
+            .tag = try ctx.add_tag(thumb_id, "vbar_thumb"),
+        });
+        ctx.close();
+    }
 };
 
 /// Save the offset and its wheel/reveal policy as one bookmark. The next layout clamps
@@ -153,6 +309,24 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
         bounds.last_first
     else
         count -| options.rows;
+    const vbar_id = id_file.make(id, VBAR_SRC, .none);
+    const list_box = ctx.box_of(id);
+    const view_rows_f: f32 = @floatFromInt(options.rows);
+    const content_rows_f: f32 = view_rows_f + @as(f32, @floatFromInt(max_offset));
+    if (ctx.metrics.unit == .pixel and max_offset > 0) {
+        if (list_box) |box| {
+            var vbar: VerticalBar = .{
+                .offset = @floatFromInt(scroll.offset),
+                .view_height = view_rows_f,
+                .content_height = content_rows_f,
+            };
+            if (VerticalBar.drag(&scroll.grab, ctx, vbar_id, box, &vbar)) {
+                moved = @intFromFloat(@round(vbar.offset));
+                scroll.wheeled = true;
+                scroll.remainder = 0;
+            }
+        }
+    }
     if (scroll.wheeled and moved >= max_offset) {
         if (options.reveal) |row| {
             if (row >= max_offset) scroll.wheeled = false;
@@ -181,6 +355,15 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
         .clip_x = true,
         .clip_y = true,
     });
+    if (ctx.metrics.unit == .pixel and max_offset > 0) {
+        if (list_box) |box| {
+            try VerticalBar.draw(ctx, try ctx.make_id(VBAR_SRC, .none), "", box, .{
+                .offset = @floatFromInt(scroll.offset),
+                .view_height = view_rows_f,
+                .content_height = content_rows_f,
+            });
+        } else ctx.refresh(src);
+    }
     return .{
         .id = id,
         .first = scroll.offset,
@@ -342,4 +525,47 @@ test "ymui scroll: measured reveal caps at last_first and down-wheel at end keep
     probe.reveal_first = 15;
     _ = try t.settle(ctx, probe);
     try std.testing.expectEqual(@as(u32, 15), first);
+}
+
+test "ymui scroll: pixel scroll_list draws a vertical thumb when overflowing and drags" {
+    const gpa = std.testing.allocator;
+    const Testing = @import("testing.zig").Testing;
+    const PixelProbe = struct {
+        count: u32,
+        first: *u32,
+
+        pub fn run(self: @This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+            defer ctx.close();
+            const window = try scroll_list_begin(ctx, @src(), self.count, .{
+                .tag = "plist",
+                .rows = 4,
+                .width = .{ .fixed = 200 },
+            });
+            self.first.* = window.first;
+            scroll_list_end(ctx);
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 240, .height = 120 }, 1));
+    defer t.deinit();
+    var first: u32 = 0;
+    const probe: PixelProbe = .{ .count = 20, .first = &first };
+    _ = try t.settle(ctx, probe);
+    try std.testing.expect(std.mem.find(u8, t.recorded(), " tag=vbar_thumb\n") != null);
+    const thumb_box = ctx.box_of(ctx.find_tag("vbar_thumb").?).?;
+    try std.testing.expect(thumb_box.height > 0);
+    // Dragging the thumb down scrolls the list.
+    const start = thumb_box.center();
+    const down: metrics.Point = .{ .x = start.x, .y = start.y + 40 };
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
+    try t.push(.{ .motion = .{ .position = down } });
+    try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = down } });
+    _ = try t.settle(ctx, probe);
+    try std.testing.expect(first > 0);
+    // No thumb when all rows fit.
+    const fits: PixelProbe = .{ .count = 3, .first = &first };
+    _ = try t.settle(ctx, fits);
+    try std.testing.expect(std.mem.find(u8, t.recorded(), " tag=vbar_thumb\n") == null);
 }

@@ -42,6 +42,11 @@ text 32,376 48x16 role=ui color=text "Item 2"
 text 32,408 48x16 role=ui color=text "Item 3"
 text 32,440 48x16 role=ui color=text "Item 4"
 scissor_end 0,0 0x0
+scissor_start 24,336 672x128
+scissor_end 0,0 0x0
+scissor_start 24,336 672x128
+rectangle 687,340 6x24 color=muted radius=pill tag=vbar_thumb
+scissor_end 0,0 0x0
 popup_shadow 324,508 380x36 z=5
 rectangle 324,508 380x36 z=5 color=surface radius=card tag=toast
 scissor_start 336,518 324x16 z=5
