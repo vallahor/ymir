@@ -310,6 +310,8 @@ pub const Palette = struct {
     filter_len: u8 = 0,
     model_filter_bytes: [FILTER_BYTES_MAX]u8 = undefined,
     model_filter_len: u8 = 0,
+    /// A model was picked since the models level opened: its close keeps no filter.
+    model_picked: bool = false,
     model_offset: f32 = 0,
     model_reveal: bool = true,
     /// The pixel model filter puts its caret at the end of the kept text in its next frame.
@@ -444,6 +446,7 @@ pub const Palette = struct {
         palette.worker_target = null;
         palette.open_settings();
         palette.level = .models;
+        palette.model_picked = false;
         const len = palette.model_filter_len;
         @memcpy(palette.filter_bytes[0..len], palette.model_filter_bytes[0..len]);
         palette.filter_len = len;
@@ -457,13 +460,13 @@ pub const Palette = struct {
         palette.worker_target = worker;
     }
 
-    /// The pick for the worker target: a model row, the typed model, or the thinking band of
+    /// The pick for the worker target: a model row, the typed model, or the thinking column of
     /// the open models level. Null: the choice is the session's (`settings/write`).
     pub fn worker_pick(palette: *const Palette, chosen: Chosen) ?WorkerPick {
         const worker = palette.worker_target orelse return null;
         switch (chosen) {
             .model, .typed => {},
-            // The thinking band keeps the models level open; elsewhere it is the session's.
+            // The thinking column keeps the models level open; elsewhere it is the session's.
             .thinking => if (!palette.shown or palette.level != .models) return null,
             else => return null,
         }
@@ -494,16 +497,18 @@ pub const Palette = struct {
     }
 
     pub fn close(palette: *Palette) void {
-        if (palette.level == .models) {
-            const len = palette.filter_len;
-            @memcpy(palette.model_filter_bytes[0..len], palette.filter());
-            palette.model_filter_len = len;
-        }
         palette.shown = false;
         palette.top();
     }
 
     fn top(palette: *Palette) void {
+        // Leaving the models level, by a close or by ⌘K: after a pick the next open starts
+        // empty; a dismissal keeps the text.
+        if (palette.level == .models) {
+            const len = if (palette.model_picked) 0 else palette.filter_len;
+            @memcpy(palette.model_filter_bytes[0..len], palette.filter()[0..len]);
+            palette.model_filter_len = len;
+        }
         palette.from_footer = false;
         palette.model_card = .none;
         palette.access_selection = null;
@@ -1317,7 +1322,18 @@ pub const Palette = struct {
             },
             .chosen => |chosen| {
                 if (chosen == .typed) palette.keep_typed(palette.filter());
-                if (palette.level != .models or chosen != .thinking) palette.close();
+                // The models level stays open after a model, so its thinking level follows in
+                // the same picker.
+                const models = palette.level == .models;
+                switch (chosen) {
+                    .model, .typed => if (models) {
+                        palette.model_picked = true;
+                        return action;
+                    },
+                    .thinking => if (models) return action,
+                    else => {},
+                }
+                palette.close();
                 return action;
             },
         }
@@ -1432,11 +1448,11 @@ pub const Palette = struct {
         palette.cursor = @min(palette.cursor, @as(u32, @intCast(rows_now.len -| 1)));
         const list = model_list_size(rows_now, palette.cursor, row_height, head_height);
         var title_buffer: [status_file.THINKING_LABEL_BYTES_MAX]u8 = undefined;
-        var band: ThinkingBand = .init(ctx, status, scale, &title_buffer);
-        const width = @min(@max(400 * scale, band.wanted_width(scale)), window.width - 2 * edge);
-        band.layout(width - 2 * pad, scale);
-        const chrome = 2 * pad + 40 * scale + band.height;
-        const wanted = chrome + @min(list.height, 320 * scale);
+        const column: ThinkingColumn = .init(ctx, status, scale, &title_buffer);
+        // The list keeps its 400-point card; the thinking column adds its own width beside it.
+        const width = @min(400 * scale + column.outer_width(ctx), window.width - 2 * edge);
+        const chrome = 2 * pad + 40 * scale;
+        const wanted = @max(chrome + @min(list.height, 320 * scale), 2 * pad + column.height);
         const below = window.height - chip.y - chip.height - gap - edge;
         const above = chip.y - gap - edge;
         const down = wanted <= below or below >= above;
@@ -1451,7 +1467,7 @@ pub const Palette = struct {
             })
             .card(.{
                 .tag = "palette",
-                .direction = .column,
+                .direction = .row,
                 .width = .{ .fixed = width },
                 .height = .{ .fixed = height },
                 .padding = .toolbar_pad,
@@ -1466,6 +1482,8 @@ pub const Palette = struct {
         palette.model_card = card;
         // A new chip box arrives after layout, for example after a model or window size change.
         if (ctx.box_of(card) == null) ctx.refresh(@src());
+        var tree = elements.open(ctx);
+        const models = try tree.begin_free(ctx, div().flex_col().w(.grow).h(.grow));
         try palette.draw_model_search(ctx, scale);
         const list_height = @max(0, height - chrome);
         var picked = try palette.draw_model_view(ctx, status, rows_now, .{
@@ -1473,7 +1491,8 @@ pub const Palette = struct {
             .height = list_height,
             .content = list,
         });
-        if (try band.draw(ctx, scale)) |action| picked = action;
+        models.end(ctx);
+        if (try column.draw(ctx, scale)) |action| picked = action;
         const action = picked orelse return null;
         ctx.refresh(@src());
         return palette.take(action, status);
@@ -2534,126 +2553,127 @@ fn picker_check() Element {
     return elements.text("✓").icon(.check).text_color(.accent);
 }
 
-const ThinkingBand = struct {
+/// The thinking levels of the model picker: a column beside the list, a title and one row per
+/// level with a check on the level in force, each row as wide as the widest level.
+const ThinkingColumn = struct {
     levels: [std.enums.values(Thinking).len]Thinking = undefined,
     count: u8 = 0,
-    cols: u8 = 1,
     current: Thinking,
     read_only: bool,
     title: []const u8,
-    label_width: f32,
-    segment_width: f32,
+    /// The width of the rows, from the widest label, the check and the row insets.
+    width: f32 = 0,
+    /// The title band and the rows; 0 with no level.
     height: f32 = 0,
+
+    const ROW_HEIGHT: f32 = 32;
+    const TITLE_HEIGHT: f32 = 24;
+    /// The box of `picker_check`.
+    const CHECK_WIDTH: f32 = 16;
 
     fn init(
         ctx: *Context,
         status: *const Status,
         scale: f32,
         title_buffer: *[status_file.THINKING_LABEL_BYTES_MAX]u8,
-    ) ThinkingBand {
+    ) ThinkingColumn {
         const read_only = status.thinking_read_only();
         const source = if (read_only) "" else status.thinking_source();
-        const title = if (source.len == 0) "Thinking" else std.mem.print(title_buffer, "Thinking · {s}", .{source}) catch unreachable;
-        var band: ThinkingBand = .{
+        const title = if (source.len == 0)
+            "Thinking"
+        else
+            std.mem.print(title_buffer, "Thinking · {s}", .{source}) catch unreachable;
+        var column: ThinkingColumn = .{
             .current = if (read_only) .adaptive else status.thinking_level(),
             .read_only = read_only,
             .title = title,
-            .label_width = 0,
-            .segment_width = 36 * scale,
         };
         const options = status.thinking_options();
-        if (options.count() == 0) return band;
+        if (options.count() == 0) return column;
         var iterator = options.iterator();
         while (iterator.next()) |level| {
-            band.levels[band.count] = level;
-            band.count += 1;
+            column.levels[column.count] = level;
+            column.count += 1;
         }
-        if (!options.contains(band.current)) {
-            band.levels[band.count] = band.current;
-            band.count += 1;
+        if (!options.contains(column.current)) {
+            column.levels[column.count] = column.current;
+            column.count += 1;
         }
-        for (band.levels[0..band.count]) |level| {
-            const width = ctx.text_size(.small, @tagName(level)).width + 2 + 8 * scale;
-            band.segment_width = @max(band.segment_width, width);
+        const metrics = &ctx.metrics;
+        const inset = 2 * metrics.gap(.row_gap);
+        var label: f32 = 0;
+        for (column.levels[0..column.count]) |level| {
+            label = @max(label, metrics.text_width(ctx.text_size(.ui, @tagName(level)).width));
         }
-        band.label_width = ctx.text_size(.small, title).width + 2 + 12 * scale;
-        return band;
+        const row_width = inset + label + metrics.gap(.md) + CHECK_WIDTH * scale;
+        const heading = inset + metrics.text_width(ctx.text_size(.small, title).width);
+        column.width = @ceil(@max(row_width, heading));
+        const rows: f32 = @floatFromInt(column.count);
+        column.height = (TITLE_HEIGHT + ROW_HEIGHT * rows) * scale;
+        return column;
     }
 
-    fn wanted_width(band: *const ThinkingBand, scale: f32) f32 {
-        if (band.count == 0) return 0;
-        return band.label_width + 26 * scale + @as(f32, @floatFromInt(band.count)) *
-            band.segment_width;
+    /// The column with the gap and the rule before it; 0 with no level.
+    fn outer_width(column: *const ThinkingColumn, ctx: *const Context) f32 {
+        if (column.count == 0) return 0;
+        const metrics = &ctx.metrics;
+        return 2 * metrics.gap(.toolbar_pad) + ymui.components.Rule.hairline(ctx) + column.width;
     }
 
-    fn layout(band: *ThinkingBand, width: f32, scale: f32) void {
-        if (band.count == 0) return;
-        band.label_width = @min(band.label_width, @max(0, width - 14 * scale - band.segment_width));
-        const room = width - band.label_width - 14 * scale;
-        const count: f32 = @floatFromInt(band.count);
-        band.cols = @intFromFloat(std.math.clamp(room / band.segment_width, 1, count));
-        band.height = (8 + 36 * @as(f32, @floatFromInt(@divCeil(band.count, band.cols)))) * scale;
-    }
-
-    fn draw(band: *const ThinkingBand, ctx: *Context, scale: f32) Error!?Action {
-        if (band.count == 0) return null;
+    fn draw(column: *const ThinkingColumn, ctx: *Context, scale: f32) Error!?Action {
+        if (column.count == 0) return null;
         var tree = elements.open(ctx);
         defer tree.close();
-        const rule = ymui.components.Rule.h(@max(1, scale));
-        var column = try tree.begin(ctx, div().flex_col().tag("model_thinking").w(.grow)
-            .h(.{ .fixed = band.height }).overflow_y_hidden()
-            .child(Gap.h(2 * scale)).child(rule).child(Gap.h(6 * scale - @max(1, scale))));
-        defer column.end(ctx);
-        const title = elements.text(band.title).text_role(.small).text_color(.muted)
-            .whitespace_nowrap();
-        var row = try column.begin(ctx, div().w(.grow).pl(.row_gap).child(
-            TextLine.new(title, 36 * scale).w(.{ .fixed = band.label_width }).overflow_x_hidden(),
-        ));
-        defer row.end(ctx);
-        var choices = try row.begin(ctx, div().flex_col().w(.grow).p(.xs).gap(.sm).bg(.input)
-            .rounded(.group));
-        defer choices.end(ctx);
-        var start: u8 = 0;
+        const rule = ymui.components.Rule.v(ymui.components.Rule.hairline(ctx));
+        try tree.lower(ctx, div().h(.grow).px(.toolbar_pad).child(rule));
+        var rows = try tree.begin(ctx, div().flex_col().tag("model_thinking")
+            .w(.{ .fixed = column.width }).h(.grow).overflow_y_hidden());
+        defer rows.end(ctx);
+        const title = elements.text(column.title).tag("model_thinking_title").text_role(.small)
+            .text_color(.faint_text).whitespace_nowrap();
+        try rows.lower(ctx, div().w(.grow).h(.{ .fixed = TITLE_HEIGHT * scale }).px(.row_gap)
+            .pt(.sm).items_center().overflow_x_hidden().child(title));
         var picked: ?Action = null;
-        while (start < band.count) : (start += band.cols) {
-            var line = try choices.begin(ctx, div().key(start).w(.grow));
-            for (0..band.cols) |column_index| {
-                const index = start + column_index;
-                if (index < band.count) {
-                    const level = band.levels[index];
-                    if (try band.segment(ctx, level, scale)) picked = thinking_action(level);
-                } else {
-                    try line.lower(ctx, div().key(column_index).w(.grow));
-                }
-            }
-            line.end(ctx);
+        for (column.levels[0..column.count]) |level| {
+            if (try column.draw_row(ctx, level, scale)) picked = thinking_action(level);
         }
         return picked;
     }
 
-    fn segment(band: *const ThinkingBand, ctx: *Context, level: Thinking, scale: f32) Error!bool {
+    fn draw_row(
+        column: *const ThinkingColumn,
+        ctx: *Context,
+        level: Thinking,
+        scale: f32,
+    ) Error!bool {
         const name = @tagName(level);
         const id = try ctx.make_id(@src(), .{ .number = @backingInt(level) });
         const hit = try ymui.element.interact(ctx, @src(), id, .{
             .tab = null,
-            .disabled = band.read_only,
+            .disabled = column.read_only,
         });
-        const on = level == band.current;
+        const on = level == column.current;
         const tag = switch (level) {
             inline else => |value| "model_effort_" ++ @tagName(value),
         };
         var tree = elements.open(ctx);
         defer tree.close();
-        const fill: ColorToken = if (on) .selection else if (hit.hovered and !band.read_only)
-            .hover
+        const fill: ColorToken = if (hit.hovered and !column.read_only) .hover else .none;
+        const ink: ColorToken = if (column.read_only)
+            .faint_text
+        else if (on)
+            .strong
         else
-            .none;
-        const ink: ColorToken = if (on) .strong else if (band.read_only) .faint_text else .muted;
+            .text;
+        // The check keeps its slot when it is off, so a label does not move with the choice.
+        const check = div().w(.{ .fixed = CHECK_WIDTH * scale }).h(.grow).items_center();
+        if (on) _ = check.child(picker_check());
         try tree.lower(ctx, div().with_id(id).tag(tag).semantic(.button).accessible_label(name)
-            .w(.grow).h(.{ .fixed = 32 * scale }).justify_center().items_center()
-            .overflow_x_hidden().bg(fill).rounded(.inner)
-            .child(elements.text(name).text_role(.small).text_color(ink).whitespace_nowrap()));
-        // A draft can save its effective default explicitly, even when it is lit.
+            .w(.grow).h(.{ .fixed = ROW_HEIGHT * scale }).px(.row_gap).gap(.md).items_center()
+            .overflow_x_hidden().bg(fill).rounded(.round)
+            .child(elements.text(name).text_color(ink).whitespace_nowrap().w(.grow))
+            .child(check));
+        // A draft can save its effective default explicitly, even when it is checked.
         return hit.fired();
     }
 };
@@ -3246,7 +3266,7 @@ test "palette: a worker's Change model picks for the worker until the next open"
     const pick = palette.worker_pick(action.chosen).?;
     try testing.expectEqualStrings("yw_1", pick.worker.get());
     try testing.expectEqualStrings("zai/glm-flash", palette.write_of(pick.chosen).?.value.string);
-    // The thinking band of the open models level is the worker's; a theme is not.
+    // The thinking column of the open models level is the worker's; a theme is not.
     palette.open_worker_models(worker);
     try testing.expect(palette.worker_pick(.{ .thinking = .high }) != null);
     const theme: Chosen = .{ .setting = .{ .setting = 0, .value = 0 } };
@@ -3257,7 +3277,7 @@ test "palette: a worker's Change model picks for the worker until the next open"
     try testing.expectEqual(null, palette.worker_pick(action.chosen));
 }
 
-test "palette: model groups match words across the provider and model and retain the filter" {
+test "palette: model groups match words across the provider and model; a pick clears the filter" {
     var palette: Palette = .{};
     defer palette.deinit(testing.allocator);
     const status: Status = .{};
@@ -3280,11 +3300,18 @@ test "palette: model groups match words across the provider and model and retain
     const write = palette.write_of(action.chosen).?;
     try testing.expectEqualStrings("zai/glm-flash", write.value.string);
     try testing.expectEqual(wire.WriteScope.session, write.scope);
-    try testing.expect(!palette.shown);
-    palette.open_models();
+    // The picker stays open for the thinking level; the next open starts empty.
+    try testing.expect(palette.shown);
     try testing.expectEqualStrings("Z.ai Flash", palette.filter());
+    palette.close();
+    palette.open_models();
+    try testing.expectEqualStrings("", palette.filter());
     set_filter(&palette, "Z.ai API");
     try labels_equal(&.{"zai-api/glm-first"}, palette.rows(&status, &buffer));
+    // A close with no pick keeps the filter for the next open.
+    palette.close();
+    palette.open_models();
+    try testing.expectEqualStrings("Z.ai API", palette.filter());
 }
 
 // no reference test: grep for thinking in a0301b53d src/gui/*test* returned no palette thinking test; Zig palette effort actions
