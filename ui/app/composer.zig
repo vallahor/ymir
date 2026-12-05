@@ -609,7 +609,7 @@ pub const Composer = struct {
         return true;
     }
 
-    /// Attach the selected source to the draft, without sending it or changing its prefix.
+    /// Attach the selected diff lines to the draft, without sending or changing its prefix.
     pub fn append_diff(
         composer: *Composer,
         gpa: Allocator,
@@ -621,6 +621,40 @@ pub const Composer = struct {
     ) (Allocator.Error || std.Io.Writer.Error)!bool {
         const diff = @import("diff_selection.zig");
         const lines = diff.line_range(selection, store);
+        var reference: std.Io.Writer.Allocating = .init(gpa);
+        defer reference.deinit();
+        try diff.reference(selection, store, path, lines, &reference.writer);
+        return composer.append_line_ref(gpa, path, lines, reference.written(), comment, now_ms);
+    }
+
+    /// Attach picked lines of a plain file to the draft using the diff-ref chip format.
+    pub fn append_file_lines(
+        composer: *Composer,
+        gpa: Allocator,
+        source: []const u8,
+        line_starts: []const u32,
+        selection: @import("diff_selection.zig").Selection,
+        path: []const u8,
+        comment: []const u8,
+        now_ms: u64,
+    ) (Allocator.Error || std.Io.Writer.Error)!bool {
+        const diff = @import("diff_selection.zig");
+        const lines = diff.file_line_range(selection);
+        var reference: std.Io.Writer.Allocating = .init(gpa);
+        defer reference.deinit();
+        try diff.file_reference(selection, source, line_starts, path, lines, &reference.writer);
+        return composer.append_line_ref(gpa, path, lines, reference.written(), comment, now_ms);
+    }
+
+    fn append_line_ref(
+        composer: *Composer,
+        gpa: Allocator,
+        path: []const u8,
+        lines: @import("diff_selection.zig").LineRange,
+        body: []const u8,
+        comment: []const u8,
+        now_ms: u64,
+    ) Allocator.Error!bool {
         var label_buffer: [mention_file.LABEL_BYTES_MAX - 8]u8 = undefined;
         var line_buffer: [48]u8 = undefined;
         const suffix = if (lines.old) " (old)" else "";
@@ -640,11 +674,7 @@ pub const Composer = struct {
         const comment_space = comment.len + @intFromBool(comment.len != 0);
         const capacity = TEXT_BYTES_MAX - draft.len;
         if (capacity < mention_file.CHIP_BYTES_MAX + comment_space + 2) return false;
-        var reference: std.Io.Writer.Allocating = .init(gpa);
-        defer reference.deinit();
-        try diff.reference(selection, store, path, lines, &reference.writer);
         try composer.undo.reserve(gpa);
-        const body = reference.written();
         const chip = try composer.tokens.add_diff(gpa, label, body, path, lines) orelse
             return false;
         if (composer.history_cursor != null) composer.history_cancel();
