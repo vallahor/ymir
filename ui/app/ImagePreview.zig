@@ -169,15 +169,16 @@ fn draw_tabs(
     var close_idx: ?usize = null;
     for (pipeline.tabs.items, 0..) |tab, idx| {
         var label_buf: [256]u8 = undefined;
-        const strip_tab = try ymui.components.Tab.begin(ctx, .{
-            .id = try ctx.make_id(@src(), .{ .number = idx }),
-            .tag = "image_tab",
-            .label = pipeline.tab_name(&label_buf, tab.src),
-            .active = std.mem.eql(u8, tab.src, pipeline.panel),
-            .close_tag = "image_tab_close",
-            .join = if (idx == 0) .flush_left else .curved,
-        });
-        switch (strip_tab.end(ctx)) {
+        const tab_id = try ctx.make_id(@src(), .{ .number = idx });
+        try tree.lower(ctx, ymui.components.Tab.new(
+            pipeline.tab_name(&label_buf, tab.src),
+            .{
+                .active = std.mem.eql(u8, tab.src, pipeline.panel),
+                .close_tag = "image_tab_close",
+                .join = if (idx == 0) .flush_left else .curved,
+            },
+        ).with_id(tab_id).tag("image_tab"));
+        switch (ymui.components.Tab.action(ctx, tab_id)) {
             .none => {},
             .select => switch_idx = idx,
             .close => close_idx = idx,

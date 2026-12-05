@@ -1312,3 +1312,256 @@ test "elements: a tab with square bottom corners and a join records as begin/end
         }
     }
 }
+
+const DismissView = struct {
+    open: bool = true,
+    inside_clicks: u32 = 0,
+    after_clicks: u32 = 0,
+    closes: u32 = 0,
+    last_cause: ?elements.DismissCause = null,
+
+    const Cx = elements.Cx(DismissView);
+
+    pub fn render(view: *DismissView, _: *Window, cx: *Cx) Element {
+        const popup = if (view.open)
+            div().id("popup").tag("popup").anchored().left(80).top(40).layer(.menu)
+                .w(.{ .fixed = 120 }).h(.{ .fixed = 80 }).p(.sm).bg(.surface)
+                .dismiss_outside().on_close(cx.listener(on_close))
+                .child(Button.new("inside").tag("inside").label("Inside")
+                .on_click(cx.listener(on_inside)))
+        else
+            .none;
+        return div().flex_col().size_full()
+            .child(popup)
+            .child(Button.new("after").tag("after").label("After")
+            .on_click(cx.listener(on_after)));
+    }
+
+    fn on_inside(view: *DismissView, cx: *Cx) void {
+        view.inside_clicks += 1;
+        cx.notify();
+    }
+
+    fn on_after(view: *DismissView, cx: *Cx) void {
+        view.after_clicks += 1;
+        cx.notify();
+    }
+
+    fn on_close(view: *DismissView, cx: *Cx) void {
+        view.open = false;
+        view.closes += 1;
+        cx.notify();
+    }
+};
+
+const DismissTree = struct {
+    open: bool = true,
+    cause: ?elements.DismissCause = null,
+
+    pub fn run(screen: *DismissTree, ctx: *Context) Error!void {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        var root = try tree.begin(ctx, div().size_full());
+        defer root.end(ctx);
+        if (!screen.open) return;
+        const id = try root.lower_id(ctx, div().id("card").tag("card").anchored()
+            .left(60).top(30).layer(.menu).w(.{ .fixed = 100 }).h(.{ .fixed = 60 })
+            .bg(.surface).dismiss_outside());
+        if (elements.dismiss_cause(ctx, id)) |cause| {
+            screen.cause = cause;
+            screen.open = false;
+            ctx.refresh(@src());
+        }
+    }
+};
+
+test "elements: dismiss_outside closes on outside press and Escape, keeps on inside" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 320, .height = 200 }, 1));
+    defer t.deinit();
+    var view: DismissView = .{};
+    const root: elements.Root(DismissView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    try expect(view.open);
+
+    // Press inside keeps the popup open and delivers the click to its child.
+    try t.click_tag(ctx, "inside");
+    _ = try t.settle(ctx, root);
+    try expect(view.open);
+    try expect_equal(@as(u32, 1), view.inside_clicks);
+    try expect_equal(@as(u32, 0), view.closes);
+
+    // Press outside closes the popup and drops the press from siblings after it.
+    const after = ctx.box_of(ctx.find_tag("after").?).?;
+    try t.click(after.center());
+    _ = try t.settle(ctx, root);
+    try expect(!view.open);
+    try expect_equal(@as(u32, 1), view.closes);
+    try expect_equal(@as(u32, 0), view.after_clicks);
+
+    // Re-open: unmodified Escape closes it.
+    view.open = true;
+    _ = try t.settle(ctx, root);
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, root);
+    try expect(!view.open);
+    try expect_equal(@as(u32, 2), view.closes);
+
+    // Tree callers read the id-based dismissed signal directly.
+    var screen: DismissTree = .{};
+    _ = try t.settle(ctx, &screen);
+    try t.click_tag(ctx, "card");
+    _ = try t.settle(ctx, &screen);
+    try expect(screen.open);
+    try expect_equal(@as(?elements.DismissCause, null), screen.cause);
+    try t.click(.{ .x = 5, .y = 5 });
+    _ = try t.settle(ctx, &screen);
+    try expect(!screen.open);
+    try expect_equal(elements.DismissCause.outside_press, screen.cause.?);
+    screen.open = true;
+    screen.cause = null;
+    _ = try t.settle(ctx, &screen);
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, &screen);
+    try expect(!screen.open);
+    try expect_equal(elements.DismissCause.escape, screen.cause.?);
+}
+
+const TrapView = struct {
+    trapped: bool = true,
+    const Cx = elements.Cx(TrapView);
+
+    pub fn render(view: *TrapView, _: *Window, _: *Cx) Element {
+        const modal = if (view.trapped)
+            div().id("modal").tag("modal").anchored().left(40).top(40).layer(.modal)
+                .flex_col().gap(.sm).p(.sm).bg(.surface).trap()
+                .child(div().id("first").tag("first").focusable().child(text("First")))
+                .child(div().id("last").tag("last").focusable().child(text("Last")))
+        else
+            .none;
+        return div().flex_col().size_full()
+            .child(div().id("outside").tag("outside").focusable().child(text("Outside")))
+            .child(modal);
+    }
+};
+
+test "elements: trap keeps Tab and Shift+Tab inside the element" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 320, .height = 200 }, 1));
+    defer t.deinit();
+    var view: TrapView = .{};
+    const root: elements.Root(TrapView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    const outside = ctx.find_tag("outside").?;
+    const first = ctx.find_tag("first").?;
+    const last = ctx.find_tag("last").?;
+    ctx.focus = outside;
+
+    // Tab enters the trap and wraps from last back to first without reaching outside.
+    try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, root);
+    try expect_equal(first, ctx.focus);
+    try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, root);
+    try expect_equal(last, ctx.focus);
+    try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, root);
+    try expect_equal(first, ctx.focus);
+
+    // Shift+Tab wraps from first back to last.
+    try t.press_key(.tab, .{ .shift = true });
+    _ = try t.settle(ctx, root);
+    try expect_equal(last, ctx.focus);
+
+    // Closing the trap restores the focus that held it before.
+    view.trapped = false;
+    _ = try t.settle(ctx, root);
+    try expect_equal(outside, ctx.focus);
+}
+
+const PadExactView = struct {
+    const Cx = elements.Cx(PadExactView);
+
+    pub fn render(_: *PadExactView, _: *Window, _: *Cx) Element {
+        return div().flex_col().size_full()
+            .child(div().id("padded").tag("padded").pad_exact(3, 5, 7, 11)
+            .child(div().id("inner").tag("inner")
+            .w(.{ .fixed = 20 }).h(.{ .fixed = 10 })));
+    }
+};
+
+test "elements: pad_exact sets exact per-side padding in layout units" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 240, .height = 120 }, 1));
+    defer t.deinit();
+    var view: PadExactView = .{};
+    const root: elements.Root(PadExactView) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    const outer = ctx.box_of(ctx.find_tag("padded").?).?;
+    const inner = ctx.box_of(ctx.find_tag("inner").?).?;
+    try expect_equal(@as(f32, 11), inner.x - outer.x);
+    try expect_equal(@as(f32, 5), (outer.x + outer.width) - (inner.x + inner.width));
+    try expect_equal(@as(f32, 3), inner.y - outer.y);
+    try expect_equal(@as(f32, 7), (outer.y + outer.height) - (inner.y + inner.height));
+
+    // Also applies exact per-side counts in cell metrics.
+    var cells_t: Testing = .init(gpa, .cells(60, 20));
+    defer cells_t.deinit();
+    _ = try cells_t.settle(ctx, root);
+    const cell_outer = ctx.box_of(ctx.find_tag("padded").?).?;
+    const cell_inner = ctx.box_of(ctx.find_tag("inner").?).?;
+    try expect_equal(@as(f32, 11), cell_inner.x - cell_outer.x);
+    try expect_equal(@as(f32, 3), cell_inner.y - cell_outer.y);
+}
+
+const NestedDismiss = struct {
+    outer_open: bool = true,
+    inner_open: bool = true,
+
+    const Cx = elements.Cx(NestedDismiss);
+
+    pub fn render(view: *NestedDismiss, _: *Window, cx: *Cx) Element {
+        if (!view.outer_open) return div().size_full();
+        const inner = if (view.inner_open)
+            div().id("inner_pop").tag("inner_pop").anchored().left(90).top(60).layer(.modal)
+                .w(.{ .fixed = 80 }).h(.{ .fixed = 40 }).bg(.raised)
+                .dismiss_outside().on_close(cx.listener(close_inner))
+        else
+            .none;
+        return div().size_full()
+            .child(div().id("outer_pop").tag("outer_pop").anchored().left(40).top(30).layer(.menu)
+            .w(.{ .fixed = 160 }).h(.{ .fixed = 100 }).bg(.surface)
+            .dismiss_outside().on_close(cx.listener(close_outer))
+            .child(inner));
+    }
+
+    fn close_inner(view: *NestedDismiss, cx: *Cx) void {
+        view.inner_open = false;
+        cx.notify();
+    }
+
+    fn close_outer(view: *NestedDismiss, cx: *Cx) void {
+        view.outer_open = false;
+        cx.notify();
+    }
+};
+
+test "elements: nested dismiss_outside closes only the inner popup on Escape" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 320, .height = 200 }, 1));
+    defer t.deinit();
+    var view: NestedDismiss = .{};
+    const root: elements.Root(NestedDismiss) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, root);
+    try expect(!view.inner_open);
+    try expect(view.outer_open);
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, root);
+    try expect(!view.outer_open);
+}

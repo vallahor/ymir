@@ -111,9 +111,15 @@ fn press(card: *Card, cx: *elements.Cx(Card)) void {
   in window coordinates; `left(x)` and `top(y)` give the offset, `layer(Layer)` the draw order
   (`ymui.layer.Layer`, its z), `pointer_passthrough()` lets the pointer reach the boxes under it.
   `attached()` is the same, placed from the parent's top left.
+- Overlays and focus traps: `dismiss_outside()` closes an element on an unhandled press outside
+  its last rect or an unhandled unmodified Escape, firing `on_close` when attached and recording
+  its `DismissCause` (`outside_press` or `escape`) for `elements.dismissed(ctx, id)` and
+  `elements.dismiss_cause(ctx, id)`. `trap()` keeps Tab and Shift+Tab focus inside the element
+  while it is open and restores the prior focus when it closes.
 - Insets in layout units: `inset_x(v)` and `inset_y(v)` set the side insets of one axis to `v`,
-  in place of the token padding and the room for the border (a card whose inset follows the UI
-  scale, as the timeline's diff ref card).
+  and `pad_exact(top, right, bottom, left)` sets exact per-side padding in layout units, in place
+  of the token padding and the room for the border. `ui_lint` counts `pad_exact` in `ui/app/`
+  screens as a raw size; kit components use it where the token scale does not fit.
 - Kit looks: `variant`, `primary`, `secondary`, `subtle`, `danger`, `link`, `icon`,
   `trailing_icon`, `icon_size`, `loading`, `spin`, `rotation`. The kit widgets read them.
 - Children: `child(Element)`, `children(T, items, row)` with `row: fn (*const T, u32) Element`.
