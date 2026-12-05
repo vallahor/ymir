@@ -1956,10 +1956,12 @@ fn draw_oracle_card(app: *App, ctx: *Context, row: Rect, owner: u32) Error!void 
     if (owner >= app.session_count()) return;
     const entry = &app.sessions.items[owner];
     var buffers: sidebar_card.Buffers = .{};
-    const st = row_status(app, owner);
+    const st = if (entry.oracle_status != .idle) entry.oracle_status else row_status(app, owner);
     const view = sidebar_card.oracle_view(.{
         .session_name = app.session_title(owner),
         .session_id = app.session_id(owner),
+        .display_title = entry.oracle_title(),
+        .description = entry.oracle_desc(),
         .status = st,
         .failed = entry.failed,
         .fail_msg = entry.fail_msg(),
@@ -3330,11 +3332,24 @@ fn draw_btw(app: *App, ctx: *Context, sizes: Sizes, btw: SideChild, card: bool) 
         try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
         ctx.align_icon_to_capital(arrow, try line.lower_id(ctx, kit.SideRow.meta("/btw", ink)));
     } else {
+        const entry = &app.sessions.items[owner];
+        const oracle_st = if (entry.oracle_status != .idle)
+            entry.oracle_status
+        else
+            row_status(app, owner);
+        const oracle_color = status_color(oracle_st);
+        const oracle_label: []const u8 = if (entry.oracle_status == .waiting)
+            "Oracle: needs you"
+        else
+            "Oracle";
         try line.lower(ctx, kit.Gap.w(indent + sizes.worker_arrow));
         const oracle_icon = worker_activity.worker_role_icon(.oracle, .unknown);
-        try line.lower(ctx, kit.IconTile.new(oracle_icon, sizes.worker_arrow).text_color(color));
+        try line.lower(
+            ctx,
+            kit.IconTile.new(oracle_icon, sizes.worker_arrow).text_color(oracle_color),
+        );
         try line.lower(ctx, kit.Gap.w(sizes.worker_title_left));
-        try line.lower(ctx, kit.SideRow.label("Oracle", .small, ink));
+        try line.lower(ctx, kit.SideRow.label(oracle_label, .small, ink));
         const btn_hit = try side_target_button(ctx, hit.hovered, sizes.icon_tile + 2);
         _ = side_target_row(app, ctx, hit, btn_hit, owner, .oracle, session_id, .ymir, true);
         if (hit.hovered and !hit.pressed and !app.side.drag.dragging) {

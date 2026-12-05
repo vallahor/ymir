@@ -240,6 +240,11 @@ pub const SessionEntry = struct {
     waiting_is_ask: bool = false,
     has_btw: bool = false,
     has_oracle: bool = false,
+    oracle_status: sidebar.RowStatus = .idle,
+    oracle_title_bytes: [160]u8 = undefined,
+    oracle_title_len: u8 = 0,
+    oracle_desc_bytes: [256]u8 = undefined,
+    oracle_desc_len: u16 = 0,
 
     pub fn fail_msg(entry: *const SessionEntry) []const u8 {
         return entry.fail_bytes[0..entry.fail_len];
@@ -260,6 +265,23 @@ pub const SessionEntry = struct {
         @memcpy(entry.waiting_bytes[0..kept.len], kept);
         entry.waiting_len = @intCast(kept.len);
         entry.waiting_is_ask = is_ask;
+    }
+
+    pub fn oracle_title(entry: *const SessionEntry) []const u8 {
+        return entry.oracle_title_bytes[0..entry.oracle_title_len];
+    }
+
+    pub fn oracle_desc(entry: *const SessionEntry) []const u8 {
+        return entry.oracle_desc_bytes[0..entry.oracle_desc_len];
+    }
+
+    pub fn set_oracle(entry: *SessionEntry, title: []const u8, desc: []const u8) void {
+        const t = markdown.clip_utf8(title, entry.oracle_title_bytes.len);
+        @memcpy(entry.oracle_title_bytes[0..t.len], t);
+        entry.oracle_title_len = @intCast(t.len);
+        const d = markdown.clip_utf8(desc, entry.oracle_desc_bytes.len);
+        @memcpy(entry.oracle_desc_bytes[0..d.len], d);
+        entry.oracle_desc_len = @intCast(d.len);
     }
 };
 

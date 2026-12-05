@@ -366,10 +366,8 @@ pub const Unsupported = enum(u8) {
     mem,
     die,
     reload,
-    @"agent-oracle",
     @"tabs-native",
     @"host-wire",
-    @"oracle-ready",
 };
 
 /// The command words, as a script writes them.
@@ -512,6 +510,10 @@ pub const Command = union(enum) {
     agent_fail: struct { command: agent.CommandType, message: Span },
     agent_exit: struct { session: Span, code: i32, stderr: Span },
     agent_start,
+    /// `agent-oracle [SESSION [TITLE [DESCRIPTION]]]`: attach a scripted Oracle to a session.
+    agent_oracle: struct { session: Span, title: Span, description: Span },
+    /// `oracle-ready [MS]`: wait until the scripted Oracle conversation is ready.
+    oracle_ready: u32,
     /// `agent-expect TYPE [MS] ["text"]`: a leading `=` in the text wants the whole line.
     agent_expect: struct {
         command: agent.CommandType,
@@ -1306,14 +1308,33 @@ fn decode(
                 return error.BadArgument,
         },
         .mic => .{ .mic = try script.add_text(gpa, argument(args, 0)) },
+        .@"agent-oracle" => oracle: {
+            if (args.len > 3) return error.BadArgument;
+            const session = if (args.len >= 1)
+                try script.add_text(gpa, args[0].text)
+            else
+                Span.empty;
+            const title = if (args.len >= 2)
+                try script.add_text(gpa, args[1].text)
+            else
+                Span.empty;
+            const desc = if (args.len >= 3)
+                try script.add_text(gpa, args[2].text)
+            else
+                Span.empty;
+            break :oracle .{ .agent_oracle = .{
+                .session = session,
+                .title = title,
+                .description = desc,
+            } };
+        },
+        .@"oracle-ready" => .{ .oracle_ready = try number_or(u32, args, 0, WAIT_MS) },
         inline .@"stats-reset",
         .mem,
         .die,
         .reload,
-        .@"agent-oracle",
         .@"tabs-native",
         .@"host-wire",
-        .@"oracle-ready",
         => |tag| .{ .unsupported = @field(Unsupported, @tagName(tag)) },
     };
 }
@@ -1507,12 +1528,12 @@ test "headless: a command this GUI lacks parses, so the run fails on its line wi
         \\reload
         \\host-wire other
         \\stats-reset
-        \\oracle-ready
+        \\tabs-native
     ;
     var script = try parse(gpa, std.testing.io, source, "", &diagnostics);
     defer script.deinit(gpa);
     const commands = script.entries.items(.command);
-    const expected = [_]Unsupported{ .reload, .@"host-wire", .@"stats-reset", .@"oracle-ready" };
+    const expected = [_]Unsupported{ .reload, .@"host-wire", .@"stats-reset", .@"tabs-native" };
     try std.testing.expectEqual(expected.len, commands.len);
     for (expected, commands) |word, command| try std.testing.expectEqual(word, command.unsupported);
 }
