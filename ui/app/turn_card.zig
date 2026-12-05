@@ -99,16 +99,13 @@ pub fn ends_turn(timeline: *const Timeline, index: u32, running: []const u8) boo
     return false;
 }
 
-/// The card of the turn that row `index` ends; null: its changes do not fit the limits.
+/// The card of the turn that row `index` ends; null: the turn recorded no change. Past the
+/// recorded diff's limits, the card counts the changes that fit.
 /// The texts borrow the timeline until its next change and `arena`.
 pub fn of(arena: Allocator, timeline: *const Timeline, index: u32, root: []const u8) Error!?Card {
     const turn = timeline.row(index).turn;
     assert(turn.len > 0);
-    const files = changes.recorded_turn_files(arena, timeline, root, FILES_MAX, turn) catch |err|
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.BadPatch, error.TooManyFiles => return null,
-        };
+    const files = (try changes.recorded_turn_files(arena, timeline, root, FILES_MAX, turn)).files;
     if (files.len == 0) return null;
     const nodes = try tree(arena, files);
     var card: Card = .{

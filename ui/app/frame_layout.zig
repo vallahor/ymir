@@ -43,10 +43,10 @@ pub const Sizes = struct {
     center_narrow: f32,
     /// The center's width that the right pane leaves at least.
     center_keep: f32,
-    /// The right pane's width and its limits.
+    /// The right pane's width and the narrowest it gets; it grows until the center keeps
+    /// `center_keep`.
     right: f32,
     right_min: f32,
-    right_max: f32,
     /// The title strip's inner space at its left and its right edge.
     title_pad_left: f32,
     title_pad_right: f32,
@@ -70,7 +70,6 @@ pub const Sizes = struct {
         .center_keep = 300,
         .right = 540,
         .right_min = 360,
-        .right_max = 800,
         .title_pad_left = 8,
         .title_pad_right = 3,
         .chip = 24,
@@ -92,7 +91,6 @@ pub const Sizes = struct {
         .center_keep = 37,
         .right = 45,
         .right_min = 45,
-        .right_max = 100,
         .title_pad_left = 1,
         .title_pad_right = 1,
         .chip = 1,
@@ -269,8 +267,8 @@ pub const Widths = struct {
 };
 
 /// The cards' widths in a frame of `width`: the sidebar gives way so that the center keeps
-/// `center_min` and `center_keep` beside the right pane; the right pane stays between its
-/// limits and leaves the center `center_keep`.
+/// `center_min` and `center_keep` beside the right pane; the right pane is at least
+/// `right_min` wide and leaves the center `center_keep`.
 pub fn widths(sizes: Sizes, panels: *const Panels, width: f32) Widths {
     const gap = sizes.gap;
     const area = @max(0, width - 2 * gap);
@@ -289,8 +287,8 @@ pub fn widths(sizes: Sizes, panels: *const Panels, width: f32) Widths {
     result.center = body_width;
     if (show_right) {
         const right_edge = body_x + body_width;
-        const wanted = std.math.clamp(sizes.right, sizes.right_min, sizes.right_max);
-        const low = @max(right_edge - sizes.right_max - gap, body_x + sizes.center_keep);
+        const wanted = @max(sizes.right, sizes.right_min);
+        const low = body_x + sizes.center_keep;
         const high = @max(low, right_edge - sizes.right_min - gap);
         const start = std.math.clamp(right_edge - wanted - gap, low, high);
         result.right = @max(0, right_edge - gap - start);

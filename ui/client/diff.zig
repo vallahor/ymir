@@ -26,7 +26,7 @@ pub const DiffFiles = struct {
     truncated: bool = false,
 };
 
-pub const Error = std.mem.Allocator.Error || error{ BadPatch, TooManyFiles };
+pub const Error = std.mem.Allocator.Error || error{TooManyFiles};
 
 /// The bytes of a stray leading line that the log shows.
 const LEADING_LINE_SHOWN_MAX = 120;
@@ -211,25 +211,29 @@ pub fn files_from_result(
     return .{ .files = out.items, .truncated = truncated };
 }
 
-// Match the diff store's input limits. The store also bounds decoded rows and display bytes.
+// The budgets of a recorded diff. Past one, the rest is left out (or a part's spans past a
+// file's budget: its text stays without colour) and the diff is marked truncated. The store
+// also bounds decoded rows and display bytes.
 const FILES_MAX = 256;
 const PATCH_BYTES_MAX = 256 << 10;
 const PARTS_MAX = 2048;
-const SPANS_MAX = 4096;
+/// The spans of one file: the most the server's highlighter gives one text
+/// (server/src/syntax/highlight.zig SPANS_MAX), so a file keeps all the spans it gets.
+const FILE_SPANS_MAX = 16 << 10;
 const ROLE_COUNT = @typeInfo(wire.HighlightRole).@"enum".field_names.len;
 
 /// The valid spans of `raw` over a text of `patch_len` bytes: sorted, apart, inside the text,
-/// with a known role; at most SPANS_MAX.
+/// with a known role; at most FILE_SPANS_MAX.
 pub fn decode_diff_spans(
     arena: std.mem.Allocator,
     raw: []const wire.HighlightSpan,
     patch_len: usize,
 ) std.mem.Allocator.Error![]const timeline.CodeSpan {
     var list: std.ArrayList(timeline.CodeSpan) = .empty;
-    try list.ensureTotalCapacity(arena, @min(raw.len, SPANS_MAX));
+    try list.ensureTotalCapacity(arena, @min(raw.len, FILE_SPANS_MAX));
     var end: u32 = 0;
     for (raw) |triple| {
-        if (list.items.len >= SPANS_MAX) break;
+        if (list.items.len >= FILE_SPANS_MAX) break;
         const start = triple[0];
         const len = triple[1];
         const role = triple[2];
@@ -250,13 +254,13 @@ pub fn decode_diff_spans(
 /// Paths under `root` become relative, ordered by first appearance. Independent parts keep
 /// their original line numbers and sort stably by their first numbered row. Text borrows
 /// `source` until its next change; result arrays and rebased spans use `arena`.
-/// `TooManyFiles` means the file limit was exceeded; `BadPatch` means a patch budget was exceeded.
+/// Past the file limit or a patch budget, the rest is left out and the result is `truncated`.
 pub fn recorded_files(
     arena: std.mem.Allocator,
     source: *const timeline.Timeline,
     root: []const u8,
     limit: usize,
-) Error![]const FileInput {
+) std.mem.Allocator.Error!DiffFiles {
     return recorded_turn_files(arena, source, root, limit, "");
 }
 
@@ -267,7 +271,7 @@ pub fn recorded_turn_files(
     root: []const u8,
     limit: usize,
     turn: []const u8,
-) Error![]const FileInput {
+) std.mem.Allocator.Error!DiffFiles {
     var collected: Recorded = .{
         .arena = arena,
         .root = root,
@@ -398,7 +402,7 @@ const Recorded = struct {
             return a.line < b.line;
         }
     };
-    const Counts = struct { add: u32 = 0, del: u32 = 0 };
+    const Counts = struct { add: u32 = 0, del: u32 = 0, spans_left: u32 = FILE_SPANS_MAX };
     const Range = struct { start: u32, end: u32 };
 
     arena: std.mem.Allocator,
@@ -409,31 +413,44 @@ const Recorded = struct {
     parts: std.ArrayList(Part) = .empty,
     scripts: std.AutoHashMapUnmanaged(timeline.RowIndex, Range) = .empty,
     bytes_left: usize = PATCH_BYTES_MAX,
-    spans_left: usize = SPANS_MAX,
+    /// A file, a part or a span was left out at a limit.
+    truncated: bool = false,
 
-    fn add(records: *Recorded, path: []const u8, patch: Patch) Error!void {
-        if (patch.text.len > records.bytes_left or patch.spans.len > records.spans_left or
-            records.parts.items.len == PARTS_MAX) return error.BadPatch;
-        const entry = try records.paths.getOrPut(records.arena, path);
-        if (!entry.found_existing) {
-            if (records.counts.items.len == records.limit) return error.TooManyFiles;
-            entry.value_ptr.* = @intCast(records.counts.items.len);
-            try records.counts.append(records.arena, .{});
+    /// Keeps the part when it fits the file limit and the budgets; a part's spans past its
+    /// file's span budget are left out, and its text stays.
+    fn add(records: *Recorded, path: []const u8, patch: Patch) std.mem.Allocator.Error!void {
+        if (patch.text.len > records.bytes_left or records.parts.items.len == PARTS_MAX) {
+            records.truncated = true;
+            return;
         }
+        const file: u32 = records.paths.get(path) orelse file: {
+            if (records.counts.items.len == records.limit) {
+                records.truncated = true;
+                return;
+            }
+            const index: u32 = @intCast(records.counts.items.len);
+            try records.parts.ensureUnusedCapacity(records.arena, 1);
+            try records.counts.append(records.arena, .{});
+            try records.paths.put(records.arena, path, index);
+            break :file index;
+        };
+        try records.parts.ensureUnusedCapacity(records.arena, 1);
+        const counts = &records.counts.items[file];
+        const kept: u32 = @intCast(@min(patch.spans.len, counts.spans_left));
+        if (kept < patch.spans.len) records.truncated = true;
+        counts.spans_left -= kept;
         records.bytes_left -= patch.text.len;
-        records.spans_left -= patch.spans.len;
-        const file = entry.value_ptr.*;
         const stats = patch_stats(patch.text);
-        records.counts.items[file].add += stats.add;
-        records.counts.items[file].del += stats.del;
-        try records.parts.append(records.arena, .{
+        counts.add += stats.add;
+        counts.del += stats.del;
+        records.parts.appendAssumeCapacity(.{
             .file = file,
             .line = stats.line,
-            .patch = patch,
+            .patch = .{ .text = patch.text, .spans = patch.spans[0..kept] },
         });
     }
 
-    fn script(records: *Recorded, row: timeline.RowView) Error!void {
+    fn script(records: *Recorded, row: timeline.RowView) std.mem.Allocator.Error!void {
         if (row.patch.len == 0) return;
         const first = records.parts.items.len;
         var path: []const u8 = "";
@@ -469,7 +486,7 @@ const Recorded = struct {
         start: usize,
         end: usize,
         spans: *[]const timeline.CodeSpan,
-    ) Error!void {
+    ) std.mem.Allocator.Error!void {
         if (path.len == 0 or start == end) return;
         while (spans.len != 0 and @as(usize, spans.*[0].start) + spans.*[0].len <= start) {
             spans.* = spans.*[1..];
@@ -477,7 +494,6 @@ const Recorded = struct {
         var local: std.ArrayList(timeline.CodeSpan) = .empty;
         for (spans.*) |span| {
             if (span.start >= end) break;
-            if (local.items.len == records.spans_left) return error.BadPatch;
             const begin = @max(span.start, start);
             const past = @min(@as(usize, span.start) + span.len, end);
             try local.append(records.arena, .{
@@ -521,7 +537,7 @@ const Recorded = struct {
         return false;
     }
 
-    fn finish(records: *Recorded) Error![]const FileInput {
+    fn finish(records: *Recorded) std.mem.Allocator.Error!DiffFiles {
         std.mem.sort(Part, records.parts.items, {}, Part.less);
         const result = try records.arena.alloc(FileInput, records.counts.items.len);
         const parts = try records.arena.alloc(Patch, records.parts.items.len);
@@ -539,7 +555,7 @@ const Recorded = struct {
                 .parts = parts[start..offset],
             };
         }
-        return result;
+        return .{ .files = result, .truncated = records.truncated };
     }
 };
 
@@ -657,7 +673,9 @@ test "recorded changes: file order, grouped parts, and only recorded successes" 
     , .{});
     try source.load(arena, snapshot);
 
-    const result = try recorded_files(arena, &source, "/work", 3);
+    const recorded = try recorded_files(arena, &source, "/work", 3);
+    try testing.expect(!recorded.truncated);
+    const result = recorded.files;
     try testing.expectEqual(3, result.len);
     try testing.expectEqualStrings("z", result[0].path);
     try testing.expectEqualStrings("a", result[1].path);
@@ -677,7 +695,12 @@ test "recorded changes: file order, grouped parts, and only recorded successes" 
     try testing.expectEqual(1, result[1].del);
     try testing.expectEqualStrings("+++ text", result[2].parts[0].text);
     try testing.expectEqual(1, result[2].add);
-    try testing.expectError(error.TooManyFiles, recorded_files(arena, &source, "/work", 2));
+    // Past the file limit, the first files stay and the result says that some are left out.
+    const cut = try recorded_files(arena, &source, "/work", 2);
+    try testing.expect(cut.truncated);
+    try testing.expectEqual(2, cut.files.len);
+    try testing.expectEqualStrings("z", cut.files[0].path);
+    try testing.expectEqualStrings("a", cut.files[1].path);
 }
 
 // reference: src/diff/diff_test.odin:73 (turns: the turns that changed something, newest first);
@@ -720,10 +743,35 @@ test "recorded changes: changed turns newest first with their prompts; one turn'
     try testing.expectEqual(1, newest.len);
     try testing.expectEqual(3, newest[0].number);
     const one = try recorded_turn_files(arena, &source, "/work", 8, "t1");
-    try testing.expectEqual(1, one.len);
-    try testing.expectEqualStrings("z", one[0].path);
+    try testing.expectEqual(1, one.files.len);
+    try testing.expectEqualStrings("z", one.files[0].path);
     const all = try recorded_turn_files(arena, &source, "/work", 8, "");
-    try testing.expectEqual(2, all.len);
+    try testing.expectEqual(2, all.files.len);
+}
+
+// no reference test: git grep -n -i "spans_max\|max_spans" a0301b53d -- src/gui finds no cap.
+test "diff: a file with more than 4096 spans keeps its colour past the old cap" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const header = "diff --git a/a.zig b/a.zig\n--- /dev/null\n+++ b/a.zig\n" ++
+        "@@ -0,0 +1,5000 @@\n";
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(arena, header);
+    const raw = try arena.alloc(wire.HighlightSpan, 5000);
+    for (raw, 0..) |*span, line| {
+        span.* = .{ @intCast(header.len + line * 3 + 1), 1, 1 };
+        try text.appendSlice(arena, "+a\n");
+    }
+    const meta = [_]wire.VcsDiffFile{
+        .{ .path = "a.zig", .status = .added, .added = 5000, .spans = raw },
+    };
+    const result = try files_from_result(arena, .{ .diff = text.items, .files = &meta }, 8);
+    try testing.expectEqual(1, result.files.len);
+    const spans = result.files[0].spans;
+    try testing.expectEqual(5000, spans.len);
+    try testing.expectEqual(header.len + 4999 * 3 + 1, spans[4999].start);
 }
 
 // no reference test: Zig wire VcsDiffFile.spans decoded into FileInput.spans

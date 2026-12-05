@@ -1398,6 +1398,103 @@ fn edits_snapshot(
     });
 }
 
+const BudgetCase = enum { parts, bytes, spans };
+
+/// A file change of `path` with one changed line.
+fn budget_change(w: *std.Io.Writer, index: usize, path: []const u8) !void {
+    try w.print(",{{\"id\":\"c{d}\",\"kind\":\"file_change\",\"status\":\"completed\"," ++
+        "\"data\":{{\"path\":\"{s}\",\"kind\":\"modify\",\"diff\":\"--- a/{s}\\n" ++
+        "+++ b/{s}\\n@@ -1 +1 @@\\n-a\\n+b\"}}}}", .{ index, path, path, path });
+}
+
+/// A snapshot of session "root" whose recorded edits pass one budget of the recorded diff:
+/// 2048 parts, 256 KiB of patch text (a tool patch keeps at most 64 KiB), or 4096 spans.
+fn budget_snapshot(scratch: std.mem.Allocator, case: BudgetCase) !ymir_client.wire.Snapshot {
+    var out: std.Io.Writer.Allocating = .init(scratch);
+    const w = &out.writer;
+    try w.writeAll("{\"snapshot_seq\":2,\"session\":{\"id\":\"root\",\"status\":\"idle\"," ++
+        "\"last_seq\":2},\"items\":[{\"id\":\"u\",\"kind\":\"user_message\"," ++
+        "\"status\":\"completed\",\"data\":{\"text\":\"go\"}}");
+    switch (case) {
+        .parts => for (0..2100) |index| try budget_change(w, index, "a.zig"),
+        .bytes => {
+            for (0..5) |index| {
+                try w.print(",{{\"id\":\"big{d}\",\"kind\":\"tool_call\"," ++
+                    "\"status\":\"completed\",\"data\":{{\"tool\":\"write\"," ++
+                    "\"args\":{{\"path\":\"big.txt\"}},\"result\":{{\"patch\":\"", .{index});
+                for (0..(60 << 10) / 8) |_| try w.writeAll("+xxxxxx\\n");
+                try w.writeAll("\"}}}");
+            }
+            try budget_change(w, 0, "a.zig");
+        },
+        .spans => for (0..2) |index| {
+            try w.print(",{{\"id\":\"s{d}\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+                "\"data\":{{\"tool\":\"write\",\"args\":{{\"path\":\"s.zig\"}}," ++
+                "\"result\":{{\"patch\":\"", .{index});
+            for (0..10_000) |_| try w.writeAll("+a\\n");
+            try w.writeAll("\"},\"x-ymir/highlight\":[{\"field\":\"result.patch\",\"spans\":[");
+            for (0..10_000) |line| {
+                if (line > 0) try w.writeByte(',');
+                try w.print("[{d},1,1]", .{line * 3 + 1});
+            }
+            try w.writeAll("]}]}}");
+        },
+    }
+    try w.writeAll("]}");
+    return std.json.parseFromSliceLeaky(ymir_client.wire.Snapshot, scratch, out.written(), .{
+        .ignore_unknown_fields = true,
+    });
+}
+
+// no reference test: the Odin app groups recorded changes with no budget
+// (src/gui/app_worker_diff.odin:61, diff.group); a limit here cuts and says so.
+test "recorded diff: a session past a patch budget lists what fits and shows the note" {
+    const gpa = testing.allocator;
+    for (std.enums.values(BudgetCase)) |case| {
+        var client: Client = try .init(gpa, testing.io, .{ .name = "recorded-budget" });
+        defer client.deinit();
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var app: App = .init(gpa);
+        defer app.deinit();
+        try app.set_current("root");
+        try app.timeline.load(scratch, try budget_snapshot(scratch, case));
+        app.diff.pick = .all;
+        app.panel_show();
+        app.intent = .none;
+        try link.perform(&app, &client, scratch, .{ .id = "project" });
+        try testing.expectEqualStrings("", app.composer.notice());
+        try testing.expect(app.diff.truncated);
+        switch (case) {
+            .parts => {
+                try testing.expectEqual(1, app.diff.count);
+                try testing.expectEqualStrings("a.zig", app.diff.path(0));
+                try testing.expectEqual(2048, app.diff.files[0].add);
+            },
+            .bytes => {
+                // Four writes fit the 256 KiB, the fifth is left out; the small edit fits.
+                try testing.expectEqual(2, app.diff.count);
+                try testing.expectEqualStrings("big.txt", app.diff.path(0));
+                try testing.expectEqual(4 * 7680, app.diff.files[0].add);
+                try testing.expectEqualStrings("a.zig", app.diff.path(1));
+            },
+            .spans => {
+                // Past the file's span budget, the second write keeps its text.
+                try testing.expectEqual(1, app.diff.count);
+                try testing.expectEqualStrings("s.zig", app.diff.path(0));
+                try testing.expectEqual(20_000, app.diff.files[0].add);
+            },
+        }
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 800 }, 1));
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+        try testing.expect(ctx.find_tag("diff_truncated") != null);
+    }
+}
+
 // reference: src/gui/app_diff.odin:180-189 (diff_view_switch: the Session source is the view's
 // own changes) and src/gui/app_panel_keep.odin:123-160 (panel_keep_save and panel_keep_load,
 // per worker id): session -> A -> B -> A -> session -> B.
