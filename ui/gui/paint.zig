@@ -185,23 +185,30 @@ pub fn measure_label(
     };
 }
 
-/// What the text measure depends on besides the text and its role: the font of each role and
-/// the scales. `generation` changes when one of them changes, so a cache of measured text (the
-/// timeline's wrapped lines) lays out again at the same width. The window size is not in it: the
-/// measure does not read it.
+/// What the text measure depends on besides the text and its role: the font of each role, the
+/// font families and the scales. `generation` changes when one of them changes, so a cache of
+/// measured text (the timeline's wrapped lines) lays out again at the same width, and the placed
+/// runs shape again from the new faces. The window size is not in it: the measure does not read it.
 pub const MeasureState = struct {
     roles: std.EnumArray(TextRole, font.RoleFont),
+    family_generation: u32,
     density: f32,
     ui: f32,
     generation: u32 = 0,
 
     pub fn of(fonts: *const font.Fonts, scale: Scale) MeasureState {
-        return .{ .roles = fonts.roles, .density = scale.density, .ui = scale.ui };
+        return .{
+            .roles = fonts.roles,
+            .family_generation = fonts.family_generation,
+            .density = scale.density,
+            .ui = scale.ui,
+        };
     }
 
     /// Takes the fonts and the scale of the next frame: a change starts a new generation.
     pub fn update(state: *MeasureState, fonts: *const font.Fonts, scale: Scale) void {
         const same = state.density == scale.density and state.ui == scale.ui and
+            state.family_generation == fonts.family_generation and
             std.meta.eql(state.roles, fonts.roles);
         if (same) return;
         const generation = state.generation +% 1;
