@@ -2079,7 +2079,7 @@ const Runner = struct {
                 return .{ .command = .get_commands };
             },
             // An open asks the host for the session's history.
-            .open => {
+            .open, .restart_session => {
                 try runner.log_sent(.get_messages, "{\"type\":\"get_messages\"}");
                 return .{ .command = .get_messages };
             },
@@ -2501,6 +2501,11 @@ const Runner = struct {
                         @backingInt(worker),
                     );
                 }
+            },
+            .restart_session => {
+                const current = app.current() orelse return;
+                const session = runner.scripted_find(current) orelse return;
+                try runner.open_session(session, .existing);
             },
             .create, .start_chat => try runner.new_session(),
             .submit => |mode| {

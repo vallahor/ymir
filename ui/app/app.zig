@@ -109,6 +109,8 @@ pub const Intent = union(enum) {
     none,
     /// Open the session at this index of the list.
     open: u32,
+    /// Re-subscribe and restart the current session when it is not in the sidebar list.
+    restart_session,
     /// Fetch the next server page of the open project.
     more_sessions,
     /// Read the items before the first row of the open session or worker tab (`session/items`).
@@ -2171,7 +2173,11 @@ pub const App = struct {
                 .show(ctx);
         }
         if (clicked) {
-            if (app.find_session(id)) |index| app.ask(.{ .open = index });
+            if (app.find_session(id)) |index| {
+                app.ask(.{ .open = index });
+            } else {
+                app.ask(.restart_session);
+            }
             ctx.refresh(@src());
         }
     }
@@ -2614,6 +2620,7 @@ pub const App = struct {
         if (!std.mem.eql(u8, id, snapshot.session.id)) return error.WrongSession;
         // An edited queue row is kept for the old session before the new timeline loads.
         try app.switch_session(id, session_kind);
+        app.agent_exited = false;
         app.session_up = true;
         try app.timeline.load(scratch, snapshot.*);
         app.crumb_title_len = 0;

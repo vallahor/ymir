@@ -2933,3 +2933,196 @@ test "link: F97 prompt cache loss toast fires once after 3 rewrites" {
     try push_turn_usage(&app, scratch, "s_healthy", 5, 0, 40_000);
     try testing.expectEqual(2, app.toasts.count);
 }
+
+test "link: live session events clear agent_exited while exit events keep it" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const scratch = arena_state.allocator();
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "s_1", .title = "One", .status = .idle },
+        .{ .id = "s_other", .title = "Other", .status = .idle },
+    });
+    try app.set_current("s_1");
+
+    const exit_ev = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Event,
+        scratch,
+        "{\"session\":\"s_1\",\"type\":\"status.updated\"," ++
+            "\"data\":{\"busy\":false,\"x-ymir/exit\":{\"code\":1}}}",
+        .{},
+    );
+    try testing.expectEqual(
+        ymir_client.timeline.Change.applied,
+        try link.apply(&app, scratch, .{ .event = exit_ev }),
+    );
+    try testing.expect(app.agent_exited);
+
+    // Another session's live event does not clear the current session's exited state.
+    const other_turn = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Event,
+        scratch,
+        "{\"session\":\"s_other\",\"type\":\"turn.started\",\"seq\":1," ++
+            "\"data\":{\"id\":\"t_0\",\"status\":\"running\"}}",
+        .{},
+    );
+    _ = try link.apply(&app, scratch, .{ .event = other_turn });
+    try testing.expect(app.agent_exited);
+
+    // status.updated without x-ymir/exit clears agent_exited.
+    const status_ok = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Event,
+        scratch,
+        "{\"session\":\"s_1\",\"type\":\"status.updated\",\"data\":{\"busy\":false}}",
+        .{},
+    );
+    _ = try link.apply(&app, scratch, .{ .event = status_ok });
+    try testing.expect(!app.agent_exited);
+
+    // status.updated with busy=true clears agent_exited.
+    _ = try link.apply(&app, scratch, .{ .event = exit_ev });
+    try testing.expect(app.agent_exited);
+    const status_busy = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Event,
+        scratch,
+        "{\"session\":\"s_1\",\"type\":\"status.updated\",\"data\":{\"busy\":true}}",
+        .{},
+    );
+    _ = try link.apply(&app, scratch, .{ .event = status_busy });
+    try testing.expect(!app.agent_exited);
+
+    // turn.started for the current session clears agent_exited; stale seq does not.
+    _ = try link.apply(&app, scratch, .{ .event = exit_ev });
+    try testing.expect(app.agent_exited);
+    app.timeline.last_seq = 5;
+    const stale_turn = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Event,
+        scratch,
+        "{\"session\":\"s_1\",\"type\":\"turn.started\",\"seq\":5," ++
+            "\"data\":{\"id\":\"t_1\",\"status\":\"running\"}}",
+        .{},
+    );
+    try testing.expectEqual(
+        ymir_client.timeline.Change.ignored,
+        try link.apply(&app, scratch, .{ .event = stale_turn }),
+    );
+    try testing.expect(app.agent_exited);
+
+    const live_turn = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Event,
+        scratch,
+        "{\"session\":\"s_1\",\"type\":\"turn.started\",\"seq\":6," ++
+            "\"data\":{\"id\":\"t_2\",\"status\":\"running\"}}",
+        .{},
+    );
+    try testing.expectEqual(
+        ymir_client.timeline.Change.applied,
+        try link.apply(&app, scratch, .{ .event = live_turn }),
+    );
+    try testing.expect(!app.agent_exited);
+}
+
+test "link: restarting the current exited session re-subscribes and clears agent_exited" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+
+    var client: Client = try .init(gpa, io, .{ .name = "link-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "s_1", .title = "One", .status = .idle }});
+    try app.set_current("s_1");
+    app.agent_exited = true;
+
+    const open_replies =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":3,\"snapshot\":" ++
+        "{\"session\":{\"id\":\"s_1\",\"title\":\"One\",\"status\":\"idle\",\"last_seq\":3}," ++
+        "\"items\":[],\"snapshot_seq\":3,\"workers\":[]}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"models\":[]}}\n";
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(open_replies);
+
+    // First perform handles .open for the current session: re-subscribes, clears agent_exited,
+    // and begins model/list (a session-scoped RPC that starts the runner on the host).
+    app.intent = .{ .open = 0 };
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expect(!app.agent_exited);
+    try testing.expect(app.open_details != null);
+
+    // Poll delivers the async model/list reply; second perform finishes with session/read.
+    _ = try client.poll_message(arena);
+    app.grammars.checked = true;
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"session\":" ++
+            "{\"id\":\"s_1\",\"title\":\"One\"," ++
+            "\"status\":\"idle\",\"last_seq\":3},\"settings\":[],\"stats\":{}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"settings\":[]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"workers\":[]}}\n",
+    );
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expect(app.open_details == null);
+
+    var req_buf: [2048]u8 = undefined;
+    var reader = peer.reader(io, &req_buf);
+    const req1 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
+    const req2 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
+    const req3 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
+    const req4 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
+    const req5 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
+    try testing.expect(std.mem.find(u8, req1, "\"method\":\"session/subscribe\"") != null);
+    try testing.expect(std.mem.find(u8, req2, "\"method\":\"model/list\"") != null);
+    try testing.expect(std.mem.find(u8, req2, "\"session\":\"s_1\"") != null);
+    try testing.expect(std.mem.find(u8, req3, "\"method\":\"session/read\"") != null);
+    try testing.expect(std.mem.find(u8, req4, "\"method\":\"settings/read\"") != null);
+    try testing.expect(std.mem.find(u8, req5, "\"method\":\"workers/list\"") != null);
+
+    // An unlisted current session (not in app.sessions) restarts via .restart_session.
+    try app.set_current("s_unlisted");
+    app.agent_exited = true;
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"last_seq\":1,\"snapshot\":" ++
+            "{\"session\":{\"id\":\"s_unlisted\",\"title\":\"Unlisted\",\"status\":\"idle\"," ++
+            "\"last_seq\":1},\"items\":[],\"snapshot_seq\":1,\"workers\":[]}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"models\":[]}}\n",
+    );
+    app.intent = .restart_session;
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expectEqualStrings("", app.composer.notice());
+    try testing.expect(!app.agent_exited);
+    try testing.expect(app.open_details != null);
+    _ = try client.poll_message(arena);
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"session\":{\"id\":\"s_unlisted\"," ++
+            "\"title\":\"Unlisted\",\"status\":\"idle\",\"last_seq\":1}," ++
+            "\"settings\":[],\"stats\":{}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"settings\":[]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"workers\":[]}}\n",
+    );
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expect(app.open_details == null);
+    const req6 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
+    const req7 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
+    const req8 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
+    const req9 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
+    const req10 = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
+    try testing.expect(std.mem.find(u8, req6, "\"method\":\"session/subscribe\"") != null);
+    try testing.expect(std.mem.find(u8, req7, "\"method\":\"model/list\"") != null);
+    try testing.expect(std.mem.find(u8, req7, "\"session\":\"s_unlisted\"") != null);
+    try testing.expect(std.mem.find(u8, req8, "\"method\":\"session/read\"") != null);
+    try testing.expect(std.mem.find(u8, req9, "\"method\":\"settings/read\"") != null);
+    try testing.expect(std.mem.find(u8, req10, "\"method\":\"workers/list\"") != null);
+}
