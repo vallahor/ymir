@@ -20,7 +20,7 @@ const Screen = struct {
     nodes: []const tree_file.Node = NODES,
     state: tree_file.State = .{},
     got: tree_file.Result = .{},
-    mode: @import("list.zig").Mode = .single,
+    mode: @import("kit/List.zig").Mode = .single,
     loads: u8 = 0,
 
     pub fn run(screen: *Screen, ctx: *context.Context) tree_file.Error!void {

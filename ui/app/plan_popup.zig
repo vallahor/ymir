@@ -1024,14 +1024,14 @@ pub fn worker_plan_popup(
         @as(f32, @floatFromInt(summary_count - 1)) * 4 * scale
     else
         0;
-    _ = try ymui.scroll_area.scroll_area_begin(ctx, @src(), .{
+    _ = try ymui.ScrollArea.begin(ctx, @src(), .{
         .tag = "worker_plan_body",
         .key = .{ .text = c.popup_id },
         .width = .{ .fixed = body_w },
         .height = .{ .fixed = body_h },
         .content_size = .{ .width = body_w, .height = @max(1, c.height + summary_gaps) },
     });
-    defer ymui.scroll_area.scroll_area_end(ctx);
+    defer ymui.ScrollArea.end(ctx);
 
     var body_tree = elements.open(ctx);
     const body = div().flex_col().w(.grow).gap(.xs);

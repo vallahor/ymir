@@ -47,7 +47,6 @@ pub const plot = @import("plot.zig");
 pub const chart = @import("chart.zig");
 pub const alert = @import("alert.zig");
 pub const Alert = alert.Alert;
-pub const scroll_area = @import("scroll_area.zig");
 pub const split = @import("split.zig");
 
 pub const Event = event.Event;
@@ -73,6 +72,9 @@ pub const Markdown = components.Markdown;
 pub const Spinner = components.Spinner;
 pub const Tag = components.Tag;
 pub const Toggle = components.Toggle;
+pub const List = components.List;
+pub const MeasuredList = components.MeasuredList;
+pub const ScrollArea = components.ScrollArea;
 pub const row_begin = component.row_begin;
 pub const row_end = component.row_end;
 pub const column_begin = component.column_begin;
@@ -146,9 +148,6 @@ pub const diff = diffs.diff;
 pub const docks = @import("dock.zig");
 pub const dock = docks.dock;
 
-pub const lists = @import("list.zig");
-pub const list_begin = lists.list_begin;
-pub const list_end = lists.list_end;
 pub const trees = @import("tree.zig");
 pub const tree = trees.tree;
 pub const DataTable = @import("data_table.zig");
@@ -269,6 +268,7 @@ test {
     _ = @import("alert_test.zig");
     _ = @import("overlay_kit_test.zig");
     _ = @import("scroll_area_test.zig");
+    _ = @import("list_test.zig");
     _ = @import("split_test.zig");
     _ = @import("toolbar_test.zig");
     _ = @import("sidebar_test.zig");

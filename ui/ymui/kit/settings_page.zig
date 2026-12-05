@@ -12,7 +12,7 @@ const elements = @import("../elements.zig");
 const id = @import("../id.zig");
 const Rect = @import("../metrics.zig").Rect;
 const scroll = @import("../scroll.zig");
-const scroll_area = @import("../scroll_area.zig");
+const ScrollArea = @import("ScrollArea.zig");
 const Card = @import("card.zig");
 const PageColumn = @import("page_column.zig");
 const SectionHeader = @import("section_header.zig");
@@ -649,7 +649,7 @@ fn detail(
     const old_height = try ctx.state(f32, detail_id, 0, 0);
     // Keep space for a vertical track, so its appearance cannot reflow the descriptions.
     const track = if (ctx.metrics.unit == .cell) 1 else @round(6 * ctx.metrics.line / 20);
-    _ = try scroll_area.scroll_area_begin(ctx, @src(), .{
+    _ = try ScrollArea.begin(ctx, @src(), .{
         .key = .{ .number = @as(u64, selection.page) << 32 | (selection.item orelse 0xffff_ffff) },
         .disabled = options.disabled,
         .tab_index = options.tab_index,
@@ -658,7 +658,7 @@ fn detail(
             .height = old_height.*,
         },
     });
-    defer scroll_area.scroll_area_end(ctx);
+    defer ScrollArea.end(ctx);
     const measured = try element.box_begin(ctx, @src(), .{ .direction = .column, .width = .grow });
     defer ctx.close();
     const measured_height = if (ctx.box_of(measured)) |box| box.height else 0;

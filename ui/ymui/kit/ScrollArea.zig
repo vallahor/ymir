@@ -1,13 +1,16 @@
 //! Two-axis scroll viewport with tracks that appear only on overflowing axes.
+//! Element form: `ScrollArea.new(.{ .content_size = size }).tag("x").child(content)`.
+//! Begin/end form: `ScrollArea.begin(ctx, @src(), options)`, the contents, `ScrollArea.end(ctx)`.
 
 const std = @import("std");
-const context = @import("context.zig");
-const element = @import("element.zig");
-const event_file = @import("event.zig");
-const id_file = @import("id.zig");
-const metrics = @import("metrics.zig");
-const scroll = @import("scroll.zig");
+const context = @import("../context.zig");
+const element = @import("../element.zig");
+const elements = @import("../elements.zig");
+const id_file = @import("../id.zig");
+const metrics = @import("../metrics.zig");
+const scroll = @import("../scroll.zig");
 const Context = context.Context;
+const Element = elements.Element;
 const Error = context.Error;
 const SourceLocation = std.lang.SourceLocation;
 const Key = id_file.Key;
@@ -61,14 +64,45 @@ const Bar = struct {
     }
 };
 
+/// The element form. Its children lay out in the content plane; `tag`, `disabled`,
+/// `tab_index` and the accessible label of the chain fill the options left empty.
+pub fn new(options: Options) Element {
+    const window = elements.active_window();
+    const index = window.alloc_slot(Options, options) orelse return .none;
+    return elements.widget(.{ .lower = lower, .data = index });
+}
+
+fn lower(ctx: *Context, window: *elements.Window, id: Id, node: Element) Error!void {
+    const meta = window.meta_of(node);
+    var options = window.get_slot(Options, window.widget_of(node).data).*;
+    if (options.tag.len == 0) options.tag = meta.tag;
+    if (options.accessible_label.len == 0) options.accessible_label = meta.label;
+    if (options.tab_index == 0) options.tab_index = meta.tab_index;
+    if (meta.width != .fit) options.width = meta.width;
+    if (meta.height != .fit) options.height = meta.height;
+    options.disabled = options.disabled or meta.disabled;
+    _ = try open(ctx, @src(), id, options);
+    defer end(ctx);
+    var position: u32 = 0;
+    var child = window.first_child(node);
+    while (child != .none) : (child = window.next_of(child)) {
+        _ = try window.lower_at(child, position);
+        position += 1;
+    }
+}
+
 /// Opens a clipped column with a caller-sized content plane. Wheel, Shift + wheel,
 /// scrollbars, arrows, PageUp/PageDown and Home/End scroll in the frame unit.
-/// Call `scroll_area_end` after drawing the contents.
-pub fn scroll_area_begin(ctx: *Context, src: SourceLocation, options: Options) Error!Viewport {
+/// Call `end` after drawing the contents.
+pub fn begin(ctx: *Context, src: SourceLocation, options: Options) Error!Viewport {
+    const id = try ctx.make_id(src, options.key);
+    return open(ctx, src, id, options);
+}
+
+fn open(ctx: *Context, src: SourceLocation, id: Id, options: Options) Error!Viewport {
     const size = options.content_size;
     assert(std.math.isFinite(size.width) and size.width >= 0);
     assert(std.math.isFinite(size.height) and size.height >= 0);
-    const id = try ctx.make_id(src, options.key);
     const state = try ctx.state(State, id, 0, .{});
     const old = ctx.box_of(id);
     const width = span(options.width, old, .horizontal, ctx.metrics.size.width, size.width);
@@ -149,7 +183,7 @@ pub fn scroll_area_begin(ctx: *Context, src: SourceLocation, options: Options) E
     };
 }
 
-pub fn scroll_area_end(ctx: *Context) void {
+pub fn end(ctx: *Context) void {
     ctx.close();
     ctx.close();
     ctx.close();

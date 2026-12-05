@@ -5,7 +5,7 @@ const command = @import("command.zig");
 const components = @import("components.zig");
 const context = @import("context.zig");
 const elements = @import("elements.zig");
-const list_file = @import("list.zig");
+const list_file = @import("kit/List.zig");
 const menu_file = @import("menu.zig");
 const metrics = @import("metrics.zig");
 const text_input = @import("text_input.zig");
@@ -21,6 +21,7 @@ const Icon = components.Icon;
 const IconButton = components.IconButton;
 const Input = components.Input;
 const List = components.List;
+const ScrollArea = components.ScrollArea;
 const ListItem = components.ListItem;
 const Popover = components.Popover;
 const Menu = components.Menu;
@@ -521,13 +522,27 @@ fn section_lists(page: *Page, cx: *Cx) Element {
             ),
         )
         .child(
+            div().flex_col().flex_1().gap(.xs).p(.md).bg(.surface).rounded(.card).border_1()
+                .child(Label.h3("Virtual List"))
+                .child(
+                List.virtual(Page, "vlist", &VIRTUAL_ROWS, &page.virtual_selection, .{
+                    .rows = 3,
+                }, page, render_virtual_row).tag("comp_vlist"),
+            ),
+        )
+        .child(
         div().flex_col().flex_1().gap(.xs).p(.md).bg(.surface).rounded(.card).border_1()
-            .child(Label.h3("Virtual List"))
-            .child(
-            List.virtual(Page, "vlist", &VIRTUAL_ROWS, &page.virtual_selection, .{
-                .rows = 3,
-            }, page, render_virtual_row).tag("comp_vlist"),
-        ),
+            .child(Label.h3("ScrollArea"))
+            .child(ScrollArea.new(.{
+            .height = .{ .fixed = 96 },
+            .content_size = .{ .width = 360, .height = 240 },
+            .vertical_tag = "comp_scroll_bar",
+        }).tag("comp_scroll").child(
+            div().flex_col().gap(.xs)
+                .child(Label.small("Wheel or drag the bars to pan both axes."))
+                .child(Label.small("The content plane is wider and taller than the view."))
+                .child(Label.small("Tracks show only on an axis that overflows.")),
+        )),
     );
 }
 

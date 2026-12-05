@@ -176,7 +176,7 @@ image_source: ?@import("image.zig").ImageId = null,
 image_size: ?@import("metrics.zig").Size = null,
 
 // data: list and navigation examples.
-data_list_selection: @import("list.zig").Selection = .{},
+data_list_selection: @import("kit/List.zig").Selection = .{},
 data_files_pinned: bool = false,
 data_tree_state: @import("tree.zig").State = .{},
 data_tree_loaded: bool = false,
@@ -1693,7 +1693,7 @@ const Tabs = @import("kit/tabs.zig");
 const Collapsible = @import("kit/collapsible.zig");
 const Card = @import("kit/card.zig");
 const structure_alert = @import("alert.zig");
-const structure_scroll = @import("scroll_area.zig");
+const structure_scroll = @import("kit/ScrollArea.zig");
 const structure_split = @import("split.zig");
 
 fn structure(kit: *GalleryKit, ctx: *Context) Error!void {
@@ -1849,7 +1849,7 @@ fn structure_disclosure_section(kit: *GalleryKit, ctx: *Context) Error!void {
 fn structure_panes(kit: *GalleryKit, ctx: *Context) Error!void {
     const line = ctx.metrics.line;
     _ = try Card.new().variant(.group).title("Scroll in two directions").begin(ctx, @src());
-    _ = try structure_scroll.scroll_area_begin(ctx, @src(), .{
+    _ = try structure_scroll.begin(ctx, @src(), .{
         .tag = "structure_scroll",
         .height = .{ .fixed = 5 * line },
         .content_size = .{
@@ -1863,7 +1863,7 @@ fn structure_panes(kit: *GalleryKit, ctx: *Context) Error!void {
             .wrap = .none,
         });
     }
-    structure_scroll.scroll_area_end(ctx);
+    structure_scroll.end(ctx);
     Card.end(ctx);
     const panes = try structure_split.split_begin(ctx, @src(), &kit.structure_ratio, .{
         .tag = "structure_split",
@@ -1971,7 +1971,7 @@ fn data_page(kit: *GalleryKit, ctx: *Context) Error!void {
 }
 
 fn data_list(kit: *GalleryKit, ctx: *Context) Error!void {
-    const lists = @import("list.zig");
+    const lists = @import("kit/List.zig");
     const rows: []const lists.Row = &.{
         .{ .kind = .section, .label = "Navigation" },
         .{ .label = "Files", .actions = &.{
@@ -1995,11 +1995,11 @@ fn data_list(kit: *GalleryKit, ctx: *Context) Error!void {
         .sticky_headers = true,
     };
     const selection = &kit.data_list_selection;
-    const window = lists.list_begin(ctx, @src(), rows, selection, options) catch |err| switch (err) {
+    const window = lists.begin(ctx, @src(), rows, selection, options) catch |err| switch (err) {
         error.WindowFull, error.CacheFull, error.InvalidWidth, error.InvalidHeight => unreachable,
         else => |context_error| return context_error,
     };
-    defer lists.list_end(ctx);
+    defer lists.end(ctx);
     for (window.first..window.end) |index| {
         const slot = try lists.row_begin(ctx, &window, rows, @intCast(index), selection, options);
         defer lists.row_end(ctx);
@@ -2076,10 +2076,10 @@ fn data_grid(kit: *GalleryKit, ctx: *Context) Error!void {
         .role = .small,
         .color = .muted,
     });
-    const ascending: []const @import("list.zig").Row = &.{
+    const ascending: []const @import("kit/List.zig").Row = &.{
         .{ .label = "Amber" }, .{ .label = "Jade" }, .{ .label = "Quartz" },
     };
-    const descending: []const @import("list.zig").Row = &.{
+    const descending: []const @import("kit/List.zig").Row = &.{
         .{ .label = "Quartz" }, .{ .label = "Jade" }, .{ .label = "Amber" },
     };
     const reverse = if (kit.data_sort) |sort| sort.direction == .descending else false;
