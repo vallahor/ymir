@@ -15,11 +15,10 @@ move "worker: Tune the parse"
 wait "Its cleanup waits for you:"
 expect "Its cleanup waits for you:" #1
 expect-not "Its cleanup waits for you:" #2
-expect "=Description: No description available."
-expect-not "Description:" #2
+expect-not "Description:"
+expect-not "No description available."
 expect-not "and a second line of why"
 dump "Its cleanup waits for you:"
-dump "Description:"
 wait "worker: Tune the parse" 5000
 click "worker: Tune the parse"
 wait "Keep files"
