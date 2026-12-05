@@ -3328,7 +3328,6 @@ pub const App = struct {
             try app.draw_settings(ctx);
         } else if (settings.closed == .outside_press) {
             app.palette.close();
-            app.settings_window.select = .{};
         }
         // The workspace still draws. Only the modal and end-of-frame focus/scroll see input.
         const events = ctx.events.items;

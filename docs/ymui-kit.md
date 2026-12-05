@@ -45,7 +45,7 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 
 | Component | File | Gallery | ui/app uses |
 |---|---|---|---|
-| `Button` | kit/button.zig | ComponentsPage.zig:120 | 189 |
+| `Button` | kit/button.zig | ComponentsPage.zig:120 | 204 |
 | `IconButton` | kit/icon_button.zig | ComponentsPage.zig:214, 279, 281 | 44 |
 | `Spinner` | kit/spinner.zig | ComponentsPage.zig:325 | 3 |
 | `Badge` | kit/badge.zig | ComponentsPage.zig:321 | 1 |
@@ -61,7 +61,8 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `TabBody` | kit/tab_body.zig | ComponentsPage.zig section_kit | 6 |
 | `Tab` | kit/Tab.zig | ComponentsPage.zig section_kit (`lower_tabs`) | 6 |
 | `FoldEntry` | kit/fold_entry.zig | ComponentsPage.zig section_kit | 10 |
-| `Select` | kit/select.zig | ComponentsPage.zig:288 | 0 |
+| `Select` | kit/select.zig | ComponentsPage.zig:360 | 17 |
+| `NumberInput` | kit/number_input.zig | ComponentsPage.zig:363, gallery_kit.zig:428 | 3 |
 | `IconTile` | kit/icon_tile.zig | ComponentsPage.zig:210, 230 | 11 |
 | `Gap` | kit/gap.zig | ComponentsPage.zig:212 | 63 |
 | `Rule` | kit/rule.zig | ComponentsPage.zig:234 | 7 |
@@ -233,12 +234,27 @@ A dropdown that picks one item of a list, or many with `multiple`; `.filter` mak
 combobox. Its popover card pads `.menu_hover_inset` and parts rows by `.menu_row_gap` with
 rounded hover/selection fills. A pick calls `on_change` with the index (`cx.event()` `.picked`).
 
-- Chain: `Select.new(&selected, items)`, `.multiple`, `.filter`, `.show(ctx, src)`, or
-  `.element()` with `.on_change`.
+- Chain: `Select.new(&selected, items)`, `.multiple`, `.filter`, `.value_label`, `.value_color`,
+  `.full_width`, `.tab_navigates`, `.show(ctx, src)`, or `.element()` with `.on_change`.
 
 ```zig
-// ui/ymui/ComponentsPage.zig:288
+// ui/ymui/ComponentsPage.zig:360
 .child(Select.new(&page.kit_select, &SELECT_LABELS).element().tag("comp_kit_select")
+```
+
+### NumberInput
+
+A numeric field between `−` and `+` step buttons. Enter or focus loss parses, clamps, and formats
+the text; Up/Down and PageUp/PageDown step the value; Escape restores valid text; a codec formats
+and parses units such as `"10 s"` or `"100%"`.
+
+- Chain: `NumberInput.new(key).value(&v).min(...).max(...).step(...).codec(...).tag("name").show(ctx, src)`.
+- Part tags: `TAG.less`, `TAG.field`, `TAG.more`.
+
+```zig
+// ui/app/SettingsPages.zig:650
+ymui.NumberInput.new(.none).value(&seconds).min(1).max(FULL_DELAY_MAX_S).step(1)
+    .codec(SECONDS_CODEC).label("Full access highlight duration").tag("full_delay").show(ctx, @src())
 ```
 
 ## Status marks
@@ -788,7 +804,6 @@ SettingsPage.new(&model, &selection, &query, &content).tag("prefs").show(ctx, @s
 | `Checkbox` | `Checkbox.new(key)` (`checkbox.zig`) | gallery_kit.zig:453 | 8 |
 | `RadioGroup` | `RadioGroup.new(key)` (`radio.zig`) | gallery_kit.zig:467 | 0 |
 | `Slider` | `Slider.new(key)` (`slider.zig`) | gallery_kit.zig:401 | 2 |
-| `NumberInput` | `NumberInput.new(key)` (`number_input.zig`) | gallery_kit.zig:428 | 0 |
 | `Field` | `Field.new(key)` (`field.zig`) | gallery_kit.zig:340 | 0 |
 | `Form` | `Form.new(key)` (`form.zig`) | gallery_kit.zig:1607 | 0 |
 | `InputGroup` | `InputGroup.new(key)` (`input_group.zig`) | gallery_kit.zig:1567 | 0 |
@@ -808,6 +823,7 @@ These are gone. Use the kit component in the right column.
 | `component.toggle` | `Toggle` |
 | `shimmer_label` | `ShimmerLabel` |
 | `settings_row.zig`, `card.zig`, `collapsible.zig`, `tabs.zig`, `empty_state.zig` (old files) | `SettingsRow`, `SectionHeader`, `PageColumn`, `Card`, `Collapsible`, `Tabs`, `EmptyState` |
+| `settings_controls.{stepper,text_button,select,select_placement}`, `FontSettings.draw_menu`, `WorkerProfiles.draw_menu`, `SettingsPages.text_stepper` | `NumberInput`, `Button`, `Select` |
 
 ## Old widgets that stay for now
 

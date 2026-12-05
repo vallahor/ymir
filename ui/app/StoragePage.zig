@@ -166,7 +166,7 @@ pub fn draw(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!void {
         } else null;
         try page.row(ctx, item, size);
     }
-    if (try controls.text_button(ctx, @src(), "Refresh sizes", .{ .tag = "storage_refresh" })) {
+    if (try ymui.Button.wide(ctx, @src(), "Refresh sizes", .{ .tag = "storage_refresh" })) {
         page.state = .requested;
         page.worktrees_state = .requested;
         ctx.refresh(@src());
@@ -228,7 +228,7 @@ fn draw_worktrees(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!voi
             ) catch "Remove finished worktrees?";
             _ = try SettingsRow.new(confirm_title).tag("storage_wt_confirm").begin(ctx, @src());
             defer SettingsRow.end(ctx);
-            if (try controls.text_button(ctx, @src(), "Remove", .{
+            if (try ymui.Button.wide(ctx, @src(), "Remove", .{
                 .tag = "wt_yes",
                 .disabled = busy,
             }) and !busy) {
@@ -239,7 +239,7 @@ fn draw_worktrees(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!voi
                 if (page.cleanup_len > 0) page.worktrees_state = .busy;
                 ctx.refresh(@src());
             }
-            if (try controls.text_button(ctx, @src(), "Cancel", .{ .tag = "wt_no" })) {
+            if (try ymui.Button.wide(ctx, @src(), "Cancel", .{ .tag = "wt_no" })) {
                 page.confirm_finished = false;
                 ctx.refresh(@src());
             }
@@ -250,7 +250,7 @@ fn draw_worktrees(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!voi
                 "Remove {d} finished ({s})",
                 .{ done_n, size_str },
             ) catch "Remove finished";
-            if (try controls.text_button(ctx, @src(), label, .{
+            if (try ymui.Button.wide(ctx, @src(), label, .{
                 .tag = "wt_all",
                 .disabled = busy,
             }) and !busy) {
@@ -283,7 +283,7 @@ fn draw_worktrees(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!voi
         if (entry.clean and !entry.in_use and !busy) {
             var tag_buf: [24]u8 = undefined;
             const rm_tag = std.mem.print(&tag_buf, "wt_rm_{d}", .{i}) catch "wt_rm";
-            if (try controls.text_button(ctx, @src(), "Remove", .{
+            if (try ymui.Button.wide(ctx, @src(), "Remove", .{
                 .key = key,
                 .tag = rm_tag,
             })) {
@@ -338,7 +338,7 @@ fn row(page: *StoragePage, ctx: *ymui.Context, item: Item, size: ?Size) ymui.con
     } else 0;
     const exists = if (size) |found| found != .missing else false;
     if (item == .pastes and bytes > 0) {
-        if (try controls.text_button(ctx, @src(), "Delete", .{ .tag = "storage_delete" })) {
+        if (try ymui.Button.wide(ctx, @src(), "Delete", .{ .tag = "storage_delete" })) {
             page.drop = true;
             ctx.refresh(@src());
         }
@@ -348,7 +348,7 @@ fn row(page: *StoragePage, ctx: *ymui.Context, item: Item, size: ?Size) ymui.con
             .sessions => "storage_show_sessions",
             .pastes => "storage_show_pastes",
         };
-        if (try controls.text_button(ctx, @src(), "Show", .{ .key = key, .tag = tag })) {
+        if (try ymui.Button.wide(ctx, @src(), "Show", .{ .key = key, .tag = tag })) {
             page.show = item;
             ctx.refresh(@src());
         }

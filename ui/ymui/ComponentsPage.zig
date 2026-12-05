@@ -360,6 +360,8 @@ fn section_kit_status(page: *Page) Element {
             .child(Select.new(&page.kit_select, &SELECT_LABELS).element().tag("comp_kit_select")
                 .accessible_label("Theme"))
             .child(Gap.w(16))
+            .child(elements.widget(.{ .lower = lower_number_input, .data = 0 }))
+            .child(Gap.w(16))
             .child(
                 ListRow.new().tag("comp_kit_list_row").h(.{ .fixed = 24 }).px(.md).bg(.raised)
                     .child(Label.small("ListRow")),
@@ -394,6 +396,19 @@ fn draw_edit_menu(page: *Page, ctx: *Context) Error!void {
     }
     const picked = try page.edit_menu.draw(ctx, @src(), "comp_kit_edit_menu_card", &EDIT_ROWS);
     if (picked) |index| page.last_edit_pick = index;
+}
+
+/// NumberInput: step buttons and an editable numeric field in one control.
+fn lower_number_input(ctx: *Context, _: *Window, id: @import("id.zig").Id, _: Element) Error!void {
+    const value = try ctx.state(f64, id, 0, 10);
+    _ = try components.NumberInput.new(.none)
+        .value(value)
+        .min(1)
+        .max(100)
+        .suffix("s")
+        .label("Duration")
+        .tag("comp_kit_number")
+        .show(ctx, @src());
 }
 
 /// OverlayBar: the sideways thumb over the bottom of a code box three times as wide as its view.

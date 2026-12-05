@@ -7,7 +7,7 @@ const metrics = @import("metrics.zig");
 const context = @import("context.zig");
 const component = @import("component.zig");
 const renderer = @import("renderer.zig");
-const number_file = @import("number_input.zig");
+const number_file = @import("kit/number_input.zig");
 const NumberInput = number_file;
 const Id = @import("id.zig").Id;
 const Testing = @import("testing.zig").Testing;
@@ -362,4 +362,24 @@ test "ymui wave8 number_input: policy sets button and key steps, and a codec rou
     try probe.key(.enter);
     try std.testing.expectEqual(27, value);
     try std.testing.expect(probe.has("\"27%\""));
+}
+
+test "ymui number_input: part tags address less, field, and more" {
+    var value: f64 = 10;
+    var changed = false;
+    var probe: Probe = try .init(pixels, .{
+        .value = &value,
+        .changed = &changed,
+        .input = NumberInput.new(.none).min(1).max(30).step(1).label("Delay"),
+    });
+    defer probe.deinit();
+    try std.testing.expect(probe.ctx.find_tag("n.less") != null);
+    try std.testing.expect(probe.ctx.find_tag("n.field") != null);
+    try std.testing.expect(probe.ctx.find_tag("n.more") != null);
+    try probe.t.click_tag(probe.ctx, "n.more");
+    try probe.settle();
+    try std.testing.expectEqual(11, value);
+    try probe.t.click_tag(probe.ctx, "n.less");
+    try probe.settle();
+    try std.testing.expectEqual(10, value);
 }

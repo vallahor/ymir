@@ -418,7 +418,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
             if (idle) {
                 if (st != null and st.?.kind == .update_yes) {
                     updatable += 1;
-                    if (try controls.text_button(ctx, @src(), "Update", .{
+                    if (try ymui.Button.wide(ctx, @src(), "Update", .{
                         .key = .{ .number = @intCast(idx) },
                         .tag = "skill_update",
                     })) {
@@ -426,7 +426,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
                         ctx.refresh(@src());
                     }
                 }
-                if (try controls.text_button(ctx, @src(), "Remove", .{
+                if (try ymui.Button.wide(ctx, @src(), "Remove", .{
                     .key = .{ .number = @intCast(idx) },
                     .tag = "skill_remove",
                 })) {
@@ -442,7 +442,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
                     "Hide"
                 else
                     std.mem.print(&grp_buf, "{d} skills", .{src.subs.len}) catch "skills";
-                if (try controls.text_button(ctx, @src(), grp_label, .{
+                if (try ymui.Button.wide(ctx, @src(), grp_label, .{
                     .key = .{ .number = @intCast(idx) },
                     .tag = "skill_group_show",
                 })) {
@@ -505,7 +505,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
         const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).w(.grow)
             .pt(.sm).gap(.sm).items_center());
         defer row.end(ctx);
-        if (try controls.text_button(ctx, @src(), "Check for updates", .{
+        if (try ymui.Button.wide(ctx, @src(), "Check for updates", .{
             .tag = "skill_check_all",
         })) {
             try install.say(gpa, "", .ok, "");
@@ -513,7 +513,7 @@ pub fn draw(install: *InstallSkills, gpa: Allocator, ctx: *ymui.Context) Error!v
             ctx.refresh(@src());
         }
         if (updatable > 1) {
-            if (try controls.text_button(ctx, @src(), "Update all", .{
+            if (try ymui.Button.wide(ctx, @src(), "Update all", .{
                 .tag = "skill_update_all",
             })) {
                 try install.say(gpa, "", .ok, "");

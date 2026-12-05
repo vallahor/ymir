@@ -10,14 +10,14 @@
 const NumberInput = @This();
 
 const std = @import("std");
-const Input = @import("input.zig");
-const metrics = @import("metrics.zig");
-const id_file = @import("id.zig");
-const context = @import("context.zig");
-const element = @import("element.zig");
-const event_file = @import("event.zig");
-const style_file = @import("style.zig");
-const text_input_file = @import("text_input.zig");
+const Input = @import("../input.zig");
+const metrics = @import("../metrics.zig");
+const id_file = @import("../id.zig");
+const context = @import("../context.zig");
+const element = @import("../element.zig");
+const event_file = @import("../event.zig");
+const style_file = @import("../style.zig");
+const text_input_file = @import("../text_input.zig");
 
 const Context = context.Context;
 const Error = context.Error;
@@ -41,11 +41,13 @@ const page_steps: f64 = 10;
 const field_points: f32 = 64;
 /// The field width in cells.
 const field_columns: f32 = 6;
+/// The bytes of a generated part tag: the input's tag, a dot and a suffix.
+const tag_bytes_max = 64;
 
 comptime {
     // A sign, 13 digits, a point and the decimals fit the field text.
     assert(1 + 13 + 1 + decimals_max <= text_bytes_max);
-    assert(@sizeOf(NumberState) <= @import("state.zig").value_bytes_max);
+    assert(@sizeOf(NumberState) <= @import("../state.zig").value_bytes_max);
 }
 
 pub const Direction = enum(u8) { decrease, increase };
@@ -358,7 +360,9 @@ pub fn show(input: NumberInput, ctx: *Context, src: SourceLocation) Error!bool {
         var buffer: TextBuffer = .init(&number.bytes);
         buffer.len = number.len;
         if (replaced) buffer.caret_to = buffer.len;
+        var field_tag: [tag_bytes_max]u8 = undefined;
         const result = try Input.new(.none).value(&buffer)
+            .tag(tag_with(&field_tag, options.tag, "field"))
             .label(options.accessible_label)
             .embedded(true)
             .tab_index(options.tab_index)
@@ -404,6 +408,11 @@ fn affix(ctx: *Context, src: SourceLocation, text: []const u8, off: bool) Error!
     });
 }
 
+fn tag_with(buffer: *[tag_bytes_max]u8, tag_text: []const u8, part: []const u8) []const u8 {
+    if (tag_text.len == 0) return "";
+    return std.mem.print(buffer, "{s}.{s}", .{ tag_text, part }) catch "";
+}
+
 const Side = enum(u8) { less, more };
 
 /// A square bordered button with − or +. At its limit it is faint and not a tab stop. True on a
@@ -420,7 +429,12 @@ fn step_button(ctx: *Context, side: Side, at_limit: bool, options: Look) Error!b
         .{ .fixed = ctx.metrics.control_height(options.size) }
     else
         .fit;
+    var part_tag: [tag_bytes_max]u8 = undefined;
     try element.box_open(ctx, button_id, .{
+        .tag = tag_with(&part_tag, options.tag, switch (side) {
+            .less => "less",
+            .more => "more",
+        }),
         .semantic = .button,
         .accessible_label = switch (side) {
             .less => "Decrease",
