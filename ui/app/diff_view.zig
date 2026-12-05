@@ -508,6 +508,9 @@ pub const DiffView = struct {
     base_menu: bool = false,
     base_button: ymui.Id = .none,
     jump: ?u32 = null,
+    layout_cache: [FILES_MAX]SectionLayout = @splat(.{}),
+    scroll_anchor: ?ScrollAnchor = null,
+    layout_key: LayoutKey = .{},
     launcher: Launcher = .closed,
     worker_menu_owner: ymui.Id = .none,
     /// The tabs that drag a panel to another dock place: Main (the chat) and the panel tab.
@@ -583,6 +586,7 @@ pub const DiffView = struct {
         for (files) |file| bytes += file.path.len + file.old_path.len;
         if (bytes > PATH_BYTES_MAX) return error.PathsTooLong;
         try view.rows.load(view.gpa, files);
+        view.clear_layout_cache();
         view.find.invalidate();
         view.source = .git;
         view.jump = null;
@@ -681,7 +685,6 @@ pub const DiffView = struct {
         return true;
     }
 
-    /// Scroll the list so that the file's header row is a third down the view.
     pub fn jump_to(view: *DiffView, file: u32) void {
         assert(file < view.count);
         var first: u32 = 0;
@@ -751,7 +754,14 @@ pub const DiffView = struct {
         return null;
     }
 
+    fn clear_layout_cache(view: *DiffView) void {
+        for (&view.layout_cache) |*entry| entry.deinit(view.gpa);
+        view.scroll_anchor = null;
+        view.layout_key = .{};
+    }
+
     pub fn clear(view: *DiffView) void {
+        view.clear_layout_cache();
         view.rows.deinit(view.gpa);
         view.* = .{ .gpa = view.gpa };
     }
@@ -970,7 +980,7 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
             .child(elements.text(empty_state_text(view, &empty_buf)).text_role(.small)
             .text_color(if (view.error_len > 0) .danger else .faint)));
         break :empty .none;
-    } else try draw_files(view, ctx, sizes, options);
+    } else try draw_files(view, ctx, sizes, pane_width, options);
     if (view.tree and visible > 0) try draw_tree(view, ctx, sizes);
     body.end(ctx);
     if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
@@ -2016,7 +2026,396 @@ fn worker_source_detail(tag: []const u8, shown: []const u8, tip: []const u8, wid
 
 /// `head → base`: the head branch (dim, cut at `head_max`), an arrow ("vs" in a narrow pane)
 /// and the base branch's picker.
-fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions) Error!Action {
+const JumpTarget = struct {
+    file: u32,
+    row: ?u32 = null,
+};
+
+const SplitPair = struct {
+    left: u32,
+    right: u32,
+
+    const NONE: u32 = std.math.maxInt(u32);
+};
+
+const SectionLayout = struct {
+    pairs: []SplitPair = &.{},
+    pairs_built: bool = false,
+    cum: []u32 = &.{},
+    cum_cols: u32 = 0,
+    cum_full: u32 = 0,
+    cum_split: bool = false,
+
+    fn deinit(self: *SectionLayout, gpa: std.mem.Allocator) void {
+        if (self.pairs.len > 0) gpa.free(self.pairs);
+        if (self.cum.len > 0) gpa.free(self.cum);
+        self.* = .{};
+    }
+};
+
+const SectionMetrics = struct {
+    unit_count: u32,
+    visual_total: u32,
+    pairs: []const SplitPair,
+    cum: []const u32,
+};
+
+const ScrollAnchor = struct {
+    file: u32,
+    row: ?u32,
+    at_end: bool,
+};
+
+const LayoutKey = struct {
+    width: u32 = 0,
+    wrap: bool = true,
+    split: bool = false,
+    pitch_bits: u32 = 0,
+    valid: bool = false,
+};
+
+fn row_visual_lines(store: *const patch.Store, row_id: u32, cols: u32) u32 {
+    if (store.row(row_id).kind == .gap) return 1;
+    return body_file.visual_lines(store.text(row_id), cols);
+}
+
+fn ensure_pairs(view: *DiffView, file_index: u32) []const SplitPair {
+    const entry = &view.layout_cache[file_index];
+    if (entry.pairs_built) return entry.pairs;
+    const section = view.rows.section(file_index);
+    var pair_count: usize = 0;
+    var k: u32 = 0;
+    while (k < section.count) {
+        const kind = view.rows.row(section.first + k).kind;
+        if (kind != .removed and kind != .added) {
+            pair_count += 1;
+            k += 1;
+            continue;
+        }
+        var dels: u32 = 0;
+        var adds: u32 = 0;
+        while (k < section.count) {
+            const rk = view.rows.row(section.first + k).kind;
+            if (rk == .removed) {
+                dels += 1;
+            } else if (rk == .added) {
+                adds += 1;
+            } else break;
+            k += 1;
+        }
+        pair_count += @max(dels, adds);
+    }
+    var pairs: []SplitPair = &.{};
+    if (pair_count > 0) {
+        pairs = view.gpa.alloc(SplitPair, pair_count) catch return &.{};
+    }
+    var out_i: usize = 0;
+    k = 0;
+    while (k < section.count) {
+        const row_id = section.first + k;
+        const kind = view.rows.row(row_id).kind;
+        if (kind != .removed and kind != .added) {
+            pairs[out_i] = .{ .left = row_id, .right = row_id };
+            out_i += 1;
+            k += 1;
+            continue;
+        }
+        const block_start = k;
+        var dels: u32 = 0;
+        var adds: u32 = 0;
+        while (k < section.count) {
+            const rk = view.rows.row(section.first + k).kind;
+            if (rk == .removed) {
+                dels += 1;
+            } else if (rk == .added) {
+                adds += 1;
+            } else break;
+            k += 1;
+        }
+        const block_end = k;
+        var di: u32 = block_start;
+        var ai: u32 = block_start;
+        for (0..@max(dels, adds)) |_| {
+            while (di < block_end and
+                view.rows.row(section.first + di).kind != .removed) : (di += 1)
+            {}
+            while (ai < block_end and
+                view.rows.row(section.first + ai).kind != .added) : (ai += 1)
+            {}
+            const left = if (di < block_end) blk: {
+                const r = section.first + di;
+                di += 1;
+                break :blk r;
+            } else SplitPair.NONE;
+            const right = if (ai < block_end) blk: {
+                const r = section.first + ai;
+                ai += 1;
+                break :blk r;
+            } else SplitPair.NONE;
+            pairs[out_i] = .{ .left = left, .right = right };
+            out_i += 1;
+        }
+    }
+    assert(out_i == pair_count);
+    entry.pairs = pairs;
+    entry.pairs_built = true;
+    return entry.pairs;
+}
+
+fn section_layout(
+    view: *DiffView,
+    file_index: u32,
+    g: body_file.Geometry,
+    list_width: f32,
+    left_w: f32,
+    pixel: bool,
+) SectionMetrics {
+    const section = view.rows.section(file_index);
+    const pairs: []const SplitPair = if (view.split) ensure_pairs(view, file_index) else &.{};
+    const unit_count: u32 = if (view.split) @intCast(pairs.len) else section.count;
+    if (!view.wrap or unit_count == 0) {
+        return .{
+            .unit_count = unit_count,
+            .visual_total = unit_count,
+            .pairs = pairs,
+            .cum = &.{},
+        };
+    }
+    const cols = body_file.code_columns(g, left_w, section.digits, pixel);
+    const full_cols = body_file.code_columns(g, list_width, section.digits, pixel);
+    const entry = &view.layout_cache[file_index];
+    if (entry.cum.len != unit_count + 1 or entry.cum_cols != cols or
+        entry.cum_full != full_cols or entry.cum_split != view.split)
+    {
+        if (entry.cum.len != unit_count + 1) {
+            if (entry.cum.len > 0) view.gpa.free(entry.cum);
+            entry.cum = view.gpa.alloc(u32, unit_count + 1) catch {
+                entry.cum = &.{};
+                return .{
+                    .unit_count = unit_count,
+                    .visual_total = unit_count,
+                    .pairs = pairs,
+                    .cum = &.{},
+                };
+            };
+        }
+        entry.cum[0] = 0;
+        for (0..unit_count) |u| {
+            const h: u32 = if (!view.split)
+                row_visual_lines(&view.rows, section.first + @as(u32, @intCast(u)), full_cols)
+            else blk: {
+                const p = pairs[u];
+                if (p.left != SplitPair.NONE and p.left == p.right) {
+                    const rk = view.rows.row(p.left).kind;
+                    if (rk == .gap or rk == .note) {
+                        break :blk row_visual_lines(&view.rows, p.left, full_cols);
+                    }
+                }
+                const lh: u32 = if (p.left != SplitPair.NONE)
+                    row_visual_lines(&view.rows, p.left, cols)
+                else
+                    1;
+                const rh: u32 = if (p.right != SplitPair.NONE)
+                    row_visual_lines(&view.rows, p.right, cols)
+                else
+                    1;
+                break :blk @max(lh, rh);
+            };
+            entry.cum[u + 1] = entry.cum[u] + h;
+        }
+        entry.cum_cols = cols;
+        entry.cum_full = full_cols;
+        entry.cum_split = view.split;
+    }
+    return .{
+        .unit_count = unit_count,
+        .visual_total = entry.cum[unit_count],
+        .pairs = pairs,
+        .cum = entry.cum,
+    };
+}
+
+fn find_unit_at_visual(cum: []const u32, target: u32) u32 {
+    assert(cum.len >= 2);
+    var lo: usize = 0;
+    var hi: usize = cum.len - 2;
+    while (lo < hi) {
+        const mid = lo + (hi - lo + 1) / 2;
+        if (cum[mid] <= target) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return @intCast(lo);
+}
+
+fn flat_jump_target(view: *const DiffView, flat: u32) ?JumpTarget {
+    var rem = flat;
+    for (view.files[0..view.count], 0..) |file, i| {
+        if (view.hide_tests and file.is_test) continue;
+        const index: u32 = @intCast(i);
+        if (rem == 0) return .{ .file = index, .row = null };
+        rem -= 1;
+        if (!file.open) continue;
+        const section = view.rows.section(index);
+        if (rem < section.count) return .{ .file = index, .row = section.first + rem };
+        rem -= section.count;
+    }
+    return null;
+}
+
+fn flat_index_of(view: *const DiffView, file: u32, row: ?u32) u32 {
+    var first: u32 = 0;
+    for (view.files[0..file], 0..) |other, i| {
+        if (view.hide_tests and other.is_test) continue;
+        first += 1;
+        if (other.open) first += view.rows.section(@intCast(i)).count;
+    }
+    if (row) |index| return first + 1 + index - view.rows.section(file).first;
+    return first;
+}
+
+fn visual_offset_of(
+    view: *DiffView,
+    target: JumpTarget,
+    g: body_file.Geometry,
+    list_width: f32,
+    left_w: f32,
+    pixel: bool,
+) u32 {
+    var offset: u32 = 0;
+    for (view.files[0..target.file], 0..) |other, i| {
+        if (view.hide_tests and other.is_test) continue;
+        offset += 1;
+        if (other.open) {
+            const m = section_layout(view, @intCast(i), g, list_width, left_w, pixel);
+            offset += m.visual_total;
+        }
+    }
+    const row = target.row orelse return offset;
+    if (!view.files[target.file].open) return offset;
+    offset += 1;
+    const m = section_layout(view, target.file, g, list_width, left_w, pixel);
+    if (!view.split) {
+        const section = view.rows.section(target.file);
+        if (row >= section.first and row < section.first + section.count) {
+            const local = row - section.first;
+            return offset + if (view.wrap and local < m.cum.len) m.cum[local] else local;
+        }
+        return offset;
+    }
+    for (m.pairs, 0..) |p, u| {
+        if (p.left == row or p.right == row) {
+            return offset + if (view.wrap and u < m.cum.len) m.cum[u] else @as(u32, @intCast(u));
+        }
+    }
+    return offset;
+}
+
+fn draw_split_pair(
+    view: *DiffView,
+    ctx: *Context,
+    g: body_file.Geometry,
+    file_index: u32,
+    unit_index: u32,
+    pair: SplitPair,
+    y: f32,
+    left_w: f32,
+    divider_w: f32,
+    right_w: f32,
+    side_cols: u32,
+    full_cols: u32,
+    clip_cols: u32,
+    sub_skip: u32,
+    drawn_vis: u32,
+    shift: f32,
+) Error!f32 {
+    const body = &view.body;
+    if (pair.left != SplitPair.NONE and pair.left == pair.right) {
+        const kind = view.rows.row(pair.left).kind;
+        if (kind == .gap or kind == .note) {
+            return body.draw_line(&view.rows, ctx, g, file_index, pair.left, y, .{
+                .marks = view.find.marks(pair.left),
+                .shift = shift,
+                .wrap_cols = full_cols,
+                .first_visual = sub_skip,
+                .max_visual = drawn_vis,
+            });
+        }
+    }
+    const pair_h = @as(f32, @floatFromInt(drawn_vis)) * g.pitch;
+    // "diff_pair_" (10) + u32 (10) + "_" (1) + u32 (10) = 31 <= 32.
+    var pair_buf: [32]u8 = undefined;
+    const pair_id = std.mem.print(
+        &pair_buf,
+        "diff_pair_{d}_{d}",
+        .{ file_index, unit_index },
+    ) catch unreachable;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var pair_row = try tree.begin(ctx, div().id(pair_id).flex_row()
+        .w(.{ .percent = 1 }).h(.{ .fixed = pair_h }));
+    if (pair.left != SplitPair.NONE) {
+        _ = try body.draw_line(&view.rows, ctx, g, file_index, pair.left, y, .{
+            .marks = view.find.marks(pair.left),
+            .shift = shift,
+            .wrap_cols = side_cols,
+            .first_visual = sub_skip,
+            .max_visual = drawn_vis,
+            .pad_to_visual = drawn_vis,
+            .clip_cols = clip_cols,
+            .width = left_w,
+            .x = 0,
+            .side = .old,
+            .split_side_id = true,
+        });
+    } else {
+        try pair_row.lower(ctx, div().w(.{ .fixed = left_w }).h(.{ .fixed = pair_h }).bg(.code));
+    }
+    if (divider_w > 0) {
+        try pair_row.lower(ctx, div().w(.{ .fixed = divider_w }).h(.{ .fixed = pair_h })
+            .bg(.border));
+    }
+    if (pair.right != SplitPair.NONE) {
+        _ = try body.draw_line(&view.rows, ctx, g, file_index, pair.right, y, .{
+            .marks = view.find.marks(pair.right),
+            .shift = shift,
+            .wrap_cols = side_cols,
+            .first_visual = sub_skip,
+            .max_visual = drawn_vis,
+            .pad_to_visual = drawn_vis,
+            .clip_cols = clip_cols,
+            .width = right_w,
+            .x = left_w + divider_w,
+            .side = .new,
+            .split_side_id = true,
+        });
+    } else {
+        try pair_row.lower(ctx, div().w(.{ .fixed = right_w }).h(.{ .fixed = pair_h }).bg(.code));
+    }
+    pair_row.end(ctx);
+    var added_h: f32 = 0;
+    if (body.selection) |s| {
+        const match_row = switch (s.side) {
+            .old => pair.left,
+            .new => pair.right,
+            .stacked => SplitPair.NONE,
+        };
+        if (match_row != SplitPair.NONE) {
+            added_h = try body.draw_comment_box(ctx, match_row);
+        }
+    }
+    return pair_h + added_h;
+}
+
+fn draw_files(
+    view: *DiffView,
+    ctx: *Context,
+    sizes: Sizes,
+    pane_width: f32,
+    options: DrawOptions,
+) Error!Action {
     const code_font = options.code_font;
     const list = try ctx.make_id(@src(), .none);
     const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(list)
@@ -2032,17 +2431,42 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
     const tint = try view.reveal_tint(ctx);
     const g: body_file.Geometry = .of(ctx, code_font);
     const height = if (ctx.box_of(list)) |box| box.height else ctx.metrics.size.height;
+    const visible_files = view.visible_count();
+    const expected_width = if (view.tree and visible_files > 0)
+        @max(0, pane_width - sizes.tree)
+    else
+        pane_width;
+    const list_width = if (ctx.box_of(list)) |box|
+        if (@abs(box.width - expected_width) <= 2) box.width else expected_width
+    else
+        expected_width;
+    const pixel = ctx.metrics.unit == .pixel;
+    const divider_w: f32 = if (view.split)
+        (if (pixel) @floatFromInt(ctx.metrics.border(.thin)) else 1)
+    else
+        0;
+    const left_w: f32 = if (view.split)
+        @floor(@max(0, list_width - divider_w) / 2)
+    else
+        list_width;
+    const right_w: f32 = if (view.split) @max(0, list_width - left_w - divider_w) else 0;
+
     // A list that was not in the last layout has a zero box until Clay lays it out: after a
     // switch from the file tab the next frame draws its rows.
     if (!ctx.previous_ids.contains(list)) ctx.refresh(@src());
     const body = &view.body;
+    if (body.selection) |s| {
+        if ((s.side == .stacked) == view.split) body.clear_selection();
+    }
     const list_target = ctx.target_of(list);
     const bar_id = try ctx.make_id(@src(), .none);
-    if (view.bar_file) |file| {
+    if (view.wrap) {
+        view.bar_file = null;
+    } else if (view.bar_file) |file| {
         if (file >= view.count) {
             view.bar_file = null;
         } else if (list_target) |target| {
-            var bar = file_bar(view, file, g, target.box.width);
+            var bar = file_bar(view, file, g, left_w);
             ymui.components.OverlayBar.drag(&view.bar_grab, ctx, bar_id, target.box, &bar);
             view.files[file].scroll_x = bar.offset;
         }
@@ -2050,8 +2474,8 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
     try body.draw_selection(ctx, list, g);
     body.input(ctx, list, &view.rows, g);
     if (body.sideways_file) |file| {
-        if (list_target) |target| {
-            var bar = file_bar(view, file, g, target.box.width);
+        if (!view.wrap and list_target != null) {
+            var bar = file_bar(view, file, g, left_w);
             bar.clamp_offset(bar.offset + body.sideways * 2 * ctx.metrics.line);
             view.files[file].scroll_x = bar.offset;
             view.bar_file = file;
@@ -2060,16 +2484,56 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
         body.sideways = 0;
     }
     body.count = 0;
-    // The rows end above the sideways bar's band: the bar never covers row text.
-    const rows_end = height - ymui.components.OverlayBar.band_height(ctx);
+    // A find hit opens its file and marks its row (src/gui/app_diff.odin:722).
+    if (view.find.take()) |hit| {
+        view.files[hit.file].open = true;
+        view.body.revealed_row = hit.row;
+        view.jump = flat_index_of(view, hit.file, hit.row);
+    }
+    // Keep the top section in view when wrap, split, or pane width changes.
+    const next_key: LayoutKey = .{
+        .width = @intFromFloat(@round(@max(0, list_width))),
+        .wrap = view.wrap,
+        .split = view.split,
+        .pitch_bits = @bitCast(g.pitch),
+        .valid = true,
+    };
+    if (view.layout_key.valid and !std.meta.eql(view.layout_key, next_key)) {
+        if (view.jump == null and body.first > 0) {
+            if (view.scroll_anchor) |anchor| {
+                if (anchor.at_end) {
+                    body.first = std.math.maxInt(u32);
+                } else if (anchor.file < view.count) {
+                    body.first = visual_offset_of(
+                        view,
+                        .{ .file = anchor.file, .row = anchor.row },
+                        g,
+                        list_width,
+                        left_w,
+                        pixel,
+                    );
+                }
+            }
+        }
+    }
+    view.layout_key = next_key;
+
+    // With wrap off, rows end above the sideways bar's band so the bar never covers row text.
+    const rows_end = if (view.wrap)
+        height
+    else
+        height - ymui.components.OverlayBar.band_height(ctx);
     // Work backwards in section-sized steps to find the last top row that fills the list.
     var left = rows_end;
     var total: u32 = 0;
     var tail: u32 = 0;
     for (0..view.count) |back| {
-        const i = view.count - 1 - back;
+        const i: u32 = @intCast(view.count - 1 - back);
         if (view.hide_tests and view.files[i].is_test) continue;
-        const n = if (view.files[i].open) view.rows.section(@intCast(i)).count else 0;
+        const n = if (view.files[i].open)
+            section_layout(view, i, g, list_width, left_w, pixel).visual_total
+        else
+            0;
         total += 1 + n;
         if (left <= 0) continue;
         const lines: u32 = @intFromFloat(@floor(left / g.pitch));
@@ -2083,32 +2547,35 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
             left -= sizes.row;
         }
     }
-    // A find hit opens its file and marks its row (src/gui/app_diff.odin:722).
-    if (view.find.take()) |hit| {
-        if (!view.files[hit.file].open) total += view.rows.section(hit.file).count;
-        view.files[hit.file].open = true;
-        view.body.revealed_row = hit.row;
-        view.jump_to(hit.file);
-        view.jump.? += 1 + hit.row - view.rows.section(hit.file).first;
-    }
-    if (view.jump) |index| {
+    if (view.jump) |flat| {
         if (ctx.box_of(list) != null) {
+            const index = if (flat_jump_target(view, flat)) |target|
+                visual_offset_of(view, target, g, list_width, left_w, pixel)
+            else
+                flat;
             const above: u32 = @intFromFloat(@max(0, @floor(height / (3 * g.pitch))));
             body.first = index -| above;
             view.jump = null;
         } else ctx.refresh(@src());
     }
-    body.first = @min(body.first, total -| @max(1, tail));
+    const max_first = total -| @max(1, tail);
+    body.first = @min(body.first, max_first);
+    const at_end = max_first > 0 and body.first >= max_first;
     var skip = body.first;
     var y: f32 = 0;
     var open_file: ?FileIndex = null;
+    var anchor_set = false;
     for (view.files[0..view.count], 0..) |*file, file_index| {
         if (view.hide_tests and file.is_test) continue;
-        if (y + sizes.row > rows_end) break;
         const index: u32 = @intCast(file_index);
         if (skip > 0) {
             skip -= 1;
         } else {
+            if (y + sizes.row > rows_end) break;
+            if (!anchor_set) {
+                view.scroll_anchor = .{ .file = index, .row = null, .at_end = at_end };
+                anchor_set = true;
+            }
             const percent = if (tint) |value|
                 if (@backingInt(value.file) == index) value.percent else 0
             else
@@ -2121,20 +2588,97 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions
             y += sizes.row;
         }
         if (!file.open) continue;
+        const metrics = section_layout(view, index, g, list_width, left_w, pixel);
+        if (skip >= metrics.visual_total) {
+            skip -= metrics.visual_total;
+            continue;
+        }
+        var unit: u32 = 0;
+        var sub_skip: u32 = 0;
+        if (skip > 0) {
+            if (view.wrap and metrics.cum.len >= 2) {
+                unit = find_unit_at_visual(metrics.cum, skip);
+                sub_skip = skip - metrics.cum[unit];
+            } else {
+                unit = skip;
+            }
+            skip = 0;
+        }
         const section = view.rows.section(index);
-        const skipped = @min(skip, section.count);
-        skip -= skipped;
-        for (section.first + skipped..section.first + section.count) |row_index| {
-            if (y + g.pitch > rows_end) break;
-            const row: u32 = @intCast(row_index);
-            const marks = view.find.marks(row);
-            try body.draw_line(&view.rows, ctx, g, index, row, y, marks, file.scroll_x);
-            y += g.pitch;
-            y += try body.draw_comment_box(ctx, row);
+        const side_cols = if (view.wrap)
+            body_file.code_columns(g, left_w, section.digits, pixel)
+        else
+            0;
+        const full_cols = if (view.wrap)
+            body_file.code_columns(g, list_width, section.digits, pixel)
+        else
+            0;
+        const clip_cols = if (!view.wrap and view.split)
+            body_file.code_columns(g, left_w, section.digits, pixel)
+        else
+            0;
+        for (unit..metrics.unit_count) |u_idx| {
+            const u: u32 = @intCast(u_idx);
+            const max_vis: u32 = @intFromFloat(@floor(@max(0, rows_end - y) / g.pitch));
+            if (max_vis == 0) break;
+            const unit_visual: u32 = if (view.wrap and u + 1 < metrics.cum.len)
+                metrics.cum[u + 1] - metrics.cum[u]
+            else
+                1;
+            const avail = unit_visual -| sub_skip;
+            const drawn_vis = @min(@max(1, avail), max_vis);
+            if (!view.split) {
+                const row: u32 = section.first + u;
+                if (!anchor_set) {
+                    view.scroll_anchor = .{ .file = index, .row = row, .at_end = at_end };
+                    anchor_set = true;
+                }
+                const marks = view.find.marks(row);
+                y += try body.draw_line(&view.rows, ctx, g, index, row, y, .{
+                    .marks = marks,
+                    .shift = if (view.wrap) 0 else file.scroll_x,
+                    .wrap_cols = full_cols,
+                    .first_visual = sub_skip,
+                    .max_visual = drawn_vis,
+                });
+                y += try body.draw_comment_box(ctx, row);
+            } else {
+                const pair = metrics.pairs[u];
+                const anchor_row = if (pair.right != SplitPair.NONE) pair.right else pair.left;
+                if (!anchor_set) {
+                    view.scroll_anchor = .{
+                        .file = index,
+                        .row = if (anchor_row != SplitPair.NONE) anchor_row else null,
+                        .at_end = at_end,
+                    };
+                    anchor_set = true;
+                }
+                y += try draw_split_pair(
+                    view,
+                    ctx,
+                    g,
+                    index,
+                    u,
+                    pair,
+                    y,
+                    left_w,
+                    divider_w,
+                    right_w,
+                    side_cols,
+                    full_cols,
+                    clip_cols,
+                    sub_skip,
+                    drawn_vis,
+                    if (view.wrap) 0 else file.scroll_x,
+                );
+            }
+            sub_skip = 0;
         }
     }
     try body.draw_hover_plus(ctx, list, g);
-    if (list_target) |target| try draw_bar(view, ctx, target, bar_id, g);
+    if (!view.wrap) {
+        if (list_target) |target| try draw_bar(view, ctx, target, bar_id, g, left_w);
+    }
     column.end(ctx);
     if (ctx.box_of(list)) |area| {
         try view.find.bar(ctx, &view.rows, area);
@@ -2156,12 +2700,13 @@ fn draw_bar(
     target: ymui.context.Target,
     bar_id: ymui.Id,
     g: body_file.Geometry,
+    side_width: f32,
 ) Error!void {
     var hovered: ?u32 = null;
     if (ctx.hovered(target)) {
         const y = ctx.pointer.y - target.box.y;
         for (view.body.hits[0..view.body.count]) |hit| {
-            if (y < hit.y or y >= hit.y + g.pitch) continue;
+            if (y < hit.y or y >= hit.y + hit.height) continue;
             hovered = hit.file;
             break;
         }
@@ -2170,7 +2715,7 @@ fn draw_bar(
         if (hovered) |file| view.bar_file = file;
     }
     const file = view.bar_file orelse return;
-    const bar = file_bar(view, file, g, target.box.width);
+    const bar = file_bar(view, file, g, side_width);
     const shown = ctx.hovered(target);
     try ymui.components.OverlayBar.draw(ctx, bar_id, "diff_hbar", target.box, shown, bar);
 }
@@ -3102,4 +3647,5 @@ test {
     _ = @import("git_panel_test.zig");
     _ = @import("jj_panel_test.zig");
     _ = @import("diff_toolbar_test.zig");
+    _ = @import("diff_wrap_test.zig");
 }
