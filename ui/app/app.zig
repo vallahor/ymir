@@ -1492,17 +1492,14 @@ pub const App = struct {
     /// reference: src/gui/app_queue.odin:937 (refresh_title)
     pub fn window_title(app: *const App, buffer: *[WINDOW_TITLE_BYTES_MAX]u8) []const u8 {
         const project = app.project_name();
-        const sidebar_mod = @import("sidebar.zig");
-        var clean_buf: [sidebar_mod.TEXT_BYTES_MAX]u8 = undefined;
+        var clean_buf: [sidebar.TEXT_BYTES_MAX]u8 = undefined;
         var title: []const u8 = "";
         if (app.current()) |id| {
             if (app.find_session(id)) |index| {
                 const raw = app.session_title(index);
                 if (raw.len > 0) {
-                    title = sidebar_mod.title_prose(raw, &clean_buf);
-                } else {
-                    const prompt = app.first_user_prompt();
-                    if (prompt.len > 0) title = sidebar_mod.new_title(prompt, &clean_buf);
+                    const prose = sidebar.title_prose(raw, &clean_buf);
+                    title = markdown.clip_utf8(prose, TITLE_BYTES_MAX);
                 }
             }
         }
