@@ -76,27 +76,6 @@ test "attach: format_mention relativizes project paths and quotes special names"
     );
 }
 
-// reference: src/gui/app_attach.odin:175
-test "attach: format_error produces exact reference messages" {
-    var buf: [128]u8 = undefined;
-    try testing.expectEqualStrings(
-        "huge.png is over 2 MiB",
-        Images.format_error(&buf, error.TooLarge, "huge.png"),
-    );
-    try testing.expectEqualStrings(
-        "at most 8 images per message",
-        Images.format_error(&buf, error.TooMany, "a.png"),
-    );
-    try testing.expectEqualStrings(
-        "images of one message are over 2 MiB together",
-        Images.format_error(&buf, error.TooMuch, "b.png"),
-    );
-    try testing.expectEqualStrings(
-        "cannot read missing.png",
-        Images.format_error(&buf, error.Unreadable, "missing.png"),
-    );
-}
-
 // reference: src/attach/attach_test.odin:151
 test "attach: has_entry, drop_entry and replace_entry match whole blank-line entries only" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);

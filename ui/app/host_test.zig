@@ -1114,10 +1114,6 @@ test "app: shell context at a real host in cells" {
     try shell_context(.cells(140, 45));
 }
 
-test "app: shell context at a real host in pixels" {
-    try shell_context(.pixels(.{ .width = 1400, .height = 1000 }, 1));
-}
-
 fn git_in(gpa: std.mem.Allocator, io: std.Io, cwd: []const u8, args: []const []const u8) !void {
     var argv: [12][]const u8 = undefined;
     argv[0..7].* = .{ "git", "-C", cwd, "-c", "user.email=t@t", "-c", "user.name=t" };

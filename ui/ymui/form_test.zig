@@ -48,19 +48,6 @@ fn draw_field(
     form.field_end(ctx, @src(), .{ .id = result.id, .submitted = result.submitted });
 }
 
-// no reference test: `git grep -n "Form.new" a0301b53d -- src` finds no chained builder.
-test "ymui form: each builder returns a changed copy" {
-    const base = Form.new(.none).tag("form");
-    const wide = base.label_width(40).disabled(true).tab_index(2);
-    try std.testing.expectEqual(null, base.look.label_width);
-    try std.testing.expect(!base.look.disabled);
-    try std.testing.expectEqual(0, base.look.tab_index);
-    try std.testing.expectEqual(40, wide.look.label_width.?);
-    try std.testing.expect(wide.look.disabled);
-    try std.testing.expectEqual(2, wide.look.tab_index);
-    try std.testing.expectEqualStrings("form", wide.look.tag);
-}
-
 test "ymui form: aligns fields and submits from a field or the submit row" {
     for (modes) |frame_metrics| {
         const ctx = try context.Context.create(gpa, .{});

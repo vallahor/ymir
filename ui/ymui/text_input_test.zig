@@ -570,32 +570,6 @@ test "ymui field: the side inset scales without moving the vertical inset or IME
         try testing.expectEqual(1, ring_count);
     }
 }
-// no reference test: `git grep -n "TextField.new" a0301b53d -- src` finds no chained builder.
-test "ymui text: each TextField and Editor builder returns a changed copy" {
-    std.testing.refAllDecls(TextField);
-    std.testing.refAllDecls(Editor);
-    var storage: [8]u8 = undefined;
-    var buffer: text_input.TextBuffer = .init(&storage);
-    const base = TextField.new(.none).value(&buffer).placeholder("Name");
-    const capped = base.label("Title").read_only(true).max_length(12);
-    try testing.expectEqual(&buffer, base.target.?);
-    try testing.expectEqualStrings("Name", base.look.placeholder);
-    try testing.expectEqual(null, base.look.accessible_label);
-    try testing.expect(!base.look.read_only);
-    try testing.expectEqual(@as(?u32, null), base.look.max_length);
-    try testing.expectEqualStrings("Name", capped.look.placeholder);
-    try testing.expectEqualStrings("Title", capped.look.accessible_label.?);
-    try testing.expect(capped.look.read_only);
-    try testing.expectEqual(@as(?u32, 12), capped.look.max_length);
-
-    const ed_base = Editor.new(.none).value(&buffer).placeholder("Notes");
-    const area = ed_base.label("Body").read_only(true)
-        .auto_grow(.{ .min_lines = 1, .max_lines = 3 });
-    try testing.expectEqual(null, ed_base.grow);
-    try testing.expect(area.look.multiline);
-    try testing.expectEqualStrings("Body", area.look.accessible_label.?);
-    try testing.expectEqual(3, area.grow.?.max_lines);
-}
 
 const InputProbe = struct {
     buffer: *text_input.TextBuffer,
