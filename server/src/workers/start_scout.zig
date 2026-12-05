@@ -86,6 +86,11 @@ pub fn prepare(
     return .{ .text = data };
 }
 
+/// True when a start with this task and neither scout field gets a recipe from its names.
+pub fn names_source(arena: Allocator, context: ?Context, task: []const u8) Allocator.Error!bool {
+    return (try named_paths(arena, context, task)).len != 0;
+}
+
 /// The files and folders of the sender's checkout that a task names, in task order, at
 /// most ITEMS_MAX. A name holds a `/` or a file extension, passes the sender's read policy
 /// without an approval request before the disk is asked, and exists. No context or no

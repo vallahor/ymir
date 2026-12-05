@@ -736,6 +736,24 @@ test "start scout: a task that names checkout files gets their recipe; scout_ski
         bare.text,
     );
 
+    // A net worker with neither field: the same recipe for a task that names a file, the
+    // handler's own reason for a task that names none.
+    const policy: net_handlers.Policy = .{ .gate = .{}, .stop = &rig.stop };
+    const net_named = try net_handlers.worker_start(arena, policy, &rig.coordinator, .{
+        .task = "Fix src/a.zig.",
+    }, "nr_1.1");
+    try testing.expectEqualStrings("", net_named.tail);
+    try testing.expectEqual(net_handlers.Outcome.ok, net_named.outcome);
+    try testing.expectEqualStrings(
+        rig.scheduler.actor.get(1).scout_seed,
+        rig.scheduler.actor.get(2).scout_seed,
+    );
+    const net_plain = try net_handlers.worker_start(arena, policy, &rig.coordinator, .{
+        .task = "Reply done.",
+    }, "nr_1.2");
+    try testing.expectEqual(net_handlers.Outcome.ok, net_plain.outcome);
+    try testing.expectEqualStrings("", rig.scheduler.actor.get(3).scout_seed);
+
     // A file the sender's policy does not let it read is not a name: the skip passes and
     // no result shows the file.
     rig.coordinator.scout.?.gate = .{ .check_fn = struct {
@@ -750,7 +768,7 @@ test "start scout: a task that names checkout files gets their recipe; scout_ski
     );
     try testing.expect(!denied.failed);
     try testing.expect(std.mem.find(u8, denied.text, "src/a.zig") == null);
-    try testing.expectEqual(3, rig.scheduler.actor.entries.items.len);
+    try testing.expectEqual(5, rig.scheduler.actor.entries.items.len);
 }
 
 // reference: src/agent_core/worker_scout_test.odin:20
