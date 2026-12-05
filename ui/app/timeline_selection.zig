@@ -426,6 +426,51 @@ fn write_text(
     }
 }
 
+const CodepointCounter = struct {
+    writer: std.Io.Writer,
+    count: usize = 0,
+    limit: usize,
+
+    fn init(limit: usize) CodepointCounter {
+        return .{
+            .writer = .{
+                .vtable = &.{ .drain = drain },
+                .buffer = &.{},
+            },
+            .limit = limit,
+        };
+    }
+
+    fn drain(
+        writer: *std.Io.Writer,
+        data: []const []const u8,
+        splat: usize,
+    ) std.Io.Writer.Error!usize {
+        const counter: *CodepointCounter = @alignCast(@fieldParentPtr("writer", writer));
+        for (data[0 .. data.len - 1]) |bytes| {
+            if (bytes.len > 0) return counter.consume(bytes);
+        }
+        return if (splat > 0) counter.consume(data[data.len - 1]) else 0;
+    }
+
+    fn consume(counter: *CodepointCounter, bytes: []const u8) std.Io.Writer.Error!usize {
+        for (bytes) |byte| {
+            if ((byte & 0xC0) != 0x80) {
+                counter.count += 1;
+                if (counter.count > counter.limit) return error.WriteFailed;
+            }
+        }
+        return bytes.len;
+    }
+};
+
+/// True when the plain selected text fits within `limit` Unicode codepoints.
+pub fn cite_fits(s: *const Selection, sources: Sources, limit: usize) bool {
+    var counter: CodepointCounter = .init(limit);
+    s.write_text(sources, &counter.writer, .plain) catch return false;
+    return counter.count <= limit;
+}
+
 /// The plain text of a selection that a cite takes: at most the composer's cite buffer.
 const CITE_PLAIN_BYTES_MAX = 8192;
 
@@ -804,4 +849,35 @@ test "timeline selection: copy of Markdown copies the drawn text, not its marks"
     try t.expectEqualStrings("me bo", ctx.event_text(ctx.extras.clipboard.?));
     try t.expect(try sel.copy_selected(ctx, sources, .markdown));
     try t.expectEqualStrings("me **bo", ctx.event_text(ctx.extras.clipboard.?));
+}
+
+test "timeline selection: cite_fits enforces codepoint limit on ASCII and UTF-8" {
+    const t = std.testing;
+    var timeline: model.Timeline = .init(t.allocator);
+    defer timeline.deinit();
+    const sources: Sources = .{ .timeline = &timeline, .view = &.{} };
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    // "é" is 2 UTF-8 bytes, 1 codepoint: 5 codepoints total in "aébéc".
+    const ev =
+        \\{"seq":1,"session":"s","type":"item.completed","data":{"id":"a1",
+        \\"kind":"agent_message","status":"completed",
+        \\"data":{"text":"aébéc"}}}
+    ;
+    const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    _ = try timeline.apply(
+        arena.allocator(),
+        try std.json.parseFromSliceLeaky(wire.Event, arena.allocator(), ev, opts),
+    );
+    const body = timeline.row(0).body;
+    const sel: Selection = .{
+        .anchor = .{ .row = .of(0), .revision = timeline.row_revision(0), .byte = 0 },
+        .end = .{
+            .row = .of(0),
+            .revision = timeline.row_revision(0),
+            .byte = @intCast(body.len),
+        },
+    };
+    try t.expect(sel.cite_fits(sources, 5));
+    try t.expect(!sel.cite_fits(sources, 4));
 }

@@ -36,8 +36,6 @@ pub const Action = enum(u8) {
     show_hidden_sessions,
     worker_cleanup,
     copy_selection,
-    copy_selection_markdown,
-    cite_selection,
     toggle_image_inline,
     open_image_panel,
     tab_pin,
@@ -172,11 +170,6 @@ pub const ProjectContext = struct {
     switch_blocked: []const u8 = "",
     hidden_count: u32 = 0,
     cleanup_waiting: u32 = 0,
-};
-
-pub const SelectionContext = struct {
-    citable: bool = false,
-    codepoint_count: usize = 0,
 };
 
 pub const CommitContext = struct {
@@ -404,25 +397,14 @@ pub const CtxMenu = struct {
         return out[0..n];
     }
 
-    /// Builds rows for a timeline or diff selection target.
-    /// reference: src/gui/app_ctxmenu.odin:171 (draw_ctx_menu).
+    /// Builds rows for a timeline or diff selection target: only Copy.
     pub fn selection_rows(
         menu: *const CtxMenu,
-        sel: SelectionContext,
         out: *[ROWS_MAX]MenuItem,
     ) []const MenuItem {
+        _ = menu;
         var n: usize = 0;
         append_item(out, &n, .{ .label = "Copy", .action = .copy_selection });
-        append_item(out, &n, .{ .label = "Copy as Markdown", .action = .copy_selection_markdown });
-        if (!menu.diff_sel and sel.citable) {
-            const fits = sel.codepoint_count <= CITE_MAX;
-            append_item(out, &n, .{
-                .label = "Cite",
-                .action = .cite_selection,
-                .enabled = fits,
-                .disabled_tip = if (!fits) "Shorten selection" else "",
-            });
-        }
         return out[0..n];
     }
 
@@ -593,17 +575,17 @@ test "ctx menu: open, close and destroy manage session, commit and selection tar
     try testing.expect(!menu.diff_sel);
 }
 
-// reference: src/gui/app_ctxmenu.odin:123
-test "ctx menu: disabled reasons match reference" {
+test "ctx menu: selection_rows returns only Copy for timeline and diff" {
     var menu: CtxMenu = .{};
-    menu.open_selection(false, .{ .x = 950, .y = 780 });
     var buf: [ROWS_MAX]MenuItem = undefined;
-    const rows = menu.selection_rows(.{ .citable = true, .codepoint_count = CITE_MAX + 1 }, &buf);
-    try testing.expectEqual(3, rows.len);
-    try testing.expectEqualStrings("Copy", rows[0].label);
-    try testing.expectEqualStrings("Copy as Markdown", rows[1].label);
-    try testing.expect(!rows[2].enabled);
-    try testing.expectEqualStrings("Shorten selection", rows[2].disabled_tip);
+    for ([_]bool{ false, true }) |is_diff| {
+        menu.open_selection(is_diff, .{ .x = 950, .y = 780 });
+        const rows = menu.selection_rows(&buf);
+        try testing.expectEqual(@as(usize, 1), rows.len);
+        try testing.expectEqualStrings("Copy", rows[0].label);
+        try testing.expectEqual(Action.copy_selection, rows[0].action);
+        try testing.expect(rows[0].enabled);
+    }
 }
 
 // reference: src/gui/app_ctxmenu.odin:123
