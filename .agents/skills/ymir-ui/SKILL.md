@@ -18,6 +18,12 @@ How to read the rules:
   you left out.
 - `[gui]` and `[tui]` mark a rule for one client. No tag: both.
 - Order: sections 1 to 4 are the order of the work. Section 5 is for a change of screen code.
+  Section 6 holds the default rules (D1 to D12): read it before you write or change a screen.
+- Active: this skill is loaded only by a UI worker, or by main while it edits UI. Drop it when
+  that edit ends (`skill{drop="ymir-ui"}`).
+- Audit: for a UI audit, and only then, read `references/audit.md` (method and checklist).
+- Examples for D1 to D12 (spacing, insets, rows, lists, forms, toggles, dialogs, markdown):
+  `docs/ymui-style-guide.md`.
 
 The form (rule ids, levels in the verb, a wrong and a right example, a named check) follows the
 Google Rust style guide, <https://google.github.io/styleguide/rustguide.html>.
@@ -149,6 +155,68 @@ not checked: hover (the chip has no hover state)
   **Pass**: the diff is empty; a difference needs a cited reason.
 - K6. For a change on the element path, run `zig build bench_elements -Doptimize=ReleaseFast --
   100 200`. Report the ns per frame, and 0 allocations per frame for each row.
+
+## 6. Default rules for every screen
+
+These stop the mistakes that the user had to report. Each one has a check on rendered rects.
+
+- D1. Use tokens only: `metrics.Space` for insets and gaps, `Radius`, `ControlSize`, `TextRole`,
+  `ColorToken`. Never write a raw number, `N * scale` or a hex color in screen code. A value that
+  the scale does not have becomes a named token with its reason.
+- D2. Scale: none 0, xs 2, sm 4, md 8, lg 12, xl 16, xxl 24, xxxl 32. Inside a group use `xs`
+  to `md`. Between groups use `lg` or more. The gap between groups is larger than the gap in
+  them. Group by distance or a `SectionHeader`; do not put a card in a card.
+- D3. Rows of one list share their columns. The lead icon, the title and the trailing control
+  each have one x in every row; trailing controls share one right edge.
+  **Pass**: equal `x + width` of the control rects of all rows, within 1 physical px.
+- D4. Close a row before you open the next one. Never open a row, a card or a section in the
+  control slot of another row. A dependent row is a sibling below its parent, indented by one
+  token (`xl`), with its control in the same column as the other controls.
+  **Pass**: the child rect starts at or below the bottom of its parent rect.
+- D5. Text takes a `TextRole`, at most 3 roles in a view. Title: `ui`. Secondary: `small` in
+  `muted`. Section: `SectionHeader`. A page of rows or prose goes in `PageColumn`.
+- D6. A token has one job: a fill token (`diff_add`, `selection`, `hover`) is never a text color.
+  Color is never the only carrier of a state: add text, an icon or a shape.
+- D7. Every control has rest, hover, press, keyboard focus and disabled, and an accessible
+  label. A control with no visible text (a `Toggle` in a row, an `IconButton`) takes the name of
+  its row or its tooltip. Hover and focus never move a layout box.
+- D8. Every list and page draws four cases: loading, empty, error, full. Empty names the next
+  action (`EmptyState`). Loading keeps the frame of the content. Absence is never shown as 0.
+- D9. Draw each row with its shortest and its longest value, at the narrowest and the widest
+  width of its container. A cut text has `…` and a tooltip with the full text.
+- D10. Name an action by its outcome. One primary (filled) action in a view. A destructive
+  action uses `danger`, and a confirm when it loses data.
+- D11. One component for one widget. Change its look by its options, never at the call site.
+  A second use of a hand-drawn piece makes a kit component (K4).
+- D12. Add a frame test that reads the rects of the tags you changed (`Screen.rect(tag)` in the
+  screen tests) and asserts D3 and D4, at a narrow and a wide width. See it red first.
+
+Wrong (the row of the check stays open; the next row draws in its control slot, beside the
+switch, and the switch moves with the width of that row):
+
+```zig
+_ = try SettingsRow.new(ch.id).begin(ctx, @src());
+defer SettingsRow.end(ctx);
+_ = try ymui.Toggle.draw(ctx, @src(), "", &on, .{ .tag = tag });
+if (ch.format.len > 0) {
+    _ = try SettingsRow.new(fmt_title).begin(ctx, @src());
+    defer SettingsRow.end(ctx);
+    _ = try ymui.Toggle.draw(ctx, @src(), "", &fmt_on, .{ .tag = fmt_tag });
+}
+```
+
+Right (two sibling rows; each switch is the only thing in its control slot):
+
+```zig
+_ = try SettingsRow.new(ch.id).begin(ctx, @src());
+_ = try ymui.Toggle.draw(ctx, @src(), "", &on, .{ .tag = tag });
+SettingsRow.end(ctx);
+if (ch.format.len > 0) {
+    _ = try SettingsRow.new(fmt_title).begin(ctx, @src());
+    _ = try ymui.Toggle.draw(ctx, @src(), "", &fmt_on, .{ .tag = fmt_tag });
+    SettingsRow.end(ctx);
+}
+```
 
 ## Approved scene checks
 
