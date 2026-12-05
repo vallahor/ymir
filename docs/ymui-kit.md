@@ -8,8 +8,8 @@ has one implementation and a bug has one place to fix. The element API under the
 
 - One file per component: `ui/ymui/kit/<name>.zig`. One re-export line in
   `ui/ymui/components.zig` (`pub const Gap = @import("kit/gap.zig");`). `ui/ymui/root.zig`
-  also exports `Badge`, `Button`, `Clipboard`, `IconButton`, `Markdown`, `Spinner`, `Tag` and
-  `Toggle` as `ymui.<Name>`.
+  also exports `Badge`, `Button`, `Clipboard`, `IconButton`, `Markdown`, `Popover`, `Spinner`,
+  `Tag` and `Toggle` as `ymui.<Name>`.
 - An element component is a function that returns an `elements.Element`: a preset `div()`, or a
   `widget` with its own `lower`. Its chain is the `Element` chain, so layout, paint, `tag`,
   `tooltip` and `on_click` apply to it.
@@ -88,6 +88,7 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `OverlayBar` | kit/overlay_bar.zig | ComponentsPage.zig section_kit_status | 9 |
 | `Picker` | kit/picker.zig | ComponentsPage.zig:283 | 2 |
 | `ToastCard` | kit/toast_card.zig | none | 5 |
+| `Popover` | kit/popover.zig | ComponentsPage.zig:516, gallery_kit.zig:1224 | 0 |
 | `Dialog` | kit/dialog.zig | ComponentsPage.zig section_overlays_tabs, gallery_kit.zig:1131 | 2 |
 | `DialogHeader` | kit/dialog_header.zig | ComponentsPage.zig section_kit | 6 |
 | `EditMenu` | kit/edit_menu.zig | ComponentsPage.zig section_kit_status | 3 |
@@ -726,6 +727,26 @@ const box = ToastCard.new(ctx, border).key(card.at);
 _ = box.child(ToastCard.action(ctx, "toast_button", label).on_click(listener));
 ```
 
+### Popover
+
+An anchored card built on chained elements (`anchored`, `layer`, `popup_shadow`, `trap`,
+`dismiss_outside`). Outside press and Escape close it, focus moves in on open and returns to the
+trigger on close, and placement flips (`below` <-> `above`, `right` <-> `left`, `start` <-> `end`)
+when the card overflows the frame. Hover cards open and close on hover delays.
+
+- Chain: `Popover.new()`, `.side(.below | .above | .right | .left)`, `.align_to(.start | .end)`,
+  `.width`, `.height`, `.tag`, `.disabled`, `.tab_index`, `.close_on_escape`,
+  `.close_on_outside_press`, `.hover_card`, then `.element(name, &open, trigger)` with `.child`
+  and `.on_close`.
+- Begin/end: `const res = try Popover.new()...begin(ctx, @src(), anchor, &open);` and when
+  `res.card != null`, `defer res.end(ctx);`.
+
+```zig
+// ui/ymui/ComponentsPage.zig:516
+Popover.new().width(200).height(72).element("comp_pop", &page.popover_open, trigger)
+    .child(Label.new("Anchored popover content"))
+```
+
 ### Dialog
 
 A controlled modal (`begin` / `end`) with optional side sheet (`sheet`) and edge/corner resizing
@@ -828,7 +849,6 @@ SettingsPage.new(&model, &selection, &query, &content).tag("prefs").show(ctx, @s
 | `ListItem` | `ListItem.new(name)`, `ListItem.menu(name, title, hint)` | ComponentsPage.zig:361 | 0 |
 | `List` | `List.new(name)`, `List.virtual(...)` | ComponentsPage.zig:359 | 0 |
 | `MeasuredList` | `MeasuredList.new(...)` | none | 0 |
-| `Popover` | `Popover.new().width(w).element(name, &open, trigger)` | ComponentsPage.zig:401 | 0 |
 | `Menu` | `Menu.new(name, &open, trigger, items, options)` | ComponentsPage.zig:412 | 0 |
 | `Checkbox` | `Checkbox.new(key)` (`checkbox.zig`) | gallery_kit.zig:453 | 8 |
 | `RadioGroup` | `RadioGroup.new(key)` (`radio.zig`) | gallery_kit.zig:467 | 0 |
@@ -852,7 +872,7 @@ These are gone. Use the kit component in the right column.
 | `component.toggle` | `Toggle` |
 | `component.segmented`, `toggle.toggle_group` | `Segmented` |
 | `shimmer_label` | `ShimmerLabel` |
-| `settings_row.zig`, `card.zig`, `collapsible.zig`, `tabs.zig`, `empty_state.zig` (old files) | `SettingsRow`, `SectionHeader`, `PageColumn`, `Card`, `Collapsible`, `Tabs`, `EmptyState` |
+| `settings_row.zig`, `card.zig`, `collapsible.zig`, `tabs.zig`, `empty_state.zig`, `popover.zig` (old files) | `SettingsRow`, `SectionHeader`, `PageColumn`, `Card`, `Collapsible`, `Tabs`, `EmptyState`, `Popover` |
 | `settings_controls.{stepper,text_button,select,select_placement}`, `FontSettings.draw_menu`, `WorkerProfiles.draw_menu`, `SettingsPages.text_stepper` | `NumberInput`, `Button`, `Select` |
 | `settings_window.{NavRow,search_box,look}` | `SettingsPage` |
 
@@ -861,6 +881,6 @@ These are gone. Use the kit component in the right column.
 These old files still draw with the begin/end API. Each gets one kit implementation later, and
 its callers move with it: `component.zig` (row, column, spacer, list_item, menu_item,
 divider), `tooltip.zig`, `layer.zig`, `text_input.zig`, `scroll.zig`,
-`scroll_area.zig`, `canvas.zig`, `badge.zig`, `menu.zig`, `popover.zig`,
+`scroll_area.zig`, `canvas.zig`, `badge.zig`, `menu.zig`,
 `image.zig`, `editor.zig`, `alert.zig`, `progress.zig`, `toggle.zig`, `list.zig`,
 `measured_list.zig`, and the gallery-only files.

@@ -4,7 +4,7 @@ const std = @import("std");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const metrics = @import("metrics.zig");
-const popover = @import("popover.zig");
+const popover = @import("kit/popover.zig");
 const renderer = @import("renderer.zig");
 const Testing = @import("testing.zig").Testing;
 const expect = std.testing.expect;
@@ -47,7 +47,7 @@ const Screen = struct {
         screen.result = try chosen.begin(ctx, @src(), anchor, &screen.open);
         if (screen.result.closed) |cause| screen.closed = cause;
         if (screen.result.card != null) {
-            defer popover.Popover.end(ctx);
+            defer screen.result.end(ctx);
             _ = try element.label(ctx, @src(), "Card body", .{});
         }
     }

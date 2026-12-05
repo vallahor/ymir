@@ -1208,7 +1208,7 @@ fn overlays(kit: *GalleryKit, ctx: *Context) Error!void {
 }
 
 fn overlay_cards(kit: *GalleryKit, ctx: *Context) Error!void {
-    const popover = @import("popover.zig");
+    const popover = @import("kit/popover.zig");
     _ = try element.box_begin(ctx, @src(), .{ .gap = .lg });
     defer ctx.close();
     const anchor = try element.box_begin(ctx, @src(), .{});
@@ -1222,7 +1222,7 @@ fn overlay_cards(kit: *GalleryKit, ctx: *Context) Error!void {
         .tag("overlay_popover")
         .begin(ctx, @src(), anchor, &kit.overlay_popover_open);
     if (card.card != null) {
-        defer popover.Popover.end(ctx);
+        defer card.end(ctx);
         _ = try element.label(ctx, @src(), "This card follows its anchor.", .{});
     }
     const hover_anchor = try element.label(ctx, @src(), "Hover for a card", .{
@@ -1236,7 +1236,7 @@ fn overlay_cards(kit: *GalleryKit, ctx: *Context) Error!void {
         .hover_card(.{})
         .begin(ctx, @src(), hover_anchor, hover_open);
     if (hover.card != null) {
-        defer popover.Popover.end(ctx);
+        defer hover.end(ctx);
         _ = try element.label(ctx, @src(), "Move onto the card to keep it open.", .{});
     }
     const tooltip = @import("tooltip.zig");
