@@ -425,6 +425,7 @@ test "zip pack: bad names, names out of order and the entry limit fail before a 
 }
 
 test "zip pack: a link in the folder is an error" {
+    // skip: platform lacks POSIX symlink/executable bits.
     if (comptime !Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;

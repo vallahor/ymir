@@ -2192,6 +2192,7 @@ test "codemode agent tool: the spill file of a cut result holds the whole text w
 }
 
 test "codemode agent tool: the spill file of a cut result is open to its owner only (0600)" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var r: Run = .init();
     defer r.deinit();
@@ -2686,6 +2687,7 @@ const PolicyRead = struct {
 
 // reference: src/agent_core/policy_audit.odin:8–39; src/agent_core/policy.odin:363–395
 test "W4 policy audit at the public codemode receiver" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;

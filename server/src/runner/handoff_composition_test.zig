@@ -31,8 +31,10 @@ const PROCESS_TIMEOUT_SECONDS_MAX = 15;
 
 // reference: src/agent_core/worker_scout_test.odin:90-180,186-269
 test "worker_scout: first request uses the receiver checkout" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const executable = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (executable.len == 0) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;

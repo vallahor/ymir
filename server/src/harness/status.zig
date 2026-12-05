@@ -322,6 +322,7 @@ test "bash tool status: poll sends only a changed first line, at most 2048 bytes
 }
 
 test "bash tool status: close keeps a swapped owner's sentinel" {
+    // skip: requires POSIX (not supported on Windows).
     if (WINDOWS) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -351,6 +352,7 @@ test "bash tool status: close keeps a swapped owner's sentinel" {
 }
 
 test "bash tool status: sweep removes only private directories of dead owners" {
+    // skip: requires POSIX (not supported on Windows).
     if (WINDOWS) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -381,6 +383,7 @@ test "bash tool status: sweep removes only private directories of dead owners" {
 
 // no reference test: grep for prior owner directory in a0301b53d src/ returned no match; Zig status dir recovery
 test "bash tool status: init recovers after a prior owner directory is removed" {
+    // skip: requires POSIX (not supported on Windows).
     if (WINDOWS) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;

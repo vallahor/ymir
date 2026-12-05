@@ -1876,6 +1876,7 @@ const HeldCleanup = struct {
 };
 
 test "worker delete receiver: live delete and cleanup reservations, both caller and project folders" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1946,6 +1947,7 @@ test "worker delete receiver: live delete and cleanup reservations, both caller 
 }
 
 test "worker delete receiver: database failure, reply failure and a committed delete" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -2001,6 +2003,7 @@ test "worker delete receiver: database failure, reply failure and a committed de
 }
 
 test "worker delete receiver: git refuses the worktree or branch; status keeps the deletion reason" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

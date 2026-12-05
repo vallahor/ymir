@@ -68,7 +68,9 @@ pub const Fixture = struct {
         io: std.Io,
         fake_args: []const []const u8,
     ) !void {
+        // skip: requires POSIX (not supported on Windows).
         if (builtin.os.tag == .windows) return error.SkipZigTest;
+        // skip: missing test_options.ymir_server build artifact.
         if (test_options.ymir_server.len == 0) return error.SkipZigTest;
         std.debug.assert(fixture.root_len == 0);
         std.debug.assert(fixture.fake == null);

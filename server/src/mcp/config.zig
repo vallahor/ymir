@@ -648,6 +648,7 @@ test "mcp config: values come from the host environment by name; a stdio server 
 }
 
 test "mcp store: only trusted and enabled rows load, by id" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

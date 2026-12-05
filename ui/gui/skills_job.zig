@@ -1602,6 +1602,7 @@ test "skills job: local single and group install, reload, toggle, and remove" {
 
 // reference: src/gui/app_skills_job.odin:50, :62, :87, :123, :260, :320
 test "skills job: Git add, check for updates, and update record new commit" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const gpa = testing.allocator;

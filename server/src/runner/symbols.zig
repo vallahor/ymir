@@ -863,6 +863,7 @@ test "symbols: the outline of one file, best first; a dotted name; hint and unav
 }
 
 test "symbols: a link to a file outside the project is never read" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -891,6 +892,7 @@ test "symbols: a link to a file outside the project is never read" {
 }
 
 test "symbols: a file under a linked folder is never read, nor the folder searched" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -945,6 +947,7 @@ test "symbols: a file under a linked folder is never read, nor the folder search
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
 test "symbols: discovery walks no linked folder, linked file or FIFO under the scope" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -1059,6 +1062,7 @@ test "symbols: a nested search inherits project, parent and repository ignores" 
 }
 
 test "symbols: the rules above a nested scope come from the descent that opened it" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -1089,6 +1093,7 @@ test "symbols: the rules above a nested scope come from the descent that opened 
 }
 
 test "symbols: discovery walks the held scope handle, never the scope's name again" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -1119,6 +1124,7 @@ test "symbols: discovery walks the held scope handle, never the scope's name aga
 }
 
 test "symbols: a read counts its bytes, and a failed read counts its whole buffer" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1194,6 +1200,7 @@ test "symbols: an ignore file cut by the byte cap is not used, and its folder is
 }
 
 test "symbols: an ignore file that does not open keeps its folder out of the walk" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     // The owner of the file can read it whatever its mode only as root.
     if (std.c.geteuid() == 0) return error.SkipZigTest;
@@ -1225,6 +1232,7 @@ test "symbols: an ignore file that does not open keeps its folder out of the wal
 }
 
 test "symbols: discovery names no path past the length or part limits of a request" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -1283,6 +1291,7 @@ fn lowest_free_handle(io: Io, dir: Io.Dir) !Io.File.Handle {
 }
 
 test "symbols: a failed allocation in the descent leaves no handle open" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });

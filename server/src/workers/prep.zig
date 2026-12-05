@@ -1538,43 +1538,53 @@ const Harness = struct {
 };
 
 test "workers retained restore: the saved intent and owner bracket Git add and unlock" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     try retained_restore_fixture(.restore);
 }
 
 test "workers retained restore K08: an unowned replacement is preserved and refused" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     try retained_restore_fixture(.replacement);
 }
 
 test "workers retained restore K12: a failed intent save prevents Git add" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     try retained_restore_fixture(.refuse_intent);
 }
 
 test "workers retained restore K19: a failed owner save leaves the restore locked" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     try retained_restore_fixture(.refuse_owner);
 }
 
 test "workers retained restore K22: a refused Git unlock keeps the restore pending" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    // skip: root ignores chmod 0o000 permissions.
     if (std.c.geteuid() == 0) return error.SkipZigTest;
     try retained_restore_fixture(.blocked_unlock);
 }
 
 test "workers retained restore K23: an unreadable lock keeps the restore pending" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    // skip: root ignores chmod 0o000 permissions.
     if (std.c.geteuid() == 0) return error.SkipZigTest;
     try retained_restore_fixture(.unreadable_lock);
 }
 
 test "workers retained restore K24: a failed completion save prevents spawn" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     try retained_restore_fixture(.refuse_completion);
 }
 
 test "workers retained restore: exact early refusals preserve source" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     for ([_]RestoreCase{
         .incomplete,       .changed_ref,     .interrupted_branch, .relative_path, .aliased_parent,

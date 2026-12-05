@@ -522,6 +522,7 @@ fn first_line_pid(text: []const u8) !std.c.pid_t {
 
 // no reference test: the reference starts a session child on the accepting thread.
 test "process child: a launched child does not hold an accepted client socket" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     const c = std.c;
     const sockets = @import("../loop/unix_socket.zig");
@@ -574,6 +575,7 @@ test "process child: a launched child does not hold an accepted client socket" {
 }
 
 test "process child: exit code, success and output" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var output = try run_for_test(
         .{ .argv = &.{ "sh", "-c", "echo out; echo err >&2; exit 3" }, .env = &TEST_ENV },
@@ -588,6 +590,7 @@ test "process child: exit code, success and output" {
 }
 
 test "process child: the limits bind the child and what it starts" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     // A write past the file size bound fails (SIGXFSZ ends `head`); a smaller one passes.
     const script =
@@ -611,6 +614,7 @@ test "process child: the limits bind the child and what it starts" {
 }
 
 test "process child: a signal is an end of its own, not an exit code" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var output = try run_for_test(
         .{ .argv = &.{ "/bin/sh", "-c", "kill -9 $$" }, .env = &TEST_ENV },
@@ -622,6 +626,7 @@ test "process child: a signal is an end of its own, not an exit code" {
 }
 
 test "process child: a failed start is never an exit code" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var missing = try run_for_test(.{ .argv = &.{"/nonexistent/program"}, .env = &TEST_ENV }, null);
     defer missing.deinit(testing.allocator);
@@ -662,6 +667,7 @@ test "process child: a failed start is never an exit code" {
 }
 
 test "process child: the child gets exactly the given environment and folder" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var env = try run_for_test(
         .{ .argv = &.{"/usr/bin/env"}, .env = &.{ "A=1", "B=two words" } },
@@ -677,6 +683,7 @@ test "process child: the child gets exactly the given environment and folder" {
 }
 
 test "process child: the child reads the given stdin bytes, then the end of the stream" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var output = try run_for_test(
         .{ .argv = &.{"/bin/cat"}, .env = &TEST_ENV, .stdin = "line 1\nline 2\n" },
@@ -698,6 +705,7 @@ test "process child: the child reads the given stdin bytes, then the end of the 
 }
 
 test "process child: capture stops at its bound and counts the rest" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var output = try run_for_test(.{
         .argv = &.{ "/bin/dd", "if=/dev/zero", "bs=1000", "count=100" },
@@ -711,6 +719,7 @@ test "process child: capture stops at its bound and counts the rest" {
 }
 
 test "process child: the run timeout kills the group" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var output = try run_for_test(
         .{ .argv = &.{ "/bin/sleep", "10" }, .env = &TEST_ENV },
@@ -753,6 +762,7 @@ fn run_and_stop(
 }
 
 test "process child: cancel ends the whole group" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     const result = try run_and_stop(
         &.{ "/bin/sh", "-c", "sleep 100 & echo $!; wait" },
@@ -764,6 +774,7 @@ test "process child: cancel ends the whole group" {
 }
 
 test "process child: a group that ignores the stop request is killed after the grace" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     const result = try run_and_stop(
         &.{ "/bin/sh", "-c", "trap '' TERM; sleep 100 & echo $!; wait" },
@@ -774,6 +785,7 @@ test "process child: a group that ignores the stop request is killed after the g
 }
 
 test "process child: no zombie after reap, and nothing left in the group" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var system: SystemClock = .init(testing.io);
     var loop = try Loop.init(testing.allocator, testing.io, system.clock(), .{});
@@ -804,6 +816,7 @@ test "process child: no zombie after reap, and nothing left in the group" {
 }
 
 test "process child: deinit of a running child kills and reaps it" {
+    // skip: requires POSIX (not supported on Windows).
     if (IS_WINDOWS) return error.SkipZigTest;
     var system: SystemClock = .init(testing.io);
     var loop = try Loop.init(testing.allocator, testing.io, system.clock(), .{});

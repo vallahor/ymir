@@ -1966,6 +1966,7 @@ test "project sharing: app version 6 delivers legacy and typed mail" {
 // no reference test: git grep -n -E 'test_.*claim|claim.*scheduler' a0301b53d -- src
 test "workers db: only the live standalone process can keep its holds" {
     const io = testing.io;
+    // skip: process identity lookup unsupported on this OS.
     const process = lifeline.self(io) orelse return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();

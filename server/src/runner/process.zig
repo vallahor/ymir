@@ -6282,6 +6282,7 @@ test "runner process: the policy feed puts a new policy in the gate and in the l
 }
 
 test "runner process: settings write and clear switch the live roots file" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -7053,6 +7054,7 @@ const CatalogReceiver = struct {
 };
 
 test "provider catalog: model/list uses the enabled native catalog and keeps the id on refresh" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -7613,6 +7615,7 @@ test "runner process: the secret sources read the env file, the secrets setting 
 }
 
 test "runner process: a session's bash call runs in the sandbox and its network goes through the proxy" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -7620,6 +7623,7 @@ test "runner process: a session's bash call runs in the sandbox and its network 
     const fake = @import("../providers/fake.zig");
     var system_clock: SystemClock = .init(io);
     const sandbox_guard = guard_module.detect(gpa, io, .seatbelt);
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!sandbox_guard.available) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -7823,10 +7827,12 @@ fn expect_sandbox_rows(
 }
 
 test "runner process: the bash profile of a project keeps ymir's state read-only" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
     if (!guard_module.detect(testing.allocator, io, .seatbelt).available) {
+        // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
         return error.SkipZigTest;
     }
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -7881,10 +7887,12 @@ test "runner process: the bash profile of a project keeps ymir's state read-only
 }
 
 test "runner process: the bash profile of a worker writes its worktree, git and its scratch" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
     if (!guard_module.detect(testing.allocator, io, .seatbelt).available) {
+        // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
         return error.SkipZigTest;
     }
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -7956,10 +7964,12 @@ test "runner process: the bash profile of a worker writes its worktree, git and 
 }
 
 test "runner process: a deny rule inside a tree that a rule makes writable again stays denied" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
     if (!guard_module.detect(testing.allocator, io, .seatbelt).available) {
+        // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
         return error.SkipZigTest;
     }
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -8012,6 +8022,7 @@ test "runner process: a deny rule inside a tree that a rule makes writable again
 }
 
 test "runner process: one codemode call runs scout, read outline and lsp through the session catalog" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -8199,6 +8210,7 @@ test "runner process: a worker's focus anchor is its task's first line, after a 
 // no reference test: git grep -n anchor a0301b53d -- 'src/*_test.odin' has no review row;
 // the rule: src/agent_core/workers.odin:643 (the step anchor only for a start with no `of`).
 test "runner process: a plan step is the focus anchor, except for a start that reviews a run" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -8902,8 +8914,10 @@ fn expect_worker_resume_request(kind: enum { crash, report }, expected: []const 
 // no reference test: git grep -n 'receiver git' a0301b53d -- 'src/*_test.odin' finds only
 // worker_scout_test.odin:157 (the scout budget case, open row S2a), not this runner request.
 test "runner process: first request gets receiver git; resumed request gets the interrupted command and its output" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -9294,8 +9308,10 @@ test "runner process: first request gets receiver git; resumed request gets the 
 }
 
 test "runner process: a worker gets the grant note of a hidden path only when its run has msg" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -9723,6 +9739,7 @@ const CoordinationRig = struct {
 
 // Match only the guide suffix of the tool message in the loopback provider request.
 test "runner process: guide bytes match the receiver captures" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -9771,6 +9788,7 @@ test "runner process: guide bytes match the receiver captures" {
 // The bash a git{}, git_data{} or stacks{} helper runs is no verification: after an edit the
 // guide still names the changed file, as in the reference request.
 test "runner process: guide skips the bash of the git and stacks helpers" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const changed = "[ymir guide] Changed since the last verification: src/a.go. Next, one " ++
@@ -9827,6 +9845,7 @@ test "runner process: guide skips the bash of the git and stacks helpers" {
             .cwd = .{ .path = rig.root },
             .timeout = .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } },
         });
+        // skip: missing git binary on PATH.
         if (!setup.term.success()) return error.SkipZigTest;
         var results: [1]CoordinationRig.Output = undefined;
         var bodies: []const []const u8 = undefined;
@@ -9848,6 +9867,7 @@ test "runner process: guide skips the bash of the git and stacks helpers" {
 }
 
 test "runner process: store and load share values across scripts in only one session" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var first: CoordinationRig = undefined;
@@ -9871,6 +9891,7 @@ test "runner process: store and load share values across scripts in only one ses
 }
 
 test "runner process: the nested catalog refuses recursive codemode" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var rig: CoordinationRig = undefined;
     try rig.init(.{ .id = "yw_1", .agent = .worker });
@@ -9893,6 +9914,7 @@ test "runner process: the nested catalog refuses recursive codemode" {
 }
 
 test "runner process: streamed cleanup after an uncaught error runs once" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -9925,6 +9947,7 @@ test "runner process: streamed cleanup after an uncaught error runs once" {
 }
 
 test "runner process: streamed cleanup bash reports its tree change" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -9940,6 +9963,7 @@ test "runner process: streamed cleanup bash reports its tree change" {
     ;
     var output: [2]CoordinationRig.Output = undefined;
     try rig.run_scripts(&.{ "tools.bash{command='git init -q'}", script }, &output);
+    // skip: missing git binary on PATH.
     if (output[0].failed) return error.SkipZigTest;
     const stopped = output[1];
     errdefer std.debug.print("codemode output:\n{s}\n", .{stopped.text});
@@ -9961,6 +9985,7 @@ test "runner process: streamed cleanup bash reports its tree change" {
 }
 
 test "runner process: streamed outcome stop skips the next write and runs cleanup" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -9999,6 +10024,7 @@ fn trace_tail(comptime count: u32, comptime rows: []const u8) []const u8 {
 }
 
 test "runner process: an empty table in a coordination helper gives the reference texts" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -10091,8 +10117,10 @@ const SCHEDULED_CLAIM_SCRIPT =
 ;
 
 fn test_headless_claim(case: HeadlessClaimCase) !void {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -10375,6 +10403,7 @@ const ClaimTestRunner = struct {
 // reference: src/agent_core/workers_test.odin:959
 // This fixture gives the caller a running row before it claims.
 test "runner process: claim{} in a worker's codemode call claims through kv bus, after the field check" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -10436,6 +10465,7 @@ test "runner process: claim{} in a worker's codemode call claims through kv bus,
 
 // reference: src/agent_core/workers_test.odin:782
 test "runner process: msg{} in a worker's codemode call mails its parent by default, a run by to, and the caller of a call by reply" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -10518,6 +10548,7 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
 }
 
 test "runner process: native worker and msg report intent and field errors" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -10632,8 +10663,10 @@ test "typed worker wait: a named end has typed data and keeps two nested calls" 
 
 // no reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'.
 test "wait review: the handling request delivers the named call before re-parking" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -10827,6 +10860,7 @@ test "wait review: the handling request delivers the named call before re-parkin
 }
 
 test "runner process: native worker wait failures name the worker tool" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -10850,6 +10884,7 @@ test "runner process: native worker wait failures name the worker tool" {
 }
 
 test "runner process: transcript refuses fractional limits and table filters with the db texts" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -10896,6 +10931,7 @@ test "runner process: transcript refuses fractional limits and table filters wit
 
 // no reference test: git grep -inE 'native.*msg.*read' a0301b53d -- '*_test.odin'
 test "runner process: native msg reads only the caller's unread mail" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -10931,6 +10967,7 @@ test "runner process: native msg reads only the caller's unread mail" {
 
 // no reference test: git grep -inE 'foreign repl|unknown recipient' a0301b53d -- '*_test.odin'
 test "runner process: msg refuses unresolved recipients and foreign replies in codemode" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -10972,6 +11009,7 @@ test "runner process: msg refuses unresolved recipients and foreign replies in c
 }
 
 test "runner process: plan{}, start{}, review{} and close{} in a worker's codemode call keep a plan; a reviewer starts no workers" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -11039,6 +11077,7 @@ test "runner process: plan{}, start{}, review{} and close{} in a worker's codemo
 }
 
 test "runner process: plan helper names missing plans before it changes selection" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -11072,6 +11111,7 @@ test "runner process: plan helper names missing plans before it changes selectio
 }
 
 test "runner process: plan accepts string steps and names unfinished dependencies" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -11091,6 +11131,7 @@ test "runner process: plan accepts string steps and names unfinished dependencie
 
 // reference: src/cm_lib/control.odin:160
 test "runner process: wait{} in a worker's codemode call gives an ended child's state, ends a run wait on mail and takes the mail" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -11162,6 +11203,7 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
 
 // reference: src/agent_core/workers_test.odin:559
 test "reference: typed worker wait respects inbox priority" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const cases = [_]struct {
@@ -11234,6 +11276,7 @@ test "reference: typed worker wait respects inbox priority" {
 // no reference test: git grep -n wait_mail a0301b53d -- '*_test.odin' finds no zero poll.
 // expected from: the reference binary, CATALOG-MAIL-POLL (isolated-r.live.txt:39–47).
 test "codemode reference: mail poll return values" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var rig: CoordinationRig = undefined;
     try rig.init(.{ .id = "yw_1", .agent = .worker });
@@ -11250,6 +11293,7 @@ test "codemode reference: mail poll return values" {
 }
 
 test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a worker's codemode call read the runs" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -11307,6 +11351,7 @@ test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a wo
 }
 
 test "runner process: coordination refuses invalid close, worker and wait fields" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var rig: CoordinationRig = undefined;
     try rig.init(.{ .id = "yw_1", .agent = .worker });
@@ -11329,6 +11374,7 @@ test "runner process: coordination refuses invalid close, worker and wait fields
 }
 
 test "runner process: worker filters give the reason for an invalid tree or state" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var rig: CoordinationRig = undefined;
     try rig.init(.{ .id = "yw_1", .agent = .worker });
@@ -11352,6 +11398,7 @@ test "runner process: worker filters give the reason for an invalid tree or stat
 }
 
 test "runner process: worker{} in a worker's codemode call gives a child's status and brief and sends its cancel to the host" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -11431,6 +11478,7 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
 // no reference test: git grep -n 'finished' a0301b53d -- '*_test.odin' | grep -i status finds
 // no done{} or report{} refusal test; the change here only makes the test hermetic.
 test "runner process: done{} in a worker's codemode call checks the result as report{} does and sends its status to the host; main reports nothing" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -11496,6 +11544,7 @@ test "runner process: done{} in a worker's codemode call checks the result as re
 }
 
 test "runner process: report{} in a worker's codemode call files the result as done{} does" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -11532,7 +11581,9 @@ fn test_client_turn(refuse_pin: bool) !void {
     const io = testing.io;
     const gpa = testing.allocator;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -11739,7 +11790,9 @@ test "runner process: --run exits 0 when its fifo stdin ends" {
     const io = testing.io;
     const gpa = testing.allocator;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -11820,6 +11873,7 @@ test "runner process: --run exits 0 when its fifo stdin ends" {
 
 // Case 35: the live coordination checks its own arguments. A canned reply cannot prove these.
 test "runner process: case 35 control refusals and the worker brief" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var rig: CoordinationRig = undefined;
     try rig.init(.{ .id = "yw_1", .agent = .worker });
@@ -11858,6 +11912,7 @@ test "runner process: case 35 control refusals and the worker brief" {
 }
 
 test "runner process: a helper call with computed arguments meets the policy when it runs" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -11940,6 +11995,7 @@ test "runner process: a helper call with computed arguments meets the policy whe
 }
 
 test "runner process: plan_create, decision, step_done and decide meet the policy" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -12031,6 +12087,7 @@ test "runner process: plan_create, decision, step_done and decide meet the polic
 
 // reference: src/agent_core/lua_owner_test.odin:123
 test "ledger Lua owner: only the worker timer wait ends the turn" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -12055,6 +12112,7 @@ test "ledger Lua owner: only the worker timer wait ends the turn" {
 }
 
 test "runner process: a worker records a plan decision, reads prior answers and refuses a card" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -12153,6 +12211,7 @@ test "runner process: a worker records a plan decision, reads prior answers and 
 }
 
 test "runner process: decisions locators read bounded UTF-8 pages only in the caller cwd" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -12567,6 +12626,7 @@ test "runner process: getenv uses the process environment on both routes" {
 }
 
 test "runner process: git{} returns the fixture status" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -12612,12 +12672,15 @@ test "runner process: git{} returns the fixture status" {
 }
 
 test "runner process: bash inherits Seatbelt and keeps the outer denial" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!guard_module.detect(gpa, io, .seatbelt).available) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -12705,6 +12768,7 @@ test "runner process: bash inherits Seatbelt and keeps the outer denial" {
 }
 
 test "runner process: bash inherits Seatbelt only for default policy settings" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -12751,6 +12815,7 @@ test "runner process: bash inherits Seatbelt only for default policy settings" {
 }
 
 test "sandbox tools retain an inaccessible deny when the switch is off for catalog launches" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -12877,6 +12942,7 @@ test "sandbox tools retain an inaccessible deny when the switch is off for catal
 }
 
 test "sandbox denies the runner's SSH agent socket" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -12932,10 +12998,12 @@ test "sandbox denies the runner's SSH agent socket" {
 }
 
 test "sandbox_policy_denies_bash: a nested shell and python meet the deny rule; the result names it" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
     const sandbox_guard = guard_module.detect(testing.allocator, io, .seatbelt);
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!sandbox_guard.available) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -12973,6 +13041,7 @@ test "sandbox_policy_denies_bash: a nested shell and python meet the deny rule; 
 }
 
 test "runner process: a literal denied call refuses the script before it runs; one audit row" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -13051,6 +13120,7 @@ test "policy_prerun: whole and streamed denials keep the parent or nested call i
 }
 
 test "policy_prerun: a literal deny refuses the whole script; a computed one waits for its call" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -13139,6 +13209,7 @@ test "policy_prerun: a literal deny refuses the whole script; a computed one wai
 }
 
 test "policy_refusal: a write through a symlink meets the rule of its real path" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -13189,6 +13260,7 @@ test "policy_refusal: a write through a symlink meets the rule of its real path"
 }
 
 test "runner process: a literal inline-code bash call refuses the script; one inline_code row" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -13232,6 +13304,7 @@ test "runner process: a literal inline-code bash call refuses the script; one in
 }
 
 test "runner process: a computed inline-code call is refused at dispatch and starts nothing" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -13312,6 +13385,7 @@ test "runner process: a computed inline-code call is refused at dispatch and sta
 }
 
 test "runner process: a hard lock refuses the call in full mode, direct and nested; nothing runs" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -13412,6 +13486,7 @@ test "runner process: a hard lock refuses the call in full mode, direct and nest
 }
 
 test "runner process: library roots protection refuses write, edit and Bash" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -13473,6 +13548,7 @@ test "runner process: library roots protection refuses write, edit and Bash" {
 }
 
 test "hard_lock_roots_file: a copy into the roots file is refused; read and cat stay free" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -13520,6 +13596,7 @@ test "hard_lock_roots_file: a copy into the roots file is refused; read and cat 
 }
 
 test "runner process: read-only mode refuses direct and computed bash at dispatch" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -13565,6 +13642,7 @@ test "runner process: read-only mode refuses direct and computed bash at dispatc
 }
 
 test "runner process: staged edits and replace_all previews keep the disk when they fail" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const Case = struct {
@@ -13682,6 +13760,7 @@ test "runner process: staged edits and replace_all previews keep the disk when t
 }
 
 test "inline_code_dispatch: each refusal category is an error with the gate's text, no details" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const inline_code = @import("../policy/inline_code.zig");
@@ -13746,6 +13825,7 @@ test "inline_code_dispatch: each refusal category is an error with the gate's te
 }
 
 test "runner process: cancellation stops direct and nested bash before their marker writes" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -13785,6 +13865,7 @@ test "runner process: cancellation stops direct and nested bash before their mar
 }
 
 test "runner process: project scripts with -c in their arguments run" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -13796,6 +13877,7 @@ test "runner process: project scripts with -c in their arguments run" {
         .argv = &.{ "/bin/sh", "-c", "PATH=/usr/bin:/bin command -v python3 || exit 127" },
         .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     });
+    // skip: missing python3 binary on /usr/bin:/bin.
     if (probe.term == .exited and probe.term.exited == 127) return error.SkipZigTest;
     try testing.expect(probe.term.success());
     var tmp = testing.tmpDir(.{});
@@ -13874,6 +13956,7 @@ fn expect_model_request(
     capture: []const u8,
     extension: RequestExtension,
 ) !void {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -14376,6 +14459,7 @@ fn test_trust_store(path: [:0]const u8, sql: [:0]const u8) !void {
 }
 
 test "workspace trust: a session with a private state keeps the HOME consent's hosts" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -14426,6 +14510,7 @@ test "workspace trust: a session with a private state keeps the HOME consent's h
 }
 
 test "workspace trust: an over-budget saved host list is refused whole at each receiver" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -14544,6 +14629,7 @@ fn test_git(arena: std.mem.Allocator, folder: []const u8, args: []const []const 
 // reference: src/plugin_host/host_test.odin:362
 // The runner must pass the actual checkout to the plugin host, not the scheduler's project.
 test "runner process: plugin consent follows the launch worktree" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -14651,8 +14737,10 @@ test "runner process: plugin consent at a symlink parent uses the real checkout"
 
 // reference: src/runner/runner.odin:1576 (default --run error path)
 test "runner process: a bare project root is refused before any state is made" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
     const io = std.testing.io;
     var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -14717,7 +14805,9 @@ const PLUGIN_RECEIPT_TEXT = "canonical receipt";
 
 fn test_plugin_consent_route(case: PluginConsentCase) !void {
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -14922,6 +15012,7 @@ const LEGACY_TRUST_TABLES =
     "at INTEGER NOT NULL) WITHOUT ROWID; ";
 
 test "workspace trust: a store refused as current is never read as legacy consent" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -14984,6 +15075,7 @@ test "workspace trust: a store refused as current is never read as legacy consen
 }
 
 test "workspace trust: a private state reads a closed HOME store and changes none of its files" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -15031,6 +15123,7 @@ test "workspace trust: a private state reads a closed HOME store and changes non
 }
 
 test "workspace trust: a session needs saved trust for both its project tree and its launch tree" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -15096,6 +15189,7 @@ test "workspace trust: a session needs saved trust for both its project tree and
 }
 
 test "workspace trust: a worker denial names the worker's own tree" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -15136,6 +15230,7 @@ test "workspace trust: a worker denial names the worker's own tree" {
 }
 
 test "workspace trust: a trusted worker takes the parent's accepted hosts and the tree's files" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -15435,6 +15530,7 @@ test "runner process: the user's checks.json is YMIR_CHECKS_FILE, else HOME/.ymi
 // no reference test: workspace_trust_test.odin at a0301b53d has the payload (:17)
 // and the worker (:50) tests; none resolves the launch tree again.
 test "runner process: the trust feed resolves the launch tree again and loads only admitted trees" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -15593,6 +15689,7 @@ test "runner process: the trust feed resolves the launch tree again and loads on
 }
 
 test "runner process: the requests of a trusted session start no process and keep the parts" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -15643,6 +15740,7 @@ test "runner process: the requests of a trusted session start no process and kee
 }
 
 test "runner process: a mark of another tree than the resolved root admits no file of either" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -15703,6 +15801,7 @@ test "runner process: a mark of another tree than the resolved root admits no fi
 }
 
 test "runner process: a launch folder away for one request loads its tree again at the next" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -16355,6 +16454,7 @@ test "runner process: a backend with no usage counts 1 call per prompt" {
 // no reference test: the reference's Claude Code route (src/agent/claude.odin:471 at a0301b53d)
 // runs Claude's own tools with no MCP bridge and no system text; the bridge is Zig only.
 test "runner process: a bridged backend gets the native codemode description and system text" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;

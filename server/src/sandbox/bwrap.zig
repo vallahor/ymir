@@ -288,6 +288,7 @@ test "sandbox bwrap: read roots replace the root bind, reveals follow the hides"
 }
 
 test "sandbox bwrap: missing roots entries leave the project .ymir folder writable" {
+    // skip: requires POSIX (not supported on Windows).
     if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -321,6 +322,7 @@ test "sandbox bwrap: missing roots entries leave the project .ymir folder writab
 }
 
 test "sandbox bwrap: library roots protection leaves files readable and unchanged" {
+    // skip: Linux-only test.
     if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
     const guard = @import("guard.zig");
     const Child = @import("../process/root.zig").Child;
@@ -332,6 +334,7 @@ test "sandbox bwrap: library roots protection leaves files readable and unchange
     const timeout_ns = 20 * std.time.ns_per_s;
     const env: []const []const u8 = &.{ "PATH=/usr/bin:/bin", "LC_ALL=C" };
     var linux = guard.detect(gpa, io, .bwrap);
+    // skip: Linux bwrap sandbox unavailable in this environment.
     if (!linux.available) return error.SkipZigTest;
 
     // Detection checks the binary. Probe namespace access before testing the profile.
@@ -344,8 +347,10 @@ test "sandbox bwrap: library roots protection leaves files readable and unchange
     }, timeout_ns);
     defer probe.deinit(gpa);
     if (std.mem.startsWith(u8, probe.stderr, "bwrap: No permissions to create a new namespace"))
+        // skip: bwrap user namespaces not permitted in this environment.
         return error.SkipZigTest;
     const namespace_denied = "bwrap: Creating new namespace failed: Operation not permitted";
+    // skip: bwrap user namespaces not permitted in this environment.
     if (std.mem.startsWith(u8, probe.stderr, namespace_denied)) return error.SkipZigTest;
     try testing.expect(probe.end.success());
 

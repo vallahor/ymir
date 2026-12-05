@@ -287,6 +287,7 @@ test "project: the id is made once and read again" {
 
 // reference: src/project/project_test.odin:102 (bare repository assertions)
 test "project: a bare repository has no project state" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;

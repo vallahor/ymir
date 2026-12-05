@@ -284,6 +284,7 @@ test "line reader splits lines and reports the end" {
     // no reference test: shared part of the tools moved from tools/*.lua; it reads the lines
     // as proc.spawn's read_line does.
     var fds: [2]posix.fd_t = undefined;
+    // skip: OS pipe creation failed.
     if (std.c.pipe(&fds) != 0) return error.SkipZigTest;
     defer _ = std.c.close(fds[0]);
     const data = "one\r\ntwo\nthree";

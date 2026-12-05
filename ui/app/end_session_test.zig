@@ -156,6 +156,7 @@ test "end session: why an open session is busy" {
 }
 // reference: src/gui/app_end_session.odin:85
 test "end session: the host's busy reason asks first, and the forced end says Session ended" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     var host: FakeHost = try .init(io);

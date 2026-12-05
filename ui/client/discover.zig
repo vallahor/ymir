@@ -371,6 +371,7 @@ pub fn timeout_of(io: Io, timeout_ms: u32) Io.Timeout {
 
 // no reference test: git grep -Ei 'test.*(cold.connect|start.*stderr)' a0301b53d -- src
 test "discover: a failed cold start retains the stderr tail" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -394,6 +395,7 @@ test "discover: a failed cold start retains the stderr tail" {
 // no reference test: the reference starts no host process (`git grep -n "next to" a0301b53d --
 // src/gui` names no missing server); the user's trial showed only "FileNotFound".
 test "discover: a missing server names its file in the diagnostics" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

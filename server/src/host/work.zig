@@ -1256,6 +1256,7 @@ test "fork worker: a fork copies the parent's history under its own meta without
 }
 
 test "host work: a client token resolves only its live generation, even after other slots fill" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = try TestHost.create();
     defer t.destroy();
@@ -1295,6 +1296,7 @@ test "host work: a client token resolves only its live generation, even after ot
 }
 
 test "host work: a runner token survives other starts; a stale generation and its session never reach the replacement" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = try TestHost.create();
     defer t.destroy();
@@ -1327,6 +1329,7 @@ test "host work: a runner token survives other starts; a stale generation and it
 
 // no reference test: git grep -inE 'usage|runner.*full' a0301b53d -- src/host
 test "host: usage reports no such session when the runner table is full" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1372,6 +1375,7 @@ test "host: usage reports no such session when the runner table is full" {
 }
 
 test "host work: a pending read: unsubscribe, a runner change and a client close each end it; a late result goes nowhere" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = try TestHost.create();
     defer t.destroy();
@@ -1417,6 +1421,7 @@ test "host work: a pending read: unsubscribe, a runner change and a client close
 }
 
 test "host work: the live bridge goes out after the reply in order, without the duplicate; an ask waits for the reply; a gap fails the read" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = try TestHost.create();
     defer t.destroy();
@@ -1473,6 +1478,7 @@ test "host work: the live bridge goes out after the reply in order, without the 
 }
 
 test "host work: partial output older than the snapshot's cutoff is dropped until the runner's events reach it" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = try TestHost.create();
     defer t.destroy();
@@ -1497,6 +1503,7 @@ test "host work: partial output older than the snapshot's cutoff is dropped unti
 }
 
 test "host work: a full live bridge fails the read; a full job table refuses a subscribe before it changes the subscription" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = try TestHost.create();
     defer t.destroy();
@@ -1525,6 +1532,7 @@ test "host work: a full live bridge fails the read; a full job table refuses a s
 }
 
 test "host work: a read that waits for its runner and overflows the bridge frees its slot at once" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = try TestHost.create();
     defer t.destroy();
@@ -1548,6 +1556,7 @@ test "host work: a read that waits for its runner and overflows the bridge frees
 }
 
 test "host work: stopping cancels a running and a queued snapshot before their storage is released" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = try TestHost.create();
     defer t.destroy();
@@ -1623,6 +1632,7 @@ test "host work: stopping cancels a running and a queued snapshot before their s
 
 // no reference test: the fork cases in src/host/host_test.odin:504-514 lack a folder collision.
 test "host work: a fork whose folder already exists fails and keeps the folder and its files" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1672,6 +1682,7 @@ test "host work: a fork whose folder already exists fails and keeps the folder a
 }
 
 test "host work: the host's stop interrupts a SQL statement that already runs" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = try TestHost.create();
     defer t.destroy();
@@ -1727,6 +1738,7 @@ test "host work: the host's stop interrupts a SQL statement that already runs" {
 // no reference test: grep -Ei 'fork|interrupt' src/host/subscribe_work_test.odin.
 // The reference fork runs inline in src/host/host.odin:438-466.
 test "host work: a fork that the stop interrupted mid-statement leaves no session folder" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1760,6 +1772,7 @@ test "host work: a fork that the stop interrupted mid-statement leaves no sessio
 }
 
 test "host work: full subscribe publishes before runner ready and keeps the snapshot cursor" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -1803,6 +1816,7 @@ test "host work: full subscribe publishes before runner ready and keeps the snap
 }
 
 test "host work: a new subscribe replaces the pending one; it waits for runner/ready and takes the runner's cursor; the runner's end fails it" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const t = try TestHost.create();

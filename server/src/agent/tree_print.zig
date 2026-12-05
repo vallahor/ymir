@@ -470,6 +470,7 @@ test "tree print: a shell change, a new file and a removal change the git print;
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one" });
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(cwd);
+    // skip: missing git binary on PATH.
     run_git(io, cwd, &.{ "init", "-q" }) catch return error.SkipZigTest;
     try run_git(io, cwd, &.{ "add", "-A" });
     try run_git(io, cwd, &.{ "commit", "-q", "-m", "a" });
@@ -497,6 +498,7 @@ test "tree print: a git of the print that runs past the git run time limit gives
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one" });
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(cwd);
+    // skip: missing git binary on PATH.
     run_git(io, cwd, &.{ "init", "-q" }) catch return error.SkipZigTest;
     try run_git(io, cwd, &.{ "add", "-A" });
     try run_git(io, cwd, &.{ "commit", "-q", "-m", "a" });
@@ -579,6 +581,7 @@ test "tree print: ignored state files are no change; tracked ones that change ar
     try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/local/project.db-wal", .data = "w1" });
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(cwd);
+    // skip: missing git binary on PATH.
     run_git(io, cwd, &.{ "init", "-q" }) catch return error.SkipZigTest;
     // A state file in the first commit: its later writes are changes, as for any tracked file.
     try run_git(io, cwd, &.{ "add", "-A" });

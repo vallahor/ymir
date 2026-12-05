@@ -358,6 +358,7 @@ pub const Set = struct {
 const testing = std.testing;
 
 test "secrets: owner-only modes, the walk of a fake home and a grant path" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

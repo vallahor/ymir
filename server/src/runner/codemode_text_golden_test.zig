@@ -373,6 +373,7 @@ fn escaped(buffer: []u8, text: []const u8) []const u8 {
 }
 
 test "codemode check: the fake provider gets the report from a configured checker" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -410,6 +411,7 @@ test "codemode check: the fake provider gets the report from a configured checke
 }
 
 test "codemode check: a failed check shows the source at the failures once" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -436,6 +438,7 @@ test "codemode check: a failed check shows the source at the failures once" {
 }
 
 test "codemode check: both helpers apply user and project overrides by id" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -464,6 +467,7 @@ test "codemode check: both helpers apply user and project overrides by id" {
 }
 
 test "codemode check: format on check keeps the lines from the last commit" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -489,6 +493,7 @@ test "codemode check: format on check keeps the lines from the last commit" {
 }
 
 test "codemode check: eight units overlap and the report follows input order" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -535,6 +540,7 @@ test "codemode check: eight units overlap and the report follows input order" {
 }
 
 test "codemode check: TypeScript does not search a package's executable folder" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -553,6 +559,7 @@ test "codemode check: TypeScript does not search a package's executable folder" 
 }
 
 test "codemode check: the fake provider gets a TypeScript error and a clean report" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -595,6 +602,7 @@ test "codemode check: the fake provider gets a TypeScript error and a clean repo
 }
 
 test "codemode lsp E09: the next provider request gets the bounded syntax-only hint" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -673,6 +681,7 @@ test "codemode lsp E09: the next provider request gets the bounded syntax-only h
 }
 
 test "codemode check E27-E29: unanswered LSP files do not pass the check" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -770,6 +779,7 @@ fn window(text: []const u8, at: usize) []const u8 {
 }
 
 test "codemode summary counts the outline of structured grep hits" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -797,6 +807,7 @@ test "codemode summary counts the outline of structured grep hits" {
 }
 
 test "codemode receiver: a script reads a job's id, state, exit and tail, a failure's ok and exit" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -869,6 +880,7 @@ fn example_tree(arena: Allocator) !std.json.ObjectMap {
 }
 
 test "codemode description examples: each published chain runs on the real tools" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -1099,6 +1111,7 @@ const RUNNER_CHECKS = "{\"runners\":[{\"id\":\"tests\",\"run\":[\"sh\",\"run.sh\
     "\"env\":{\"NAMES\":\"{names}\"},\"format\":\"odin\",\"dirs\":[\"src/{arg}\"]}]";
 
 test "tests helper: a failure has its body, the last commit and the code of its top frame" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -1144,6 +1157,7 @@ test "tests helper: a failure has its body, the last commit and the code of its 
 }
 
 test "tests helper: a cached pass of a package that no longer compiles is a failure" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -1174,6 +1188,7 @@ test "tests helper: a cached pass of a package that no longer compiles is a fail
 }
 
 test "tests helper: named tests count when the runner printed no count; none ran is a failure" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -1231,6 +1246,7 @@ test "tests helper: named tests count when the runner printed no count; none ran
 }
 
 test "codemode find and ls: file names that look like result marks stay paths in every form" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -1260,6 +1276,7 @@ test "codemode find and ls: file names that look like result marks stay paths in
 }
 
 test "description: Edit and check keeps the edit and runs the test only on a pass" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -1315,6 +1332,7 @@ test "description: Edit and check keeps the edit and runs the test only on a pas
 }
 
 test "write_edit_string_validation: a wrong write or edit argument names its field" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -1360,6 +1378,7 @@ test "write_edit_string_validation: a wrong write or edit argument names its fie
 
 // reference: src/agent_core/cm_text_golden_test.odin:122
 test "codemode text golden: each case gives the recorded provider text and is_error" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var lines = std.mem.splitScalar(u8, GOLDEN, '\n');
     var tree_arena: std.heap.ArenaAllocator = .init(testing.allocator);

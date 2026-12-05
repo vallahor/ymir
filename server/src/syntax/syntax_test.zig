@@ -848,6 +848,7 @@ test "syntax store: a user grammar of the same id wins over the built-in grammar
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
+    // skip: missing zig binary on PATH.
     if (!have_zig(arena)) return error.SkipZigTest;
     var network: RefusedNetwork = .{};
     var compiler: FakeCompiler = .{ .mode = .real };
@@ -951,6 +952,7 @@ test "syntax store: a pinned grammar downloads, compiles with zig cc and loads" 
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
+    // skip: missing zig binary on PATH.
     if (!have_zig(arena)) return error.SkipZigTest;
     var network: FakeNetwork = .{};
     var compiler: FakeCompiler = .{ .mode = .real };
@@ -1033,6 +1035,7 @@ test "syntax store: a user grammar of the same id wins over the pinned download"
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
+    // skip: missing zig binary on PATH.
     if (!have_zig(arena)) return error.SkipZigTest;
     var network: FakeNetwork = .{};
     var compiler: FakeCompiler = .{ .mode = .real };
@@ -1097,7 +1100,7 @@ test "syntax metric: defs time on a 10k-line file, tree-sitter against the line 
     if (!(testing.environ.containsUnempty(
         testing.allocator,
         "YMIR_SYNTAX_METRIC",
-    ) catch false)) return error.SkipZigTest;
+    ) catch false)) return error.SkipZigTest; // skip: YMIR_SYNTAX_METRIC env var not set.
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     // The source outlives the arena resets between runs.

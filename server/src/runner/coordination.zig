@@ -5329,6 +5329,7 @@ test "runner coordination: tools.worker_look and proc_stack give the reference t
 }
 
 test "runner coordination: wait{} keeps the wait for the turn's end; a running job refuses it" {
+    // skip: requires macOS or Linux.
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -5500,6 +5501,7 @@ test "runner coordination: H275 stack refuses replacement after sampling" {
 
 // no reference test: git_state_test.odin and stacks_test.odin do not check PID replacement.
 test "runner coordination: H275 stack refuses replacement before fallback" {
+    // skip: requires macOS or Linux.
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
     try StackEffectFixture.expect_stack(.without_output, true, StackEffectFixture.refusal);
 }
@@ -5539,6 +5541,7 @@ const StackFixture = struct {
 
 // no reference test: git_state_test.odin tests owned and foreign PIDs, not group reuse.
 test "runner coordination: refuse a reused foreground group before sampling" {
+    // skip: requires macOS or Linux.
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -5624,6 +5627,7 @@ test "runner coordination: refuse a reused foreground group before sampling" {
 }
 
 test "runner coordination: stacks reads a process in a running job's group, not after the job" {
+    // skip: requires macOS or Linux.
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -6950,6 +6954,7 @@ fn path_under(root: []const u8, full: []const u8) ?[]const u8 {
 }
 
 test "runner coordination: a status path is relative to cwd also through a symlink" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -7799,6 +7804,7 @@ test "runner coordination: plan create, the family and worker give the reference
 }
 
 test "workers filters and bulk cleanup dry run keep rows, branches and files" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -8225,6 +8231,7 @@ const RetainedFixture = struct {
 };
 
 test "workers retained source K: commit the generation before removing the checkout" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8286,6 +8293,7 @@ test "workers retained source K: commit the generation before removing the check
 }
 
 test "workers retained source K: exact receiver refusals for repository, ref and identities" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const cases = [_]struct { row: u8, expected: []const u8 }{
         .{ .row = 2, .expected = "cleanup pending: retained source ref is missing or changed" },
@@ -8351,6 +8359,7 @@ test "workers retained source K: exact receiver refusals for repository, ref and
 }
 
 test "workers retained source K: confirm save, source and owner before any removal" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const cases = [_]struct { row: u8, expected: []const u8 }{
         .{ .row = 32, .expected = "cleanup pending: retained source metadata could not be saved" },
@@ -8591,6 +8600,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
 }
 
 test "runner coordination: worker start and plan steps name only selected skills" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -8910,8 +8920,10 @@ test "accepted handoff: a later tool result still goes to the model" {
 }
 
 fn expect_handoff(status: run_module.Report, case: enum { clean, question, later_call }) !void {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
     const fake = @import("../providers/fake.zig");
     const gpa = testing.allocator;
@@ -9055,6 +9067,7 @@ fn expect_handoff(status: run_module.Report, case: enum { clean, question, later
 }
 
 test "runner coordination: done{} gives git facts and red-green evidence to the model" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -9261,6 +9274,7 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
 
 // reference: src/agent_core/red_green_test.odin:43
 test "reference: worker report checks red and green evidence" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;

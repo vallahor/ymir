@@ -363,6 +363,7 @@ const FakeClaude = struct {
     runs: []const u8,
 
     fn init(arena: Allocator) !FakeClaude {
+        // skip: requires POSIX (not supported on Windows).
         if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
         var tmp = testing.tmpDir(.{});
         errdefer tmp.cleanup();
@@ -836,6 +837,7 @@ test "backend_integration: codemode ask fires once from ymir, never from backend
 // The edit fixture and the expected record are the native route's test in agent.zig
 // ("a history copy failure keeps the nested edit patch in the End").
 test "backend_integration: a codemode edit over MCP keeps the nested patch in its tool end" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const Harness = @import("../harness/harness.zig");
     const Script = @import("../codemode/catalog.zig");

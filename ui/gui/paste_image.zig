@@ -67,6 +67,7 @@ pub fn png(gpa: std.mem.Allocator, bytes: []const u8) Error![]u8 {
 }
 
 test "image paste: native TIFF and HEIC become drawable PNGs" {
+    // skip: macOS-only test.
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     var store: ImageStore = .init(.{});

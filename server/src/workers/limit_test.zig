@@ -107,6 +107,7 @@ const Rig = struct {
 
     /// Loads a Lua package with `id` and `source` in place, then publishes every loaded one.
     fn load(rig: *Rig, id: []const u8, source: []const u8) !void {
+        // skip: requires POSIX (not supported on Windows).
         if (builtin.os.tag == .windows) return error.SkipZigTest;
         if (rig.count == PLUGINS_MAX) return error.TooManyPlugins;
         const arena = rig.arena.allocator();

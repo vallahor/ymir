@@ -366,6 +366,7 @@ fn expect_grid(screen: *Screen, columns: u16, rows: u16, footer: []const u8) !vo
 const Exercise = enum { keys, usage, none };
 
 fn drive(columns: u16, rows: u16, exercise: Exercise, hangup: Hangup) !void {
+    // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;

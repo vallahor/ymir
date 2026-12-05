@@ -2,6 +2,7 @@ const std = @import("std");
 const font = @import("font.zig");
 
 test "gui font: native optical size follows logical size, not density" {
+    // skip: OS system font fallback unavailable on this platform.
     if (!@import("system_font.zig").available) return error.SkipZigTest;
     var fonts = try font.Fonts.init_system();
     defer fonts.deinit();
@@ -31,6 +32,7 @@ test "gui font: native optical size follows logical size, not density" {
 }
 
 test "gui font: native pairs move the painted origin and measured pen together" {
+    // skip: OS system font fallback unavailable on this platform.
     if (!@import("system_font.zig").available) return error.SkipZigTest;
     var fonts = try font.Fonts.init_system();
     defer fonts.deinit();
@@ -51,6 +53,7 @@ test "gui font: native pairs move the painted origin and measured pen together" 
 }
 
 test "gui font: native outline phases change coverage but not the logical advance" {
+    // skip: OS system font fallback unavailable on this platform.
     if (!@import("system_font.zig").available) return error.SkipZigTest;
     var fonts = try font.Fonts.init_system();
     defer fonts.deinit();
@@ -82,6 +85,7 @@ test "gui font: native outline phases change coverage but not the logical advanc
 }
 
 test "gui font: native text uses the system face and its CJK fallback in the atlas" {
+    // skip: OS system font fallback unavailable on this platform.
     if (!@import("system_font.zig").available) return error.SkipZigTest;
     var fonts = try font.Fonts.init_system();
     defer fonts.deinit();

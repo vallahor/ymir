@@ -204,6 +204,7 @@ test "host: rejected usage does not reserve a runner launch" {
 const LaunchCase = enum { concurrent, failed_create, failed_close, rejected_usage };
 
 fn launch_with_gate(case: LaunchCase) !void {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -326,6 +327,7 @@ fn failed_close(client: *LineIn, gate: *LaunchGate, initialize: []const u8) !voi
 const ExitSource = enum { stub, child };
 
 fn handshake_and_exit(source: ExitSource) !void {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -760,8 +762,10 @@ fn write_request(
 }
 
 test "host context/compact saves a completed fold before the reply" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -888,8 +892,10 @@ test "host codemode approval: Stop ends the script and closes the open card" {
 const ApprovalScenario = enum { deny, stop };
 
 fn codemode_approval(stream_mode: ?[]const u8, scenario: ApprovalScenario) !void {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -998,8 +1004,10 @@ fn codemode_approval(stream_mode: ?[]const u8, scenario: ApprovalScenario) !void
 // has no read of an image on the wire; the expected item result is the reference host's wire
 // item for the same read (probe in .ymir/local/runs/yw_73488cb3531e0adc/handoff.md).
 test "host read: an image read's item result names the file; a binary read's result stays empty" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1348,8 +1356,10 @@ const WorkerModelError = @import("safe_root").Error || project.Error || paths.Er
     };
 
 fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1817,8 +1827,10 @@ fn plugins_with_no_session(
 }
 
 test "host: pre-session project settings and catalog before create" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2052,6 +2064,7 @@ test "host: pre-session project settings and catalog before create" {
 }
 
 test "workspace trust: a --trust host reads shared settings before a session as its runner does" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2215,6 +2228,7 @@ const GrantHost = struct {
 
 // no reference test: host initialize tests have no client build or wire fields.
 test "wire: clients can list sessions without matching fingerprints" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var storage: std.heap.ArenaAllocator = .init(testing.allocator);
     defer storage.deinit();
@@ -2243,6 +2257,7 @@ test "wire: clients can list sessions without matching fingerprints" {
 }
 
 test "workspace trust: a granted session ends with its creating connection; a reopen is untrusted" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var storage: std.heap.ArenaAllocator = .init(testing.allocator);
     defer storage.deinit();
@@ -2332,6 +2347,7 @@ fn expect_setting(
 
 // no reference test: git grep -n 'project/sessions' a0301b53d -- 'src/*test*.odin'
 test "host: project/sessions lists the rows of session/create and the runner's activity, newest first, in pages" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2609,6 +2625,7 @@ fn expect_title_update(runner: *LineIn, session: []const u8, title: []const u8) 
 }
 
 test "host: session/create and session/fork apply their title: the index row lists it and the runner gets it as a session/update" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2791,6 +2808,7 @@ test "host: session/create and session/fork apply their title: the index row lis
 }
 
 test "host: a socket path over the limit fails before listen with the path and its length" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2871,6 +2889,7 @@ test "host workers: a test host reads a fixed disk with plenty free, not the rea
 }
 
 test "host: a second host for the same state folder stops before it listens; the first one holds the lock" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2962,6 +2981,7 @@ test "host workers: without the crash record recover on the first runner request
 }
 
 fn worker_recovery(recorded: bool) !void {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const cwd = std.Io.Dir.cwd();
@@ -3138,6 +3158,7 @@ test "host workers: the parent gets the worker runner's interrupted turn reason 
 }
 
 fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -3365,6 +3386,7 @@ fn line_count(path: []const u8) !usize {
 
 // reference: src/worker_host/orphan_wait_test.odin:67
 test "host workers: a wait end sleeps without a process; mail wakes it after a restart" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -3584,6 +3606,7 @@ fn list_until(client: *LineIn, buffer: []u8, id: *u32, state: []const u8) ![]con
 
 // no reference test: git grep -n 'workers/list' a0301b53d -- 'src/*test*.odin'
 test "host workers: list shows a running worker; pause, resume, cancel and discard change it, each with worker.updated" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -3967,6 +3990,7 @@ fn list_until_gone(client: *LineIn, buffer: []u8, id: *u32, run: []const u8) !vo
 }
 
 test "host workers: discard of a worker whose tree holds an uncommitted file removes the tree and the branch; a refused cleanup gives conflict after the cancel" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -4185,6 +4209,7 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
 // no reference test: git grep '"root"' a0301b53d -- 'src/host/*_test.odin':
 // only session/create takes a root there.
 test "host: session/read with root opens a session of a project the host did not know" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -4279,6 +4304,7 @@ test "host: session/read with root opens a session of a project the host did not
 }
 
 test "host workers: worker.updated is durable: the root session's runner stores it, and a client that subscribes again with after_seq gets it with its seq" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -4545,6 +4571,7 @@ fn expect_seed_refused(client: *LineIn, comptime id: []const u8) !void {
 }
 
 test "host oracle: the app forks main's current capture by its seed file's path; a stale, repeated or cancelled seed is refused; an end stops the oracle's runner" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -4789,6 +4816,7 @@ test "host oracle: the app forks main's current capture by its seed file's path;
 
 // no reference test: git grep -n 'session/trash\|worktree/create' a0301b53d -- src
 test "host gui ops: lock probe, trash, open sessions, summary, cleanup and worktree" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -5108,6 +5136,7 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
 }
 
 test "host: session/create always starts on ymir and ignores driver and backend" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -5252,6 +5281,7 @@ test "host: session/create always starts on ymir and ignores driver and backend"
 // no reference test: git grep -n 'runs' a0301b53d -- src/gui/app_workers.odin (the reference GUI
 //   reads the worker's run folder itself; audit 1202 B4 "Transcript file not found")
 test "host worker transcript: a subscribe to a run id reads its run folder" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -5410,8 +5440,10 @@ fn seed_net_bash_run(
 
 // no reference test: rg -n "host/net.drive" server/src (new host/runner net drive route)
 test "host net drive: bash sleep 30 does not block prompts and Stop ends the op" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -5580,8 +5612,10 @@ fn expect_pid_gone(pid: c.pid_t) !void {
 
 // no reference test: rg -n "host/net.drive" server/src (new host/runner net drive route)
 test "host net drive: session/close stops running bash job and kills child" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
     if (exe.len == 0) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -5695,6 +5729,7 @@ test "host net drive: session/close stops running bash job and kills child" {
 
 // no reference test: rg -n "host/net.drive" server/src (new host/runner net drive route)
 test "host net drive: busy owner runs op after turn.completed" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -5807,6 +5842,7 @@ test "host net drive: busy owner runs op after turn.completed" {
 
 // no reference test: rg -n "host/net.drive" server/src (new host/runner net drive route)
 test "host net drive: runner dies and restarts then op is re-dispatched" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -5937,6 +5973,7 @@ fn scan_for(fd: c.fd_t, needle: []const u8, after: *[64]u8) ![]const u8 {
 // (git grep -n 'workers/list' a0301b53d -- src finds no wire method). The user's start view
 // lost its link on a session with many workers: the reply was over MESSAGE_BYTES_MAX.
 test "host workers: a list over the message limit keeps the link and answers with what fits" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;

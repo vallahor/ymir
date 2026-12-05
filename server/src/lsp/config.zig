@@ -588,6 +588,7 @@ test "lsp config: a program is found by path and on PATH, a missing one is null"
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     try testing.expectEqualStrings(
         "/bin/sh",

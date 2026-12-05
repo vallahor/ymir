@@ -119,6 +119,7 @@ const Fixture = struct {
 const PLAIN: guard.Guard = .{ .kind = .passthrough, .available = false };
 
 test "harness procs: output, exit code and the warm shell" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -140,6 +141,7 @@ test "harness procs: output, exit code and the warm shell" {
 }
 
 test "harness procs: cancel a sandboxed start while its ps setup is pending" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -170,6 +172,7 @@ const FakeSwitch = struct {
 };
 
 test "harness procs: the sandbox switch is asked at each command; off starts the command with no profile" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -204,9 +207,11 @@ test "harness procs: the sandbox switch is asked at each command; off starts the
 }
 
 test "harness procs: a plain slot refills with a profiled warm shell" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const io = testing.io;
     const seatbelt = guard.detect(testing.allocator, io, .seatbelt);
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!seatbelt.available) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -245,6 +250,7 @@ test "harness procs: a plain slot refills with a profiled warm shell" {
 }
 
 test "harness procs: retire a warm shell when the agent link changes" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const io = testing.io;
     const sandbox = guard.detect(testing.allocator, io, .seatbelt);
@@ -295,6 +301,7 @@ test "harness procs: retire a warm shell when the agent link changes" {
 }
 
 test "harness procs: a profile switch retires the previous idle shell" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -315,6 +322,7 @@ test "harness procs: a profile switch retires the previous idle shell" {
 }
 
 test "harness procs: a pooled shell serves its profile again and never another profile" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -333,6 +341,7 @@ test "harness procs: a pooled shell serves its profile again and never another p
 }
 
 test "harness procs: a pooled shell stays after a timeout and goes after a background job" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -357,6 +366,7 @@ test "harness procs: a pooled shell stays after a timeout and goes after a backg
 }
 
 test "harness procs: a pooled shell drops only whole setpgid lines of bash in any reads" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const line = "/bin/bash: child setpgid (1 to 1): Operation not permitted";
     const Case = struct { command: []const u8, err: []const u8 };
@@ -392,6 +402,7 @@ test "harness procs: a pooled shell drops only whole setpgid lines of bash in an
 }
 
 test "harness procs: a pooled shell that ends with no stderr marker keeps its held stderr" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const note = "/bin/bash: child setpgid (5 to 5): Operation not permitted";
     const Case = struct { command: []const u8, err: []const u8, timeout_ms: u64 = 0 };
@@ -428,6 +439,7 @@ const SETSID_LATE = "perl -MPOSIX -e 'POSIX::setsid(); sleep 1; " ++
     "print STDOUT \"late\\n\"; print STDERR \"late\\n\"'";
 
 test "harness procs: a writer that left the session retires its pooled shell" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     // It holds both streams, then stdout only, then stderr only.
     const commands = [_][]const u8{
@@ -451,6 +463,7 @@ test "harness procs: a writer that left the session retires its pooled shell" {
 }
 
 test "harness procs: a timeout or a cancel kills a writer that left the session" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     for ([_]Procs.Stop{ .timeout, .interrupt }) |stop| {
         var fixture: Fixture = undefined;
@@ -482,9 +495,11 @@ test "harness procs: a timeout or a cancel kills a writer that left the session"
 }
 
 test "harness procs: a warm shell cannot grant another profile its write access" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const io = testing.io;
     const seatbelt = guard.detect(testing.allocator, io, .seatbelt);
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!seatbelt.available) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -523,6 +538,7 @@ test "harness procs: a warm shell cannot grant another profile its write access"
 }
 
 test "harness procs: a new environment reaches the next shell; the warm shell of the old one goes" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -575,6 +591,7 @@ fn run_fresh_editor_probe(fixture: *Fixture, command: []const u8) !Procs.Finishe
 
 // reference: src/harness/pool_env_test.odin:14
 test "harness procs: warm and fresh shells do not wait for an editor" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var fixture: Fixture = undefined;
@@ -608,6 +625,7 @@ test "harness procs: warm and fresh shells do not wait for an editor" {
 }
 
 test "harness procs: a time limit, an interrupt and a missing program" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -637,6 +655,7 @@ fn advance_later(fake: *FakeClock, ns: u64) void {
 }
 
 test "harness procs: a wait with no limit gives up at WAIT_NS_MAX and kills the command" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -670,6 +689,7 @@ test "harness procs: a wait with no limit gives up at WAIT_NS_MAX and kills the 
 }
 
 test "harness procs: a long output goes to a spill file with its tail in memory" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -695,6 +715,7 @@ test "harness procs: a long output goes to a spill file with its tail in memory"
 }
 
 test "harness procs: a spill file is open to its owner only (0600)" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -708,6 +729,7 @@ test "harness procs: a spill file is open to its owner only (0600)" {
 }
 
 test "harness procs: the spill file holds the output with its secrets masked, one split between reads too" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var known: secret_mask.Known = .{};
     defer known.deinit(testing.allocator);
@@ -739,6 +761,7 @@ test "harness procs: the spill file holds the output with its secrets masked, on
 }
 
 test "harness procs: a split command's spill file masks stderr's secrets, its last bytes too" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var known: secret_mask.Known = .{};
     defer known.deinit(testing.allocator);
@@ -768,6 +791,7 @@ test "harness procs: a split command's spill file masks stderr's secrets, its la
 }
 
 test "harness procs: split streams keep stderr apart in order; merged keeps the write order" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -789,6 +813,7 @@ test "harness procs: split streams keep stderr apart in order; merged keeps the 
 }
 
 test "harness procs: a split command's error names its line as a new reference pool shell" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -817,6 +842,7 @@ test "harness procs: a split command's error names its line as a new reference p
 }
 
 test "harness procs: a spill file is named for the call id, the time and a counter" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -838,6 +864,7 @@ test "harness procs: a spill file is named for the call id, the time and a count
 }
 
 test "harness procs: split streams past HEAD_MAX are cut; the spill file holds stdout, [stderr], stderr" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -901,6 +928,7 @@ test "harness procs: split streams past HEAD_MAX are cut; the spill file holds s
 }
 
 test "harness procs: the shell reports the folder the command ended in" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -928,6 +956,7 @@ test "harness procs: the shell reports the folder the command ended in" {
 }
 
 test "harness procs: a direct job keeps no relative capture" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -945,6 +974,7 @@ test "harness procs: a direct job keeps no relative capture" {
 }
 
 test "harness procs: a background job runs in its own group and can be ended" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -1035,6 +1065,7 @@ fn job_pid(procs: *Procs, arena: std.mem.Allocator, id: Procs.SlotId) !u32 {
 }
 
 test "harness procs: successive runs reuse the owner only after its job has ended" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -1060,6 +1091,7 @@ test "harness procs: successive runs reuse the owner only after its job has ende
 }
 
 test "harness procs: what a command leaves ends with it; one thread's end ends only its jobs" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -1143,6 +1175,7 @@ fn left_sleep(fixture: *Fixture, hold_pipe: bool) !u32 {
 }
 
 test "harness procs: a child can write after the foreground result" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -1165,6 +1198,7 @@ test "harness procs: a child can write after the foreground result" {
 }
 
 test "harness procs: a writer in another group keeps its reader" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -1188,6 +1222,7 @@ test "harness procs: a writer in another group keeps its reader" {
 }
 
 test "harness procs: orderly end gives a writer time and reaps its leader" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -1220,6 +1255,7 @@ test "harness procs: orderly end gives a writer time and reaps its leader" {
 }
 
 test "harness procs: a reserved timeout wins when the leader exits during the stack read" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -1257,6 +1293,7 @@ test "harness procs: a reserved timeout wins when the leader exits during the st
 }
 
 test "harness procs: the bounded group table reuses an empty group" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -1310,6 +1347,7 @@ test "harness procs: the bounded group table reuses an empty group" {
 
 // no reference test: git -C /Users/vallahor/projects/odin/ymir grep -n 'foreground group' a0301b53d -- src
 test "harness procs: a foreground group survives its shell but not its run" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var first: Fixture = undefined;
     try first.init();
@@ -1347,6 +1385,7 @@ test "harness procs: a foreground group survives its shell but not its run" {
 }
 
 test "harness procs: a command has no terminal, reads the end of stdin and has its own group" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     for ([_]bool{ true, false }) |warm| {
         var fixture: Fixture = undefined;
@@ -1391,6 +1430,7 @@ test "harness procs: a command has no terminal, reads the end of stdin and has i
 }
 
 test "harness procs: a time limit and a cancel end the command's whole group, an orphan too" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     for ([_]bool{ true, false }) |warm| {
         var fixture: Fixture = undefined;
@@ -1446,6 +1486,7 @@ test "harness procs: a time limit and a cancel end the command's whole group, an
 }
 
 test "harness procs: a shell killed by a signal is not a cancel; the next call runs" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -1464,6 +1505,7 @@ test "harness procs: a shell killed by a signal is not a cancel; the next call r
 }
 
 test "harness procs: a background writer's late output is in no later call's output" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -1540,6 +1582,7 @@ const Caller = struct {
 };
 
 test "harness procs: concurrent callers each get their own command's output" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -1583,6 +1626,7 @@ fn http_serve(server: *Io.net.Server, io: Io, count: u32) void {
 }
 
 test "harness procs: live sandbox: a denied write fails, the proxy allows only the list" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -1592,6 +1636,7 @@ test "harness procs: live sandbox: a denied write fails, the proxy allows only t
     if (!seatbelt.available) {
         fixture.arena_state.deinit();
         fixture.tmp.cleanup();
+        // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
         return error.SkipZigTest;
     }
     const arena = fixture.arena_state.allocator();
@@ -1696,9 +1741,11 @@ fn confined_calls(
 }
 
 test "harness procs: live sandbox: warm and cold shells keep writes in the root and hide a file" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const io = testing.io;
     const seatbelt = guard.detect(testing.allocator, io, .seatbelt);
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
     if (!seatbelt.available) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -1761,6 +1808,7 @@ fn call_cost(
 }
 
 test "harness procs: shell call cost, warm and cold" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const calls = 50;
     var fixture: Fixture = undefined;
@@ -1838,6 +1886,7 @@ const ByteMeter = struct {
 
 // reference: src/harness/pool_reply_test.odin:45
 test "reference test_warm_shell_large_output_scratch" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -1894,6 +1943,7 @@ test "reference test_warm_shell_large_output_scratch" {
 
 // reference: src/harness/harness_test.odin:305
 test "harness reference: warm shell" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -1955,6 +2005,7 @@ test "harness reference: warm shell" {
 
 // reference: src/harness/pool.odin:375
 test "harness procs: command_tail shows the model command without status_export" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const worker_wire = @import("../workers/wire.zig");
     const Run = @import("../workers/run.zig").Run;

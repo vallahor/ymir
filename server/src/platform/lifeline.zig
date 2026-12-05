@@ -294,6 +294,7 @@ test "lifeline: the C library accepts the lifeline thread's stack" {
 fn noop() void {}
 
 test "lifeline: this process is alive; another start or a gone owner is not" {
+    // skip: process identity lookup unsupported on this OS.
     const me = self(testing.io) orelse return error.SkipZigTest;
     try testing.expect(alive(testing.io, me));
     try testing.expect(alive(testing.io, .{ .pid = me.pid }));
@@ -324,6 +325,7 @@ fn mark_file_gone() void {
 }
 
 test "lifeline: watch_file fires when the write end of a pipe closes" {
+    // skip: requires POSIX (not supported on Windows).
     if (OS == .windows) return error.SkipZigTest;
     var fds: [2]std.posix.fd_t = undefined;
     if (std.c.pipe(&fds) != 0) return error.SystemResources;

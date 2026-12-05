@@ -343,6 +343,7 @@ test "workers pin: the fff library beside the host's binary goes beside the pin"
 }
 
 test "workers pin: on another volume the pin is a copy (RAM disk)" {
+    // skip: macOS-only test.
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -356,9 +357,10 @@ test "workers pin: on another volume the pin is a copy (RAM disk)" {
         gpa,
         io,
         .{ .argv = &.{ "hdiutil", "attach", "-nomount", sectors } },
-    ) catch return error.SkipZigTest;
+    ) catch return error.SkipZigTest; // skip: hdiutil RAM disk attach unavailable.
     defer gpa.free(attach.stdout);
     defer gpa.free(attach.stderr);
+    // skip: hdiutil RAM disk attach unavailable.
     if (!attach.term.success()) return error.SkipZigTest;
     const device = std.mem.trim(u8, attach.stdout, " \t\r\n");
     defer {

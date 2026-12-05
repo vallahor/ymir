@@ -468,6 +468,7 @@ test "reference search: lesson index through the caller" {
         .argv = &.{ "git", "init", "-q" },
         .cwd = .{ .path = top },
     });
+    // skip: missing git binary on PATH.
     if (init.term != .exited or init.term.exited != 0) return error.SkipZigTest;
     try tmp.dir.writeFile(io, .{
         .sub_path = "repo/docs/lessons/folds.md",

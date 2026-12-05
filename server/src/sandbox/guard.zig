@@ -885,6 +885,7 @@ fn secret_named(text: []const u8, hide: []const Profile.Hide) ?[]const u8 {
 const testing = std.testing;
 
 test "sandbox guard: an interrupted peek is pending; a failed publish gives both readers EOF" {
+    // skip: macOS-only test.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     try testing.expectEqual(Guard.Publication.pending, Guard.peek_error(.INTR, false));
     try testing.expectEqual(Guard.Publication.failed, Guard.peek_error(.INTR, true));
@@ -1123,8 +1124,10 @@ test "sandbox guard: bwrap gets a closed network for an allowlist" {
 }
 
 test "sandbox guard: a detected bwrap guard wraps a command with the system probe" {
+    // skip: Linux-only test.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const linux = detect(testing.allocator, testing.io, .bwrap);
+    // skip: Linux bwrap sandbox unavailable in this environment.
     if (!linux.available) return error.SkipZigTest;
     try testing.expect(linux.probe == null);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

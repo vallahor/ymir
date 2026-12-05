@@ -17,6 +17,7 @@ const LIVE_RUNS = 3;
 
 // no reference test: user decision 2026-12-04 (the sidebar and the tabs list the live runs only).
 test "live workers: 1000 ended runs and 3 live ones give 3 sidebar rows and 3 worker tabs" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;

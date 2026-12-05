@@ -156,6 +156,7 @@ test "concurrent requests contribute to the same peak" {
     const gpa = counter.allocator();
     var left: [64][]u8 = undefined;
     var right: [64][]u8 = undefined;
+    // skip: Io runtime does not support concurrent tasks.
     var worker = io.concurrent(Batch.fill, .{ gpa, &left }) catch return error.SkipZigTest;
     const right_result = Batch.fill(gpa, &right);
     try worker.await(io);

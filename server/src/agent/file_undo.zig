@@ -1061,7 +1061,7 @@ const UndoFixture = struct {
             testing.allocator,
             testing.io,
             .{ .argv = &.{ "git", "--version" } },
-        ) catch return error.SkipZigTest;
+        ) catch return error.SkipZigTest; // skip: missing git binary on PATH.
         testing.allocator.free(version.stdout);
         testing.allocator.free(version.stderr);
         fixture.tmp = testing.tmpDir(.{});

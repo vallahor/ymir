@@ -1032,6 +1032,7 @@ test "settings window: Escape closes an open select list before the page" {
 }
 
 test "settings window: gear writes at project scope and reopen reads the host value" {
+    // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const client_file = @import("ymir_client");
     const link = @import("link.zig");

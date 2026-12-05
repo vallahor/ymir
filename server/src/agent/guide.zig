@@ -2610,6 +2610,7 @@ test "guide: a file a shell command changed is a change; the same tree again is 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
+    // skip: missing git binary on PATH.
     test_git(io, cwd, &.{ "init", "-q" }) catch return error.SkipZigTest;
     try test_git(io, cwd, &.{ "add", "-A" });
     try test_git(io, cwd, &.{ "commit", "-q", "-m", "a" });
@@ -2722,6 +2723,7 @@ test "guide: an external save after the first script baseline appears in this re
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
+    // skip: missing git binary on PATH.
     test_git(io, cwd, &.{ "init", "-q" }) catch return error.SkipZigTest;
     try test_git(io, cwd, &.{ "add", "-A" });
     try test_git(io, cwd, &.{ "commit", "-q", "-m", "a" });
