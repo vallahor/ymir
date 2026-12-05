@@ -1365,7 +1365,7 @@ const PageProbe = struct {
     palette: *palette_file.Palette,
 
     pub fn run(probe: PageProbe, ctx: *ymui.Context) Error!void {
-        _ = try PageColumn.new().max_width(controls.PAGE_WIDTH_MAX).begin(ctx, @src());
+        _ = try PageColumn.new().max_width(null).begin(ctx, @src());
         defer PageColumn.end(ctx);
         _ = try draw(ctx, probe.palette, &.{});
     }

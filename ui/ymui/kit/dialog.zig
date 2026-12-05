@@ -4,6 +4,7 @@ const std = @import("std");
 const Button = @import("button.zig");
 const command = @import("../command.zig");
 const context = @import("../context.zig");
+const drag = @import("../drag.zig");
 const element = @import("../element.zig");
 const id_file = @import("../id.zig");
 const layer = @import("../layer.zig");
@@ -21,6 +22,8 @@ pub const Result = struct {
     /// If non-null, build the body and call `end`.
     card: ?Id = null,
     closed: ?CloseCause = null,
+    /// The clamped card size for this frame when fixed by `inset` or `resizable`.
+    size: metrics.Size = .{ .width = 0, .height = 0 },
 };
 
 /// A controlled modal, chained: `Dialog.new().title("Quit?").width(420)`, then
@@ -31,6 +34,8 @@ pub const Dialog = struct {
     options: Options = .{},
     /// Non-null: a sheet on this edge.
     side_sheet: ?Sheet = null,
+    /// Caller-owned modal size when resizable.
+    resize_size: ?*metrics.Size = null,
 
     pub const Sheet = struct {
         edge: Edge = .right,
@@ -112,6 +117,34 @@ pub const Dialog = struct {
         return size;
     }
 
+    /// Clamp `desired` to `[min_limit, max_bounds]` in layout units.
+    pub fn clamped_size(
+        m: *const metrics.Metrics,
+        desired: metrics.Size,
+        inset_token: ?metrics.Space,
+        min_limit: ?metrics.Size,
+        max_limit: ?metrics.Size,
+    ) metrics.Size {
+        var hi = if (inset_token) |token| inset_size(m, token) else m.size;
+        if (max_limit) |limit| {
+            hi.width = @min(hi.width, limit.width);
+            hi.height = @min(hi.height, limit.height);
+        }
+        const default_min: metrics.Size = if (m.unit == .pixel)
+            .{ .width = 10 * m.line, .height = 7 * m.line }
+        else
+            .{ .width = 20, .height = 8 };
+        const lo_raw = min_limit orelse default_min;
+        const lo: metrics.Size = .{
+            .width = @min(lo_raw.width, hi.width),
+            .height = @min(lo_raw.height, hi.height),
+        };
+        return .{
+            .width = std.math.clamp(desired.width, lo.width, hi.width),
+            .height = std.math.clamp(desired.height, lo.height, hi.height),
+        };
+    }
+
     pub fn inset(dialog: Dialog, value: metrics.Space) Dialog {
         var next = dialog;
         next.options.inset = value;
@@ -123,6 +156,27 @@ pub const Dialog = struct {
         assert(value.width > 0 and value.height > 0);
         var next = dialog;
         next.options.max_size = value;
+        return next;
+    }
+
+    /// Floor a resizable modal to at least `value` in layout units.
+    pub fn min_size(dialog: Dialog, value: metrics.Size) Dialog {
+        assert(value.width > 0 and value.height > 0);
+        var next = dialog;
+        next.options.min_size = value;
+        return next;
+    }
+
+    /// Drag handles on the right, bottom and corner resize the caller-owned `value`.
+    pub fn resizable(dialog: Dialog, value: *metrics.Size) Dialog {
+        var next = dialog;
+        next.resize_size = value;
+        return next;
+    }
+
+    pub fn resize_tag(dialog: Dialog, value: []const u8) Dialog {
+        var next = dialog;
+        next.options.resize_tag = value;
         return next;
     }
 
@@ -156,7 +210,16 @@ pub const Dialog = struct {
     pub fn begin(dialog: Dialog, ctx: *Context, src: SourceLocation, open: *bool) Error!Result {
         const id = try ctx.make_id(src, dialog.options.key);
         const state = try ctx.state(ModalState, id, 0, .{});
-        return modal_begin(ctx, src, id, open, state, dialog.options, dialog.side_sheet);
+        return modal_begin(
+            ctx,
+            src,
+            id,
+            open,
+            state,
+            dialog.options,
+            dialog.side_sheet,
+            dialog.resize_size,
+        );
     }
 
     pub fn end(dialog: Dialog, ctx: *Context) void {
@@ -236,7 +299,7 @@ pub const AlertDialog = struct {
         }
         const id = try ctx.make_id(src, options.key);
         const state = try ctx.state(ModalState, id, 0, .{});
-        const result = try modal_begin(ctx, src, id, open, state, options, null);
+        const result = try modal_begin(ctx, src, id, open, state, options, null, null);
         const card = result.card orelse return result.closed;
         const choice = try alert_body(ctx, card, alert);
         if (choice != null) {
@@ -258,7 +321,9 @@ const Options = struct {
     /// Null: 360 pixels at scale 1, or 36 cells. The width is capped to the frame.
     width: ?f32 = null,
     inset: ?metrics.Space = null,
+    min_size: ?metrics.Size = null,
     max_size: ?metrics.Size = null,
+    resize_tag: []const u8 = "dialog_resize",
     padding: metrics.Space = .md,
     /// Null saves the element that has focus when the dialog opens.
     opener: ?Id = null,
@@ -275,7 +340,10 @@ const ModalState = struct {
     scrim_pressed: bool = false,
     was_open: bool = false,
     priority: layer.Layer = .modal,
+    grab_size: metrics.Size = .{ .width = 0, .height = 0 },
 };
+
+const ResizeHandle = enum(u8) { corner, right, bottom };
 
 // Parent modals build first. Only the front modal from the last layout takes dismissals.
 const ModalOrder = struct {
@@ -333,6 +401,7 @@ fn modal_begin(
     state: *ModalState,
     options: Options,
     sheet: ?Dialog.Sheet,
+    resize_size: ?*metrics.Size,
 ) Error!Result {
     if (!open.* or options.disabled) {
         if (!state.was_open) return .{};
@@ -345,8 +414,12 @@ fn modal_begin(
         order.frame = ctx.frame_index;
         order.top = .none;
     }
+    var corner_highlighted = false;
     if (state.was_open) {
         if (order.previous == .none or order.previous == id) {
+            if (sheet == null) if (resize_size) |size_ptr| {
+                corner_highlighted = try resize_input(ctx, src, id, state, options, size_ptr);
+            };
             if (dismiss(ctx, src, state, options)) |cause| {
                 open.* = false;
                 restore(ctx, state, src);
@@ -384,14 +457,33 @@ fn modal_begin(
         .clip_x = true,
         .clip_y = true,
     };
-    if (options.inset) |token| {
-        const size = Dialog.inset_size_capped(&ctx.metrics, token, options.max_size);
-        card_options.width = .{ .fixed = size.width };
-        card_options.height = .{ .fixed = size.height };
-        card_options.clip_x = false;
-        card_options.clip_y = false;
-        card_options.fill = .background;
-        card_options.gap = .none;
+    var resolved_size: metrics.Size = .{ .width = 0, .height = 0 };
+    if (sheet == null) {
+        if (resize_size) |size_ptr| {
+            resolved_size = Dialog.clamped_size(
+                &ctx.metrics,
+                size_ptr.*,
+                options.inset,
+                options.min_size,
+                options.max_size,
+            );
+            card_options.width = .{ .fixed = resolved_size.width };
+            card_options.height = .{ .fixed = resolved_size.height };
+            if (options.inset != null) {
+                card_options.clip_x = false;
+                card_options.clip_y = false;
+                card_options.fill = .background;
+                card_options.gap = .none;
+            }
+        } else if (options.inset) |token| {
+            resolved_size = Dialog.inset_size_capped(&ctx.metrics, token, options.max_size);
+            card_options.width = .{ .fixed = resolved_size.width };
+            card_options.height = .{ .fixed = resolved_size.height };
+            card_options.clip_x = false;
+            card_options.clip_y = false;
+            card_options.fill = .background;
+            card_options.gap = .none;
+        }
     }
     const outer = try layer.Overlay.new()
         .layer(priority)
@@ -413,6 +505,9 @@ fn modal_begin(
         break :inner try element.box_begin(ctx, @src(), card_options);
     } else outer;
     errdefer if (sheet != null) ctx.close();
+    if (sheet == null and resize_size != null) {
+        try draw_resize_grip(ctx, priority, options.resize_tag, corner_highlighted);
+    }
     if (options.title.len != 0) {
         _ = try element.label(ctx, @src(), options.title, .{ .role = .h3, .color = .strong });
     }
@@ -422,7 +517,153 @@ fn modal_begin(
     state.was_open = true;
     state.priority = priority;
     order.top = id;
-    return .{ .card = card };
+    return .{ .card = card, .size = resolved_size };
+}
+
+fn resize_input(
+    ctx: *Context,
+    src: SourceLocation,
+    id: Id,
+    state: *ModalState,
+    options: Options,
+    size_ptr: *metrics.Size,
+) Error!bool {
+    const bounds = ctx.box_of(state.card) orelse return false;
+    const priority = state.priority;
+    const m = &ctx.metrics;
+    const corner_extent: f32 = if (m.unit == .pixel) m.gap(.xl) else 1;
+    const edge_extent: f32 = if (m.unit == .pixel) m.gap(.toolbar_pad) else 1;
+    const corner_w = @min(corner_extent, bounds.width);
+    const corner_h = @min(corner_extent, bounds.height);
+    const edge_w = @min(edge_extent, bounds.width);
+    const edge_h = @min(edge_extent, bounds.height);
+    var corner_highlighted = false;
+    for ([_]ResizeHandle{ .corner, .right, .bottom }) |handle| {
+        const box: metrics.Rect = switch (handle) {
+            .corner => .{
+                .x = bounds.x + bounds.width - corner_w,
+                .y = bounds.y + bounds.height - corner_h,
+                .width = corner_w,
+                .height = corner_h,
+            },
+            .right => .{
+                .x = bounds.x + bounds.width - 1,
+                .y = bounds.y,
+                .width = edge_w,
+                .height = @max(0, bounds.height - corner_h),
+            },
+            .bottom => .{
+                .x = bounds.x,
+                .y = bounds.y + bounds.height - 1,
+                .width = @max(0, bounds.width - corner_w),
+                .height = edge_h,
+            },
+        };
+        if (box.width <= 0 or box.height <= 0) continue;
+        const handle_key = (@as(u64, @backingInt(id)) << 2) | @backingInt(handle);
+        const handle_id = try ctx.make_id(@src(), .{ .number = handle_key });
+        const target: context.Target = .{ .id = handle_id, .box = box, .layer = priority };
+        const axis: drag.Axis = switch (handle) {
+            .corner => .both,
+            .right => .horizontal,
+            .bottom => .vertical,
+        };
+        const pointer: command.PointerShape = switch (handle) {
+            .corner => .resize_nwse,
+            .right => .resize_horizontal,
+            .bottom => .resize_vertical,
+        };
+        const captured_before = ctx.capture == handle_id;
+        _ = drag.source(ctx, src, target, .splitter, axis);
+        const hovered = ctx.hovered(target);
+        const active = ctx.capture == handle_id;
+        if (hovered or active) {
+            ctx.extras.pointer = pointer;
+            if (handle == .corner) corner_highlighted = true;
+        }
+        if (ctx.drag.owner == handle_id) {
+            if (!captured_before) {
+                state.grab_size = Dialog.clamped_size(
+                    m,
+                    size_ptr.*,
+                    options.inset,
+                    options.min_size,
+                    options.max_size,
+                );
+            }
+            if (ctx.drag.phase == .moving or ctx.drag.phase == .released) {
+                const dx = if (handle == .bottom) 0 else ctx.drag.position.x - ctx.drag.origin.x;
+                const dy = if (handle == .right) 0 else ctx.drag.position.y - ctx.drag.origin.y;
+                const raw: metrics.Size = .{
+                    .width = state.grab_size.width + dx,
+                    .height = state.grab_size.height + dy,
+                };
+                const next = Dialog.clamped_size(
+                    m,
+                    raw,
+                    options.inset,
+                    options.min_size,
+                    options.max_size,
+                );
+                if (next.width != size_ptr.width or next.height != size_ptr.height) {
+                    size_ptr.* = next;
+                    ctx.refresh(src);
+                }
+            }
+        }
+    }
+    return corner_highlighted;
+}
+
+fn draw_resize_grip(
+    ctx: *Context,
+    priority: layer.Layer,
+    tag: []const u8,
+    highlighted: bool,
+) Error!void {
+    const m = &ctx.metrics;
+    const pixel = m.unit == .pixel;
+    const extent: f32 = if (pixel) m.gap(.xl) else 1;
+    const id = try ctx.make_id(@src(), .none);
+    var decl = element.box_declaration(ctx, .{
+        .tag = tag,
+        .width = .{ .fixed = extent },
+        .height = .{ .fixed = extent },
+        .padding = if (pixel) .sm else .none,
+        .align_x = .end,
+        .align_y = .end,
+    });
+    decl.floating = .{
+        .z_index = priority.z() + 1,
+        .attach_to = .parent,
+        .attach_points = .{ .element = .right_bottom, .parent = .right_bottom },
+        .pointer_capture_mode = .passthrough,
+    };
+    try ctx.open(id, decl, .{
+        .label = try ctx.add_text("Resize dialog"),
+        .tag = try ctx.add_tag(id, tag),
+    });
+    defer ctx.close();
+    const color: command.ColorToken = if (highlighted) .text else .muted;
+    if (pixel) {
+        const mark = m.gap(.md);
+        _ = try element.box_begin(ctx, @src(), .{
+            .width = .{ .fixed = mark },
+            .height = .{ .fixed = mark },
+            .border = .thin,
+            .border_color = color,
+            .border_sides = .{
+                .left = false,
+                .top = false,
+                .right = true,
+                .bottom = true,
+            },
+            .radius = .chip,
+        });
+        element.box_end(ctx);
+    } else {
+        _ = try element.label(ctx, @src(), "┘", .{ .color = color });
+    }
 }
 
 fn sheet_holder(frame: metrics.Size, edge: Edge, id: Id) element.BoxOptions {

@@ -43,7 +43,7 @@
     .{ .path = "app/status_more.zig", .count = 6, .raw_scale = 12, .raw_fixed = 1 },
     .{ .path = "app/timeline_layout.zig", .raw_scale = 6 },
     .{ .path = "app/timeline_rail.zig", .count = 13, .raw_scale = 14 },
-    .{ .path = "app/timeline_view.zig", .count = 18, .raw_scale = 50, .raw_fixed = 7 },
+    .{ .path = "app/timeline_view.zig", .count = 12, .raw_scale = 50, .raw_fixed = 7 },
     .{ .path = "app/toasts.zig", .count = 2, .raw_scale = 6 },
     .{ .path = "app/usage_view.zig", .count = 4, .raw_scale = 19 },
     .{ .path = "app/worker_activity.zig", .raw_scale = 1 },

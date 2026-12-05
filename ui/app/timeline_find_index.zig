@@ -1,7 +1,7 @@
 //! Match visible text. Hits keep source offsets, not slices into a streaming timeline.
 const std = @import("std");
 const model = @import("ymir_client").timeline;
-const markdown = @import("markdown.zig");
+const markdown = @import("ymui").markdown;
 const view = @import("timeline_view.zig");
 
 pub const QUERY_BYTES_MAX = 256;

@@ -239,10 +239,11 @@ test "settings window: the modal has equal insets and keeps the workspace behind
     }
 }
 
-test "settings window: modal caps size centered with inset and content fills modal width" {
+test "settings window: default size, 1440px left-aligned cap, and narrow header clearance" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
+    const settings_mod = @import("settings_window.zig");
     for ([_]ymui.Metrics{
         .pixels(.{ .width = 1920, .height = 1200 }, 1),
         .pixels(.{ .width = 1280, .height = 800 }, 1),
@@ -250,10 +251,10 @@ test "settings window: modal caps size centered with inset and content fills mod
         s.renderer.frame_metrics = metrics;
         try s.settle();
         const root = try s.rect("settings_window");
-        const settings_mod = @import("settings_window.zig");
         const margin: f32 = @floatFromInt(metrics.space(settings_mod.modal_inset(&metrics)));
-        try testing.expectEqual(metrics.modal_max.width, root.width);
-        try testing.expectEqual(metrics.modal_max.height, root.height);
+        try testing.expectEqual(settings_mod.MODAL_DEFAULT_W, root.width);
+        try testing.expectEqual(settings_mod.MODAL_DEFAULT_H, root.height);
+        try testing.expect(!s.has("settings_default_size"));
         try testing.expect(root.x >= margin);
         try testing.expect(root.y >= margin);
         try testing.expectEqual((metrics.size.width - root.width) / 2, root.x);
@@ -264,13 +265,33 @@ test "settings window: modal caps size centered with inset and content fills mod
         try testing.expectEqual(rows_box.x + pad, col_box.x);
         try testing.expectEqual(rows_box.width - 2 * pad, col_box.width);
     }
-    // Small window: fits inside the frame with its inset, content still fills modal minus padding.
+    // Very wide modal: content caps at 2 x 720 logical px (1440), aligned left across pages.
+    const wide_frame: ymui.Metrics = .pixels(.{ .width = 2000, .height = 1200 }, 1);
+    s.renderer.frame_metrics = wide_frame;
+    s.app.client_settings.settings_w = 1860;
+    s.app.client_settings.settings_h = 1000;
+    for ([_]?@import("settings_index.zig").Page{ .general, .providers, null }) |page| {
+        s.app.settings_window.schema_page = page;
+        try s.settle();
+        const rows_box = try s.rect("settings_rows");
+        const pad: f32 = @floatFromInt(wide_frame.px_u16(24, 1));
+        const col_box = try s.rect("settings_column");
+        try testing.expectEqual(rows_box.x + pad, col_box.x);
+        try testing.expectEqual(settings_mod.CONTENT_WIDTH_MAX - 2 * pad, col_box.width);
+    }
+    // Small window: fits inside the frame with its inset and clears window controls (S5).
+    s.app.client_settings.settings_w = settings_mod.MODAL_DEFAULT_W;
+    s.app.client_settings.settings_h = settings_mod.MODAL_DEFAULT_H;
+    s.app.settings_window.schema_page = .general;
     s.renderer.frame_metrics = NARROW;
+    s.ctx.title_inset = 72;
     try s.settle();
     const small = try s.rect("settings_window");
     try testing.expect(small.x > 0 and small.y > 0);
     try testing.expect(small.x + small.width <= NARROW.size.width);
     try testing.expect(small.y + small.height <= NARROW.size.height);
+    const title_box = try s.rect("settings_title");
+    try testing.expect(title_box.x >= small.x + s.ctx.title_inset);
     const small_rows = try s.rect("settings_rows");
     const small_pad: f32 = @floatFromInt(NARROW.px_u16(24, 1));
     const small_col = try s.rect("settings_column");
@@ -2674,4 +2695,71 @@ test "settings theme color editor: rows, live pick, save custom theme, and reset
     try s.click("restore_ok");
     try testing.expectEqual(base_canvas, s.ctx.options.theme.rgba(.background));
     try testing.expectEqual(base_surface, s.ctx.options.theme.rgba(.surface));
+}
+
+test "settings window: drag resizes, reopen keeps size, Default size resets, saved size clamps" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    const settings_mod = @import("settings_window.zig");
+    const large_frame: ymui.Metrics = .pixels(.{ .width = 1600, .height = 1000 }, 1);
+    s.renderer.frame_metrics = large_frame;
+    try s.settle();
+    const initial = try s.rect("settings_window");
+    try testing.expectEqual(settings_mod.MODAL_DEFAULT_W, initial.width);
+    try testing.expectEqual(settings_mod.MODAL_DEFAULT_H, initial.height);
+    try testing.expect(!s.has("settings_default_size"));
+
+    // Multi-frame drag of the corner handle by (+100, +50): modal grows and shows "Default size".
+    const grip = try s.rect("dialog_resize");
+    const start = grip.center();
+    const mid: ymui.event.Point = .{ .x = start.x + 50, .y = start.y + 25 };
+    const end: ymui.event.Point = .{ .x = start.x + 100, .y = start.y + 50 };
+    try s.renderer.push(.{ .motion = .{ .position = start } });
+    try s.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
+    try s.settle();
+    try testing.expect(s.ctx.capture != .none);
+    try s.renderer.push(.{ .motion = .{ .button = .left, .position = mid } });
+    try s.settle();
+    try s.renderer.push(.{ .motion = .{ .button = .left, .position = end } });
+    try s.settle();
+    try s.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = end } });
+    try s.settle();
+    const grown = try s.rect("settings_window");
+    try testing.expectEqual(settings_mod.MODAL_DEFAULT_W + 100, grown.width);
+    try testing.expectEqual(settings_mod.MODAL_DEFAULT_H + 50, grown.height);
+    try testing.expectEqual(settings_mod.MODAL_DEFAULT_W + 100, s.app.client_settings.settings_w);
+    try testing.expectEqual(settings_mod.MODAL_DEFAULT_H + 50, s.app.client_settings.settings_h);
+    try testing.expect(s.has("settings_default_size"));
+
+    // Close and reopen: resized dimensions persist.
+    try s.click("settings_close");
+    try testing.expect(!s.has("settings_window"));
+    try s.click("side_settings");
+    try testing.expect(s.has("settings_window"));
+    const reopened = try s.rect("settings_window");
+    try testing.expectEqual(settings_mod.MODAL_DEFAULT_W + 100, reopened.width);
+    try testing.expectEqual(settings_mod.MODAL_DEFAULT_H + 50, reopened.height);
+    try testing.expect(s.has("settings_default_size"));
+
+    // Press "Default size": restores 960 x 720, updates saved client settings, hides button.
+    try s.click("settings_default_size");
+    const reset_box = try s.rect("settings_window");
+    try testing.expectEqual(settings_mod.MODAL_DEFAULT_W, reset_box.width);
+    try testing.expectEqual(settings_mod.MODAL_DEFAULT_H, reset_box.height);
+    try testing.expectEqual(settings_mod.MODAL_DEFAULT_W, s.app.client_settings.settings_w);
+    try testing.expectEqual(settings_mod.MODAL_DEFAULT_H, s.app.client_settings.settings_h);
+    try testing.expect(!s.has("settings_default_size"));
+
+    // A saved size larger than the frame is clamped to frame minus inset.
+    const laptop: ymui.Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
+    s.renderer.frame_metrics = laptop;
+    s.app.client_settings.settings_w = 2000;
+    s.app.client_settings.settings_h = 1500;
+    try s.settle();
+    const clamped = try s.rect("settings_window");
+    const margin: f32 = @floatFromInt(laptop.space(settings_mod.modal_inset(&laptop)));
+    try testing.expectEqual(laptop.size.width - 2 * margin, clamped.width);
+    try testing.expectEqual(laptop.size.height - 2 * margin, clamped.height);
+    try testing.expect(s.has("settings_default_size"));
 }

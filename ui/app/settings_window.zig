@@ -62,38 +62,51 @@ pub const SET_FLASH_MS: u64 = 1600;
 const FLASH_BYTES_MAX = 128;
 const about_file = @import("settings_about.zig");
 
-/// "Settings > PAGE", then Restore defaults (an icon when narrow) and Close.
+/// "Settings > PAGE", then Default size (when resized), Restore defaults, and Close.
 const TitleBar = struct {
     window: *const Window,
     sizes: Sizes,
+    lead_inset: f32,
+    default_size_shown: bool,
     restore_shown: bool,
     restore_disabled: bool,
     pressed: Press = .none,
 
-    const Press = enum(u32) { none, restore, close };
+    const Press = enum(u32) { none, default_size, restore, close };
 
     fn render(bar: *TitleBar, _: *elements.Window, cx: *elements.Cx(TitleBar)) Element {
         const chevron: ymui.command.Icon = .chevron_right;
         const title = if (bar.window.schema_page) |page| page.title() else "About";
-        const row = div().tag("settings_header").w_full().h(.{ .fixed = bar.sizes.header })
-            .gap(.sm).px(.md).items_center().bg(.raised)
-            .child(elements.text("Settings").text_color(.muted).whitespace_nowrap())
+        const title_group = div().flex_row().gap(.sm).items_center()
+            .child(elements.text("Settings").tag("settings_title")
+                .text_color(.muted).whitespace_nowrap())
             .child(elements.text(chevron.glyph()).icon(chevron).icon_size(.small)
                 .text_color(.muted).whitespace_nowrap())
-            .child(elements.text(title).tag("settings_page").font_bold().whitespace_nowrap())
-            .child(div().w_full().h_full());
+            .child(elements.text(title).tag("settings_page").font_bold().whitespace_nowrap());
+        const actions = div().flex_row().gap(.sm).items_center();
+        if (bar.default_size_shown) {
+            _ = actions.child(ymui.components.Button.subtle("settings_default_size")
+                .tag("settings_default_size").label("Default size").size(.sm).tab_index(3)
+                .on_click(cx.listener_with(press, @backingInt(Press.default_size))));
+        }
         if (bar.restore_shown) {
             const restore = if (bar.sizes.narrow)
                 ymui.components.IconButton.new("settings_restore", SettingsRow.RESET_ICON).size(.md)
                     .tooltip_with("Restore defaults", .{ .side = .below })
             else
                 ymui.components.Button.new("settings_restore").label("Restore defaults");
-            _ = row.child(restore.tag("settings_restore").disabled(bar.restore_disabled)
+            _ = actions.child(restore.tag("settings_restore").disabled(bar.restore_disabled)
                 .tab_index(3).on_click(cx.listener_with(press, @backingInt(Press.restore))));
         }
-        return row.child(ymui.components.Button.new("settings_close").tag("settings_close")
+        _ = actions.child(ymui.components.Button.new("settings_close").tag("settings_close")
             .label("Close (Esc)").tab_index(0)
             .on_click(cx.listener_with(press, @backingInt(Press.close))));
+        return div().tag("settings_header").w_full().h(.{ .fixed = bar.sizes.header })
+            .pr(.md).items_center().bg(.raised)
+            .child(div().w(.{ .fixed = bar.lead_inset }).h_full())
+            .child(title_group)
+            .child(div().w_full().h_full())
+            .child(actions);
     }
 
     fn press(bar: *TitleBar, cx: *elements.Cx(TitleBar)) void {
@@ -119,9 +132,36 @@ pub const Motion = struct {
     system_default: bool,
 };
 
+pub const MODAL_DEFAULT_W: f32 = SettingsPages.SETTINGS_WIDTH_DEFAULT;
+pub const MODAL_DEFAULT_H: f32 = SettingsPages.SETTINGS_HEIGHT_DEFAULT;
+pub const MODAL_MIN_W: f32 = 480;
+pub const MODAL_MIN_H: f32 = 360;
+/// Content fills the modal width up to 2 x 720 logical px, then stops aligned left.
+pub const CONTENT_WIDTH_MAX: f32 = 2 * controls.PAGE_WIDTH_MAX;
+
 /// Leave more room for the page in a compact viewport.
 pub fn modal_inset(m: *const ymui.Metrics) ymui.metrics.Space {
     return if (m.side_panel_fits()) .xxxl else .sm;
+}
+
+pub fn min_modal_size(m: *const ymui.Metrics) ymui.metrics.Size {
+    return .{ .width = m.px(MODAL_MIN_W, 40), .height = m.px(MODAL_MIN_H, 16) };
+}
+
+pub fn modal_size(
+    m: *const ymui.Metrics,
+    cs: *const SettingsPages.ClientSettings,
+) ymui.metrics.Size {
+    if (m.unit != .pixel) return m.modal_max;
+    return .{
+        .width = m.px(cs.settings_w, m.modal_max.width),
+        .height = m.px(cs.settings_h, m.modal_max.height),
+    };
+}
+
+fn is_custom_size(cs: *const SettingsPages.ClientSettings) bool {
+    return @abs(cs.settings_w - MODAL_DEFAULT_W) >= 0.5 or
+        @abs(cs.settings_h - MODAL_DEFAULT_H) >= 0.5;
 }
 
 const Sizes = struct {
@@ -136,11 +176,10 @@ const Sizes = struct {
     /// The search row above the body when narrow; 0 when wide.
     search: f32,
 
-    fn of(ctx: *const Context) Sizes {
+    fn of(ctx: *const Context, panel: ymui.metrics.Size) Sizes {
         const m = &ctx.metrics;
         const inset: f32 = @floatFromInt(m.space(.sm));
         const row = m.line + 2 * inset;
-        const panel = ymui.components.Dialog.inset_size_capped(m, modal_inset(m), m.modal_max);
         const narrow = panel.width < m.side_panel_frame_min;
         const search_padding: f32 = @floatFromInt(m.space(.xs));
         const scale = m.line / 20;
@@ -169,6 +208,8 @@ const Sizes = struct {
 
 pub const Window = struct {
     shown: bool = false,
+    /// The modal size computed once by `Dialog.begin` for this frame.
+    panel_size: ymui.metrics.Size = .{ .width = 0, .height = 0 },
     /// About reads local credits and has no page in the editable schema.
     schema_page: ?Page = .general,
     /// About's build and folder facts, set once by the GUI loop.
@@ -284,6 +325,23 @@ pub const Window = struct {
         window.search_undo.deinit(gpa);
         window.prices.deinit(gpa);
         window.* = undefined;
+    }
+
+    /// Record the one modal size from `Dialog.begin` and persist user drags into client settings.
+    pub fn sync_modal_size(
+        window: *Window,
+        m: *const ymui.Metrics,
+        cs: *SettingsPages.ClientSettings,
+        before: ymui.metrics.Size,
+        after: ymui.metrics.Size,
+        resolved: ymui.metrics.Size,
+    ) void {
+        window.panel_size = resolved;
+        if (m.unit == .pixel and (after.width != before.width or after.height != before.height)) {
+            const scale = m.line / 20;
+            cs.settings_w = @round(after.width / scale);
+            cs.settings_h = @round(after.height / scale);
+        }
     }
 
     pub fn reset(window: *Window) void {
@@ -436,7 +494,17 @@ pub const Window = struct {
         // A schema refresh can remove the open field and take the old list back to its root.
         if (palette.shown and palette.level == .settings) palette.close();
         const editing = palette.shown;
-        const sizes = Sizes.of(ctx);
+        const panel = if (window.panel_size.width > 0 and window.panel_size.height > 0)
+            window.panel_size
+        else
+            ymui.components.Dialog.clamped_size(
+                &ctx.metrics,
+                modal_size(&ctx.metrics, client_settings),
+                modal_inset(&ctx.metrics),
+                min_modal_size(&ctx.metrics),
+                null,
+            );
+        const sizes = Sizes.of(ctx, panel);
         // The menu takes its presses and keys before the rows under it.
         _ = window.field_menu.take_input(ctx, !palette.shown);
         const pixel_settings = ctx.metrics.unit == .pixel;
@@ -498,7 +566,14 @@ pub const Window = struct {
             else => .{},
         } else .{};
         const dirty = main_session and page_dirty(palette, window.schema_page orelse .general);
-        const asked = try window.title_bar(ctx, palette, sizes, editing, local.any() or dirty);
+        const asked = try window.title_bar(
+            ctx,
+            palette,
+            client_settings,
+            sizes,
+            editing,
+            local.any() or dirty,
+        );
         if (!window.shown) return null;
         if (asked) {
             window.confirm = true;
@@ -675,22 +750,36 @@ pub const Window = struct {
         return restored orelse chosen;
     }
 
-    /// "Settings > PAGE", then Restore defaults and Close. True when Restore defaults fired.
+    /// "Settings > PAGE", then Default size, Restore defaults and Close.
     fn title_bar(
         window: *Window,
         ctx: *Context,
         palette: *Palette,
+        client_settings: *SettingsPages.ClientSettings,
         sizes: Sizes,
         editing: bool,
         dirty: bool,
     ) Error!bool {
+        const md = ctx.metrics.gap(.md);
+        const lead_inset = if (!ctx.metrics.side_panel_fits())
+            @max(md, ctx.title_inset)
+        else
+            md;
         var bar: TitleBar = .{
             .window = window,
             .sizes = sizes,
+            .lead_inset = lead_inset,
+            .default_size_shown = ctx.metrics.unit == .pixel and
+                !editing and !window.confirm and is_custom_size(client_settings),
             .restore_shown = window.schema_page != null and !editing and !window.confirm,
             .restore_disabled = window.restoring != null or !dirty,
         };
         try elements.mount(ctx, TitleBar, &bar, TitleBar.render);
+        if (bar.pressed == .default_size) {
+            client_settings.settings_w = MODAL_DEFAULT_W;
+            client_settings.settings_h = MODAL_DEFAULT_H;
+            ctx.refresh(@src());
+        }
         if (bar.pressed == .close) window.close(ctx, palette);
         return bar.pressed == .restore;
     }
@@ -1033,7 +1122,8 @@ pub const Window = struct {
             _ = try PageColumn.new()
                 .tag("settings_rows")
                 .content_tag("settings_column")
-                .max_width(null)
+                .max_width(CONTENT_WIDTH_MAX)
+                .align_x(.start)
                 .begin(ctx, @src());
             defer PageColumn.end(ctx);
             // With no path from the arguments, the row shows the executable path that
@@ -1056,7 +1146,8 @@ pub const Window = struct {
             .key(.{ .number = @backingInt(page) })
             .tag("settings_rows")
             .content_tag("settings_column")
-            .max_width(null)
+            .max_width(CONTENT_WIDTH_MAX)
+            .align_x(.start)
             .reveal(reveal)
             .begin(ctx, @src());
         defer PageColumn.end(ctx);
@@ -2162,7 +2253,7 @@ fn unset_text(field: index.Field) []const u8 {
 /// "NAME · provider" of a model entry `provider/id` with its display name; the name alone
 /// when the entry has no display name.
 fn model_label(out: []u8, name: []const u8, display: []const u8) []const u8 {
-    const clip = @import("markdown.zig").clip_utf8;
+    const clip = ymui.markdown.clip_utf8;
     const provider = name[0 .. std.mem.findScalar(u8, name, '/') orelse name.len];
     if (display.len == 0) return clip(name, out.len);
     return std.mem.print(out, "{s} · {s}", .{ display, provider }) catch clip(display, out.len);

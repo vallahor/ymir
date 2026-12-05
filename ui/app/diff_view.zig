@@ -1735,10 +1735,9 @@ fn render_toolbar(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) 
             .whitespace_nowrap());
     }
     // While a load runs the loader turns in place of refresh (src/gui/app_panel.odin:153).
-    const refresh = if (view.loading)
-        IconButton.fixed("refresh", .loader_circle, sizes.tool_button).spin(true)
-    else
-        IconButton.fixed("refresh", .refresh, sizes.tool_button).selected(stale);
+    const refresh = IconButton.fixed("refresh", .refresh, sizes.tool_button)
+        .loading(view.loading)
+        .selected(stale and !view.loading);
     row = row.child(refresh.tag("refresh").no_tab_stop().on_click(cx.listener(refresh_now)));
     if (view.count > 0) {
         const icon: Icon = if (view.any_open()) .collapse_all else .expand_all;

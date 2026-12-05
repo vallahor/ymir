@@ -15,6 +15,8 @@ pub const Settings = schema.Settings;
 pub const Layout = struct {
     sidebar_w: f32 = 256,
     right_w: f32 = 540,
+    settings_w: f32 = 960,
+    settings_h: f32 = 720,
     chat_width: schema.ChatWidth = .comfortable,
     sidebar_hidden: bool = false,
     right_hidden: bool = false,
@@ -159,11 +161,16 @@ pub fn decode(
     var state = try read_value(State, arena, value);
     state.layout.sidebar_w = width(state.layout.sidebar_w, 256);
     state.layout.right_w = width(state.layout.right_w, 540);
+    state.layout.settings_w = modal_extent(state.layout.settings_w, 960);
+    state.layout.settings_h = modal_extent(state.layout.settings_h, 720);
     try schema.validate(&state.settings);
     return state;
 }
 fn width(px: f32, fallback: f32) f32 {
     return if (px >= 100 and px <= 4000) px else fallback;
+}
+fn modal_extent(px: f32, fallback: f32) f32 {
+    return if (std.math.isFinite(px) and px >= 200 and px <= 8000) px else fallback;
 }
 
 fn read_value(comptime T: type, arena: Allocator, v: Value) ReadError!T {
@@ -394,4 +401,29 @@ test "GUI state enforces version, budget policy and file size" {
     try std.testing.expectError(error.TooLarge, decode(alloc, huge));
     const state: State = .{ .settings = .{ .update_url = huge } };
     try std.testing.expectError(error.TooLarge, encode(std.testing.allocator, &state));
+}
+
+test "GUI state: settings modal size persists and validates bounds" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const saved_custom =
+        \\{"version":1,"layout":{"settings_w":1180,"settings_h":820}}
+    ;
+    const custom = try decode(alloc, saved_custom);
+    try std.testing.expectEqual(@as(f32, 1180), custom.layout.settings_w);
+    try std.testing.expectEqual(@as(f32, 820), custom.layout.settings_h);
+
+    const bytes = try encode(std.testing.allocator, &custom);
+    defer std.testing.allocator.free(bytes);
+    const roundtrip = try decode(alloc, bytes);
+    try std.testing.expectEqual(@as(f32, 1180), roundtrip.layout.settings_w);
+    try std.testing.expectEqual(@as(f32, 820), roundtrip.layout.settings_h);
+
+    const bad =
+        \\{"version":1,"layout":{"settings_w":10,"settings_h":99999}}
+    ;
+    const clamped = try decode(alloc, bad);
+    try std.testing.expectEqual(@as(f32, 960), clamped.layout.settings_w);
+    try std.testing.expectEqual(@as(f32, 720), clamped.layout.settings_h);
 }

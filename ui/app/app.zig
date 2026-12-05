@@ -20,7 +20,7 @@ const sidebar = @import("sidebar.zig");
 const session_jump = @import("session_jump.zig");
 const tabs = @import("tabs.zig");
 const timeline_view = @import("timeline_view.zig");
-const markdown = @import("markdown.zig");
+const markdown = ymui.markdown;
 const composer_file = @import("composer.zig");
 const card_file = @import("card.zig");
 const palette_file = @import("palette.zig");
@@ -675,7 +675,7 @@ pub const App = struct {
     /// tabs (src/gui/app_surfaces.odin:13).
     const FileKeep = struct {
         len: u16 = 0,
-        bytes: [@import("markdown.zig").SourceTarget.PATH_BYTES_MAX]u8 = undefined,
+        bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
         shown: bool = false,
     };
 
@@ -3297,12 +3297,22 @@ pub const App = struct {
             ctx.focus = .none;
         }
         const margin = settings_file.modal_inset(frame_metrics);
+        const before_size = settings_file.modal_size(frame_metrics, &app.client_settings);
+        var modal_size = before_size;
         const settings_modal = ymui.components.Dialog.new().inset(margin)
-            .max_size(frame_metrics.modal_max).padding(.none)
+            .min_size(settings_file.min_modal_size(frame_metrics))
+            .resizable(&modal_size).padding(.none)
             .tag("settings_window").close_on_escape(false);
         const settings = try settings_modal.begin(ctx, @src(), &app.settings_window.shown);
         if (settings.card != null) {
             defer settings_modal.end(ctx);
+            app.settings_window.sync_modal_size(
+                frame_metrics,
+                &app.client_settings,
+                before_size,
+                modal_size,
+                settings.size,
+            );
             for (ctx.frame_events()) |*event| {
                 if (event.handled or event.data != .key) continue;
                 const key = event.data.key;
@@ -6903,7 +6913,7 @@ pub const App = struct {
         return action;
     }
 
-    fn open_source(app: *App, ctx: *Context, target: @import("markdown.zig").SourceTarget) void {
+    fn open_source(app: *App, ctx: *Context, target: markdown.SourceTarget) void {
         var source = target;
         source.path = ymir_client.diff.relative_path(target.path, app.project_root());
         if (app.diff.focus_recorded(source.path, source.line)) {

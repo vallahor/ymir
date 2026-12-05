@@ -287,3 +287,116 @@ test "ymui dialog: a nested modal traps Tab and restores focus in reverse order"
     try equal(dialog.CloseCause.escape, probe.model.closed.?);
     try probe.focus_is("opener");
 }
+
+test "ymui dialog: dragging the corner handle resizes inside limits" {
+    const frame: metrics.Metrics = .pixels(.{ .width = 800, .height = 600 }, 1);
+    const ResizableModel = struct {
+        open: bool = true,
+        size: metrics.Size = .{ .width = 300, .height = 200 },
+
+        pub fn run(self: *@This(), ctx: *context.Context) context.Error!void {
+            const modal = dialog.Dialog.new()
+                .tag("dialog")
+                .inset(.md)
+                .min_size(.{ .width = 200, .height = 140 })
+                .resizable(&self.size);
+            const opened = try modal.begin(ctx, @src(), &self.open);
+            if (opened.card != null) {
+                defer modal.end(ctx);
+                _ = try element.label(ctx, @src(), "Body", .{});
+            }
+        }
+    };
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var ui: Testing = .init(gpa, frame);
+    defer ui.deinit();
+    var model: ResizableModel = .{};
+    _ = try ui.settle(ctx, &model);
+    const handle = ctx.find_tag("dialog_resize") orelse return error.TagNotFound;
+    const grip = ctx.box_of(handle) orelse return error.BoxNotFound;
+    const start = grip.center();
+    const end: event.Point = .{ .x = start.x + 100, .y = start.y + 50 };
+    try ui.push(.{ .motion = .{ .position = start } });
+    _ = try ui.settle(ctx, &model);
+    try equal(.resize_nwse, ctx.extras.pointer);
+    try ui.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
+    _ = try ui.settle(ctx, &model);
+    try expect(ctx.capture != .none);
+    const mid: event.Point = .{ .x = start.x + 50, .y = start.y + 25 };
+    try ui.push(.{ .motion = .{ .button = .left, .position = mid } });
+    _ = try ui.settle(ctx, &model);
+    try equal(350, model.size.width);
+    try equal(225, model.size.height);
+    try ui.push(.{ .motion = .{ .button = .left, .position = end } });
+    _ = try ui.settle(ctx, &model);
+    try ui.push(.{ .mouse = .{ .button = .left, .action = .release, .position = end } });
+    _ = try ui.settle(ctx, &model);
+    try equal(.none, ctx.capture);
+    try expect(model.open);
+    try equal(400, model.size.width);
+    try equal(250, model.size.height);
+    const card = ctx.box_of(ctx.find_tag("dialog") orelse return error.TagNotFound) orelse
+        return error.BoxNotFound;
+    try equal(400, card.width);
+    try equal(250, card.height);
+
+    // Dragging past the frame limit clamps to frame minus inset (800 - 16, 600 - 16).
+    const big_id = ctx.find_tag("dialog_resize") orelse return error.TagNotFound;
+    const grip_big = ctx.box_of(big_id) orelse return error.BoxNotFound;
+    const big_start = grip_big.center();
+    const big_end: event.Point = .{ .x = big_start.x + 1000, .y = big_start.y + 1000 };
+    try ui.push(.{ .mouse = .{ .button = .left, .action = .press, .position = big_start } });
+    try ui.push(.{ .motion = .{ .button = .left, .position = big_end } });
+    try ui.push(.{ .mouse = .{ .button = .left, .action = .release, .position = big_end } });
+    _ = try ui.settle(ctx, &model);
+    try equal(784, model.size.width);
+    try equal(584, model.size.height);
+
+    // Dragging below min_size clamps to (200, 140).
+    const min_id = ctx.find_tag("dialog_resize") orelse return error.TagNotFound;
+    const grip_min = ctx.box_of(min_id) orelse return error.BoxNotFound;
+    const min_start = grip_min.center();
+    const min_end: event.Point = .{ .x = min_start.x - 900, .y = min_start.y - 900 };
+    try ui.push(.{ .mouse = .{ .button = .left, .action = .press, .position = min_start } });
+    try ui.push(.{ .motion = .{ .button = .left, .position = min_end } });
+    try ui.push(.{ .mouse = .{ .button = .left, .action = .release, .position = min_end } });
+    _ = try ui.settle(ctx, &model);
+    try equal(200, model.size.width);
+    try equal(140, model.size.height);
+
+    // Right edge changes width only; bottom edge changes height only.
+    const small_card = ctx.box_of(ctx.find_tag("dialog") orelse return error.TagNotFound) orelse
+        return error.BoxNotFound;
+    const right_start: event.Point = .{
+        .x = small_card.x + small_card.width,
+        .y = small_card.y + 20,
+    };
+    const right_end: event.Point = .{ .x = right_start.x + 80, .y = right_start.y + 40 };
+    try ui.push(.{ .motion = .{ .position = right_start } });
+    _ = try ui.settle(ctx, &model);
+    try equal(.resize_horizontal, ctx.extras.pointer);
+    try ui.push(.{ .mouse = .{ .button = .left, .action = .press, .position = right_start } });
+    try ui.push(.{ .motion = .{ .button = .left, .position = right_end } });
+    try ui.push(.{ .mouse = .{ .button = .left, .action = .release, .position = right_end } });
+    _ = try ui.settle(ctx, &model);
+    try equal(280, model.size.width);
+    try equal(140, model.size.height);
+
+    const wider_card = ctx.box_of(ctx.find_tag("dialog") orelse return error.TagNotFound) orelse
+        return error.BoxNotFound;
+    const bottom_start: event.Point = .{
+        .x = wider_card.x + 20,
+        .y = wider_card.y + wider_card.height,
+    };
+    const bottom_end: event.Point = .{ .x = bottom_start.x + 50, .y = bottom_start.y + 60 };
+    try ui.push(.{ .motion = .{ .position = bottom_start } });
+    _ = try ui.settle(ctx, &model);
+    try equal(.resize_vertical, ctx.extras.pointer);
+    try ui.push(.{ .mouse = .{ .button = .left, .action = .press, .position = bottom_start } });
+    try ui.push(.{ .motion = .{ .button = .left, .position = bottom_end } });
+    try ui.push(.{ .mouse = .{ .button = .left, .action = .release, .position = bottom_end } });
+    _ = try ui.settle(ctx, &model);
+    try equal(280, model.size.width);
+    try equal(200, model.size.height);
+}
