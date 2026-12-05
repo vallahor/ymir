@@ -1401,3 +1401,117 @@ test "claude catalog: sweep removes stale temp folders and keeps fresh and unrel
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, fresh_name, .{}));
     _ = try tmp.dir.statFile(io, other_name, .{});
 }
+
+test "claude catalog: tokenSource none with apiKeySource refreshes successfully" {
+    if (builtin.os.tag == .windows) return;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const cat_dir = try std.fs.path.join(arena, &.{ root, "catalog" });
+    const temp_base = try std.fs.path.join(arena, &.{ root, "tmpbase" });
+    try std.Io.Dir.cwd().createDirPath(io, cat_dir);
+    try std.Io.Dir.cwd().createDirPath(io, temp_base);
+
+    const exe = try std.fs.path.join(arena, &.{ root, "claude-apikey" });
+    const script =
+        "#!/bin/sh\n" ++
+        "read _line\n" ++
+        "printf '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\"," ++
+        "\"request_id\":\"ymir_models\",\"response\":{\"claude_code_version\":\"2.1.336\"," ++
+        "\"account\":{\"tokenSource\":\"none\",\"apiKeySource\":\"/login managed key\"}," ++
+        "\"models\":[{\"value\":\"console-model\",\"displayName\":\"Console\"}]}}}\\n'\n";
+    var file = try std.Io.Dir.cwd().createFile(io, exe, .{ .permissions = .fromMode(0o755) });
+    defer file.close(io);
+    try file.writeStreamingAll(io, script);
+
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("PATH", "/usr/bin:/bin");
+    const guard: Guard = .{ .kind = .passthrough, .available = true };
+    const outcome = try refresh(arena, io, &guard, .{ .ready = .{
+        .exe_path = exe,
+        .version = "2.1.336",
+        .env = &env,
+        .sandbox = .{ .temp_base = temp_base },
+    } }, .{
+        .dir = cat_dir,
+        .key_tag = model_catalog.key_tag_of(""),
+        .now_ms = 2_000,
+        .lock_now_ms = 2_000,
+        .mode = .now,
+        .timeout_ms = 10_000,
+    });
+    try testing.expectEqual(Outcome.refreshed, outcome);
+
+    const stored = (try model_catalog.read(arena, io, cat_dir, ROUTE)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?model_catalog.Failure, null), stored.list.failure);
+    try testing.expectEqual(@as(usize, 1), stored.list.entries.len);
+    try testing.expectEqualStrings("console-model", stored.list.entries[0].id);
+}
+
+test "claude catalog: seatbelt keeps hidden sibling project denied while atomic rename works" {
+    if (builtin.os.tag != .macos) return;
+    const io = testing.io;
+    const guard = guard_module.detect(testing.allocator, io, .seatbelt);
+    if (!guard.available) return error.SkipZigTest;
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const home = try std.fs.path.join(arena, &.{ root, "home" });
+    const claude_dir = try std.fs.path.join(arena, &.{ home, ".claude" });
+    const hidden_proj = try std.fs.path.join(arena, &.{ home, ".claude.x" });
+    const temp_base = try std.fs.path.join(arena, &.{ root, "tmpbase" });
+    const bin_dir = try std.fs.path.join(arena, &.{ root, "bin" });
+    for ([_][]const u8{ home, claude_dir, hidden_proj, temp_base, bin_dir }) |dir| {
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+    }
+    const claude_json = try std.fs.path.join(arena, &.{ home, ".claude.json" });
+    const proj_secret = try std.fs.path.join(arena, &.{ hidden_proj, "secret" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = claude_json, .data = "{}" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = proj_secret, .data = "secret\n" });
+
+    const script = try arena.print(
+        "#!/bin/sh\n" ++
+            "read _line\n" ++
+            "status='ok'\n" ++
+            "ls '{s}' >/dev/null 2>&1 && status=\"$status,listed\"\n" ++
+            "cat '{s}' >/dev/null 2>&1 && status=\"$status,read\"\n" ++
+            "mv '{s}' '{s}/moved' 2>/dev/null && status=\"$status,moved\"\n" ++
+            "cat '{s}/moved/secret' >/dev/null 2>&1 && status=\"$status,read-moved\"\n" ++
+            "(echo '{{}}' > '{s}.tmp.$$' && mv '{s}.tmp.$$' '{s}') 2>/dev/null" ++
+            " || status=\"$status,no-atomic\"\n" ++
+            "printf '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\"," ++
+            "\"request_id\":\"ymir_models\",\"response\":{{\"claude_code_version\":\"%s\"," ++
+            "\"models\":[{{\"value\":\"fable\",\"displayName\":\"Fable\"}}]}}}}}}\\n'" ++
+            " \"$status\"\n",
+        .{
+            hidden_proj, proj_secret, hidden_proj, claude_dir,
+            claude_dir,  claude_json, claude_json, claude_json,
+        },
+    );
+    const exe = try std.fs.path.join(arena, &.{ bin_dir, "claude" });
+    var file = try std.Io.Dir.cwd().createFile(io, exe, .{ .permissions = .fromMode(0o755) });
+    defer file.close(io);
+    try file.writeStreamingAll(io, script);
+
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("HOME", home);
+    try env.put("PATH", "/usr/bin:/bin");
+
+    const parsed = try fetch(arena, io, &guard, exe, &env, .{
+        .home = home,
+        .project = hidden_proj,
+        .temp_base = temp_base,
+    }, 10_000);
+    try testing.expectEqualStrings("ok", parsed.version);
+}

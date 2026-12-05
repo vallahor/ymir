@@ -59,11 +59,12 @@ pub fn write_profile(w: *Writer, profile: *const Profile) Writer.Error!void {
         try w.writeAll(")\n");
     }
     try write_hidden_sockets(w, profile);
+    try write_sibling_guards(w, profile);
+    try write_reveal_siblings(w, profile);
     // After the hides: a later rule wins, so a revealed path inside a hidden tree opens again.
     for (profile.reveal) |item| {
         try w.print("(allow {s}", .{if (item.write) "file-read* file-write*" else "file-read*"});
         try write_filter(w, "subpath", item.path);
-        if (item.write and is_own_tree(profile.own, item.path)) try write_siblings(w, item.path);
         try w.writeAll(")\n");
         // A writable reveal holds the process's own sockets (its temp folder).
         if (item.write) {
@@ -175,11 +176,151 @@ pub fn write_quoted(w: *Writer, text: []const u8) Writer.Error!void {
     try w.writeByte('"');
 }
 
+const SiblingMatch = union(enum) {
+    none,
+    exact,
+    under: []const u8,
+};
+
 fn is_own_tree(own: []const []const u8, path: []const u8) bool {
     for (own) |tree| {
         if (std.mem.eql(u8, tree, path)) return true;
     }
     return false;
+}
+
+fn path_inside(path: []const u8, root: []const u8) bool {
+    if (std.mem.eql(u8, root, "/")) return path.len > 0 and path[0] == '/';
+    if (!std.mem.startsWith(u8, path, root)) return false;
+    return path.len == root.len or path[root.len] == '/';
+}
+
+fn sibling_match(path: []const u8, tree: []const u8) SiblingMatch {
+    if (path.len <= tree.len or !std.mem.startsWith(u8, path, tree)) return .none;
+    if (path[tree.len] != '.') return .none;
+    const rest = path[tree.len + 1 ..];
+    if (std.mem.findScalar(u8, rest, '/')) |slash| {
+        return .{ .under = path[0 .. tree.len + 1 + slash] };
+    }
+    return .exact;
+}
+
+fn parent_hidden_or_denied(profile: *const Profile, path: []const u8) bool {
+    const parent = std.fs.path.dirname(path) orelse return false;
+    for (profile.hide) |hide| {
+        if (hide.tree and path_inside(parent, hide.path)) return true;
+    }
+    for (profile.deny) |deny| {
+        if (path_inside(parent, deny.path)) return true;
+    }
+    for (profile.write_rules) |rule| {
+        if (!rule.write and path_inside(parent, rule.path)) return true;
+    }
+    return false;
+}
+
+fn needs_reveal_siblings(profile: *const Profile, item: Profile.Reveal) bool {
+    if (!item.write) return false;
+    if (!is_own_tree(profile.own, item.path)) return false;
+    if (std.mem.findAny(u8, item.path, "\"\n") != null) return false;
+    return parent_hidden_or_denied(profile, item.path);
+}
+
+fn match_reveal_sibling(profile: *const Profile, path: []const u8) SiblingMatch {
+    var under: ?[]const u8 = null;
+    for (profile.reveal) |item| {
+        if (!needs_reveal_siblings(profile, item)) continue;
+        switch (sibling_match(path, item.path)) {
+            .none => {},
+            .exact => return .exact,
+            .under => |prefix| if (under == null) {
+                under = prefix;
+            },
+        }
+    }
+    return if (under) |prefix| .{ .under = prefix } else .none;
+}
+
+/// Denies renames of any `<own>.<suffix>` folder that holds a hidden or denied child, so an own
+/// tree's `name.*` sibling write rule cannot move a hidden child out from under its rule.
+fn write_sibling_guards(w: *Writer, profile: *const Profile) Writer.Error!void {
+    if (profile.own.len == 0) return;
+    for (profile.deny) |deny| {
+        for (profile.own) |tree| {
+            switch (sibling_match(deny.path, tree)) {
+                .under => |prefix| {
+                    try w.writeAll("(deny file-write-unlink");
+                    try write_filter(w, "literal", prefix);
+                    try w.writeAll(")\n");
+                    break;
+                },
+                .none, .exact => {},
+            }
+        }
+    }
+    for (profile.hide) |hide| {
+        for (profile.own) |tree| {
+            switch (sibling_match(hide.path, tree)) {
+                .under => |prefix| {
+                    try w.writeAll("(deny file-write-unlink");
+                    try write_filter(w, "literal", prefix);
+                    try w.writeAll(")\n");
+                    break;
+                },
+                .none, .exact => {},
+            }
+        }
+    }
+}
+
+/// Reopens `name.*` atomic-write siblings for writable reveals of own trees whose parent folder
+/// is covered by a hide, deny or read-only rule, then re-denies any hidden or denied path that
+/// matches or sits under a sibling so a hide or deny always wins.
+fn write_reveal_siblings(w: *Writer, profile: *const Profile) Writer.Error!void {
+    var any = false;
+    for (profile.reveal) |item| {
+        if (!needs_reveal_siblings(profile, item)) continue;
+        if (!any) {
+            try w.writeAll("(allow file-read* file-write*");
+            any = true;
+        }
+        try write_siblings(w, item.path);
+    }
+    if (!any) return;
+    try w.writeAll(")\n");
+    for (profile.deny) |deny| {
+        switch (match_reveal_sibling(profile, deny.path)) {
+            .none => {},
+            .exact => {
+                try w.print(
+                    "(deny {s}",
+                    .{if (deny.read) "file-read* file-write*" else "file-write*"},
+                );
+                try write_filter(w, "subpath", deny.path);
+                try w.writeAll(")\n");
+            },
+            .under => |prefix| {
+                try w.writeAll("(deny file-write*");
+                try write_filter(w, "literal", prefix);
+                try w.writeAll(")\n");
+            },
+        }
+    }
+    for (profile.hide) |hide| {
+        switch (match_reveal_sibling(profile, hide.path)) {
+            .none => {},
+            .exact => {
+                try w.writeAll("(deny file-read* file-write*");
+                try write_filter(w, if (hide.tree) "subpath" else "literal", hide.path);
+                try w.writeAll(")\n");
+            },
+            .under => |prefix| {
+                try w.writeAll("(deny file-read* file-write*");
+                try write_filter(w, "literal", prefix);
+                try w.writeAll(")\n");
+            },
+        }
+    }
 }
 
 /// The regex filter of a tree's `name.*` siblings (atomic writes beside an own file). A path
@@ -430,8 +571,8 @@ test "sandbox seatbelt: read roots, hidden sockets, socket prefixes and the own 
     try testing.expect(std.mem.find(
         u8,
         own_rev_text,
-        "(allow file-read* file-write* (subpath \"/h/.claude.json\")" ++
-            " (regex #\"^/h/\\.claude\\.json\\.[^/]*$\"))\n",
+        "(allow file-read* file-write* (regex #\"^/h/\\.claude\\.json\\.[^/]*$\"))\n" ++
+            "(allow file-read* file-write* (subpath \"/h/.claude.json\"))\n",
     ) != null);
 
     // Read roots with nothing to read: only the root folder itself, no filterless allow.
@@ -440,6 +581,78 @@ test "sandbox seatbelt: read roots, hidden sockets, socket prefixes and the own 
     defer testing.allocator.free(empty_text);
     try testing.expectEqualStrings("(version 1)\n(allow default)\n(deny file-read*)\n" ++
         "(allow file-read* (literal \"/\"))\n", empty_text);
+}
+
+test "sandbox seatbelt: writable own reveal does not reopen a hidden sibling" {
+    // When parent `/h` is not hidden, no sibling regex is emitted after the hide of `/h/.claude.x`.
+    const sibling_hide: Profile = .{
+        .own = &.{ "/h/.claude", "/h/.claude.json" },
+        .hide = &.{.{ .path = "/h/.claude.x", .tree = true }},
+        .reveal = &.{
+            .{ .path = "/h/.claude", .write = true },
+            .{ .path = "/h/.claude.json", .write = true },
+        },
+        .net = .{ .mode = .on },
+    };
+    const sibling_text = try profile_text(&sibling_hide);
+    defer testing.allocator.free(sibling_text);
+    const hide_at = std.mem.find(
+        u8,
+        sibling_text,
+        "(deny file-read* file-write* (subpath \"/h/.claude.x\"))\n",
+    ) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(
+        u8,
+        sibling_text[hide_at..],
+        "(regex #\"^/h/\\.claude\\.[^/]*$\")",
+    ) == null);
+
+    // When both `/h` and `/h/.claude.x` are hidden, the sibling regex reopens `.claude.json.*`
+    // and `/h/.claude.x` is denied again after the regex so the hide wins.
+    const nested_hide: Profile = .{
+        .own = &.{ "/h/.claude", "/h/.claude.json" },
+        .hide = &.{
+            .{ .path = "/h", .tree = true },
+            .{ .path = "/h/.claude.x", .tree = true },
+        },
+        .reveal = &.{
+            .{ .path = "/h/.claude", .write = true },
+            .{ .path = "/h/.claude.json", .write = true },
+        },
+        .net = .{ .mode = .on },
+    };
+    const nested_text = try profile_text(&nested_hide);
+    defer testing.allocator.free(nested_text);
+    const regex_at = std.mem.findLast(
+        u8,
+        nested_text,
+        "(regex #\"^/h/\\.claude\\.[^/]*$\")",
+    ) orelse return error.TestUnexpectedResult;
+    const redeny_at = std.mem.findLast(
+        u8,
+        nested_text,
+        "(deny file-read* file-write* (subpath \"/h/.claude.x\"))\n",
+    ) orelse return error.TestUnexpectedResult;
+    try testing.expect(redeny_at > regex_at);
+
+    // A hidden path inside a sibling folder guards the sibling folder against rename.
+    const child_hide: Profile = .{
+        .own = &.{"/h/.claude"},
+        .hide = &.{.{ .path = "/h/.claude.x/secret", .tree = true }},
+        .reveal = &.{.{ .path = "/h/.claude", .write = true }},
+        .net = .{ .mode = .on },
+    };
+    const child_text = try profile_text(&child_hide);
+    defer testing.allocator.free(child_text);
+    try testing.expect(std.mem.find(
+        u8,
+        child_text,
+        "(deny file-write-unlink (literal \"/h/.claude.x\"))\n",
+    ) != null or std.mem.find(
+        u8,
+        child_text,
+        "(deny file-write* (literal \"/h/.claude.x\"))\n",
+    ) != null);
 }
 
 test "sandbox seatbelt: quoting and the wrapped argv" {

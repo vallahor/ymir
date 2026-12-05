@@ -261,6 +261,7 @@ const ClaudeResponse = struct {
 
 const ClaudeAccount = struct {
     tokenSource: ?[]const u8 = null,
+    apiKeySource: ?[]const u8 = null,
 };
 
 const ClaudeInit = struct {
@@ -269,7 +270,7 @@ const ClaudeInit = struct {
     models: []const ClaudeRow = &.{},
 };
 
-const TOKEN_SOURCE_NONE = "none";
+const ACCOUNT_SOURCE_NONE = "none";
 
 const ClaudeRow = struct {
     value: ?[]const u8 = null,
@@ -283,9 +284,9 @@ const ClaudeRow = struct {
 
 /// The list of one line of Claude's stdout when it is the `control_response` to
 /// `request_id`; null for any other line. An error reply or a reply without `models` is
-/// `BadOutput`. A reply whose `account.tokenSource` is `"none"` is `NotLoggedIn` so an
-/// unauthenticated default list never replaces the stored catalog. A row without `value` or with
-/// a bad id is dropped, not the list.
+/// `BadOutput`. A reply whose `account.tokenSource` is `"none"` and whose `account.apiKeySource`
+/// is absent or `"none"` is `NotLoggedIn` so an unauthenticated default list never replaces the
+/// stored catalog. A row without `value` or with a bad id is dropped, not the list.
 pub fn parse_claude_line(
     arena: Allocator,
     line: []const u8,
@@ -314,7 +315,13 @@ pub fn parse_claude_line(
     const init = response.response orelse return error.BadOutput;
     if (init.account) |account| {
         if (account.tokenSource) |source| {
-            if (std.mem.eql(u8, source, TOKEN_SOURCE_NONE)) return error.NotLoggedIn;
+            const no_api_key = if (account.apiKeySource) |key_source|
+                std.mem.eql(u8, key_source, ACCOUNT_SOURCE_NONE)
+            else
+                true;
+            if (std.mem.eql(u8, source, ACCOUNT_SOURCE_NONE) and no_api_key) {
+                return error.NotLoggedIn;
+            }
         }
     }
     return try claude_entries(arena, init);
@@ -1008,7 +1015,7 @@ test "model_catalog: an error reply or no reply is bad output" {
     try testing.expectError(error.BadOutput, parse_claude_initialize(arena, "not json\n", "r1"));
 }
 
-test "model_catalog: claude tokenSource none is NotLoggedIn" {
+test "model_catalog: claude tokenSource none is NotLoggedIn unless apiKeySource is set" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1018,6 +1025,34 @@ test "model_catalog: claude tokenSource none is NotLoggedIn" {
         "\"account\":{\"tokenSource\":\"none\"}," ++
         "\"models\":[{\"value\":\"fable\",\"displayName\":\"Fable\"}]}}}\n";
     try testing.expectError(error.NotLoggedIn, parse_claude_initialize(arena, none_line, "r1"));
+
+    const both_none_line =
+        "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\"," ++
+        "\"request_id\":\"r1\",\"response\":{\"claude_code_version\":\"2.1.336\"," ++
+        "\"account\":{\"tokenSource\":\"none\",\"apiKeySource\":\"none\"}," ++
+        "\"models\":[{\"value\":\"fable\",\"displayName\":\"Fable\"}]}}}\n";
+    try testing.expectError(
+        error.NotLoggedIn,
+        parse_claude_initialize(arena, both_none_line, "r1"),
+    );
+
+    const api_key_line =
+        "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\"," ++
+        "\"request_id\":\"r1\",\"response\":{\"claude_code_version\":\"2.1.336\"," ++
+        "\"account\":{\"tokenSource\":\"none\",\"apiKeySource\":\"/login managed key\"}," ++
+        "\"models\":[{\"value\":\"fable\",\"displayName\":\"Fable\"}]}}}\n";
+    const api_key_parsed = try parse_claude_initialize(arena, api_key_line, "r1");
+    try testing.expectEqual(@as(usize, 1), api_key_parsed.entries.len);
+    try testing.expectEqualStrings("fable", api_key_parsed.entries[0].id);
+
+    const helper_key_line =
+        "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\"," ++
+        "\"request_id\":\"r1\",\"response\":{\"claude_code_version\":\"2.1.336\"," ++
+        "\"account\":{\"tokenSource\":\"none\",\"apiKeySource\":\"apiKeyHelper\"}," ++
+        "\"models\":[{\"value\":\"fable\",\"displayName\":\"Fable\"}]}}}\n";
+    const helper_parsed = try parse_claude_initialize(arena, helper_key_line, "r1");
+    try testing.expectEqual(@as(usize, 1), helper_parsed.entries.len);
+    try testing.expectEqualStrings("fable", helper_parsed.entries[0].id);
 
     const oauth_line =
         "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\"," ++
