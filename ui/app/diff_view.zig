@@ -389,6 +389,9 @@ pub const Sizes = struct {
     tool_button: f32,
     /// A button of the stacked or split pair.
     segment: f32,
+    /// Minimum text widths for the source picker and head branch before compact two-row mode.
+    source_min: f32,
+    head_min: f32,
     /// The widest head branch name, and the pane width up to which "vs" replaces the arrow.
     head_max: f32,
     narrow: f32,
@@ -413,6 +416,8 @@ pub const Sizes = struct {
         .label_button = 26,
         .tool_button = 24,
         .segment = 20,
+        .source_min = 48,
+        .head_min = 48,
         .head_max = 192,
         .narrow = 320,
         .row = 32,
@@ -435,6 +440,8 @@ pub const Sizes = struct {
         .label_button = 1,
         .tool_button = 2,
         .segment = 2,
+        .source_min = 6,
+        .head_min = 4,
         .head_max = 20,
         .narrow = 36,
         .row = 1,
@@ -915,7 +922,13 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
     const pane_id = try ctx.make_id(@src(), .none);
     const pane = try elements.open(ctx).begin_and_close(ctx, div().with_id(pane_id)
         .tag("diff_view").flex_col().w(.grow).h(.grow));
-    const pane_width = if (ctx.box_of(pane_id)) |box| box.width else sizes.narrow + 1;
+    const cell_border: f32 = if (ctx.metrics.unit == .cell) blk: {
+        if (ctx.box_of(pane_id)) |box| {
+            if (box.width < width and width - box.width <= 1) break :blk width - box.width;
+        }
+        break :blk 0;
+    } else 0;
+    const pane_width = @max(width - cell_border, 0);
     const action = try panel_strip(view, ctx, sizes, maxed, options.files, options.terminals);
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     if (try draw_toolbar(view, ctx, sizes, pane_width, width)) ctx.refresh(@src());
@@ -1422,178 +1435,111 @@ pub fn empty_state_text(view: *const DiffView, buffer: *[192]u8) []const u8 {
     return std.mem.print(buffer, "No changes vs {s}", .{base_name}) catch "No changes vs HEAD";
 }
 
-/// Measure controls only: source details must never consume their width budget.
-/// reference: src/gui/app_panel.odin:449-481 (worker_toolbar_width)
-pub fn worker_toolbar_width(view: *const DiffView, ctx: *const Context, sizes: Sizes) f32 {
-    const scale = if (ctx.metrics.unit == .pixel) ctx.metrics.line / PIXEL_LINE else 1;
-    var label_buffer: [SOURCE_LABEL_BYTES_MAX]u8 = undefined;
-    const source = source_label(&label_buffer, view);
-    var w: f32 = ctx.text_advance(.ui, source) + ctx.text_advance(.small, "▾") + 16 * scale;
-    var n: u32 = 2; // source and grow spacer
-    if (view.count > 0) {
-        const t = view.totals();
-        var add_buf: [COUNT_BYTES_MAX]u8 = undefined;
-        var del_buf: [COUNT_BYTES_MAX]u8 = undefined;
-        w += ctx.text_advance(.mono, DiffStat.signed(&add_buf, '+', t.add)) +
-            ctx.text_advance(.mono, DiffStat.signed(&del_buf, '-', t.del)) +
-            2 * scale;
-        n += 3;
-        w += sizes.tool_button;
-        n += 1;
-    }
-    if (!view.pick.recorded()) {
-        w += sizes.tool_button;
-        n += 1;
-        if (view.stale) {
-            w += ctx.text_advance(.small, STALE_LABEL);
-            n += 1;
-        }
-    }
-    // Segmented pair + wrap + ws + tree.
-    w += 2 * sizes.segment + 6 * scale + 3 * sizes.tool_button;
-    n += 4;
-    if (view.tests_count > 0) {
-        w += sizes.tool_button;
-        n += 1;
-    }
-    return w + (12 + @as(f32, @floatFromInt(n - 1)) * 4) * scale;
-}
+/// Layout widths of the toolbar's non-shrinking clusters, measured from Clay's own boxes.
+const ToolbarMeasure = struct {
+    content_key: u64 = 0,
+    measured: bool = false,
+    right_id: ymui.Id = .none,
+    views_id: ymui.Id = .none,
+    branches_id: ymui.Id = .none,
+    head_id: ymui.Id = .none,
+    right_width: f32 = 0,
+    views_width: f32 = 0,
+    branches_fixed: f32 = 0,
+};
 
-const ELLIPSIS = "…";
-/// The source label keeps this many logical pixels of text before the head branch shrinks.
-const SOURCE_TEXT_MIN = 48;
-
-/// How the toolbar fits its pane: two rows or one, the room of the source label's text and
-/// the width of the head branch's box.
+/// How the toolbar fits its pane: one row or two compact rows, the source Picker's outer max
+/// width (0 = unlimited), and the head branch box width.
 const ToolbarFit = struct {
     compact: bool,
-    source: []const u8,
-    source_room: f32,
+    source_max: f32,
     head_width: f32,
 };
 
-/// The children of a toolbar row: their widths and their count.
-const RowWidth = struct {
-    width: f32 = 0,
-    count: u32 = 0,
-
-    fn add(row: *RowWidth, width: f32) void {
-        row.width += width;
-        row.count += 1;
-    }
-
-    fn total(row: RowWidth, pad: f32, gap: f32) f32 {
-        assert(row.count > 0);
-        return 2 * pad + row.width + gap * @as(f32, @floatFromInt(row.count - 1));
-    }
-};
-
-/// Measures the toolbar's rows. The main pane keeps one row that clips at its edge, and no
-/// control shrinks (src/gui/app_panel.odin:282, :312-329; a clipping Clay row does not compress
-/// its children, src/vendor/clay/clay.h:2404-2409). In a worker pane the views move to a second
-/// row when one row does not fit (:282, toolbar_rows :312-343); where the first row is still
-/// too wide, the source label ellipsizes.
+/// Fits the toolbar to `pane_width` using Clay's measured cluster widths: the head branch and
+/// source label ellipsize first down to their minimums, then the view toggles move to a second
+/// compact row so the right cluster (counts, stale, refresh, expand/collapse) never clips.
+/// reference: src/gui/app_panel.odin:279-445 (toolbar_rows, toolbar_items, toolbar_views)
 fn toolbar_fit(
     view: *const DiffView,
     ctx: *const Context,
     sizes: Sizes,
     pane_width: f32,
     source: []const u8,
+    measure: *const ToolbarMeasure,
 ) ToolbarFit {
     const m = &ctx.metrics;
-    const head_label = ctx.label_size(.{ .role = .small, .style = .caption }, view.head());
-    const head_full = @min(
-        m.text_width(head_label.width) + m.gap(.label_overhang),
-        sizes.head_max,
-    );
-    var fit: ToolbarFit = .{
-        .compact = false,
-        .source = source,
-        .source_room = std.math.inf(f32),
-        .head_width = head_full,
+    const has_branches = view.head_len > 0 and !view.worker.active;
+    const head_full: f32 = if (has_branches) blk: {
+        const label = ctx.label_size(.{ .role = .small, .style = .caption }, view.head());
+        break :blk @min(m.text_width(label.width) + m.gap(.label_overhang), sizes.head_max);
+    } else 0;
+    if (!measure.measured) {
+        return .{ .compact = false, .source_max = 0, .head_width = head_full };
+    }
+    const gap = m.gap(if (m.unit == .pixel) .sm else .xs);
+    const inner = @max(pane_width - 2 * m.gap(.toolbar_pad), 0);
+    const body: ymui.metrics.LabelType = .{ .role = .ui, .style = .body };
+    const source_chrome = Picker.chrome_width(ctx);
+    const source_text = m.text_width(ctx.label_size(body, source).width);
+    const source_full = source_chrome + source_text;
+    const source_min = source_chrome + @min(source_text, sizes.source_min);
+    const head_min: f32 = if (has_branches) @min(head_full, sizes.head_min) else 0;
+    const row1_gaps: f32 = if (has_branches) 3 * gap else 2 * gap;
+    const row1_fixed = measure.right_width + measure.branches_fixed + row1_gaps;
+    const one_row_fixed = row1_fixed + gap + measure.views_width;
+    const compact = one_row_fixed + source_min + head_min > inner;
+    const avail = @max(inner - (if (compact) row1_fixed else one_row_fixed), 0);
+    if (avail >= source_full + head_full) {
+        return .{ .compact = compact, .source_max = 0, .head_width = head_full };
+    }
+    var deficit = (source_full + head_full) - avail;
+    var head_w = head_full;
+    var source_w = source_full;
+    const head_cut = @min(deficit, @max(head_w - head_min, 0));
+    head_w -= head_cut;
+    deficit -= head_cut;
+    const source_cut = @min(deficit, @max(source_w - source_min, 0));
+    source_w -= source_cut;
+    deficit -= source_cut;
+    if (deficit > 0) {
+        const head_extra = @min(deficit, head_w);
+        head_w -= head_extra;
+        deficit -= head_extra;
+        const source_extra = @min(deficit, @max(source_w - source_chrome, 0));
+        source_w -= source_extra;
+    }
+    return .{
+        .compact = compact,
+        .source_max = if (source_w < source_full) source_w else 0,
+        .head_width = head_w,
     };
-    if (m.unit != .pixel) return fit;
-    if (!view.worker.active) return fit;
-    const gap = m.gap(.sm);
-    const small_icon = command_icon_side(ctx, .small);
-    const picker = m.gap(.picker_lead) + gap + small_icon + m.gap(.picker_tail);
-    const source_label_size = ctx.label_size(.{ .role = .ui, .style = .body }, source);
-    const source_text = m.text_width(source_label_size.width);
-    var first: RowWidth = .{};
-    first.add(picker + source_text);
-    first.add(0); // the spacer
-    if (view.count > 0) {
-        const t = view.totals();
-        var add_buffer: [COUNT_BYTES_MAX]u8 = undefined;
-        var del_buffer: [COUNT_BYTES_MAX]u8 = undefined;
-        const stat: ymui.metrics.LabelType = .{ .role = .mono, .style = .stat };
-        var counts_width: f32 = 0;
-        if (t.add > 0) {
-            const add_text = DiffStat.signed(&add_buffer, '+', t.add);
-            counts_width += m.text_width(ctx.label_size(stat, add_text).width);
-        }
-        if (t.del > 0) {
-            if (t.add > 0) counts_width += gap;
-            const del_text = DiffStat.signed(&del_buffer, '-', t.del);
-            counts_width += m.text_width(ctx.label_size(stat, del_text).width);
-        }
-        first.add(counts_width);
-        first.add(m.gap(.xs));
-    }
-    if (view.stale and !view.pick.recorded()) {
-        first.add(m.text_width(ctx.label_size(.{ .role = .small }, STALE_LABEL).width));
-    }
-    first.add(sizes.tool_button); // refresh
-    if (view.count > 0) first.add(sizes.tool_button); // expand or collapse all
-    var one = first;
-    one.add(3 * m.gap(.xs) + 2 * sizes.segment);
-    one.add(sizes.tool_button); // wrap
-    one.add(sizes.tool_button); // whitespace
-    if (view.tests_count > 0) one.add(sizes.tool_button);
-    one.add(sizes.tool_button); // tree
-    const pad = m.gap(.toolbar_pad);
-    fit.compact = worker_toolbar_width(view, ctx, sizes) > pane_width;
-    const excess = (if (fit.compact) first else one).total(pad, gap) - pane_width;
-    if (excess <= 0) return fit;
-    const scale = m.line / PIXEL_LINE;
-    const source_cut = @min(excess, @max(source_text - SOURCE_TEXT_MIN * scale, 0));
-    fit.source_room = source_text - source_cut;
-    return fit;
 }
 
-/// The side of an icon label of `size` in a pixel frame (ymui measures icons by this rule).
-fn command_icon_side(ctx: *const Context, size: ymui.command.IconSize) f32 {
-    assert(ctx.metrics.unit == .pixel);
-    return size.pixels(.chevron_down) * ctx.metrics.line / 20;
-}
-
-/// Keeps the head of `text` with "…" so that it fits in `max_width`, at a UTF-8 boundary.
-fn clip_head_utf8(
+/// Harvests the toolbar cluster widths from Clay's previous layout pass when the content matches.
+fn sync_toolbar_measure(
     ctx: *const Context,
-    kind: ymui.metrics.LabelType,
-    text: []const u8,
-    max_width: f32,
-    buffer: []u8,
-) []const u8 {
-    assert(text.len + ELLIPSIS.len <= buffer.len);
-    const m = &ctx.metrics;
-    if (m.text_width(ctx.label_size(kind, text).width) <= max_width) return text;
-    var lo: usize = 0;
-    var hi: usize = text.len;
-    // The longest head that fits: `lo` fits, `hi + 1` does not.
-    while (lo < hi) {
-        var mid = (lo + hi + 1) / 2;
-        while (mid > lo and mid < text.len and (text[mid] & 0xC0) == 0x80) mid -= 1;
-        if (mid == lo) break;
-        @memcpy(buffer[0..mid], text[0..mid]);
-        @memcpy(buffer[mid..][0..ELLIPSIS.len], ELLIPSIS);
-        const width = m.text_width(ctx.label_size(kind, buffer[0 .. mid + ELLIPSIS.len]).width);
-        if (width <= max_width) lo = mid else hi = mid - 1;
+    measure: *ToolbarMeasure,
+    content_key: u64,
+    has_branches: bool,
+) void {
+    if (measure.content_key != content_key) {
+        measure.* = .{ .content_key = content_key };
+        return;
     }
-    while (lo > 0 and lo < text.len and (text[lo] & 0xC0) == 0x80) lo -= 1;
-    @memcpy(buffer[0..lo], text[0..lo]);
-    @memcpy(buffer[lo..][0..ELLIPSIS.len], ELLIPSIS);
-    return buffer[0 .. lo + ELLIPSIS.len];
+    if (measure.measured) return;
+    const right_box = ctx.box_of(measure.right_id) orelse return;
+    const views_box = ctx.box_of(measure.views_id) orelse return;
+    var branches_fixed: f32 = 0;
+    if (has_branches) {
+        const branches_box = ctx.box_of(measure.branches_id) orelse return;
+        const head_box = ctx.box_of(measure.head_id) orelse return;
+        branches_fixed = @max(branches_box.width - head_box.width, 0);
+    }
+    measure.right_width = right_box.width;
+    measure.views_width = views_box.width;
+    measure.branches_fixed = branches_fixed;
+    measure.measured = true;
 }
 
 /// Draws the toolbar (one row normally, two compact rows when a pane is narrow);
@@ -1608,17 +1554,37 @@ fn draw_toolbar(
 ) Error!bool {
     const before = controls(view);
     const totals = view.totals();
+    const has_branches = view.head_len > 0 and !view.worker.active;
+    const narrow = pane_width <= sizes.narrow;
+    const toolbar_id = try ctx.make_id(@src(), .none);
+    const measure = try ctx.state(ToolbarMeasure, toolbar_id, 0, .{});
+    const content_key = view_key.hash(.{ .toolbar_measure = .{
+        .unit = @backingInt(ctx.metrics.unit),
+        .line = ctx.metrics.line,
+        .density = ctx.metrics.density,
+        .has_files = view.count > 0,
+        .added = totals.add,
+        .deleted = totals.del,
+        .stale = view.stale and !view.pick.recorded(),
+        .tests_present = view.tests_count > 0,
+        .has_branches = has_branches,
+        .base = if (has_branches) view.base() else "",
+        .narrow = has_branches and narrow,
+    } });
+    sync_toolbar_measure(ctx, measure, content_key, has_branches);
+    if (!measure.measured) ctx.redo_frame(@src());
+
     var label_buffer: [SOURCE_LABEL_BYTES_MAX]u8 = undefined;
-    const fit = toolbar_fit(view, ctx, sizes, pane_width, source_label(&label_buffer, view));
+    const source = source_label(&label_buffer, view);
+    const fit = toolbar_fit(view, ctx, sizes, pane_width, source, measure);
     const compact = fit.compact;
-    var fit_buffer: [SOURCE_LABEL_BYTES_MAX + ELLIPSIS.len]u8 = undefined;
-    const body: ymui.metrics.LabelType = .{ .role = .ui, .style = .body };
-    const source = clip_head_utf8(ctx, body, fit.source, fit.source_room, &fit_buffer);
     const key = view_key.hash(.{ .toolbar = .{
         .source = source,
+        .source_max = fit.source_max,
         .width = width,
+        .pane_width = pane_width,
         .head_width = fit.head_width,
-        .narrow = pane_width <= sizes.narrow,
+        .narrow = narrow,
         .head = view.head(),
         .base = view.base(),
         .has_files = view.count > 0,
@@ -1627,6 +1593,7 @@ fn draw_toolbar(
         .controls = before,
         .tests_present = view.tests_count > 0,
         .compact = compact,
+        .measured = measure.measured,
         .loading = view.loading,
         .spin_ms = if (view.loading) ctx.now_ms else 0,
         .stale = view.stale,
@@ -1637,38 +1604,41 @@ fn draw_toolbar(
         .pane_width = pane_width,
         .head_width = fit.head_width,
         .source = source,
+        .source_max = fit.source_max,
         .totals = totals,
         .part = .all,
     };
+    const cells = ctx.metrics.unit == .cell;
+    const row_gap: ymui.metrics.Space = if (cells) .xs else .sm;
     const bottom_line: ymui.element.Sides = .{ .left = false, .right = false, .top = false };
     if (compact) {
         const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .tag("diff_toolbar_compact").flex_col().w(.grow));
         defer column.end(ctx);
         const first = try elements.open(ctx).begin_and_close(ctx, toolbar_row(sizes).at(@src())
-            .tag("diff_toolbar").border(.thin).border_sides(bottom_line));
+            .tag("diff_toolbar").py(if (cells) .sm else .none).gap(row_gap)
+            .border(.thin).border_sides(bottom_line).overlay_border());
         pass.part = .items;
-        try mount_toolbar(ctx, &pass);
+        try mount_toolbar(ctx, &pass, measure);
         first.end(ctx);
         // The second row has no border (app_panel.odin:330-342).
         const second = try elements.open(ctx).begin_and_close(ctx, toolbar_row(sizes)
-            .at(@src()).tag("diff_toolbar_row2"));
+            .at(@src()).tag("diff_toolbar_row2").gap(row_gap));
         pass.part = .views;
-        try mount_toolbar(ctx, &pass);
+        try mount_toolbar(ctx, &pass, measure);
         second.end(ctx);
         try tool_tips(view, ctx);
         return !std.meta.eql(before, controls(view));
     }
 
-    const cells = ctx.metrics.unit == .cell;
     // The bottom border must not move the single terminal row above its clip; in pixels it
     // takes no room.
     const row = try elements.open(ctx).begin_and_close(ctx, toolbar_row(sizes).at(@src())
-        .tag("diff_toolbar").py(if (cells) .sm else .none).gap(if (cells) .xs else .sm)
+        .tag("diff_toolbar").py(if (cells) .sm else .none).gap(row_gap)
         .border(.thin).border_sides(bottom_line).overlay_border());
     if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
-        try mount_toolbar(ctx, &pass);
+        try mount_toolbar(ctx, &pass, measure);
     } else {
         row.end(ctx);
         try tool_tips(view, ctx);
@@ -1692,15 +1662,16 @@ const ToolbarPass = struct {
     pane_width: f32,
     head_width: f32,
     source: []const u8,
+    source_max: f32,
     totals: DiffView.Totals,
     /// A compact toolbar puts the items and the views on two rows.
     part: enum { items, views, all },
-    head_buffer: [BRANCH_BYTES_MAX + ELLIPSIS.len]u8 = undefined,
+    head_buffer: [BRANCH_BYTES_MAX + Picker.ELLIPSIS.len]u8 = undefined,
 };
 const ToolbarCx = elements.Cx(ToolbarPass);
 
 /// Draws one part of the toolbar into the open row and keeps the ids of its controls.
-fn mount_toolbar(ctx: *Context, pass: *ToolbarPass) Error!void {
+fn mount_toolbar(ctx: *Context, pass: *ToolbarPass, measure: *ToolbarMeasure) Error!void {
     const view = pass.view;
     if (pass.part != .views) view.wants_refresh = false;
     try elements.mount(ctx, ToolbarPass, pass, render_toolbar);
@@ -1712,6 +1683,9 @@ fn mount_toolbar(ctx: *Context, pass: *ToolbarPass) Error!void {
         ids.set(.counts, ctx.find_tag("diff_counts") orelse .none);
         ids.set(.refresh, ctx.find_tag("refresh") orelse .none);
         ids.set(.all, ctx.find_tag("all") orelse .none);
+        measure.right_id = ctx.find_tag("diff_toolbar_right") orelse .none;
+        measure.branches_id = ctx.find_tag("diff_toolbar_branches") orelse .none;
+        measure.head_id = ctx.find_tag("head") orelse .none;
     }
     if (pass.part != .items) {
         ids.set(.stacked, ctx.find_tag("stacked") orelse .none);
@@ -1721,6 +1695,7 @@ fn mount_toolbar(ctx: *Context, pass: *ToolbarPass) Error!void {
         const tests = if (view.tests_count > 0) ctx.find_tag("tests") orelse .none else .none;
         ids.set(.tests, tests);
         ids.set(.tree, ctx.find_tag("tree") orelse .none);
+        measure.views_id = ctx.find_tag("diff_toolbar_views") orelse .none;
     }
 }
 
@@ -1730,32 +1705,38 @@ fn render_toolbar(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) 
     const sizes = pass.sizes;
     const m = window.metrics_of();
     const gap: ymui.metrics.Space = if (m.unit == .pixel) .sm else .xs;
-    var row = div().flex_row().w(.grow).h(.grow).gap(gap).items_center();
+    var row = div().flex_row().w(.{ .percent = 1.0 }).h(.grow).gap(gap).items_center();
     if (pass.part == .views) return row.child(toolbar_views(pass, window, cx));
-    row = row.child(Picker.new("source").tag("source").label(pass.source).no_tab_stop()
-        .h(.{ .fixed = sizes.label_button }).on_click(cx.listener(toggle_source_menu)));
-    if (view.head_len > 0 and !view.worker.active) row = toolbar_branches(pass, window, cx, row);
+    var source_picker = Picker.new("source").tag("source").label(pass.source).no_tab_stop()
+        .h(.{ .fixed = sizes.label_button }).on_click(cx.listener(toggle_source_menu));
+    if (pass.source_max > 0) source_picker = source_picker.max_w(pass.source_max);
+    row = row.child(source_picker);
+    if (view.head_len > 0 and !view.worker.active) {
+        row = row.child(toolbar_branches(pass, window, cx, gap));
+    }
     row = row.child(div().flex_1());
+    var right = div().tag("diff_toolbar_right").flex_row().gap(gap).items_center();
     if (view.count > 0) {
         const stat = DiffStat.new(pass.totals.add, pass.totals.del, m.gap(.sm));
-        row = row.child(div().tag("diff_counts").flex_row().items_center().child(stat))
+        right = right.child(div().tag("diff_counts").flex_row().items_center().child(stat))
             .child(Gap.w(m.gap(.xs)));
     }
     const stale = view.stale and !view.pick.recorded();
     if (stale) {
-        row = row.child(elements.text(STALE_LABEL).text_role(.small).text_color(.warning)
+        right = right.child(elements.text(STALE_LABEL).text_role(.small).text_color(.warning)
             .whitespace_nowrap());
     }
     // While a load runs the loader turns in place of refresh (src/gui/app_panel.odin:153).
     const refresh = IconButton.fixed("refresh", .refresh, sizes.tool_button)
         .loading(view.loading)
         .selected(stale and !view.loading);
-    row = row.child(refresh.tag("refresh").no_tab_stop().on_click(cx.listener(refresh_now)));
+    right = right.child(refresh.tag("refresh").no_tab_stop().on_click(cx.listener(refresh_now)));
     if (view.count > 0) {
         const icon: Icon = if (view.any_open()) .collapse_all else .expand_all;
-        row = row.child(IconButton.fixed("all", icon, sizes.tool_button).tag("all")
+        right = right.child(IconButton.fixed("all", icon, sizes.tool_button).tag("all")
             .no_tab_stop().on_click(cx.listener(toggle_all)));
     }
+    row = row.child(right);
     if (pass.part == .items) return row;
     return row.child(toolbar_views(pass, window, cx));
 }
@@ -1766,26 +1747,28 @@ fn toolbar_branches(
     pass: *ToolbarPass,
     window: *elements.Window,
     cx: *ToolbarCx,
-    row: Element,
+    gap: ymui.metrics.Space,
 ) Element {
     const view = pass.view;
     const ctx = window.context();
     const caption: ymui.metrics.LabelType = .{ .role = .small, .style = .caption };
-    const room = pass.head_width - ctx.metrics.gap(.label_overhang);
-    const head = clip_head_utf8(ctx, caption, view.head(), room, &pass.head_buffer);
-    const head_text = if (head.len > ELLIPSIS.len)
+    const room = @max(pass.head_width - ctx.metrics.gap(.label_overhang), 0);
+    const head = Picker.clip_head_utf8(ctx, caption, view.head(), room, &pass.head_buffer);
+    const head_text = if (head.len > Picker.ELLIPSIS.len)
         elements.text(head).text_role(.small).type_style(.caption).text_color(.muted)
             .whitespace_nowrap()
     else
         Element.none;
+    var head_box = div().tag("head").w(.{ .fixed = pass.head_width }).overflow_x_hidden()
+        .child(head_text);
+    if (head.ptr != view.head().ptr) head_box = head_box.tooltip(view.head());
     const join = if (pass.pane_width <= pass.sizes.narrow)
         elements.text("vs").text_role(.small).text_color(.faint).whitespace_nowrap()
     else
         ymui.components.Icon.new(.arrow_right).text_role(.small).text_color(.faint)
             .icon_size(.small);
-    return row
-        .child(div().tag("head").w(.{ .fixed = pass.head_width }).overflow_x_hidden()
-            .child(head_text))
+    return div().tag("diff_toolbar_branches").flex_row().gap(gap).items_center()
+        .child(head_box)
         .child(join)
         .child(Picker.new("base").tag("base").label(view.base()).text_role(.small)
         .no_tab_stop().h(.{ .fixed = pass.sizes.label_button })
@@ -1825,7 +1808,7 @@ fn toolbar_views(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) E
     const gap: ymui.metrics.Space = if (window.metrics_of().unit == .pixel) .sm else .xs;
     // Whitespace is a Git flag of the Branch source: recorded patches are what they are.
     const branch = view.pick == .changes;
-    var row = div().flex_row().gap(gap).items_center()
+    var row = div().tag("diff_toolbar_views").flex_row().gap(gap).items_center()
         .child(
             div().tag("views").flex_row().p(.xs).gap(.xs).bg(.background).rounded(.card)
                 .items_center()
@@ -2976,7 +2959,7 @@ test "diff view: file_status badges, test-file filter, worker toolbar width, and
         .measure = .of(&measure),
     });
     defer ymui.context.cancel(ctx);
-    try std.testing.expect(worker_toolbar_width(&view, ctx, Sizes.of(&ctx.metrics)) > 0);
+    try std.testing.expect(Picker.chrome_width(ctx) > 0);
 }
 
 // reference: src/gui/app_worker_git_test.odin:135 (source_label(.Branch) of a shared worker);

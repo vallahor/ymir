@@ -218,7 +218,7 @@ instance with `Clipboard.COMPONENT_TAG` (`"clipboard"`).
 A picker trigger: its text and a chevron on the subtle look. A click opens the caller's menu.
 The small role takes the caption face.
 
-- Chain: `Picker.new(name)`, `.label`, `.text_role`, `.h`, `.no_tab_stop`, `.on_click`.
+- Chain: `Picker.new(name)`, `.label`, `.max_w`, `.text_role`, `.h`, `.no_tab_stop`, `.on_click`.
 
 ```zig
 // ui/app/diff_view.zig:1949-1950

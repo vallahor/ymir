@@ -18,7 +18,9 @@ pub const Title = struct {
 
 pub const Toolbar = struct {
     source: []const u8,
+    source_max: f32,
     width: f32,
+    pane_width: f32,
     /// The head branch's box: it shrinks in a narrow pane.
     head_width: f32,
     narrow: bool,
@@ -30,11 +32,26 @@ pub const Toolbar = struct {
     controls: [6]bool,
     tests_present: bool,
     compact: bool,
+    measured: bool,
     /// Refresh spins: a load waits. The time below is 0 both ways when the clock reads 0.
     loading: bool,
     /// The time while Refresh spins: each frame draws its next step.
     spin_ms: u64,
     stale: bool,
+};
+
+pub const ToolbarMeasure = struct {
+    unit: u8,
+    line: f32,
+    density: f32,
+    has_files: bool,
+    added: u64,
+    deleted: u64,
+    stale: bool,
+    tests_present: bool,
+    has_branches: bool,
+    base: []const u8,
+    narrow: bool,
 };
 
 pub const Composer = struct {
@@ -50,7 +67,13 @@ pub const Composer = struct {
 };
 
 pub const Search = struct { width: f32, active_only: bool };
-pub const Key = union(enum) { title: Title, toolbar: Toolbar, composer: Composer, search: Search };
+pub const Key = union(enum) {
+    title: Title,
+    toolbar: Toolbar,
+    toolbar_measure: ToolbarMeasure,
+    composer: Composer,
+    search: Search,
+};
 
 pub fn hash(key: Key) u64 {
     var state = std.hash.Wyhash.init(0);

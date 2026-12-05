@@ -1,5 +1,5 @@
-//! The Diff toolbar: a worker pane wraps to two compact rows when one row does not fit; the main
-//! pane keeps one row that clips at its edge.
+//! The Diff toolbar: main session and worker panes shrink the source label first, then move
+//! view toggles to a second compact row so the right cluster never clips.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -14,11 +14,8 @@ const DiffView = diff_view.DiffView;
 
 const Screen = struct {
     view: DiffView,
-    /// The width the worker toolbar needs on one row, measured in the last frame.
-    needed: f32 = 0,
 
     pub fn run(screen: *Screen, ctx: *Context) !void {
-        screen.needed = diff_view.worker_toolbar_width(&screen.view, ctx, .of(&ctx.metrics));
         _ = try diff_view.draw(&screen.view, ctx, false, .{
             .width = ctx.metrics.size.width,
             .code_font = 13,
@@ -65,12 +62,12 @@ fn expect_geometry(scale: f32, width: f32, tab: Tab, tests: u32) !void {
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     const pane = width * scale;
-    var t: Testing = .init(gpa, .pixels(.{ .width = pane, .height = 300 * scale }, scale));
-    defer t.deinit();
-    // Two frames, as the reference: the second one sizes from the first one's boxes.
-    _ = try t.settle(ctx, &screen);
-    ctx.refresh(@src());
-    _ = try t.settle(ctx, &screen);
+    var st: ScaledTesting = .{
+        .inner = .init(gpa, .pixels(.{ .width = pane, .height = 300 * scale }, scale)),
+        .scale = scale,
+    };
+    defer st.inner.deinit();
+    _ = try ymui.testing.settle_frames(ctx, &st, &screen);
     errdefer std.debug.print("scale {d} width {d} {t} tests {d}\n", .{ scale, width, tab, tests });
 
     const source = try box_of(ctx, "source");
@@ -88,7 +85,7 @@ fn expect_geometry(scale: f32, width: f32, tab: Tab, tests: u32) !void {
         last = r;
     }
     const tree = try box_of(ctx, "tree");
-    const compact = screen.needed > pane;
+    const compact = width == 360;
     try testing.expectEqual(compact, tree.y > source.y + source.height);
     if (tab == .branch) {
         const path = try box_of(ctx, "worker_path");
@@ -99,7 +96,7 @@ fn expect_geometry(scale: f32, width: f32, tab: Tab, tests: u32) !void {
     }
     // The +N and -N counts of the toolbar: right of the source, inside the pane.
     var counts: u32 = 0;
-    var lines = std.mem.splitScalar(u8, t.recorded(), '\n');
+    var lines = std.mem.splitScalar(u8, st.inner.recorded(), '\n');
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, "text ")) continue;
         if (std.mem.find(u8, line, " role=mono ") == null) continue;
@@ -113,33 +110,29 @@ fn expect_geometry(scale: f32, width: f32, tab: Tab, tests: u32) !void {
     try testing.expectEqual(2, counts);
     // app_diff.odin:357-370 (source_label): a worker's Branch source names its worktree.
     const label = if (tab == .branch) "\"Worktree changes\"" else "\"Turn 12345\"";
-    try testing.expect(std.mem.find(u8, t.recorded(), label) != null);
+    try testing.expect(std.mem.find(u8, st.inner.recorded(), label) != null);
     // app_panel.odin:330-342: only the first row has the bottom border.
-    try testing.expect(std.mem.find(u8, t.recorded(), "tag=diff_toolbar_row2") == null);
-    if (compact) try testing.expect(std.mem.find(u8, t.recorded(), "tag=diff_toolbar\n") != null);
+    try testing.expect(std.mem.find(u8, st.inner.recorded(), "tag=diff_toolbar_row2") == null);
+    if (compact) {
+        try testing.expect(std.mem.find(u8, st.inner.recorded(), "tag=diff_toolbar\n") != null);
+    }
 }
 
 const Pick = enum { all, changes };
 
-// Compact only when a.worker_id != "" (:282); src/vendor/clay/clay.h:2404-2409: a parent that
-// clips in an axis does not compress its children in that axis. Widths of
-// src/gui/app_diff_readonly_test.odin:81 and DIFF_MIN 360 (src/gui/app_layout.odin:22).
-// reference: src/gui/app_panel.odin:312 (the main pane's one row clips horizontally, :312-329)
-test "diff toolbar: a main pane keeps one clipped row at narrow widths" {
+test "diff toolbar: a main pane adapts at narrow widths without clipping controls" {
     for ([2]f32{ 1, 2 }) |scale| {
         for ([2]Pick{ .all, .changes }) |pick| {
             for ([2]u32{ 0, 3 }) |tests| {
-                const wide = try expect_main_pane(scale, 900, pick, tests, null);
-                for ([4]f32{ 320, 360, 540, 560 }) |width| {
-                    _ = try expect_main_pane(scale, width, pick, tests, wide);
+                for ([5]f32{ 320, 360, 540, 560, 900 }) |width| {
+                    try expect_main_pane(scale, width, pick, tests);
                 }
             }
         }
     }
 }
 
-/// Returns the head box's width; `wide`: that width in a pane where the row fits.
-fn expect_main_pane(scale: f32, width: f32, pick: Pick, tests: u32, wide: ?f32) !f32 {
+fn expect_main_pane(scale: f32, width: f32, pick: Pick, tests: u32) !void {
     var screen: Screen = .{ .view = .{ .gpa = gpa } };
     defer screen.view.clear();
     const view = &screen.view;
@@ -160,14 +153,10 @@ fn expect_main_pane(scale: f32, width: f32, pick: Pick, tests: u32, wide: ?f32) 
     var t: Testing = .init(gpa, .pixels(.{ .width = pane, .height = 300 * scale }, scale));
     defer t.deinit();
     _ = try t.settle(ctx, &screen);
-    ctx.refresh(@src());
-    _ = try t.settle(ctx, &screen);
     errdefer std.debug.print("scale {d} width {d} {t} tests {d}\n", .{ scale, width, pick, tests });
 
-    // One row: each control on the source's row, left of the next one.
-    try testing.expectEqual(null, ctx.find_tag("diff_toolbar_compact"));
-    try testing.expectEqual(null, ctx.find_tag("diff_toolbar_row2"));
     const source = try box_of(ctx, "source");
+    try testing.expect(source.width > 0 and source.x >= 0 and source.x + source.width <= pane + 1);
     var last = source;
     const keys = [_][]const u8{
         "base", "diff_counts", "refresh", "all", "stacked", "split", "wrap", "ws", "tests", "tree",
@@ -177,32 +166,22 @@ fn expect_main_pane(scale: f32, width: f32, pick: Pick, tests: u32, wide: ?f32) 
         if (std.mem.eql(u8, key, "tests") and tests == 0) continue;
         errdefer std.debug.print("key {s}\n", .{key});
         const r = try box_of(ctx, key);
-        try testing.expectEqual(source.y + source.height / 2, r.y + r.height / 2);
-        try testing.expect(last.x + last.width <= r.x);
+        try testing.expect(r.width > 0 and r.x >= 0 and r.x + r.width <= pane + 1);
+        if (last.y == r.y) try testing.expect(last.x + last.width <= r.x + 0.5);
         last = r;
     }
-    // The row clips at the pane's edge; nothing shrinks to fit.
     const row = try box_of(ctx, "diff_toolbar");
     try testing.expectEqual(0, row.x);
     try testing.expectEqual(pane, row.width);
-    const clip = try std.fmt.allocPrint(gpa, "scissor_start 0,{d} {d}x{d}\n", .{
-        row.y, row.width, row.height,
-    });
-    defer gpa.free(clip);
-    try testing.expect(std.mem.find(u8, t.recorded(), clip) != null);
-    const whole = if (pick == .changes) "\"Changes\"" else "\"All recorded edits\"";
-    try testing.expect(std.mem.find(u8, t.recorded(), whole) != null);
-    try testing.expect(std.mem.find(u8, t.recorded(), "\"Chang…\"") == null);
-    const head_width = if (pick == .changes) (try box_of(ctx, "head")).width else 0;
-    if (wide) |expected| try testing.expectEqual(expected, head_width);
-    // In the narrowest pane the trailing tree toggle falls past the clip.
-    if (width == 320 and pick == .changes) try testing.expect(last.x + last.width > pane);
-    if (width == 900) try testing.expect(last.x + last.width <= pane);
+    if (width == 900) {
+        try testing.expectEqual(null, ctx.find_tag("diff_toolbar_compact"));
+        const whole = if (pick == .changes) "\"Changes\"" else "\"All recorded edits\"";
+        try testing.expect(std.mem.find(u8, t.recorded(), whole) != null);
+    }
     // The source picker keeps its click.
     try t.click_tag(ctx, "source");
     _ = try t.settle(ctx, &screen);
     try testing.expect(view.source_menu);
-    return head_width;
 }
 
 // reference: src/gui/app_panel.odin:312
@@ -291,6 +270,238 @@ test "diff toolbar: view controls match recorded frame before component move" {
     try t.click_tag(ctx, "tree");
     _ = try t.settle(ctx, &screen);
     try testing.expect(view.tree);
+}
+
+/// Finds the recorded text string drawn inside `box` (at its y band and x span).
+fn text_in_box(recorded: []const u8, box: Rect) !?[]const u8 {
+    var lines = std.mem.splitScalar(u8, recorded, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "text ")) continue;
+        if (std.mem.find(u8, line, " icon=") != null) continue;
+        const r = try parse_box(line["text ".len..]);
+        if (r.x + 0.5 < box.x or r.x + r.width > box.x + box.width + 0.5) continue;
+        if (r.y + 0.5 < box.y or r.y + r.height > box.y + box.height + 0.5) continue;
+        const start = std.mem.findScalar(u8, line, '"') orelse continue;
+        const end = std.mem.findScalarLast(u8, line, '"') orelse continue;
+        if (end <= start) continue;
+        return line[start + 1 .. end];
+    }
+    return null;
+}
+
+/// Checks that every toolbar control and the +N/-N counts stay inside `[0, pane]` and do not
+/// overlap siblings on the same row.
+fn expect_controls_inside(
+    ctx: *const Context,
+    recorded: []const u8,
+    pane: f32,
+    tests_shown: bool,
+) !void {
+    const source = try box_of(ctx, "source");
+    try testing.expect(source.width > 0 and source.x >= 0 and source.x + source.width <= pane + 1);
+    var last = source;
+    const keys = [_][]const u8{
+        "diff_counts", "refresh", "all", "stacked", "split", "wrap", "ws", "tests", "tree",
+    };
+    for (keys) |key| {
+        if (std.mem.eql(u8, key, "tests") and !tests_shown) continue;
+        errdefer std.debug.print("control {s} out of pane {d}\n", .{ key, pane });
+        const r = try box_of(ctx, key);
+        try testing.expect(r.width > 0 and r.x >= 0 and r.x + r.width <= pane + 1);
+        if (last.y == r.y) try testing.expect(last.x + last.width <= r.x + 0.5);
+        last = r;
+    }
+    const counts = try box_of(ctx, "diff_counts");
+    try testing.expect(counts.x >= source.x + source.width - 0.5);
+    var count_labels: u32 = 0;
+    var lines = std.mem.splitScalar(u8, recorded, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "text ")) continue;
+        if (std.mem.find(u8, line, " role=mono ") == null) continue;
+        const quote = std.mem.findScalar(u8, line, '"') orelse continue;
+        if (line[quote + 1] != '+' and line[quote + 1] != '-') continue;
+        const r = try parse_box(line["text ".len..]);
+        if (r.y >= source.y + source.height) continue;
+        count_labels += 1;
+        try testing.expect(r.x >= source.x + source.width - 0.5 and r.x + r.width <= pane + 1);
+    }
+    try testing.expectEqual(2, count_labels);
+}
+
+/// Testing wrapper that scales text advance with UI scale, matching a HiDPI GUI renderer.
+const ScaledTesting = struct {
+    inner: Testing,
+    scale: f32,
+
+    pub const support_mouse = true;
+    pub const support_hover = true;
+    pub const support_overlay_color = true;
+
+    pub fn metrics(s: *ScaledTesting) ymui.Metrics {
+        return s.inner.metrics();
+    }
+    pub fn events(s: *ScaledTesting) *const ymui.event.EventList {
+        return s.inner.events();
+    }
+    pub fn measure_text(
+        s: *ScaledTesting,
+        role: ymui.metrics.TextRole,
+        text: []const u8,
+    ) ymui.metrics.Size {
+        const base = s.inner.measure_text(role, text);
+        return .{ .width = base.width * s.scale, .height = base.height * s.scale };
+    }
+    const FrameError = error{ DuplicateId, NestedSettingsRow, UnnamedToggle, WriteFailed };
+
+    pub fn begin_frame(s: *ScaledTesting) error{}!void {
+        try s.inner.begin_frame();
+    }
+    pub fn end_frame(s: *ScaledTesting, frame: *const ymui.command.Frame) FrameError!void {
+        try s.inner.end_frame(frame);
+    }
+    pub fn wait(
+        s: *ScaledTesting,
+        timeout_ms: u32,
+        handles: []const u32,
+    ) ymui.renderer.Wake {
+        return s.inner.wait(timeout_ms, handles);
+    }
+    pub fn clipboard_set(s: *ScaledTesting, text: []const u8) void {
+        s.inner.clipboard_set(text);
+    }
+    pub fn title_set(s: *ScaledTesting, text: []const u8) void {
+        s.inner.title_set(text);
+    }
+};
+
+fn expect_recorded_edits_adapt(worker: bool) !void {
+    for ([2]f32{ 1, 2 }) |scale| {
+        var screen: Screen = .{ .view = .{ .gpa = gpa } };
+        defer screen.view.clear();
+        const view = &screen.view;
+        try view.load(&.{.{ .path = "fixture.zig", .add = 200, .del = 482 }}, "", "");
+        view.pick = .all;
+        if (worker) view.worker.set(true, "/tmp/worker-wt", "main", false, false);
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+
+        // Wide pane: one row, full source label, all controls inside.
+        const wide = 540 * scale;
+        var st: ScaledTesting = .{
+            .inner = .init(gpa, .pixels(.{ .width = wide, .height = 300 * scale }, scale)),
+            .scale = scale,
+        };
+        defer st.inner.deinit();
+        _ = try ymui.testing.settle_frames(ctx, &st, &screen);
+        errdefer std.debug.print("worker={} scale={d}\n", .{ worker, scale });
+        try expect_controls_inside(ctx, st.inner.recorded(), wide, false);
+        const wide_source = (try text_in_box(
+            st.inner.recorded(),
+            try box_of(ctx, "source"),
+        )) orelse return error.SourceTextMissing;
+        try testing.expectEqualStrings("All recorded edits", wide_source);
+        const wide_tree = try box_of(ctx, "tree");
+        const wide_src_box = try box_of(ctx, "source");
+        try testing.expect(wide_tree.y < wide_src_box.y + wide_src_box.height);
+
+        // Live resize to 360 px: single frame adapts without clipping; source ends with "…".
+        const narrow = 360 * scale;
+        st.inner.frame_metrics = .pixels(.{ .width = narrow, .height = 300 * scale }, scale);
+        _ = try ymui.renderer.run_frame(ctx, &st, &screen);
+        try expect_controls_inside(ctx, st.inner.recorded(), narrow, false);
+        const narrow_source = (try text_in_box(
+            st.inner.recorded(),
+            try box_of(ctx, "source"),
+        )) orelse return error.SourceTextMissing;
+        try testing.expect(std.mem.startsWith(u8, narrow_source, "All"));
+        try testing.expect(std.mem.endsWith(u8, narrow_source, "…"));
+        try testing.expect(!std.mem.eql(u8, narrow_source, "All recorded edits"));
+
+        // Live resize to 280 px: view toggles move to compact row 2, nothing clips.
+        const tight = 280 * scale;
+        st.inner.frame_metrics = .pixels(.{ .width = tight, .height = 300 * scale }, scale);
+        _ = try ymui.renderer.run_frame(ctx, &st, &screen);
+        try expect_controls_inside(ctx, st.inner.recorded(), tight, false);
+        const tight_src = try box_of(ctx, "source");
+        const tight_tree = try box_of(ctx, "tree");
+        try testing.expect(tight_tree.y >= tight_src.y + tight_src.height);
+
+        // Live resize back to 540 px: restores single row and full source label.
+        st.inner.frame_metrics = .pixels(.{ .width = wide, .height = 300 * scale }, scale);
+        _ = try ymui.renderer.run_frame(ctx, &st, &screen);
+        try expect_controls_inside(ctx, st.inner.recorded(), wide, false);
+        const restored = (try text_in_box(
+            st.inner.recorded(),
+            try box_of(ctx, "source"),
+        )) orelse return error.SourceTextMissing;
+        try testing.expectEqualStrings("All recorded edits", restored);
+    }
+}
+
+test "diff toolbar: main session recorded edits shrink source and stay inside narrow pane" {
+    try expect_recorded_edits_adapt(false);
+}
+
+test "diff toolbar: worker diff recorded edits shrink source and stay inside narrow pane" {
+    try expect_recorded_edits_adapt(true);
+}
+
+test "diff toolbar: stale label and branch controls stay inside narrow pane" {
+    var screen: Screen = .{ .view = .{ .gpa = gpa } };
+    defer screen.view.clear();
+    const view = &screen.view;
+    try view.load(
+        &.{.{ .path = "fixture.zig", .add = 200, .del = 482 }},
+        "feature/a-rather-long-branch-name-for-the-panel",
+        "main",
+    );
+    view.pick = .changes;
+    view.stale = true;
+    view.tests_count = 3;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 360, .height = 300 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &screen);
+    try expect_controls_inside(ctx, t.recorded(), 360, true);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Changed\"") != null);
+    const source = try box_of(ctx, "source");
+    const refresh = try box_of(ctx, "refresh");
+    try testing.expect(refresh.x + refresh.width <= 361);
+    try testing.expect(source.x + source.width <= refresh.x);
+}
+
+test "diff toolbar: cells frame shrinks source and wraps views when narrow" {
+    var screen: Screen = .{ .view = .{ .gpa = gpa } };
+    defer screen.view.clear();
+    const view = &screen.view;
+    try view.load(&.{.{ .path = "fixture.zig", .add = 200, .del = 482 }}, "", "");
+    view.pick = .all;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+
+    var t: Testing = .init(gpa, .cells(60, 20));
+    defer t.deinit();
+    _ = try t.settle(ctx, &screen);
+    try expect_controls_inside(ctx, t.recorded(), 60, false);
+    const wide_source = (try text_in_box(t.recorded(), try box_of(ctx, "source"))) orelse
+        return error.SourceTextMissing;
+    try testing.expectEqualStrings("All recorded edits", wide_source);
+
+    t.frame_metrics = .cells(40, 20);
+    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    try expect_controls_inside(ctx, t.recorded(), 40, false);
+    const narrow_source = (try text_in_box(t.recorded(), try box_of(ctx, "source"))) orelse
+        return error.SourceTextMissing;
+    try testing.expect(std.mem.startsWith(u8, narrow_source, "All"));
+    try testing.expect(std.mem.endsWith(u8, narrow_source, "…"));
+
+    t.frame_metrics = .cells(28, 20);
+    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    try expect_controls_inside(ctx, t.recorded(), 28, false);
+    const tight_src = try box_of(ctx, "source");
+    const tight_tree = try box_of(ctx, "tree");
+    try testing.expect(tight_tree.y >= tight_src.y + tight_src.height);
 }
 
 /// The `x,y wxh` box at the start of a recorded command.
