@@ -285,10 +285,11 @@ pub fn with_options(source: []const u8, options: Options) Element {
     return elements.widget(.{ .lower = lower, .data = index }).tag(options.tag);
 }
 
-fn lower(ctx: *Context, window: *Window, _: Id, node: Element) Error!void {
+fn lower(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
     const meta = window.meta_of(node);
     const slot = window.get_slot(MarkdownSlot, window.widget_of(node).data);
     var opts = slot.options;
+    opts.key = .{ .number = @backingInt(id) };
     if (meta.tag.len > 0) opts.tag = meta.tag;
     _ = try draw(ctx, @src(), slot.source, opts);
 }

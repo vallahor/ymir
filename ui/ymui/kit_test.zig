@@ -1418,3 +1418,29 @@ test "kit markdown document: caches layout across steady frames and toggles cust
     _ = try t.settle(ctx, &probe);
     try expect(ctx.find_tag("custom_diag") != null);
 }
+
+test "kit markdown: sibling Markdown elements lower with distinct ids" {
+    const Dual = struct {
+        pub fn run(self: *const @This(), ctx: *Context) Error!void {
+            try elements.mount(ctx, @This(), @constCast(self), render);
+        }
+
+        fn render(_: *@This(), _: *Window, _: *elements.Cx(@This())) Element {
+            return div().flex_col().w_full().gap(.sm)
+                .child(Markdown.new("First **block**").tag("md_first"))
+                .child(Markdown.with_options(
+                "Second `block`",
+                .{ .mode = .document, .tag = "md_second" },
+            ));
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 520, .height = 400 }, 1));
+    defer t.deinit();
+    const view: Dual = .{};
+    _ = try t.settle(ctx, &view);
+    const first = ctx.find_tag("md_first") orelse return error.TestUnexpectedResult;
+    const second = ctx.find_tag("md_second") orelse return error.TestUnexpectedResult;
+    try expect(first != second);
+}
