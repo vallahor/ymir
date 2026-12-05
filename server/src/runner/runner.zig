@@ -78,6 +78,8 @@ const GrammarJobs = @import("grammar_jobs.zig");
 const provider_keys = @import("provider_keys.zig");
 const provider_check = @import("provider_check.zig");
 const api_catalog = @import("api_catalog.zig");
+const codex_catalog = @import("codex_catalog.zig");
+const model_catalog = @import("../catalog/model_catalog.zig");
 const env_file = @import("env_file.zig");
 const UsageSnapshot = @import("../providers/UsageSnapshot.zig");
 const UsageCache = @import("../providers/UsageCache.zig");
@@ -318,6 +320,8 @@ signin: ?*ChatgptSignin = null,
 /// Sends the check of a key before ymir's env file keeps it. Null: no check can go out, so
 /// a key of a provider with a check URL is refused.
 key_check: ?provider_check.Transport = null,
+/// Shared model catalog folder; empty skips catalog cache persistence.
+catalogs_dir: []const u8 = "",
 usage_reader: ?UsageCache.Reader = null,
 usage_cache: UsageCache = .empty,
 
@@ -8384,6 +8388,31 @@ fn move_on_pick(
     runner.backend_sink.to_ymir();
 }
 
+fn model_info_of(
+    arena: std.mem.Allocator,
+    model: agent_module.Model,
+) error{OutOfMemory}!protocol.ModelInfo {
+    var efforts: []const protocol.ModelEffort = &.{};
+    const count = model.efforts.count();
+    if (count > 0) {
+        const list = try arena.alloc(protocol.ModelEffort, count);
+        var it = model.efforts.iterator();
+        var index: usize = 0;
+        while (it.next()) |effort| : (index += 1) list[index] = effort;
+        efforts = list;
+    }
+    return .{
+        .provider = model.provider,
+        .id = model.id,
+        .name = model.name,
+        .context_window = model.context_window,
+        .efforts = efforts,
+        .default_effort = model.default_effort,
+        .hidden = model.hidden,
+        .origin = model.origin,
+    };
+}
+
 /// model/list: the models that the agent lists, and the model that it runs.
 fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
@@ -8391,12 +8420,7 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
     try runner.select_idle(arena);
     var models: std.ArrayList(protocol.ModelInfo) = .empty;
     for (try runner.agent.models(arena)) |model| {
-        try models.append(arena, .{
-            .provider = model.provider,
-            .id = model.id,
-            .name = model.name,
-            .context_window = model.context_window,
-        });
+        try models.append(arena, try model_info_of(arena, model));
     }
     // A cold child session can offer the live subscription catalog for an explicit pick.
     const has_subscription = for (models.items) |model| {
@@ -8405,12 +8429,7 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
     if (runner.cold_claude() and !has_subscription) {
         for (try runner.backend_sink.native_models(arena)) |model| {
             if (!std.mem.eql(u8, model.provider, SUBSCRIPTION_PROVIDER)) continue;
-            try models.append(arena, .{
-                .provider = model.provider,
-                .id = model.id,
-                .name = model.name,
-                .context_window = model.context_window,
-            });
+            try models.append(arena, try model_info_of(arena, model));
         }
     }
     const shown = try runner.shown_model(arena);
@@ -8432,7 +8451,18 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
     for (models.items) |*model| {
         if (model.context_window == 0) model.context_window = descriptor_module.WINDOW_DEFAULT;
     }
-    try runner.reply(message.id, protocol.ModelListResult{ .models = models.items });
+    const agent_catalogs = try runner.agent.catalogs(arena);
+    const catalogs = try arena.alloc(protocol.CatalogInfo, agent_catalogs.len);
+    for (agent_catalogs, catalogs) |cat, *out| out.* = .{
+        .provider = cat.provider,
+        .origin = cat.origin,
+        .age_s = cat.age_s,
+        .failure = cat.failure,
+    };
+    try runner.reply(message.id, protocol.ModelListResult{
+        .models = models.items,
+        .catalogs = catalogs,
+    });
 }
 
 const CredentialStrategy = @import("../plugin/descriptor.zig").CredentialStrategy;
@@ -8459,6 +8489,7 @@ fn subscription_key(strategy: CredentialStrategy) []const u8 {
     return switch (strategy) {
         .@"claude-subscription" => @import("claude_login.zig").TOKEN_ENV,
         .@"chatgpt-oauth" => @import("chatgpt_login.zig").ACCESS_ENV,
+        .@"codex-oauth" => api_catalog.Login.codex.key_env(),
     };
 }
 
@@ -8534,6 +8565,27 @@ pub fn provider_models_get(
     if (try api_catalog.fetch(arena, sources.transport, url, key, headers)) |body| {
         listed = try api_catalog.parse(arena, provider, body);
     }
+    if (login == .codex and sources.catalogs_dir.len > 0) {
+        if (sources.io) |io| {
+            const entries = try arena.alloc(model_catalog.Entry, listed.len);
+            for (listed, entries) |model, *entry| entry.* = .{
+                .id = model.id,
+                .name = model.name,
+                .window = model.window,
+            };
+            const lock_now = std.Io.Clock.real.now(io).toMilliseconds();
+            const now_ms = if (sources.clock) |clock| clock.wall_ms() else lock_now;
+            _ = try codex_catalog.save_http_entries(
+                arena,
+                io,
+                sources.catalogs_dir,
+                key,
+                entries,
+                now_ms,
+                lock_now,
+            );
+        }
+    }
     var message: []const u8 = "";
     if (listed.len == 0) {
         listed = api_catalog.fallback(provider);
@@ -8559,6 +8611,10 @@ pub const ProviderSources = struct {
     sign_in: bool,
     /// Sends the check of a key; null: no check can go out.
     transport: ?provider_check.Transport = null,
+    /// Shared model catalog folder; empty skips cache persistence.
+    catalogs_dir: []const u8 = "",
+    io: ?std.Io = null,
+    clock: ?Clock = null,
 };
 
 /// How a key change of `x-ymir/providers/key` ends.
@@ -8714,6 +8770,9 @@ fn provider_sources(runner: *Runner, keys: *provider_keys.Keys) ProviderSources 
         .signin = runner.signin,
         .sign_in = runner.signin != null,
         .transport = runner.key_check,
+        .catalogs_dir = runner.catalogs_dir,
+        .io = runner.io,
+        .clock = runner.clock,
     };
 }
 

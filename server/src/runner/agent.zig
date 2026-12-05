@@ -673,6 +673,20 @@ pub const Model = struct {
     context_window: i64 = 0,
     /// The effort levels the route offers for the model; empty: none or not known.
     efforts: model_catalog.Efforts = .empty,
+    /// The route's default effort level for the model; null when none or not known.
+    default_effort: ?model_catalog.Effort = null,
+    /// True when the route marks the model overflow/hidden (under "more" in the picker).
+    hidden: bool = false,
+    /// Freshness of the list this row came from; null when unknown.
+    origin: ?model_catalog.Origin = null,
+};
+
+/// Status of one route's dynamic model catalog for `model/list`.
+pub const Catalog = struct {
+    provider: []const u8,
+    origin: model_catalog.Origin,
+    age_s: i64 = 0,
+    failure: ?model_catalog.Failure = null,
 };
 
 pub const Agent = struct {
@@ -714,6 +728,9 @@ pub const Agent = struct {
         /// The models that the agent lists, in `arena`; null: none.
         models: ?*const fn (context: *anyopaque, arena: std.mem
             .Allocator) error{OutOfMemory}![]const Model = null,
+        /// Per-route catalog status rows (origin, age, last failure) for `model/list`.
+        catalogs: ?*const fn (context: *anyopaque, arena: std.mem
+            .Allocator) error{OutOfMemory}![]const Catalog = null,
         /// The agent can run `model` (`provider/id`); null: only a listed model.
         usable: ?*const fn (context: *anyopaque, arena: std.mem
             .Allocator, model: []const u8) error{OutOfMemory}!bool = null,
@@ -798,6 +815,11 @@ pub const Agent = struct {
     pub fn models(agent: Agent, arena: std.mem.Allocator) error{OutOfMemory}![]const Model {
         const models_fn = agent.vtable.models orelse return &.{};
         return models_fn(agent.context, arena);
+    }
+
+    pub fn catalogs(agent: Agent, arena: std.mem.Allocator) error{OutOfMemory}![]const Catalog {
+        const catalogs_fn = agent.vtable.catalogs orelse return &.{};
+        return catalogs_fn(agent.context, arena);
     }
 
     pub fn usable(

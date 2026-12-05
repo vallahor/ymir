@@ -106,6 +106,8 @@ const explore_module = @import("../harness/explore.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const BackendDriver = @import("backend_driver.zig");
 const model_catalog = @import("../catalog/model_catalog.zig");
+const api_catalog = @import("api_catalog.zig");
+const codex_catalog = @import("codex_catalog.zig");
 const backend_descriptor = @import("../backend/descriptor.zig");
 const backend_products = @import("../backend/products.zig");
 
@@ -1355,13 +1357,8 @@ pub fn run(
         BackendDriver.ANTIGRAVITY_PROVIDER ++ "/",
     )) effective_start_model else "";
 
-    // A test run reads a catalog only from its own `YMIR_CATALOGS_DIR`: it never runs the
-    // user's claude to refresh a list.
-    const claude_catalogs_dir = if (builtin.is_test and
-        init.environ_map.get(model_catalog.CATALOGS_ENV) == null)
-        ""
-    else
-        try model_catalog.catalogs_dir(arena, init.environ_map, layout.root);
+    const catalogs_dir = try catalogs_dir_of(arena, init.environ_map, layout.root);
+    models.catalogs_dir = catalogs_dir;
     var claude_driver = BackendDriver.init(gpa, io, system_clock.clock(), .{
         .product = .@"claude-code",
         .cwd = launch,
@@ -1380,7 +1377,7 @@ pub fn run(
         .fold_at_tokens = context.at,
         .fold_keep_tokens = context.keep,
         .default_model = claude_default_model,
-        .catalogs_dir = claude_catalogs_dir,
+        .catalogs_dir = catalogs_dir,
         .thinking_level = thinking_name,
         .start_refusal = claude_refusal,
         .notes = note_sources.sources(),
@@ -1664,6 +1661,7 @@ pub fn run(
     runner.signin = &chatgpt_signin;
     // A test build sends no key to a real provider.
     runner.key_check = if (builtin.is_test) null else service_http.transport();
+    runner.catalogs_dir = catalogs_dir;
     try runner.write_ready();
     try out.flush();
 
@@ -2152,6 +2150,7 @@ fn login_of(
 ) ?Native.Login {
     if (config.credential_strategy) |strategy| return switch (strategy) {
         .@"chatgpt-oauth" => if (chatgpt) |login| login.login() else null,
+        .@"codex-oauth" => null,
         .@"claude-subscription" => if (config.secret.len == 0)
             (if (claude_login) |login| login.login() else null)
         else
@@ -2701,6 +2700,7 @@ pub fn project_models(
     if (files.read_layer(arena, io, .cwd(), global_settings_path)) |read| {
         settings_stack.set(.global, read.values);
     } else |_| {}
+    models.catalogs_dir = try catalogs_dir_of(arena, &keys.env, options.state);
     models.backend_discovery = &backend_cache;
     models.backend_overrides = try BackendDriver.BackendOverrides.from_stack(arena, &settings_stack);
     return model_info(arena, try models.model_rows(arena, .project));
@@ -2769,6 +2769,9 @@ pub fn project_providers(
         .sign_in = true,
         // A test build sends no key to a real provider.
         .transport = if (builtin.is_test) null else service_http.transport(),
+        .catalogs_dir = try catalogs_dir_of(arena, &keys.env, options.state),
+        .io = io,
+        .clock = options.clock,
     };
     const wanted = change orelse {
         var list = try Runner.providers_of(arena, sources);
@@ -2782,20 +2785,46 @@ pub fn project_providers(
     };
 }
 
+/// The shared model catalog folder. A test build reads a catalog only from `YMIR_CATALOGS_DIR`
+/// so tests never touch the user's home cache or start real CLIs.
+fn catalogs_dir_of(
+    arena: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    state_root: []const u8,
+) error{OutOfMemory}![]const u8 {
+    if (builtin.is_test and env.get(model_catalog.CATALOGS_ENV) == null) return "";
+    return model_catalog.catalogs_dir(arena, env, state_root);
+}
+
 fn model_info(
     arena: std.mem.Allocator,
     rows: []const agent_module.Model,
 ) error{OutOfMemory}![]const protocol.ModelInfo {
     const result = try arena.alloc(protocol.ModelInfo, rows.len);
-    for (rows, result) |row, *item| item.* = .{
-        .provider = try arena.dupe(u8, row.provider),
-        .id = try arena.dupe(u8, row.id),
-        .name = try arena.dupe(u8, row.name),
-        .context_window = if (row.context_window > 0)
-            row.context_window
-        else
-            descriptor_module.WINDOW_DEFAULT,
-    };
+    for (rows, result) |row, *item| {
+        var efforts: []const protocol.ModelEffort = &.{};
+        const count = row.efforts.count();
+        if (count > 0) {
+            const list = try arena.alloc(protocol.ModelEffort, count);
+            var it = row.efforts.iterator();
+            var index: usize = 0;
+            while (it.next()) |effort| : (index += 1) list[index] = effort;
+            efforts = list;
+        }
+        item.* = .{
+            .provider = try arena.dupe(u8, row.provider),
+            .id = try arena.dupe(u8, row.id),
+            .name = try arena.dupe(u8, row.name),
+            .context_window = if (row.context_window > 0)
+                row.context_window
+            else
+                descriptor_module.WINDOW_DEFAULT,
+            .efforts = efforts,
+            .default_effort = row.default_effort,
+            .hidden = row.hidden,
+            .origin = row.origin,
+        };
+    }
     return result;
 }
 
@@ -2818,6 +2847,7 @@ fn listed_models(
             .id = model.id,
             .name = model.name,
             .context_window = model.window,
+            .origin = .seed,
         });
     }
     list.appendSliceAssumeCapacity(custom);
@@ -2899,6 +2929,11 @@ fn plugin_model_of(
             key_env = ChatgptLogin.ACCESS_ENV;
             quirks = descriptor_module.CHATGPT_QUIRKS;
         },
+        .@"codex-oauth" => {
+            auth = .subscription;
+            key_env = api_catalog.Login.codex.key_env();
+            quirks = descriptor_module.CODEX_QUIRKS;
+        },
     };
     const window = for (provider.models) |listed| {
         if (std.mem.eql(u8, listed.id, model)) break listed.window;
@@ -2907,7 +2942,8 @@ fn plugin_model_of(
     // history and explicit cache marks.
     const flags: descriptor_module.Flags = switch (wire) {
         .anthropic => descriptor_module.find("anthropic").?.flags,
-        .responses => if (provider.credential_strategy == .@"chatgpt-oauth")
+        .responses => if (provider.credential_strategy == .@"chatgpt-oauth" or
+            provider.credential_strategy == .@"codex-oauth")
             descriptor_module.CHATGPT_FLAGS
         else
             .{},
@@ -3520,6 +3556,10 @@ const Models = struct {
     registry: ?*const plugin.Registry = null,
     /// The registry generation of `selected`; a new one selects again.
     generation: u32 = 0,
+    /// The shared model catalog folder; empty skips cached catalog reads.
+    catalogs_dir: []const u8 = "",
+    /// Cached `openai-codex` list in memory, reloaded when its file changes.
+    codex_catalog_shown: ?model_catalog.Shown = null,
     /// The provider keys that `env` reads; a changed key selects again.
     keys: ?*const provider_keys.Keys = null,
     keys_generation: u32 = 0,
@@ -3677,6 +3717,7 @@ const Models = struct {
         models.fake.deinit();
         models.model_arena.deinit();
         models.clear_provider_catalogs();
+        if (models.codex_catalog_shown) |*shown| shown.deinit();
         models.tools_arena.deinit();
         models.selected.deinit(models.gpa);
         models.gpa.free(models.policy_text);
@@ -3962,6 +4003,7 @@ const Models = struct {
         .stats = vt_stats,
         .select_model = vt_select_model,
         .models = vt_models,
+        .catalogs = vt_catalogs,
         .usable = vt_usable,
         .selected = vt_selected,
         .capture = vt_capture,
@@ -4107,7 +4149,76 @@ const Models = struct {
                 try list.append(arena, row);
             }
         }
+        if (try models.codex_catalog_list()) |cached| {
+            const origin = models.codex_origin(cached);
+            for (cached.entries) |entry| {
+                const exists = for (list.items) |prior| {
+                    if (std.mem.eql(u8, prior.provider, codex_catalog.ROUTE) and
+                        std.mem.eql(u8, prior.id, entry.id)) break true;
+                } else false;
+                if (exists) continue;
+                try list.append(arena, .{
+                    .provider = codex_catalog.ROUTE,
+                    .id = try arena.dupe(u8, entry.id),
+                    .name = try arena.dupe(u8, entry.name),
+                    .context_window = if (entry.window > 0)
+                        entry.window
+                    else
+                        model_catalog.WINDOW_DEFAULT,
+                    .efforts = entry.efforts,
+                    .default_effort = entry.default_effort,
+                    .hidden = entry.hidden,
+                    .origin = origin,
+                });
+            }
+        }
         return list.items;
+    }
+
+    fn codex_origin(
+        models: *const Models,
+        list: *const model_catalog.List,
+    ) model_catalog.Origin {
+        const token = models.env.get(api_catalog.Login.codex.key_env()) orelse "";
+        const key_tag = model_catalog.key_tag_of(token);
+        const due = model_catalog.refresh_due(
+            list,
+            models.clock.wall_ms(),
+            key_tag,
+            "",
+            model_catalog.REFRESH_INTERVAL_MS,
+        );
+        return if (due == null and list.failure == null) .live else .cached;
+    }
+
+    fn vt_catalogs(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+    ) error{OutOfMemory}![]const agent_module.Catalog {
+        const models = from(context);
+        const cached = (try models.codex_catalog_list()) orelse return &.{};
+        const out = try arena.alloc(agent_module.Catalog, 1);
+        const age_ms = models.clock.wall_ms() - cached.fetched_ms;
+        out[0] = .{
+            .provider = codex_catalog.ROUTE,
+            .origin = if (cached.entries.len > 0) models.codex_origin(cached) else .seed,
+            .age_s = if (cached.fetched_ms > 0)
+                @divFloor(@max(age_ms, 0), std.time.ms_per_s)
+            else
+                0,
+            .failure = cached.failure,
+        };
+        return out;
+    }
+
+    fn codex_catalog_list(models: *Models) error{OutOfMemory}!?*const model_catalog.List {
+        if (models.catalogs_dir.len == 0) return null;
+        if (models.codex_catalog_shown == null) {
+            models.codex_catalog_shown = .init(models.gpa);
+        }
+        const shown = &models.codex_catalog_shown.?;
+        try shown.reload(models.io, models.catalogs_dir, codex_catalog.ROUTE);
+        return shown.get();
     }
 
     fn clear_provider_catalogs(models: *Models) void {
@@ -16398,4 +16509,32 @@ test "runner: PoolRotator imports multi-keys and rotates on HTTP 429 and 5h wind
 
     try testing.expectEqualStrings("sk-ant-key-beta", lease2.credential.secret);
     try testing.expect(!std.mem.eql(u8, lease1.slot_id, lease2.slot_id));
+}
+
+test "runner: plugin_model_of maps codex-oauth plugin descriptor to codex headers" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("YMIR_CODEX_ACCESS_TOKEN", "fake-codex-token");
+    const provider: plugin.descriptor.Provider = .{
+        .id = plugin.descriptor.CODEX_ID,
+        .wire = .responses,
+        .base = plugin.descriptor.CODEX_BASE,
+        .credential_strategy = .@"codex-oauth",
+        .override = true,
+    };
+    const config = (try plugin_model_of(arena, provider, "gpt-6.2-sol", &env)).?;
+    try testing.expectEqual(descriptor_module.Wire.responses, config.descriptor.wire);
+    try testing.expectEqual(descriptor_module.Auth.subscription, config.descriptor.auth);
+    try testing.expectEqualStrings("YMIR_CODEX_ACCESS_TOKEN", config.descriptor.key_env);
+    try testing.expectEqualStrings("fake-codex-token", config.secret);
+    try testing.expect(config.descriptor.quirks.codex_headers);
+    try testing.expect(config.descriptor.quirks.session_header);
+    try testing.expect(config.descriptor.quirks.login_refusal_text);
+    try testing.expectEqual(
+        descriptor_module.CacheSafe.yes,
+        config.descriptor.flags.effort_cache_safe,
+    );
 }
