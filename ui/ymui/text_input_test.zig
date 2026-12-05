@@ -2,11 +2,12 @@
 //! selection, undo and redo, the code words of a word scope and the atomic tokens.
 
 const std = @import("std");
-const Input = @import("input.zig");
+const TextField = @import("kit/text_field.zig");
+const Editor = @import("kit/editor.zig");
 const context = @import("context.zig");
 const event_file = @import("event.zig");
 const renderer = @import("renderer.zig");
-const text_input = @import("text_input.zig");
+const text_input = TextField;
 const text_edit = @import("text_edit.zig");
 const Testing = @import("testing.zig").Testing;
 
@@ -26,17 +27,25 @@ const Field = struct {
     chips: ?text_edit.Chips = null,
 
     pub fn run(screen: Field, ctx: *Context) Error!void {
-        _ = try Input.new(.none).value(screen.buffer)
-            .tag("field")
-            .multiline(screen.multiline)
-            .lines(if (screen.multiline) 3 else 1)
-            .embedded(screen.wrap_width != null)
-            .wrap_width(screen.wrap_width)
-            .focus(true)
-            .undo(screen.undo)
-            .word_scope(screen.word_scope)
-            .chips(screen.chips)
-            .show(ctx, @src());
+        if (screen.multiline) {
+            _ = try Editor.new(.none).value(screen.buffer)
+                .tag("field")
+                .lines(3)
+                .embedded(screen.wrap_width != null)
+                .wrap_width(screen.wrap_width)
+                .focus(true)
+                .undo(screen.undo)
+                .word_scope(screen.word_scope)
+                .chips(screen.chips)
+                .show(ctx, @src());
+        } else {
+            _ = try TextField.new(.none).value(screen.buffer)
+                .tag("field")
+                .focus(true)
+                .undo(screen.undo)
+                .word_scope(screen.word_scope)
+                .show(ctx, @src());
+        }
     }
 };
 
@@ -108,7 +117,7 @@ const Textarea = struct {
     lines: text_input.AutoGrow = .{ .min_lines = 2, .max_lines = 4 },
 
     pub fn run(screen: Textarea, ctx: *Context) Error!void {
-        _ = try Input.new(.none).value(screen.buffer).tag("textarea")
+        _ = try Editor.new(.none).value(screen.buffer).tag("textarea")
             .wrap_width(screen.wrap_width).width(.{ .fixed = ctx.metrics.line * 12 }).focus(true)
             .auto_grow(screen.lines).counter(.{ .limit = 4 }).show(ctx, @src());
     }
@@ -471,7 +480,7 @@ test "ymui field: a disabled input with text settles" {
         buffer: *text_input.TextBuffer,
 
         pub fn run(screen: @This(), ctx: *Context) Error!void {
-            _ = try Input.new(.none).value(screen.buffer)
+            _ = try TextField.new(.none).value(screen.buffer)
                 .disabled(true)
                 .show(ctx, @src());
         }
@@ -497,10 +506,10 @@ test "ymui field: the side inset scales without moving the vertical inset or IME
         buffer: *text_input.TextBuffer,
 
         pub fn run(screen: @This(), ctx: *Context) Error!void {
-            _ = try Input.new(.none).value(screen.buffer)
+            _ = try TextField.new(.none).value(screen.buffer)
                 .tag("field")
                 .placeholder("Hint")
-                .focus(screen.focused)
+                .focus(if (screen.focused) true else null)
                 .role(.small)
                 .show(ctx, @src());
         }
@@ -513,7 +522,7 @@ test "ymui field: the side inset scales without moving the vertical inset or IME
         defer t.deinit();
         var bytes: [16]u8 = undefined;
         var buffer: text_input.TextBuffer = .init(&bytes);
-        var screen: Screen = .{ .buffer = &buffer, .focused = false };
+        const screen: Screen = .{ .buffer = &buffer, .focused = false };
         _ = try renderer.run_frame(ctx, &t, screen);
         try t.move_to(ctx, "field");
         const rest = try renderer.run_frame(ctx, &t, screen);
@@ -546,7 +555,8 @@ test "ymui field: the side inset scales without moving the vertical inset or IME
         try testing.expectEqual(1, fill_count);
         try testing.expectEqual(1, edge_count);
         try testing.expectEqual(1, label_count);
-        screen.focused = true;
+        try t.press_key(.tab, .{});
+        _ = try t.settle(ctx, screen);
         const active = try renderer.run_frame(ctx, &t, screen);
         const caret = active.extras.caret.?;
         try testing.expectEqual(@import("metrics.zig").TextRole.small, caret.role);
@@ -560,37 +570,44 @@ test "ymui field: the side inset scales without moving the vertical inset or IME
         try testing.expectEqual(1, ring_count);
     }
 }
-// no reference test: `git grep -n "Input.new" a0301b53d -- src` finds no chained builder.
-test "ymui text: each Input builder returns a changed copy" {
-    std.testing.refAllDecls(Input);
+// no reference test: `git grep -n "TextField.new" a0301b53d -- src` finds no chained builder.
+test "ymui text: each TextField and Editor builder returns a changed copy" {
+    std.testing.refAllDecls(TextField);
+    std.testing.refAllDecls(Editor);
     var storage: [8]u8 = undefined;
     var buffer: text_input.TextBuffer = .init(&storage);
-    const base = Input.new(.none).value(&buffer).placeholder("Name");
-    const area = base.label("Notes").read_only(true).auto_grow(.{ .min_lines = 1, .max_lines = 3 });
+    const base = TextField.new(.none).value(&buffer).placeholder("Name");
+    const capped = base.label("Title").read_only(true).max_length(12);
     try testing.expectEqual(&buffer, base.target.?);
     try testing.expectEqualStrings("Name", base.look.placeholder);
     try testing.expectEqual(null, base.look.accessible_label);
     try testing.expect(!base.look.read_only);
-    try testing.expect(!base.look.multiline);
-    try testing.expectEqual(null, base.grow);
-    try testing.expectEqualStrings("Name", area.look.placeholder);
-    try testing.expectEqualStrings("Notes", area.look.accessible_label.?);
-    try testing.expect(area.look.read_only);
+    try testing.expectEqual(@as(?u32, null), base.look.max_length);
+    try testing.expectEqualStrings("Name", capped.look.placeholder);
+    try testing.expectEqualStrings("Title", capped.look.accessible_label.?);
+    try testing.expect(capped.look.read_only);
+    try testing.expectEqual(@as(?u32, 12), capped.look.max_length);
+
+    const ed_base = Editor.new(.none).value(&buffer).placeholder("Notes");
+    const area = ed_base.label("Body").read_only(true)
+        .auto_grow(.{ .min_lines = 1, .max_lines = 3 });
+    try testing.expectEqual(null, ed_base.grow);
     try testing.expect(area.look.multiline);
+    try testing.expectEqualStrings("Body", area.look.accessible_label.?);
     try testing.expectEqual(3, area.grow.?.max_lines);
 }
 
 const InputProbe = struct {
     buffer: *text_input.TextBuffer,
-    result: *text_input.InputResult,
-    options: text_input.InputOptions,
-    apply: ?text_input.InputResult.Change = null,
+    result: *text_input.Result,
+    options: text_input.FieldOptions,
+    apply: ?text_input.Result.Change = null,
 
     pub fn run(probe: InputProbe, ctx: *Context) Error!void {
-        const input: Input = .{ .target = probe.buffer, .look = probe.options };
-        probe.result.* = try input.show(ctx, @src());
+        const field: TextField = .{ .target = probe.buffer, .look = probe.options };
+        probe.result.* = try field.show(ctx, @src());
         if (probe.apply) |change| {
-            try probe.result.apply(ctx, input, change);
+            try probe.result.apply(ctx, probe.buffer, field.look, change);
         }
     }
 };
@@ -619,7 +636,7 @@ test "ymui text: password masks Unicode, uses mask columns and does not copy or 
         var buffer: text_input.TextBuffer = .init(&storage);
         const password = "aé界z";
         try buffer.set(password);
-        var result: text_input.InputResult = undefined;
+        var result: text_input.Result = undefined;
         const probe: InputProbe = .{
             .buffer = &buffer,
             .result = &result,
@@ -667,7 +684,7 @@ test "ymui text: a password field scales both side insets" {
         var storage: [16]u8 = undefined;
         var buffer: text_input.TextBuffer = .init(&storage);
         try buffer.set("sample");
-        var result: text_input.InputResult = undefined;
+        var result: text_input.Result = undefined;
         const probe: InputProbe = .{
             .buffer = &buffer,
             .result = &result,
@@ -696,7 +713,7 @@ test "ymui text: Reveal and Clear take effect in the frame that activates them" 
     var storage: [64]u8 = undefined;
     var buffer: text_input.TextBuffer = .init(&storage);
     try buffer.set("test value");
-    var result: text_input.InputResult = undefined;
+    var result: text_input.Result = undefined;
     var probe: InputProbe = .{
         .buffer = &buffer,
         .result = &result,
@@ -747,7 +764,7 @@ test "ymui text: read-only fields navigate and copy, but reject edit commands" {
     var storage: [64]u8 = undefined;
     var buffer: text_input.TextBuffer = .init(&storage);
     try buffer.set("read only");
-    var result: text_input.InputResult = undefined;
+    var result: text_input.Result = undefined;
     var probe: InputProbe = .{
         .buffer = &buffer,
         .result = &result,
@@ -786,7 +803,7 @@ test "ymui text: Escape clears only when enabled and Clear can be undone" {
     var storage: [64]u8 = undefined;
     var buffer: text_input.TextBuffer = .init(&storage);
     try buffer.set("ordinary text");
-    var result: text_input.InputResult = undefined;
+    var result: text_input.Result = undefined;
     var undo: text_input.Undo = .{};
     try undo.reserve(gpa);
     defer undo.deinit(gpa);

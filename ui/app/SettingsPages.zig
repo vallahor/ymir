@@ -576,11 +576,11 @@ fn trig_field(ctx: *Context, cs: *ClientSettings, i: usize) Error!void {
     }
     var tag_buf: [24]u8 = undefined;
     const tag = std.mem.print(&tag_buf, "trig_symbol_{d}", .{i}) catch unreachable;
-    var buffer: ymui.text_input.TextBuffer = .{
+    var buffer: ymui.TextField.TextBuffer = .{
         .bytes = &cs.trig_buf[i],
         .len = cs.trig_len[i],
     };
-    const input = try ymui.Input.new(.{ .number = @intCast(i) }).value(&buffer)
+    const input = try ymui.TextField.new(.{ .number = @intCast(i) }).value(&buffer)
         .tag(tag)
         .label("Trigger symbol")
         .width(.{ .fixed = controls.px(ctx, 56, 4) })

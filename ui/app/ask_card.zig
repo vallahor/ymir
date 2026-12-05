@@ -1107,15 +1107,14 @@ pub const AskCard = struct {
             .border_color(if (card.filter_focused) .focus else .border).rounded(.inner)
             .child(elements.text(ymui.command.Icon.oct_search.glyph()).icon(.oct_search)
             .text_color(.faint_text).whitespace_nowrap()));
-        var buffer: ymui.text_input.TextBuffer = .{
+        var buffer: ymui.TextField.TextBuffer = .{
             .bytes = &card.filter_bytes,
             .len = card.filter_len,
         };
         const pressed = box_pressed(ctx, filter_row);
         const want_focus: ?bool = if (card.focus_filter) |f| f else if (pressed) true else null;
-        const typed = try ymui.Input.new(.none).value(&buffer)
+        const typed = try ymui.TextField.new(.none).value(&buffer)
             .tag("ask_filter")
-            .multiline(false)
             .enter(.submit)
             .focus(want_focus)
             .placeholder(TEXT_FILTER)
@@ -1657,7 +1656,7 @@ pub const AskCard = struct {
             @min(OTHER_LINES_MAX, measured_lines + 1)
         else
             1;
-        var buffer: ymui.text_input.TextBuffer = .{
+        var buffer: ymui.Editor.TextBuffer = .{
             .bytes = draft.text_bytes,
             .len = draft.text_len,
             .caret_to = card.other_caret_to,
@@ -1671,9 +1670,8 @@ pub const AskCard = struct {
         const drop_target = if (card.other_id != .none) card.other_id else row;
         const pressed = box_pressed(ctx, row);
         const want_focus: ?bool = if (card.focus_field) |f| f else if (pressed) true else null;
-        const typed = try ymui.Input.new(.none).value(&buffer)
+        const typed = try ymui.Editor.new(.none).value(&buffer)
             .tag("ask_answer")
-            .multiline(true)
             .wrap_width(text_w)
             .lines(lines)
             .enter(.submit)

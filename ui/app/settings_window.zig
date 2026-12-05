@@ -244,7 +244,7 @@ pub const Window = struct {
     cursor: u32 = 0,
     /// The search field's edit menu: Cut, Copy, Paste, Select All.
     field_menu: FieldMenu = .{ .prompt = false },
-    search_undo: ymui.text_input.Undo = .{},
+    search_undo: ymui.TextField.Undo = .{},
     fff: settings_fff.State = .{},
     plugins: settings_plugins.Plugins = .{},
     prices: model_prices.PricesUi = .{},
@@ -902,8 +902,8 @@ pub const Window = struct {
             .tag = "settings_search",
             .focused = focused,
         });
-        var buffer: ymui.text_input.TextBuffer = .{ .bytes = &window.bytes, .len = window.len };
-        const input = ymui.Input.new(.none).value(&buffer).tag("settings_search_input")
+        var buffer: ymui.TextField.TextBuffer = .{ .bytes = &window.bytes, .len = window.len };
+        const input = ymui.TextField.new(.none).value(&buffer).tag("settings_search_input")
             .undo(&window.search_undo);
         const typed = try window.field_menu.draw(
             ctx,

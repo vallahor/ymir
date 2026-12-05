@@ -1,13 +1,13 @@
 //! A table with caller-owned column widths, sort order, filters and selection.
 const std = @import("std");
-const Input = @import("input.zig");
+
 const context = @import("context.zig");
 const command = @import("command.zig");
 const element = @import("element.zig");
 const event = @import("event.zig");
 const id_file = @import("id.zig");
 const lists = @import("kit/List.zig");
-const input = @import("text_input.zig");
+const TextField = @import("kit/text_field.zig");
 const Table = @import("table.zig");
 const Context = context.Context;
 const Error = context.Error;
@@ -82,7 +82,7 @@ pub const Options = struct {
     row_height: ?f32 = null,
     /// The order in force. The caller applies (or ignores) each new sort request.
     sort: ?Sort = null,
-    filter: ?*input.TextBuffer = null,
+    filter: ?*TextField.TextBuffer = null,
     filter_tag: []const u8 = "",
     /// While more rows are available, request once per count at the end of the window.
     has_more: bool = false,
@@ -159,7 +159,7 @@ pub fn data_table_begin(
     errdefer ctx.close();
     const width = try frame.draw_columns(ctx, columns, state, options, height);
     if (options.filter) |filter| {
-        const edited = try Input.new(.none).value(filter)
+        const edited = try TextField.new(.none).value(filter)
             .tag(options.filter_tag)
             .label("Filter rows")
             .placeholder("Filter rows")

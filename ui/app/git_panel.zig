@@ -1454,11 +1454,11 @@ pub const Panel = struct {
             try panel.jj.draw_stack(ctx);
         }
 
-        var buf: ymui.text_input.TextBuffer = .{
+        var buf: ymui.TextField.TextBuffer = .{
             .bytes = &panel.commit_msg_bytes,
             .len = panel.commit_msg_len,
         };
-        const res = try ymui.Input.new(.none).value(&buf)
+        const res = try ymui.TextField.new(.none).value(&buf)
             .tag("git_commit_msg")
             .placeholder(if (panel.is_jj) jj_panel.Strings.msg_hint else Strings.msg_hint)
             .enter(.submit)
@@ -1539,11 +1539,11 @@ pub const Panel = struct {
             const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
             defer row.end(ctx);
 
-            var buf: ymui.text_input.TextBuffer = .{
+            var buf: ymui.TextField.TextBuffer = .{
                 .bytes = &panel.new_branch_bytes,
                 .len = panel.new_branch_len,
             };
-            const res = try ymui.Input.new(.none).value(&buf)
+            const res = try ymui.TextField.new(.none).value(&buf)
                 .tag("git_new_branch_input")
                 .placeholder(Strings.new_branch_hint)
                 .enter(.submit)
@@ -1841,11 +1841,11 @@ pub const Panel = struct {
             const row = try elements.open(ctx).begin_and_close(ctx, kit.CenterRow.new().at(@src()));
             defer row.end(ctx);
 
-            var buf: ymui.text_input.TextBuffer = .{
+            var buf: ymui.TextField.TextBuffer = .{
                 .bytes = &panel.stash_msg_bytes,
                 .len = panel.stash_msg_len,
             };
-            const res = try ymui.Input.new(.none).value(&buf)
+            const res = try ymui.TextField.new(.none).value(&buf)
                 .tag("git_stash_msg")
                 .placeholder(Strings.stash_msg)
                 .enter(.submit)
