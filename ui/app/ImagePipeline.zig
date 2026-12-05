@@ -7,7 +7,7 @@ const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const Images = @import("Images.zig");
 const PathCache = @import("PathCache.zig");
-const markdown = @import("markdown.zig");
+const markdown = ymui.markdown;
 
 const Allocator = std.mem.Allocator;
 const Timeline = ymir_client.timeline.Timeline;

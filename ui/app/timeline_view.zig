@@ -56,7 +56,7 @@ const Marks = find_file.Marks;
 const Selection = @import("timeline_selection.zig");
 const SelectionPosition = Selection.Position;
 pub const Find = find_file.Find;
-const markdown = @import("markdown.zig");
+const markdown = ymui.markdown;
 const mermaid = @import("mermaid.zig");
 const PathCache = @import("PathCache.zig");
 const rich_block = @import("rich_block.zig");
@@ -580,9 +580,6 @@ pub const View = struct {
     source_bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
     source_len: u16 = 0,
     source_line: ?u32 = null,
-    copied_fence: ?struct { key: BlockKey, until_ms: u64 } = null,
-    copied_table: ?struct { key: BlockKey, format: TableCopy, until_ms: u64 } = null,
-    copied_msg: ?struct { row: u32, kind: enum { copy, turn_md }, until_ms: u64 } = null,
     chat_rich_blocks: bool = true,
     rich_enabled: bool = true,
     rich_cache: rich_view.Cache = .{},
@@ -1149,7 +1146,6 @@ pub const View = struct {
         view.code_scrolls.clearRetainingCapacity();
         view.output_scrolls.clearRetainingCapacity();
         view.output_box_count = 0;
-        view.copied_msg = null;
         view.cite_len = 0;
         view.open = .empty;
         view.groups_open = .empty;
@@ -1181,8 +1177,6 @@ pub const View = struct {
         view.clear_older_retry();
         view.rows_seen = 0;
         view.copy_pending = false;
-        view.copied_fence = null;
-        view.copied_table = null;
         view.card_folds.clearRetainingCapacity();
         view.open_diff_turn = 0;
         view.link_epoch +%= 1;
@@ -1228,7 +1222,6 @@ pub const View = struct {
         if (view.unseen_at) |at| view.unseen_at = at + added;
         for (&view.cite_sources) |*source| source.row += added;
         view.rows_seen += added;
-        view.copied_msg = null;
         view.pulse = null;
         view.goto_pending = null;
         view.goto_target = null;
@@ -3026,7 +3019,8 @@ pub const View = struct {
                     const heading = markdown.heading_of(part).?;
                     base.heading_level = heading.level;
                     content = heading.content;
-                    break :runs plain_runs(content, heading_role(heading.level), &runs_buffer);
+                    const role = kit.Markdown.heading_role(heading.level);
+                    break :runs plain_runs(content, role, &runs_buffer);
                 },
                 .list => runs: {
                     base.kind = .list;
@@ -3037,7 +3031,7 @@ pub const View = struct {
                     width -= if (layout.pixel_scale > 0)
                         rich.LIST_INDENT * layout.pixel_scale
                     else
-                        measure_width(layout.measure, bullet_of(item, &bullet_buffer));
+                        measure_width(layout.measure, kit.Markdown.bullet_of(item, &bullet_buffer));
                     break :runs inline_runs(layout, content, &runs_buffer);
                 },
                 .text => runs: {
@@ -3877,22 +3871,23 @@ fn file_known(paths: ?*const PathCache, text: []const u8) bool {
     return cache.abs(markdown.split_line(text).path) != null;
 }
 
-fn heading_role(level: u8) ymui.metrics.TextRole {
-    return switch (level) {
-        1 => .h1,
-        2 => .h2,
-        else => .h3,
+fn to_text_marks(
+    marks: Marks,
+    buf: *[kit.Markdown.MARKS_MAX]kit.Markdown.MarkSpan,
+) kit.Markdown.TextMarks {
+    var count: usize = 0;
+    for (marks.hits) |hit| {
+        if (count >= buf.len) break;
+        buf[count] = .{ .start = hit.start, .end = hit.end };
+        count += 1;
+    }
+    return .{
+        .hits = buf[0..count],
+        .current = if (marks.current) |c| (if (c < count) c else null) else null,
+        .body = marks.body,
+        .pulse = if (marks.pulse) |hit| .{ .start = hit.start, .end = hit.end } else null,
+        .selected = if (marks.selected) |s| .{ .start = s.start, .end = s.end } else null,
     };
-}
-
-/// The marker of a list item and a space: its number, or a bullet.
-fn bullet_of(item: markdown.ListItem, buffer: *[16]u8) []const u8 {
-    const marker = switch (item.task) {
-        .open => "☐",
-        .done => "☑",
-        .none => if (item.ordered()) item.marker else "•",
-    };
-    return std.mem.print(buffer, "{s} ", .{marker}) catch unreachable;
 }
 
 /// The text `c` copies of a row: its text as the model has it, with no breaks of the wrap.
@@ -4894,7 +4889,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     // The rows of the window, from the row of its first line: no row before or after it.
     var last_row: ?u32 = null;
     var reply: ?ymui.Id = null;
-    var reply_tree: ?elements.Tree = null;
+    var reply_body: ?kit.Markdown.Scope = null;
     var sideways = window.sideways;
     view.clamp_shift(ctx, timeline, window.first, end, width);
     const shift_width = @as(f32, @floatFromInt(view.shift)) * ctx.text_size(.mono, " ").width;
@@ -4910,8 +4905,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             {
                 const group = try ctx.make_id(@src(), .{ .number = row.index });
                 reply = group;
-                reply_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(group)
-                    .flex_col().w(.{ .percent = 1 }));
+                reply_body = try kit.Markdown.begin_body(ctx, group, kit.Markdown.DEFAULT_TAG);
             }
         }
         last_row = line.row;
@@ -5146,8 +5140,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 );
             }
             if (row_end or index + 1 == end) {
-                reply_tree.?.end(ctx);
-                reply_tree = null;
+                reply_body.?.end(ctx);
+                reply_body = null;
                 reply = null;
             }
         } else {
@@ -5608,21 +5602,8 @@ fn first_word(text: []const u8) []const u8 {
 const FOLLOW_NEAR: f32 = 48;
 
 const BlockKey = struct { row: u32, start: u32 };
-const COPIED_MS = 1200;
 
-/// Info strings start with a language name. Common short names are file extensions.
-fn fence_icon(info: []const u8) ymui.command.FileIcon {
-    const lang = info[0 .. std.mem.findAny(u8, info, " \t") orelse info.len];
-    var extension: [32]u8 = undefined;
-    if (lang.len == 0 or lang.len >= extension.len) return .default;
-    extension[0] = '.';
-    const lower = std.ascii.lowerString(extension[1..], lang);
-    if (std.meta.stringToEnum(ymui.command.FileIcon, lower)) |icon| return icon;
-    const aliases = comptime std.StaticStringMap(ymui.command.FileIcon).initComptime(.{
-        .{ "c#", .csharp }, .{ "bash", .shell }, .{ "shellscript", .shell },
-    });
-    return aliases.get(lower) orelse ymui.command.FileIcon.from_path(extension[0 .. lower.len + 1]);
-}
+const fence_icon = kit.Markdown.fence_icon;
 const rich = ymui.metrics.RichText;
 
 /// The rows a selection drag `edge` past the list scrolls in one frame: half the distance, at
@@ -5680,9 +5661,7 @@ fn draw_fence(
     const cell_w = ctx.text_advance(.mono, " ");
     const wrapped = view.fence_wraps(key, wrap_lines or initial.input);
     const card = try ctx.make_id(@src(), .{ .number = first });
-    const card_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(card)
-        .tag("markdown_fence").flex_col().bg(ctx.options.theme.title_fill).rounded(.card)
-        .w(.{ .fixed = width }).overflow_x_hidden());
+    const card_scope = try kit.Markdown.begin_fence_card(ctx, card, width);
     const card_target = ctx.target_of(card);
     const hovered = if (card_target) |target| ctx.hovered(target) else false;
     const bar_id = try ctx.make_id(@src(), .none);
@@ -5710,14 +5689,7 @@ fn draw_fence(
         if (card_target) |target| drag_sideways_bar(view, ctx, bar_id, target.box, gop.value_ptr);
         scroll = gop.value_ptr.*;
     }
-    const feedback = view.copied_fence;
-    const copied = if (feedback) |f|
-        std.meta.eql(f.key, key) and ctx.now_ms < f.until_ms
-    else
-        false;
-    const copy_src = @src();
-    const wrap_src = @src();
-    const run_src = @src();
+
     var i = first;
     while (i < end) : (i += 1) {
         const line = view.line_at(i);
@@ -5726,89 +5698,49 @@ fn draw_fence(
         const header = line.kind == .language;
         const height = band(view, ctx, i).body;
         const lane = try ctx.make_id(@src(), .{ .number = i });
-        const lane_open = elements.open(ctx);
-        const lane_box = div().with_id(lane).w(.grow).h(.{ .fixed = height })
-            .child(kit.Gap.w(pad_x));
-        var btns: markdown.CodeButtons = .{
-            .show_wrap = false,
-            .show_run = false,
-            .show_copy = false,
-        };
         if (header) {
-            _ = lane_box.items_center();
-            if (line.fence_icon != .default) {
-                _ = lane_box.child(file_icon(line.fence_icon));
-            } else if (line.len > 0) {
-                _ = lane_box.child(elements.text(view_part_of(view, line, row)).text_role(.small)
-                    .text_color(.muted).whitespace_nowrap());
-            }
-            // A press can hold a button while the card itself is not hovered.
-            const held = ctx.capture != .none and
-                (ctx.capture == ymui.id.make(lane, copy_src, .none) or
-                    ctx.capture == ymui.id.make(lane, wrap_src, .none) or
-                    ctx.capture == ymui.id.make(lane, run_src, .none));
+            const body = if (initial.input)
+                (if (initial.executed) row.executed else input_of(row))
+            else
+                fence_body(row.body, key.start);
             const language = if (initial.input)
                 input_language(row)
             else
                 first_word(view_part_of(view, line, row));
-            btns = markdown.code_buttons(language, hovered or held, copied);
-            if (btns.show_wrap or btns.show_run or btns.show_copy) {
-                _ = lane_box.child(div().w(.grow).h(.grow));
+            const copy_key: ymui.id.Key = .{ .number = (@as(u64, row.index) << 32) | key.start };
+            switch (try kit.Markdown.draw_fence_header(
+                ctx,
+                lane,
+                height,
+                pad_x,
+                line.fence_icon,
+                view_part_of(view, line, row),
+                language,
+                body,
+                hovered,
+                wrapped,
+                true,
+                copy_key,
+            )) {
+                .none => {},
+                .toggle_wrap => {
+                    const next = !wrapped;
+                    try view.fence_wrap.put(gpa, key, next);
+                    if (next) _ = view.code_scrolls.remove(key);
+                    view.check_from = @min(view.check_from, row.index);
+                    view.rows.items[row.index].fence_changed = true;
+                    ctx.refresh(@src());
+                },
+                .run => {
+                    view.request_run(body);
+                    ctx.refresh(@src());
+                },
             }
+            continue;
         }
-        const lane_tree = try lane_open.begin_and_close(ctx, lane_box);
-        if (header) {
-            if (btns.show_wrap or btns.show_run or btns.show_copy) {
-                const body = if (initial.input)
-                    (if (initial.executed) row.executed else input_of(row))
-                else
-                    fence_body(row.body, key.start);
-                if (btns.show_wrap) {
-                    if (try ymui.IconButton.button(ctx, wrap_src, .wrap, .{
-                        .size = .medium,
-                        .tag = "wrap_fence",
-                        .on = wrapped,
-                        .tooltip_text = if (wrapped) "Disable line wrap" else "Wrap lines",
-                    })) {
-                        const next = !wrapped;
-                        try view.fence_wrap.put(gpa, key, next);
-                        if (next) _ = view.code_scrolls.remove(key);
-                        view.check_from = @min(view.check_from, row.index);
-                        view.rows.items[row.index].fence_changed = true;
-                        ctx.refresh(@src());
-                    }
-                }
-                if (btns.show_run) {
-                    if (try ymui.IconButton.button(ctx, run_src, .play, .{
-                        .size = .medium,
-                        .tag = "run_fence",
-                        .tooltip_text = "Run in terminal",
-                    })) {
-                        view.request_run(body);
-                        ctx.refresh(@src());
-                    }
-                }
-                if (copied) {
-                    var tree = elements.open(ctx);
-                    defer tree.close();
-                    try tree.lower(ctx, elements.text("Copied").text_role(.small)
-                        .whitespace_nowrap());
-                    ctx.wake_at(feedback.?.until_ms, @src());
-                }
-                if (btns.show_copy) {
-                    const icon: ymui.command.Icon = if (copied) .check else .copy;
-                    if (try ymui.IconButton.button(ctx, copy_src, icon, .{
-                        .size = .medium,
-                        .tag = "copy_fence",
-                        .tooltip_text = if (copied) "" else "Copy code",
-                    })) {
-                        try ctx.copy(body);
-                        view.copied_fence = .{ .key = key, .until_ms = ctx.now_ms +| COPIED_MS };
-                        ctx.refresh(@src());
-                    }
-                }
-            }
-        } else {
+        const lane_tree = try elements.open(ctx).begin_and_close(ctx, div().with_id(lane).w(.grow)
+            .h(.{ .fixed = height }).child(kit.Gap.w(pad_x)));
+        {
             const piece = clip(piece_of(view_part_of(view, line, row), line));
             const source = line_source(line);
             const marks = view.source_marks(ctx, row, source);
@@ -5886,7 +5818,7 @@ fn draw_fence(
             try kit.OverlayBar.draw(ctx, bar_id, "code_hbar", target.box, hovered, bar);
         }
     }
-    card_tree.end(ctx);
+    card_scope.end(ctx);
     return i - 1;
 }
 
@@ -6252,23 +6184,6 @@ fn draw_fence_code(
     }
 }
 
-fn grid_rule(ctx: *Context, key: usize, x: f32, y: f32, width: f32, height: f32) Error!void {
-    var declaration = ymui.element.box_declaration(ctx, .{
-        .width = .{ .fixed = width },
-        .height = .{ .fixed = height },
-        .fill = .border,
-    });
-    declaration.floating = .{
-        .attach_to = .parent,
-        .clip_to = .attached_parent,
-        .offset = .{ .x = x, .y = y },
-        .pointer_capture_mode = .passthrough,
-    };
-    const id = try ctx.make_id(@src(), .{ .number = key });
-    try ctx.open(id, declaration, .{ .color = .border });
-    ctx.close();
-}
-
 const Grid = struct {
     /// Each column's natural width (its cells on one line), then its width after `fit`.
     widths: [markdown.TABLE_COLUMNS_MAX]f32 = @splat(0),
@@ -6394,9 +6309,6 @@ test "rich reply: grid shares by minimum when the minimums do not fit" {
     try std.testing.expectEqual(96, grid.total);
 }
 
-/// What a table's hover buttons copy.
-const TableCopy = enum { csv, markdown };
-
 fn draw_grid(
     view: *View,
     gpa: Allocator,
@@ -6421,34 +6333,18 @@ fn draw_grid(
     }
     var height: f32 = 0;
     for (first..stop) |i| height += band(view, ctx, @intCast(i)).body;
-    // The outline overlays the cells; it must not add an inset to the grid.
-    var card = ymui.element.box_declaration(ctx, .{
-        .direction = .column,
-        .width = .{ .fixed = grid.total },
-        .height = .{ .fixed = height },
-        .fill = .surface,
-        .border = .thin,
-        .radius = .round,
-    });
-    card.layout.padding = .{};
     const card_id = try ctx.make_id(@src(), .{ .number = first });
-    const card_hovered = if (ctx.target_of(card_id)) |target| ctx.hovered(target) else false;
-    try ctx.open(card_id, card, .{
-        .color = .surface,
-        .border = .thin,
-        .border_color = .border,
-        .radius = .round,
-    });
-    _ = try ctx.add_tag(card_id, "markdown_table");
-    var x: f32 = 0;
-    for (grid.widths[0 .. columns - 1], 0..) |column, i| {
-        x += column;
-        try grid_rule(ctx, i, x, 0, scale, height);
-    }
+    const card_hovered = try kit.Markdown.begin_table_card(
+        ctx,
+        card_id,
+        grid.total,
+        height,
+        grid.widths[0..columns],
+    );
     var y: f32 = 0;
     for (first..stop) |i| {
         const pitch = band(view, ctx, @intCast(i)).body;
-        if (i != first) try grid_rule(ctx, columns + i, 0, y, grid.total, scale);
+        if (i != first) try kit.Markdown.draw_grid_rule(ctx, columns + i, 0, y, grid.total, scale);
         y += pitch;
         var tree = elements.open(ctx);
         defer tree.close();
@@ -6492,7 +6388,7 @@ fn draw_grid(
         }
     }
     try draw_table_copy(view, gpa, ctx, row, key, card_id, card_hovered);
-    ymui.column_end(ctx);
+    kit.Markdown.end_table_card(ctx);
     return stop - 1;
 }
 
@@ -6507,69 +6403,20 @@ fn draw_table_copy(
     card: ymui.Id,
     card_hovered: bool,
 ) Error!void {
-    const feedback = view.copied_table;
-    const copied: ?TableCopy = if (feedback) |f|
-        (if (std.meta.eql(f.key, key) and ctx.now_ms < f.until_ms) f.format else null)
-    else
-        null;
-    const bar_src = @src();
-    const csv_src = @src();
-    const markdown_src = @src();
-    const bar = ymui.id.make(card, bar_src, .none);
-    const bar_hovered = if (ctx.target_of(bar)) |target| ctx.hovered(target) else false;
-    const held = ctx.capture != .none and
-        (ctx.capture == ymui.id.make(bar, csv_src, .none) or
-            ctx.capture == ymui.id.make(bar, markdown_src, .none));
-    if (!card_hovered and !bar_hovered and !held and copied == null) return;
     const scale = rich_scale(ctx);
-    const gap = ctx.metrics.gap(.sm);
-    // The bar is as tall as a one-line header row and covers the header text under it.
-    var declaration = ymui.element.box_declaration(ctx, .{
-        .height = .{ .fixed = view.pixel_chat.body_line + 2 * rich.TABLE_PAD_Y * scale },
-        .fill = .surface,
-        .align_y = .center,
-    });
-    declaration.floating = .{
-        .attach_to = .parent,
-        .attach_points = .{ .element = .right_top, .parent = .right_top },
-        .clip_to = .attached_parent,
-        .offset = .{ .x = -gap, .y = 0 },
-        .z_index = ctx.layer.z() + 1,
-    };
-    try ctx.open(try ctx.make_id(bar_src, .none), declaration, .{ .color = .surface });
-    defer ctx.close();
-    if (copied != null) {
-        var tree = elements.open(ctx);
-        defer tree.close();
-        try tree.lower(ctx, elements.text("Copied").text_role(.small).whitespace_nowrap());
-        ctx.wake_at(feedback.?.until_ms, @src());
-    }
+    const bar_h = view.pixel_chat.body_line + 2 * rich.TABLE_PAD_Y * scale;
+    const action = try kit.Markdown.draw_table_copy_bar(ctx, card, card_hovered, bar_h);
+    if (action == .none) return;
     const source = markdown.table_source(row.body, key.start);
-    if (try ymui.IconButton.button(ctx, csv_src, if (copied == .csv) .check else .file, .{
-        .size = .medium,
-        .tag = "copy_table_csv",
-        .tooltip_text = if (copied == .csv) "" else "Copy as CSV",
-    })) {
-        var csv: std.Io.Writer.Allocating = .init(gpa);
-        defer csv.deinit();
-        markdown.write_table_csv(source, &csv.writer) catch return error.OutOfMemory;
-        try ctx.copy(csv.written());
-        view.copied_table = .{ .key = key, .format = .csv, .until_ms = ctx.now_ms +| COPIED_MS };
-        ctx.refresh(@src());
-    }
-    const markdown_icon: ymui.command.Icon = if (copied == .markdown) .check else .copy;
-    if (try ymui.IconButton.button(ctx, markdown_src, markdown_icon, .{
-        .size = .medium,
-        .tag = "copy_table_md",
-        .tooltip_text = if (copied == .markdown) "" else "Copy as Markdown",
-    })) {
-        try ctx.copy(source);
-        view.copied_table = .{
-            .key = key,
-            .format = .markdown,
-            .until_ms = ctx.now_ms +| COPIED_MS,
-        };
-        ctx.refresh(@src());
+    switch (action) {
+        .none => {},
+        .csv => {
+            var csv: std.Io.Writer.Allocating = .init(gpa);
+            defer csv.deinit();
+            markdown.write_table_csv(source, &csv.writer) catch return error.OutOfMemory;
+            try ctx.copy(csv.written());
+        },
+        .markdown => try ctx.copy(source),
     }
 }
 
@@ -7134,61 +6981,52 @@ fn message_footer(
             ctx.refresh(@src());
         }
     }
-    const copy = try ctx.make_id(@src(), .none);
-    const layers = try ctx.make_id(@src(), .none);
+    const copy_src = @src();
+    const layers_src = @src();
     const group_hit = try ctx.tab_stop(group, .field, 0);
     const over = if (ctx.target_of(group)) |target| ctx.hovered(target) else false;
-    const feedback = view.copied_msg;
-    const copied_active = if (feedback) |f|
-        f.row == row.index and ctx.now_ms < f.until_ms
-    else
-        false;
-    const held = ctx.capture == copy or ctx.capture == layers;
+    const held = ctx.capture != .none and
+        (ctx.capture == ymui.Clipboard.button_id(footer_id, copy_src, .none) or
+            ctx.capture == ymui.Clipboard.button_id(footer_id, layers_src, .none));
     if (!over and !group_hit.ring and !held) return;
     const user = row.kind == .user_message;
     if (user) try footer.lower(ctx, message_time(row.at_s, tz_offset_s));
-    const hit = try ymui.element.interact(ctx, @src(), copy, .{});
-    const copied_copy = copied_active and feedback.?.kind == .copy;
-    const copy_icon: ymui.command.Icon = if (copied_copy) .check else .copy;
-    try footer.lower(ctx, icon_button_face(copy, height, copy_icon).tag("copy_message"));
-    if (hit.fired()) {
-        // The reference trims the outer spaces first (app_msg_actions.odin:81-82).
-        try ctx.copy(std.mem.trim(u8, copy_text(row), " \t\r\n\x0b\x0c"));
-        view.copied_msg = .{ .row = row.index, .kind = .copy, .until_ms = ctx.now_ms +| COPIED_MS };
-        ctx.refresh(@src());
-    }
+    // The reference trims the outer spaces first (app_msg_actions.odin:81-82).
+    const trimmed = std.mem.trim(u8, copy_text(row), " \t\r\n\x0b\x0c");
+    _ = try ymui.Clipboard.draw(ctx, copy_src, trimmed, .{
+        .tag = "copy_message",
+        .look = .plain_icon,
+        .side = height,
+        .icon_size = .medium,
+        .feedback = .beside_after,
+        .gap = .md,
+        .tab = false,
+    });
     if (!user) {
         if (timeline) |tl| {
             const span = turn_span(tl, row.index);
             if (span.last) {
-                const layers_hit = try ymui.element.interact(ctx, @src(), layers, .{});
-                const copied_turn = copied_active and feedback.?.kind == .turn_md;
-                const layers_icon: ymui.command.Icon = if (copied_turn) .check else .layers;
-                const face = icon_button_face(layers, height, layers_icon).tag("copy_turn_md");
-                try footer.lower(ctx, face);
-                try ymui.Tooltip.new(layers).text("Copy turn as Markdown").side(.above).show(ctx);
-                if (layers_hit.fired()) {
+                if (try ymui.Clipboard.draw(ctx, layers_src, null, .{
+                    .tag = "copy_turn_md",
+                    .look = .plain_icon,
+                    .side = height,
+                    .icon = .layers,
+                    .icon_size = .medium,
+                    .tooltip_text = "Copy turn as Markdown",
+                    .tooltip_options = .{ .side = .above },
+                    .feedback = .beside_after,
+                    .gap = .md,
+                    .tab = false,
+                })) {
                     var buf: [COPY_BYTES_MAX]u8 = undefined;
                     var w: std.Io.Writer = .fixed(&buf);
                     write_turn_markdown(tl, span.start, span.end, &w) catch |err| switch (err) {
                         error.WriteFailed => {},
                     };
-                    if (w.buffered().len > 0) {
-                        try ctx.copy(w.buffered());
-                        view.copied_msg = .{
-                            .row = row.index,
-                            .kind = .turn_md,
-                            .until_ms = ctx.now_ms +| COPIED_MS,
-                        };
-                        ctx.refresh(@src());
-                    }
+                    if (w.buffered().len > 0) try ctx.copy(w.buffered());
                 }
             }
         }
-    }
-    if (copied_active) {
-        try footer.lower(ctx, small_text(elements.text("Copied"), .text));
-        ctx.wake_at(feedback.?.until_ms, @src());
     }
     if (!user) try footer.lower(ctx, message_time(row.at_s, tz_offset_s));
 }
@@ -7554,7 +7392,7 @@ fn draw_turn_fold_row(
     }
 
     const color: ColorToken = if (hot) .text else .faint_text;
-    try tree.lower(ctx, if (pixels) kit.Rule.h(rule_h) else rule_line(ctx));
+    try tree.lower(ctx, if (pixels) kit.Rule.h(rule_h) else kit.Markdown.rule_element(ctx));
     try tree.lower(ctx, kit.Gap.w(hairline_gap));
     try tree.lower(ctx, small_text(elements.text(base_text), color));
     if (show_files) {
@@ -7573,7 +7411,7 @@ fn draw_turn_fold_row(
     try tree.lower(ctx, kit.Gap.w(chevron_gap));
     try tree.lower(ctx, kit.Chevron.new(!fold.folded).icon_size(.medium).text_color(color));
     try tree.lower(ctx, kit.Gap.w(hairline_gap));
-    try tree.lower(ctx, if (pixels) kit.Rule.h(rule_h) else rule_line(ctx));
+    try tree.lower(ctx, if (pixels) kit.Rule.h(rule_h) else kit.Markdown.rule_element(ctx));
 }
 
 fn draw_line(
@@ -7612,7 +7450,7 @@ fn draw_line(
     switch (line.kind) {
         // `draw_card` draws the card.
         .blank, .card_head, .card_node => {},
-        .rule => try tree.lower(ctx, rule_line(ctx)),
+        .rule => try kit.Markdown.draw_rule(ctx),
         .turn_fold => try draw_turn_fold_row(
             &tree,
             ctx,
@@ -7675,9 +7513,16 @@ fn draw_line(
         .user => unreachable, // A bubble holds all its visible lines.
         .rich_block, .rich_failure, .mermaid => unreachable, // Drawn directly by the list.
         .quote => {
-            try tree.lower(ctx, elements.text("│ ").text_color(.faint).whitespace_nowrap());
-            const from = line.piece_start;
-            try draw_inline_color(marks, ctx, site, diff, part, from, line.piece_end, body_color);
+            try draw_md_quote(
+                marks,
+                ctx,
+                site,
+                diff,
+                part,
+                line.piece_start,
+                line.piece_end,
+                body_color,
+            );
         },
         .language => {
             try tree.lower(ctx, file_icon(line.fence_icon));
@@ -7710,45 +7555,27 @@ fn draw_line(
         },
         .heading => {
             const heading = markdown.heading_of(part).?;
-            const options: ymui.element.LabelOptions = .{
-                .role = heading_role(heading.level),
-                .color = if (thought_body) .muted else .strong,
-                .wrap = .none,
-            };
-            try site.label(marks, ctx, @src(), piece_of(heading.content, line), options);
+            try draw_md_heading(
+                marks,
+                ctx,
+                site,
+                piece_of(heading.content, line),
+                heading.level,
+                if (thought_body) .muted else .strong,
+            );
         },
         .list => {
             const item = markdown.list_item_of(part).?;
-            if (item.indent.len > 0) try app_file.blank(ctx, @src(), clip(item.indent));
-            var buffer: [16]u8 = undefined;
-            const bullet = bullet_of(item, &buffer);
-            if (ctx.metrics.unit == .pixel) {
-                const scale = rich_scale(ctx);
-                const trimmed = std.mem.trimEnd(u8, bullet, " ");
-                const mark: Element = if (line.continued) .none else switch (item.task) {
-                    .open, .done => task_box(ctx, item.task),
-                    .none => muted_text(trimmed).advance_width(),
-                };
-                try tree.lower(ctx, div().w(.{ .fixed = rich.LIST_INDENT * scale }).h(.grow)
-                    .items_center()
-                    .child(kit.Gap.w(rich.LIST_MARK_X * scale))
-                    .child(mark));
-            } else
-            // The later lines of an item hang under its text.
-            if (line.continued) {
-                try app_file.blank(ctx, @src(), bullet);
-            } else {
-                try tree.lower(ctx, elements.text(bullet).text_color(.accent).whitespace_nowrap());
-            }
-            try draw_inline_color(
+            try draw_md_list(
                 marks,
                 ctx,
                 site,
                 diff,
-                item.content,
+                item,
+                line.continued,
                 line.piece_start,
                 line.piece_end,
-                if (item.task == .done) .muted else body_color,
+                body_color,
             );
         },
         .code => {
@@ -8399,16 +8226,12 @@ fn draw_line(
                     ctx.refresh(@src());
                 }
             }
-            const key: BlockKey = .{ .row = line.row, .start = OUTPUT_COPY_START };
-            const feedback = view.copied_fence;
-            const copied = if (feedback) |f| std.meta.eql(f.key, key) and
-                ctx.now_ms < f.until_ms else false;
-            if (copied) ctx.wake_at(feedback.?.until_ms, @src());
-            if (try text_button(ctx, @src(), if (copied) "Copied" else "Copy", "output_copy")) {
-                try ctx.copy(view.out_text(line.row, row));
-                view.copied_fence = .{ .key = key, .until_ms = ctx.now_ms +| COPIED_MS };
-                ctx.refresh(@src());
-            }
+            _ = try ymui.Clipboard.draw(ctx, @src(), view.out_text(line.row, row), .{
+                .key = .{ .number = line.row },
+                .tag = "output_copy",
+                .look = .inline_text,
+                .tab = false,
+            });
         },
         // reference: src/gui/app_layout.odin:702 (Mono_Sm in faint_text, cut at the edge)
         .last_line => {
@@ -8752,33 +8575,6 @@ fn icon_text(icon: ymui.command.Icon) Element {
     return elements.text(icon.glyph()).icon(icon).text_color(.muted).whitespace_nowrap();
 }
 
-/// A line as thick as a thin border across its row: the top border of a flat box.
-fn rule_line(ctx: *const Context) Element {
-    const thickness: f32 = @floatFromInt(ctx.metrics.border(.thin));
-    return div().w(.grow).h(.{ .fixed = thickness }).border(.thin)
-        .border_sides(.{ .left = false, .right = false, .bottom = false });
-}
-
-/// `file_icon_of` in begin/end code.
-fn put_file_icon(ctx: *Context, path: []const u8) Error!void {
-    var tree = elements.open(ctx);
-    defer tree.close();
-    try tree.lower(ctx, file_icon_of(path));
-}
-
-/// The box of a task item: filled with a check when done, an outline when open.
-fn task_box(ctx: *const Context, task: markdown.Task) Element {
-    assert(task != .none);
-    const check_icon: ymui.command.Icon = .check;
-    const side = check_icon.side(&ctx.metrics);
-    const done = task == .done;
-    const check: Element = if (done) icon_text(check_icon).text_color(.background) else .none;
-    return div().w(.{ .fixed = side }).h(.{ .fixed = side }).justify_center().items_center()
-        .bg(if (done) .accent else .surface).border(if (done) .none else .thin)
-        .border_color(.muted).rounded(.inner)
-        .child(check);
-}
-
 /// The card of the turn that `row` ends, from line `first`: its head (fold, title, counts,
 /// Open diff) and its tree rows. Returns the card's last line in view.
 /// reference: src/gui/app_turn_card.odin:83-125
@@ -8900,26 +8696,6 @@ fn draw_card(
 const TOOL_COUNT_TIP = "This tool’s recorded patch only. Repeated edits count again in " ++
     "transcript totals. Git worktree totals are net changes.";
 
-/// The fill and outline share a box. Neither changes the line's advance or the icon inset.
-fn chip_begin(ctx: *Context, count: u32, file: bool) Error!Chip {
-    const pixels = ctx.metrics.unit == .pixel;
-    const id = try ctx.make_id(@src(), .{ .number = count });
-    var tree = elements.open(ctx);
-    const box = try tree.begin_free(ctx, div().with_id(id)
-        .bg(if (pixels and !file) .text else .raised)
-        .rounded(if (pixels) .chip else .round)
-        .border(if (pixels and file) .thin else .none)
-        .items_center()
-        .h(.{ .fixed = if (pixels) ctx.metrics.chat.body_line else ctx.metrics.line })
-        .inset_x(0).inset_y(0)
-        .paint_inset_y(if (pixels) rich.CHIP_INSET_Y * rich_scale(ctx) else 0)
-        .fill_alpha_max(if (pixels and !file) rich.CODE_FILL_ALPHA else 255));
-    return .{ .id = id, .box = box };
-}
-
-/// The chip box that `chip_begin` opens, and its id for the chip's click.
-const Chip = struct { id: ymui.Id, box: elements.Tree };
-
 /// The path cache of one draw call: a path span is a file chip only when its file exists.
 const PathCheck = struct {
     gpa: Allocator,
@@ -8942,88 +8718,140 @@ const LinkSite = struct {
     paths: ?PathCheck = null,
     selection_line: ymui.Id = .none,
 
-    /// Keep the box that was drawn; the slice already excludes marks and wrap omissions.
-    fn select_run(
+    fn file_chip_mask(
         site: LinkSite,
-        id: ymui.Id,
-        shown: []const u8,
-        role: ymui.metrics.TextRole,
-    ) void {
-        if (site.selection_line == .none or shown.len == 0) return;
-        const start: u32 = @intCast(shown.ptr - site.row.body.ptr);
-        const index = site.row.index;
-        site.view.selection.add_run(.{
-            .box = id,
-            .line_box = site.selection_line,
-            .start = .{
-                .row = .of(index),
-                .revision = site.view.rows.items[index].revision,
-                .byte = start,
-            },
-            .end = start + @as(u32, @intCast(shown.len)),
-            .role = role,
-        });
-    }
-
-    fn label(
-        site: LinkSite,
-        marks: Marks,
-        ctx: *Context,
-        src: std.lang.SourceLocation,
-        shown: []const u8,
-        options: ymui.element.LabelOptions,
-    ) Error!void {
-        site.select_run(try marks.label_id(ctx, src, shown, options), shown, options.role);
-    }
-
-    /// True when `text`, a path span, names a file that exists; an unknown path is asked
-    /// for the next frame. reference: src/gui/app_markdown.odin:809 (md_exists)
-    fn file_exists(site: LinkSite, text: []const u8) Allocator.Error!bool {
-        const check = site.paths orelse return true;
-        const path = markdown.split_line(text).path;
-        return check.cache.exists(check.gpa, check.session, path);
-    }
-
-    fn link(
-        site: LinkSite,
-        ctx: *Context,
-        shown: []const u8,
-        url: markdown.WebUrl,
-        options: ymui.element.LabelOptions,
-    ) Error!void {
-        const hash = std.hash.Wyhash.hash;
-        const row_key = hash(site.view.link_epoch, site.row.id);
-        const offset: u32 = @intCast(shown.ptr - site.row.body.ptr);
-        const key = hash(hash(hash(row_key, std.mem.asBytes(&offset)), shown), url.bytes);
-        var tree = elements.open(ctx);
-        defer tree.close();
-        const id = try tree.lower_id(ctx, div().key(key).child(elements.label(shown, options)));
-        site.select_run(id, shown, options.role);
-        var target = ctx.target_of(id) orelse return;
-        target.clip = ctx.box_of(site.view.last_list) orelse return;
-        if (site.column != .none) {
-            const column = ctx.box_of(site.column) orelse return;
-            const left = @max(column.x, target.box.x);
-            const right = @min(column.x + column.width, target.box.x + target.box.width);
-            target.box.x = left;
-            target.box.width = @max(0, right - left);
-        }
-        for (ctx.frame_events()) |*event| {
-            if (event.data != .mouse) continue;
-            const mouse = event.data.mouse;
-            if (mouse.button != .left or ctx.match(event, target, @src()) != .yes) continue;
-            switch (mouse.action) {
-                .press => ctx.capture_set(id),
-                .release => {
-                    if (ctx.capture != id) continue;
-                    ctx.capture_release(id);
-                    if (ctx.match_point(mouse.position, target) == .yes) site.view.open_web(url);
-                },
+        bytes: []const u8,
+        from: u32,
+        to: u32,
+    ) Allocator.Error!?kit.Markdown.PathMask {
+        const check = site.paths orelse return null;
+        var found: [kit.Markdown.PATH_SPANS_MAX]kit.Markdown.PathSpan = undefined;
+        const n = kit.Markdown.collect_paths(bytes, from, to, &found);
+        var mask: kit.Markdown.PathMask = .empty;
+        for (found[0..n]) |item| {
+            const path = markdown.split_line(item.text).path;
+            if (try check.cache.exists(check.gpa, check.session, path)) {
+                mask.set(item.index);
             }
-            ctx.handle(event, @src());
+        }
+        return mask;
+    }
+
+    fn link_options(site: LinkSite, mask: ?kit.Markdown.PathMask) kit.Markdown.LinkOptions {
+        return .{
+            .row_hash = std.hash.Wyhash.hash(site.view.link_epoch, site.row.id),
+            .body_base = @intFromPtr(site.row.body.ptr),
+            .list_clip = site.view.last_list,
+            .column_clip = site.column,
+            .record_runs = site.selection_line != .none,
+            .file_chip_mask = mask,
+        };
+    }
+
+    fn apply_events(
+        site: LinkSite,
+        ctx: *Context,
+        diff: ?*DiffView,
+        events: *const kit.Markdown.InlineEvents,
+    ) Error!void {
+        const index = site.row.index;
+        const rev = site.view.rows.items[index].revision;
+        for (events.runs[0..events.run_count]) |run| {
+            site.view.selection.add_run(.{
+                .box = run.id,
+                .line_box = site.selection_line,
+                .start = .{ .row = .of(index), .revision = rev, .byte = run.start },
+                .end = run.start + run.len,
+                .role = run.role,
+            });
+        }
+        for (events.skip_chips[0..events.skip_count]) |chip_id| {
+            site.view.selection.add_skip(chip_id);
+        }
+        if (events.clicked_url) |url| site.view.open_web(url);
+        if (events.clicked_chip_text.len > 0) {
+            if (markdown.SourceTarget.parse(events.clicked_chip_text)) |source| {
+                try open_path(site.view, ctx, diff, events.clicked_chip_id, source);
+            }
         }
     }
 };
+
+fn draw_md_heading(
+    marks: Marks,
+    ctx: *Context,
+    site: LinkSite,
+    content: []const u8,
+    level: u8,
+    color: ColorToken,
+) Error!void {
+    var mark_buf: [kit.Markdown.MARKS_MAX]kit.Markdown.MarkSpan = undefined;
+    var events: kit.Markdown.InlineEvents = .{};
+    try kit.Markdown.draw_heading(
+        ctx,
+        content,
+        level,
+        color,
+        to_text_marks(marks, &mark_buf),
+        site.link_options(null),
+        &events,
+    );
+    try site.apply_events(ctx, null, &events);
+}
+
+fn draw_md_quote(
+    marks: Marks,
+    ctx: *Context,
+    site: LinkSite,
+    diff: ?*DiffView,
+    bytes: []const u8,
+    from: u32,
+    to: u32,
+    color: ColorToken,
+) Error!void {
+    var mark_buf: [kit.Markdown.MARKS_MAX]kit.Markdown.MarkSpan = undefined;
+    const mask = try site.file_chip_mask(bytes, from, to);
+    var events: kit.Markdown.InlineEvents = .{};
+    try kit.Markdown.draw_quote(
+        ctx,
+        bytes,
+        from,
+        to,
+        color,
+        to_text_marks(marks, &mark_buf),
+        site.link_options(mask),
+        &events,
+    );
+    try site.apply_events(ctx, diff, &events);
+}
+
+fn draw_md_list(
+    marks: Marks,
+    ctx: *Context,
+    site: LinkSite,
+    diff: ?*DiffView,
+    item: markdown.ListItem,
+    continued: bool,
+    from: u32,
+    to: u32,
+    color: ColorToken,
+) Error!void {
+    var mark_buf: [kit.Markdown.MARKS_MAX]kit.Markdown.MarkSpan = undefined;
+    const mask = try site.file_chip_mask(item.content, from, to);
+    var events: kit.Markdown.InlineEvents = .{};
+    try kit.Markdown.draw_list_item(
+        ctx,
+        item,
+        continued,
+        from,
+        to,
+        color,
+        to_text_marks(marks, &mark_buf),
+        site.link_options(mask),
+        &events,
+    );
+    try site.apply_events(ctx, diff, &events);
+}
 
 /// The inline parts of a markdown line in `[from, to)` (a piece of its wrap) as labels side by
 /// side: code in mono, bold text in bold, a link underlined with its target.
@@ -9049,118 +8877,20 @@ fn draw_inline_color(
     to: u32,
     color: ColorToken,
 ) Error!void {
-    var parts: markdown.Inline = .init(bytes);
-    var count: u32 = 0;
-    var start: u32 = 0;
-    while (parts.next()) |span| : (start = parts.position) {
-        count += 1;
-        var options: ymui.element.LabelOptions = .{
-            .key = .{ .number = count },
-            .color = color,
-            .wrap = .none,
-            .text_width = .advance,
-        };
-        // The rest of the line is one plain part at the limit.
-        const last = count == INLINE_SPANS_MAX;
-        const span_start = if (last) start else span.start;
-        const span_end: u32 = if (last) @intCast(bytes.len) else span.start + span.len;
-        if (span_start >= to) return;
-        const shown_start = @max(span_start, from);
-        const shown_end = @min(span_end, to);
-        if (shown_start >= shown_end) {
-            if (last) return;
-            continue;
-        }
-        const shown = bytes[shown_start..shown_end];
-        if (last) {
-            try site.label(marks, ctx, @src(), shown, options);
-            return;
-        }
-        switch (span.kind) {
-            .text => if (std.mem.trimStart(u8, shown, " ").len == 0) {
-                // A label of only spaces has no height: the spaces are a blank box.
-                var tree = elements.open(ctx);
-                defer tree.close();
-                const blank = div().key(count).w(.{ .fixed = ctx.text_advance(.ui, shown) })
-                    .h(.{ .fixed = ctx.metrics.line });
-                site.select_run(try tree.lower_id(ctx, blank), shown, .ui);
-                continue;
-            },
-            .code, .path => {
-                const whole = span.start >= from and span_end <= to;
-                const file = span.kind == .path and whole and try site.file_exists(shown);
-                const chip = try chip_begin(ctx, count, file);
-                const pixels = ctx.metrics.unit == .pixel;
-                const pad: f32 = if (file) rich.FILE_PAD else rich.CODE_PAD;
-                if (pixels) try kit.Gap.put_w(ctx, @src(), pad * rich_scale(ctx));
-                if (file and pixels) {
-                    const slot = rich.FILE_ICON_SLOT * rich_scale(ctx);
-                    {
-                        var tree = elements.open(ctx);
-                        defer tree.close();
-                        try tree.lower(ctx, div().w(.{ .fixed = slot }).child(file_icon_of(shown)));
-                    }
-                    try file_chip_action(site.view, ctx, diff, chip.id, shown);
-                } else if (file) try put_file_icon(ctx, shown);
-                options.role = if (file) .ui else .mono;
-                try site.label(
-                    marks,
-                    ctx,
-                    @src(),
-                    if (file) std.fs.path.basenamePosix(shown) else shown,
-                    options,
-                );
-                if (pixels) try kit.Gap.put_w(ctx, @src(), pad * rich_scale(ctx));
-                chip.box.end(ctx);
-                continue;
-            },
-            .italic => options.mods.italic = true,
-            .strike => options.mods.strike = true,
-            .bold => {
-                options.role = .bold;
-                if (color == .text) options.color = .strong;
-            },
-            .link => {
-                if (color == .text) options.color = .accent;
-                options.mods = .{ .underline = true };
-                const image = start > 0 and bytes[start - 1] == '!';
-                if (!image) if (markdown.WebUrl.parse(parts.url(span))) |url| {
-                    options.link = url.bytes;
-                    if (ctx.metrics.unit == .pixel) {
-                        try site.link(ctx, shown, url, options);
-                        continue;
-                    }
-                };
-            },
-        }
-        const body = if (ctx.metrics.unit == .pixel and span.kind == .text)
-            std.mem.trimEnd(u8, shown, " ")
-        else
-            shown;
-        try site.label(marks, ctx, @src(), body, options);
-        if (body.len < shown.len) {
-            var tree = elements.open(ctx);
-            defer tree.close();
-            const rest = ctx.text_advance(.ui, shown[body.len..]);
-            const id = try tree.lower_id(ctx, div().key(count).w(.{ .fixed = rest }));
-            site.select_run(id, shown[body.len..], .ui);
-        }
-    }
-}
-
-fn file_chip_action(
-    view: *View,
-    ctx: *Context,
-    diff: ?*DiffView,
-    chip: ymui.Id,
-    text: []const u8,
-) Error!void {
-    const source = markdown.SourceTarget.parse(text) orelse return;
-    view.selection.add_skip(chip);
-    try ymui.Tooltip.new(chip).text(source.path).side(.above).show(ctx);
-    const target = ctx.target_of(chip) orelse return;
-    if (!ymui.element.clicked(ctx, @src(), target)) return;
-    try open_path(view, ctx, diff, chip, source);
+    var mark_buf: [kit.Markdown.MARKS_MAX]kit.Markdown.MarkSpan = undefined;
+    const mask = try site.file_chip_mask(bytes, from, to);
+    var events: kit.Markdown.InlineEvents = .{};
+    try kit.Markdown.draw_inline(
+        ctx,
+        bytes,
+        from,
+        to,
+        color,
+        to_text_marks(marks, &mark_buf),
+        site.link_options(mask),
+        &events,
+    );
+    try site.apply_events(ctx, diff, &events);
 }
 
 /// A path link: its change in the Changes panel when the session changed it, else the file.
@@ -9383,80 +9113,36 @@ pub fn draw_code(
     spans: []const CodeSpan,
     color: ColorToken,
 ) ymui.context.Error!void {
-    assert(from <= text.len);
     const end = offset + @as(u32, @intCast(text.len));
-    // The first span that ends after the line's start.
     var index = std.sort.partitionPoint(CodeSpan, spans, offset, ends_at_or_before);
-    var position = from;
-    var count: u32 = 0;
-    while (position < text.len) {
-        while (index < spans.len) : (index += 1) {
-            if (spans[index].start + spans[index].len > offset + position) break;
-        }
-        count += 1;
-        var options: ymui.element.LabelOptions = .{
-            .key = .{ .number = count },
-            .role = .mono,
-            .color = color,
-            .wrap = .none,
-        };
-        if (count == CODE_PARTS_MAX or index == spans.len or spans[index].start >= end) {
-            // The rest of the line is one plain part.
-            try code_label(marks, ctx, text[position..], options);
-            return;
-        }
+    var kit_spans: [CODE_PARTS_MAX]kit.Markdown.CodeSpan = undefined;
+    var n: usize = 0;
+    while (index < spans.len and n < kit_spans.len) : (index += 1) {
         const span = spans[index];
-        const span_start = @max(span.start, offset + position) - offset;
-        const span_end = @min(span.start + span.len, end) - offset;
-        const gap = text[position..span_start];
-        if (std.mem.trimStart(u8, gap, " ").len > 0) {
-            try code_label(marks, ctx, gap, options);
-            position = span_start;
-            continue;
-        }
-        options.code = code_role(span.role);
-        try code_label(marks, ctx, text[position..span_end], options);
-        position = span_end;
+        if (span.start >= end) break;
+        kit_spans[n] = .{ .start = span.start, .len = span.len, .role = code_role(span.role) };
+        n += 1;
     }
+    var mark_buf: [kit.Markdown.MARKS_MAX]kit.Markdown.MarkSpan = undefined;
+    try kit.Markdown.draw_code_line(
+        ctx,
+        text,
+        from,
+        offset,
+        kit_spans[0..n],
+        color,
+        to_text_marks(marks, &mark_buf),
+    );
 }
 
-/// The tab runs of one code label; after the last one the rest of the label is one part.
-const LABEL_TABS_MAX: u32 = 64;
-
-/// A part of a code line as labels: a tab is `TAB_COLUMNS` mono columns wide, a box between
-/// the labels of the text around it, so the label text keeps the source bytes.
 fn code_label(
     marks: Marks,
     ctx: *Context,
     text: []const u8,
     options: ymui.element.LabelOptions,
 ) ymui.context.Error!void {
-    const base: usize = switch (options.key) {
-        .number => |number| number * (2 * LABEL_TABS_MAX + 2),
-        else => 0,
-    };
-    var part = options;
-    var rest = text;
-    var index: usize = 0;
-    for (0..LABEL_TABS_MAX) |_| {
-        const tab = std.mem.findScalar(u8, rest, '\t') orelse break;
-        if (tab > 0) {
-            part.key = .{ .number = base + index };
-            try marks.label(ctx, @src(), rest[0..tab], part);
-        }
-        var end = tab;
-        while (end < rest.len and rest[end] == '\t') end += 1;
-        const columns: f32 = @floatFromInt((end - tab) * rich.TAB_COLUMNS);
-        var tree = elements.open(ctx);
-        defer tree.close();
-        const tab_width = columns * ctx.text_advance(.mono, " ");
-        try tree.lower(ctx, div().key(base + index + 1).w(.{ .fixed = tab_width }).at(@src()));
-        index += 2;
-        rest = rest[end..];
-    }
-    if (rest.len == 0) return;
-    part.key = .{ .number = base + index };
-    try marks.label(ctx, @src(), rest, part);
+    var mark_buf: [kit.Markdown.MARKS_MAX]kit.Markdown.MarkSpan = undefined;
+    try kit.Markdown.draw_code_label(ctx, to_text_marks(marks, &mark_buf), text, options);
 }
 
 fn ends_at_or_before(offset: u32, span: CodeSpan) bool {

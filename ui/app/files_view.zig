@@ -6,7 +6,7 @@ const elements = ymui.elements;
 const div = elements.div;
 const kit = ymui.components;
 const frame_layout = @import("frame_layout.zig");
-const SourceTarget = @import("markdown.zig").SourceTarget;
+const SourceTarget = ymui.markdown.SourceTarget;
 const MarkdownPreview = @import("MarkdownPreview.zig");
 const DiffView = @import("diff_view.zig").DiffView;
 const DiffFind = @import("diff_find.zig");
@@ -925,7 +925,7 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
         if (drawn >= VISIBLE_ROWS_MAX or y + g.pitch > rows_end) break;
         const row: u32 = @intCast(line);
         const start = files.lines.items[row];
-        const raw_line = @import("markdown.zig").clip_utf8(
+        const raw_line = ymui.markdown.clip_utf8(
             sel.line_slice(files.source.items, files.lines.items, row),
             LINE_BYTES_MAX,
         );

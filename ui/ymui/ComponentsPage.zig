@@ -33,8 +33,10 @@ const Badge = components.Badge;
 const Clipboard = components.Clipboard;
 const DiffStat = components.DiffStat;
 const ListRow = components.ListRow;
+const Markdown = components.Markdown;
 const Picker = components.Picker;
 const Spinner = components.Spinner;
+const Tag = components.Tag;
 const Toggle = components.Toggle;
 const RaisedCard = components.RaisedCard;
 const CenterRow = components.CenterRow;
@@ -80,6 +82,16 @@ const VIRTUAL_ROWS = [_]list_file.Row{
     .{ .label = "ui/app/diff_view.zig", .tag = "comp_vr_2" },
 };
 
+const MARKDOWN_SAMPLE =
+    "## Shared Markdown\n" ++
+    "Use **bold**, `code`, and [docs](https://ziglang.org).\n" ++
+    "- [x] One parser\n" ++
+    "- [ ] Document mode\n" ++
+    "> Quoted note\n" ++
+    "---\n" ++
+    "```zig\nconst ok = true;\n```\n" ++
+    "| Key | Value |\n| --- | --- |\n| mode | chat |";
+
 clicks: u32 = 0,
 input_storage: [64]u8 = undefined,
 input_buf: text_input.TextBuffer = undefined,
@@ -91,6 +103,7 @@ initialized: bool = false,
 selected_item: u32 = 0,
 virtual_selection: list_file.Selection = .{ .cursor = 1 },
 dialog_open: bool = false,
+dialog_size: @import("metrics.zig").Size = .{ .width = 480, .height = 320 },
 popover_open: bool = false,
 menu_open: bool = false,
 last_menu_pick: ?u32 = null,
@@ -115,7 +128,8 @@ pub fn draw(page: *Page, ctx: *Context) Error!void {
     page.ensure_init();
     try elements.mount(ctx, Page, page, Page.render);
     try page.draw_edit_menu(ctx);
-    const dialog = components.Dialog.new().title("Dialog").inset(.xxl);
+    const dialog = components.Dialog.new().title("Dialog").inset(.xxl)
+        .resizable(&page.dialog_size);
     if ((try dialog.begin(ctx, @src(), &page.dialog_open)).card != null) dialog.end(ctx);
 }
 
@@ -128,7 +142,14 @@ pub fn render(page: *Page, window: *Window, cx: *Cx) Element {
         .child(section_inputs(page, cx))
         .child(section_lists(page, cx))
         .child(section_kit(window))
-        .child(section_kit_status(page));
+        .child(section_kit_status(page))
+        .child(section_markdown());
+}
+
+fn section_markdown() Element {
+    return div().flex_col().w_full().gap(.sm).p(.md).bg(.surface).rounded(.card).border_1()
+        .child(Label.h3("Markdown"))
+        .child(Markdown.new(MARKDOWN_SAMPLE).tag("comp_kit_markdown"));
 }
 
 fn section_buttons(page: *Page, cx: *Cx) Element {
@@ -320,6 +341,7 @@ fn section_kit_status(page: *Page) Element {
                 .child(Gap.w(16))
                 .child(Badge.new("Online", .success).tag("comp_kit_badge"))
                 .child(Badge.new("Failed", .danger))
+                .child(Tag.new("Zig", .accent).tag("comp_kit_tag"))
                 .child(Gap.w(16))
                 .child(Spinner.new("comp_kit_spinner").size(.md).tag("comp_kit_spinner"))
                 .child(Toggle.new("comp_kit_toggle").label("Wrap").selected(true)
