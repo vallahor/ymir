@@ -100,13 +100,60 @@ pub const Pty = struct {
     }
 };
 
+fn wait_pty_or_exit(master: ?posix.fd_t, pid: posix.pid_t, timeout_ms: u32) void {
+    if (comptime @import("builtin").os.tag.isDarwin()) {
+        const kq = c.kqueue();
+        if (kq >= 0) {
+            defer _ = c.close(kq);
+            var changes: [2]c.Kevent = undefined;
+            var n: usize = 0;
+            changes[n] = .{
+                .ident = @intCast(pid),
+                .filter = c.EVFILT.PROC,
+                .flags = c.EV.ADD | c.EV.ONESHOT,
+                .fflags = c.NOTE.EXIT,
+                .data = 0,
+                .udata = 0,
+            };
+            n += 1;
+            if (master) |fd| {
+                if (fd >= 0) {
+                    changes[n] = .{
+                        .ident = @intCast(fd),
+                        .filter = c.EVFILT.READ,
+                        .flags = c.EV.ADD | c.EV.ONESHOT,
+                        .fflags = 0,
+                        .data = 0,
+                        .udata = 0,
+                    };
+                    n += 1;
+                }
+            }
+            var out: [2]c.Kevent = undefined;
+            const ts: c.timespec = .{
+                .sec = @intCast(timeout_ms / 1000),
+                .nsec = @intCast((timeout_ms % 1000) * 1_000_000),
+            };
+            _ = c.kevent(kq, changes[0..n].ptr, @intCast(n), &out, out.len, &ts);
+            return;
+        }
+    }
+    if (master) |fd| {
+        if (fd >= 0) {
+            var pfd = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
+            _ = c.poll(&pfd, 1, @intCast(timeout_ms));
+        }
+    }
+}
+
 fn reap_bounded(pid: posix.pid_t) void {
     var status: c_int = 0;
-    for (0..POLLS_MAX) |_| {
+    const tries_max = 32;
+    for (0..tries_max) |_| {
         const rc = c.waitpid(pid, &status, c.W.NOHANG);
         if (rc == pid) return;
         if (rc < 0 and posix.errno(rc) != .INTR) return;
-        testing.io.sleep(.fromMilliseconds(5), .awake) catch return;
+        wait_pty_or_exit(null, pid, 500);
     }
 }
 
@@ -149,7 +196,7 @@ fn run_fixture(mode: []const u8, output: *[OUTPUT_BYTES_MAX]u8) !Outcome {
             ended = true;
             break;
         }
-        try testing.io.sleep(.fromMilliseconds(5), .awake);
+        wait_pty_or_exit(master, pid, 500);
     }
     if (!ended) {
         _ = c.kill(pid, .KILL);
@@ -307,11 +354,12 @@ test "stop: SIGTSTP restores, SIGCONT enters again; a dropped stop enters again 
     var stopped = false;
     for (0..POLLS_MAX) |_| {
         len = read_available(pty.master, &output, len);
-        if (c.waitpid(pid, &status, c.W.NOHANG | c.W.UNTRACED) == pid) {
+        const flags: c_int = if (len >= RUN.len) c.W.UNTRACED else c.W.NOHANG | c.W.UNTRACED;
+        if (c.waitpid(pid, &status, flags) == pid) {
             stopped = c.W.IFSTOPPED(@bitCast(status));
             break;
         }
-        try testing.io.sleep(.fromMilliseconds(5), .awake);
+        wait_pty_or_exit(pty.master, pid, 500);
     } else {
         pty.kill_and_reap(pid);
         return error.FixtureTimeout;
@@ -334,7 +382,7 @@ test "stop: SIGTSTP restores, SIGCONT enters again; a dropped stop enters again 
             ended = true;
             break;
         }
-        try testing.io.sleep(.fromMilliseconds(5), .awake);
+        wait_pty_or_exit(pty.master, pid, 500);
     }
     if (!ended) {
         pty.kill_and_reap(pid);

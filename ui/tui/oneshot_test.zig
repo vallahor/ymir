@@ -955,11 +955,50 @@ fn pid_alive(pid: std.posix.pid_t) bool {
 }
 
 fn wait_pid_gone(io: std.Io, pid: std.posix.pid_t) bool {
+    if (!pid_alive(pid)) return true;
+    if (comptime builtin.os.tag.isDarwin()) {
+        const kq = std.c.kqueue();
+        if (kq >= 0) {
+            defer _ = std.c.close(kq);
+            const change: std.c.Kevent = .{
+                .ident = @intCast(pid),
+                .filter = std.c.EVFILT.PROC,
+                .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
+                .fflags = std.c.NOTE.EXIT,
+                .data = 0,
+                .udata = 0,
+            };
+            var out: [1]std.c.Kevent = undefined;
+            const total_ms: u64 = HOST_PROBE_POLLS_MAX * HOST_PROBE_STEP_MS;
+            const ts: std.c.timespec = .{
+                .sec = @intCast(total_ms / 1000),
+                .nsec = @intCast((total_ms % 1000) * 1_000_000),
+            };
+            const rc = std.c.kevent(kq, (&change)[0..1], 1, &out, 1, &ts);
+            if (rc > 0 and (out[0].fflags & std.c.NOTE.EXIT) != 0) return true;
+            if (rc < 0 and std.posix.errno(rc) == .SRCH) return true;
+            return !pid_alive(pid);
+        }
+    }
     for (0..HOST_PROBE_POLLS_MAX) |_| {
         if (!pid_alive(pid)) return true;
         io.sleep(.fromMilliseconds(HOST_PROBE_STEP_MS), .awake) catch return !pid_alive(pid);
     }
     return !pid_alive(pid);
+}
+
+fn accept_bounded(
+    server: *std.Io.net.Server,
+    io: std.Io,
+    timeout_ms: c_int,
+) !std.Io.net.Stream {
+    var pfd = [1]std.c.pollfd{.{
+        .fd = server.socket.handle,
+        .events = std.c.POLL.IN,
+        .revents = 0,
+    }};
+    if (std.c.poll(&pfd, 1, timeout_ms) <= 0) return error.SlowProviderTimeout;
+    return try server.accept(io);
 }
 
 fn cleanup_leaked_host(io: std.Io, pid: ?std.posix.pid_t) void {
@@ -1048,22 +1087,13 @@ test "oneshot: cold host stops on exit, SIGINT, SIGTERM, SIGKILL; warm host stay
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, warm_result.term);
     try testing.expectEqual(warm_pid, probe_host_pid(gpa, io, fixture.host.?.socket_path()).?);
 
-    // 3) Slow provider for SIGINT, SIGTERM, and SIGKILL tests (no HARNESS_ENV).
-    var slow_provider = try std.process.spawn(io, .{
-        .argv = &.{ fixture.server_path(), "fake-provider", "--text", "ok", "--delay", "10000" },
-        .environ_map = &env,
-        .cwd = .{ .path = project },
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .ignore,
-    });
-    defer slow_provider.kill(io);
-    const slow_url = try ymir_client.discover.wait_line(
-        io,
-        slow_provider.stdout.?,
-        "listening on ",
-        &line_buffer,
-        ymir_client.discover.timeout_of(io, TIMEOUT_MS),
+    // 3) Loopback listener holds provider requests open without sleeping or polling.
+    const slow_addr = std.Io.net.IpAddress.parseIp4("127.0.0.1", 0) catch unreachable;
+    var slow_server = try slow_addr.listen(io, .{});
+    defer slow_server.deinit(io);
+    const slow_url = try arena.print(
+        "http://127.0.0.1:{d}",
+        .{slow_server.socket.address.getPort()},
     );
     try env.put("YMIR_PROVIDER_FAKE_URL", slow_url);
 
@@ -1080,15 +1110,11 @@ test "oneshot: cold host stops on exit, SIGINT, SIGTERM, SIGKILL; warm host stay
             .stderr = .ignore,
         });
         defer child.kill(io);
-        var spawned_pid: ?std.posix.pid_t = null;
-        for (0..HOST_PROBE_POLLS_MAX) |_| {
-            if (probe_host_pid(gpa, io, cold_sock)) |pid| {
-                spawned_pid = pid;
-                break;
-            }
-            try io.sleep(.fromMilliseconds(HOST_PROBE_STEP_MS), .awake);
-        }
-        const host_pid = spawned_pid orelse return error.ColdHostNeverStarted;
+        // Accepting the provider request proves the cold host and runner are live.
+        const req_conn = try accept_bounded(&slow_server, io, @intCast(TIMEOUT_MS));
+        defer req_conn.close(io);
+        const host_pid = probe_host_pid(gpa, io, cold_sock) orelse
+            return error.ColdHostNeverStarted;
         defer cleanup_leaked_host(io, host_pid);
         try std.posix.kill(child.id.?, sig);
         _ = try child.wait(io);
@@ -1096,8 +1122,20 @@ test "oneshot: cold host stops on exit, SIGINT, SIGTERM, SIGKILL; warm host stay
         try testing.expectError(error.FileNotFound, cwd.access(io, cold_sock, .{}));
     }
 
-    // 4) Warm host stays alive when a -p run that reused it receives SIGINT.
-    try env.put("YMIR_STATE_DIR", fixture.state_dir());
+    // 4) Warm host stays alive when an in-flight -p run that reused it receives SIGINT.
+    const warm_sig = try arena.print("{s}/w_sig", .{fixture.root()});
+    try env.put("YMIR_STATE_DIR", warm_sig);
+    var warm_host = try ymir_client.discover.start_host(io, .{
+        .server_path = fixture.server_path(),
+        .args = &.{ "--state", warm_sig, "--project", project },
+        .environ_map = &env,
+        .cwd = project,
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer _ = warm_host.stop(io) catch |err|
+        std.log.warn("oneshot test: stop warm host: {t}", .{err});
+    const warm_sig_pid = probe_host_pid(gpa, io, warm_host.socket_path()) orelse
+        return error.NoWarmHost;
     var warm_child = try std.process.spawn(io, .{
         .argv = &.{ fixture.server_path(), "-p", "hello" },
         .environ_map = &env,
@@ -1107,8 +1145,9 @@ test "oneshot: cold host stops on exit, SIGINT, SIGTERM, SIGKILL; warm host stay
         .stderr = .ignore,
     });
     defer warm_child.kill(io);
-    try io.sleep(.fromMilliseconds(150), .awake);
+    const warm_conn = try accept_bounded(&slow_server, io, @intCast(TIMEOUT_MS));
+    defer warm_conn.close(io);
     try std.posix.kill(warm_child.id.?, .INT);
     _ = try warm_child.wait(io);
-    try testing.expectEqual(warm_pid, probe_host_pid(gpa, io, fixture.host.?.socket_path()).?);
+    try testing.expectEqual(warm_sig_pid, probe_host_pid(gpa, io, warm_host.socket_path()).?);
 }
