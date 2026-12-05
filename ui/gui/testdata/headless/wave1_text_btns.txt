@@ -14,6 +14,7 @@ move "=Duplicate"
 shot build/headless-shots/w1-text-workers-hover$1.png 480 400 360 90 scale 1
 # narrow: one pill per line
 size 560 1000
+wheel 280 500 -25
 wait "=Save Claude"
 shot build/headless-shots/w1-text-pills$1.png 230 520 300 170 scale 1
 move "=Save Claude"

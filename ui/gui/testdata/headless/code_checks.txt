@@ -5,9 +5,10 @@ wait "Main"
 click "<Oct_Gear>"
 click "=Code checks"
 wait "=Checkers"
-expect "=Language servers"
 expect "odin check {dir} -vet -no-entry-point"
 expect "=Format odin files"
+wheel "=Checkers" -25
+wait "=Language servers"
 expect "ols (lsp)"
 shot build/headless-shots/code_checks-code_checks.png 300 60 1100 900 scale 0.6
 quit

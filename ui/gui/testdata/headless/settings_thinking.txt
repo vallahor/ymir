@@ -24,9 +24,10 @@ click "=low"
 settle
 expect-not "=Inherit (high from General)"
 click "=Workers"
-wait "=Workers' thinking"
-wheel "=Workers' thinking" -5
+wait "=Worker review"
+wheel "=Worker review" -12
 settle
+wait "=Workers' thinking"
 expect "=Inherit (low from Project)"
 click "=Inherit (low from Project)"
 wait "=xhigh"
