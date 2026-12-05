@@ -319,7 +319,9 @@ them") and those that did not ("not_run"). The effects that ran stand. Wrong: se
 script again (a second write, a second commit). Right: a script with only the failed statement,
 fixed, and the statements after it. When the report offers `resume{run="r1", code=[[...]]}`,
 use it: it runs your code in place of the failed statement, then the statements after it with
-the kept locals (the offer was seen here; `resume` was not run).
+the kept locals. For a long statement, `resume{run="r1", oldText=[[...]], newText=[[...]]}`
+patches its text, so the statement is not sent again (this form ran here: one 70-byte patch in
+place of a 5 KB script).
 
 Why: Bench: one refused helper at the start of a script cost 2 calls, 28.8 s and 3703 output
 tokens over three runs, because the edits after it were sent again whole (4418 and 3248 bytes
