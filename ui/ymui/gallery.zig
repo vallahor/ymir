@@ -9,6 +9,7 @@ const Input = @import("input.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
+const Segmented = @import("kit/segmented.zig");
 const Toggle = @import("kit/toggle.zig");
 const SectionHeader = @import("kit/section_header.zig");
 const layer = @import("layer.zig");
@@ -112,9 +113,9 @@ pub const Gallery = struct {
             .tag = "compact",
         })) gallery.act(.compact);
         component.row_end(ctx);
-        if (try component.segmented(ctx, @src(), &modes, &gallery.mode, .{
-            .tag = "mode",
-        })) gallery.act(.mode);
+        if (try Segmented.new(&gallery.mode, &modes)
+            .tag("mode")
+            .show(ctx, @src())) gallery.act(.mode);
         try gallery.inputs(ctx);
         if (gallery.retained_rows) try gallery.measured_items(ctx) else try gallery.items(ctx);
         gallery.row_layouts.end_frame();

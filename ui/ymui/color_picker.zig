@@ -4,7 +4,7 @@ const std = @import("std");
 const Input = @import("input.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
-const component = @import("component.zig");
+const Segmented = @import("kit/segmented.zig");
 const Slider = @import("slider.zig");
 const id_file = @import("id.zig");
 const command = @import("command.zig");
@@ -301,10 +301,10 @@ fn hex_input(
 
 fn mode_tabs(ctx: *Context, state: *State, options: *const ColorPickerOptions) Error!bool {
     var index: u32 = @backingInt(state.mode);
-    const changed = try component.segmented(ctx, @src(), &.{ "Palette", "RGB", "HSL" }, &index, .{
-        .tag = options.mode_tag,
-        .accessible_label = "Color mode",
-    });
+    const changed = try Segmented.new(&index, &.{ "Palette", "RGB", "HSL" })
+        .tag(options.mode_tag)
+        .accessible_label("Color mode")
+        .show(ctx, @src());
     state.mode = @fromBackingInt(@as(u8, @intCast(index)));
     return changed;
 }

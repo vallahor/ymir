@@ -62,6 +62,7 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `Tab` | kit/Tab.zig | ComponentsPage.zig section_kit | 7 |
 | `FoldEntry` | kit/fold_entry.zig | ComponentsPage.zig section_kit | 10 |
 | `Select` | kit/select.zig | ComponentsPage.zig:360 | 17 |
+| `Segmented` | kit/segmented.zig | ComponentsPage.zig section_kit_status | 13 |
 | `NumberInput` | kit/number_input.zig | ComponentsPage.zig:363, gallery_kit.zig:428 | 3 |
 | `IconTile` | kit/icon_tile.zig | ComponentsPage.zig:210, 230 | 11 |
 | `Gap` | kit/gap.zig | ComponentsPage.zig:212 | 63 |
@@ -258,6 +259,26 @@ and parses units such as `"10 s"` or `"100%"`.
 // ui/app/SettingsPages.zig:650
 ymui.NumberInput.new(.none).value(&seconds).min(1).max(FULL_DELAY_MAX_S).step(1)
     .codec(SECONDS_CODEC).label("Full access highlight duration").tag("full_delay").show(ctx, @src())
+```
+
+### Segmented
+
+One choice of a few short options in a frame, all visible. The frame is one tab stop with a
+focus ring after Tab; Left and Right move the choice to the next enabled option and stop at the
+ends; a click on an enabled option chooses it. The frame is a `segmented` named by
+`.accessible_label`; each option is a `choice` named by its label.
+
+- Chain: `Segmented.new(&selected, items)`, `.key`, `.tag`, `.disabled`, `.tab_index`,
+  `.accessible_label`, `.disabled_items`, `.show(ctx, src)` (true when the choice changed), or
+  `.element()` with `.on_change` (`cx.event()` `.picked`).
+- Part tags: `TAG.N` for option N.
+
+```zig
+// ui/app/SettingsPages.zig:496
+ymui.Segmented.new(&send_idx, &send_labels)
+    .tag("set_send")
+    .accessible_label("Send with")
+    .show(ctx, @src())
 ```
 
 ## Status marks
@@ -827,6 +848,7 @@ These are gone. Use the kit component in the right column.
 | `progress.spinner` | `Spinner` |
 | `copy_button` | `Clipboard` |
 | `component.toggle` | `Toggle` |
+| `component.segmented`, `toggle.toggle_group` | `Segmented` |
 | `shimmer_label` | `ShimmerLabel` |
 | `settings_row.zig`, `card.zig`, `collapsible.zig`, `tabs.zig`, `empty_state.zig` (old files) | `SettingsRow`, `SectionHeader`, `PageColumn`, `Card`, `Collapsible`, `Tabs`, `EmptyState` |
 | `settings_controls.{stepper,text_button,select,select_placement}`, `FontSettings.draw_menu`, `WorkerProfiles.draw_menu`, `SettingsPages.text_stepper` | `NumberInput`, `Button`, `Select` |
@@ -835,7 +857,7 @@ These are gone. Use the kit component in the right column.
 
 These old files still draw with the begin/end API. Each gets one kit implementation later, and
 its callers move with it: `component.zig` (row, column, spacer, list_item, menu_item,
-segmented, divider), `tooltip.zig`, `layer.zig`, `text_input.zig`, `scroll.zig`,
+divider), `tooltip.zig`, `layer.zig`, `text_input.zig`, `scroll.zig`,
 `scroll_area.zig`, `canvas.zig`, `badge.zig`, `menu.zig`, `popover.zig`,
 `image.zig`, `editor.zig`, `alert.zig`, `progress.zig`, `toggle.zig`, `list.zig`,
 `measured_list.zig`, and the gallery-only files.
