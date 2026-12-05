@@ -1493,7 +1493,7 @@ fn step_task(
 /// The task of a reviewer: its own task, the criteria and notes of the step it reviews (the
 /// target's step while that plan is open, else the step it reviews for) and the review call
 /// with the step its verdict goes to (`for_plan`/`for_step` when the caller gave a step, else
-/// the target's). The task as given when the review has no plan step.
+/// the target's). A review on no plan step gets the call that puts the verdict on its run.
 fn reviewer_task(
     coordinator: *Coordinator,
     arena: Allocator,
@@ -1505,7 +1505,10 @@ fn reviewer_task(
 ) CallError![]const u8 {
     const verdict_plan = if (for_step >= 1) for_plan else target_plan;
     const verdict_step = if (for_step >= 1) for_step else target_step;
-    if (verdict_plan == 0 or verdict_step < 1) return task;
+    if (verdict_plan == 0 or verdict_step < 1) return arena.print("{s}\n\nWhat you review is " ++
+        "on no plan step. Record your verdict on your run in codemode: review{{verdict=" ++
+        "\"approve\",text=\"all checks passed\"}} — or verdict=\"changes\" with what failed " ++
+        "(no plan or step).", .{task});
     var shown_plan = target_plan;
     const shown = shown: {
         if (try planner.load(coordinator.planner_db, arena, target_plan)) |of| {
@@ -2282,6 +2285,15 @@ fn plan_entry(
     const own_review = kind == .review and coordinator.caller.role != .reviewer;
     const author = if (own_review) try arena.print("{s} (own review)", .{who}) else who;
     const body = try planner.entry_clip(arena, text);
+    const cut = if (body.len != text.len) " (cut to 64 KiB)" else "";
+    // What a reviewer reviews is on no plan step: the verdict goes on its run.
+    if (kind == .review and n < 1 and id == 0 and !own_review) {
+        const now = coordinator.clock.wall_ms();
+        try planner.add_run_verdict(coordinator.planner_db, author, verdict, body, now);
+        return .{ .text = try arena.print("review saved on run {s} (no plan step){s}", .{
+            author, cut,
+        }) };
+    }
     const added: planner.Result(i64) = if (id == 0)
         .{ .refused = .no_plan }
     else
@@ -2310,8 +2322,7 @@ fn plan_entry(
         },
     }
     var out: std.Io.Writer.Allocating = .init(arena);
-    try out.writer.print("P{d}.{d} {t} saved", .{ id, n, kind });
-    if (body.len != text.len) try out.writer.writeAll(" (cut to 64 KiB)");
+    try out.writer.print("P{d}.{d} {t} saved{s}", .{ id, n, kind, cut });
     if (own_review) {
         try out.writer.print(" as {s}: no reviewer run (of=) recorded it.", .{author});
     }

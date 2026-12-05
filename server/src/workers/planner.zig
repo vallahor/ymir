@@ -946,15 +946,62 @@ fn step_count(db: Db, id: i64) Error!?u32 {
     return @intCast(statement.column_int(0));
 }
 
-/// The verdict of `author`'s latest review entry on any plan; none when it wrote none.
+/// The verdict of `author`'s latest review entry on any plan, else its verdict on its run
+/// (work on no plan step); none when it wrote neither.
 pub fn review_verdict(db: Db, author: []const u8) Error!Verdict {
     if (author.len == 0) return .none;
-    var statement = try db.prepare("SELECT verdict FROM entry WHERE kind = 2 AND author = ?1 " ++
-        "ORDER BY id DESC LIMIT 1");
+    {
+        var statement = try db.prepare("SELECT verdict FROM entry WHERE kind = 2 AND " ++
+            "author = ?1 ORDER BY id DESC LIMIT 1");
+        defer statement.finalize();
+        try statement.bind_text(1, author);
+        if (try statement.step()) {
+            return std.enums.fromInt(Verdict, statement.column_int(0)) orelse error.Mismatch;
+        }
+    }
+    var statement = try db.prepare("SELECT verdict FROM run_verdict WHERE author = ?1");
     defer statement.finalize();
     try statement.bind_text(1, author);
     if (!try statement.step()) return .none;
     return std.enums.fromInt(Verdict, statement.column_int(0)) orelse error.Mismatch;
+}
+
+/// A verdict on a run with no plan step stays as long as a worker run.
+const RUN_VERDICT_KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
+
+/// The verdict of review run `author` when what it reviews is on no plan step: it belongs to
+/// the run, and the latest one replaces the last. Older rows of other runs go on each write.
+pub fn add_run_verdict(
+    db: Db,
+    author: []const u8,
+    verdict: Verdict,
+    body: []const u8,
+    now_ms: i64,
+) Error!void {
+    assert(author.len != 0);
+    assert(verdict != .none);
+    assert(body.len != 0 and body.len <= ENTRY_BYTES_MAX);
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    {
+        var old = try db.prepare("DELETE FROM run_verdict WHERE created < ?1");
+        defer old.finalize();
+        try old.bind_int(1, now_ms - RUN_VERDICT_KEEP_MS);
+        _ = try old.step();
+    }
+    {
+        var statement = try db.prepare("INSERT OR REPLACE INTO run_verdict (author, verdict, " ++
+            "body, created) VALUES (?1, ?2, ?3, ?4)");
+        defer statement.finalize();
+        try statement.bind_text(1, author);
+        try statement.bind_int(2, @backingInt(verdict));
+        try statement.bind_text(3, body);
+        try statement.bind_int(4, now_ms);
+        _ = try statement.step();
+    }
+    try db.commit();
+    committed = true;
 }
 
 /// The latest review verdict of step `n`; none when no review was written.

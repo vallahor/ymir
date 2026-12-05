@@ -1676,6 +1676,49 @@ test "workers tools: reviewer packet gives the step's criteria and the review ca
         "step: its owner closes it.", rig.scheduler.actor.get(1).task);
 }
 
+test "workers tools: a review of work on no plan step goes on the reviewer's run" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const started = try rig.go(
+        "return start{task='Build it.', name='builder', scout_skip='no files'}.text",
+    );
+    try testing.expect(!started.failed);
+    const code = try std.fmt.allocPrint(arena, "return start{{task='Review it.', of='{s}', " ++
+        "name='rev', scout_skip='no files'}}.text", .{rig.scheduler.actor.get(0).id});
+    const reviewer = try rig.go(code);
+    try testing.expect(!reviewer.failed);
+    try testing.expectEqualStrings("Review it.\n\nWhat you review is on no plan step. Record " ++
+        "your verdict on your run in codemode: review{verdict=\"approve\",text=\"all checks " ++
+        "passed\"} — or verdict=\"changes\" with what failed (no plan or step).", rig.scheduler.actor.get(1).task);
+
+    // The parent's own review with no step is no run verdict.
+    const review = "{\"action\":\"entry\",\"kind\":\"review\",\"verdict\":\"changes\"," ++
+        "\"text\":\"fix the leak\"}";
+    const own = try rig.coordinator.call(arena, .plan, review);
+    try testing.expect(own.failed);
+    try testing.expectEqualStrings("plan: entry needs plan=N: you have no open plan. me() shows " ++
+        "your plan and step; plan{action=\"list\"} lists this project's plans.", own.text);
+
+    const id = rig.scheduler.actor.get(1).id;
+    try testing.expectEqual(planner.Verdict.none, try planner.review_verdict(rig.planner_db, id));
+    rig.coordinator.caller.id = id;
+    rig.coordinator.caller.role = .reviewer;
+    const saved = try rig.coordinator.call(arena, .plan, review);
+    try testing.expect(!saved.failed);
+    try testing.expectEqualStrings(
+        try std.fmt.allocPrint(arena, "review saved on run {s} (no plan step)", .{id}),
+        saved.text,
+    );
+    try testing.expectEqual(planner.Verdict.changes, try planner.review_verdict(rig.planner_db, id));
+    // The latest verdict of the run replaces the last one.
+    const again = try rig.coordinator.call(arena, .plan, "{\"action\":\"entry\",\"kind\":" ++
+        "\"review\",\"verdict\":\"approve\",\"text\":\"the leak is gone\"}");
+    try testing.expect(!again.failed);
+    try testing.expectEqual(planner.Verdict.approve, try planner.review_verdict(rig.planner_db, id));
+}
+
 test "workers tools: plan payload refusals come before the planner" {
     var rig: Rig = undefined;
     try rig.init();
