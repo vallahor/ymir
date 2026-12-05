@@ -54,6 +54,7 @@ const TabBody = components.TabBody;
 const FoldEntry = components.FoldEntry;
 const ShimmerLabel = components.ShimmerLabel;
 const Select = components.Select;
+const Segmented = components.Segmented;
 const DialogHeader = components.DialogHeader;
 const div = elements.div;
 
@@ -71,6 +72,8 @@ const TAB_DISABLED = [_]bool{ false, false, true, false };
 const TAB_CLOSABLE = [_]bool{ false, false, false, true };
 const PILL_LABELS = [_][]const u8{ "All", "Active", "Archived" };
 const SELECT_LABELS = [_][]const u8{ "Targino", "Light", "Dim" };
+const SEGMENT_LABELS = [_][]const u8{ "Compact", "Default", "Roomy" };
+const SEGMENT_OFF = [_]bool{ false, false, true };
 const EDIT_ROWS = [_]components.EditMenu.Row{
     .{ .label = "Cut", .tag = "comp_edit_cut", .enabled = false },
     .{ .label = "Copy", .tag = "comp_edit_copy" },
@@ -112,6 +115,7 @@ last_menu_pick: ?u32 = null,
 tab_selected: u32 = 0,
 pill_selected: u32 = 0,
 kit_select: u32 = 0,
+kit_segmented: u32 = 1,
 edit_menu: components.EditMenu = .{},
 last_edit_pick: ?u32 = null,
 
@@ -359,6 +363,10 @@ fn section_kit_status(page: *Page) Element {
             .child(Gap.w(16))
             .child(Select.new(&page.kit_select, &SELECT_LABELS).element().tag("comp_kit_select")
                 .accessible_label("Theme"))
+            .child(Gap.w(16))
+            .child(Segmented.new(&page.kit_segmented, &SEGMENT_LABELS)
+                .disabled_items(&SEGMENT_OFF).element().tag("comp_kit_segmented")
+                .accessible_label("Density"))
             .child(Gap.w(16))
             .child(elements.widget(.{ .lower = lower_number_input, .data = 0 }))
             .child(Gap.w(16))

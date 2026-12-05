@@ -29,7 +29,7 @@
     .{ .path = "app/rich_block_view.zig", .count = 3, .raw_scale = 2 },
     .{ .path = "app/settings_controls.zig", .count = 1 },
     .{ .path = "app/settings_keyboard.zig", .count = 2 },
-    .{ .path = "app/settings_window.zig", .count = 6, .raw_scale = 3, .raw_fixed = 1 },
+    .{ .path = "app/settings_window.zig", .count = 5 },
     .{ .path = "app/sidebar.zig", .count = 14, .raw_scale = 2, .raw_fixed = 1 },
     .{ .path = "app/sidebar_card.zig", .count = 2 },
     .{ .path = "app/skills_menu.zig", .count = 14, .raw_scale = 3 },

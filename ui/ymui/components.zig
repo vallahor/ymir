@@ -12,7 +12,6 @@ const element = @import("element.zig");
 const elements = @import("elements.zig");
 const id_file = @import("id.zig");
 const menu_file = @import("menu.zig");
-const popover_file = @import("popover.zig");
 const progress = @import("progress.zig");
 const style_file = @import("style.zig");
 const styled_label = @import("styled_label.zig");
@@ -37,6 +36,7 @@ pub const Markdown = @import("kit/markdown.zig");
 pub const NumberInput = @import("kit/number_input.zig");
 pub const OverlayBar = @import("kit/overlay_bar.zig");
 pub const Picker = @import("kit/picker.zig");
+pub const Popover = @import("kit/popover.zig");
 pub const Select = @import("kit/select.zig");
 pub const ToastCard = @import("kit/toast_card.zig");
 const Id = id_file.Id;
@@ -228,6 +228,7 @@ pub const EmptyState = @import("kit/empty_state.zig");
 pub const Card = @import("kit/card.zig");
 pub const Collapsible = @import("kit/collapsible.zig");
 pub const Tabs = @import("kit/tabs.zig");
+pub const Segmented = @import("kit/segmented.zig");
 pub const RaisedCard = @import("kit/raised_card.zig");
 pub const CenterRow = @import("kit/center_row.zig");
 pub const ButtonBar = @import("kit/button_bar.zig");
@@ -312,10 +313,6 @@ fn lower_list_item_menu(ctx: *Context, window: *Window, id: Id, node: Element) E
         try window.queue(meta.click, .{ .click = .none });
     }
 }
-
-/// Anchored popover card from `ui/ymui/popover.zig`: `Popover.new().element(name, open, trigger)`.
-/// Add body elements with `.child(...)`.
-pub const Popover = popover_file.Popover;
 
 /// Anchored action menu wrapping `ui/ymui/menu.zig`.
 pub const Menu = struct {

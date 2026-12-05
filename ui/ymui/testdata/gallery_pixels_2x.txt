@@ -20,7 +20,7 @@ rectangle 158,171 14x14 color=input radius=checkbox
 border 158,171 14x14 color=border kind=thin radius=checkbox width=1,1,1,1
 text 178,171 49x14 role=small color=muted "Compact"
 rectangle 24,202 160x28 color=input radius=group tag=mode
-rectangle 26,204 52x24 color=selection radius=inner
+rectangle 26,204 52x24 color=selection radius=inner tag=mode.0
 text 36,208 32x16 role=ui color=strong "List"
 text 88,208 32x16 role=ui color=muted "Grid"
 text 140,208 32x16 role=ui color=muted "Tree"

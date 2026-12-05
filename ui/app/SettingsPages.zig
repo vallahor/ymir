@@ -288,10 +288,11 @@ pub fn draw_general(
         ctx.refresh(@src());
     }
     var notify_idx: u32 = @backingInt(cs.notify);
-    if (try ymui.segmented(ctx, @src(), &notify_labels, &notify_idx, .{
-        .tag = "set_notify",
-        .accessible_label = "When the agent needs you or is done",
-    })) {
+    if (try ymui.Segmented.new(&notify_idx, &notify_labels)
+        .tag("set_notify")
+        .accessible_label("When the agent needs you or is done")
+        .show(ctx, @src()))
+    {
         cs.notify = @fromBackingInt(@intCast(@as(u8, @intCast(notify_idx))));
         ctx.refresh(@src());
     }
@@ -307,10 +308,11 @@ pub fn draw_general(
         ctx.refresh(@src());
     }
     var ask_idx: u32 = @backingInt(cs.ask);
-    if (try ymui.segmented(ctx, @src(), &ask_labels, &ask_idx, .{
-        .tag = "set_ask",
-        .accessible_label = "Multiple-choice questions from the agent",
-    })) {
+    if (try ymui.Segmented.new(&ask_idx, &ask_labels)
+        .tag("set_ask")
+        .accessible_label("Multiple-choice questions from the agent")
+        .show(ctx, @src()))
+    {
         cs.ask = @fromBackingInt(@intCast(@as(u8, @intCast(ask_idx))));
         ctx.refresh(@src());
     }
@@ -335,10 +337,11 @@ pub fn draw_appearance_layout(ctx: *Context, cs: *ClientSettings) Error!void {
         ctx.refresh(@src());
     }
     var width_idx: u32 = @backingInt(cs.chat_width);
-    if (try ymui.segmented(ctx, @src(), &width_labels, &width_idx, .{
-        .tag = "set_chat_width",
-        .accessible_label = "Chat width",
-    })) {
+    if (try ymui.Segmented.new(&width_idx, &width_labels)
+        .tag("set_chat_width")
+        .accessible_label("Chat width")
+        .show(ctx, @src()))
+    {
         cs.chat_width = @fromBackingInt(@intCast(@as(u8, @intCast(width_idx))));
         ctx.refresh(@src());
     }
@@ -493,10 +496,11 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
             ctx.refresh(@src());
         }
         var send_idx: u32 = @backingInt(cs.send);
-        if (try ymui.segmented(ctx, @src(), &send_labels, &send_idx, .{
-            .tag = "set_send",
-            .accessible_label = "Send with",
-        })) {
+        if (try ymui.Segmented.new(&send_idx, &send_labels)
+            .tag("set_send")
+            .accessible_label("Send with")
+            .show(ctx, @src()))
+        {
             cs.send = @fromBackingInt(@intCast(@as(u8, @intCast(send_idx))));
             ctx.refresh(@src());
         }
@@ -527,11 +531,12 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         var act_tag_buf: [24]u8 = undefined;
         const act_tag = std.mem.print(&act_tag_buf, "trig_action_{d}", .{i}) catch unreachable;
         var act_idx: u32 = @backingInt(cs.triggers[i].action);
-        if (try ymui.segmented(ctx, @src(), &action_labels, &act_idx, .{
-            .key = .{ .number = @intCast(i) },
-            .tag = act_tag,
-            .accessible_label = "Trigger action",
-        })) {
+        if (try ymui.Segmented.new(&act_idx, &action_labels)
+            .key(.{ .number = @intCast(i) })
+            .tag(act_tag)
+            .accessible_label("Trigger action")
+            .show(ctx, @src()))
+        {
             cs.triggers[i].action = @fromBackingInt(@intCast(@as(u8, @intCast(act_idx))));
             ctx.refresh(@src());
         }
@@ -888,10 +893,11 @@ pub fn draw_auto_skills(
             .begin(ctx, @src());
         defer SettingsRow.end(ctx);
         var scope_idx: u32 = if (cs.skills_project) 1 else 0;
-        if (try ymui.segmented(ctx, @src(), &scopes, &scope_idx, .{
-            .tag = "skills_scope",
-            .accessible_label = "Applies to",
-        })) {
+        if (try ymui.Segmented.new(&scope_idx, &scopes)
+            .tag("skills_scope")
+            .accessible_label("Applies to")
+            .show(ctx, @src()))
+        {
             cs.skills_project = scope_idx == 1;
             ctx.refresh(@src());
         }

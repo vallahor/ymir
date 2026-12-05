@@ -178,6 +178,16 @@ const Screen = struct {
         return count;
     }
 
+    fn status_has(s: *const Screen, label: []const u8) bool {
+        const row = s.ctx.find_tag("status") orelse return false;
+        const bounds = s.ctx.box_of(row) orelse return false;
+        for (s.ctx.commands.items) |cmd| {
+            if (cmd.kind != .text or !bounds.contains(cmd.box.center())) continue;
+            if (std.mem.eql(u8, label, s.ctx.event_text(cmd.kind.text.text))) return true;
+        }
+        return false;
+    }
+
     fn expect_run(s: *const Screen, id: []const u8) !void {
         var count: u32 = 0;
         for (s.app.side.lines()) |item| {
@@ -400,6 +410,132 @@ test "session stats: the token counters follow each completed turn" {
         const status = &s.app.status;
         const got = [4]i64{ status.input, status.output, status.cache_read, status.cache_write };
         try testing.expectEqual(want, got);
+    }
+}
+
+test "session stats: rendered up/down token counters update across three turns" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    const hello =
+        \\{"protocol_version":1,"server_info":{"name":"test","version":"1"},
+        \\ "client":{"id":"client","level":"drive"},"capabilities":{"methods":["initialize",
+        \\ "project/sessions","session/subscribe","session/read","session/unsubscribe",
+        \\ "workers/list","session/stats"]}}
+    ;
+    try s.reply(0, hello);
+    _ = try s.client.handshake(s.arena.allocator());
+    try s.reply(0, PAGE);
+    try s.reply(1, ROSTER);
+    try s.reply(2, "{\"workers\":[]}");
+    try link.start_sessions(&s.app, &s.client, s.arena.allocator(), PROJECT);
+    try s.open();
+    _ = try s.view.settle(s.ctx, &s.app);
+    try testing.expect(!s.status_has("↑1.2k"));
+    try testing.expect(!s.status_has("↓300"));
+
+    const Turn = struct {
+        seq_base: u32,
+        turn_id: []const u8,
+        item_id: []const u8,
+        usage: []const u8,
+        stats: []const u8,
+        want_in: []const u8,
+        want_out: []const u8,
+        want_pair: []const u8,
+        want_counts: [4]i64,
+    };
+    const turns = [_]Turn{
+        .{
+            .seq_base = 8,
+            .turn_id = "t1",
+            .item_id = "m1",
+            .usage = "{\"input\":1200,\"output\":300}",
+            .stats = "{\"input\":1200,\"output\":300,\"cache_read\":50,\"cache_write\":10," ++
+                "\"context_tokens\":1200,\"context_window\":200000,\"cost\":0.01}",
+            .want_in = "↑1.2k",
+            .want_out = "↓300",
+            .want_pair = "↑1.2k ↓300",
+            .want_counts = .{ 1200, 300, 50, 10 },
+        },
+        .{
+            .seq_base = 12,
+            .turn_id = "t2",
+            .item_id = "m2",
+            .usage = "{\"input\":1300,\"output\":400}",
+            .stats = "{\"input\":2500,\"output\":700,\"cache_read\":90,\"cache_write\":20," ++
+                "\"context_tokens\":2500,\"context_window\":200000,\"cost\":0.02}",
+            .want_in = "↑2.5k",
+            .want_out = "↓700",
+            .want_pair = "↑2.5k ↓700",
+            .want_counts = .{ 2500, 700, 90, 20 },
+        },
+        .{
+            .seq_base = 16,
+            .turn_id = "t3",
+            .item_id = "m3",
+            .usage = "{\"input\":1600,\"output\":550}",
+            .stats = "{\"input\":4100,\"output\":1250,\"cache_read\":140,\"cache_write\":35," ++
+                "\"context_tokens\":4100,\"context_window\":200000,\"cost\":0.04}",
+            .want_in = "↑4.1k",
+            .want_out = "↓1.3k",
+            .want_pair = "↑4.1k ↓1.3k",
+            .want_counts = .{ 4100, 1250, 140, 35 },
+        },
+    };
+    var prev_in: ?[]const u8 = null;
+    var prev_out: ?[]const u8 = null;
+    for (turns) |turn| {
+        const arena = s.arena.allocator();
+        const started = try arena.print(
+            "{{\"session\":\"root\",\"seq\":{d},\"type\":\"turn.started\"," ++
+                "\"data\":{{\"id\":\"{s}\",\"status\":\"running\"}}}}",
+            .{ turn.seq_base, turn.turn_id },
+        );
+        const item = try arena.print(
+            "{{\"session\":\"root\",\"seq\":{d},\"type\":\"item.completed\"," ++
+                "\"item\":\"{s}\",\"data\":{{\"id\":\"{s}\",\"kind\":\"agent_message\"," ++
+                "\"status\":\"completed\",\"data\":{{\"text\":\"Reply {s}\"}}}}}}",
+            .{ turn.seq_base + 1, turn.item_id, turn.item_id, turn.turn_id },
+        );
+        const completed = try arena.print(
+            "{{\"session\":\"root\",\"seq\":{d},\"type\":\"turn.completed\"," ++
+                "\"data\":{{\"status\":\"completed\",\"usage\":{s}}}}}",
+            .{ turn.seq_base + 2, turn.usage },
+        );
+        const stats_ev = try arena.print(
+            "{{\"session\":\"root\",\"seq\":{d},\"type\":\"stats.updated\"," ++
+                "\"data\":{{\"context_tokens\":{d},\"context_window\":200000,\"cost\":0.05}}}}",
+            .{ turn.seq_base + 3, turn.want_counts[0] },
+        );
+        try send_event(s.peer.?, started);
+        try send_event(s.peer.?, item);
+        try send_event(s.peer.?, completed);
+        try s.reply(0, turn.stats);
+        try testing.expect(try link.read_host(&s.app, &s.client, arena, PROJECT));
+        try send_event(s.peer.?, stats_ev);
+        try testing.expect(try link.read_host(&s.app, &s.client, arena, PROJECT));
+        s.reset();
+
+        const status = &s.app.status;
+        const got = [4]i64{ status.input, status.output, status.cache_read, status.cache_write };
+        try testing.expectEqual(turn.want_counts, got);
+
+        // Default status row renders updated ↑ and ↓ counters and drops the previous turn's.
+        s.app.status_format.restore("");
+        _ = try s.view.settle(s.ctx, &s.app);
+        try testing.expect(s.status_has(turn.want_in));
+        try testing.expect(s.status_has(turn.want_out));
+        if (prev_in) |old_in| try testing.expect(!s.status_has(old_in));
+        if (prev_out) |old_out| try testing.expect(!s.status_has(old_out));
+
+        // Custom status format with {tokens} also shows the updated pair.
+        s.app.status_format.restore("{ctx} {tokens}");
+        _ = try s.view.settle(s.ctx, &s.app);
+        try testing.expect(s.status_has(turn.want_pair));
+
+        prev_in = turn.want_in;
+        prev_out = turn.want_out;
     }
 }
 

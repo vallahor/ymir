@@ -12,7 +12,6 @@ const elements = @import("elements.zig");
 const list_file = @import("kit/List.zig");
 const menu_file = @import("menu.zig");
 const metrics = @import("metrics.zig");
-const popover_file = @import("popover.zig");
 const renderer = @import("renderer.zig");
 const Testing = @import("testing.zig").Testing;
 const text_input = @import("text_input.zig");
