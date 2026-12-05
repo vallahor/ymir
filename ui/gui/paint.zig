@@ -115,11 +115,11 @@ fn input_baseline(y: f32, height: f32, density: f32, sized: font.Sized) i32 {
 /// from the supplied slot so layout can use the same snapped baseline as the paint pass.
 pub fn cap_ink(
     fonts: *const font.Fonts,
-    role: TextRole,
+    kind: ymui.metrics.LabelType,
     slot: Rect,
     scale: Scale,
 ) ?ymui.context.InkBand {
-    const sized = fonts.sized_scaled(role, scale.ui, scale.density);
+    const sized = fonts.label_font(kind, scale.ui, scale.density);
     if (sized.cap <= 0 or slot.height <= 0) return null;
     const base: f32 = @floatFromInt(label_baseline(slot, scale.density, sized));
     return .{

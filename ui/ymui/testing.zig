@@ -155,10 +155,10 @@ pub fn Driver(comptime Inner: type) type {
         /// The inner renderer's capital band, so a test frame lays out as the window does.
         pub fn cap_ink(
             d: *D,
-            role: metrics_file.TextRole,
+            kind: metrics_file.LabelType,
             slot: metrics_file.Rect,
         ) ?context.InkBand {
-            if (@hasDecl(Inner, "cap_ink")) return d.inner.cap_ink(role, slot);
+            if (@hasDecl(Inner, "cap_ink")) return d.inner.cap_ink(kind, slot);
             return null;
         }
 

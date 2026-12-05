@@ -107,6 +107,8 @@ const Sizes = struct {
     worker_indent: f32,
     /// The width of a tree line; cells draw none.
     tree_line: f32,
+    /// The gap between two worker rows, so their fills never touch (user decision 2026-12-05).
+    worker_gap: f32,
 
     /// In logical pixels at the ui scale 1.
     const PIXELS: Sizes = .{
@@ -132,6 +134,7 @@ const Sizes = struct {
         .worker_title_left = 6,
         .worker_indent = WORKER_INDENT,
         .tree_line = 1,
+        .worker_gap = 2,
     };
 
     /// In cells: one line per row, a line between two open projects.
@@ -158,6 +161,7 @@ const Sizes = struct {
         .worker_title_left = 1,
         .worker_indent = 2,
         .tree_line = 0,
+        .worker_gap = 0,
     };
 
     fn of(frame_metrics: *const ymui.Metrics) Sizes {
@@ -299,6 +303,8 @@ pub const Child = struct {
     index: u32,
     depth: u8 = 0,
     has_detail: bool = false,
+    /// A worker row follows: the worker gap parts the two rows (`link_tree` sets it).
+    gap_after: bool = false,
     tree: TreeLines = .{},
 };
 
@@ -1322,10 +1328,13 @@ fn tree_level(line: Line) ?u3 {
 fn link_tree(items: []Item) void {
     // Bit k: a later row at level k under the same parent follows the current row.
     var below: u8 = 0;
+    var next_child = false;
     var i = items.len;
     while (i > 0) {
         i -= 1;
         const item = &items[i];
+        const follows_child = next_child;
+        next_child = item.line == .child;
         const level = tree_level(item.line) orelse {
             if (item.line == .session) item.line.session.tree_children = below & 1 != 0;
             below = 0;
@@ -1338,7 +1347,10 @@ fn link_tree(items: []Item) void {
             .rails = @intCast(below & (bit - 1)),
         };
         switch (item.line) {
-            .child => |*child| child.tree = lines,
+            .child => |*child| {
+                child.tree = lines;
+                child.gap_after = follows_child;
+            },
             .btw => |*btw| btw.tree = lines,
             else => unreachable,
         }
@@ -2037,7 +2049,8 @@ fn line_height(sizes: Sizes, item: Item) f32 {
     const height = switch (item.line) {
         .pinned_head, .project, .loose => sizes.folder,
         .session => |s| sizes.row + (if (s.has_reason) sizes.reason else 0),
-        .child => |c| sizes.worker + (if (c.has_detail) sizes.reason else 0),
+        .child => |c| sizes.worker + (if (c.has_detail) sizes.reason else 0) +
+            (if (c.gap_after) sizes.worker_gap else 0),
         .btw => sizes.row,
         .rest, .more => sizes.more,
         .divider => sizes.divider,
@@ -3064,9 +3077,14 @@ fn draw_child(
         .hot = hit.hovered,
         .selected = selected,
     };
+    // The row and the gap under it; the tree lines run through both.
+    const gap = if (child.gap_after) sizes.worker_gap else 0;
     var tree = elements.open(ctx);
     defer tree.close();
-    var row = try tree.begin(ctx, kit.SideRow.new(id, hit, look).semantic(.button)
+    var outer = try tree.begin(ctx, div().key(@backingInt(id)).flex_col()
+        .w(.{ .percent = 1 }).h(.{ .fixed = look.height + gap }));
+    var row = try elements.open(ctx).begin_and_close(ctx, kit.SideRow.new(id, hit, look)
+        .semantic(.button)
         .tag(std.mem.print(&tag, "child_{d}_{d}", .{ child.owner, i }) catch unreachable)
         .overflow_x_hidden());
     const level = tree_level(.{ .child = child }).?;
@@ -3080,12 +3098,11 @@ fn draw_child(
     try row.lower(ctx, kit.Gap.w(row_left));
     // The role icon sits on the name line, in the middle of the title (lesson 205); the state
     // line goes under the title. The name line has a fixed place in the row, so the tree
-    // lines know the icon's middle: the two lines take the row's middle as one block.
+    // lines know the icon's middle.
     const label_h = ctx.label_size(.{ .role = .small }, " ").height;
     const name_h = @max(label_h, sizes.worker_arrow);
     const detail_lines: f32 = if (child.has_detail) 2 else 1;
-    const name_top = @max(0, @floor((look.height - name_h -
-        detail_lines * ctx.text_size(.mono, "M").height) / 2));
+    const detail_h = ctx.label_size(.{ .role = .mono, .style = .stat }, "M").height;
     // The icon's ink centers on the title's capitals (align_icon_to_capital): the lines take
     // the same middle. The row starts on a whole pixel, so the band's snap is the same here.
     const title_slot: Rect = .{
@@ -3094,21 +3111,30 @@ fn draw_child(
         .width = 0,
         .height = label_h,
     };
-    const icon_middle = if (ctx.cap_ink(.small, title_slot)) |band|
+    const title_band = ctx.cap_ink(.small, title_slot);
+    const detail_band = ctx.label_cap_ink(.{ .role = .mono, .style = .stat }, .{
+        .height = detail_h,
+    });
+    const icon_middle = if (title_band) |band|
         title_slot.y + (band.top + band.bottom) / 2
     else
         name_h / 2;
+    const density = if (ctx.metrics.density > 0) ctx.metrics.density else 1;
+    // The room from the fill's top to the name's capitals equals the room from the last state
+    // line's baseline to the fill's bottom (user decision 2026-12-05); with no ink bands
+    // (cells) the two lines take the row's middle as one block.
+    const name_top = if (title_band != null and detail_band != null) blk: {
+        const cap_top = title_slot.y + title_band.?.top;
+        const baseline = name_h + (detail_lines - 1) * detail_h + detail_band.?.bottom;
+        const exact = (look.height - baseline - cap_top) / 2;
+        break :blk @max(0, @round(exact * density) / density);
+    } else @max(0, @floor((look.height - name_h - detail_lines * detail_h) / 2));
     const col: ColorToken = if (cleaning and state != .failed) .warning else state.color();
     const specialty: worker_activity.WorkerSpecialty = if (current)
         app.workers.meta[i].specialty
     else
         app.side.background.meta[i].specialty;
     const role_icon = worker_activity.worker_role_icon(role, specialty);
-    const density = if (ctx.metrics.density > 0) ctx.metrics.density else 1;
-    try draw_tree_lines(ctx, sizes, card, look.height, level, child.tree, snap_ink(.{
-        .center = .{ .x = row_left + sizes.worker_arrow / 2, .y = name_top + icon_middle },
-        .half = ink_half(role_icon, ymui.command.IconSize.small.pixels(role_icon)),
-    }, density));
     const column = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
         .w(.grow).h(.{ .fixed = look.height }).overflow_x_hidden());
     try kit.Gap.put_h(ctx, @src(), name_top);
@@ -3200,6 +3226,12 @@ fn draw_child(
     column.end(ctx);
     try row.lower(ctx, kit.Gap.w(sizes.row_right));
     row.end(ctx);
+    // Over the row's fill, and on through the gap below it.
+    try draw_tree_lines(ctx, sizes, card, look.height + gap, level, child.tree, snap_ink(.{
+        .center = .{ .x = row_left + sizes.worker_arrow / 2, .y = name_top + icon_middle },
+        .half = ink_half(role_icon, ymui.command.IconSize.small.pixels(role_icon)),
+    }, density));
+    outer.end(ctx);
 
     // Record hover target for deferred rendering in `sidebar_post` (above other columns).
     if (!hit.hovered and app.side.card_closed == id) app.side.card_closed = .none;
