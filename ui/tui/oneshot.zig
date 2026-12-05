@@ -290,11 +290,16 @@ pub fn main_run_granted(
         .environ_map = init.environ_map,
         .server_path = server_path,
         .args = &.{ "--project", dir },
+        .exit_with_parent = true,
     }) catch |err| return fail(err_out, "no host at {s}: {t}\n", .{ socket_path, err });
     // A host that this run started ends with the run; a host that was already there stays.
     defer if (started) |*host| {
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
         client.close_link();
-        _ = host.stop(io) catch {};
+        _ = host.stop(io) catch {
+            host.child.kill(io);
+        };
     };
     var arena_state: std.heap.ArenaAllocator = .init(init.gpa);
     defer arena_state.deinit();

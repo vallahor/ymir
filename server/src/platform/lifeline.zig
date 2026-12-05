@@ -17,6 +17,8 @@ pub const OWNER_ENV = "YMIR_PROC_OWNER";
 pub const HARNESS_ENV = @import("safe_root").HARNESS_ENV;
 /// How often the thread looks at the owners.
 pub const POLL_MS = 250;
+/// Non-empty reads `poll_file` drains before it treats the peer as gone.
+const FILE_READS_MAX: u32 = 1024;
 /// `pid:start` with two 64-bit numbers.
 pub const IDENT_BYTES_MAX = 48;
 
@@ -220,6 +222,35 @@ pub fn watch(io: std.Io, owners: Owners, on_gone: OnGone) std.Thread.SpawnError!
     thread.detach();
 }
 
+/// Calls `on_gone` once when `file` reaches EOF or errors.
+pub fn watch_file(io: std.Io, file: std.Io.File, on_gone: OnGone) std.Thread.SpawnError!void {
+    const thread = try std.Thread.spawn(
+        .{ .stack_size = STACK_SIZE },
+        poll_file,
+        .{ io, file, on_gone },
+    );
+    thread.detach();
+}
+
+/// Calls `on_gone` once when stdin closes. Used by a host started for a single parent process
+/// (`--exit-with-parent`), which keeps the write end of stdin open until it exits.
+pub fn watch_stdin(io: std.Io, on_gone: OnGone) std.Thread.SpawnError!void {
+    return watch_file(io, std.Io.File.stdin(), on_gone);
+}
+
+fn poll_file(io: std.Io, file: std.Io.File, on_gone: OnGone) void {
+    var buffer: [64]u8 = undefined;
+    var vectors = [1][]u8{&buffer};
+    for (0..FILE_READS_MAX) |_| {
+        const count = file.readStreaming(io, &vectors) catch |err| switch (err) {
+            error.Canceled => continue,
+            else => return on_gone(),
+        };
+        if (count == 0) return on_gone();
+    }
+    on_gone();
+}
+
 fn poll(io: std.Io, owners: Owners, on_gone: OnGone) void {
     // The thread lives as long as the process, or until the owner is gone.
     while (true) {
@@ -284,4 +315,41 @@ test "lifeline: this process is alive; another start or a gone owner is not" {
     var gone_buffer: [IDENT_BYTES_MAX]u8 = undefined;
     try env.put(OWNER_ENV, (Ident{ .pid = me.pid, .start = me.start + 1 }).write(&gone_buffer));
     try testing.expect(owners_of(testing.io, &env, true).gone);
+}
+
+var file_gone_flag: std.atomic.Value(bool) = .init(false);
+
+fn mark_file_gone() void {
+    file_gone_flag.store(true, .release);
+}
+
+test "lifeline: watch_file fires when the write end of a pipe closes" {
+    if (OS == .windows) return error.SkipZigTest;
+    var fds: [2]std.posix.fd_t = undefined;
+    if (std.c.pipe(&fds) != 0) return error.SystemResources;
+    var read_open = true;
+    var write_open = true;
+    defer if (read_open) {
+        _ = std.c.close(fds[0]);
+    };
+    defer if (write_open) {
+        _ = std.c.close(fds[1]);
+    };
+    file_gone_flag.store(false, .release);
+    const read_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    try watch_file(testing.io, read_file, mark_file_gone);
+    try testing.expect(!file_gone_flag.load(.acquire));
+    _ = std.c.close(fds[1]);
+    write_open = false;
+    var fired = false;
+    for (0..100) |_| {
+        if (file_gone_flag.load(.acquire)) {
+            fired = true;
+            break;
+        }
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expect(fired);
+    _ = std.c.close(fds[0]);
+    read_open = false;
 }

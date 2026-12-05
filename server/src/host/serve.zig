@@ -85,13 +85,14 @@ fn on_console_signal(_: u32) callconv(host.transport.console_call) c_int {
     return 1;
 }
 
-/// The options of `--host`; each takes one value.
-const Flag = enum { @"--listen", @"--project", @"--state" };
+/// The options of `--host`. `--exit-with-parent` takes no value; the rest take one.
+const Flag = enum { @"--listen", @"--project", @"--state", @"--exit-with-parent" };
 
 const Options = struct {
     listen: ?[]const u8,
     state: ?[]const u8,
     roots: std.ArrayList([]const u8),
+    exit_with_parent: bool = false,
 };
 
 pub const ParseError = std.Io.Writer.Error || std.mem.Allocator.Error;
@@ -104,18 +105,26 @@ pub fn parse(
     var listen: ?[]const u8 = null;
     var state: ?[]const u8 = null;
     var roots: std.ArrayList([]const u8) = .empty;
+    var exit_with_parent = false;
     var index: usize = 0;
-    while (index < args.len) : (index += 2) {
-        if (index + 1 >= args.len) {
-            try err_out.writeAll(USAGE);
-            return null;
-        }
+    while (index < args.len) {
         const flag = std.meta.stringToEnum(Flag, args[index]) orelse {
             try err_out.writeAll(USAGE);
             return null;
         };
+        if (flag == .@"--exit-with-parent") {
+            exit_with_parent = true;
+            index += 1;
+            continue;
+        }
+        if (index + 1 >= args.len) {
+            try err_out.writeAll(USAGE);
+            return null;
+        }
         const value = args[index + 1];
+        index += 2;
         switch (flag) {
+            .@"--exit-with-parent" => unreachable,
             .@"--listen" => {
                 if (!std.mem.startsWith(u8, value, "unix:") or value.len == "unix:".len) {
                     try err_out.writeAll("ymir-server --host: --listen takes unix:DIR\n");
@@ -134,7 +143,12 @@ pub fn parse(
         }
     }
 
-    return .{ .listen = listen, .state = state, .roots = roots };
+    return .{
+        .listen = listen,
+        .state = state,
+        .roots = roots,
+        .exit_with_parent = exit_with_parent,
+    };
 }
 
 /// Runs the host until a stop signal. `args` follow `--host`. Returns the exit code.
@@ -266,6 +280,12 @@ pub fn run(
         try err_out.writeAll("ymir-server --host: cannot start the lifeline thread\n");
         return 1;
     };
+    if (options.exit_with_parent) {
+        lifeline.watch_stdin(io, host.request_stop) catch {
+            try err_out.writeAll("ymir-server --host: cannot start the lifeline thread\n");
+            return 1;
+        };
+    }
     var system_clock: SystemClock = .init(io);
     var ready: ReadyContext = .{ .out = out };
     return host.run(gpa, io, .{
@@ -349,4 +369,32 @@ test "host serve: runners get YMIR_STATE_DB beside the state folder unless the h
 test "host flags: parse names its error set" {
     const Return = @typeInfo(@TypeOf(parse)).@"fn".return_type.?;
     try std.testing.expect(Return == ParseError!?Options);
+}
+
+test "host flags: --exit-with-parent parses alongside value flags" {
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var err_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err_out.deinit();
+
+    const default_opts = (try parse(arena, &.{ "--project", "/p" }, &err_out.writer)).?;
+    try testing.expect(!default_opts.exit_with_parent);
+    try testing.expectEqual(@as(usize, 1), default_opts.roots.items.len);
+
+    const bound = (try parse(
+        arena,
+        &.{ "--exit-with-parent", "--project", "/p", "--state", "/s" },
+        &err_out.writer,
+    )).?;
+    try testing.expect(bound.exit_with_parent);
+    try testing.expectEqualStrings("/s", bound.state.?);
+    try testing.expectEqual(@as(usize, 1), bound.roots.items.len);
+    try testing.expectEqualStrings("", err_out.written());
+
+    try testing.expectEqual(
+        null,
+        try parse(arena, &.{ "--exit-with-parent", "--project" }, &err_out.writer),
+    );
 }
