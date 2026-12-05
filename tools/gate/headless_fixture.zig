@@ -70,7 +70,6 @@ const Builder = enum {
     ymir_worker_model,
     worker_diff_source,
     worker_shared_diff_source,
-    workers_cleanup_pending,
     worker_stats,
     worker_plan_suite,
     worker_net_activity,
@@ -83,9 +82,10 @@ const Uses = struct { builder: Builder, scripts: []const []const u8 };
 const USES = [_]Uses{
     .{ .builder = .md_mermaid, .scripts = &.{"md_mermaid"} },
     .{ .builder = .sidebar_dots, .scripts = &.{
-        "sidebar_dots",    "a11y_status",        "host_stale",      "qa2_bg_events",
-        "qa_agent_exit",   "vis2_worker_result", "vis3_new",        "vis3_sidebar",
-        "reopen_sessions", "settings_leave",     "workers_cleanup",
+        "a11y_status",     "host_stale",         "qa2_bg_events",
+        "qa_agent_exit",   "vis2_worker_result", "vis3_new",
+        "vis3_sidebar",    "reopen_sessions",    "settings_leave",
+        "workers_cleanup",
     } },
     .{ .builder = .worker_menu, .scripts = &.{
         "menu_covers", "dismiss_workers", "sidebar_reason_arrow",
@@ -133,7 +133,7 @@ const USES = [_]Uses{
     .{ .builder = .plan_running, .scripts = &.{"plan_running"} },
     .{ .builder = .plan_tab, .scripts = &.{"plan_tab"} },
     .{ .builder = .workers_cleanup_resolve, .scripts = &.{
-        "workers_cleanup_resolve", "modal_covers", "wave2_wcu", "workers_cleanup_modal",
+        "workers_cleanup_resolve", "modal_covers", "wave2_wcu",
     } },
     .{ .builder = .btw_tabs, .scripts = &.{ "btw_tabs", "tab_stops", "wave2_quit" } },
     .{ .builder = .worker_reference_chips, .scripts = &.{
@@ -152,7 +152,6 @@ const USES = [_]Uses{
         "worker_diff_source", "worker_diff_header",
     } },
     .{ .builder = .worker_shared_diff_source, .scripts = &.{"worker_shared_diff_source"} },
-    .{ .builder = .workers_cleanup_pending, .scripts = &.{"workers_cleanup_pending"} },
     .{ .builder = .worker_stats, .scripts = &.{
         "worker_stats", "worker_repo_counts", "human_agent_cards",
     } },
@@ -2069,43 +2068,6 @@ const builders = struct {
         try fx.add_worker_diff(
             .{ .worker = "yw_3", .diff = patch, .worktree = wt, .base = "main", .shared = true },
         );
-    }
-
-    fn workers_cleanup_pending(fx: *Fixture, _: []const u8) Error!void {
-        try builders.workers_cleanup_resolve(fx, "workers_cleanup_resolve");
-        try fx.session("mmm", "2025-12-31T10:00:00.000Z", &.{ "user", "bring it back" });
-        const pending_ids = [_][2][]const u8{
-            .{ "pending_review", "done" },
-            .{ "reviewer", "sleeping" },
-            .{ "pending_running", "running" },
-            .{ "pending_child", "done" },
-            .{ "child", "queued" },
-            .{ "pending_parent", "done" },
-            .{ "active_parent", "sleeping" },
-        };
-        for (pending_ids) |spec| {
-            try fx.add_worker("lll", .{
-                .session = spec[0],
-                .state = spec[1],
-                .agent = "worker",
-                .parent_id = if (std.mem.eql(u8, spec[0], "child"))
-                    "pending_child"
-                else if (std.mem.eql(u8, spec[0], "pending_parent"))
-                    "active_parent"
-                else
-                    "sup:lll",
-                .of = if (std.mem.eql(u8, spec[0], "reviewer")) "pending_review" else "",
-            });
-            try fx.add_worker_display(spec[0], "", spec[0], "");
-        }
-        try fx.add_worker("mmm", .{
-            .session = "pending_bring",
-            .state = "done",
-            .agent = "worker",
-            .phase = "cleanup_waiting",
-            .parent_id = "sup:mmm",
-        });
-        try fx.add_worker_display("pending_bring", "", "pending_bring", "");
     }
 
     fn worker_stats(fx: *Fixture, script: []const u8) Error!void {

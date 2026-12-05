@@ -1,57 +1,16 @@
-# The keyboard in the Skills popover (02-uiux P3/P4): Cmd+K → Skills… opens it with its first
-# row lit; ↑ ↓ move, → (or Enter) on "Available skills" opens the submenu with its first row lit, ← closes it, Enter
-# picks, Esc closes. a11y_keys_skills.sh: skills.sh's launch project.
+# Smoke journey for keyboard navigation in the Skills popover (Left/Esc submenu close, loaded skill insert and Manage skills live in ui/app/popup_test.zig).
 size 1050 900
 wait "Send a prompt to start"
 agent {"type":"response","command":"get_commands","success":true,"data":{"commands":[{"name":"ymir-mode","source":"extension","description":"ymir security mode"},{"name":"skill:pdf","source":"skill","description":"Read PDF files","sourceInfo":{"path":"/tmp/skills/pdf/SKILL.md"}},{"name":"skill:odin","source":"skill","description":"Odin language help","sourceInfo":{"path":"/tmp/skills/odin/SKILL.md"}}]}}
 agent {"type":"message_start","message":{"role":"custom","customType":"ymir-skill","display":false,"content":"<skill name=\"odin\">","details":{"name":"odin","path":"/tmp/skills/odin/SKILL.md","pack":false}}}
-wait 300
 key cmd+k
 type "skills"
 wait "Actions"
 key enter
 wait "Manage skills…"
-# odin (lit), Available skills, Manage skills…: ↓ → opens the submenu (pdf, odin); ← closes it
 key down right
 wait "=pdf"
-key left
-wait-gone "=pdf"
-expect "Manage skills…"
-# → again, Enter on pdf: /skill:pdf in the prompt
-key right enter
+key enter
 wait "/skill:pdf"
-wait-gone "Manage skills…"
-# Enter on the loaded skill puts it in the prompt too
-key cmd+k
-type "skills"
-wait "Actions"
-key enter
-wait "Manage skills…"
-key enter
-wait "/skill:odin"
-wait-gone "Manage skills…"
-# End is Manage skills…: Enter opens Settings → Skills
-key cmd+k
-type "skills"
-wait "Actions"
-key enter
-wait "Manage skills…"
-key end enter
-wait-gone "Manage skills…"
-wait "Install skills"
-key esc
-wait-gone "Install skills"
-# Esc closes the submenu first, then the popover
-key cmd+k
-type "skills"
-wait "Actions"
-key enter
-wait "Manage skills…"
-key down enter
-wait "=pdf"
-key esc
-wait-gone "=pdf"
-expect "Manage skills…"
-key esc
 wait-gone "Manage skills…"
 quit
