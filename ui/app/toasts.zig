@@ -25,6 +25,8 @@ pub const TOAST_MAX: u32 = 4;
 pub const ERROR_MS: u64 = 8000;
 /// An Undo toast stays this long (src/gui/app_toasts.odin:23).
 pub const UNDO_MS: u64 = 5000;
+/// A spend alert toast stays this long (src/gui/app_spend_watch.odin:13).
+pub const SPEND_TOAST_MS: u64 = 30_000;
 /// Recent errors kept for Settings → Recent errors (src/gui/app_toasts.odin:24).
 pub const HISTORY_MAX: u32 = 20;
 /// Maximum crash log files inspected during startup scan.
@@ -264,6 +266,26 @@ pub const Toasts = struct {
         @memcpy(toast.text_bytes[0..shown.len], shown);
         toasts.list[toasts.count] = toast;
         toasts.count += 1;
+    }
+
+    /// Shows a prompt-cache-loss info toast (src/gui/app_spend_watch.odin:47,
+    /// src/i18n/i18n.odin:888).
+    pub fn push_cache_loss(
+        toasts: *Toasts,
+        label: []const u8,
+        rewrites: u32,
+        now_ms: u64,
+    ) void {
+        const who = if (label.len > 0) label else "This session";
+        var buf: [TEXT_BYTES_MAX]u8 = undefined;
+        const suffix = " is losing its prompt cache: 4294967295 rewrites; monetary waste unknown";
+        const name = clip_utf8(who, TEXT_BYTES_MAX - suffix.len);
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "{s} is losing its prompt cache: {d} rewrites; monetary waste unknown",
+            .{ name, rewrites },
+        ) catch return;
+        toasts.push(.info, msg, now_ms +| SPEND_TOAST_MS);
     }
 
     /// Shows a startup crash log notice when unseen crash files exist
@@ -796,10 +818,105 @@ test "toasts: the disk toast warns once, and again only after the space rose ove
     try std.testing.expectEqual(2, toasts.count);
 }
 
+/// Per-session prompt-cache-loss detector (src/spend/spend.odin:49-52, 122-128, 188-227).
+pub const CacheWatch = struct {
+    /// A miss writes more than this many tokens while reading under half of the prior turn.
+    pub const MISS_WRITE: i64 = 40_000;
+    /// Rolling window of recent answers inspected per session.
+    pub const WINDOW: u32 = 20;
+    /// Misses within `WINDOW` that trigger the one-shot alert.
+    pub const ALERT_MISSES: u32 = 3;
+    /// Bounded number of tracked sessions.
+    pub const SESSIONS_MAX: u32 = 64;
+    const ID_BYTES_MAX: u32 = 64;
+
+    const Entry = struct {
+        id_bytes: [ID_BYTES_MAX]u8 = undefined,
+        id_len: u8 = 0,
+        prev_cache_read: i64 = 0,
+        prev_cache_write: i64 = 0,
+        seen: u32 = 0,
+        ring: [WINDOW]bool = @splat(false),
+        alerted: bool = false,
+
+        fn id(entry: *const Entry) []const u8 {
+            return entry.id_bytes[0..entry.id_len];
+        }
+    };
+
+    entries: [SESSIONS_MAX]Entry = undefined,
+    count: u32 = 0,
+
+    /// Records one answer's cache read/write token counts for `session_id`.
+    /// Returns the recent miss count the first time the session reaches `ALERT_MISSES`.
+    pub fn observe(
+        watch: *CacheWatch,
+        session_id: []const u8,
+        cache_read: i64,
+        cache_write: i64,
+    ) ?u32 {
+        if (session_id.len == 0 or session_id.len > ID_BYTES_MAX) return null;
+        const entry = watch.find_or_add(session_id) orelse return null;
+        const read = @max(0, cache_read);
+        const write = @max(0, cache_write);
+        const prev_total = entry.prev_cache_read +| entry.prev_cache_write;
+        const is_miss = entry.seen > 0 and write > MISS_WRITE and read *| 2 < prev_total;
+        entry.ring[entry.seen % WINDOW] = is_miss;
+        entry.prev_cache_read = read;
+        entry.prev_cache_write = write;
+        entry.seen +|= 1;
+        if (entry.alerted) return null;
+        const limit = @min(entry.seen, WINDOW);
+        var misses: u32 = 0;
+        for (0..limit) |i| {
+            if (entry.ring[i]) misses += 1;
+        }
+        if (misses < ALERT_MISSES) return null;
+        entry.alerted = true;
+        return misses;
+    }
+
+    fn find_or_add(watch: *CacheWatch, session_id: []const u8) ?*Entry {
+        for (watch.entries[0..watch.count]) |*entry| {
+            if (std.mem.eql(u8, entry.id(), session_id)) return entry;
+        }
+        if (watch.count >= SESSIONS_MAX) return null;
+        const slot = &watch.entries[watch.count];
+        slot.* = .{ .id_len = @intCast(session_id.len) };
+        @memcpy(slot.id_bytes[0..session_id.len], session_id);
+        watch.count += 1;
+        return slot;
+    }
+};
+
 test "toasts: size texts" {
     var buffer: [SIZE_BYTES_MAX]u8 = undefined;
     try std.testing.expectEqualStrings("1.5 GB", size_text(&buffer, 3 << 29));
     try std.testing.expectEqualStrings("12.0 MB", size_text(&buffer, 12 << 20));
     try std.testing.expectEqualStrings("1 KB", size_text(&buffer, 1));
     try std.testing.expectEqualStrings("0 KB", size_text(&buffer, 0));
+}
+
+test "toasts: CacheWatch rolling window and session cap" {
+    var watch: CacheWatch = .{};
+    // Cold start + 2 misses, then 19 healthy turns evict the 2 misses from WINDOW (20).
+    try std.testing.expectEqual(null, watch.observe("s1", 0, 50_000));
+    try std.testing.expectEqual(null, watch.observe("s1", 0, 50_000));
+    try std.testing.expectEqual(null, watch.observe("s1", 0, 50_000));
+    for (0..CacheWatch.WINDOW) |_| {
+        try std.testing.expectEqual(null, watch.observe("s1", 50_000, 1_000));
+    }
+    // Two new misses still stay under ALERT_MISSES.
+    try std.testing.expectEqual(null, watch.observe("s1", 0, 50_000));
+    try std.testing.expectEqual(null, watch.observe("s1", 0, 50_000));
+    // Third miss fires once.
+    try std.testing.expectEqual(@as(?u32, 3), watch.observe("s1", 0, 50_000));
+    try std.testing.expectEqual(null, watch.observe("s1", 0, 50_000));
+
+    // Boundary: cache_write == MISS_WRITE and cache_read * 2 == prev are not misses.
+    try std.testing.expectEqual(null, watch.observe("s2", 0, 60_000));
+    try std.testing.expectEqual(null, watch.observe("s2", 30_000, 50_000));
+    try std.testing.expectEqual(null, watch.observe("s2", 0, CacheWatch.MISS_WRITE));
+    try std.testing.expectEqual(null, watch.observe("s2", 0, CacheWatch.MISS_WRITE));
+    try std.testing.expectEqual(null, watch.observe("s2", 0, CacheWatch.MISS_WRITE));
 }

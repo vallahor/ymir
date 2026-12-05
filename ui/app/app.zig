@@ -526,6 +526,7 @@ pub const App = struct {
     plan: plan_view_file.PlanView = .{},
     plan_popup: plan_popup_file.PopupState = .{},
     toasts: toasts_file.Toasts = .{},
+    cache_watch: toasts_file.CacheWatch = .{},
     spend: spend_watch.SpendWatch = .{},
     end_session: EndSession = .{},
     /// The session that the End session dialog chose, for the `end_session` intent.
@@ -1617,6 +1618,20 @@ pub const App = struct {
     pub fn set_session_title(app: *App, id: []const u8, title: []const u8) void {
         const index = app.find_session(id) orelse return;
         app.write_title(&app.sessions.items[index].title, title);
+    }
+
+    pub fn observe_turn_usage(app: *App, id: []const u8, usage: wire.Usage) void {
+        const rewrites = app.cache_watch.observe(
+            id,
+            usage.cache_read,
+            usage.cache_write,
+        ) orelse return;
+        const label = label: {
+            if (app.session_name(id)) |name| if (name.len > 0) break :label name;
+            if (app.find_session(id)) |index| break :label app.session_title(index);
+            break :label "";
+        };
+        app.toasts.push_cache_loss(label, rewrites, app.toasts.live_ms orelse 0);
     }
 
     pub fn set_status(app: *App, id: []const u8, status: wire.SessionStatus) void {
