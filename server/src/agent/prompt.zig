@@ -122,23 +122,61 @@ fn role_text(comptime role: Role) []const u8 {
     };
 }
 
-fn head_text(comptime role: Role, comptime line: OutcomeLine) []const u8 {
+const CHECK_EDIT_OLD = "Check edited code before builds/tests.";
+const CHECK_EDIT_NEW = "Check edited code in the call that edits it, before builds/tests.";
+
+const PROMPT_HEAD_CHECK_IN_EDIT = changed: {
+    @setEvalBranchQuota(50_000);
+    assert(std.mem.count(u8, PROMPT_HEAD, CHECK_EDIT_OLD) == 1);
+    const first = std.mem.find(u8, PROMPT_HEAD, CHECK_EDIT_OLD).?;
+    break :changed PROMPT_HEAD[0..first] ++
+        CHECK_EDIT_NEW ++
+        PROMPT_HEAD[first + CHECK_EDIT_OLD.len ..];
+};
+
+fn prompt_head_for(comptime check_in_edit_call: bool) []const u8 {
+    return if (check_in_edit_call) PROMPT_HEAD_CHECK_IN_EDIT else PROMPT_HEAD;
+}
+
+fn head_text(
+    comptime role: Role,
+    comptime line: OutcomeLine,
+    comptime check_in_edit_call: bool,
+) []const u8 {
     const tpl = if (line == .tpl) "\n" ++ OUTCOME_TPL else "";
     const guide = if (line == .guide) PROMPT_GUIDE else "";
-    return PROMPT_HEAD ++ tpl ++ role_text(role) ++ guide ++ "\n\n" ++ PROMPT_STYLE;
+    return prompt_head_for(check_in_edit_call) ++
+        tpl ++
+        role_text(role) ++
+        guide ++
+        "\n\n" ++
+        PROMPT_STYLE;
 }
 
 /// The fixed head of `role` with the outcome pieces in force.
 pub fn head_of(role: Role, pieces: outcome_pieces.Pieces) []const u8 {
+    return head_of_variant(role, pieces, .reference);
+}
+
+/// The fixed head of `role` with the outcome pieces and prompt variant in force.
+pub fn head_of_variant(
+    role: Role,
+    pieces: outcome_pieces.Pieces,
+    variant: description.PromptVariant,
+) []const u8 {
     const line: OutcomeLine = if (pieces.contains(.guide))
         .guide
     else if (pieces.contains(.tpl))
         .tpl
     else
         .none;
+    const check_edit = variant == .check_in_edit_call;
     return switch (role) {
         inline else => |known_role| switch (line) {
-            inline else => |known_line| comptime head_text(known_role, known_line),
+            inline else => |known_line| if (check_edit)
+                comptime head_text(known_role, known_line, true)
+            else
+                comptime head_text(known_role, known_line, false),
         },
     };
 }
@@ -150,7 +188,18 @@ pub fn shell_head(
     pieces: outcome_pieces.Pieces,
     version: ?@import("../harness/procs.zig").PowerShellVersion,
 ) std.mem.Allocator.Error![]const u8 {
-    const base = head_of(role, pieces);
+    return shell_head_variant(arena, role, pieces, .reference, version);
+}
+
+/// Only a PowerShell session adds a shell note to the system prompt, with a prompt variant.
+pub fn shell_head_variant(
+    arena: std.mem.Allocator,
+    role: Role,
+    pieces: outcome_pieces.Pieces,
+    variant: description.PromptVariant,
+    version: ?@import("../harness/procs.zig").PowerShellVersion,
+) std.mem.Allocator.Error![]const u8 {
+    const base = head_of_variant(role, pieces, variant);
     const powershell = version orelse return base;
     // pi 1.6.0 dist/core/tools/powershell.js:12-14 supplies the prompt snippet.
     return arena.print("{s}\n\nExecute PowerShell commands with powershell " ++
@@ -158,7 +207,7 @@ pub fn shell_head(
 }
 
 /// The head of the main role with the default outcome pieces: fixed text only.
-pub const HEAD_MAIN = head_text(.main, .guide);
+pub const HEAD_MAIN = head_text(.main, .guide, false);
 
 /// The most instruction files in the tail.
 pub const INSTRUCTIONS_MAX: u32 = 32;

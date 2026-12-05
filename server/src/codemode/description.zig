@@ -230,15 +230,42 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
     } else try out.appendSlice(arena, HEAD_FAILURES);
     if (options.lsp) try out.appendSlice(arena, LSP_LINE);
     if (options.tree_sitter) try out.appendSlice(arena, TS_LINE);
-    if (options.variant == .ready_edit) {
-        try append_variant(
+    switch (options.variant) {
+        .ready_edit => try append_variant(
             &out,
             arena,
             HEAD_SEARCH,
             "Edit and check: local p=\"src/a.c\"; claim{paths={p}}; ",
             "Edit and check on a path ready for editing: local p=\"src/a.c\"; ",
-        );
-    } else try out.appendSlice(arena, HEAD_SEARCH);
+        ),
+        .scout_at_search => try append_variant(
+            &out,
+            arena,
+            HEAD_SEARCH,
+            "  Search: tools.grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}; " ++
+                "structured items have path,line,col,text,symbol,kind;",
+            "  Search (a count, a file list, or a pattern in a known file; a place not " ++
+                "known yet goes to scout): tools.grep{pattern=\"main\",path=\"src\"," ++
+                "glob=\"*.c\"}; structured items have path,line,col,text,symbol,kind;",
+        ),
+        .shell_pairs => try append_variant(
+            &out,
+            arena,
+            HEAD_SEARCH,
+            "  cat/sed/head -> tools.read{path=\"src/a.c\",offset=10,limit=31}; " ++
+                "wc -l -> tools.read({path=\"src/a.c\",limit=1},{structured=true}).total",
+            "  cat/sed/head -> tools.read{path=\"src/a.c\",offset=10,limit=31}; " ++
+                "wc -l -> tools.read({path=\"src/a.c\",limit=1},{structured=true}).total; " ++
+                "grep/rg -> tools.grep or refs{name=\"X\",path=\"src\"}; " ++
+                "find/ls -> tools.find, tools.ls; git log/diff/show -> git{}",
+        ),
+        .reference,
+        .batch_reads,
+        .exact_anchor,
+        .check_in_edit_call,
+        .guide_single_read,
+        => try out.appendSlice(arena, HEAD_SEARCH),
+    }
     if (options.powershell) {
         // Only rewrite built-in examples, not project-supplied text.
         var rendered = out.items;

@@ -3308,6 +3308,78 @@ test "prompt variant: exact_anchor changes only the oldText sentence" {
     );
 }
 
+test "prompt variant: scout_at_search changes only the search line" {
+    try expect_prompt_variant(
+        "\"scout_at_search\"",
+        "  Search: tools.grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}; " ++
+            "structured items have path,line,col,text,symbol,kind;",
+        "  Search (a count, a file list, or a pattern in a known file; a place not " ++
+            "known yet goes to scout): tools.grep{pattern=\"main\",path=\"src\"," ++
+            "glob=\"*.c\"}; structured items have path,line,col,text,symbol,kind;",
+    );
+}
+
+test "prompt variant: shell_pairs changes only the shell-to-codemode line" {
+    try expect_prompt_variant(
+        "\"shell_pairs\"",
+        "  cat/sed/head -> tools.read{path=\"src/a.c\",offset=10,limit=31}; " ++
+            "wc -l -> tools.read({path=\"src/a.c\",limit=1},{structured=true}).total",
+        "  cat/sed/head -> tools.read{path=\"src/a.c\",offset=10,limit=31}; " ++
+            "wc -l -> tools.read({path=\"src/a.c\",limit=1},{structured=true}).total; " ++
+            "grep/rg -> tools.grep or refs{name=\"X\",path=\"src\"}; " ++
+            "find/ls -> tools.find, tools.ls; git log/diff/show -> git{}",
+    );
+}
+
+test "prompt variant: check_in_edit_call changes only the system prompt edit-check line" {
+    try expect_prompt_variant("\"check_in_edit_call\"", "", "");
+    const layers = @import("../settings/layers.zig");
+    var stack = layers.empty_stack();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    stack.set(.global, .{ .members = &.{.{
+        .key = "prompt_variant",
+        .value = "\"check_in_edit_call\"",
+    }} });
+    const variant = try layers.prompt_variant(arena, &stack);
+    try testing.expectEqual(.check_in_edit_call, variant);
+    const base = prompt.head_of(.main, outcome_pieces.DEFAULT);
+    const old = "Check edited code before builds/tests.";
+    const new = "Check edited code in the call that edits it, before builds/tests.";
+    const offset = std.mem.find(u8, base, old) orelse return error.MissingReferenceText;
+    const expected = try arena.print("{s}{s}{s}", .{
+        base[0..offset], new, base[offset + old.len ..],
+    });
+    try testing.expectEqualStrings(
+        expected,
+        prompt.head_of_variant(.main, outcome_pieces.DEFAULT, variant),
+    );
+    try testing.expectEqualStrings(
+        base,
+        prompt.head_of_variant(.main, outcome_pieces.DEFAULT, .reference),
+    );
+}
+
+test "prompt variant: guide_single_read keeps description and system prompt byte-identical" {
+    try expect_prompt_variant("\"guide_single_read\"", "", "");
+    const layers = @import("../settings/layers.zig");
+    var stack = layers.empty_stack();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    stack.set(.global, .{ .members = &.{.{
+        .key = "prompt_variant",
+        .value = "\"guide_single_read\"",
+    }} });
+    const variant = try layers.prompt_variant(arena, &stack);
+    try testing.expectEqual(.guide_single_read, variant);
+    try testing.expectEqualStrings(
+        prompt.head_of(.main, outcome_pieces.DEFAULT),
+        prompt.head_of_variant(.main, outcome_pieces.DEFAULT, variant),
+    );
+}
+
 test "session catalog: the codemode description of the main form equals the testdata" {
     try expect_described(
         .{ .form = .main, .tree_sitter = true },
