@@ -4119,6 +4119,24 @@ test "session catalog: a hidden path's grant card in codemode tools.bash: allow,
 /// A project whose tests runner reads a.txt's first line at its start, notes each run in
 /// runs.log (ignored by git, so the tree's print does not see it), then passes only when that
 /// line was "good" (speculative tests{}, SpecTests.zig).
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+const test_mkfifo = mkfifo;
+
+fn wait_pid_exit(pid: std.c.pid_t) !void {
+    if (pid <= 0) return;
+    if (std.c.kill(pid, @fromBackingInt(@intCast(0))) != 0) return;
+    const Loop = @import("../loop/loop.zig");
+    var sys_clock: SystemClock = .init(testing.io);
+    var loop = try Loop.init(testing.allocator, testing.io, sys_clock.clock(), .{});
+    defer loop.deinit();
+    const watch = (try loop.watch_process(pid, 1)) orelse return;
+    defer loop.unwatch_process(watch) catch |err|
+        std.log.warn("spec test: unwatch_process failed: {t}", .{err});
+    var events: [4]Loop.Event = undefined;
+    const got = try loop.wait(&events, 10 * std.time.ns_per_s);
+    if (got.len == 0) return error.Timeout;
+}
+
 const SpecProject = struct {
     tmp: testing.TmpDir,
     arena_state: std.heap.ArenaAllocator,
@@ -4134,17 +4152,20 @@ const SpecProject = struct {
     events: std.atomic.Value(u32),
     /// The policy mode the tool's probe gives.
     mode: @import("../policy/layers.zig").Mode,
+    run_fifo: if (builtin.os.tag == .windows) void else std.c.fd_t =
+        if (builtin.os.tag == .windows) {} else -1,
 
-    const RUNNER = "v=$(head -1 a.txt); echo run >> runs.log; sleep 0.4; echo \"state $v\"; " ++
-        "[ \"$v\" = good ]\n";
+    const RUNNER = "v=$(head -1 a.txt); echo run >> runs.log; " ++
+        "if [ -p run_started ]; then echo x > run_started; fi; " ++
+        "echo \"state $v\"; [ \"$v\" = good ]\n";
     const CHECKS = "{\"runners\":[{\"id\":\"tests\",\"run\":[\"sh\",\"run.sh\",\"{args}\"]," ++
         "\"format\":\"lines\"}]}";
     const TESTS = "local r = tests{packages={\"p\"}}; return string.format(" ++
         "\"ok=%s exit=%s failed=%s passed=%s\", tostring(r.ok), tostring(r.exit_code), " ++
         "tostring(r.failed), tostring(r.passed))";
     const EDIT = "tools.edit{path=\"a.txt\", oldText=\"x 1\", newText=\"x 2\"}; return \"edited\"";
-    /// The waits for runs.log: 500 times 20 ms.
-    const WAITS_MAX = 500;
+    /// The waits for runs.log notifications.
+    const WAITS_MAX = 64;
 
     fn init(project: *SpecProject, off: bool) !void {
         const gpa = testing.allocator;
@@ -4154,11 +4175,22 @@ const SpecProject = struct {
         const arena = project.arena_state.allocator();
         project.root = try project.tmp.dir.realPathFileAlloc(io, ".", arena);
         try project.tmp.dir.createDirPath(io, ".ymir");
+        if (comptime builtin.os.tag != .windows) {
+            const fifo_path = try arena.printSentinel("{s}/run_started", .{project.root}, 0);
+            try testing.expectEqual(@as(c_int, 0), test_mkfifo(fifo_path, 0o600));
+            const fd = std.c.open(fifo_path, .{
+                .ACCMODE = .RDWR,
+                .NONBLOCK = true,
+                .CLOEXEC = true,
+            });
+            if (fd < 0) return error.FifoOpenFailed;
+            project.run_fifo = fd;
+        }
         const fixtures = [_][2][]const u8{
             .{ ".ymir/checks.json", CHECKS },
             .{ "run.sh", RUNNER },
             .{ "a.txt", "good\nx 1\n" },
-            .{ ".gitignore", "runs.log\n.ymir/\nspill/\n" },
+            .{ ".gitignore", "runs.log\nrun_started\n.ymir/\nspill/\n" },
         };
         for (fixtures) |file| {
             try project.tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
@@ -4218,6 +4250,10 @@ const SpecProject = struct {
     }
 
     fn deinit(project: *SpecProject) void {
+        if (comptime builtin.os.tag != .windows) {
+            if (project.run_fifo >= 0) _ = std.c.close(project.run_fifo);
+            project.run_fifo = -1;
+        }
         project.tool.deinit();
         project.test_run.deinit();
         project.view.deinit(testing.allocator);
@@ -4280,9 +4316,20 @@ const SpecProject = struct {
     fn wait_runs(project: *SpecProject, n: usize) !bool {
         for (0..WAITS_MAX) |_| {
             if (try project.runs() >= n) return true;
-            try testing.io.sleep(.fromMilliseconds(20), .awake);
+            if (comptime builtin.os.tag != .windows) {
+                var pfd = [1]std.c.pollfd{.{
+                    .fd = project.run_fifo,
+                    .events = std.c.POLL.IN,
+                    .revents = 0,
+                }};
+                if (std.c.poll(&pfd, 1, 10_000) <= 0) return false;
+                var drain: [64]u8 = undefined;
+                _ = std.c.read(project.run_fifo, &drain, drain.len);
+            } else {
+                try testing.io.sleep(.fromMilliseconds(20), .awake);
+            }
         }
-        return false;
+        return try project.runs() >= n;
     }
 
     /// The first line of a result: the script's value, before the trace.
@@ -4335,7 +4382,7 @@ fn verify_fixture_reuse(fixture: ReuseFixture) !void {
     try dir.writeFile(io, .{ .sub_path = ".ymir/checks.json", .data = checks });
     try dir.writeFile(io, .{
         .sub_path = ".gitignore",
-        .data = "runs.log\n.ymir/\nspill/\n.fixture-cache/\n.zig-cache/\n",
+        .data = "runs.log\nrun_started\n.ymir/\nspill/\n.fixture-cache/\n.zig-cache/\n",
     });
     for (fixture.files) |file| {
         try dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
@@ -4345,6 +4392,7 @@ fn verify_fixture_reuse(fixture: ReuseFixture) !void {
     const fail_output = try checks_config.shell_quote(arena, fixture.fail_output);
     const runner = try arena.print(
         "export PATH={s}\necho run >> runs.log\n" ++
+            "if [ -p run_started ]; then echo x > run_started; fi\n" ++
             "if {s} --version >/dev/null 2>&1 || {s} version >/dev/null 2>&1; then\n" ++
             "  exec {s}\nfi\n" ++
             "if [ \"$(head -1 a.txt)\" = good ]; then printf '%b\\n' {s}; exit 0; fi\n" ++
@@ -4721,11 +4769,16 @@ test "spec tests: an unclaimed speculative run sends no event while it starts, r
     try testing.expect(try project.wait_runs(2));
     const arena = project.arena_state.allocator();
     const rc = try arena.print("{s}.rc", .{project.tool.spec.log});
-    const ended = for (0..SpecProject.WAITS_MAX) |_| {
-        if (std.Io.Dir.cwd().access(testing.io, rc, .{})) |_| break true else |_| {}
-        try testing.io.sleep(.fromMilliseconds(20), .awake);
-    } else false;
-    try testing.expect(ended);
+    if (comptime builtin.os.tag != .windows) {
+        try wait_pid_exit(project.tool.spec.pid);
+        try std.Io.Dir.cwd().access(testing.io, rc, .{});
+    } else {
+        const ended = for (0..SpecProject.WAITS_MAX) |_| {
+            if (std.Io.Dir.cwd().access(testing.io, rc, .{})) |_| break true else |_| {}
+            try testing.io.sleep(.fromMilliseconds(20), .awake);
+        } else false;
+        try testing.expect(ended);
+    }
     try testing.expectEqual(edit_events, project.events.load(.monotonic) - before);
     try testing.expect(edit_events > 0);
 }
@@ -4765,7 +4818,6 @@ test "spec tests: YMIR_SPEC_TESTS=0 starts nothing after a script that edits" {
     _ = try project.run(SpecProject.EDIT);
     project.tool.spec.join(testing.io);
     try testing.expect(!project.tool.spec.running());
-    try testing.io.sleep(.fromMilliseconds(600), .awake);
     try testing.expectEqual(1, try project.runs());
 }
 
@@ -4784,7 +4836,6 @@ test "spec tests: the ask mode starts nothing and keeps no last tests{}" {
         "return \"edited\"");
     project.tool.spec.join(testing.io);
     try testing.expect(!project.tool.spec.running());
-    try testing.io.sleep(.fromMilliseconds(600), .awake);
     try testing.expectEqual(1, try project.runs());
 }
 
@@ -4797,7 +4848,6 @@ test "spec tests: a consultant starts nothing after a script that edits" {
     _ = try project.run(SpecProject.EDIT);
     project.tool.spec.join(testing.io);
     try testing.expect(!project.tool.spec.running());
-    try testing.io.sleep(.fromMilliseconds(600), .awake);
     try testing.expectEqual(1, try project.runs());
 }
 
@@ -4810,7 +4860,6 @@ test "spec tests: no tests runner in checks.json starts nothing" {
     _ = try project.run(SpecProject.EDIT);
     project.tool.spec.join(testing.io);
     try testing.expect(!project.tool.spec.running());
-    try testing.io.sleep(.fromMilliseconds(600), .awake);
     try testing.expectEqual(1, try project.runs());
 }
 
@@ -4825,7 +4874,7 @@ test "spec tests: the log is 0600 in the spill folder; a new edit ends the run's
     // The next runs last 30 s: only the TERM to the group ends the first one in time.
     try project.tmp.dir.writeFile(testing.io, .{
         .sub_path = "run.sh",
-        .data = "echo run >> runs.log; sleep 30\n",
+        .data = "echo run >> runs.log; echo x > run_started; sleep 30\n",
     });
     _ = try project.run(SpecProject.EDIT);
     project.tool.spec.join(testing.io);
@@ -4905,7 +4954,7 @@ const SpecRacer = struct {
             _ = arena_state.reset(.retain_capacity);
             try project.tool.spec.set_last(testing.allocator, testing.io, racer.command, 1);
             try SpecTests.discard(link, arena_state.allocator());
-            try testing.io.sleep(.fromMilliseconds(1), .awake);
+            std.Thread.yield() catch |err| std.log.debug("spec racer yield: {t}", .{err});
         }
     }
 };
@@ -6863,15 +6912,28 @@ test "reference: a read clears its format note during a running check" {
     try project.write("a.go", "package a\nvar b=1\n");
     try project.write("busy.txt", "busy\n");
     try project.write("gofmt", "#!/bin/sh\nprintf 'package a\\nvar b = 1\\n'\n");
+    const repo_path = try project.fixture.dir.realPathFileAlloc(io, "repo", arena);
+    const ready_fifo = try arena.printSentinel("{s}/ready_fifo", .{repo_path}, 0);
+    const release_fifo = try arena.printSentinel("{s}/release_fifo", .{repo_path}, 0);
+    try testing.expectEqual(@as(c_int, 0), test_mkfifo(ready_fifo, 0o600));
+    try testing.expectEqual(@as(c_int, 0), test_mkfifo(release_fifo, 0o600));
+    const ready_fd = std.c.open(ready_fifo, .{
+        .ACCMODE = .RDWR,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+    });
+    if (ready_fd < 0) return error.FifoOpenFailed;
+    defer _ = std.c.close(ready_fd);
+    const release_fd = std.c.open(release_fifo, .{
+        .ACCMODE = .RDWR,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+    });
+    if (release_fd < 0) return error.FifoOpenFailed;
+    defer _ = std.c.close(release_fd);
     try project.write("busy.sh",
-        \\: > ready
-        \\for ignored in 1 2 3 4 5 6 7 8 9 10; do
-        \\  for tick in 1 2 3 4 5 6 7 8 9 10; do
-        \\    [ ! -f release ] || exit 0
-        \\    /bin/sleep 0.1
-        \\  done
-        \\done
-        \\exit 1
+        \\echo ok > ready_fifo
+        \\read _ < release_fifo
     );
     const chmod = "{\"command\":\"chmod 700 gofmt\"}";
     const setup = project.harness.run(arena, .bash, chmod, false, &project.stop, .direct);
@@ -6921,13 +6983,14 @@ test "reference: a read clears its format note during a running check" {
     });
     defer _ = busy.await(io);
     defer project.stop.store(true, .release);
-    const ready_ticks_max = 100;
-    for (0..ready_ticks_max) |_| {
-        if (project.fixture.dir.access(io, "repo/ready", .{})) |_| break else |err| switch (err) {
-            error.FileNotFound => try io.sleep(.fromMilliseconds(50), .awake),
-            else => return err,
-        }
-    } else return error.CheckDidNotStart;
+    var ready_pfd = [1]std.c.pollfd{.{
+        .fd = ready_fd,
+        .events = std.c.POLL.IN,
+        .revents = 0,
+    }};
+    if (std.c.poll(&ready_pfd, 1, 5_000) <= 0) return error.CheckDidNotStart;
+    var ready_buf: [16]u8 = undefined;
+    _ = std.c.read(ready_fd, &ready_buf, ready_buf.len);
 
     var read_memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer read_memory.deinit();
@@ -6948,7 +7011,8 @@ test "reference: a read clears its format note during a running check" {
         .clock = .awake,
     } });
     const ran_while_busy = !busy_done.isSet();
-    try project.write("release", "");
+    const go = "go\n";
+    _ = std.c.write(release_fd, go, go.len);
     const read = read_call.await(io);
     const checked = busy.await(io);
     try finished;
