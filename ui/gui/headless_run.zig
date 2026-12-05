@@ -2175,7 +2175,16 @@ const Runner = struct {
                     if (index >= queue.shown()) queue.all = true;
                     try ymir_app.queue_link.edit_local(app, queue, index);
                 },
-                .remove, .send => queue.remove(index, .local),
+                .remove => queue.remove(index, .local),
+                .send => {
+                    if (app.turn_running()) {
+                        const arena = runner.arena_state.allocator();
+                        const body = queue.text(index);
+                        const input = try app.composer.input_for(arena, body);
+                        try ymir_app.queue_link.record_steer(app, queue, input.text, body);
+                    }
+                    queue.remove(index, .local);
+                },
                 .back, .cancel_edit => {},
             }
             return;
@@ -2186,16 +2195,25 @@ const Runner = struct {
         const arena = runner.arena_state.allocator();
         if (action.kind != .remove) {
             if (q.modes[i] != .steer) return;
-            const edit_body = try arena.dupe(u8, q.text(i));
+            var edit_body: []const u8 = try arena.dupe(u8, q.text(i));
             const local = try app.queues.get(app.gpa, session);
             var edit_key: @TypeOf(action.key) = .none;
             var follow_ups: std.ArrayList(u8) = .empty;
             for (0..q.count) |row_idx| {
                 const row_text = q.text(@intCast(row_idx));
                 if (q.modes[row_idx] == .steer) {
-                    try local.reserve_prompt(app.gpa, row_text);
-                    const key = local.push_pulled(row_text);
-                    if (row_idx == i) edit_key = key;
+                    const restored = try local.take_steered_raw(
+                        arena,
+                        row_text,
+                        &app.composer.images,
+                    );
+                    const body = restored orelse row_text;
+                    try local.reserve_prompt(app.gpa, body);
+                    const key = local.push_pulled(body);
+                    if (row_idx == i) {
+                        edit_key = key;
+                        if (restored) |r| edit_body = r;
+                    }
                 } else {
                     if (follow_ups.items.len > 0) try follow_ups.appendSlice(arena, "\n\n");
                     try follow_ups.appendSlice(arena, row_text);
@@ -2301,8 +2319,12 @@ const Runner = struct {
             },
             .worker_resume => try runner.perform_scripted_worker_resume(arena),
             .cleanup_request => try runner.perform_scripted_cleanup(arena),
+            .interrupt => {
+                if (!app.command_running() and app.turn_running()) {
+                    try ymir_app.queue_link.exited(app);
+                }
+            },
             // The scripted host, as the server, does not serve `skills/set`.
-            .interrupt,
             .compact,
             .compress,
             .held_continue,
@@ -2439,7 +2461,12 @@ const Runner = struct {
                     try ymir_app.queue_link.save_local(app);
                     if (editing == .steer and app.turn_running() and asked.command == .prompt) {
                         if (app.local_queue()) |q| {
-                            if (q.find(editing.steer)) |idx| q.remove(idx, .local);
+                            if (q.find(editing.steer)) |idx| {
+                                const body = q.text(idx);
+                                const input = try app.composer.input_for(arena, body);
+                                try ymir_app.queue_link.record_steer(app, q, input.text, body);
+                                q.remove(idx, .local);
+                            }
                         }
                     }
                     return;
@@ -2453,6 +2480,14 @@ const Runner = struct {
                 if (asked.command == null) return;
                 if (asked.command != .compact) {
                     if (runner.scripted_current()) |open| try runner.start_session(open);
+                }
+                if (asked.command == .prompt and app.turn_running() and mode == .steer) {
+                    if (app.current()) |session| {
+                        const q = try app.queues.get(app.gpa, session);
+                        const body = app.composer.text();
+                        const input = try app.composer.input_for(arena, body);
+                        try ymir_app.queue_link.record_steer(app, q, input.text, body);
+                    }
                 }
                 if (asked.command == .bash) app.set_shell_item("headless-command");
                 app.composer.sent();

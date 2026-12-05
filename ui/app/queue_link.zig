@@ -100,13 +100,23 @@ fn send(
         return;
     }
     if (mode == .steer and started.queued) {
-        q.awaiting_steer = true;
-        if (app.composer.images.has_chip(body)) {
-            _ = app.composer.take_chips_for(body);
-            try q.steer_accepted(app.gpa, input.text, body, app.composer.take_sent());
-        }
+        try record_steer(app, q, input.text, body);
     }
     q.remove(i, .local);
+}
+
+/// Mark a queued steer as awaiting host delivery and retain its image chips for withdrawal.
+pub fn record_steer(
+    app: *App,
+    q: *queue.Queue,
+    wire_text: []const u8,
+    body: []const u8,
+) Allocator.Error!void {
+    q.awaiting_steer = true;
+    if (app.composer.images.has_chip(body)) {
+        _ = app.composer.take_chips_for(body);
+        try q.steer_accepted(app.gpa, wire_text, body, app.composer.take_sent());
+    }
 }
 
 fn take_raced_prompt(
@@ -163,11 +173,7 @@ pub fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode)
         try take_raced_prompt(app, client, arena, session, &app.pending, q, last, started.item);
     } else {
         if (mode == .steer and started.queued) {
-            q.awaiting_steer = true;
-            if (app.composer.images.has_chip(body)) {
-                _ = app.composer.take_chips_for(body);
-                try q.steer_accepted(app.gpa, input.text, body, app.composer.take_sent());
-            }
+            try record_steer(app, q, input.text, body);
         }
         app.composer.sent();
     }
