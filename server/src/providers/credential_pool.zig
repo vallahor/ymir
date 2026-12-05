@@ -910,7 +910,8 @@ pub const CredentialPool = struct {
         var stmt = if (provider_filter != null)
             try pool.db.prepare(
                 "SELECT " ++ SLOT_SELECT_COLS ++
-                    " FROM credential_slot WHERE provider = ? ORDER BY priority ASC, id ASC",
+                    " FROM credential_slot WHERE " ++ PROVIDER_MATCH_SQL ++
+                    " ORDER BY priority ASC, id ASC",
             )
         else
             try pool.db.prepare(
@@ -1098,7 +1099,8 @@ pub const CredentialPool = struct {
     /// Clears `auth_failed` on all slots for `provider` after a provider-wide login succeeds.
     pub fn clear_provider_auth_failed(pool: *CredentialPool, provider: []const u8) Error!void {
         var stmt = try pool.db.prepare(
-            "UPDATE credential_slot SET auth_failed = 0, last_error = '' WHERE provider = ?",
+            "UPDATE credential_slot SET auth_failed = 0, last_error = '' WHERE " ++
+                PROVIDER_MATCH_SQL,
         );
         defer stmt.finalize();
         try stmt.bind_text(1, provider);
@@ -1759,6 +1761,42 @@ fn slice_contains_secret(items: []const []const u8, needle: []const u8) bool {
     return false;
 }
 
+/// Matches rows for `?1`: `claude-subscription` also reads `anthropic` `oauth_sub` slots
+/// (added via Settings with the default provider), while other providers match `provider = ?1`.
+const PROVIDER_MATCH_SQL =
+    "((?1 = 'claude-subscription' AND (provider = 'claude-subscription' " ++
+    "OR (provider = 'anthropic' AND kind = 'oauth_sub'))) " ++
+    "OR (?1 != 'claude-subscription' AND provider = ?1))";
+
+pub const SlotProviderHint = struct {
+    provider: []const u8,
+    kind: SlotKind,
+};
+
+/// Read-only lookup of a slot's `(provider, kind)` by label in `<state_root>/global.db`.
+/// Returns null if the database or slot does not exist; never creates the file or reads secrets.
+pub fn slot_provider_for_label(
+    arena: Allocator,
+    state_root: []const u8,
+    slot_id: []const u8,
+) Allocator.Error!?SlotProviderHint {
+    if (state_root.len == 0 or slot_id.len == 0) return null;
+    const db_path = try pool_path(arena, state_root);
+    var db = sqlite.Db.open_read_only_no_follow(db_path) catch return null;
+    defer db.close();
+    var stmt = db.prepare(
+        "SELECT provider, kind FROM credential_slot WHERE id = ?1 LIMIT 1",
+    ) catch return null;
+    defer stmt.finalize();
+    stmt.bind_text(1, slot_id) catch return null;
+    if (!(stmt.step() catch return null)) return null;
+    const kind = SlotKind.parse(stmt.column_text(1)) orelse return null;
+    return .{
+        .provider = try arena.dupe(u8, stmt.column_text(0)),
+        .kind = kind,
+    };
+}
+
 fn find_healthy_pinned(
     db: sqlite.Db,
     gpa: Allocator,
@@ -1769,17 +1807,15 @@ fn find_healthy_pinned(
 ) Error!?Slot {
     var stmt = try db.prepare(
         "SELECT " ++ SLOT_SELECT_COLS ++ " FROM credential_slot " ++
-            "WHERE id = ? AND provider = ? AND (? = '' OR batch = ?) " ++
+            "WHERE " ++ PROVIDER_MATCH_SQL ++ " AND id = ?2 AND (?3 = '' OR batch = ?3) " ++
             "AND enabled = 1 AND auth_failed = 0 " ++
-            "AND cooldown_until_ms <= ? AND window_exhausted_until_ms <= ?",
+            "AND cooldown_until_ms <= ?4 AND window_exhausted_until_ms <= ?4",
     );
     defer stmt.finalize();
-    try stmt.bind_text(1, pinned_slot_id);
-    try stmt.bind_text(2, provider);
+    try stmt.bind_text(1, provider);
+    try stmt.bind_text(2, pinned_slot_id);
     try stmt.bind_text(3, batch);
-    try stmt.bind_text(4, batch);
-    try stmt.bind_int(5, now_ms);
-    try stmt.bind_int(6, now_ms);
+    try stmt.bind_int(4, now_ms);
     if (!try stmt.step()) return null;
     return try read_slot_row(gpa, &stmt);
 }
@@ -1793,17 +1829,15 @@ fn find_best_healthy(
 ) Error!?Slot {
     var stmt = try db.prepare(
         "SELECT " ++ SLOT_SELECT_COLS ++ " FROM credential_slot " ++
-            "WHERE provider = ? AND (? = '' OR batch = ?) " ++
+            "WHERE " ++ PROVIDER_MATCH_SQL ++ " AND (?2 = '' OR batch = ?2) " ++
             "AND enabled = 1 AND auth_failed = 0 " ++
-            "AND cooldown_until_ms <= ? AND window_exhausted_until_ms <= ? " ++
+            "AND cooldown_until_ms <= ?3 AND window_exhausted_until_ms <= ?3 " ++
             "ORDER BY active_leases ASC, priority ASC, last_used_ms ASC, id ASC LIMIT 1",
     );
     defer stmt.finalize();
     try stmt.bind_text(1, provider);
     try stmt.bind_text(2, batch);
-    try stmt.bind_text(3, batch);
-    try stmt.bind_int(4, now_ms);
-    try stmt.bind_int(5, now_ms);
+    try stmt.bind_int(3, now_ms);
     if (!try stmt.step()) return null;
     return try read_slot_row(gpa, &stmt);
 }
@@ -1828,22 +1862,22 @@ fn compute_exhausted(
     var stmt = if (exact_slot_id != null)
         try db.prepare(
             "SELECT auth_failed, cooldown_until_ms, window_exhausted_until_ms " ++
-                "FROM credential_slot WHERE id = ? AND provider = ? AND enabled = 1",
+                "FROM credential_slot WHERE " ++ PROVIDER_MATCH_SQL ++
+                " AND id = ?2 AND enabled = 1",
         )
     else
         try db.prepare(
             "SELECT auth_failed, cooldown_until_ms, window_exhausted_until_ms " ++
-                "FROM credential_slot WHERE provider = ? AND (? = '' OR batch = ?) " ++
-                "AND enabled = 1",
+                "FROM credential_slot WHERE " ++ PROVIDER_MATCH_SQL ++
+                " AND (?2 = '' OR batch = ?2) AND enabled = 1",
         );
     defer stmt.finalize();
     if (exact_slot_id) |slot_id| {
-        try stmt.bind_text(1, slot_id);
-        try stmt.bind_text(2, provider);
+        try stmt.bind_text(1, provider);
+        try stmt.bind_text(2, slot_id);
     } else {
         try stmt.bind_text(1, provider);
         try stmt.bind_text(2, batch);
-        try stmt.bind_text(3, batch);
     }
     var ex: Exhausted = .{};
     var count: u32 = 0;
@@ -2515,4 +2549,77 @@ test "credential_pool: SafetyCap persistence, masked summaries, failover CRUD, a
     try env_map.put("OPENAI_API_KEY_1", "sk-oai-env-3333");
     const imported = try pool.import_from_env(&env_map);
     try testing.expectEqual(@as(u32, 3), imported);
+}
+
+test "credential_pool: claude-subscription rotates oauth_sub accounts across 5h window" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try pool_path(arena, root);
+    var pool: CredentialPool = try .open(db_path);
+    defer pool.deinit();
+
+    // claude1 is stored under anthropic + oauth_sub (Settings default);
+    // claude2 is stored under claude-subscription.
+    try pool.upsert_slot(.{
+        .id = "claude1",
+        .provider = "anthropic",
+        .kind = .oauth_sub,
+        .secret_ref = "sk-ant-oat01-fake-1",
+        .priority = 0,
+    });
+    try pool.upsert_slot(.{
+        .id = "claude2",
+        .provider = "claude-subscription",
+        .kind = .oauth_sub,
+        .secret_ref = "sk-ant-oat01-fake-2",
+        .priority = 1,
+    });
+
+    // Both accounts appear under claude-subscription (including anthropic oauth_sub).
+    const sub_slots = try pool.list_slots(gpa, "claude-subscription");
+    defer free_slots(gpa, sub_slots);
+    try testing.expectEqual(@as(usize, 2), sub_slots.len);
+
+    const now: i64 = 1_700_000_000_000;
+    var first = try pool.acquire(gpa, "claude-subscription", null, now);
+    defer first.deinit(gpa);
+    try testing.expectEqualStrings("claude1", first.acquired.id);
+    try testing.expectEqualStrings("sk-ant-oat01-fake-1", first.acquired.secret_ref);
+    try pool.release("claude1");
+
+    // 5h window limit on claude1 -> next request uses claude2.
+    try pool.report_limit(
+        "claude1",
+        .window_5h,
+        now + WINDOW_5H_MS,
+        now,
+        "5-hour usage limit reached",
+    );
+    var second = try pool.acquire(gpa, "claude-subscription", null, now + 1_000);
+    defer second.deinit(gpa);
+    try testing.expectEqualStrings("claude2", second.acquired.id);
+    try testing.expectEqualStrings("sk-ant-oat01-fake-2", second.acquired.secret_ref);
+    try pool.release("claude2");
+
+    // Window reset brings claude1 back (higher priority 0 < 1).
+    const after_reset = now + WINDOW_5H_MS + 1_000;
+    var third = try pool.acquire(gpa, "claude-subscription", null, after_reset);
+    defer third.deinit(gpa);
+    try testing.expectEqualStrings("claude1", third.acquired.id);
+    try pool.release("claude1");
+
+    // auth_required on claude1 skips it and uses claude2.
+    try pool.report_limit("claude1", .auth_required, null, after_reset + 1_000, "401 unauthorized");
+    var fourth = try pool.acquire(gpa, "claude-subscription", null, after_reset + 2_000);
+    defer fourth.deinit(gpa);
+    try testing.expectEqualStrings("claude2", fourth.acquired.id);
+    try pool.release("claude2");
 }

@@ -786,6 +786,70 @@ test "workers requests: purge counts by default, removes with dry=false and refu
     try testing.expectEqual(0, try run_rows(t.db, "yw_old"));
 }
 
+test "worker model change: refuses credential slot label as provider" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    const credential_pool = @import("../providers/credential_pool.zig");
+    const db_path = try credential_pool.pool_path(arena, root);
+    var pool = try credential_pool.CredentialPool.open(db_path);
+    defer pool.deinit();
+    try pool.upsert_slot(.{
+        .id = "claude1",
+        .provider = "anthropic",
+        .kind = .oauth_sub,
+        .secret_ref = "sk-ant-oat01-fake-1",
+    });
+
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var context: u8 = 0;
+    var scheduler: Scheduler = .init(gpa, t.db, fake.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
+        .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
+        .state_root = root,
+    });
+    defer scheduler.deinit();
+    const worker: Run = .{
+        .id = "yw_1",
+        .parent = "sup:s_1",
+        .state = .running,
+        .model = "claude-subscription/claude-opus-5-5",
+    };
+    try scheduler.actor.entries.ensureUnusedCapacity(gpa, 1);
+    scheduler.actor.entries.appendAssumeCapacity(.{ .run = try worker.clone(gpa) });
+    try db_module.run_put(t.db, gpa, &worker, "s_1", null);
+
+    const pick =
+        "{\"kind\":\"model\",\"id\":\"yw_1\",\"model\":\"claude1/claude-opus-5-5\"," ++
+        "\"thinking\":\"medium\"}";
+    const refused = (try dispatch(&scheduler, arena, .{
+        .event_kind = .call,
+        .sender = "sup:s_1",
+        .text = pick,
+    }, null)) orelse return error.NoReply;
+    try testing.expect(!refused.ok);
+    try testing.expectEqualStrings(
+        "\"claude1\" is a credential slot label, not a provider; " ++
+            "use claude-subscription/claude-opus-5-5",
+        refused.@"error",
+    );
+    try testing.expectEqualStrings(
+        "claude-subscription/claude-opus-5-5",
+        scheduler.actor.get(0).model,
+    );
+}
+
 fn run_rows(db: Db, id: []const u8) !i64 {
     var statement = try db.prepare("SELECT count(*) FROM run WHERE id = ?1");
     defer statement.finalize();

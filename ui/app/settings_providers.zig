@@ -224,6 +224,12 @@ pub const Providers = struct {
     run_cmd_len: u8 = 0,
     /// Collapsible multi-key / multi-subscription credential pool & failover section.
     pool: settings_pool.Pool = .{},
+    /// Add-account inputs inside the Claude Subscription form.
+    account_label_bytes: [settings_pool.ID_BYTES_MAX]u8 = @splat(0),
+    account_label_len: u32 = 0,
+    account_token_bytes: [settings_pool.SECRET_BYTES_MAX]u8 = @splat(0),
+    account_token_len: u32 = 0,
+    account_field_ids: [2]ymui.Id = @splat(.none),
 
     /// Opens the setup view even before the host has sent its list.
     pub fn open_native_subscription(providers: *Providers) void {
@@ -240,6 +246,11 @@ pub const Providers = struct {
     pub fn has_focused_field(providers: *const Providers, focus: ymui.Id) bool {
         if (focus == .none) return false;
         if (providers.view == .list) return providers.pool.has_focused_field(focus);
+        if (providers.view == .native_subscription) {
+            for (providers.account_field_ids) |fid| {
+                if (fid == focus) return true;
+            }
+        }
         for (providers.field_ids) |fid| {
             if (fid == focus) return true;
         }
@@ -258,11 +269,20 @@ pub const Providers = struct {
         providers.clear_key();
     }
 
+    fn clear_account_fields(providers: *Providers) void {
+        @memset(&providers.account_label_bytes, 0);
+        providers.account_label_len = 0;
+        @memset(&providers.account_token_bytes, 0);
+        providers.account_token_len = 0;
+    }
+
     fn clear_editor(providers: *Providers) void {
         providers.clear_custom_fields();
+        providers.clear_account_fields();
         providers.outcome = .none;
         providers.message_len = 0;
         providers.field_ids = @splat(.none);
+        providers.account_field_ids = @splat(.none);
     }
 
     /// The call the page asked for, once.
@@ -958,6 +978,7 @@ fn native_form(ctx: *ymui.Context, providers: *Providers) Error!void {
         ) catch unreachable;
         _ = try ymui.label(ctx, @src(), login_text, .{ .color = .success });
     }
+    try native_accounts_section(ctx, providers);
     const manual = "Run this command yourself in a terminal with Claude Code:";
     _ = try ymui.label(ctx, @src(), manual, .{ .color = .muted });
     {
@@ -985,6 +1006,130 @@ fn native_form(ctx: *ymui.Context, providers: *Providers) Error!void {
     const no_row = "Token editing needs a provider entry from your ymir host.";
     _ = try ymui.label(ctx, @src(), no_row, .{ .color = .muted });
     try outcome_line(ctx, providers);
+}
+
+fn native_accounts_section(ctx: *ymui.Context, providers: *Providers) Error!void {
+    const pool = &providers.pool;
+    if (pool.unsupported) return;
+    pool.request_list();
+
+    _ = try ymui.label(ctx, @src(), "Accounts", .{ .role = .small, .color = .accent });
+    const now_ms: i64 = @intCast(ctx.now_ms);
+    var shown: u32 = 0;
+    for (pool.slots[0..pool.slot_count], 0..) |*slot, idx| {
+        if (!settings_pool.is_claude_subscription_slot(slot)) continue;
+        shown += 1;
+        const slot_idx: u8 = @intCast(idx);
+        var status_buf: [64]u8 = undefined;
+        const status_text = settings_pool.format_slot_status(slot, now_ms, &status_buf);
+        _ = try SettingsRow.new(slot.id())
+            .key(.{ .number = idx })
+            .description(status_text)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
+        if (slot.auth_failed) {
+            if (try ymui.Button.wide(ctx, @src(), "Clear auth", .{
+                .key = .{ .number = idx },
+                .tag = "native_account_clear_auth",
+                .variant = .subtle,
+                .disabled = pool.asked,
+            })) {
+                pool.ask(.{ .clear_auth = slot_idx });
+                ctx.refresh(@src());
+            }
+        }
+        if (try ymui.Button.wide(ctx, @src(), "Remove", .{
+            .key = .{ .number = idx },
+            .tag = "native_account_remove",
+            .variant = .subtle,
+            .disabled = pool.asked,
+        })) {
+            pool.ask(.{ .remove_slot = slot_idx });
+            ctx.refresh(@src());
+        }
+    }
+    if (shown == 0) {
+        _ = try ymui.label(
+            ctx,
+            @src(),
+            "No extra accounts added yet. Add accounts here to rotate on 5-hour limits.",
+            .{ .tag = "native_accounts_empty", .color = .muted },
+        );
+    }
+
+    var label_buf: TextBuffer = .{
+        .bytes = &providers.account_label_bytes,
+        .len = providers.account_label_len,
+    };
+    _ = try SettingsRow.new("Account label")
+        .key(.{ .text = "native_account_label" })
+        .description("Short name for this account (e.g. claude2)")
+        .begin(ctx, @src());
+    const label_field = try ymui.TextField.new(.{ .text = "native_account_label" })
+        .value(&label_buf)
+        .tag("native_account_label")
+        .placeholder("claude2")
+        .width(.{ .fixed = controls.px(ctx, KEY_FIELD_WIDTH, 30) })
+        .fill(if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null)
+        .disabled(pool.asked)
+        .show(ctx, @src());
+    SettingsRow.end(ctx);
+    providers.account_label_len = label_buf.len;
+    providers.account_field_ids[0] = label_field.id;
+
+    var tok_buf: TextBuffer = .{
+        .bytes = &providers.account_token_bytes,
+        .len = providers.account_token_len,
+    };
+    _ = try SettingsRow.new("OAuth token")
+        .key(.{ .text = "native_account_token" })
+        .description("Token from claude setup-token (hidden)")
+        .begin(ctx, @src());
+    const tok_field = try ymui.TextField.new(.{ .text = "native_account_token" })
+        .value(&tok_buf)
+        .tag("native_account_token")
+        .placeholder("Paste setup token")
+        .presentation(.password)
+        .width(.{ .fixed = controls.px(ctx, KEY_FIELD_WIDTH, 30) })
+        .fill(if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null)
+        .disabled(pool.asked)
+        .show(ctx, @src());
+    SettingsRow.end(ctx);
+    providers.account_token_len = tok_buf.len;
+    providers.account_field_ids[1] = tok_field.id;
+
+    const label_slice = std.mem.trim(
+        u8,
+        providers.account_label_bytes[0..providers.account_label_len],
+        " \t\r\n",
+    );
+    const tok_slice = std.mem.trim(
+        u8,
+        providers.account_token_bytes[0..providers.account_token_len],
+        " \t\r\n",
+    );
+    const ready = label_slice.len > 0 and tok_slice.len > 0;
+    _ = try SettingsRow.new("").begin(ctx, @src());
+    try ymui.spacer(ctx, @src(), .none);
+    const add_clicked = try ymui.Button.wide(ctx, @src(), "Add account", .{
+        .tag = "native_account_add",
+        .variant = .secondary,
+        .disabled = !ready or pool.asked,
+    });
+    SettingsRow.end(ctx);
+    if (!pool.asked and ready and (add_clicked or label_field.submitted or tok_field.submitted)) {
+        if (pool.submit_subscription_account(label_slice, tok_slice)) {
+            providers.clear_account_fields();
+        }
+        ctx.refresh(@src());
+    }
+    const msg = pool.message();
+    if (msg.len > 0) {
+        _ = try ymui.label(ctx, @src(), msg, .{
+            .tag = "native_account_message",
+            .color = if (pool.message_is_error) .danger else .muted,
+        });
+    }
 }
 
 /// Custom OpenAI-compatible providers form (reference: src/gui/app_providers.odin:836-863).
@@ -1706,4 +1851,59 @@ test "settings providers: custom provider CRUD form and Refresh models dispatch 
     try testing.expectEqual(Call{ .custom_save = {} }, providers.take_wanted().?);
     try testing.expectEqualStrings("ollama", providers.custom_name());
     try testing.expectEqualStrings("http://127.0.0.1:11434/v1", providers.custom_url());
+}
+
+test "settings providers: native form lists subscription accounts, adds and removes" {
+    var palette: palette_file.Palette = .{};
+    const providers = &palette.providers;
+    const ctx = try ymui.Context.create(testing.allocator, .{});
+    defer ctx.destroy(testing.allocator);
+    var screen: ymui.testing.Testing = .init(testing.allocator, .cells(100, 50));
+    defer screen.deinit();
+    const probe: PageProbe = .{ .palette = &palette };
+
+    providers.open_native_subscription();
+    _ = try screen.settle(ctx, probe);
+    try testing.expectEqual(Call{ .list = {} }, providers.take_wanted().?);
+    try testing.expectEqual(@as(?settings_pool.Call, .list), providers.pool.take_call());
+
+    const now_ms: i64 = @intCast(ctx.now_ms);
+    providers.pool.apply(.{
+        .slots = &.{
+            .{
+                .id = "claude1",
+                .provider = "anthropic",
+                .kind = .oauth_token,
+                .active_leases = 1,
+            },
+            .{
+                .id = "claude2",
+                .provider = "claude-subscription",
+                .kind = .oauth_token,
+                .cooldown_until_ms = now_ms + (4 * 60 + 15) * 60_000,
+            },
+        },
+        .rules = &.{},
+        .safety_cap = .{},
+    });
+    _ = try screen.settle(ctx, probe);
+    try testing.expect(std.mem.find(u8, screen.recorded(), "claude1") != null);
+    try testing.expect(std.mem.find(u8, screen.recorded(), "Active") != null);
+    try testing.expect(std.mem.find(u8, screen.recorded(), "claude2") != null);
+    try testing.expect(std.mem.find(u8, screen.recorded(), "Window reopens in 4h 15m") != null);
+
+    // Add a third account right from the native form.
+    @memcpy(providers.account_label_bytes[0..7], "claude3");
+    providers.account_label_len = 7;
+    @memcpy(providers.account_token_bytes[0..12], "sk-ant-oat-3");
+    providers.account_token_len = 12;
+    _ = try screen.settle(ctx, probe);
+    try screen.click_tag(ctx, "native_account_add");
+    _ = try screen.settle(ctx, probe);
+    try testing.expectEqual(@as(?settings_pool.Call, .add_slot), providers.pool.take_call());
+    try testing.expectEqualStrings("claude3", providers.pool.slot_id());
+    try testing.expectEqualStrings("claude-subscription", providers.pool.slot_provider());
+    try testing.expectEqual(wire.PoolSlotKind.oauth_token, providers.pool.slot_kind);
+    try testing.expectEqualStrings("sk-ant-oat-3", providers.pool.pending_secret());
+    try testing.expectEqual(@as(u32, 0), providers.account_token_len);
 }

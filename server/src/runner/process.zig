@@ -3992,7 +3992,10 @@ const Models = struct {
         const full = if (setting.len > 0) setting else models.env.get("YMIR_MODEL") orelse "";
         if (models.selected_once and std.mem.eql(u8, full, models.selected.items)) {
             if (!models.use_native) return;
-            if (provider_available(models.fold_plugins, models.native.config.descriptor.id)) return;
+            if (provider_available(models.fold_plugins, models.native.config.descriptor.id)) {
+                models.refresh_rotator();
+                return;
+            }
         }
         try models.selected.ensureTotalCapacity(models.gpa, full.len);
         var next_arena: std.heap.ArenaAllocator = .init(models.gpa);
@@ -4087,13 +4090,7 @@ const Models = struct {
             models.codex_login,
             config,
         );
-        models.native.config.credential_rotator = if (models.pool_rotator) |pr| blk: {
-            const count = pr.slot_count_for(config.descriptor.id);
-            if (count >= 2 or (count >= 1 and config.secret.len == 0)) {
-                break :blk pr.rotator();
-            }
-            break :blk .none;
-        } else .none;
+        models.refresh_rotator();
         models.native.config.transport.provider = hook_of(models.fold_plugins, config);
         models.native.config.fallback = fallback;
         models.native.config.prewalk = prewalk;
@@ -4102,6 +4099,18 @@ const Models = struct {
         models.model_arena.deinit();
         models.model_arena = next_arena;
         models.use_native = true;
+    }
+
+    fn refresh_rotator(models: *Models) void {
+        models.native.config.credential_rotator = if (models.pool_rotator) |pr| blk: {
+            const desc = models.native.config.descriptor;
+            const count = pr.slot_count_for(desc.id);
+            const has_secret = models.native.config.credential.secret.len > 0;
+            if (count >= 2 or (count >= 1 and (desc.auth == .subscription or !has_secret))) {
+                break :blk pr.rotator();
+            }
+            break :blk .none;
+        } else .none;
     }
 
     fn agent(models: *Models) agent_module.Agent {
@@ -16820,6 +16829,89 @@ test "runner: PoolRotator imports multi-keys and rotates on HTTP 429 and 5h wind
 
     try testing.expectEqualStrings("sk-ant-key-beta", lease2.credential.secret);
     try testing.expect(!std.mem.eql(u8, lease1.slot_id, lease2.slot_id));
+}
+
+test "runner: PoolRotator rotates two claude-subscription oauth_sub accounts across 5h window" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fake_clock: @import("../clock.zig").FakeClock = .{ .wall = 1_700_000_000_000 };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    const db_path = try credential_pool.pool_path(arena, root);
+    {
+        var pool = try credential_pool.CredentialPool.open(db_path);
+        defer pool.deinit();
+        try pool.upsert_slot(.{
+            .id = "claude1",
+            .provider = "anthropic",
+            .kind = .oauth_sub,
+            .secret_ref = "sk-ant-oat01-fake-1",
+            .priority = 0,
+        });
+        try pool.upsert_slot(.{
+            .id = "claude2",
+            .provider = "anthropic",
+            .kind = .oauth_sub,
+            .secret_ref = "sk-ant-oat01-fake-2",
+            .priority = 1,
+        });
+    }
+
+    var env: std.process.Environ.Map = .init(arena);
+    const env_path = try std.fs.path.join(arena, &.{ root, "empty.env" });
+    var keys = try provider_keys.Keys.init(gpa, io, &env, env_path);
+    defer keys.deinit();
+
+    var pr = try PoolRotator.init(gpa, io, fake_clock.clock(), root, &keys);
+    defer pr.deinit();
+    try testing.expectEqual(@as(u32, 2), pr.slot_count_for("claude-subscription"));
+
+    const rot = pr.rotator();
+    var slot_buf1: [Native.CredentialRotator.SLOT_BYTES_MAX]u8 = undefined;
+    var sec_buf1: [credential_pool.SECRET_BYTES_MAX]u8 = undefined;
+    const lease1 = rot.acquire("claude-subscription", &slot_buf1, &sec_buf1) orelse
+        return error.MissingSubscriptionLease;
+    try testing.expectEqualStrings("claude1", lease1.slot_id);
+    try testing.expectEqualStrings("sk-ant-oat01-fake-1", lease1.credential.secret);
+
+    var slot_buf2: [Native.CredentialRotator.SLOT_BYTES_MAX]u8 = undefined;
+    var sec_buf2: [credential_pool.SECRET_BYTES_MAX]u8 = undefined;
+    const lease2 = rot.rotate(.{
+        .provider = "claude-subscription",
+        .current_slot = lease1.slot_id,
+        .status = 429,
+        .body = "5-hour usage limit reached",
+        .class = .quota,
+    }, &slot_buf2, &sec_buf2) orelse return error.MissingSubscriptionLease;
+    rot.release(lease1.slot_id);
+    try testing.expectEqualStrings("claude2", lease2.slot_id);
+    try testing.expectEqualStrings("sk-ant-oat01-fake-2", lease2.credential.secret);
+    rot.release(lease2.slot_id);
+
+    // After 5h window reset, claude1 returns.
+    fake_clock.wall += credential_pool.WINDOW_5H_MS + 1_000;
+    const lease3 = rot.acquire("claude-subscription", &slot_buf1, &sec_buf1) orelse
+        return error.MissingSubscriptionLease;
+    try testing.expectEqualStrings("claude1", lease3.slot_id);
+
+    // auth_required on claude1 skips it and rotates to claude2.
+    const lease4 = rot.rotate(.{
+        .provider = "claude-subscription",
+        .current_slot = lease3.slot_id,
+        .status = 401,
+        .body = "unauthorized",
+        .class = .auth,
+    }, &slot_buf2, &sec_buf2) orelse return error.MissingSubscriptionLease;
+    rot.release(lease3.slot_id);
+    defer rot.release(lease4.slot_id);
+    try testing.expectEqualStrings("claude2", lease4.slot_id);
 }
 
 test "runner: plugin_model_of maps codex-oauth plugin descriptor to codex headers" {
