@@ -2,7 +2,8 @@
 //! binary. `zig build headless -Dgui` builds this program for the host and runs it from the
 //! repository root:
 //!
-//!   headless_check GUI [--jobs N] [--times FILE] [--budget-ms N] [SCRIPT...]
+//!   headless_check GUI [--mode debug|safe|fast|small] [--jobs N] [--times FILE]
+//!       [--budget-ms N] [SCRIPT...]
 //!
 //! GUI is the ymir binary. With no SCRIPT the check runs every script of the folder and its
 //! subfolders but lib/ (shared defs), less the ones in SKIP; a SCRIPT is a name (`ask`,
@@ -43,7 +44,8 @@ const fixture = @import("headless_fixture.zig");
 const safe_root = @import("safe_root");
 const state_db = @import("state_db");
 
-const USAGE = "usage: headless_check GUI [--jobs N] [--times FILE] [--budget-ms N] [SCRIPT...]\n";
+const USAGE = "usage: headless_check GUI [--mode debug|safe|fast|small] " ++
+    "[--jobs N] [--times FILE] [--budget-ms N] [SCRIPT...]\n";
 const FOLDER = "ui/gui/testdata/headless";
 const PATH = "/usr/bin:/bin";
 const PATH_PARTS_MAX = 256;
@@ -55,14 +57,38 @@ const SERIAL = [_]struct { []const u8, []const u8 }{
     .{ "themes_diff", "failed in gate 147f99b2 with 4 jobs (exit 1)" },
     .{ "sidebar_layout_followup", "timed out in gate 147f99b2 with 4 jobs" },
 };
+const BuildMode = enum {
+    debug,
+    safe,
+    fast,
+    small,
+};
+
+const ModeLimits = struct {
+    budget_ms: u64,
+    timeout_s: u32,
+};
+
 /// Measured maximum of a full ReleaseSafe run (189 scripts, 4 jobs, wall 91.4s):
 /// `wave1_text_btns` took 8.45s (2nd: `qa2_stop` 5.37s). 45s is ~5.3x that maximum and 15s above
-/// BUDGET_MS so a slow script finishes and reports over-budget while a hung script stops in 45s
-/// instead of 180s.
-const TIMEOUT_S = 45;
-/// Per-script budget (~3.5x the 8.45s measured ReleaseSafe maximum), leaving headroom for shared
-/// machine load while failing slow regressions with both numbers.
-const BUDGET_MS: u64 = 30_000;
+/// RELEASE_BUDGET_MS so a slow script finishes and reports over-budget while a hung script stops
+/// in 45s instead of 180s.
+const RELEASE_TIMEOUT_S: u32 = 45;
+/// Per-script ReleaseSafe/Fast/Small budget (~3.5x the 8.45s measured ReleaseSafe maximum),
+/// leaving headroom for shared machine load while failing slow regressions with both numbers.
+const RELEASE_BUDGET_MS: u64 = 30_000;
+/// Measured maximum of the 10 slowest scripts in Debug (4 jobs, wall 318.3s):
+/// `wave1_text_btns` took 113.44s (2nd: `a11y_keys_palette` 92.96s, 3rd: `toasts` 91.65s).
+/// 240s is ~2.1x that maximum; 270s is 30s above DEBUG_BUDGET_MS (and >= 180s) so a slow Debug
+/// script finishes and reports over-budget while a hung script stops.
+const DEBUG_BUDGET_MS: u64 = 240_000;
+const DEBUG_TIMEOUT_S: u32 = 270;
+const MODE_LIMITS: std.EnumArray(BuildMode, ModeLimits) = .init(.{
+    .debug = .{ .budget_ms = DEBUG_BUDGET_MS, .timeout_s = DEBUG_TIMEOUT_S },
+    .safe = .{ .budget_ms = RELEASE_BUDGET_MS, .timeout_s = RELEASE_TIMEOUT_S },
+    .fast = .{ .budget_ms = RELEASE_BUDGET_MS, .timeout_s = RELEASE_TIMEOUT_S },
+    .small = .{ .budget_ms = RELEASE_BUDGET_MS, .timeout_s = RELEASE_TIMEOUT_S },
+});
 const BUDGET_MS_MAX: u64 = 3_600_000;
 const SLOWEST_COUNT: usize = 10;
 const SKIP_MAX_AGE_DAYS: i64 = 14;
@@ -178,7 +204,8 @@ const Ctx = struct {
     view_compare: bool = false,
     view_totals: [4]u64 = @splat(0),
     times_path: ?[]const u8 = null,
-    budget_ms: u64 = BUDGET_MS,
+    budget_ms: u64 = RELEASE_BUDGET_MS,
+    timeout_s: u32 = RELEASE_TIMEOUT_S,
     today_day: ?i64 = null,
     run_started_ms: i64 = 0,
     timings: std.ArrayList(Timing) = .empty,
@@ -259,6 +286,7 @@ pub fn main(init: std.process.Init) !u8 {
         .jobs_max = cli.jobs_max,
         .times_path = cli.times_path,
         .budget_ms = cli.budget_ms,
+        .timeout_s = cli.timeout_s,
     };
     return check(&ctx, cli.gui, cli.scripts) catch |err| switch (err) {
         error.Fatal => {
@@ -273,11 +301,14 @@ const CliArgs = struct {
     gui: []const u8,
     jobs_max: u32 = JOBS_DEFAULT,
     times_path: ?[]const u8 = null,
-    budget_ms: u64 = BUDGET_MS,
+    mode: BuildMode = .safe,
+    budget_ms: u64 = RELEASE_BUDGET_MS,
+    timeout_s: u32 = RELEASE_TIMEOUT_S,
     scripts: []const []const u8 = &.{},
 };
 
 const CliFlag = enum {
+    @"--mode",
     @"--jobs",
     @"--times",
     @"--budget-ms",
@@ -286,6 +317,7 @@ const CliFlag = enum {
 fn parse_cli(args: []const []const u8) error{Usage}!CliArgs {
     if (args.len < 2) return error.Usage;
     var cli: CliArgs = .{ .gui = args[1] };
+    var budget_override: ?u64 = null;
     var rest = args[2..];
     while (rest.len > 0) {
         const arg = rest[0];
@@ -294,6 +326,9 @@ fn parse_cli(args: []const []const u8) error{Usage}!CliArgs {
         if (rest.len < 2) return error.Usage;
         const val = rest[1];
         switch (flag) {
+            .@"--mode" => {
+                cli.mode = std.meta.stringToEnum(BuildMode, val) orelse return error.Usage;
+            },
             .@"--jobs" => {
                 const n = std.fmt.parseInt(u32, val, 10) catch return error.Usage;
                 if (n < 1 or n > JOBS_MAX) return error.Usage;
@@ -306,11 +341,14 @@ fn parse_cli(args: []const []const u8) error{Usage}!CliArgs {
             .@"--budget-ms" => {
                 const n = std.fmt.parseInt(u64, val, 10) catch return error.Usage;
                 if (n < 1 or n > BUDGET_MS_MAX) return error.Usage;
-                cli.budget_ms = n;
+                budget_override = n;
             },
         }
         rest = rest[2..];
     }
+    const limits = MODE_LIMITS.get(cli.mode);
+    cli.budget_ms = budget_override orelse limits.budget_ms;
+    cli.timeout_s = limits.timeout_s;
     cli.scripts = rest;
     return cli;
 }
@@ -1634,9 +1672,10 @@ fn poll(ctx: *Ctx, job: *Job) Fatal!bool {
             }
         },
     }
-    if (ctx.now_ms() - job.started_ms > TIMEOUT_S * 1000) {
+    if (ctx.now_ms() - job.started_ms > @as(i64, ctx.timeout_s) * 1000) {
         ctx.handles.items[job.handle].kill(ctx.io);
-        try finish(ctx, job, null, std.fmt.comptimePrint("timed out after {d} s", .{TIMEOUT_S}));
+        const why = try ctx.arena.print("timed out after {d} s", .{ctx.timeout_s});
+        try finish(ctx, job, null, why);
         return true;
     }
     return false;
@@ -1695,7 +1734,7 @@ fn continue_setup(
             try argv.appendSlice(c.arena, &.{ "nice", "-n", "10", c.gui, "--headless", f });
             try argv.appendSlice(c.arena, flags);
             try argv.append(c.arena, folder);
-            const r = try run(c, try clean(c, argv.items, v), w, TIMEOUT_S);
+            const r = try run(c, try clean(c, argv.items, v), w, c.timeout_s);
             const exit_text = if (r.exit) |e| try c.arena.print("{d}", .{e}) else "nil";
             try c.expect(r.exit != null and r.exit.? == code, "startup {s} {s}: exit {s}, " ++
                 "expected {d}\n{s}\n{s}", .{
@@ -2045,7 +2084,7 @@ fn body(ctx: *Ctx, scripts: []const []const u8) BodyError!void {
     for (queue.items) |*job| job.out = .init(ctx.arena);
     // A setup failure stops the run: the lines of the started jobs still print.
     errdefer print_rest(out, queue.items, printed);
-    const rounds = queue.items.len * (TIMEOUT_S * 1000 / POLL_MS + 10);
+    const rounds = queue.items.len * (@as(usize, ctx.timeout_s) * 1000 / POLL_MS + 10);
     for (0..rounds) |_| {
         while (running.items.len < jobs_max and next_index <= queue.items.len) {
             const job = &queue.items[next_index - 1];
@@ -2433,6 +2472,32 @@ test "headless: slowest list orders scripts and lists SKIP lines older than 14 d
     try testing.expectEqual(5000, cli.budget_ms);
     try testing.expectEqual(1, cli.scripts.len);
     try testing.expectError(error.Usage, parse_cli(&.{ "headless_check", "ymir", "--bad", "1" }));
+}
+
+test "headless: debug mode gets debug budget and timeout while --budget-ms overrides" {
+    const debug_cli = try parse_cli(&.{ "headless_check", "ymir", "--mode", "debug" });
+    try testing.expectEqual(BuildMode.debug, debug_cli.mode);
+    try testing.expectEqual(DEBUG_BUDGET_MS, debug_cli.budget_ms);
+    try testing.expectEqual(DEBUG_TIMEOUT_S, debug_cli.timeout_s);
+    for ([_][]const u8{ "safe", "fast", "small" }) |mode| {
+        const rel = try parse_cli(&.{ "headless_check", "ymir", "--mode", mode });
+        try testing.expectEqual(RELEASE_BUDGET_MS, rel.budget_ms);
+        try testing.expectEqual(RELEASE_TIMEOUT_S, rel.timeout_s);
+    }
+    const override_after = try parse_cli(&.{
+        "headless_check", "ymir", "--mode", "debug", "--budget-ms", "7500",
+    });
+    try testing.expectEqual(7500, override_after.budget_ms);
+    try testing.expectEqual(DEBUG_TIMEOUT_S, override_after.timeout_s);
+    const override_before = try parse_cli(&.{
+        "headless_check", "ymir", "--budget-ms", "7500", "--mode", "debug",
+    });
+    try testing.expectEqual(7500, override_before.budget_ms);
+    try testing.expectEqual(DEBUG_TIMEOUT_S, override_before.timeout_s);
+    try testing.expectError(
+        error.Usage,
+        parse_cli(&.{ "headless_check", "ymir", "--mode", "bogus" }),
+    );
 }
 
 test {
