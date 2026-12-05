@@ -463,6 +463,67 @@ test "ymui buttons: an icon-only button in cells is one cell, and disabled takes
     try std.testing.expect(!probe.ring_shown());
 }
 
+const HoverReveal = struct {
+    fired: *u32,
+    disabled: bool = false,
+
+    pub fn run(screen: HoverReveal, ctx: *Context) Error!void {
+        _ = try element.box_begin(ctx, @src(), .{ .padding = .sm });
+        if (try IconButton.button(ctx, @src(), .chevron_down, .{
+            .tag = "nav_next",
+            .accessible_label = "Next turn",
+            .shape = .fixed,
+            .side = 20,
+            .radius = .chip,
+            .icon_size = .normal,
+            .tooltip_text = "Next turn",
+            .tab = false,
+            .disabled = screen.disabled,
+            .hover_reveal = true,
+        })) screen.fired.* += 1;
+        element.box_end(ctx);
+    }
+};
+
+test "ymui buttons: hover_reveal stays hidden at rest and shows icon and tip on hover" {
+    var probe: Probe(HoverReveal) = try .init(pixels, .{});
+    defer probe.deinit();
+    var fired: u32 = 0;
+    var screen: HoverReveal = .{ .fired = &fired };
+    _ = try probe.settle(screen);
+    const box = try probe.box_of("nav_next");
+    try std.testing.expectEqual(Rect{ .x = 4, .y = 4, .width = 20, .height = 20 }, box);
+    try std.testing.expect(!probe.recorded_has("icon=chevron_down"));
+    try std.testing.expect(!probe.recorded_has("color=hover"));
+
+    try probe.t.move_to(probe.ctx, "nav_next");
+    _ = try probe.frame_at(10_000, screen);
+    try std.testing.expect(probe.recorded_has("icon=chevron_down"));
+    try std.testing.expect(probe.recorded_has("color=hover radius=chip tag=nav_next"));
+    _ = try probe.frame_at(10_600, screen);
+    _ = try probe.frame_at(10_600, screen);
+    try std.testing.expect(probe.shown("Next turn") != null);
+
+    try probe.t.click_tag(probe.ctx, "nav_next");
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(1, fired);
+
+    // Disabled: leave to clear the post-click mute, then hover reveals dimmed icon and tip.
+    screen.disabled = true;
+    try probe.t.push(.{ .motion = .{ .position = .{ .x = 200, .y = 100 } } });
+    _ = try probe.frame_at(15_000, screen);
+    try probe.t.move_to(probe.ctx, "nav_next");
+    _ = try probe.frame_at(20_000, screen);
+    try std.testing.expect(probe.recorded_has("color=faint \"▾\" icon=chevron_down"));
+    try std.testing.expect(!probe.recorded_has("color=hover"));
+    _ = try probe.frame_at(20_600, screen);
+    _ = try probe.frame_at(20_600, screen);
+    try std.testing.expect(probe.shown("Next turn") != null);
+    try probe.t.click_tag(probe.ctx, "nav_next");
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(1, fired);
+}
+
 test "ymui buttons: the actions page builds in cells and pixels and counts a click" {
     const sets = [_]Metrics{ .cells(64, 40), .pixels(.{ .width = 720, .height = 560 }, 1) };
     for (sets) |frame_metrics| {
