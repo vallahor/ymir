@@ -344,6 +344,14 @@ fn gate_in_root(
         const old = env.get("PATH") orelse "";
         try env.put("PATH", try arena.print("{s}{s}{s}", .{ path_first, PATH_SEPARATOR, old }));
     }
+    // Put this build's zig folder first on PATH so child steps do not hit a version-manager shim
+    // that breaks under the gate's private HOME.
+    if (std.fs.path.dirname(options.zig)) |zig_dir| {
+        if (zig_dir.len > 0) {
+            const old = env.get("PATH") orelse "";
+            try env.put("PATH", try arena.print("{s}{s}{s}", .{ zig_dir, PATH_SEPARATOR, old }));
+        }
+    }
 
     // env.txt: the zig, the revision and the folders.
     var env_text: Io.Writer.Allocating = .init(arena);

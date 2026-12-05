@@ -4882,11 +4882,14 @@ fn row_exit_code(ev: *Eval, row: TableId) i64 {
     return if (v.kind == .int) v.u.i else -1;
 }
 
+const StepRowMode = enum { positional, lane };
+
 fn put_runner_step_fields(
     ev: *Eval,
     row: TableId,
     kind: checks_config.Kind,
     t: TableId,
+    mode: StepRowMode,
 ) LuaFailure!void {
     try put_text(ev, row, "runner", @tagName(kind));
     const FIELDS = [_][2][]const u8{
@@ -4897,48 +4900,55 @@ fn put_runner_step_fields(
         .{ "failures", "failures" },
         .{ "leaks", "leaks" },
         .{ "results", "results" },
-        .{ "spill", "log" },
-        .{ "log", "log" },
     };
     for (FIELDS) |pair| try put(ev, row, pair[0], get(ev, t, pair[1]));
-    const counts = try new_table(ev);
-    try put(ev, counts, "passed", either(get(ev, t, "passed"), value.int_value(0)));
-    try put(ev, counts, "failed", either(get(ev, t, "failed"), value.int_value(0)));
-    try put(ev, counts, "ran", either(get(ev, t, "ran"), value.int_value(0)));
-    try put(ev, counts, "cached", either(get(ev, t, "cached"), value.int_value(0)));
-    const leaks_v = get(ev, t, "leaks");
-    const leaks_n: i64 = if (is_table(ev, leaks_v)) value.raw_len(&ev.o, leaks_v.u.t) else 0;
-    try put(ev, counts, "leaks", value.int_value(leaks_n));
-    try put(ev, row, "counts", value.table_value(counts));
+    const log_field = switch (mode) {
+        .positional => "spill",
+        .lane => "log",
+    };
+    try put(ev, row, log_field, get(ev, t, "log"));
+    if (mode == .lane) {
+        const counts = try new_table(ev);
+        try put(ev, counts, "passed", either(get(ev, t, "passed"), value.int_value(0)));
+        try put(ev, counts, "failed", either(get(ev, t, "failed"), value.int_value(0)));
+        try put(ev, counts, "ran", either(get(ev, t, "ran"), value.int_value(0)));
+        try put(ev, counts, "cached", either(get(ev, t, "cached"), value.int_value(0)));
+        const leaks_v = get(ev, t, "leaks");
+        const leaks_n: i64 = if (is_table(ev, leaks_v)) value.raw_len(&ev.o, leaks_v.u.t) else 0;
+        try put(ev, counts, "leaks", value.int_value(leaks_n));
+        try put(ev, row, "counts", value.table_value(counts));
 
-    var flines: std.ArrayList([]const u8) = .empty;
-    const failures_v = get(ev, t, "failures");
-    if (is_table(ev, failures_v)) {
-        const n = value.raw_len(&ev.o, failures_v.u.t);
-        var idx: i64 = 1;
-        while (idx <= n and flines.items.len < steps_lane.FAILURE_LINES_MAX) : (idx += 1) {
-            const item = at(ev, failures_v.u.t, idx);
-            if (!is_table(ev, item)) continue;
-            const name_s = try text_of(ev, get(ev, item.u.t, "name"));
-            const msg_s = try text_of(ev, get(ev, item.u.t, "message"));
-            const path_s = try text_of(ev, get(ev, item.u.t, "path"));
-            const line_v = get(ev, item.u.t, "line");
-            const line_n: i64 = if (line_v.kind == .int) line_v.u.i else 0;
-            const summary_line = if (path_s.len > 0 and line_n > 0 and msg_s.len > 0)
-                try ev.arena.print("{s}:{d}: {s}: {s}", .{ path_s, line_n, name_s, msg_s })
-            else if (msg_s.len > 0)
-                try ev.arena.print("{s}: {s}", .{ name_s, msg_s })
-            else
-                name_s;
-            if (summary_line.len > 0) try flines.append(ev.arena, summary_line);
+        var flines: std.ArrayList([]const u8) = .empty;
+        const failures_v = get(ev, t, "failures");
+        if (is_table(ev, failures_v)) {
+            const n = value.raw_len(&ev.o, failures_v.u.t);
+            var idx: i64 = 1;
+            while (idx <= n and flines.items.len < steps_lane.FAILURE_LINES_MAX) : (idx += 1) {
+                const item = at(ev, failures_v.u.t, idx);
+                if (!is_table(ev, item)) continue;
+                const name_s = try text_of(ev, get(ev, item.u.t, "name"));
+                const msg_s = try text_of(ev, get(ev, item.u.t, "message"));
+                const path_s = try text_of(ev, get(ev, item.u.t, "path"));
+                const line_v = get(ev, item.u.t, "line");
+                const line_n: i64 = if (line_v.kind == .int) line_v.u.i else 0;
+                const summary_line = if (path_s.len > 0 and line_n > 0 and msg_s.len > 0)
+                    try ev.arena.print("{s}:{d}: {s}: {s}", .{ path_s, line_n, name_s, msg_s })
+                else if (msg_s.len > 0)
+                    try ev.arena.print("{s}: {s}", .{ name_s, msg_s })
+                else
+                    name_s;
+                if (summary_line.len > 0) try flines.append(ev.arena, summary_line);
+            }
+        }
+        if (!value.truthy(get(ev, t, "ok")) and flines.items.len == 0) {
+            const report_text = try text_of(ev, get(ev, t, "text"));
+            const extra = try steps_lane.failure_lines_of_text(ev.arena, report_text);
+            try flines.appendSlice(ev.arena, extra);
+        }
+        if (flines.items.len > 0) {
+            try put(ev, row, "failure_lines", try string_list_table(ev, flines.items));
         }
     }
-    if (!value.truthy(get(ev, t, "ok")) and flines.items.len == 0) {
-        const report_text = try text_of(ev, get(ev, t, "text"));
-        const extra = try steps_lane.failure_lines_of_text(ev.arena, report_text);
-        try flines.appendSlice(ev.arena, extra);
-    }
-    try put(ev, row, "failure_lines", try string_list_table(ev, flines.items));
     try put_text(
         ev,
         row,
@@ -4963,6 +4973,7 @@ fn run_bash_step(
     command: []const u8,
     seconds: Value,
     purpose: catalog_module.BashPurpose,
+    mode: StepRowMode,
 ) LuaFailure!BashStepResult {
     const ev = c.ev;
     const bash_args = try new_table(ev);
@@ -4981,11 +4992,16 @@ fn run_bash_step(
         try put(ev, row, "timed_out", value.FALSE);
         try put_text(ev, row, "error", why);
         try put_text(ev, row, "tail", why);
-        const log_path = try save_step_log(c, name, why);
-        if (log_path.len > 0) try put_text(ev, row, "log", log_path);
-        const flines = try steps_lane.failure_lines_of_text(ev.arena, why);
-        try put(ev, row, "failure_lines", try string_list_table(ev, flines));
-        return .{ .ok = false, .exit = -1, .output = why, .log = log_path };
+        if (mode == .lane) {
+            const log_path = try save_step_log(c, name, why);
+            if (log_path.len > 0) try put_text(ev, row, "log", log_path);
+            const flines = try steps_lane.failure_lines_of_text(ev.arena, why);
+            if (flines.len > 0) {
+                try put(ev, row, "failure_lines", try string_list_table(ev, flines));
+            }
+            return .{ .ok = false, .exit = -1, .output = why, .log = log_path };
+        }
+        return .{ .ok = false, .exit = -1, .output = why, .log = "" };
     }
     const killed = try text_of(ev, try get_field(ev, r, "killed"));
     const timed_out = std.mem.eql(u8, killed, "timeout");
@@ -4998,7 +5014,7 @@ fn run_bash_step(
     try put(ev, row, "ms", try get_field(ev, r, "ms"));
     try put(ev, row, "timed_out", bool_value(timed_out));
     const spill_v = try get_field(ev, r, "spill");
-    try put(ev, row, "spill", spill_v);
+    if (mode == .positional) try put(ev, row, "spill", spill_v);
     try put(ev, row, "lines", try get_field(ev, r, "lines"));
     // The public run supplies an empty tail even when no tail was sampled.
     const metadata = try get_field(ev, r, "metadata");
@@ -5007,11 +5023,17 @@ fn run_bash_step(
     const output = try text_of(ev, output_v);
     const full_text = try text_of(ev, try get_field(ev, r, "text"));
     const log_source = if (full_text.len > 0) full_text else output;
-    const log_path = if (spill_v.kind == .string and value.as_str(&ev.o, spill_v).len > 0)
-        value.as_str(&ev.o, spill_v)
-    else
-        try save_step_log(c, name, log_source);
-    if (log_path.len > 0) try put_text(ev, row, "log", log_path);
+    const log_path = switch (mode) {
+        .positional => "",
+        .lane => blk: {
+            const path = if (spill_v.kind == .string and value.as_str(&ev.o, spill_v).len > 0)
+                value.as_str(&ev.o, spill_v)
+            else
+                try save_step_log(c, name, log_source);
+            if (path.len > 0) try put_text(ev, row, "log", path);
+            break :blk path;
+        },
+    };
     try put_text(
         ev,
         row,
@@ -5024,8 +5046,10 @@ fn run_bash_step(
         "note",
         "timed out at the bash default limit: give the step seconds=N",
     );
-    const flines = if (!ok) try steps_lane.failure_lines_of_text(ev.arena, log_source) else &.{};
-    try put(ev, row, "failure_lines", try string_list_table(ev, flines));
+    if (mode == .lane and !ok) {
+        const flines = try steps_lane.failure_lines_of_text(ev.arena, log_source);
+        if (flines.len > 0) try put(ev, row, "failure_lines", try string_list_table(ev, flines));
+    }
     return .{ .ok = ok, .exit = exit_i, .output = log_source, .log = log_path };
 }
 
@@ -5197,7 +5221,6 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
         const row = try new_table(ev);
         try put_text(ev, row, "name", step.name);
         try put_text(ev, row, "command", step.cmd);
-        try put_text(ev, row, "cmd", step.cmd);
 
         switch (step.kind) {
             .check => {
@@ -5227,7 +5250,9 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
                         try steps_lane.failure_lines_of_text(arena, report_text)
                     else
                         &.{};
-                    try put(ev, row, "failure_lines", try string_list_table(ev, flines));
+                    if (flines.len > 0) {
+                        try put(ev, row, "failure_lines", try string_list_table(ev, flines));
+                    }
                     const counts = try new_table(ev);
                     try put(ev, counts, "errors", value.int_value(@intCast(flines.len)));
                     try put(ev, row, "counts", value.table_value(counts));
@@ -5246,6 +5271,7 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
                         step.cmd,
                         default_seconds,
                         .tool,
+                        .lane,
                     );
                     const flines = if (!res.ok)
                         try steps_lane.failure_lines_of_text(arena, res.output)
@@ -5269,7 +5295,6 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
                     try put(ev, row, "exit", value.int_value(0));
                     try put(ev, row, "timed_out", value.FALSE);
                     try put_text(ev, row, "tail", "");
-                    try put(ev, row, "failure_lines", try string_list_table(ev, &.{}));
                     const counts = try new_table(ev);
                     try put(ev, counts, "files", value.int_value(0));
                     try put(ev, counts, "unformatted", value.int_value(0));
@@ -5289,6 +5314,7 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
                         step.cmd,
                         default_seconds,
                         .tool,
+                        .lane,
                     );
                     const flines = if (!res.ok)
                         try steps_lane.failure_lines_of_text(arena, res.output)
@@ -5322,7 +5348,7 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
                         filters.items,
                         default_seconds,
                     );
-                    try put_runner_step_fields(ev, row, .tests, t);
+                    try put_runner_step_fields(ev, row, .tests, t, .lane);
                     try record_step(c, .{
                         .kind = .step,
                         .cmd = step.cmd,
@@ -5338,6 +5364,7 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
                         step.cmd,
                         default_seconds,
                         .test_runner,
+                        .lane,
                     );
                     const report = try test_report.parse(arena, .zig, res.output);
                     const step_ok = res.ok and report.failed == 0 and report.leaks.len == 0;
@@ -5364,7 +5391,11 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
                         try steps_lane.failure_lines_of_report(arena, report, res.output)
                     else
                         &.{};
-                    try put(ev, row, "failure_lines", try string_list_table(ev, flines));
+                    if (flines.len > 0) {
+                        try put(ev, row, "failure_lines", try string_list_table(ev, flines));
+                    } else {
+                        try put(ev, row, "failure_lines", NIL);
+                    }
                     const failed_ids = try arena.alloc([]const u8, report.failures.len);
                     for (report.failures, failed_ids) |item, *id| {
                         id.* = try red_green_mod.failure_id(arena, item.pkg, item.name);
@@ -5479,13 +5510,12 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         const row = try new_table(ev);
         try put_text(ev, row, "name", step.name);
         try put_text(ev, row, "command", step.command);
-        try put_text(ev, row, "cmd", step.command);
         // A step whose command is the project's tests or headless runner runs as tests{} or
         // headless{}: its row has the parsed report.
         const runner = try step_runner_of(ev, runners, step.command);
         if (runner) |match| {
             const t = try test_run_route(c, match.kind, match.items, &.{}, step.seconds);
-            try put_runner_step_fields(ev, row, match.kind, t);
+            try put_runner_step_fields(ev, row, match.kind, t, .positional);
             try record_step(c, .{
                 .kind = .step,
                 .cmd = step.command,
@@ -5494,7 +5524,15 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
                 .from_steps = true,
             });
         } else {
-            const res = try run_bash_step(c, row, step.name, step.command, step.seconds, .tool);
+            const res = try run_bash_step(
+                c,
+                row,
+                step.name,
+                step.command,
+                step.seconds,
+                .tool,
+                .positional,
+            );
             try record_step(c, .{
                 .kind = .step,
                 .cmd = step.command,
