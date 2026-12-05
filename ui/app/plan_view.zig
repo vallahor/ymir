@@ -1150,14 +1150,14 @@ pub fn draw(
     const root_h = if (ctx.box_of(root)) |rect| rect.height else ctx.metrics.size.height;
     const hdr_h = if (ctx.box_of(header_id)) |rect| rect.height else ctx.metrics.line * 3;
     const scroll_h = @max(1, root_h - hdr_h - 1);
-    _ = try ymui.scroll_area.scroll_area_begin(ctx, @src(), .{
+    _ = try ymui.ScrollArea.begin(ctx, @src(), .{
         .tag = "plan_scroll",
         .key = .{ .text = cwd },
         .width = .{ .fixed = pane_w },
         .height = .{ .fixed = scroll_h },
         .content_size = .{ .width = @max(1, pane_w - 2), .height = content_h },
     });
-    defer ymui.scroll_area.scroll_area_end(ctx);
+    defer ymui.ScrollArea.end(ctx);
 
     const guidance = try progress_guidance(gpa, plan, 0, "");
     defer gpa.free(guidance);

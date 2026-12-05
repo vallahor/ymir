@@ -8,8 +8,8 @@ has one implementation and a bug has one place to fix. The element API under the
 
 - One file per component: `ui/ymui/kit/<name>.zig`. One re-export line in
   `ui/ymui/components.zig` (`pub const Gap = @import("kit/gap.zig");`). `ui/ymui/root.zig`
-  also exports `Badge`, `Button`, `Clipboard`, `IconButton`, `Markdown`, `Spinner`, `Tag` and
-  `Toggle` as `ymui.<Name>`.
+  also exports `Badge`, `Button`, `Clipboard`, `IconButton`, `List`, `Markdown`, `MeasuredList`,
+  `ScrollArea`, `Spinner`, `Tag` and `Toggle` as `ymui.<Name>`.
 - An element component is a function that returns an `elements.Element`: a preset `div()`, or a
   `widget` with its own `lower`. Its chain is the `Element` chain, so layout, paint, `tag`,
   `tooltip` and `on_click` apply to it.
@@ -68,6 +68,9 @@ components) or `ui/ymui/gallery_kit.zig` (begin/end components).
 | `Rule` | kit/rule.zig | ComponentsPage.zig:234 | 7 |
 | `Chevron` | kit/chevron.zig | ComponentsPage.zig:223 | 11 |
 | `Card` | kit/card.zig | gallery_kit.zig:1737 | 0 |
+| `ScrollArea` | kit/ScrollArea.zig | ComponentsPage.zig:528, gallery_kit.zig:1853 | 6 |
+| `List` | kit/List.zig | ComponentsPage.zig:493, 520 | 0 |
+| `MeasuredList` | kit/MeasuredList.zig | none | 0 |
 | `RaisedCard` | kit/raised_card.zig | ComponentsPage.zig:197 | 5 |
 | `CenterRow` | kit/center_row.zig | ComponentsPage.zig:197 | 20 |
 | `ButtonBar` | kit/button_bar.zig | ComponentsPage.zig:206 | 2 |
@@ -736,6 +739,52 @@ cleanup dialogs use them.
 if (try DialogHeader.show(ctx, @src(), title, .{
 ```
 
+### ScrollArea
+
+A two-axis scroll viewport. The children lay out in a content plane of `content_size`; a track
+shows only on an axis that overflows. The wheel and a bar drag clamp the offset at both ends.
+
+- Element form: `ScrollArea.new(options)`, then the `Element` chain (`.tag`, `.child`).
+- Begin/end form: `ScrollArea.begin(ctx, @src(), options)` returns a `Viewport`, the contents,
+  `ScrollArea.end(ctx)`.
+- Options: `key`, `tag`, `disabled`, `tab_index`, `accessible_label`, `width`, `height`,
+  `content_size`, `horizontal_tag`, `vertical_tag`.
+
+```zig
+// ui/ymui/ComponentsPage.zig:528-532
+.child(ScrollArea.new(.{
+    .height = .{ .fixed = 96 },
+    .content_size = .{ .width = 360, .height = 240 },
+    .vertical_tag = "comp_scroll_bar",
+}).tag("comp_scroll").child(
+```
+
+### List
+
+A virtual list with caller-owned selection (`List.Selection`) and caller-drawn rows. Only the
+rows of the visible window are drawn; keyboard, type-ahead and range picks work on all rows.
+
+- `List.new(name)`: a column of `ListItem`s.
+- `List.virtual(RowCtx, name, rows, &selection, options, row_ctx, row_fn)`: a scrolled window of
+  `options.rows` rows; `row_fn` builds the contents of each visible item row.
+- Begin/end form: `List.begin(ctx, @src(), rows, &selection, options)` returns a `Window`;
+  `List.row_begin`/`row_end` for each row in `[first, end)`, then `List.end(ctx)`.
+
+```zig
+// ui/ymui/ComponentsPage.zig:520-522
+List.virtual(Page, "vlist", &VIRTUAL_ROWS, &page.virtual_selection, .{
+    .rows = 3,
+}, page, render_virtual_row).tag("comp_vlist"),
+```
+
+### MeasuredList
+
+A variable-height virtual list. It measures rows through a bounded cache and builds only the
+visible window. The scroll position is a row index, so a row above the first drawn row can change
+its height without moving the rows on screen.
+
+- `MeasuredList.new(Ctx, name, &state, count, ctx, row_key, measure_row, build_row, options)`.
+
 ## Settings
 
 ### PageColumn
@@ -803,8 +852,6 @@ SettingsPage.new(&model, &selection, &query, &content).tag("prefs").show(ctx, @s
 | `Icon` | `Icon.new(icon)`, `Icon.file(file_icon)` | ComponentsPage.zig:182 | 7 |
 | `Input` | `Input.new(key).value(&buffer)` (`input.zig`) | ComponentsPage.zig:337 | 27 |
 | `ListItem` | `ListItem.new(name)`, `ListItem.menu(name, title, hint)` | ComponentsPage.zig:361 | 0 |
-| `List` | `List.new(name)`, `List.virtual(...)` | ComponentsPage.zig:359 | 0 |
-| `MeasuredList` | `MeasuredList.new(...)` | none | 0 |
 | `Popover` | `Popover.new().width(w).element(name, &open, trigger)` | ComponentsPage.zig:401 | 0 |
 | `Menu` | `Menu.new(name, &open, trigger, items, options)` | ComponentsPage.zig:412 | 0 |
 | `Checkbox` | `Checkbox.new(key)` (`checkbox.zig`) | gallery_kit.zig:453 | 8 |
@@ -836,6 +883,6 @@ These are gone. Use the kit component in the right column.
 These old files still draw with the begin/end API. Each gets one kit implementation later, and
 its callers move with it: `component.zig` (row, column, spacer, list_item, menu_item,
 segmented, divider), `tooltip.zig`, `layer.zig`, `text_input.zig`, `scroll.zig`,
-`scroll_area.zig`, `canvas.zig`, `badge.zig`, `menu.zig`, `popover.zig`,
-`image.zig`, `editor.zig`, `alert.zig`, `progress.zig`, `toggle.zig`, `list.zig`,
+`canvas.zig`, `badge.zig`, `menu.zig`, `popover.zig`,
+`image.zig`, `editor.zig`, `alert.zig`, `progress.zig`, `toggle.zig`,
 `measured_list.zig`, and the gallery-only files.
