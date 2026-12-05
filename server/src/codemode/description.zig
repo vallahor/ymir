@@ -266,6 +266,7 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
         .exact_anchor,
         .check_in_edit_call,
         .guide_single_read,
+        .shell_result,
         => try out.appendSlice(arena, HEAD_SEARCH),
     }
     if (options.powershell) {

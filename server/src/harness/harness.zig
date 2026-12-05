@@ -53,6 +53,8 @@ search: Searcher,
 /// The hidden-path grant and the ask_user{} state for a refused bash command's lines. Set
 /// after `init`.
 sandbox_lines: bash.SandboxLines = .{},
+/// Experimental prompt variant (`prompt_variant` setting); `.reference` keeps default text.
+prompt_variant: @import("../settings/table.zig").PromptVariant = .reference,
 
 /// The most catalog calls open at once.
 pub const CALLS_MAX: u32 = 32;

@@ -1,0 +1,363 @@
+//! Failure-line extraction shared by `bash` (`shell_result` variant) and `steps{}` lane rows.
+//! Extracts the first compiler `error:` lines with their attached `note:` lines, followed by
+//! failed test names, bounded at `FAILURE_LINES_MAX` lines.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+/// Most failure lines extracted from a failed command's output.
+pub const FAILURE_LINES_MAX: usize = 40;
+/// Most input lines scanned when extracting failure lines.
+pub const SCAN_LINES_MAX: usize = 100_000;
+
+/// Extracted compiler errors (with attached notes) and failed test names.
+pub const Block = struct {
+    lines: []const []const u8,
+    errors: u32,
+    failed_tests: u32,
+};
+
+const LocKind = enum { err, note };
+
+const LocMatch = struct {
+    kind: LocKind,
+    loc: []const u8,
+    msg: []const u8,
+};
+
+/// Parses compiler `error:` lines with their `note:` lines, then failed test names, from clean
+/// output text. Returns an empty block when the output holds neither.
+pub fn parse_block(arena: Allocator, text: []const u8) Allocator.Error!Block {
+    var err_lines: std.ArrayList([]const u8) = .empty;
+    var test_lines: std.ArrayList([]const u8) = .empty;
+    var errors: u32 = 0;
+    var failed_tests: u32 = 0;
+    var in_error = false;
+    var in_test_fail = false;
+    var last_error_loc: []const u8 = "";
+
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var scanned: usize = 0;
+    while (it.next()) |raw| {
+        if (scanned >= SCAN_LINES_MAX) break;
+        scanned += 1;
+        const trimmed = std.mem.trim(u8, raw, "\r \t");
+        if (trimmed.len == 0) continue;
+        if (std.mem.eql(u8, trimmed, "[stderr]")) continue;
+
+        // Skip Zig build summary wrapper lines; they repeat the build step failure.
+        if (std.mem.startsWith(u8, trimmed, "Build Summary:") or
+            std.mem.startsWith(u8, trimmed, "error: the following "))
+        {
+            in_error = false;
+            in_test_fail = false;
+            last_error_loc = "";
+            continue;
+        }
+
+        if (try failed_test_line(arena, trimmed)) |fail_line| {
+            in_error = false;
+            in_test_fail = true;
+            last_error_loc = "";
+            failed_tests += 1;
+            if (test_lines.items.len < FAILURE_LINES_MAX) {
+                try test_lines.append(arena, fail_line);
+            }
+            continue;
+        }
+
+        if (in_error) {
+            if (std.mem.startsWith(u8, trimmed, "note: ")) {
+                if (err_lines.items.len < FAILURE_LINES_MAX) {
+                    try err_lines.append(arena, try arena.print("  {s}", .{trimmed}));
+                }
+                continue;
+            }
+            if (parse_loc_kind(trimmed)) |matched| {
+                if (matched.kind == .note) {
+                    if (err_lines.items.len < FAILURE_LINES_MAX) {
+                        const line = if (last_error_loc.len > 0 and
+                            std.mem.eql(u8, matched.loc, last_error_loc))
+                            try arena.print("  note: {s}", .{matched.msg})
+                        else
+                            try arena.print("  {s}", .{trimmed});
+                        try err_lines.append(arena, line);
+                    }
+                    continue;
+                }
+            }
+        }
+
+        const indented = raw.len > 0 and (raw[0] == ' ' or raw[0] == '\t');
+        if (!(in_test_fail and indented)) {
+            if (parse_loc_kind(trimmed)) |matched| {
+                if (matched.kind == .err) {
+                    in_error = true;
+                    in_test_fail = false;
+                    last_error_loc = matched.loc;
+                    errors += 1;
+                    if (err_lines.items.len < FAILURE_LINES_MAX) {
+                        try err_lines.append(arena, trimmed);
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if (std.mem.startsWith(u8, trimmed, "error[") and
+            std.mem.find(u8, trimmed, "]: ") != null)
+        {
+            in_error = true;
+            in_test_fail = false;
+            last_error_loc = "";
+            errors += 1;
+            if (err_lines.items.len < FAILURE_LINES_MAX) {
+                try err_lines.append(arena, trimmed);
+            }
+            continue;
+        }
+
+        if (!indented and !in_test_fail and std.mem.startsWith(u8, trimmed, "error: ")) {
+            in_error = true;
+            in_test_fail = false;
+            last_error_loc = "";
+            errors += 1;
+            if (err_lines.items.len < FAILURE_LINES_MAX) {
+                try err_lines.append(arena, trimmed);
+            }
+            continue;
+        }
+    }
+
+    if (err_lines.items.len == 0 and test_lines.items.len == 0) {
+        return .{ .lines = &.{}, .errors = 0, .failed_tests = 0 };
+    }
+
+    var combined: std.ArrayList([]const u8) = .empty;
+    for (err_lines.items) |line| {
+        if (combined.items.len >= FAILURE_LINES_MAX) break;
+        try combined.append(arena, line);
+    }
+    for (test_lines.items) |line| {
+        if (combined.items.len >= FAILURE_LINES_MAX) break;
+        try combined.append(arena, line);
+    }
+    return .{
+        .lines = combined.items,
+        .errors = errors,
+        .failed_tests = failed_tests,
+    };
+}
+
+/// Failure lines from a failed step's output, capped at `FAILURE_LINES_MAX`.
+/// Uses the structured compiler/test parser when it finds errors or failed tests, and falls
+/// back to non-empty output lines otherwise (for example `zig fmt --check` or a refusal).
+pub fn failure_lines_of_text(
+    arena: Allocator,
+    text: []const u8,
+) Allocator.Error![]const []const u8 {
+    const block = try parse_block(arena, text);
+    if (block.lines.len > 0) return block.lines;
+
+    var lines: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var scanned: usize = 0;
+    while (it.next()) |raw| {
+        if (scanned >= SCAN_LINES_MAX or lines.items.len >= FAILURE_LINES_MAX) break;
+        scanned += 1;
+        const trimmed = std.mem.trim(u8, raw, "\r \t");
+        if (trimmed.len == 0) continue;
+        if (std.mem.eql(u8, trimmed, "[stderr]")) continue;
+        try lines.append(arena, trimmed);
+    }
+    return lines.items;
+}
+
+fn failed_test_line(arena: Allocator, trimmed: []const u8) Allocator.Error!?[]const u8 {
+    // Zig build test: `error: 'MODULE.test.NAME' failed:`
+    if (std.mem.startsWith(u8, trimmed, "error: '") and
+        std.mem.endsWith(u8, trimmed, "' failed:"))
+    {
+        const full = trimmed["error: '".len .. trimmed.len - "' failed:".len];
+        if (full.len == 0) return null;
+        return try arena.print("FAIL {s}", .{short_test_name(full)});
+    }
+    // Direct zig test: `1/2 MODULE.test.NAME...FAIL (TestExpectedEqual)`
+    if (std.mem.find(u8, trimmed, "...FAIL")) |fail_at| {
+        const prefix = trimmed[0..fail_at];
+        if (std.mem.cutScalar(u8, prefix, ' ')) |parts| {
+            if (is_ratio(parts[0]) and parts[1].len > 0) {
+                return try arena.print("FAIL {s}", .{short_test_name(parts[1])});
+            }
+        }
+    }
+    // Generic / custom runner: `FAIL <name>`
+    if (std.mem.startsWith(u8, trimmed, "FAIL ") and trimmed.len > "FAIL ".len) {
+        return trimmed;
+    }
+    // Go test: `--- FAIL: TestName (0.00s)`
+    if (std.mem.startsWith(u8, trimmed, "--- FAIL: ") and trimmed.len > "--- FAIL: ".len) {
+        return try arena.print("FAIL {s}", .{trimmed["--- FAIL: ".len..]});
+    }
+    return null;
+}
+
+fn short_test_name(full: []const u8) []const u8 {
+    if (std.mem.find(u8, full, ".test.")) |cut| {
+        const after = full[cut + ".test.".len ..];
+        if (after.len > 0) return after;
+    }
+    if (std.mem.startsWith(u8, full, "test.") and full.len > "test.".len) {
+        return full["test.".len..];
+    }
+    return full;
+}
+
+fn is_ratio(token: []const u8) bool {
+    const left, const right = std.mem.cutScalar(u8, token, '/') orelse return false;
+    return is_digits(left) and is_digits(right);
+}
+
+fn is_digits(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return true;
+}
+
+fn pathish(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| {
+        if (c == ' ' or c == '\t') return false;
+    }
+    return std.mem.findAny(u8, s, "./\\") != null;
+}
+
+fn leading_digits(s: []const u8) usize {
+    var i: usize = 0;
+    while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {}
+    return i;
+}
+
+/// Parses `path:line[:col]: (error|fatal error|note): msg` and Odin `path(line:col) Error: msg`.
+fn parse_loc_kind(trimmed: []const u8) ?LocMatch {
+    // Odin: `path(line:col) Error: msg`
+    if (std.mem.findScalar(u8, trimmed, '(')) |paren| {
+        if (paren > 0 and pathish(trimmed[0..paren])) {
+            const after_open = trimmed[paren + 1 ..];
+            const line_len = leading_digits(after_open);
+            if (line_len > 0 and line_len < after_open.len and after_open[line_len] == ':') {
+                const after_colon = after_open[line_len + 1 ..];
+                const col_len = leading_digits(after_colon);
+                const rest = after_colon[col_len..];
+                if (col_len > 0 and std.mem.startsWith(u8, rest, ") Error: ")) {
+                    const loc_end = paren + 1 + line_len + 1 + col_len + 1;
+                    return .{
+                        .kind = .err,
+                        .loc = trimmed[0..loc_end],
+                        .msg = rest[") Error: ".len..],
+                    };
+                }
+            }
+        }
+    }
+
+    const search_from: usize = if (trimmed.len >= 2 and
+        std.ascii.isAlphabetic(trimmed[0]) and trimmed[1] == ':') 2 else 0;
+    const c1 = std.mem.findScalarPos(u8, trimmed, search_from, ':') orelse return null;
+    if (c1 == 0 or !pathish(trimmed[0..c1])) return null;
+    const after_c1 = trimmed[c1 + 1 ..];
+    const line_len = leading_digits(after_c1);
+    if (line_len == 0) return null;
+    var pos = c1 + 1 + line_len;
+    if (pos < trimmed.len and trimmed[pos] == ':') {
+        const col_len = leading_digits(trimmed[pos + 1 ..]);
+        if (col_len > 0) pos += 1 + col_len;
+    }
+    const loc = trimmed[0..pos];
+    const rest = trimmed[pos..];
+    if (!std.mem.startsWith(u8, rest, ": ")) return null;
+    const msg = rest[2..];
+    if (std.mem.startsWith(u8, msg, "error: ")) {
+        return .{ .kind = .err, .loc = loc, .msg = msg["error: ".len..] };
+    }
+    if (std.mem.startsWith(u8, msg, "fatal error: ")) {
+        return .{ .kind = .err, .loc = loc, .msg = msg["fatal error: ".len..] };
+    }
+    if (std.mem.startsWith(u8, msg, "note: ")) {
+        return .{ .kind = .note, .loc = loc, .msg = msg["note: ".len..] };
+    }
+    return null;
+}
+
+const testing = std.testing;
+
+test "failure_lines: compiler errors with notes and failed tests in order" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const sample =
+        "ui/ymui/kit/menu.zig:412:17: error: expected type 'u32', found 'usize'\n" ++
+        "    const x: u32 = len;\n" ++
+        "                   ^~~\n" ++
+        "ui/ymui/kit/menu.zig:412:17: note: unsigned 64-bit int cannot represent " ++
+        "all possible unsigned 32-bit values\n" ++
+        "error: 'kit.test.kit: Menu type-ahead' failed:\n" ++
+        "  /tmp/testing.zig:10:5: error: TestExpectedEqual\n" ++
+        "ui/ymui/kit/menu.zig:455:9: error: unused local constant\n" ++
+        "server/src/other.zig:12:3: note: declared here\n" ++
+        "error: the following command failed with 2 compilation errors:\n" ++
+        "Build Summary: 0/2 steps succeeded; 1 failed\n";
+
+    const block = try parse_block(arena, sample);
+    try testing.expectEqual(@as(u32, 2), block.errors);
+    try testing.expectEqual(@as(u32, 1), block.failed_tests);
+    try testing.expectEqual(@as(usize, 5), block.lines.len);
+    try testing.expectEqualStrings(
+        "ui/ymui/kit/menu.zig:412:17: error: expected type 'u32', found 'usize'",
+        block.lines[0],
+    );
+    try testing.expectEqualStrings(
+        "  note: unsigned 64-bit int cannot represent all possible unsigned 32-bit values",
+        block.lines[1],
+    );
+    try testing.expectEqualStrings(
+        "ui/ymui/kit/menu.zig:455:9: error: unused local constant",
+        block.lines[2],
+    );
+    try testing.expectEqualStrings(
+        "  server/src/other.zig:12:3: note: declared here",
+        block.lines[3],
+    );
+    try testing.expectEqualStrings("FAIL kit: Menu type-ahead", block.lines[4]);
+}
+
+test "failure_lines: non-compiler text returns empty block and falls back for steps" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const plain = "[stderr]\nsrc/lib.zig\n";
+    const block = try parse_block(arena, plain);
+    try testing.expectEqual(@as(usize, 0), block.lines.len);
+
+    const step_lines = try failure_lines_of_text(arena, plain);
+    try testing.expectEqual(@as(usize, 1), step_lines.len);
+    try testing.expectEqualStrings("src/lib.zig", step_lines[0]);
+}
+
+test "failure_lines: caps output at FAILURE_LINES_MAX" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var buf: std.ArrayList(u8) = .empty;
+    for (0..60) |i| {
+        try buf.print(arena, "src/a.zig:{d}:1: error: e{d}\n", .{ i + 1, i });
+    }
+    const block = try parse_block(arena, buf.items);
+    try testing.expectEqual(@as(u32, 60), block.errors);
+    try testing.expectEqual(FAILURE_LINES_MAX, block.lines.len);
+}
