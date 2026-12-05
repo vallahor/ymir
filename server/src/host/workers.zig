@@ -28,6 +28,7 @@ const pin_module = @import("../workers/pin.zig");
 const lifeline = @import("../platform/lifeline.zig");
 const cleanup_module = @import("../workers/cleanup.zig");
 const housekeeping = @import("../workers/housekeeping.zig");
+const lifetime = @import("../workers/lifetime.zig");
 const protocol = @import("../wire/protocol.zig");
 const codec = @import("../wire/codec.zig");
 const frame = @import("../wire/frame.zig");
@@ -107,6 +108,8 @@ pub const Project = struct {
     prep: Prep = undefined,
     cleaner: cleanup_module.Cleaner = undefined,
     delete_job: ?housekeeping.Job = null,
+    /// The wall time of the last automatic purge of ended runs (`lifetime.purge`).
+    purge_at_ms: i64 = 0,
     heads: risk_review.HeadReads = undefined,
     /// The pinned worker runner binary of this host's build; empty: the unpinned path.
     exe: [pin_module.PATH_MAX]u8 = undefined,
@@ -414,6 +417,7 @@ fn serve(project: *Project) void {
     const served = requests.serve_with(&project.scheduler, .{
         .context = project,
         .begin = begin_delete,
+        .folders = folders_of(project),
     }) catch |err| none: {
         std.log.warn("workers: the requests were not served: {t}", .{err});
         break :none 0;
@@ -523,10 +527,41 @@ pub fn on_slice(h: *Host) void {
         );
         project.prep.retry(&project.scheduler);
         serve(project);
+        purge_ended(project);
     }
     start_pending(h);
     host.net_driver.on_poke(h);
     arm_slice(h);
+}
+
+/// The run folders of the project root.
+fn folders_of(project: *const Project) lifetime.Folders {
+    return .{ .io = project.h.io, .root = project.h.projects.items[project.index].root };
+}
+
+/// Every `lifetime.CHECK_MS`: the ended runs whose end notice reached the parent leave the
+/// rows and their run folders (user decision 2026-12-04, lesson 194). A delete job holds the
+/// rows it selected, so the purge waits for its end.
+fn purge_ended(project: *Project) void {
+    if (project.h.stopping or project.delete_job != null) return;
+    const now = project.scheduler.clock.wall_ms();
+    if (now - project.purge_at_ms < lifetime.CHECK_MS) return;
+    project.purge_at_ms = now;
+    var memory: std.heap.ArenaAllocator = .init(project.h.gpa);
+    defer memory.deinit();
+    const outcome = lifetime.purge(project.db, memory.allocator(), &project.scheduler.actor, .{
+        .scope = .live,
+        .dry = false,
+        .now_ms = now,
+        .folders = folders_of(project),
+    }) catch |err| {
+        std.log.warn("workers: the ended runs were not removed: {t}", .{err});
+        return;
+    };
+    if (outcome.whole + outcome.partial > 0) std.log.info(
+        "workers: {d} ended runs removed, {d} kept their cleanup data",
+        .{ outcome.whole, outcome.partial },
+    );
 }
 
 fn reap_standalone_claims(project: *Project) void {
