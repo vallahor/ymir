@@ -5,6 +5,7 @@ const wire = @import("wire.zig");
 pub const METHOD: wire.Method = .@"x-ymir/usage";
 pub const REPLY_BYTES_MAX = 8192 + 128; // Snapshot and JSON-RPC envelope.
 const ROWS_MAX = 8;
+pub const RETRY_IN_MS_MAX: u32 = 3_600_000;
 const PERIOD_MS_MAX = 366 * std.time.ms_per_day;
 const TIME_MS_MAX = 253_402_300_799_999;
 const DECODE: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
@@ -49,6 +50,7 @@ pub const Snapshot = struct {
     state: State,
     provider: Text(64) = .{},
     updated_at_ms: ?i64 = null,
+    retry_in_ms: ?u32 = null,
     storage: [ROWS_MAX]Row = undefined,
     count: u8 = 0,
 
@@ -62,6 +64,7 @@ const Input = struct {
     state: State,
     provider: ?[]const u8 = null,
     updated_at_ms: ?i64 = null,
+    retry_in_ms: ?u32 = null,
     windows: ?[]const Window = null,
 };
 
@@ -115,7 +118,12 @@ fn row_of(window: Window) DecodeError!Row {
 
 fn snapshot_of(input: Input) DecodeError!Snapshot {
     if (input.version != 1) return error.InvalidSnapshot;
-    var snapshot: Snapshot = .{ .state = input.state, .updated_at_ms = input.updated_at_ms };
+    if (input.retry_in_ms) |wait| if (wait > RETRY_IN_MS_MAX) return error.InvalidSnapshot;
+    var snapshot: Snapshot = .{
+        .state = input.state,
+        .updated_at_ms = input.updated_at_ms,
+        .retry_in_ms = input.retry_in_ms,
+    };
     if (input.provider) |provider| snapshot.provider = try .init(provider);
     switch (input.state) {
         .unavailable => {
@@ -193,4 +201,20 @@ fn decode(scratch: std.mem.Allocator, line: []const u8) Outcome {
     }
     const result = reply.result orelse return .failed;
     return .{ .snapshot = snapshot_of(result.value) catch return .failed };
+}
+
+test "provider_usage: retry_in_ms decodes within cap and rejects overflow" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ok =
+        \\{"jsonrpc":"2.0","id":1,"result":{"value":{"version":1,"state":"unavailable",
+        \\"provider":"claude-code","retry_in_ms":60000}}}
+    ;
+    const too_long =
+        \\{"jsonrpc":"2.0","id":1,"result":{"value":{"version":1,"state":"unavailable",
+        \\"provider":"claude-code","retry_in_ms":3600001}}}
+    ;
+    const parsed = decode(arena.allocator(), ok);
+    try std.testing.expectEqual(@as(?u32, 60_000), parsed.snapshot.retry_in_ms);
+    try std.testing.expectEqual(Outcome.failed, decode(arena.allocator(), too_long));
 }
