@@ -575,6 +575,16 @@ pub const in_place = struct {
     pub const branch_disposition: Object = .{ .name = "branch_disposition", .sql =
         \\CREATE INDEX branch_disposition ON branch (disposition, at)
     };
+    /// project.db: durable review verdicts for worker lanes (workers/branch_ledger.zig).
+    pub const review: Object = .{ .name = "review", .sql =
+        \\CREATE TABLE review (id INTEGER PRIMARY KEY AUTOINCREMENT,
+        \\ lane TEXT NOT NULL, reviewer TEXT NOT NULL,
+        \\ verdict TEXT NOT NULL CHECK(verdict IN ('approve','changes')),
+        \\ text TEXT NOT NULL, at INTEGER NOT NULL)
+    };
+    pub const review_lane: Object = .{ .name = "review_lane", .sql =
+        \\CREATE INDEX review_lane ON review (lane, at, id)
+    };
     /// project.db: the search index; only when SQLite has FTS5.
     pub const search_fts: Object = .{ .name = "search_fts", .sql =
         \\CREATE VIRTUAL TABLE search_fts USING fts5(title, body, terms, path, tokenize='unicode61 remove_diacritics 2', prefix='2 3')

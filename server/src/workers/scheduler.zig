@@ -155,21 +155,21 @@ pub const Probe = struct {
 /// Maximum automatic failover rotations for a single worker run.
 pub const FAILOVER_ROTATIONS_MAX: u8 = 8;
 
-/// Optional resolver returning a Net's high-level routing intent for a worker run.
+/// Optional resolver returning a workflow's high-level routing intent for a worker run.
 /// Never touches raw API keys or slot IDs.
-pub const NetIntentResolver = struct {
+pub const RoutingIntentResolver = struct {
     context: *anyopaque,
     resolve_fn: *const fn (
         context: *anyopaque,
         arena: std.mem.Allocator,
         run: *const Run,
-    ) error{OutOfMemory}!?credential_pool.NetRoutingIntent,
+    ) error{OutOfMemory}!?credential_pool.RoutingIntent,
 
     pub fn resolve(
-        resolver: NetIntentResolver,
+        resolver: RoutingIntentResolver,
         arena: std.mem.Allocator,
         run: *const Run,
-    ) error{OutOfMemory}!?credential_pool.NetRoutingIntent {
+    ) error{OutOfMemory}!?credential_pool.RoutingIntent {
         return resolver.resolve_fn(resolver.context, arena, run);
     }
 };
@@ -178,10 +178,10 @@ pub const NetIntentResolver = struct {
 pub const Failover = struct {
     pool: *credential_pool.CredentialPool,
     policy: *const credential_pool.SettingsRoutingPolicy,
-    /// Optional default batch for workers without a Net routing intent.
+    /// Optional default batch for workers without a workflow routing intent.
     default_batch: []const u8 = "",
-    /// Optional per-run Net routing intent resolver (clamped by `policy.safety_cap`).
-    net_intent: ?NetIntentResolver = null,
+    /// Optional per-run workflow routing intent resolver (clamped by `policy.safety_cap`).
+    routing_intent: ?RoutingIntentResolver = null,
     /// Maximum automatic model/effort rotations for one worker run.
     max_rotations: u8 = FAILOVER_ROTATIONS_MAX,
 };
@@ -286,8 +286,17 @@ fn record_review_verdict(scheduler: *Scheduler, index: u32) void {
         return;
     }) orelse return;
     if (existing.verdict != null and std.mem.eql(u8, existing.verdict_run, run.id)) return;
+    if (branch_ledger.latest_verdict_by(scheduler.db, run.of, run.id) catch null != null) return;
     const summary = review_summary(scheduler.db, arena, run);
-    _ = branch_ledger.set_verdict(scheduler.db, run.of, verdict, run.id, summary) catch |err| {
+    const now = if (run.ended_ms != 0) run.ended_ms else scheduler.clock.wall_ms();
+    _ = branch_ledger.set_verdict_at(
+        scheduler.db,
+        run.of,
+        verdict,
+        run.id,
+        summary,
+        now,
+    ) catch |err| {
         std.log.warn("workers: branch verdict for {s} by {s} failed: {t}", .{
             run.of, run.id, err,
         });
@@ -2225,7 +2234,7 @@ fn format_exhausted_targets(
     arena: std.mem.Allocator,
     pool: *credential_pool.CredentialPool,
     policy: *const credential_pool.SettingsRoutingPolicy,
-    net_intent: ?*const credential_pool.NetRoutingIntent,
+    routing_intent: ?*const credential_pool.RoutingIntent,
     ex: credential_pool.Exhausted,
     dropped_by_cap: u32,
     now_ms: i64,
@@ -2237,7 +2246,7 @@ fn format_exhausted_targets(
 
     var targets: [credential_pool.FAILOVER_TARGETS_MAX]credential_pool.FailoverTarget = undefined;
     var targets_len: usize = 0;
-    if (net_intent) |intent| {
+    if (routing_intent) |intent| {
         if (intent.preferred_targets.len > 0) {
             for (intent.preferred_targets) |pref| {
                 if (targets_len >= targets.len) break;
@@ -2345,7 +2354,7 @@ fn try_failover(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var resolved_intent: ?credential_pool.NetRoutingIntent = if (cfg.net_intent) |resolver|
+    var resolved_intent: ?credential_pool.RoutingIntent = if (cfg.routing_intent) |resolver|
         try resolver.resolve(arena, run)
     else
         null;
@@ -2399,8 +2408,8 @@ fn try_failover(
         } else |_| {}
     }
 
-    const intent_ptr: ?*const credential_pool.NetRoutingIntent = if (resolved_intent) |*ni|
-        ni
+    const intent_ptr: ?*const credential_pool.RoutingIntent = if (resolved_intent) |*ri|
+        ri
     else
         null;
     var routing = credential_pool.resolve_routing(
@@ -4390,7 +4399,6 @@ test "workers scheduler: a long call with no progress gets one urgent mail with 
 
 // no reference test: automatic overnight worker failover via CredentialPool is new in Ymir
 test "workers scheduler: failover rotates on login within SafetyCap without escalating" {
-    const net_driver = @import("../host/net_driver.zig");
     var rig = try Rig.init();
     defer rig.deinit();
 
@@ -4427,10 +4435,10 @@ test "workers scheduler: failover rotates on login within SafetyCap without esca
             _: *anyopaque,
             arena: std.mem.Allocator,
             _: *const Run,
-        ) error{OutOfMemory}!?credential_pool.NetRoutingIntent {
-            return net_driver.routing_intent_from_spec(arena, .{
+        ) error{OutOfMemory}!?credential_pool.RoutingIntent {
+            return credential_pool.routing_intent_from_spec(arena, .{
                 .batch = "impl-med",
-                // Net asks for xhigh first (must be dropped by Settings SafetyCap!), then medium.
+                // Workflow asks for xhigh first (dropped by SafetyCap), then medium.
                 .target_specs = &.{
                     "antigravity:claude-sonnet-4-6@medium",
                     "openai-chatgpt:gpt-5.4@xhigh",
@@ -4450,7 +4458,7 @@ test "workers scheduler: failover rotates on login within SafetyCap without esca
         .failover = .{
             .pool = &pool,
             .policy = &policy,
-            .net_intent = .{ .context = &dummy_ctx, .resolve_fn = IntentCtx.resolve },
+            .routing_intent = .{ .context = &dummy_ctx, .resolve_fn = IntentCtx.resolve },
         },
     });
     defer s.deinit();
