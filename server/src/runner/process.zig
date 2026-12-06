@@ -1017,6 +1017,7 @@ pub fn run(
         !init.environ_map.contains(lifeline.OWNER_ENV)) lifeline.self(io) else null;
     // A worker's chain takes the denies and asks of the policy in force.
     if (coordinated) coordination.coordinator.policy = gate.chain_source();
+    if (coordinated) coordination.policy_gate = &gate;
     // The db notes of `.ymir/notes.json` come only from a trusted tree, as the hints do.
     if (coordinated and loads.notes) coordination.db_notes.root = launch;
     // The coordination actions read the caller's model and the run rows; the gate drops them
@@ -3276,7 +3277,10 @@ const TrustFeed = struct {
         feed.parts.trusted.store(true, .release);
         feed.codemode.notes = loads.notes;
         feed.note_sources.project_hints.root = feed.launch;
-        if (feed.coordination) |coordination| coordination.db_notes.root = feed.launch;
+        if (feed.coordination) |coordination| {
+            coordination.db_notes.root = feed.launch;
+            coordination.coordinator.tree = .{ .trusted = answer.hosts };
+        }
         if (feed.note_sources.focus) |*worker_focus_state| worker_focus_state.notes = loads.notes;
         feed.secrets.tree_trusted.store(true, .release);
         feed.sandbox.tree_trusted.store(true, .release);
@@ -6159,7 +6163,8 @@ test "runner process: a dead provider fails the worker at once with libcurl's te
 const PROVIDER_END_USAGE = "Usage: 0 turns, 0 tokens, ";
 const PROVIDER_END_COST = "; answer cost own: cost unknown; subtree: cost unknown " ++
     "(excludes summaries and keepwarm)";
-const PROVIDER_END_NEXT = "Next: fix the provider (login, quota, network), then worker resume\n\n";
+const PROVIDER_END_NEXT =
+    "Next: resume it: worker{action=\"resume\", id=\"yw_provider\"}\n\n";
 
 test "runner process: the receiver tells the parent of a quota end and does not resume it" {
     try test_worker_provider_end(.{
@@ -6174,7 +6179,8 @@ test "runner process: the receiver tells the parent of a quota end and does not 
             "HTTP 429: busy [quota: usage limit reached, resets 2027-01-15 08:00 UTC " ++
             "(in 16 min)]) " ++
             "· cause quota\n" ++ PROVIDER_END_USAGE ++ "0 s active" ++
-            PROVIDER_END_COST ++ "\n\nStatus: failed: provider (quota)\n" ++ PROVIDER_END_NEXT,
+            PROVIDER_END_COST ++ "\n\nStatus: failed: provider (quota)\n" ++
+            "Next: wait for the quota reset, then worker resume\n\n",
     });
 }
 
@@ -10867,7 +10873,8 @@ test "runner process: native worker and msg report intent and field errors" {
         \\return table.concat(out, '\n')
     );
     const fields =
-        "action, agent, discard, display_description, display_title, dry, effort, expect, " ++
+        "action, agent, base, discard, display_description, display_title, dry, effort, " ++
+        "expect, " ++
         "force, group, has_branch, has_worktree, id, ids, kind, leftovers, lessons, mail, " ++
         "match, max, merged, metadata, minutes, model, name, of, older_than, orphans, plan, " ++
         "policy, priority, reason, restart, scout, scout_skip, skills, state, step, strategy, " ++

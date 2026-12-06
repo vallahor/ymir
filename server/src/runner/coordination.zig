@@ -43,12 +43,14 @@ const Status = @import("../workers/status.zig");
 const limits_module = @import("../workers/limits.zig");
 const red_green_run = @import("red_green_run.zig");
 const housekeeping = @import("../workers/housekeeping.zig");
+const lane_report_module = @import("../workers/lane_report.zig");
 const worker_query = @import("../workers/query.zig");
 const peer = @import("../policy/peer.zig");
 const settings_layers = @import("../settings/layers.zig");
 const policy_layers = @import("../policy/layers.zig");
 const agent_module = @import("agent.zig");
 const policy_check = @import("../policy/check.zig");
+const PolicyGate = @import("../policy/gate.zig");
 const proc_stacks = @import("../platform/proc_stacks.zig");
 const builtin = @import("builtin");
 const Procs = @import("../harness/procs.zig");
@@ -107,6 +109,8 @@ script_wait_request_bytes: std.ArrayList(u8) = .empty,
 script_wait_reply_bytes: std.ArrayList(u8) = .empty,
 saved_wait: ?SavedWait = null,
 mail_order_active: bool = false,
+/// Caller's policy gate for file reads (workflow.run path=); null: workspace containment check.
+policy_gate: ?*PolicyGate = null,
 
 /// The longest a request waits for the host's reply row.
 pub const REPLY_TIMEOUT_MS: i64 = 30_000;
@@ -3605,8 +3609,19 @@ fn look_activity(
         if (child.name.len == 0) child.id else child.name, child.state,
     });
     if (result) |filed| try writer.print(" · result {s}", .{filed.status});
+    if (show_end_cause(run)) try writer.print(" · cause {t}", .{run.cause});
     x.line = out.written();
     return x;
+}
+
+fn show_end_cause(run: *const run_module.Run) bool {
+    return switch (run.state) {
+        .failed, .died, .cancelled => switch (run.cause) {
+            .none, .done => false,
+            else => true,
+        },
+        .queued, .running, .sleeping, .done => false,
+    };
 }
 
 fn native_worker(
@@ -3629,10 +3644,12 @@ fn native_worker(
         limit,
         purge,
         cleanup,
+        lane,
     };
     const NativeArgs = struct {
         action: []const u8,
         id: []const u8 = "",
+        base: []const u8 = "",
         to: []const u8 = "",
         text: []const u8 = "",
         reason: []const u8 = "",
@@ -3726,6 +3743,7 @@ fn native_worker(
         .limit => return coordination.worker_limit(arena, args.max),
         .purge => return coordination.worker_purge(arena, args.dry),
         .cleanup => return coordination.cleanup_worker(arena, args.id),
+        .lane => return coordination.lane_report(arena, args.id, args.base),
     }
 }
 
@@ -4266,6 +4284,63 @@ fn send_steer(
     coordination.ring_of(target);
     coordination.ring_of(requests.SCHEDULER_BELL);
     return .{ .text = result };
+}
+
+/// worker{action="lane", id, base?}: bounded lane report built from git and the run row.
+fn lane_report(
+    coordination: *Coordination,
+    arena: Allocator,
+    id: []const u8,
+    base: []const u8,
+) Allocator.Error!catalog_module.Result {
+    if (id.len == 0) return refused(arena, "worker lane: id is required", .{});
+    const found = coordination.run_state(arena, id) catch |err|
+        return failed(arena, "worker lane", err);
+    const run = found.run orelse return refused(
+        arena,
+        "no worker {s}",
+        .{try link_module.quote_alloc(arena, id)},
+    );
+    const admitted = coordination.is_ancestor_of(arena, run.parent) catch |err|
+        return failed(arena, "worker lane", err);
+    if (!admitted) return refused(
+        arena,
+        "no worker {s}",
+        .{try link_module.quote_alloc(arena, id)},
+    );
+    return lane_report_module.build(arena, .{
+        .db = coordination.db,
+        .io = coordination.io,
+        .run = &run,
+        .base = base,
+    });
+}
+
+/// Caller is the parent or an ancestor of a run whose direct parent is `first_parent`.
+fn is_ancestor_of(
+    coordination: *Coordination,
+    arena: Allocator,
+    first_parent: []const u8,
+) !bool {
+    const caller = coordination.coordinator.caller;
+    var here: []const u8 = first_parent;
+    const depth_max: usize = 64;
+    for (0..depth_max) |_| {
+        if (here.len == 0) return false;
+        if (std.mem.eql(u8, here, caller.id)) return true;
+        if (caller.role == .main and caller.session.len > 0 and
+            std.mem.startsWith(u8, here, "sup:") and
+            std.mem.eql(u8, here["sup:".len..], caller.session))
+        {
+            return true;
+        }
+        var statement = try coordination.db.prepare("SELECT parent FROM run WHERE id = ?1");
+        defer statement.finalize();
+        try statement.bind_text(1, here);
+        if (!try statement.step()) return false;
+        here = try arena.dupe(u8, statement.column_text(0));
+    }
+    return false;
 }
 
 /// Run `id` has the caller as its parent.
@@ -8704,6 +8779,7 @@ fn run_line_write(
     if (task_line.len > task_max) {
         try w.print(" · {s}…", .{task_line[0..task_max]});
     } else try w.print(" · {s}", .{task_line});
+    if (show_end_cause(run)) try w.print(" · cause {t}", .{run.cause});
 }
 
 /// What worker{} status adds to a run's line: its cleanup state and why, its worktree and
@@ -9220,8 +9296,84 @@ fn native_workflow(
 
 const WorkflowAction = @import("../workflow/root.zig").WorkflowAction;
 
-/// Coordination route for `workflow.run{code=, name=?, args=?}`, `workflow.resume{ref=}`,
-/// and native `workflow{action="run"|"resume", ...}`.
+const WorkflowFile = union(enum) { ok: []const u8, err: []const u8 };
+
+fn read_workflow_file(
+    coordination: *Coordination,
+    arena: Allocator,
+    path_str: []const u8,
+) Allocator.Error!WorkflowFile {
+    if (coordination.coordinator.tree == .untrusted) {
+        return .{ .err = "workflow.run: untrusted working tree: cannot read program file" };
+    }
+    const workspace = if (coordination.coordinator.caller.cwd.len > 0)
+        coordination.coordinator.caller.cwd
+    else
+        coordination.root;
+    var target_path: []const u8 = "";
+    if (coordination.policy_gate) |gate| {
+        const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = path_str }, .{});
+        const bound = try gate.decide_bound(arena, .{
+            .name = "read",
+            .args = read_args,
+            .id = "workflow.run",
+            .ask_denied = true,
+        }, .model);
+        switch (bound.result) {
+            .allow => {},
+            .deny => |why| return .{ .err = try arena.dupe(u8, why) },
+            .ask => return .{ .err = "workflow.run: read requires approval" },
+        }
+        if (bound.resolved_path.len > 0) target_path = bound.resolved_path;
+    }
+    if (target_path.len == 0) {
+        const joined = if (std.fs.path.isAbsolute(path_str))
+            path_str
+        else if (workspace.len > 0)
+            try std.fs.path.join(arena, &.{ workspace, path_str })
+        else
+            path_str;
+        if (coordination.policy_gate == null and workspace.len > 0) {
+            const real_ws = std.Io.Dir.cwd().realPathFileAlloc(
+                coordination.io,
+                workspace,
+                arena,
+            ) catch workspace;
+            const real_target = std.Io.Dir.cwd().realPathFileAlloc(
+                coordination.io,
+                joined,
+                arena,
+            ) catch |err| return .{
+                .err = try arena.print("workflow.run: cannot read {s}: {t}", .{ path_str, err }),
+            };
+            const inside = std.mem.eql(u8, real_target, real_ws) or
+                (std.mem.startsWith(u8, real_target, real_ws) and
+                    real_target.len > real_ws.len and
+                    real_target[real_ws.len] == std.fs.path.sep);
+            if (!inside) return .{ .err = "workflow.run: path is outside the workspace" };
+            target_path = real_target;
+        } else {
+            target_path = joined;
+        }
+    }
+    const bytes = std.Io.Dir.cwd().readFileAlloc(
+        coordination.io,
+        target_path,
+        arena,
+        .limited(run_module.WORKFLOW_CODE_MAX),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => return .{ .err = "workflow.run: code exceeds 64 KiB cap" },
+        else => return .{
+            .err = try arena.print("workflow.run: cannot read {s}: {t}", .{ path_str, err }),
+        },
+    };
+    if (bytes.len == 0) return .{ .err = "workflow.run: code must be a non-empty string" };
+    return .{ .ok = bytes };
+}
+
+/// Coordination route for `workflow.run{code=|path=, name=?, args=?}`, `workflow.resume{ref=}`,
+/// `workflow.patch{run=, code=}`, and native `workflow{action="run"|"resume"|"patch", ...}`.
 pub fn workflow_call(
     coordination: *Coordination,
     arena: Allocator,
@@ -9246,7 +9398,7 @@ pub fn workflow_call(
     };
     const obj = parsed.object;
     const action_val = obj.get("action") orelse return .{
-        .text = "workflow: action is required (run or resume)",
+        .text = "workflow: action is required (run, resume, or patch)",
         .failed = true,
     };
     if (action_val != .string) return .{
@@ -9254,24 +9406,43 @@ pub fn workflow_call(
         .failed = true,
     };
     const action = std.meta.stringToEnum(WorkflowAction, action_val.string) orelse return .{
-        .text = "workflow: action must be run or resume",
+        .text = "workflow: action must be run, resume, or patch",
         .failed = true,
     };
 
     switch (action) {
         .run => {
-            const code_val = obj.get("code") orelse return .{
-                .text = "workflow.run: code is required",
+            const code_opt = obj.get("code");
+            const path_opt = obj.get("path");
+            if ((code_opt != null) == (path_opt != null)) return .{
+                .text = "workflow.run: give exactly one of code or path",
                 .failed = true,
             };
-            if (code_val != .string or code_val.string.len == 0) return .{
-                .text = "workflow.run: code must be a non-empty string",
-                .failed = true,
-            };
-            if (code_val.string.len > run_module.WORKFLOW_CODE_MAX) return .{
-                .text = "workflow.run: code exceeds 64 KiB cap",
-                .failed = true,
-            };
+            var wf_code: []const u8 = "";
+            var wf_path: []const u8 = "";
+            if (code_opt) |code_val| {
+                if (code_val != .string or code_val.string.len == 0) return .{
+                    .text = "workflow.run: code must be a non-empty string",
+                    .failed = true,
+                };
+                if (code_val.string.len > run_module.WORKFLOW_CODE_MAX) return .{
+                    .text = "workflow.run: code exceeds 64 KiB cap",
+                    .failed = true,
+                };
+                wf_code = code_val.string;
+            } else if (path_opt) |path_val| {
+                if (path_val != .string or path_val.string.len == 0) return .{
+                    .text = "workflow.run: path must be a non-empty string",
+                    .failed = true,
+                };
+                switch (try read_workflow_file(coordination, arena, path_val.string)) {
+                    .ok => |bytes| {
+                        wf_code = bytes;
+                        wf_path = path_val.string;
+                    },
+                    .err => |why| return .{ .text = why, .failed = true },
+                }
+            }
             const name: []const u8 = if (obj.get("name")) |nv| blk: {
                 if (nv != .string) return .{
                     .text = "workflow.run: name must be a string",
@@ -9320,7 +9491,8 @@ pub fn workflow_call(
                 .model = default_model,
                 .skills = inherited,
                 .policy = chain,
-                .workflow_code = code_val.string,
+                .workflow_code = wf_code,
+                .workflow_path = wf_path,
                 .workflow_name = name,
                 .workflow_args = wf_args_json,
             };
@@ -9390,6 +9562,55 @@ pub fn workflow_call(
             }
             const run_id = if (reply.id.len > 0) reply.id else ref_val.string;
             const receipt = try arena.print("Resumed {s}.", .{run_id});
+            const details = try std.json.Stringify.valueAlloc(
+                arena,
+                .{ .run = run_id, .text = receipt },
+                .{},
+            );
+            return .{ .text = receipt, .details_json = details };
+        },
+        .patch => {
+            const run_val = obj.get("run") orelse return .{
+                .text = "workflow.patch: run is required",
+                .failed = true,
+            };
+            if (run_val != .string or run_val.string.len == 0) return .{
+                .text = "workflow.patch: run must be a non-empty string",
+                .failed = true,
+            };
+            const code_val = obj.get("code") orelse return .{
+                .text = "workflow.patch: code is required",
+                .failed = true,
+            };
+            if (code_val != .string or code_val.string.len == 0) return .{
+                .text = "workflow.patch: code must be a non-empty string",
+                .failed = true,
+            };
+            if (code_val.string.len > run_module.WORKFLOW_CODE_MAX) return .{
+                .text = "workflow.patch: code exceeds 64 KiB cap",
+                .failed = true,
+            };
+            const reply = request(coordination, arena, .{
+                .kind = .workflow_patch,
+                .id = run_val.string,
+                .text = code_val.string,
+            }) catch |err| {
+                return .{
+                    .text = try arena.print("workflow.patch failed: {t}", .{err}),
+                    .failed = true,
+                };
+            };
+            if (!reply.ok) {
+                return .{
+                    .text = if (reply.@"error".len > 0)
+                        reply.@"error"
+                    else
+                        "workflow.patch refused",
+                    .failed = true,
+                };
+            }
+            const run_id = if (reply.id.len > 0) reply.id else run_val.string;
+            const receipt = try arena.print("Patched and resumed {s}.", .{run_id});
             const details = try std.json.Stringify.valueAlloc(
                 arena,
                 .{ .run = run_id, .text = receipt },
@@ -9945,6 +10166,96 @@ test "worker look: the activity line and the brief give the reference text" {
     const nobody = try native_worker(&coordination, arena, nobody_args);
     try testing.expect(nobody.failed);
     try testing.expect(std.mem.find(u8, nobody.text, "no worker nobody") != null);
+}
+
+test "worker look: failed, died and cancelled activity and status lines end with cause" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var clock: clock_module.FakeClock = .{ .wall = 61_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .root = "/p",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
+    });
+    defer coordination.deinit();
+    const runs = [_]run_module.Run{
+        .{
+            .id = "yw_ov",
+            .parent = "sup:s_1",
+            .state = .failed,
+            .cause = .overload,
+            .task = "work",
+            .created_ms = 1_000,
+            .ended_ms = 2_000,
+        },
+        .{
+            .id = "yw_died",
+            .parent = "sup:s_1",
+            .state = .died,
+            .cause = .crash,
+            .task = "work",
+            .created_ms = 1_000,
+            .ended_ms = 2_000,
+        },
+        .{
+            .id = "yw_can",
+            .parent = "sup:s_1",
+            .state = .cancelled,
+            .cause = .limit,
+            .task = "work",
+            .created_ms = 1_000,
+            .ended_ms = 2_000,
+        },
+        .{
+            .id = "yw_done",
+            .parent = "sup:s_1",
+            .state = .done,
+            .cause = .done,
+            .task = "work",
+            .created_ms = 1_000,
+            .ended_ms = 2_000,
+        },
+        .{
+            .id = "yw_none",
+            .parent = "sup:s_1",
+            .state = .failed,
+            .cause = .none,
+            .task = "work",
+            .created_ms = 1_000,
+            .ended_ms = 2_000,
+        },
+    };
+    for (runs) |item| try db_module.run_put(coordination.db, gpa, &item, "s_1", "");
+
+    const cases = [_]struct { id: []const u8, suffix: []const u8 }{
+        .{ .id = "yw_ov", .suffix = " · cause overload" },
+        .{ .id = "yw_died", .suffix = " · cause crash" },
+        .{ .id = "yw_can", .suffix = " · cause limit" },
+        .{ .id = "yw_done", .suffix = "" },
+        .{ .id = "yw_none", .suffix = "" },
+    };
+    for (cases) |case| {
+        const act_args = try arena.print("{{\"action\":\"activity\",\"id\":\"{s}\"}}", .{case.id});
+        const act = try native_worker(&coordination, arena, act_args);
+        try testing.expect(!act.failed);
+        const act_first = act.text[0 .. std.mem.findScalar(u8, act.text, '\n') orelse act.text.len];
+        const st_args = try arena.print("{{\"action\":\"status\",\"id\":\"{s}\"}}", .{case.id});
+        const st = try native_worker(&coordination, arena, st_args);
+        try testing.expect(!st.failed);
+        const st_first = st.text[0 .. std.mem.findScalar(u8, st.text, '\n') orelse st.text.len];
+        if (case.suffix.len > 0) {
+            try testing.expect(std.mem.endsWith(u8, act_first, case.suffix));
+            try testing.expect(std.mem.endsWith(u8, st_first, case.suffix));
+        } else {
+            try testing.expect(std.mem.find(u8, act_first, " · cause ") == null);
+            try testing.expect(std.mem.find(u8, st_first, " · cause ") == null);
+        }
+    }
 }
 
 test "runner coordination: plan create, the family and worker give the reference results" {
@@ -17706,6 +18017,12 @@ test "runner coordination: workflow_call copies policy chain and enforces role g
         const r2 = try blocked.workflow_call(arena, "{\"action\":\"resume\",\"ref\":\"w\"}");
         try testing.expect(r2.failed);
         try testing.expectEqualStrings(case[1], r2.text);
+        const r3 = try blocked.workflow_call(
+            arena,
+            "{\"action\":\"patch\",\"run\":\"w\",\"code\":\"return 1\"}",
+        );
+        try testing.expect(r3.failed);
+        try testing.expectEqualStrings(case[1], r3.text);
     }
 
     // 2. Caller under a deny rule starts a workflow; both workflow and its child carry the rule.
@@ -17747,6 +18064,401 @@ test "runner coordination: workflow_call copies policy chain and enforces role g
     const child_id = wf_row.result;
     const child_row = (try db_module.run_get(host.db, arena, child_id)).?;
     try testing.expect(std.mem.find(u8, child_row.policy, "exec rm *") != null);
+}
+
+test "runner coordination: workflow_call patch route and action texts" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ root, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ root, "planner.db" });
+    defer gpa.free(planner_db);
+
+    var clock: clock_module.FakeClock = .{ .wall = 10_000 };
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{ .db = try store.open(
+        .project,
+        project_db,
+        .read_write,
+        &refusal,
+    ), .bell = try Bell.open(io) };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_patch", .session = "s_patch", .cwd = root, .role = .main },
+        .reply_timeout_ms = 2_000,
+    });
+    defer coordination.deinit();
+
+    // 1. Action validation texts (changed for patch).
+    const no_action = try coordination.workflow_call(arena, "{}");
+    try testing.expect(no_action.failed);
+    try testing.expectEqualStrings(
+        "workflow: action is required (run, resume, or patch)",
+        no_action.text,
+    );
+
+    const bad_action = try coordination.workflow_call(arena, "{\"action\":\"bogus\"}");
+    try testing.expect(bad_action.failed);
+    try testing.expectEqualStrings(
+        "workflow: action must be run, resume, or patch",
+        bad_action.text,
+    );
+
+    // 2. Patch argument validation texts.
+    const no_run = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"patch\",\"code\":\"return 1\"}",
+    );
+    try testing.expect(no_run.failed);
+    try testing.expectEqualStrings("workflow.patch: run is required", no_run.text);
+
+    const empty_run = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"patch\",\"run\":\"\",\"code\":\"return 1\"}",
+    );
+    try testing.expect(empty_run.failed);
+    try testing.expectEqualStrings(
+        "workflow.patch: run must be a non-empty string",
+        empty_run.text,
+    );
+
+    const bad_run = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"patch\",\"run\":7,\"code\":\"return 1\"}",
+    );
+    try testing.expect(bad_run.failed);
+    try testing.expectEqualStrings(
+        "workflow.patch: run must be a non-empty string",
+        bad_run.text,
+    );
+
+    const no_code = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"patch\",\"run\":\"wf-1\"}",
+    );
+    try testing.expect(no_code.failed);
+    try testing.expectEqualStrings("workflow.patch: code is required", no_code.text);
+
+    const empty_code = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"patch\",\"run\":\"wf-1\",\"code\":\"\"}",
+    );
+    try testing.expect(empty_code.failed);
+    try testing.expectEqualStrings(
+        "workflow.patch: code must be a non-empty string",
+        empty_code.text,
+    );
+
+    const bad_code = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"patch\",\"run\":\"wf-1\",\"code\":42}",
+    );
+    try testing.expect(bad_code.failed);
+    try testing.expectEqualStrings(
+        "workflow.patch: code must be a non-empty string",
+        bad_code.text,
+    );
+
+    const big_code = try arena.alloc(u8, run_module.WORKFLOW_CODE_MAX + 1);
+    @memset(big_code, 'a');
+    const big_json = try std.json.Stringify.valueAlloc(arena, .{
+        .action = "patch",
+        .run = "wf-1",
+        .code = big_code,
+    }, .{});
+    const over_cap = try coordination.workflow_call(arena, big_json);
+    try testing.expect(over_cap.failed);
+    try testing.expectEqualStrings("workflow.patch: code exceeds 64 KiB cap", over_cap.text);
+
+    // 3. Patch receipt via workflow_call and via native workflow{} tool.
+    const server = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        host.bell.ring(io, host.bell.port());
+        server.join();
+    }
+
+    const started = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"name\":\"patch-msg\",\"code\":\"error(\\\"boom\\\")\"}",
+    );
+    try testing.expect(!started.failed);
+    const start_obj = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        started.details_json,
+        .{},
+    );
+    const wf_id = start_obj.object.get("run").?.string;
+    const expected_receipt = try arena.print("Patched and resumed {s}.", .{wf_id});
+
+    const patch_args = try std.json.Stringify.valueAlloc(arena, .{
+        .action = "patch",
+        .run = wf_id,
+        .code = "return \"v2\"",
+    }, .{});
+    const patched = try coordination.workflow_call(arena, patch_args);
+    try testing.expect(!patched.failed);
+    try testing.expectEqualStrings(expected_receipt, patched.text);
+
+    const native_args = try std.json.Stringify.valueAlloc(arena, .{
+        .action = "patch",
+        .run = "patch-msg",
+        .code = "return \"v3\"",
+    }, .{});
+    const native_res = try coordination.coordinator.call(arena, .workflow, native_args);
+    try testing.expect(!native_res.failed);
+    try testing.expectEqualStrings(expected_receipt, native_res.text);
+}
+
+test "runner coordination: workflow.run W2 path= runs file and keeps code on edit" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ root, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ root, "planner.db" });
+    defer gpa.free(planner_db);
+
+    const prog_v1 = "return 'from-file-v1'";
+    try tmp.dir.writeFile(io, .{ .sub_path = "wf.lua", .data = prog_v1 });
+
+    var clock: clock_module.FakeClock = .{ .wall = 20_000 };
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{ .db = try store.open(
+        .project,
+        project_db,
+        .read_write,
+        &refusal,
+    ), .bell = try Bell.open(io) };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    const policy = try policy_check.Policy.load(gpa, &.{}, .{
+        .home = root,
+        .project = root,
+        .workspace = root,
+    });
+    var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
+    defer gate.deinit();
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = root,
+        .caller = .{ .id = "sup:s_w2", .session = "s_w2", .cwd = root },
+        .reply_timeout_ms = 2_000,
+    });
+    defer coordination.deinit();
+    coordination.policy_gate = &gate;
+
+    const server = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        host.bell.ring(io, host.bell.port());
+        server.join();
+    }
+
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    const res = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"wf.lua\",\"name\":\"file-wf\"}",
+    );
+    try testing.expect(!res.failed);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, res.details_json, .{});
+    const wf_id = parsed.object.get("run").?.string;
+
+    const wf_row = (try db_module.run_get(host.db, arena, wf_id)).?;
+    try testing.expectEqual(run_module.State.done, wf_row.state);
+    try testing.expectEqualStrings("from-file-v1", wf_row.result);
+    try testing.expectEqualStrings(prog_v1, wf_row.workflow_code);
+    try testing.expectEqualStrings("wf.lua", wf_row.workflow_path);
+
+    // Edit the file on disk; replaying the stored workflow must still run v1.
+    try tmp.dir.writeFile(io, .{ .sub_path = "wf.lua", .data = "return 'from-file-v2'" });
+    const workflow_runtime = @import("../workflow/runtime.zig");
+    const NoopCb = struct {
+        fn start_child(
+            _: *anyopaque,
+            _: Allocator,
+            _: workflow_runtime.ChildSpec,
+        ) workflow_runtime.CallbackError!workflow_runtime.StartResult {
+            return .{ .refused = "unused" };
+        }
+        fn lookup_child(
+            _: *anyopaque,
+            _: Allocator,
+            _: []const u8,
+        ) workflow_runtime.CallbackError!?workflow_runtime.ChildStatus {
+            return null;
+        }
+        fn list_children(
+            _: *anyopaque,
+            _: Allocator,
+        ) workflow_runtime.CallbackError![]const workflow_runtime.ChildStatus {
+            return &.{};
+        }
+        fn read_mail(
+            _: *anyopaque,
+            _: Allocator,
+        ) workflow_runtime.CallbackError![]const workflow_runtime.MailItem {
+            return &.{};
+        }
+    };
+    var dummy: u8 = 0;
+    var replay_res = try workflow_runtime.replay(gpa, .{
+        .db = host.db,
+        .owner = wf_id,
+        .code = wf_row.workflow_code,
+        .now_ms = 21_000,
+        .callbacks = .{
+            .ctx = &dummy,
+            .start_child = NoopCb.start_child,
+            .lookup_child = NoopCb.lookup_child,
+            .list_children = NoopCb.list_children,
+            .read_mail = NoopCb.read_mail,
+        },
+    });
+    defer replay_res.deinit(gpa);
+    try testing.expectEqualStrings("from-file-v1", replay_res.done);
+}
+
+test "runner coordination: workflow.run W2 refuses invalid path, cap, policy, trust" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ root, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ root, "planner.db" });
+    defer gpa.free(planner_db);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "ok.lua", .data = "return 'ok'" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret.lua", .data = "return 'secret'" });
+    const big = try gpa.alloc(u8, run_module.WORKFLOW_CODE_MAX + 1);
+    defer gpa.free(big);
+    @memset(big, 'a');
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.lua", .data = big });
+
+    var clock: clock_module.FakeClock = .{ .wall = 30_000 };
+    const policy = try policy_check.Policy.load(
+        gpa,
+        &.{"{\"rules\":[{\"deny\":\"file.read secret.lua\"}]}"},
+        .{ .home = root, .project = root, .workspace = root },
+    );
+    var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
+    defer gate.deinit();
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = root,
+        .caller = .{ .id = "sup:s_ref", .session = "s_ref", .cwd = root },
+        .reply_timeout_ms = 500,
+    });
+    defer coordination.deinit();
+    coordination.policy_gate = &gate;
+
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    // 1. Both code= and path= refuses (golden).
+    const r_both = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"code\":\"return 1\",\"path\":\"ok.lua\"}",
+    );
+    try testing.expect(r_both.failed);
+    try testing.expectEqualStrings("workflow.run: give exactly one of code or path", r_both.text);
+
+    // 2. Neither code= nor path= refuses (golden).
+    const r_neither = try coordination.workflow_call(arena, "{\"action\":\"run\"}");
+    try testing.expect(r_neither.failed);
+    try testing.expectEqualStrings(
+        "workflow.run: give exactly one of code or path",
+        r_neither.text,
+    );
+
+    // 3. Over-cap file refuses (golden).
+    const r_big = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"big.lua\"}",
+    );
+    try testing.expect(r_big.failed);
+    try testing.expectEqualStrings("workflow.run: code exceeds 64 KiB cap", r_big.text);
+
+    // 4. Denied by read policy refuses with the read tool's denial text (golden).
+    const r_deny = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"secret.lua\"}",
+    );
+    try testing.expect(r_deny.failed);
+    try testing.expectEqualStrings(
+        "Blocked by the global policy rule \"deny file.read secret.lua\".\n" ++
+            "[ymir guide] If the task needs this action: the rule refuses it in every form " ++
+            "(another tool, a script, a helper), so a retry fails too. Ask the user, or report " ++
+            "the block and go on with the rest.",
+        r_deny.text,
+    );
+
+    // 5. Untrusted tree refuses (golden).
+    coordination.coordinator.tree = .untrusted;
+    const r_untrusted = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"ok.lua\"}",
+    );
+    try testing.expect(r_untrusted.failed);
+    try testing.expectEqualStrings(
+        "workflow.run: untrusted working tree: cannot read program file",
+        r_untrusted.text,
+    );
+
+    // None of the refusals created a run row.
+    const runs = try db_module.run_load_all(coordination.db, arena);
+    try testing.expectEqual(@as(usize, 0), runs.len);
 }
 
 fn write_test_bundle(

@@ -126,6 +126,9 @@ pub const TOOL_CALL_BYTES_MAX = 120;
 const PLAN_SUMMARY_BYTES_MAX = 96;
 const STEP_TITLE_BYTES_MAX = 96;
 const HELD_BYTES_MAX = 96;
+const WORKFLOW_NAME_BYTES_MAX = 64;
+const WORKFLOW_VERB_BYTES_MAX = 32;
+const WORKFLOW_REASON_BYTES_MAX = 160;
 
 /// Inline bounded UTF-8 text slot.
 fn InlineText(comptime max_bytes: usize) type {
@@ -189,6 +192,13 @@ pub const Meta = struct {
     step_title: InlineText(STEP_TITLE_BYTES_MAX) = .{},
     /// What holds a queued or waiting worker (`held_reason`); empty: nothing named.
     held: InlineText(HELD_BYTES_MAX) = .{},
+    /// The workflow progress of a workflow run; false: none.
+    has_workflow: bool = false,
+    workflow_step: u32 = 0,
+    workflow_state: ?worker_activity.WorkflowState = null,
+    workflow_name: InlineText(WORKFLOW_NAME_BYTES_MAX) = .{},
+    workflow_verb: InlineText(WORKFLOW_VERB_BYTES_MAX) = .{},
+    workflow_reason: InlineText(WORKFLOW_REASON_BYTES_MAX) = .{},
 
     pub fn from_wire(data: wire.WorkerInfo) Meta {
         var meta: Meta = .{
@@ -228,6 +238,14 @@ pub const Meta = struct {
         const held_by = worker_activity.HeldBy.parse(data.held_by);
         if (held_by != .none and held_by != .user) meta.held.set(data.held_reason);
         if (data.step) |step| meta.step = @intCast(std.math.clamp(step, 0, std.math.maxInt(u32)));
+        if (data.workflow) |wf| {
+            meta.has_workflow = true;
+            meta.workflow_step = wf.step;
+            meta.workflow_state = worker_activity.WorkflowState.parse(wf.state);
+            meta.workflow_name.set(wf.name);
+            meta.workflow_verb.set(wf.verb);
+            meta.workflow_reason.set(wf.reason);
+        }
         const body = if (data.@"error".len > 0)
             data.@"error"
         else if (data.result.len > 0)
@@ -261,9 +279,9 @@ pub const Meta = struct {
         return meta;
     }
 
-    /// Whether `now_facts` produces a non-empty step detail line.
+    /// Whether `now_facts` produces a non-empty step or workflow detail line.
     pub fn has_now_detail(self: *const Meta) bool {
-        return self.step > 0 or self.step_title.len > 0;
+        return self.step > 0 or self.step_title.len > 0 or self.has_workflow;
     }
 
     /// What the worker does now, at the wall clock `wall_ms`, for its row and its tab.
@@ -283,6 +301,13 @@ pub const Meta = struct {
             .blocked_reason = self.result.get(),
             .step = self.step,
             .step_title = self.step_title.get(),
+            .workflow = if (self.has_workflow) .{
+                .name = self.workflow_name.get(),
+                .step = self.workflow_step,
+                .verb = self.workflow_verb.get(),
+                .state = self.workflow_state,
+                .reason = self.workflow_reason.get(),
+            } else null,
         };
     }
 
