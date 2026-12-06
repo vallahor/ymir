@@ -1572,10 +1572,8 @@ pub const ClaudeAgent = struct {
         ) orelse return MISSING_TEXT;
         const settings_path = if (claude.settings.len > 0) claude.config.settings_path else "";
         if (settings_path.len > 0) {
-            std.Io.Dir.cwd().writeFile(
-                claude.io,
-                .{ .sub_path = settings_path, .data = claude.settings },
-            ) catch return SETTINGS_FAILED_TEXT;
+            write_settings_no_follow(claude.io, settings_path, claude.settings) catch
+                return SETTINGS_FAILED_TEXT;
         }
         var argv_buffer: [ARGV_MAX][]const u8 = undefined;
         const argv = claude_argv(
@@ -1964,4 +1962,77 @@ test "runner claude: tool results: the known values are built again for the line
     const second = claude.outputs.items[1].tool_end.output;
     try testing.expect(std.mem.find(u8, second, "[secret: github_token]") != null);
     try testing.expect(std.mem.find(u8, second, token) == null);
+}
+
+const WriteSettingsError = error{
+    Unsupported,
+    NameTooLong,
+    SymLinkLoop,
+    IsDir,
+    AccessDenied,
+    FileNotFound,
+    Unexpected,
+} || std.Io.File.Writer.Error;
+
+/// Writes Claude's settings file without following a symlink at `path`.
+fn write_settings_no_follow(
+    io: std.Io,
+    path: []const u8,
+    data: []const u8,
+) WriteSettingsError!void {
+    if (IS_WINDOWS) return error.Unsupported;
+    const c = std.c;
+    const path_z = std.posix.toPosixPath(path) catch return error.NameTooLong;
+    const flags: c.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    };
+    const fd = open: for (0..16) |_| {
+        const opened = c.open(&path_z, flags, @as(c.mode_t, 0o600));
+        if (opened >= 0) break :open opened;
+        if (c.errno(opened) == .INTR) continue;
+        return switch (c.errno(opened)) {
+            .LOOP, .MLINK => error.SymLinkLoop,
+            .ISDIR => error.IsDir,
+            .ACCES, .PERM => error.AccessDenied,
+            .NOENT => error.FileNotFound,
+            else => error.Unexpected,
+        };
+    } else return error.Unexpected;
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    defer file.close(io);
+    try file.writeStreamingAll(io, data);
+}
+
+test "runner claude: writing settings refuses a symlink and leaves its target untouched" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(base);
+    try tmp.dir.writeFile(io, .{ .sub_path = "target.txt", .data = "original" });
+    try tmp.dir.symLink(io, "target.txt", "claude-settings.json", .{});
+
+    const link_path = try std.fs.path.join(testing.allocator, &.{ base, "claude-settings.json" });
+    defer testing.allocator.free(link_path);
+    try testing.expectError(
+        error.SymLinkLoop,
+        write_settings_no_follow(io, link_path, "{\"permissions\":{}}"),
+    );
+
+    const after = try tmp.dir.readFileAlloc(io, "target.txt", testing.allocator, .limited(64));
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings("original", after);
+
+    const normal_path = try std.fs.path.join(testing.allocator, &.{ base, "fresh.json" });
+    defer testing.allocator.free(normal_path);
+    try write_settings_no_follow(io, normal_path, "{\"ok\":true}");
+    const written = try tmp.dir.readFileAlloc(io, "fresh.json", testing.allocator, .limited(64));
+    defer testing.allocator.free(written);
+    try testing.expectEqualStrings("{\"ok\":true}", written);
 }

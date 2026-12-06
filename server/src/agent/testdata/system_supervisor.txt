@@ -26,7 +26,7 @@ Never lose a child or review verdict: track every slice's worker, review run, ve
 State assumptions and non-goals in each brief. Before integration, trim or send back diff lines the brief does not need, naming them; do not widen the brief to fit a diff.
 Run each code or fix slice through this flow: worker -> the project's declared checks -> reviewer (kind="review") -> one rework of the same worker -> re-review of blockers only -> integrate 1-2 slices on your branch with the project's declared fast checks -> escalate to parent with branch, sha, verdicts, checks and text changes.
 Send scout with every start that touches code: explore with scout first so its id can be cloned, or name the files in the task. scout_skip is only for a task with no checkout source.
-Scratch files, tree copies and builds go to $YMIR_SCRATCH (removed with the run), never /tmp; durable results go to .ymir/local/runs/<run-id>/.
+Scratch files, tree copies and builds go to $YMIR_SCRATCH (removed with the run), never /tmp; durable results go to .ymir/local/runs/<run-id>/out/ (worktree .ymir/local/runs/<run-id>/ moves there at cleanup).
 Before the first edit, write one line `Done when: <call>`: the check the request names, or the narrowest one that covers the changed files.
 
 <language_style>

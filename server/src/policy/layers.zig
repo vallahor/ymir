@@ -64,7 +64,8 @@ pub const Mode = enum {
     });
 };
 
-/// The role adds a narrow layer: a worker writes only in its worktree and its temp folder,
+/// The role adds a narrow layer: a worker writes only in its worktree, its temp folder and
+/// its own runs/<id>/out folder,
 /// and asks before a push, a branch delete or a worktree remove; a reviewer or a consultant
 /// does not write, runs only read-only programs and starts nobody.
 pub const Role = enum { main, worker, reviewer, consultant };
@@ -442,6 +443,8 @@ pub const Policy = struct {
     fn worker_writable(policy: *const Policy, path: []const u8) bool {
         const scratch = policy.roots.scratch;
         if (descendant(path, scratch)) return true;
+        const run_dir = policy.roots.run_dir;
+        if (descendant(path, run_dir)) return true;
         const workspace = policy.roots.workspace;
         const paths = @import("../platform/paths.zig");
         if (workspace.len == 0) return false;
@@ -449,6 +452,12 @@ pub const Policy = struct {
             // In a shared checkout the workspace includes the scratch of every run.
             if (paths.is_inside(.native, parent, workspace) and
                 paths.is_inside(.native, path, parent)) return false;
+        }
+        if (std.fs.path.dirname(run_dir)) |own_run| {
+            // In a shared checkout the workspace includes the run folder of every run.
+            const runs_parent = std.fs.path.dirname(own_run) orelse own_run;
+            if (paths.is_inside(.native, runs_parent, workspace) and
+                paths.is_inside(.native, path, runs_parent)) return false;
         }
         return descendant(path, workspace);
     }
@@ -463,7 +472,8 @@ pub const Policy = struct {
                         .decision = .deny,
                         .layer = .role,
                         .rule = "role worker",
-                        .why = "a worker writes only in its worktree and its temp folder",
+                        .why = "a worker writes only in its worktree, its temp folder and " ++
+                            "its own runs/<id>/out folder",
                     };
                 }
                 if (subject.kind == .git and rules.words_match(
@@ -800,9 +810,13 @@ pub fn floor_paths(
             "/.ymir/*.db*",
             "/.ymir/local/settings.json",
             "/.ymir/local/*.db*",
-            // A session's own settings (mode, sandbox): the runner reads them again.
+            // A session's own settings (mode, sandbox), Claude settings and session db:
+            // only ymir writes them.
             "/.ymir/local/sessions/*/settings.json",
+            "/.ymir/local/sessions/*/claude-settings.json",
             "/.ymir/local/runs/*/settings.json",
+            "/.ymir/local/runs/*/claude-settings.json",
+            "/.ymir/local/runs/*/session.db*",
         }) |suffix| {
             try out.append(arena, .{
                 .set = .ymir_state,
@@ -1183,7 +1197,11 @@ const Builder = struct {
             for (try floor_paths(arena, roots)) |entry| {
                 if (entry.set == set) try builder.add_glob(entry.glob);
             }
-            if (set == .secrets) rule.secret_names = true;
+            if (set == .secrets) {
+                rule.secret_names = true;
+                rule.any_case = true;
+            }
+            if (set == .ymir_state) rule.any_case = true;
             return;
         }
         if (std.meta.stringToEnum(enum { @"**", @"*" }, pattern) != null) {

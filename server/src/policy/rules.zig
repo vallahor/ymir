@@ -40,6 +40,9 @@ pub const Rule = struct {
     /// and the names match in any case, as the hard locks do: a case-insensitive volume (the
     /// macOS default) opens `.ENV` as `.env` and `~/.SSH` as `~/.ssh`.
     secret_names: bool = false,
+    /// Match file globs in any ASCII case (for `@secrets` and `@ymir_state` on case-insensitive
+    /// volumes).
+    any_case: bool = false,
     /// The word kinds: the pattern's words, a range of `Policy.words`.
     word_start: u32 = 0,
     word_count: u32 = 0,
@@ -385,7 +388,7 @@ pub fn rule_match(
             assert(rule.glob_start <= globs.len);
             assert(rule.glob_count <= globs.len - rule.glob_start);
             for (globs[rule.glob_start..][0..rule.glob_count]) |glob| {
-                const hit = if (rule.secret_names)
+                const hit = if (rule.any_case)
                     glob.match_any_case(target)
                 else
                     glob.match(target);

@@ -801,6 +801,13 @@ pub fn run(
     // redirect the permission. File actions already carry the resolved target.
     const scratch_project = if (worker_run != null) try paths.real_path(arena, io, root) else root;
     const run_scratch = try paths.run_file(arena, os, scratch_project, .scratch, session_id);
+    const run_folder = if (worker_run != null)
+        prepare_run_out_dir(io, try std.fs.path.join(arena, &.{
+            try paths.run_file(arena, os, scratch_project, .run, session_id),
+            "out",
+        }))
+    else
+        "";
     const account_home = paths.account_home(arena) catch return fail.send(
         out,
         session_id,
@@ -814,6 +821,7 @@ pub fn run(
         .workspace = if (worker_run != null) launch else root,
         .tmp = tmp,
         .scratch = run_scratch,
+        .run_dir = run_folder,
     };
     const security_word = init.environ_map.get("YMIR_SECURITY") orelse "";
     var mode_override: ?policy_layers.Mode = null;
@@ -920,6 +928,7 @@ pub fn run(
         .tree_trusted = workspace_trust.trusted,
         .walk_home = true,
         .scratch = run_scratch,
+        .run_dir = run_folder,
         .build_slots_dir = try std.fs.path.join(arena, &.{ layout.root, "build-slots" }),
     }) catch return fail.send(
         out,
@@ -1307,6 +1316,7 @@ pub fn run(
         .parts = .{
             .cwd = launch,
             .project_root = launch_root,
+            .run_dir = run_folder,
             .skills = try skill_catalog.prompt(arena, installed_skills),
             .date = (try arena.dupe(u8, session.rfc3339_ms(
                 &date_buffer,
@@ -4767,6 +4777,8 @@ const SessionTools = struct {
         /// The session's scratch folder (`.ymir/local/tmp/<id>`); empty: none. `start` makes
         /// it, and the shells may write in it.
         scratch: []const u8 = "",
+        /// The worker's own writable run output folder (`.ymir/local/runs/<id>/out`); empty: none.
+        run_dir: []const u8 = "",
         /// The host's build slots folder, shared by its runners; empty: no build slots.
         build_slots_dir: []const u8 = "",
     };
@@ -4843,10 +4855,17 @@ const SessionTools = struct {
         if (inputs.scratch.len > 0) std.Io.Dir.cwd().createDirPath(io, inputs.scratch) catch |err| {
             std.log.warn("sandbox: the scratch folder was not made: {t}", .{err});
         };
+        // A reviewer writes only its scratch and the build folders: no run output grant.
         const trees = if (inputs.policy.role == .reviewer)
             try Profile.reviewer_trees(arena, io, inputs.root, inputs.scratch)
         else
-            try Profile.session_trees(arena, io, inputs.root, inputs.scratch);
+            try Profile.session_trees(
+                arena,
+                io,
+                inputs.root,
+                inputs.scratch,
+                prepare_run_out_dir(io, inputs.run_dir),
+            );
         var written = try Profile.level_inputs(arena, level, trees, inputs.scratch);
         if (inputs.policy.role == .reviewer) written.writes_open = false;
         const profile = try Profile.build(arena, io, .{
@@ -17252,6 +17271,79 @@ test "runner: codex-oauth with no env token takes the Codex CLI login and lists 
     models.clear_provider_catalogs();
     _ = try models.model_rows(arena, .session);
     try testing.expectEqual(reads_before_revoke, fake_codex.reads);
+}
+
+/// Creates `<project>/.ymir/local/runs/<id>/out` host-side without following symlinks, or drops
+/// the grant (returning `""`) if creation fails.
+fn prepare_run_out_dir(io: std.Io, out_path: []const u8) []const u8 {
+    if (out_path.len == 0) return "";
+    ensure_run_out_dir(io, out_path) catch |err| {
+        std.log.warn("sandbox: the run output folder was not made: {t}", .{err});
+        return "";
+    };
+    return out_path;
+}
+
+/// Creates `<project>/.ymir/local/runs/<id>/out` host-side without following symlinks.
+fn ensure_run_out_dir(io: std.Io, out_path: []const u8) !void {
+    const parent = std.fs.path.dirname(out_path) orelse return error.BadPathName;
+    const leaf = std.fs.path.basename(out_path);
+    if (leaf.len == 0 or std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, ".."))
+        return error.BadPathName;
+    try std.Io.Dir.cwd().createDirPath(io, parent);
+    const parent_stat = try std.Io.Dir.cwd().statFile(io, parent, .{ .follow_symlinks = false });
+    if (parent_stat.kind != .directory) return error.NotDir;
+    var parent_dir = try std.Io.Dir.cwd().openDir(io, parent, .{ .follow_symlinks = false });
+    defer parent_dir.close(io);
+    parent_dir.createDir(io, leaf, .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {
+            const leaf_stat = try parent_dir.statFile(io, leaf, .{ .follow_symlinks = false });
+            if (leaf_stat.kind != .directory) return error.SymLinkLoop;
+        },
+        else => return err,
+    };
+}
+
+test "runner process: ensure_run_out_dir creates out and refuses a symlink" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(base);
+
+    const normal_out = try std.fs.path.join(testing.allocator, &.{ base, "runs/yw_1/out" });
+    defer testing.allocator.free(normal_out);
+    try ensure_run_out_dir(io, normal_out);
+    const stat = try std.Io.Dir.cwd().statFile(io, normal_out, .{ .follow_symlinks = false });
+    try testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
+    // Idempotent when already a real directory.
+    try ensure_run_out_dir(io, normal_out);
+
+    // Symlink at `out` is refused without following it.
+    try tmp.dir.createDirPath(io, "runs/yw_2");
+    const target = try std.fs.path.join(testing.allocator, &.{ base, "outside" });
+    defer testing.allocator.free(target);
+    try tmp.dir.symLink(io, target, "runs/yw_2/out", .{});
+    const link_out = try std.fs.path.join(testing.allocator, &.{ base, "runs/yw_2/out" });
+    defer testing.allocator.free(link_out);
+    try testing.expectError(error.SymLinkLoop, ensure_run_out_dir(io, link_out));
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().statFile(io, target, .{ .follow_symlinks = false }),
+    );
+    // Dropping the grant returns "" and omits the Run output folder tail line.
+    const dropped = prepare_run_out_dir(io, link_out);
+    try testing.expectEqualStrings("", dropped);
+    var tail: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer tail.deinit();
+    try prompt.write_tail(&tail.writer, .{
+        .cwd = base,
+        .project_root = base,
+        .run_dir = dropped,
+        .date = "2026-12-06",
+    });
+    try testing.expect(std.mem.find(u8, tail.written(), "Run output folder:") == null);
 }
 
 fn attach_backlog_project(

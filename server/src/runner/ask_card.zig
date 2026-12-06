@@ -1186,7 +1186,7 @@ test "ask card: a question that names an answered backlog item gets its answer a
     const approved = (try backlog.add(
         planner_db,
         "p1",
-        .{ .kind = .question, .text = "Use SQLite?" },
+        .{ .kind = .question, .text = "Use SQLite?", .actor = .user },
         1,
     )).ok;
     _ = try backlog.answer(
@@ -1199,14 +1199,14 @@ test "ask card: a question that names an answered backlog item gets its answer a
     const rejected = (try backlog.add(
         planner_db,
         "p1",
-        .{ .kind = .question, .text = "Drop Windows?" },
+        .{ .kind = .question, .text = "Drop Windows?", .actor = .user },
         3,
     )).ok;
     _ = try backlog.answer(planner_db, "p1", rejected, .{ .verdict = .rejected }, 4);
     const open = (try backlog.add(
         planner_db,
         "p1",
-        .{ .kind = .question, .text = "Ship Friday?" },
+        .{ .kind = .question, .text = "Ship Friday?", .actor = .user },
         5,
     )).ok;
     var fake_clock: clock_module.FakeClock = .{ .wall = 10 };

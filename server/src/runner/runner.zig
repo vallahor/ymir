@@ -387,9 +387,7 @@ const SANDBOX_LEVEL_CHOICES = choices: {
     break :choices text;
 };
 /// The author `via` of a prompt that an agent wrote (a worker's task).
-pub const AGENT_VIA = "agent";
-/// The author `via` prefix of a text that another session sent.
-const SESSION_VIA_PREFIX = "session:";
+pub const AGENT_VIA = protocol.Author.AGENT_VIA;
 /// The `x-ymir/status_key` of the header line of the two switches (mode and sandbox).
 const SWITCHES_STATUS_KEY = "switches";
 /// A `turn/start` text that starts with this and is not a command of the runner is a client's
@@ -489,8 +487,7 @@ fn command_rest(text: []const u8, command: []const u8) ?[]const u8 {
 
 /// An agent wrote the text: a worker's task, or a message of another session.
 fn agent_author(author: protocol.Author) bool {
-    return std.mem.eql(u8, author.via, AGENT_VIA) or
-        std.mem.startsWith(u8, author.via, SESSION_VIA_PREFIX);
+    return author.is_agent();
 }
 
 pub const OpenError = error{
@@ -3916,7 +3913,12 @@ fn backlog_refused(
                 "rejected, done, blocked, queued, in_lane, dropped or all)",
             .{item},
         )),
-        .empty_text, .too_long, .drop_requires_decision, .user_only => runner.reply_kind(
+        .empty_text,
+        .too_long,
+        .drop_requires_decision,
+        .user_only,
+        .said_host_only,
+        => runner.reply_kind(
             id,
             .invalid_params,
             refusal.text(),

@@ -125,7 +125,7 @@ test "branch ledger: run ending 2 commits ahead records merge_pending in project
     try testing.expectEqual(@as(?branch_ledger.Verdict, null), row.verdict);
 }
 
-test "branch ledger: merge sets merged through cleanup and writes bundle on branch delete" {
+test "branch ledger: merge sets merged through cleanup and skips bundle when merged" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -207,9 +207,11 @@ test "branch ledger: merge sets merged through cleanup and writes bundle on bran
 
     const after = (try branch_ledger.get(db, arena, "yw_m1")) orelse return error.MissingRow;
     try testing.expectEqual(branch_ledger.Disposition.merged, after.disposition);
-    try testing.expect(after.bundle.len > 0);
-    const stat = try Io.Dir.cwd().statFile(io, after.bundle, .{});
-    try testing.expect(stat.size > 0);
+    try testing.expectEqualStrings(facts.head, after.tip);
+    try testing.expectEqualStrings("", after.bundle);
+    var bbuf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const bpath = branch_ledger.bundle_path_for(&bbuf, root, "yw_m1").?;
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, bpath, .{}));
 }
 
 test "branch ledger: purge removes run row, keeps branch row and run folder until final" {
@@ -300,29 +302,60 @@ test "branch ledger: branch delete with no bundle is refused; with bundle writes
 
     const wt_dir = try std.fs.path.join(arena, &.{ root, "wt_del" });
     try git_run(io, gpa, root, &.{ "worktree", "add", "-q", "-b", "ymir/yw_del", wt_dir, "main" });
+    const f1 = try std.fs.path.join(arena, &.{ wt_dir, "ahead.txt" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = f1, .data = "ahead\n" });
+    try git_run(io, gpa, wt_dir, &.{ "add", "ahead.txt" });
+    try git_run(io, gpa, wt_dir, &.{ "commit", "-q", "-m", "ahead" });
 
     const memory = try arena.alloc(u8, 128 * 1024);
 
     // 1. Direct branch delete without bundle path is refused; branch stays.
     try testing.expectError(
         error.NoBundlePath,
-        branch_ledger.delete_branch_with_bundle(io, memory, root, "ymir/yw_del", "", true),
+        branch_ledger.delete_branch_with_bundle(
+            io,
+            memory,
+            root,
+            "ymir/yw_del",
+            "",
+            .{ .base = "main" },
+            true,
+        ),
     );
     try testing.expect(try git_branch_exists(io, gpa, root, "ymir/yw_del"));
 
-    // 2. cleanup.remove without bundle path is refused; branch stays.
-    const refused = try cleanup.remove(io, memory, root, wt_dir, "ymir/yw_del", "", false);
+    // 2. cleanup.remove without bundle path is refused; worktree and branch stay.
+    const refused = try cleanup.remove(
+        io,
+        memory,
+        root,
+        wt_dir,
+        "ymir/yw_del",
+        "",
+        .{ .base = "main" },
+        true,
+    );
     try testing.expectEqual(cleanup.Outcome{ .refused = .no_bundle }, refused);
     try testing.expect(try git_branch_exists(io, gpa, root, "ymir/yw_del"));
 
-    // 3. cleanup.remove WITH a bundle path writes the bundle and deletes the branch.
+    // 3. cleanup.remove WITH a bundle path writes a verified bundle and deletes the branch.
     var bundle_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
     const bundle_path = branch_ledger.bundle_path_for(&bundle_buf, root, "yw_del").?;
-    const ok = try cleanup.remove(io, memory, root, wt_dir, "ymir/yw_del", bundle_path, false);
+    const ok = try cleanup.remove(
+        io,
+        memory,
+        root,
+        wt_dir,
+        "ymir/yw_del",
+        bundle_path,
+        .{ .base = "main" },
+        true,
+    );
     try testing.expectEqual(cleanup.Outcome{ .removed = true }, ok);
     try testing.expect(!(try git_branch_exists(io, gpa, root, "ymir/yw_del")));
     const stat = try Io.Dir.cwd().statFile(io, bundle_path, .{});
     try testing.expect(stat.size > 0);
+    try branch_ledger.verify_bundle(io, memory, root, bundle_path);
 }
 
 test "branch ledger: query{from=branches} and model disposition rules" {
@@ -359,16 +392,33 @@ test "branch ledger: query{from=branches} and model disposition rules" {
     // Model cannot set host-only dispositions or empty reason.
     try testing.expectError(
         error.DispositionNotAllowed,
-        branch_ledger.set_disposition(db, "yw_q1", .merged, "sup:s1", "nope", 1_700_000_001_000),
+        branch_ledger.set_disposition(
+            db,
+            io,
+            "yw_q1",
+            .merged,
+            "sup:s1",
+            "nope",
+            1_700_000_001_000,
+        ),
     );
     try testing.expectError(
         error.ReasonRequired,
-        branch_ledger.set_disposition(db, "yw_q1", .rejected, "sup:s1", "   ", 1_700_000_001_000),
+        branch_ledger.set_disposition(
+            db,
+            io,
+            "yw_q1",
+            .rejected,
+            "sup:s1",
+            "   ",
+            1_700_000_001_000,
+        ),
     );
 
     // Model sets held_for_user with a reason.
     try testing.expect(try branch_ledger.set_disposition(
         db,
+        io,
         "yw_q1",
         .held_for_user,
         "sup:s1",
@@ -478,4 +528,318 @@ test "KEEP-S6: review run end files branch verdict from done status and summary"
     try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row2.verdict);
     try testing.expectEqualStrings("all checks green", row2.verdict_text);
     try testing.expectEqualStrings("yw_rev2", row2.verdict_run);
+}
+
+fn init_test_repo(
+    io: Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    root: []const u8,
+) !void {
+    try git_run(io, gpa, root, &.{ "init", "-q", "-b", "main" });
+    try git_run(io, gpa, root, &.{ "config", "user.email", "test@ymir.local" });
+    try git_run(io, gpa, root, &.{ "config", "user.name", "Test" });
+    const base_file = try std.fs.path.join(arena, &.{ root, "base.txt" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = base_file, .data = "base\n" });
+    try git_run(io, gpa, root, &.{ "add", "base.txt" });
+    try git_run(io, gpa, root, &.{ "commit", "-q", "-m", "base" });
+}
+
+test "branch ledger: A1 bundle holds only base..tip without base objects" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try init_test_repo(io, gpa, arena, root);
+
+    // Commit a 512 KiB incompressible blob on main (base).
+    const big = try arena.alloc(u8, 512 * 1024);
+    var prng = std.Random.DefaultPrng.init(0x5eed1234);
+    prng.fill(big);
+    const big_path = try std.fs.path.join(arena, &.{ root, "big.bin" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = big_path, .data = big });
+    try git_run(io, gpa, root, &.{ "add", "big.bin" });
+    try git_run(io, gpa, root, &.{ "commit", "-q", "-m", "large base history" });
+
+    // Create a branch with one tiny commit ahead of main.
+    const wt_dir = try std.fs.path.join(arena, &.{ root, "wt_a1" });
+    try git_run(io, gpa, root, &.{ "worktree", "add", "-q", "-b", "ymir/yw_a1", wt_dir, "main" });
+    const small_path = try std.fs.path.join(arena, &.{ wt_dir, "small.txt" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = small_path, .data = "tiny change\n" });
+    try git_run(io, gpa, wt_dir, &.{ "add", "small.txt" });
+    try git_run(io, gpa, wt_dir, &.{ "commit", "-q", "-m", "tiny" });
+
+    const memory = try arena.alloc(u8, 128 * 1024);
+    var bundle_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const bundle_path = branch_ledger.bundle_path_for(&bundle_buf, root, "yw_a1").?;
+    const outcome = try branch_ledger.create_bundle(
+        io,
+        memory,
+        root,
+        "ymir/yw_a1",
+        bundle_path,
+        .{ .base = "main" },
+    );
+    try testing.expectEqual(branch_ledger.BundleOutcome.written, outcome);
+
+    const stat = try Io.Dir.cwd().statFile(io, bundle_path, .{});
+    // Bounded to base..tip: must not contain the 512 KiB base blob.
+    try testing.expect(stat.size > 0);
+    try testing.expect(stat.size < 64 * 1024);
+
+    // Clone at main (base) and verify the bundle against that clone.
+    const clone_dir = try std.fs.path.join(arena, &.{ root, "clone_at_base" });
+    try git_run(io, gpa, root, &.{ "clone", "-q", "--branch", "main", root, clone_dir });
+    try branch_ledger.verify_bundle(io, memory, clone_dir, bundle_path);
+
+    // An unrelated empty repo lacks the base prerequisite, so verify must fail.
+    const other_dir = try std.fs.path.join(arena, &.{ root, "unrelated_repo" });
+    try Io.Dir.cwd().createDirPath(io, other_dir);
+    try git_run(io, gpa, other_dir, &.{ "init", "-q", "-b", "main" });
+    try testing.expectError(
+        error.BundleVerifyFailed,
+        branch_ledger.verify_bundle(io, memory, other_dir, bundle_path),
+    );
+}
+
+test "branch ledger: A2 verify_bundle rejects corrupt bundle and refusal text is clear" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try init_test_repo(io, gpa, arena, root);
+    const corrupt = try std.fs.path.join(arena, &.{ root, "corrupt.bundle" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = corrupt, .data = "not a git bundle\n" });
+
+    const memory = try arena.alloc(u8, 128 * 1024);
+    try testing.expectError(
+        error.BundleVerifyFailed,
+        branch_ledger.verify_bundle(io, memory, root, corrupt),
+    );
+    try testing.expectEqualStrings(
+        "branch delete refused: git bundle verification failed",
+        branch_ledger.bundle_refusal_text(error.BundleVerifyFailed),
+    );
+    var err_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        "branch delete refused: git bundle verification failed",
+        (@as(cleanup.Refused, .bundle_verify_failed)).text(&err_buf),
+    );
+}
+
+test "branch ledger: A3 empty base..tip skips bundle and deletes branch cleanly" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try init_test_repo(io, gpa, arena, root);
+    const wt_dir = try std.fs.path.join(arena, &.{ root, "wt_a3" });
+    try git_run(io, gpa, root, &.{ "worktree", "add", "-q", "-b", "ymir/yw_a3", wt_dir, "main" });
+
+    const memory = try arena.alloc(u8, 128 * 1024);
+    var bundle_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const bundle_path = branch_ledger.bundle_path_for(&bundle_buf, root, "yw_a3").?;
+    const outcome = try cleanup.remove(
+        io,
+        memory,
+        root,
+        wt_dir,
+        "ymir/yw_a3",
+        bundle_path,
+        .{ .base = "main" },
+        false,
+    );
+    try testing.expectEqual(cleanup.Outcome{ .removed = true }, outcome);
+    try testing.expect(!(try git_branch_exists(io, gpa, root, "ymir/yw_a3")));
+    // 0 commits ahead of base: no bundle file should be written.
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, bundle_path, .{}));
+}
+
+test "branch ledger: A4 merged deletes bundle; rejected, superseded, and held keep it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    const cases = [_]struct {
+        id: []const u8,
+        disp: branch_ledger.Disposition,
+        expect_kept: bool,
+    }{
+        .{ .id = "yw_r_held", .disp = .held_for_user, .expect_kept = true },
+        .{ .id = "yw_r_rej", .disp = .rejected, .expect_kept = true },
+        .{ .id = "yw_r_sup", .disp = .superseded, .expect_kept = true },
+        .{ .id = "yw_r_mrg", .disp = .merged, .expect_kept = false },
+    };
+
+    for (cases) |c| {
+        var bbuf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+        const bpath = branch_ledger.bundle_path_for(&bbuf, root, c.id).?;
+        try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(bpath).?);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = bpath, .data = "dummy bundle" });
+        try branch_ledger.record_run_end(
+            db,
+            c.id,
+            "ymir/test",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            1,
+            1_700_000_000_000,
+        );
+        try testing.expect(try branch_ledger.set_bundle(db, c.id, bpath));
+
+        if (c.disp == .merged) {
+            try testing.expect(try branch_ledger.mark_merged(db, io, c.id, 1_700_000_001_000));
+        } else {
+            try testing.expect(try branch_ledger.set_disposition(
+                db,
+                io,
+                c.id,
+                c.disp,
+                "sup:s1",
+                "reason",
+                1_700_000_001_000,
+            ));
+        }
+
+        const row = (try branch_ledger.get(db, arena, c.id)) orelse return error.MissingRow;
+        if (c.expect_kept) {
+            try testing.expectEqualStrings(bpath, row.bundle);
+            _ = try Io.Dir.cwd().statFile(io, bpath, .{});
+        } else {
+            try testing.expectEqualStrings("", row.bundle);
+            try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, bpath, .{}));
+        }
+    }
+}
+
+test "branch ledger: A4 oversized bundle is refused and keeps worktree and branch" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqual(@as(u64, 64 * 1024 * 1024), branch_ledger.BUNDLE_BYTES_MAX);
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try init_test_repo(io, gpa, arena, root);
+    const wt_dir = try std.fs.path.join(arena, &.{ root, "wt_big" });
+    try git_run(io, gpa, root, &.{ "worktree", "add", "-q", "-b", "ymir/yw_big", wt_dir, "main" });
+
+    const payload = try arena.alloc(u8, 16 * 1024);
+    var prng = std.Random.DefaultPrng.init(0xbeefcafe);
+    prng.fill(payload);
+    const f1 = try std.fs.path.join(arena, &.{ wt_dir, "payload.bin" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = f1, .data = payload });
+    try git_run(io, gpa, wt_dir, &.{ "add", "payload.bin" });
+    try git_run(io, gpa, wt_dir, &.{ "commit", "-q", "-m", "payload" });
+
+    const memory = try arena.alloc(u8, 128 * 1024);
+    var bundle_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const bundle_path = branch_ledger.bundle_path_for(&bundle_buf, root, "yw_big").?;
+
+    const outcome = try cleanup.remove(
+        io,
+        memory,
+        root,
+        wt_dir,
+        "ymir/yw_big",
+        bundle_path,
+        .{ .base = "main", .max_bytes = 1024 },
+        true,
+    );
+    try testing.expectEqual(cleanup.Outcome{ .refused = .bundle_too_large }, outcome);
+    var err_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        "branch delete refused: git bundle exceeds the 64 MiB limit",
+        outcome.refused.text(&err_buf),
+    );
+    // Oversized bundle file was removed; worktree and branch both stay intact.
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, bundle_path, .{}));
+    _ = try Io.Dir.cwd().statFile(io, wt_dir, .{});
+    try testing.expect(try git_branch_exists(io, gpa, root, "ymir/yw_big"));
+}
+
+test "branch ledger: A5 force discard bundles before removing worktree or branch" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try init_test_repo(io, gpa, arena, root);
+
+    const wt_dir = try std.fs.path.join(arena, &.{ root, "wt_a5" });
+    try git_run(io, gpa, root, &.{ "worktree", "add", "-q", "-b", "ymir/yw_a5", wt_dir, "main" });
+    const f1 = try std.fs.path.join(arena, &.{ wt_dir, "work.txt" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = f1, .data = "unmerged work\n" });
+    try git_run(io, gpa, wt_dir, &.{ "add", "work.txt" });
+    try git_run(io, gpa, wt_dir, &.{ "commit", "-q", "-m", "unmerged" });
+
+    // 1. Point bundle_path at an existing directory so git bundle create fails.
+    const bad_bundle_dir = try std.fs.path.join(arena, &.{ root, "not_a_file_dir" });
+    try Io.Dir.cwd().createDirPath(io, bad_bundle_dir);
+
+    const memory = try arena.alloc(u8, 128 * 1024);
+    const refused = try cleanup.remove(
+        io,
+        memory,
+        root,
+        wt_dir,
+        "ymir/yw_a5",
+        bad_bundle_dir,
+        .{ .base = "main" },
+        true,
+    );
+    try testing.expectEqual(cleanup.Outcome{ .refused = .no_bundle }, refused);
+    // Worktree AND branch must both still exist!
+    _ = try Io.Dir.cwd().statFile(io, wt_dir, .{});
+    try testing.expect(try git_branch_exists(io, gpa, root, "ymir/yw_a5"));
+
+    // 2. With a valid bundle path, force discard writes+verifies bundle, then removes both.
+    var bundle_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const bundle_path = branch_ledger.bundle_path_for(&bundle_buf, root, "yw_a5").?;
+    const ok = try cleanup.remove(
+        io,
+        memory,
+        root,
+        wt_dir,
+        "ymir/yw_a5",
+        bundle_path,
+        .{ .base = "main" },
+        true,
+    );
+    try testing.expectEqual(cleanup.Outcome{ .removed = true }, ok);
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, wt_dir, .{}));
+    try testing.expect(!(try git_branch_exists(io, gpa, root, "ymir/yw_a5")));
+    try branch_ledger.verify_bundle(io, memory, root, bundle_path);
 }

@@ -25,7 +25,7 @@ Report blockers and review-ready results, not routine approval requests. Use pus
 Trace every changed line to the brief. Remove only orphans your change created. Put assumptions and unrelated defects in the final report, not the diff.
 Every answer re-reads your whole context, so take fewer turns: put all the independent reads and searches you need
 next in one answer.
-Scratch files, tree copies and builds go to $YMIR_SCRATCH (removed with the run), never /tmp; durable results go to .ymir/local/runs/<run-id>/.
+Scratch files, tree copies and builds go to $YMIR_SCRATCH (removed with the run), never /tmp; durable results go to .ymir/local/runs/<run-id>/out/ (worktree .ymir/local/runs/<run-id>/ moves there at cleanup).
 Before the first edit, write one line `Done when: <call>`: the check the request names, or the narrowest one that covers the changed files.
 
 <language_style>

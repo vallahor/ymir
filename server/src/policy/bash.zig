@@ -317,7 +317,9 @@ const Lexer = struct {
                     while (lexer.at < text.len and text[lexer.at] != '"') {
                         if (text[lexer.at] == '\\' and lexer.at + 1 < text.len) {
                             // Bash removes `\` + newline in double quotes: a line join.
-                            if (text[lexer.at + 1] != '\n') try out.append(arena, text[lexer.at + 1]);
+                            if (text[lexer.at + 1] != '\n') {
+                                try out.append(arena, text[lexer.at + 1]);
+                            }
                             lexer.at += 2;
                             continue;
                         }
@@ -761,6 +763,8 @@ const Option = enum {
     @"-O",
     @"--output",
     @"--output-document",
+    @"-t",
+    @"--target-directory",
     @"--recursive",
     @"--force",
     @"--staged",
@@ -1358,6 +1362,19 @@ fn file_actions(
         {
             if (i + 1 < args.len) try writes.append(parser.arena, args[i + 1]);
             skip_next = true;
+            continue;
+        }
+        if ((program == .cp or program == .mv or program == .install or program == .ln) and
+            (known == .@"-t" or known == .@"--target-directory"))
+        {
+            if (i + 1 < args.len) try writes.append(parser.arena, args[i + 1]);
+            skip_next = true;
+            continue;
+        }
+        if ((program == .cp or program == .mv or program == .install or program == .ln) and
+            std.mem.startsWith(u8, arg, "--target-directory="))
+        {
+            try writes.append(parser.arena, arg["--target-directory=".len..]);
             continue;
         }
         if (program == .dd and std.mem.startsWith(u8, arg, "of=")) {
