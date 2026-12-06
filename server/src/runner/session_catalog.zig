@@ -6380,6 +6380,7 @@ test "explore reference: the result and guide give only one filled template" {
     const arena = project.memory.allocator();
     const cwd = try project.fixture.dir.realPathFileAlloc(testing.io, "repo", arena);
     try reference_explore_files(&project);
+    try project.write("src/b/b.odin", "package b\n\nmore :: proc() {\n\t_ = add_two(2)\n}\n");
     for ([_]bool{ true, false }) |on| {
         try project.start();
         defer project.session.deinit();

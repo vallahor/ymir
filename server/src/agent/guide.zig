@@ -22,6 +22,7 @@ const tree_print = @import("tree_print.zig");
 const helpers = @import("../codemode/helpers.zig");
 const effort_escalate = @import("effort_escalate.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
+const model_text = @import("../harness/model_text.zig");
 const Tools = @import("tools.zig").Tools;
 
 gpa: Allocator,
@@ -96,8 +97,8 @@ pub const PAIR_BYTES_MAX = 120;
 /// Search: more hits is an exhaustive job, where grep is right.
 pub const HITS_MAX = 40;
 /// Body: the definitions the hint names at most, in at most this many files.
-pub const DEFS_MAX = 3;
-pub const FILES_MAX = 2;
+pub const DEFS_MAX = model_text.BODY_DEFS_MAX;
+pub const FILES_MAX = model_text.BODY_FILES_MAX;
 /// Wait: the shortest sleep in seconds, and the shortest wait_for timeout.
 pub const SLEEP_MIN = 5;
 pub const WAIT_MIN = 120;
@@ -1321,6 +1322,7 @@ fn hint_body(arena: Allocator, calls: []const Call) error{OutOfMemory}![]const u
         if (expand == .bool or (expand == .string and expand.string.len > 0)) return "";
     }
     if (bool_of(args, "body")) return "";
+    if (model_text.is_body_report(call.text)) return "";
     const snippet = try definitions(arena, call.text, text_of(args, "path"));
     if (snippet.len == 0) return "";
     return format_text(arena, "{s}\n{s}", .{ TEXT.get(.body), snippet });
@@ -1334,11 +1336,7 @@ fn definitions(
     text: []const u8,
     one_path: []const u8,
 ) error{OutOfMemory}![]const u8 {
-    var files: [FILES_MAX][]const u8 = undefined;
-    var names: [FILES_MAX][DEFS_MAX][]const u8 = undefined;
-    var name_counts: [FILES_MAX]usize = @splat(0);
-    var file_count: usize = 0;
-    var total: usize = 0;
+    var targets: model_text.BodyTargets = .{};
     var group = one_path;
     var source_lines = std.mem.splitScalar(u8, text, '\n');
     while (source_lines.next()) |line| {
@@ -1373,33 +1371,17 @@ fn definitions(
                 path = line[0..colon];
             }
         }
-        if (path.len == 0) continue;
-        var file_index: ?usize = null;
-        for (files[0..file_count], 0..) |known, index| if (eql(known, path)) {
-            file_index = index;
-        };
-        if (file_index == null) {
-            if (file_count == FILES_MAX) return "";
-            files[file_count] = path;
-            file_index = file_count;
-            file_count += 1;
-        }
-        const fi = file_index.?;
-        if (contains(names[fi][0..name_counts[fi]], name)) continue;
-        total += 1;
-        if (total > DEFS_MAX) return "";
-        names[fi][name_counts[fi]] = name;
-        name_counts[fi] += 1;
+        if (!targets.add(path, name)) return "";
     }
-    if (total == 0) return "";
+    if (!targets.ok()) return "";
     var out: Writer.Allocating = .init(arena);
     const w = &out.writer;
-    for (files[0..file_count], 0..) |path, index| {
+    for (targets.files[0..targets.file_count], 0..) |path, index| {
         if (index > 0) w.writeByte('\n') catch return error.OutOfMemory;
         w.writeAll("text(tools.read{path=") catch return error.OutOfMemory;
         quote(w, path) catch return error.OutOfMemory;
         w.writeAll(", symbols={") catch return error.OutOfMemory;
-        for (names[index][0..name_counts[index]], 0..) |name, k| {
+        for (targets.names[index][0..targets.name_counts[index]], 0..) |name, k| {
             if (k > 0) w.writeAll(", ") catch return error.OutOfMemory;
             quote(w, name) catch return error.OutOfMemory;
         }
@@ -2218,6 +2200,15 @@ test "guide: Body reads 1 to 3 enclosing definitions by name; more gives none" {
     try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &four));
     const then_read = [_]Call{ two[0], .{ .name = "read", .args = "{\"path\":\"src/a.zig\"}" } };
     try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &then_read));
+    const already_bodies = [_]Call{.{
+        .name = "grep",
+        .args = "{\"pattern\":\"send\"}",
+        .text = "run · src/a.zig:5-20 · 16 lines\n" ++
+            "     5\tfn run() void {\n" ++
+            "    10\t    // src/a.zig:10: send()  [in run 5-20]\n" ++
+            "    20\t}\n",
+    }};
+    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &already_bodies));
 }
 
 // reference: src/agent_core/guide_hint_test.odin:171
