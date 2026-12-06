@@ -779,3 +779,97 @@ test "workflow W1.16: workflow globals exclude store, string.dump, and coroutine
     try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
     try testing.expectEqualStrings("closed", s.actor.get(wf_idx).result);
 }
+
+test "workflow W2: simple.lua example reaches done in rig" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const code = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        "examples/workflows/simple.lua",
+        gpa,
+        .limited(run_module.WORKFLOW_CODE_MAX),
+    );
+    defer gpa.free(code);
+
+    const wf = try make_workflow("yw_0000000000000201", "sup:s1", "ex-simple", code);
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+
+    const child_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+    try s.send(.{ .turn_ended = .{ .run = child_idx, .end = .{ .done = "patch ready" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("patch ready", s.actor.get(wf_idx).result);
+}
+
+test "workflow W2: review_loop.lua example reaches done with rework on changes" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const code = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        "examples/workflows/review_loop.lua",
+        gpa,
+        .limited(run_module.WORKFLOW_CODE_MAX),
+    );
+    defer gpa.free(code);
+
+    const wf = try make_workflow("yw_0000000000000202", "sup:s1", "ex-review", code);
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+
+    // 1. Coder finishes -> reviewer starts.
+    const coder_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+    try s.send(.{ .turn_ended = .{ .run = coder_idx, .end = .{ .done = "v1 code" } } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+
+    // 2. Reviewer requests changes -> rework child starts.
+    const rev_idx = s.actor.find(rig.runners.spawned.items[1]).?;
+    try s.send(.{ .turn_ended = .{ .run = rev_idx, .end = .{ .done = "changes: add test" } } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 3), rig.runners.spawned.items.len);
+
+    // 3. Rework child finishes -> workflow done with reworked result.
+    const fix_idx = s.actor.find(rig.runners.spawned.items[2]).?;
+    try s.send(.{ .turn_ended = .{ .run = fix_idx, .end = .{ .done = "v2 fixed" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("v2 fixed", s.actor.get(wf_idx).result);
+}
+
+test "workflow W2: parallel_lanes.lua example reaches done in rig" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const code = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        "examples/workflows/parallel_lanes.lua",
+        gpa,
+        .limited(run_module.WORKFLOW_CODE_MAX),
+    );
+    defer gpa.free(code);
+
+    const wf = try make_workflow("yw_0000000000000203", "sup:s1", "ex-parallel", code);
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+
+    const a_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+    const b_idx = s.actor.find(rig.runners.spawned.items[1]).?;
+    try s.send(.{ .turn_ended = .{ .run = a_idx, .end = .{ .done = "lane A ok" } } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try s.send(.{ .turn_ended = .{ .run = b_idx, .end = .{ .done = "lane B ok" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("lane A ok; lane B ok", s.actor.get(wf_idx).result);
+}

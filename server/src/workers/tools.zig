@@ -469,10 +469,10 @@ pub const TOOLS = [_]Tool{
         .description = "Start or resume a durable workflow run (action: run or resume).",
         .schema_json = "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{" ++
             "\"action\":{\"type\":\"string\",\"enum\":[\"run\",\"resume\"]}," ++
-            "\"code\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}," ++
-            "\"args\":{},\"ref\":{\"type\":\"string\"}}}",
+            "\"code\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}," ++
+            "\"name\":{\"type\":\"string\"},\"args\":{},\"ref\":{\"type\":\"string\"}}}",
         .effect = .agents,
-        .fields = &.{ "action", "code", "name", "args", "ref" },
+        .fields = &.{ "action", "code", "path", "name", "args", "ref" },
         .strict = true,
     },
     .{

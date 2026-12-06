@@ -48,6 +48,7 @@ const settings_layers = @import("../settings/layers.zig");
 const policy_layers = @import("../policy/layers.zig");
 const agent_module = @import("agent.zig");
 const policy_check = @import("../policy/check.zig");
+const PolicyGate = @import("../policy/gate.zig");
 const proc_stacks = @import("../platform/proc_stacks.zig");
 const builtin = @import("builtin");
 const Procs = @import("../harness/procs.zig");
@@ -104,6 +105,8 @@ script_wait_request_bytes: std.ArrayList(u8) = .empty,
 script_wait_reply_bytes: std.ArrayList(u8) = .empty,
 saved_wait: ?SavedWait = null,
 mail_order_active: bool = false,
+/// Caller's policy gate for file reads (workflow.run path=); null: workspace containment check.
+policy_gate: ?*PolicyGate = null,
 
 /// The longest a request waits for the host's reply row.
 pub const REPLY_TIMEOUT_MS: i64 = 30_000;
@@ -8275,7 +8278,83 @@ fn native_workflow(
 
 const WorkflowAction = @import("../workflow/root.zig").WorkflowAction;
 
-/// Coordination route for `workflow.run{code=, name=?, args=?}`, `workflow.resume{ref=}`,
+const WorkflowFile = union(enum) { ok: []const u8, err: []const u8 };
+
+fn read_workflow_file(
+    coordination: *Coordination,
+    arena: Allocator,
+    path_str: []const u8,
+) Allocator.Error!WorkflowFile {
+    if (coordination.coordinator.tree == .untrusted) {
+        return .{ .err = "workflow.run: untrusted working tree: cannot read program file" };
+    }
+    const workspace = if (coordination.coordinator.caller.cwd.len > 0)
+        coordination.coordinator.caller.cwd
+    else
+        coordination.root;
+    var target_path: []const u8 = "";
+    if (coordination.policy_gate) |gate| {
+        const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = path_str }, .{});
+        const bound = try gate.decide_bound(arena, .{
+            .name = "read",
+            .args = read_args,
+            .id = "workflow.run",
+            .ask_denied = true,
+        }, .model);
+        switch (bound.result) {
+            .allow => {},
+            .deny => |why| return .{ .err = try arena.dupe(u8, why) },
+            .ask => return .{ .err = "workflow.run: read requires approval" },
+        }
+        if (bound.resolved_path.len > 0) target_path = bound.resolved_path;
+    }
+    if (target_path.len == 0) {
+        const joined = if (std.fs.path.isAbsolute(path_str))
+            path_str
+        else if (workspace.len > 0)
+            try std.fs.path.join(arena, &.{ workspace, path_str })
+        else
+            path_str;
+        if (coordination.policy_gate == null and workspace.len > 0) {
+            const real_ws = std.Io.Dir.cwd().realPathFileAlloc(
+                coordination.io,
+                workspace,
+                arena,
+            ) catch workspace;
+            const real_target = std.Io.Dir.cwd().realPathFileAlloc(
+                coordination.io,
+                joined,
+                arena,
+            ) catch |err| return .{
+                .err = try arena.print("workflow.run: cannot read {s}: {t}", .{ path_str, err }),
+            };
+            const inside = std.mem.eql(u8, real_target, real_ws) or
+                (std.mem.startsWith(u8, real_target, real_ws) and
+                    real_target.len > real_ws.len and
+                    real_target[real_ws.len] == std.fs.path.sep);
+            if (!inside) return .{ .err = "workflow.run: path is outside the workspace" };
+            target_path = real_target;
+        } else {
+            target_path = joined;
+        }
+    }
+    const bytes = std.Io.Dir.cwd().readFileAlloc(
+        coordination.io,
+        target_path,
+        arena,
+        .limited(run_module.WORKFLOW_CODE_MAX),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => return .{ .err = "workflow.run: code exceeds 64 KiB cap" },
+        else => return .{
+            .err = try arena.print("workflow.run: cannot read {s}: {t}", .{ path_str, err }),
+        },
+    };
+    if (bytes.len == 0) return .{ .err = "workflow.run: code must be a non-empty string" };
+    return .{ .ok = bytes };
+}
+
+/// Coordination route for `workflow.run{code=|path=, name=?, args=?}`, `workflow.resume{ref=}`,
 /// and native `workflow{action="run"|"resume", ...}`.
 pub fn workflow_call(
     coordination: *Coordination,
@@ -8315,18 +8394,37 @@ pub fn workflow_call(
 
     switch (action) {
         .run => {
-            const code_val = obj.get("code") orelse return .{
-                .text = "workflow.run: code is required",
+            const code_opt = obj.get("code");
+            const path_opt = obj.get("path");
+            if ((code_opt != null) == (path_opt != null)) return .{
+                .text = "workflow.run: give exactly one of code or path",
                 .failed = true,
             };
-            if (code_val != .string or code_val.string.len == 0) return .{
-                .text = "workflow.run: code must be a non-empty string",
-                .failed = true,
-            };
-            if (code_val.string.len > run_module.WORKFLOW_CODE_MAX) return .{
-                .text = "workflow.run: code exceeds 64 KiB cap",
-                .failed = true,
-            };
+            var wf_code: []const u8 = "";
+            var wf_path: []const u8 = "";
+            if (code_opt) |code_val| {
+                if (code_val != .string or code_val.string.len == 0) return .{
+                    .text = "workflow.run: code must be a non-empty string",
+                    .failed = true,
+                };
+                if (code_val.string.len > run_module.WORKFLOW_CODE_MAX) return .{
+                    .text = "workflow.run: code exceeds 64 KiB cap",
+                    .failed = true,
+                };
+                wf_code = code_val.string;
+            } else if (path_opt) |path_val| {
+                if (path_val != .string or path_val.string.len == 0) return .{
+                    .text = "workflow.run: path must be a non-empty string",
+                    .failed = true,
+                };
+                switch (try read_workflow_file(coordination, arena, path_val.string)) {
+                    .ok => |bytes| {
+                        wf_code = bytes;
+                        wf_path = path_val.string;
+                    },
+                    .err => |why| return .{ .text = why, .failed = true },
+                }
+            }
             const name: []const u8 = if (obj.get("name")) |nv| blk: {
                 if (nv != .string) return .{
                     .text = "workflow.run: name must be a string",
@@ -8375,7 +8473,8 @@ pub fn workflow_call(
                 .model = default_model,
                 .skills = inherited,
                 .policy = chain,
-                .workflow_code = code_val.string,
+                .workflow_code = wf_code,
+                .workflow_path = wf_path,
                 .workflow_name = name,
                 .workflow_args = wf_args_json,
             };
@@ -16801,6 +16900,233 @@ test "runner coordination: workflow_call copies policy chain and enforces role g
     const child_id = wf_row.result;
     const child_row = (try db_module.run_get(host.db, arena, child_id)).?;
     try testing.expect(std.mem.find(u8, child_row.policy, "exec rm *") != null);
+}
+
+test "runner coordination: workflow.run W2 path= runs file, stores workflow_code, and ignores later edit" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ root, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ root, "planner.db" });
+    defer gpa.free(planner_db);
+
+    const prog_v1 = "return 'from-file-v1'";
+    try tmp.dir.writeFile(io, .{ .sub_path = "wf.lua", .data = prog_v1 });
+
+    var clock: clock_module.FakeClock = .{ .wall = 20_000 };
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{ .db = try store.open(
+        .project,
+        project_db,
+        .read_write,
+        &refusal,
+    ), .bell = try Bell.open(io) };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    const policy = try policy_check.Policy.load(gpa, &.{}, .{
+        .home = root,
+        .project = root,
+        .workspace = root,
+    });
+    var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
+    defer gate.deinit();
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = root,
+        .caller = .{ .id = "sup:s_w2", .session = "s_w2", .cwd = root },
+        .reply_timeout_ms = 2_000,
+    });
+    defer coordination.deinit();
+    coordination.policy_gate = &gate;
+
+    const server = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        host.bell.ring(io, host.bell.port());
+        server.join();
+    }
+
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    const res = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"wf.lua\",\"name\":\"file-wf\"}",
+    );
+    try testing.expect(!res.failed);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, res.details_json, .{});
+    const wf_id = parsed.object.get("run").?.string;
+
+    const wf_row = (try db_module.run_get(host.db, arena, wf_id)).?;
+    try testing.expectEqual(run_module.State.done, wf_row.state);
+    try testing.expectEqualStrings("from-file-v1", wf_row.result);
+    try testing.expectEqualStrings(prog_v1, wf_row.workflow_code);
+    try testing.expectEqualStrings("wf.lua", wf_row.workflow_path);
+
+    // Edit the file on disk; replaying the stored workflow must still run v1.
+    try tmp.dir.writeFile(io, .{ .sub_path = "wf.lua", .data = "return 'from-file-v2'" });
+    const workflow_runtime = @import("../workflow/runtime.zig");
+    const NoopCb = struct {
+        fn start_child(
+            _: *anyopaque,
+            _: Allocator,
+            _: workflow_runtime.ChildSpec,
+        ) workflow_runtime.CallbackError!workflow_runtime.StartResult {
+            return .{ .refused = "unused" };
+        }
+        fn lookup_child(
+            _: *anyopaque,
+            _: Allocator,
+            _: []const u8,
+        ) workflow_runtime.CallbackError!?workflow_runtime.ChildStatus {
+            return null;
+        }
+        fn list_children(
+            _: *anyopaque,
+            _: Allocator,
+        ) workflow_runtime.CallbackError![]const workflow_runtime.ChildStatus {
+            return &.{};
+        }
+        fn read_mail(
+            _: *anyopaque,
+            _: Allocator,
+        ) workflow_runtime.CallbackError![]const workflow_runtime.MailItem {
+            return &.{};
+        }
+    };
+    var dummy: u8 = 0;
+    var replay_res = try workflow_runtime.replay(gpa, .{
+        .db = host.db,
+        .owner = wf_id,
+        .code = wf_row.workflow_code,
+        .now_ms = 21_000,
+        .callbacks = .{
+            .ctx = &dummy,
+            .start_child = NoopCb.start_child,
+            .lookup_child = NoopCb.lookup_child,
+            .list_children = NoopCb.list_children,
+            .read_mail = NoopCb.read_mail,
+        },
+    });
+    defer replay_res.deinit(gpa);
+    try testing.expectEqualStrings("from-file-v1", replay_res.done);
+}
+
+test "runner coordination: workflow.run W2 refuses both, neither, over-cap, policy deny, and untrusted tree" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ root, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ root, "planner.db" });
+    defer gpa.free(planner_db);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "ok.lua", .data = "return 'ok'" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret.lua", .data = "return 'secret'" });
+    const big = try gpa.alloc(u8, run_module.WORKFLOW_CODE_MAX + 1);
+    defer gpa.free(big);
+    @memset(big, 'a');
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.lua", .data = big });
+
+    var clock: clock_module.FakeClock = .{ .wall = 30_000 };
+    const policy = try policy_check.Policy.load(
+        gpa,
+        &.{"{\"rules\":[{\"deny\":\"file.read secret.lua\"}]}"},
+        .{ .home = root, .project = root, .workspace = root },
+    );
+    var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
+    defer gate.deinit();
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = root,
+        .caller = .{ .id = "sup:s_ref", .session = "s_ref", .cwd = root },
+        .reply_timeout_ms = 500,
+    });
+    defer coordination.deinit();
+    coordination.policy_gate = &gate;
+
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    // 1. Both code= and path= refuses (golden).
+    const r_both = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"code\":\"return 1\",\"path\":\"ok.lua\"}",
+    );
+    try testing.expect(r_both.failed);
+    try testing.expectEqualStrings("workflow.run: give exactly one of code or path", r_both.text);
+
+    // 2. Neither code= nor path= refuses (golden).
+    const r_neither = try coordination.workflow_call(arena, "{\"action\":\"run\"}");
+    try testing.expect(r_neither.failed);
+    try testing.expectEqualStrings(
+        "workflow.run: give exactly one of code or path",
+        r_neither.text,
+    );
+
+    // 3. Over-cap file refuses (golden).
+    const r_big = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"big.lua\"}",
+    );
+    try testing.expect(r_big.failed);
+    try testing.expectEqualStrings("workflow.run: code exceeds 64 KiB cap", r_big.text);
+
+    // 4. Denied by read policy refuses with the read tool's denial text (golden).
+    const r_deny = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"secret.lua\"}",
+    );
+    try testing.expect(r_deny.failed);
+    try testing.expectEqualStrings(
+        "Blocked by the global policy rule \"deny file.read secret.lua\".\n" ++
+            "[ymir guide] If the task needs this action: the rule refuses it in every form " ++
+            "(another tool, a script, a helper), so a retry fails too. Ask the user, or report " ++
+            "the block and go on with the rest.",
+        r_deny.text,
+    );
+
+    // 5. Untrusted tree refuses (golden).
+    coordination.coordinator.tree = .untrusted;
+    const r_untrusted = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"ok.lua\"}",
+    );
+    try testing.expect(r_untrusted.failed);
+    try testing.expectEqualStrings(
+        "workflow.run: untrusted working tree: cannot read program file",
+        r_untrusted.text,
+    );
+
+    // None of the refusals created a run row.
+    const runs = try db_module.run_load_all(coordination.db, arena);
+    try testing.expectEqual(@as(usize, 0), runs.len);
 }
 
 fn write_test_bundle(
