@@ -17,8 +17,10 @@ const Caller = @import("tools.zig").Caller;
 
 /// Maximum items returned by one changes{} call; limit= clamps to this ceiling.
 pub const ITEMS_MAX: u32 = 50;
-/// Maximum commits scanned per checkout branch.
+/// Maximum unseen commits emitted per checkout branch in one call.
 const COMMITS_PER_BRANCH_MAX: u32 = 64;
+/// Bounded window of commits scanned oldest-first per branch (`git log --reverse`).
+const COMMITS_SCAN_MAX: u32 = 512;
 const SCHEDULER_ENDPOINT = "scheduler";
 
 pub const Kind = enum {
@@ -176,15 +178,10 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
         break :blk Cursor.none;
     };
 
+    // Capture commit stamp before the DB reads of this call so a commit page
+    // cannot move the cursor past DB items written during or after the reads.
+    const db_read_ms = place.now_ms;
     var all: std.ArrayList(Item) = .empty;
-    const commit_bound = collect_commits(place, arena, reader, cursor, is_peek, &all) catch |err|
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return fail_text(try arena.print(
-                "changes{{}}: failed to read commits: {t}",
-                .{err},
-            )),
-        };
     const run_bound = collect_runs(place, arena, cursor, limit, &all) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return fail_text(try arena.print(
@@ -206,12 +203,34 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
             .{err},
         )),
     };
+    var unseen_commits: std.ArrayList(Item) = .empty;
+    const commit_bound = collect_commits(
+        place,
+        arena,
+        reader,
+        db_read_ms,
+        is_peek,
+        &all,
+        &unseen_commits,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return fail_text(try arena.print(
+            "changes{{}}: failed to read commits: {t}",
+            .{err},
+        )),
+    };
 
     var filtered: std.ArrayList(Item) = .empty;
     for (all.items) |item| {
         if (after_cursor(item, cursor)) {
             try filtered.append(arena, item);
         }
+    }
+    // Unseen commits are gated by changes_seen (not cursor) so stamping them with
+    // db_read_ms never drops them and never forces cursor past unread same-ms DB items.
+    for (unseen_commits.items) |item| {
+        if (is_peek and !after_cursor(item, cursor)) continue;
+        try filtered.append(arena, item);
     }
     std.mem.sort(Item, filtered.items, {}, item_less_than);
 
@@ -243,6 +262,9 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
 
     const out_cursor = if (page.len > 0) blk: {
         const last = page[page.len - 1];
+        if (!is_peek and !after_cursor(last, cursor)) {
+            break :blk effective_cursor_text;
+        }
         break :blk try arena.print("{d}:{t}:{s}", .{ last.at, last.kind, last.id });
     } else effective_cursor_text;
 
@@ -427,9 +449,10 @@ fn collect_commits(
     place: Place,
     arena: Allocator,
     reader: []const u8,
-    cursor: Cursor,
+    unseen_at: i64,
     is_peek: bool,
-    out: *std.ArrayList(Item),
+    seen_out: *std.ArrayList(Item),
+    unseen_out: *std.ArrayList(Item),
 ) (db_module.Error || store.OpenError)!SourceBound {
     const io = place.io orelse return .{};
     var refusal: store.Refusal = .{};
@@ -439,17 +462,6 @@ fn collect_commits(
         "SELECT first_seen_ms FROM changes_seen WHERE reader = ?1 AND sha = ?2",
     );
     defer seen_stmt.finalize();
-
-    const unseen_at: i64 = if (is_peek)
-        place.now_ms
-    else blk: {
-        const min_at: i64 = switch (cursor) {
-            .none => place.now_ms,
-            .time => |t| t + 1,
-            .item => |c| c.at + 1,
-        };
-        break :blk @max(place.now_ms, min_at);
-    };
 
     var seen_sha: std.StringHashMapUnmanaged(void) = .empty;
     var seen_cwd: std.StringHashMapUnmanaged(void) = .empty;
@@ -463,14 +475,14 @@ fn collect_commits(
                 own_base = own_run.wt_base;
             }
         }
-        const commits = try git_facts.commits_on(
+        const commits = try git_facts.commits_oldest(
             arena,
             io,
             place.caller.cwd,
             own_base,
-            COMMITS_PER_BRANCH_MAX,
+            COMMITS_SCAN_MAX,
         );
-        const unseen = try append_commits(
+        const more = try append_commits(
             arena,
             &seen_stmt,
             reader,
@@ -479,9 +491,10 @@ fn collect_commits(
             unseen_at,
             is_peek,
             &seen_sha,
-            out,
+            seen_out,
+            unseen_out,
         );
-        if (commits.len == COMMITS_PER_BRANCH_MAX and unseen == COMMITS_PER_BRANCH_MAX) {
+        if (more) {
             bound = .{ .cut = true, .last_at = unseen_at };
         }
     }
@@ -531,14 +544,14 @@ fn collect_commits(
         const path = if (r.wt_path.len > 0) r.wt_path else r.cwd;
         if (path.len == 0 or seen_cwd.contains(path)) continue;
         try seen_cwd.put(arena, path, {});
-        const commits = try git_facts.commits_on(
+        const commits = try git_facts.commits_oldest(
             arena,
             io,
             path,
             r.wt_base,
-            COMMITS_PER_BRANCH_MAX,
+            COMMITS_SCAN_MAX,
         );
-        const unseen = try append_commits(
+        const more = try append_commits(
             arena,
             &seen_stmt,
             reader,
@@ -547,9 +560,10 @@ fn collect_commits(
             unseen_at,
             is_peek,
             &seen_sha,
-            out,
+            seen_out,
+            unseen_out,
         );
-        if (commits.len == COMMITS_PER_BRANCH_MAX and unseen == COMMITS_PER_BRANCH_MAX) {
+        if (more) {
             if (!bound.cut or unseen_at < bound.last_at) {
                 bound = .{ .cut = true, .last_at = unseen_at };
             }
@@ -567,9 +581,10 @@ fn append_commits(
     unseen_at: i64,
     is_peek: bool,
     seen_sha: *std.StringHashMapUnmanaged(void),
-    out: *std.ArrayList(Item),
-) db_module.Error!usize {
-    var unseen_count: usize = 0;
+    seen_out: *std.ArrayList(Item),
+    unseen_out: *std.ArrayList(Item),
+) db_module.Error!bool {
+    var unseen_count: u32 = 0;
     for (commits) |c| {
         if (seen_sha.contains(c.sha)) continue;
         try seen_sha.put(arena, c.sha, {});
@@ -579,18 +594,27 @@ fn append_commits(
         try seen_stmt.bind_text(2, c.sha);
         const first_seen: ?i64 = if (try seen_stmt.step()) seen_stmt.column_int(0) else null;
 
-        const at_ms: i64 = if (first_seen) |ts| blk: {
+        if (first_seen) |ts| {
             if (!is_peek) continue;
-            break :blk ts;
-        } else blk: {
-            unseen_count += 1;
-            break :blk unseen_at;
-        };
-
-        try out.append(arena, .{
+            try seen_out.append(arena, .{
+                .kind = .commit,
+                .id = c.sha,
+                .at = ts,
+                .text = c.subject,
+                .evidence = .{ .commit = .{
+                    .sha = c.sha,
+                    .branch = c.branch,
+                    .run = owner,
+                } },
+            });
+            continue;
+        }
+        if (unseen_count >= COMMITS_PER_BRANCH_MAX) return true;
+        unseen_count += 1;
+        try unseen_out.append(arena, .{
             .kind = .commit,
             .id = c.sha,
-            .at = at_ms,
+            .at = unseen_at,
             .text = c.subject,
             .evidence = .{ .commit = .{
                 .sha = c.sha,
@@ -599,7 +623,7 @@ fn append_commits(
             } },
         });
     }
-    return unseen_count;
+    return false;
 }
 
 fn collect_runs(
@@ -1632,4 +1656,118 @@ test "workers changes: mail and check ids sort numerically on same-ms ties" {
     const c2 = try run(place, arena, .{ .limit = .{ .integer = 9 } });
     try testing.expect(!c2.failed);
     try testing.expectEqualStrings("check cmd10 exit 0\ncursor 2000:check:yw_orch:10", c2.text);
+}
+
+test "workers changes: n1 pages past 64 unseen commits without losing older ones" {
+    var tdb: db_module.TestDb = try .init();
+    defer tdb.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo");
+    const root = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    try git_cmd(io, root, &.{ "init", "-q", "-b", "main" });
+    try git_cmd(io, root, &.{ "config", "user.email", "test@example.com" });
+    try git_cmd(io, root, &.{ "config", "user.name", "Test" });
+    var i: usize = 1;
+    while (i <= 70) : (i += 1) {
+        const msg = try arena.print("commit {d:0>2}", .{i});
+        try git_cmd(io, root, &.{ "commit", "--allow-empty", "-q", "-m", msg });
+    }
+
+    const place: Place = .{
+        .project = tdb.db,
+        .caller = .{ .id = "yw_orch", .session = "s1", .cwd = root, .role = .orchestrator },
+        .io = io,
+        .now_ms = 10000,
+    };
+
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var saw_oldest = false;
+    var pages: usize = 0;
+    while (pages < 5) : (pages += 1) {
+        var next_place = place;
+        next_place.now_ms = 10000 + @as(i64, @intCast(pages * 100));
+        const res = try run(next_place, arena, .{});
+        try testing.expect(!res.failed);
+        const parsed = try std.json.parseFromSliceLeaky(Value, arena, res.details_json, .{});
+        const items = parsed.object.get("items").?.array.items;
+        for (items) |it| {
+            const id = it.object.get("id").?.string;
+            const txt = it.object.get("text").?.string;
+            try testing.expect(!seen.contains(id));
+            try seen.put(arena, id, {});
+            if (std.mem.eql(u8, txt, "commit 01")) saw_oldest = true;
+        }
+        if (!parsed.object.get("cut").?.bool) break;
+    }
+    try testing.expectEqual(@as(usize, 70), seen.count());
+    try testing.expect(saw_oldest);
+}
+
+test "workers changes: n3 commit page does not move cursor past unread db items" {
+    var tdb: db_module.TestDb = try .init();
+    defer tdb.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo");
+    const root = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    try git_cmd(io, root, &.{ "init", "-q", "-b", "main" });
+    try git_cmd(io, root, &.{ "config", "user.email", "test@example.com" });
+    try git_cmd(io, root, &.{ "config", "user.name", "Test" });
+    try git_cmd(io, root, &.{ "commit", "--allow-empty", "-q", "-m", "c1" });
+
+    // Advance cursor to 5000:mail:1.
+    const m1 = try db_module.mail_send(tdb.db, .{
+        .event_kind = .message,
+        .sender = "yw_a",
+        .recipient = "yw_orch",
+        .text = "m1",
+    }, 5000);
+    const place_no_git: Place = .{
+        .project = tdb.db,
+        .caller = .{ .id = "yw_orch", .session = "s1", .cwd = "", .role = .orchestrator },
+        .io = io,
+        .now_ms = 5000,
+    };
+    const r0 = try run(place_no_git, arena, .{});
+    try testing.expect(!r0.failed);
+    const cur0 = try arena.print("5000:mail:{d}", .{m1});
+    try testing.expectEqualStrings(cur0, (try db_module.changes_cursor_get(
+        tdb.db,
+        arena,
+        "yw_orch",
+    )).?);
+
+    // Call 1 at now_ms=5000 sees the unseen commit; cursor must stay <= 5000:mail:1,
+    // not jump to 5001:commit:<sha> past a check arriving at 5000.
+    const place_git: Place = .{
+        .project = tdb.db,
+        .caller = .{ .id = "yw_orch", .session = "s1", .cwd = root, .role = .orchestrator },
+        .io = io,
+        .now_ms = 5000,
+    };
+    const r1 = try run(place_git, arena, .{});
+    try testing.expect(!r1.failed);
+    try testing.expect(std.mem.find(u8, r1.text, "c1") != null);
+
+    // Now a check at 5000 (not yet read during Call 1) exists in the DB.
+    try red_green.save(tdb.db, arena, "yw_orch", 5000, .{
+        .kind = .check,
+        .cmd = "zig build check",
+        .ok = true,
+        .exit = 0,
+    });
+    const r2 = try run(place_git, arena, .{});
+    try testing.expect(!r2.failed);
+    try testing.expect(std.mem.find(u8, r2.text, "check zig build check exit 0") != null);
 }

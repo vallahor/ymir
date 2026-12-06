@@ -174,6 +174,28 @@ pub fn commits_on(
     base_ref: []const u8,
     max: u32,
 ) error{OutOfMemory}![]const Commit {
+    return commits_in_order(arena, io, cwd, base_ref, max, false);
+}
+
+/// Like `commits_on`, but returns up to `max` commits oldest-first (`git log --reverse`).
+pub fn commits_oldest(
+    arena: Allocator,
+    io: Io,
+    cwd: []const u8,
+    base_ref: []const u8,
+    max: u32,
+) error{OutOfMemory}![]const Commit {
+    return commits_in_order(arena, io, cwd, base_ref, max, true);
+}
+
+fn commits_in_order(
+    arena: Allocator,
+    io: Io,
+    cwd: []const u8,
+    base_ref: []const u8,
+    max: u32,
+    reverse: bool,
+) error{OutOfMemory}![]const Commit {
     if (cwd.len == 0 or max == 0) return &.{};
     const branch_out = (try risk_review.git(
         arena,
@@ -186,12 +208,11 @@ pub fn commits_on(
     const limit_arg = std.fmt.bufPrint(&limit_buf, "-n{d}", .{max}) catch unreachable;
     const use_range = base_ref.len > 0 and !std.mem.eql(u8, branch, base_ref);
     const range = if (use_range) try arena.print("{s}..HEAD", .{base_ref}) else "HEAD";
-    const out = (try risk_review.git(
-        arena,
-        io,
-        cwd,
-        &.{ "log", "--format=%H\x1f%ct\x1f%s", limit_arg, range },
-    )) orelse return &.{};
+    const argv: []const []const u8 = if (reverse)
+        &.{ "log", "--reverse", "--format=%H\x1f%ct\x1f%s", limit_arg, range }
+    else
+        &.{ "log", "--format=%H\x1f%ct\x1f%s", limit_arg, range };
+    const out = (try risk_review.git(arena, io, cwd, argv)) orelse return &.{};
     var commits: std.ArrayList(Commit) = .empty;
     var lines = std.mem.tokenizeAny(u8, out, "\r\n");
     while (lines.next()) |line| {
