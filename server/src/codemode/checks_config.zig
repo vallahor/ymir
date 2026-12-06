@@ -46,6 +46,8 @@ pub const Config = struct {
     runners: []const Runner = &.{},
     /// The delivery chain in order: a runner id (tests, headless) or a shell command each.
     gate: []const []const u8 = &.{},
+    /// Optional argv that prints a JSON filter plan for `steps{base=...}` (`{base}` placeholder).
+    plan: []const []const u8 = &.{},
     /// The user's test-output parsers, from the settings (not from checks.json).
     parsers: []const Parser = &.{},
     /// The clock of the parsers' time limit; null: only the calling run's stop ends them.
@@ -152,6 +154,7 @@ fn has_marker(io: std.Io, arena: Allocator, folder: []const u8, marker: []const 
 pub const Builder = struct {
     runners: std.ArrayList(Runner) = .empty,
     gate: []const []const u8 = &.{},
+    plan: []const []const u8 = &.{},
 
     /// Applies one file's text over the earlier ones. A text that is not JSON5 (or not UTF-8)
     /// changes nothing.
@@ -166,6 +169,9 @@ pub const Builder = struct {
         if (root != .object) return;
         if (root.object.get("gate")) |gate| {
             if (gate == .array) builder.gate = try strings_of(arena, gate);
+        }
+        if (root.object.get("plan")) |plan| {
+            if (plan == .array) builder.plan = try strings_of(arena, plan);
         }
         const runners = root.object.get("runners") orelse return;
         if (runners != .array) return;
@@ -199,7 +205,11 @@ pub const Builder = struct {
     }
 
     pub fn config(builder: *const Builder) Config {
-        return .{ .runners = builder.runners.items, .gate = builder.gate };
+        return .{
+            .runners = builder.runners.items,
+            .gate = builder.gate,
+            .plan = builder.plan,
+        };
     }
 };
 
@@ -307,6 +317,21 @@ pub fn package_name(dirs: []const []const u8, x: []const u8) []const u8 {
         }
     }
     return s;
+}
+
+/// Builds the shell command for a `"plan"` argv, substituting `{base}` in each word.
+pub fn plan_command(
+    arena: Allocator,
+    plan: []const []const u8,
+    base: []const u8,
+) Allocator.Error![]const u8 {
+    var command: std.ArrayList(u8) = .empty;
+    for (plan, 0..) |word, i| {
+        if (i > 0) try command.append(arena, ' ');
+        const s = try std.mem.replaceOwned(u8, arena, word, "{base}", base);
+        try command.appendSlice(arena, try shell_quote(arena, s));
+    }
+    return command.items;
 }
 
 /// `s` as one shell word: bare when it has no shell character, else in single quotes.
@@ -645,4 +670,25 @@ test "checks config: each spelling of a package path gives the runner's package 
     try std.testing.expectEqualStrings(".", package_name(dirs, "./"));
     try std.testing.expectEqualStrings("src", package_name(dirs, "src/"));
     try std.testing.expectEqualStrings("src/agent", package_name(&.{"{arg}"}, "src/agent/"));
+}
+
+test "checks config: plan argv parses, overrides by layer, and substitutes {base}" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var builder: Builder = .{};
+    try builder.apply(
+        arena,
+        "{\"plan\": [\"zig\", \"build\", \"verify_table\", \"--\", \"--json\", \"{base}\"]}",
+        null,
+    );
+    const cfg = builder.config();
+    try std.testing.expectEqual(@as(usize, 6), cfg.plan.len);
+    const cmd = try plan_command(arena, cfg.plan, "main");
+    try std.testing.expectEqualStrings("zig build verify_table -- --json main", cmd);
+    const quoted = try plan_command(arena, cfg.plan, "a b;rm");
+    try std.testing.expectEqualStrings("zig build verify_table -- --json 'a b;rm'", quoted);
+    try builder.apply(arena, "{\"plan\": [\"custom-plan\", \"--base={base}\"]}", null);
+    const overridden = try plan_command(arena, builder.config().plan, "origin/main");
+    try std.testing.expectEqualStrings("custom-plan --base=origin/main", overridden);
 }

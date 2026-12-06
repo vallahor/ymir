@@ -18,6 +18,7 @@ const claude_settings = @import("claude_settings.zig");
 const Backend = claude_module.Backend;
 const FakeAgent = agent_module.FakeAgent;
 const Native = @import("../agent/agent.zig");
+const created_paths = @import("../workers/created_paths.zig");
 const prompt = @import("../agent/prompt.zig");
 const transcript = @import("../agent/transcript.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
@@ -802,10 +803,16 @@ pub fn run(
     const scratch_project = if (worker_run != null) try paths.real_path(arena, io, root) else root;
     const run_scratch = try paths.run_file(arena, os, scratch_project, .scratch, session_id);
     const run_folder = if (worker_run != null)
-        prepare_run_out_dir(io, try std.fs.path.join(arena, &.{
-            try paths.run_file(arena, os, scratch_project, .run, session_id),
-            "out",
-        }))
+        prepare_run_out_dir_recorded(
+            io,
+            root,
+            session_id,
+            try std.fs.path.join(arena, &.{
+                try paths.run_file(arena, os, scratch_project, .run, session_id),
+                "out",
+            }),
+            system_clock.clock().wall_ms(),
+        )
     else
         "";
     const account_home = paths.account_home(arena) catch return fail.send(
@@ -929,6 +936,8 @@ pub fn run(
         .walk_home = true,
         .scratch = run_scratch,
         .run_dir = run_folder,
+        .worker_run_id = if (worker_run != null) session_id else "",
+        .now_ms = system_clock.clock().wall_ms(),
         .build_slots_dir = try std.fs.path.join(arena, &.{ layout.root, "build-slots" }),
     }) catch return fail.send(
         out,
@@ -1705,7 +1714,6 @@ pub fn run(
             &.{ &claude_driver, &antigravity_driver, &codex_driver },
             runner.backlog_project(),
         );
-        runner.net_runtime = &session_catalog.codemode.net;
     }
     gate.db = runner.writer.db;
     backend_agent.backend = runner.backend;
@@ -1910,7 +1918,7 @@ pub fn run(
         else if (runner.waits_for_agent()) AGENT_POLL_NS else null;
         // Background bash (including gate{}) can outlive the current model call.
         const shells = session_tools.harness.shells();
-        const commands = runner.command_runs() or runner.net_drive_runs() or
+        const commands = runner.command_runs() or
             (if (shells) |pool| pool.jobs_running() else false);
         if (commands != command_active) {
             try out.print("{{\"jsonrpc\":\"2.0\",\"method\":\"runner/commands\"," ++
@@ -1918,7 +1926,7 @@ pub fn run(
             try out.flush();
             command_active = commands;
         }
-        // A user's shell line or background net drive job runs: poll it.
+        // A user's shell line runs: poll it.
         if (commands)
             timeout = @min(timeout orelse COMMAND_POLL_NS, COMMAND_POLL_NS);
         if (waits) |service| if (service.has_saved_wait()) {
@@ -1952,9 +1960,6 @@ pub fn run(
         runner.command_poll() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
             else => {},
-        };
-        runner.net_drive_poll() catch |err| switch (err) {
-            error.OutOfMemory => return err,
         };
         runner.ask_poll() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
@@ -4782,6 +4787,10 @@ const SessionTools = struct {
         scratch: []const u8 = "",
         /// The worker's own writable run output folder (`.ymir/local/runs/<id>/out`); empty: none.
         run_dir: []const u8 = "",
+        /// Non-empty for a worker run: used to record newly created per-run paths in project.db.
+        worker_run_id: []const u8 = "",
+        /// Wall timestamp in ms for recording per-run created paths.
+        now_ms: i64 = 0,
         /// The host's build slots folder, shared by its runners; empty: no build slots.
         build_slots_dir: []const u8 = "",
     };
@@ -4855,9 +4864,13 @@ const SessionTools = struct {
             }),
         };
         // The shells write in the scratch folder: it is there before the first one.
-        if (inputs.scratch.len > 0) std.Io.Dir.cwd().createDirPath(io, inputs.scratch) catch |err| {
-            std.log.warn("sandbox: the scratch folder was not made: {t}", .{err});
-        };
+        if (inputs.scratch.len > 0) create_scratch_dir_recorded(
+            io,
+            inputs.policy.roots.project,
+            inputs.worker_run_id,
+            inputs.scratch,
+            inputs.now_ms,
+        );
         // A reviewer writes only its scratch and the build folders: no run output grant.
         const trees = if (inputs.policy.role == .reviewer)
             try Profile.reviewer_trees(arena, io, inputs.root, inputs.scratch)
@@ -4867,7 +4880,13 @@ const SessionTools = struct {
                 io,
                 inputs.root,
                 inputs.scratch,
-                prepare_run_out_dir(io, inputs.run_dir),
+                prepare_run_out_dir_recorded(
+                    io,
+                    inputs.policy.roots.project,
+                    inputs.worker_run_id,
+                    inputs.run_dir,
+                    inputs.now_ms,
+                ),
             );
         var written = try Profile.level_inputs(arena, level, trees, inputs.scratch);
         if (inputs.policy.role == .reviewer) written.writes_open = false;
@@ -10950,7 +10969,7 @@ test "wait review: the handling request delivers the named call before re-parkin
     rig.base = try safe_root.create(arena, io, null);
     const dir = std.Io.Dir.cwd();
     defer dir.deleteTree(io, rig.base) catch |err| std.log.warn("wait fixture: {t}", .{err});
-    try rig.init_at(.{ .id = "yw_1", .agent = .worker });
+    try rig.init_at(.{ .id = "yw_1", .role = .worker });
     defer rig.coordination.deinit();
     const db = rig.coordination.db;
     try safe_root.init_git(gpa, io, rig.base, rig.root);
@@ -17305,16 +17324,52 @@ test "runner: codex-oauth with no env token takes the Codex CLI login and lists 
 /// Creates `<project>/.ymir/local/runs/<id>/out` host-side without following symlinks, or drops
 /// the grant (returning `""`) if creation fails.
 fn prepare_run_out_dir(io: std.Io, out_path: []const u8) []const u8 {
+    return prepare_run_out_dir_recorded(io, "", "", out_path, 0);
+}
+
+fn prepare_run_out_dir_recorded(
+    io: std.Io,
+    project_root: []const u8,
+    run_id: []const u8,
+    out_path: []const u8,
+    now_ms: i64,
+) []const u8 {
     if (out_path.len == 0) return "";
-    ensure_run_out_dir(io, out_path) catch |err| {
+    const created = ensure_run_out_dir(io, out_path) catch |err| {
         std.log.warn("sandbox: the run output folder was not made: {t}", .{err});
         return "";
     };
+    if (created and run_id.len > 0 and project_root.len > 0) {
+        created_paths.record_in_project(io, project_root, run_id, .run_out, out_path, now_ms);
+    }
     return out_path;
 }
 
+/// Creates the scratch folder and records it in `created_path` if it did not already exist.
+fn create_scratch_dir_recorded(
+    io: std.Io,
+    project_root: []const u8,
+    run_id: []const u8,
+    scratch_path: []const u8,
+    now_ms: i64,
+) void {
+    const existed = if (std.Io.Dir.cwd().statFile(
+        io,
+        scratch_path,
+        .{ .follow_symlinks = false },
+    )) |_| true else |_| false;
+    std.Io.Dir.cwd().createDirPath(io, scratch_path) catch |err| {
+        std.log.warn("sandbox: the scratch folder was not made: {t}", .{err});
+        return;
+    };
+    if (!existed and run_id.len > 0 and project_root.len > 0) {
+        created_paths.record_in_project(io, project_root, run_id, .scratch, scratch_path, now_ms);
+    }
+}
+
 /// Creates `<project>/.ymir/local/runs/<id>/out` host-side without following symlinks.
-fn ensure_run_out_dir(io: std.Io, out_path: []const u8) !void {
+/// Returns true when `out_path` was newly created, false when it already existed.
+fn ensure_run_out_dir(io: std.Io, out_path: []const u8) !bool {
     const parent = std.fs.path.dirname(out_path) orelse return error.BadPathName;
     const leaf = std.fs.path.basename(out_path);
     if (leaf.len == 0 or std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, ".."))
@@ -17324,13 +17379,16 @@ fn ensure_run_out_dir(io: std.Io, out_path: []const u8) !void {
     if (parent_stat.kind != .directory) return error.NotDir;
     var parent_dir = try std.Io.Dir.cwd().openDir(io, parent, .{ .follow_symlinks = false });
     defer parent_dir.close(io);
+    var created = true;
     parent_dir.createDir(io, leaf, .default_dir) catch |err| switch (err) {
         error.PathAlreadyExists => {
+            created = false;
             const leaf_stat = try parent_dir.statFile(io, leaf, .{ .follow_symlinks = false });
             if (leaf_stat.kind != .directory) return error.SymLinkLoop;
         },
         else => return err,
     };
+    return created;
 }
 
 test "runner process: ensure_run_out_dir creates out and refuses a symlink" {
@@ -17343,11 +17401,11 @@ test "runner process: ensure_run_out_dir creates out and refuses a symlink" {
 
     const normal_out = try std.fs.path.join(testing.allocator, &.{ base, "runs/yw_1/out" });
     defer testing.allocator.free(normal_out);
-    try ensure_run_out_dir(io, normal_out);
+    try testing.expect(try ensure_run_out_dir(io, normal_out));
     const stat = try std.Io.Dir.cwd().statFile(io, normal_out, .{ .follow_symlinks = false });
     try testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
-    // Idempotent when already a real directory.
-    try ensure_run_out_dir(io, normal_out);
+    // Idempotent when already a real directory (returns false: not newly created).
+    try testing.expect(!try ensure_run_out_dir(io, normal_out));
 
     // Symlink at `out` is refused without following it.
     try tmp.dir.createDirPath(io, "runs/yw_2");
@@ -17373,6 +17431,109 @@ test "runner process: ensure_run_out_dir creates out and refuses a symlink" {
         .date = "2026-12-06",
     });
     try testing.expect(std.mem.find(u8, tail.written(), "Run output folder:") == null);
+}
+
+test "runner process: ensure_run_out_dir records run_out and scratch" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const local_dir = try std.fs.path.join(arena, &.{ root, ".ymir/local" });
+    try std.Io.Dir.cwd().createDirPath(io, local_dir);
+    const db_path = try std.fs.path.joinZ(arena, &.{ local_dir, "project.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    // 1. Newly created run_out and scratch are recorded.
+    const out_new = try std.fs.path.join(arena, &.{ root, ".ymir/local/runs/yw_new/out" });
+    const got_new = prepare_run_out_dir_recorded(io, root, "yw_new", out_new, 1000);
+    try testing.expectEqualStrings(out_new, got_new);
+    const scratch_new = try std.fs.path.join(arena, &.{ root, ".ymir/local/tmp/yw_new" });
+    create_scratch_dir_recorded(io, root, "yw_new", scratch_new, 1001);
+
+    const new_rows = try created_paths.list_open(db, arena, "yw_new");
+    try testing.expectEqual(@as(usize, 2), new_rows.len);
+    try testing.expectEqual(created_paths.Kind.run_out, new_rows[0].kind);
+    try testing.expectEqualStrings(out_new, new_rows[0].path);
+    try testing.expectEqual(created_paths.Kind.scratch, new_rows[1].kind);
+    try testing.expectEqualStrings(scratch_new, new_rows[1].path);
+
+    // 2. Pre-existing run_out and scratch are NOT recorded as created.
+    const out_pre = try std.fs.path.join(arena, &.{ root, ".ymir/local/runs/yw_pre/out" });
+    try std.Io.Dir.cwd().createDirPath(io, out_pre);
+    const got_pre = prepare_run_out_dir_recorded(io, root, "yw_pre", out_pre, 2000);
+    try testing.expectEqualStrings(out_pre, got_pre);
+    const scratch_pre = try std.fs.path.join(arena, &.{ root, ".ymir/local/tmp/yw_pre" });
+    try std.Io.Dir.cwd().createDirPath(io, scratch_pre);
+    create_scratch_dir_recorded(io, root, "yw_pre", scratch_pre, 2001);
+
+    const pre_rows = try created_paths.list_open(db, arena, "yw_pre");
+    try testing.expectEqual(@as(usize, 0), pre_rows.len);
+
+    // 3. Failed run_out (symlink) records nothing.
+    try tmp.dir.createDirPath(io, ".ymir/local/runs/yw_bad");
+    const target = try std.fs.path.join(arena, &.{ root, "outside" });
+    try tmp.dir.symLink(io, target, ".ymir/local/runs/yw_bad/out", .{});
+    const out_bad = try std.fs.path.join(arena, &.{ root, ".ymir/local/runs/yw_bad/out" });
+    const bad = prepare_run_out_dir_recorded(io, root, "yw_bad", out_bad, 3000);
+    try testing.expectEqualStrings("", bad);
+    const bad_rows = try created_paths.list_open(db, arena, "yw_bad");
+    try testing.expectEqual(@as(usize, 0), bad_rows.len);
+}
+
+test "runner process: ensure_run_out_dir and scratch share unresolved root on symlinked project" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const real_root = try std.fs.path.join(arena, &.{ base, "real_proj" });
+    const link_root = try std.fs.path.join(arena, &.{ base, "link_proj" });
+    const local_dir = try std.fs.path.join(arena, &.{ real_root, ".ymir/local" });
+    try std.Io.Dir.cwd().createDirPath(io, local_dir);
+    try std.Io.Dir.cwd().symLink(io, real_root, link_root, .{ .is_directory = true });
+
+    const db_path = try std.fs.path.joinZ(arena, &.{ real_root, ".ymir/local/project.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    // Runner resolves link_root -> real_root for sandbox grants, while recording under link_root.
+    const scratch_project = try paths.real_path(arena, io, link_root);
+    const out_real = try std.fs.path.join(arena, &.{
+        try paths.run_file(arena, .native, scratch_project, .run, "yw_sym"),
+        "out",
+    });
+    const scratch_real = try paths.run_file(arena, .native, scratch_project, .scratch, "yw_sym");
+    const run_folder_link = try paths.run_file(arena, .native, link_root, .run, "yw_sym");
+
+    created_paths.record_in_project(io, link_root, "yw_sym", .run_folder, run_folder_link, 999);
+    const got_out = prepare_run_out_dir_recorded(io, link_root, "yw_sym", out_real, 1000);
+    try testing.expectEqualStrings(out_real, got_out);
+    create_scratch_dir_recorded(io, link_root, "yw_sym", scratch_real, 1001);
+
+    const rows = try created_paths.list_open(db, arena, "yw_sym");
+    try testing.expectEqual(@as(usize, 3), rows.len);
+    const expected_out = try std.fs.path.join(arena, &.{ run_folder_link, "out" });
+    const expected_scratch = try paths.run_file(arena, .native, link_root, .scratch, "yw_sym");
+    try testing.expectEqual(created_paths.Kind.run_folder, rows[0].kind);
+    try testing.expectEqualStrings(run_folder_link, rows[0].path);
+    try testing.expectEqual(created_paths.Kind.run_out, rows[1].kind);
+    try testing.expectEqualStrings(expected_out, rows[1].path);
+    try testing.expectEqual(created_paths.Kind.scratch, rows[2].kind);
+    try testing.expectEqualStrings(expected_scratch, rows[2].path);
 }
 
 fn attach_backlog_project(

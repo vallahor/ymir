@@ -22,7 +22,6 @@ const test_report = @import("test_report.zig");
 const test_context = @import("test_context.zig");
 const lua_parsers = @import("lua_parsers.zig");
 const regex_call = @import("../regex/call.zig");
-const net_helper = @import("net_helper.zig");
 const steps_lane = @import("steps_lane.zig");
 const build_gate = @import("../harness/build_gate.zig");
 const platform_paths = @import("../platform/paths.zig");
@@ -71,7 +70,6 @@ pub const Helper = enum {
     search,
     lessons,
     lesson,
-    net,
     // flow
     outcome,
     wait_mail,
@@ -445,8 +443,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             [_][]const u8{"policy"}),
         .usage = "start" ++
             "{task, kind?, agent?, step?, of?, scout or scout_skip, name?, model?, " ++
-            "effort?, worktree?, policy?, lessons?} or start{net, tokens?} or " ++
-            "start{net_strategy, tokens?} (a net run)",
+            "effort?, worktree?, policy?, lessons?}",
         .returns = "{run, text}",
         .hidden = &.{ "goal", "accept", "checks" },
     },
@@ -472,7 +469,6 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .fields = &.{ "to", "text", "call", "reply", "urgent" },
         .usage = "msg{to?, text, call?, reply?, urgent?}",
         .returns = "{id, state}",
-        .hidden = &.{"place"},
     },
     .query = .{
         .fields = &.{
@@ -604,10 +600,11 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{id, state, text}",
     },
     .branch = .{
-        .fields = &.{ "run", "disposition", "reason" },
+        .fields = &.{ "run", "disposition", "reason", "prune", "runs", "confirm" },
         .usage = "branch{run=ID, disposition=\"held_for_user\"|\"rejected\"|\"superseded\", " ++
-            "reason=TEXT}",
-        .returns = "{run, disposition, text}",
+            "reason=TEXT} or branch{prune=true, run?|runs?, confirm?}",
+        .returns = "{run?, disposition?, pruned?, count?, deleted?, total_bytes?, " ++
+            "bytes_freed?, bundles?, runs?, text}",
     },
     .request = .{
         .fields = &.{
@@ -616,15 +613,6 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = "request{text=TEXT, kind?, state?, run?, rank?, decision?} or " ++
             "request{id=N, state=STATE, run?, rank?, done?, blocked?, decision?}",
         .returns = "{id, kind, state, text, run, rank, session, decision}",
-    },
-    .net = .{
-        .fields = &.{
-            "check", "start", "tokens", "status", "edit", "text", "base", "pause", "resume",
-            "stop",  "step",  "drive",  "list",
-        },
-        .usage = "net{check|start|status|edit|pause|resume|stop|step|drive|list, ...}",
-        .returns = "{ok?, run?, digest?, state?, progress?, " ++
-            "places?, open?, error?, refusals?, runs?, text}",
     },
 });
 
@@ -849,7 +837,6 @@ const Context = struct {
     /// server yet".
     coordination: ?Coordination,
     git_finder: ?GitFinder,
-    net: net_helper.Runtime,
     stop: *const std.atomic.Value(bool),
 };
 
@@ -889,7 +876,6 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .search = lua_search,
     .lessons = lua_lessons,
     .lesson = lua_lesson,
-    .net = lua_net,
     .outcome = null,
     .wait_mail = null,
     .wait = null,
@@ -951,7 +937,6 @@ pub fn setup(
     gate: ?@import("codemode.zig").Gate,
     coordination: ?Coordination,
     git_finder: ?GitFinder,
-    net: net_helper.Runtime,
     stop: *const std.atomic.Value(bool),
 ) LuaFailure!void {
     const context = try ev.arena.create(Context);
@@ -976,7 +961,6 @@ pub fn setup(
         .outcome_note = outcome_note,
         .coordination = coordination,
         .git_finder = git_finder,
-        .net = net,
         .stop = stop,
     };
     for (std.enums.values(Helper)) |helper| {
@@ -1011,7 +995,6 @@ pub fn rebind(
     gate: ?@import("codemode.zig").Gate,
     coordination: ?Coordination,
     git_finder: ?GitFinder,
-    net: net_helper.Runtime,
     stop: *const std.atomic.Value(bool),
 ) void {
     const states = ev.o.natives.items(.state);
@@ -1031,7 +1014,6 @@ pub fn rebind(
         context.gate = gate;
         context.coordination = coordination;
         context.git_finder = git_finder;
-        context.net = net;
         context.stop = stop;
         return;
     }
@@ -1054,7 +1036,7 @@ const TOOL_ALIASES = [_][]const u8{
     "search",          "me",           "parent",       "children",  "siblings",    "workers",
     "worker_activity", "brief_of",     "report",       "db",        "query",       "transcript",
     "tests",           "headless",     "git",          "git_data",  "stacks",      "tail",
-    "wait_for",        "procs",        "store",        "load",      "net",
+    "wait_for",        "procs",        "store",        "load",
 };
 
 /// TOOL_CATALOG's strict: the coordination tools whose schema lists every field.
@@ -1134,24 +1116,6 @@ pub fn check_named(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailu
 const NamedFields = struct { table: TableId, note: []const u8 = "" };
 
 fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailure!NamedFields {
-    // start{net=<markdown>, tokens?} starts a net run: it has its own fields.
-    if (helper == .start and is_table(ev, t) and get(ev, t.u.t, "net").kind != .nil) {
-        return check_named_form(ev, helper, t, from_lua, .{
-            .fields = &.{ "net", "tokens" },
-            .field_text = "net, tokens",
-            .required = &.{.{ .field = "net" }},
-            .custom_fields = true,
-        });
-    }
-    // start{net_strategy=NAME, tokens?} starts a net run from a named net.
-    if (helper == .start and is_table(ev, t) and get(ev, t.u.t, "net_strategy").kind != .nil) {
-        return check_named_form(ev, helper, t, from_lua, .{
-            .fields = &.{ "net_strategy", "tokens" },
-            .field_text = "net_strategy, tokens",
-            .required = &.{.{ .field = "net_strategy" }},
-            .custom_fields = true,
-        });
-    }
     return check_named_form(ev, helper, t, from_lua, .{
         .fields = ACCEPTED.get(helper),
         .field_text = FIELD_TEXT.get(helper),
@@ -5767,8 +5731,60 @@ const LaneStep = struct {
     clean_skip: bool = false,
     tool_check: bool = false,
     use_runner: bool = false,
+    derive_from_plan: bool = false,
     files: u32 = 0,
 };
+
+const PlanRunResult = union(enum) {
+    filters: []const []const u8,
+    err: struct {
+        exit: i64,
+        message: []const u8,
+        output: []const u8,
+    },
+};
+
+fn run_plan_filters(
+    c: Call,
+    command: []const u8,
+    seconds: Value,
+) LuaFailure!PlanRunResult {
+    const ev = c.ev;
+    const arena = ev.arena;
+    const bash_args = try new_table(ev);
+    try put_text(ev, bash_args, "command", command);
+    try put(ev, bash_args, "timeout", seconds);
+    const r = try c.call_tool("bash", value.table_value(bash_args), true);
+    const ok = value.truthy(try get_field(ev, r, "ok"));
+    const exit_v = try get_field(ev, r, "exit");
+    const exit_i: i64 = if (exit_v.kind == .int) exit_v.u.i else -1;
+    const spill_v = try get_field(ev, r, "spill");
+    const metadata = try get_field(ev, r, "metadata");
+    const tail = if (metadata.kind == .table) get(ev, metadata.u.t, "tail") else NIL;
+    const full_text = try text_of(ev, try get_field(ev, r, "text"));
+    const output = if (full_text.len > 0) full_text else try text_of(ev, tail);
+    if (!ok) {
+        const msg = if (exit_v.kind == .nil)
+            try arena.print("steps: plan command refused: {s}", .{output})
+        else
+            try arena.print("steps: plan command failed (exit {d})", .{exit_i});
+        return .{ .err = .{ .exit = exit_i, .message = msg, .output = output } };
+    }
+    if (spill_v.kind == .string and value.as_str(&ev.o, spill_v).len > 0) {
+        return .{ .err = .{
+            .exit = 1,
+            .message = try arena.print(
+                "steps: plan output exceeds {d} bytes",
+                .{steps_lane.PLAN_BYTES_MAX},
+            ),
+            .output = output,
+        } };
+    }
+    return switch (try steps_lane.parse_plan_json(arena, output)) {
+        .filters => |list| .{ .filters = list },
+        .err => |why| .{ .err = .{ .exit = 1, .message = why, .output = output } },
+    };
+}
 
 fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
     const ev = c.ev;
@@ -5872,6 +5888,9 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
         }
     }
     if (want_tests) {
+        const derive_from_plan = filters.items.len == 0 and
+            base_override.len > 0 and
+            c.context.checks.plan.len > 0;
         const resolved = try steps_lane.resolve_tests(
             arena,
             io,
@@ -5886,11 +5905,13 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
                 .name = "tests",
                 .cmd = info.cmd,
                 .use_runner = true,
+                .derive_from_plan = derive_from_plan,
             }),
             .zig_command => |cmd| try plan.append(arena, .{
                 .kind = .tests,
                 .name = "tests",
                 .cmd = cmd,
+                .derive_from_plan = derive_from_plan,
             }),
             .missing => |why| return c.fail(why),
         }
@@ -5904,6 +5925,7 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
     var failed: ?[]const u8 = null;
     var ran: i64 = 0;
     var skipped: i64 = 0;
+    var derived_filters: ?[]const []const u8 = null;
     const has_test_run = get(ev, c.context.tools, "test_run").kind != .nil;
 
     for (plan.items) |step| {
@@ -6058,8 +6080,79 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
                     });
                 }
             },
-            .tests => {
-                if (step.use_runner) {
+            .tests => tests_blk: {
+                var step_cmd = step.cmd;
+                var step_use_runner = step.use_runner;
+                if (step.derive_from_plan) {
+                    const plan_raw = try checks_config.plan_command(
+                        arena,
+                        c.context.checks.plan,
+                        base_override,
+                    );
+                    const plan_composed = try steps_lane.compose_bash_command(
+                        arena,
+                        plan_raw,
+                        dir_opt,
+                        parsed_env.entries,
+                    );
+                    switch (try run_plan_filters(c, plan_composed, default_seconds)) {
+                        .filters => |plan_filters| {
+                            derived_filters = plan_filters;
+                            try filters.appendSlice(arena, plan_filters);
+                            const updated = try steps_lane.resolve_tests(
+                                arena,
+                                io,
+                                root,
+                                c.context.checks,
+                                packages.items,
+                                filters.items,
+                            );
+                            switch (updated) {
+                                .runner => |info| {
+                                    step_cmd = info.cmd;
+                                    step_use_runner = true;
+                                },
+                                .zig_command => |cmd| {
+                                    step_cmd = cmd;
+                                    step_use_runner = false;
+                                },
+                                .missing => |why| return c.fail(why),
+                            }
+                            try put_text(ev, row, "command", step_cmd);
+                        },
+                        .err => |info| {
+                            try put_text(ev, row, "command", plan_raw);
+                            try put(ev, row, "ok", value.FALSE);
+                            try put(ev, row, "exit", value.int_value(info.exit));
+                            try put(ev, row, "timed_out", value.FALSE);
+                            try put_text(ev, row, "error", info.message);
+                            const detail = if (info.output.len > 0) info.output else info.message;
+                            try put_text(
+                                ev,
+                                row,
+                                "tail",
+                                try last_lines(arena, detail, STEP_TAIL_LINES),
+                            );
+                            const log_path = try save_step_log(c, "plan", detail);
+                            if (log_path.len > 0) try put_text(ev, row, "log", log_path);
+                            try put(
+                                ev,
+                                row,
+                                "failure_lines",
+                                try string_list_table(ev, &.{info.message}),
+                            );
+                            try record_step(c, .{
+                                .kind = .tests,
+                                .cmd = plan_raw,
+                                .ok = false,
+                                .exit = info.exit,
+                                .from_steps = true,
+                            });
+                            break :tests_blk;
+                        },
+                    }
+                }
+                if (step_use_runner) {
                     const t = if (has_test_run) try test_run_route(
                         c,
                         .tests,
@@ -6076,7 +6169,7 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
                     try put_runner_step_fields(ev, row, .tests, t, .lane);
                     try record_step(c, .{
                         .kind = .step,
-                        .cmd = step.cmd,
+                        .cmd = step_cmd,
                         .ok = value.truthy(get(ev, row, "ok")),
                         .exit = row_exit_code(ev, row),
                         .from_steps = true,
@@ -6084,7 +6177,7 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
                 } else {
                     const composed = try steps_lane.compose_bash_command(
                         arena,
-                        step.cmd,
+                        step_cmd,
                         dir_opt,
                         parsed_env.entries,
                     );
@@ -6093,7 +6186,7 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
                         row,
                         "tests",
                         composed,
-                        step.cmd,
+                        step_cmd,
                         default_seconds,
                         .test_runner,
                         .lane,
@@ -6135,7 +6228,7 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
                     }
                     try record_step(c, .{
                         .kind = .tests,
-                        .cmd = step.cmd,
+                        .cmd = step_cmd,
                         .names = filters.items,
                         .ok = step_ok,
                         .exit = res.exit,
@@ -6153,18 +6246,35 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
 
     var not_run_names: std.ArrayList([]const u8) = .empty;
     for (plan.items[@intCast(ran)..]) |step| try not_run_names.append(arena, step.name);
-    const text = try steps_compact_text(
+    const base_text = try steps_compact_text(
         ev,
         c,
         results,
         ran,
         not_run_names.items,
     );
+    const text = if (derived_filters) |df| blk: {
+        const line = if (df.len > 0)
+            try arena.print(
+                "filters from the plan: {s}",
+                .{try std.mem.join(arena, ", ", df)},
+            )
+        else
+            "filters from the plan: (none)";
+        break :blk if (base_text.len > 0)
+            try arena.print("{s}\n{s}", .{ base_text, line })
+        else
+            line;
+    } else base_text;
     const out = try new_table(ev);
     try put(ev, out, "ok", bool_value(failed == null));
     if (failed) |name| try put_text(ev, out, "failed", name);
     try put(ev, out, "not_run", value.table_value(not_run));
     try put(ev, out, "steps", value.table_value(results));
+    if (derived_filters) |df| {
+        try put(ev, out, "filters", try string_list_table(ev, df));
+        try put_text(ev, out, "filters_source", "plan");
+    }
     try put_text(ev, out, "text", text);
     return lib.ret1(ev, text_result(ev, out));
 }
@@ -9268,21 +9378,6 @@ fn lua_lesson(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     for ([_][]const u8{ "body", "verified" }) |key| try put(ev, out, key, get(ev, t, key));
     const answer = try data_answer(c, .lesson_store, out);
     return lesson_text(c, answer, named.note);
-}
-
-/// net{check|start|status|edit|pause|resume|stop|step|drive|list, ...}: validates, runs and
-/// controls durable Petri nets in project.db (docs/workers.md).
-fn lua_net(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const c: Call = .of(ev, f);
-    const t = try check_named(ev, .net, lib.arg(args, 0), c.from_lua);
-    return net_helper.call(
-        ev,
-        c.context.net,
-        c.context.coordination,
-        c.context.stop,
-        t,
-        c.from_lua,
-    );
 }
 
 /// claim's argument table: a string or a list is paths; paths= a string is a list of one.

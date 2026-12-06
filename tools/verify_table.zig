@@ -1,7 +1,8 @@
 //! The verification table: what a lane runs to prove a change, by area of the tree.
 //!
-//!   verify_table        every area
-//!   verify_table BASE   the areas that `git diff BASE...HEAD` touches
+//!   verify_table               every area
+//!   verify_table BASE          the areas that `git diff BASE...HEAD` touches
+//!   verify_table --json [BASE] one JSON object with areas, filters and contracts
 //!
 //! Each row comes from the tree, so it cannot go stale: the test steps are what
 //! tools/test_impact.zig selects for the area's folder, and the filters are the name prefixes of
@@ -65,6 +66,119 @@ const Scan = struct {
     tests: u32 = 0,
     prefixes: std.StringHashMapUnmanaged(u32) = .empty,
 };
+
+const Format = enum { text, json };
+
+const Options = struct {
+    format: Format = .text,
+    base: ?[]const u8 = null,
+};
+
+const JsonArea = struct {
+    name: []const u8,
+    folder: []const u8,
+    tests: u32,
+    filters: []const []const u8,
+    contracts: []const []const u8,
+};
+
+const JsonPlan = struct {
+    base: ?[]const u8 = null,
+    areas: []const JsonArea,
+    filters: []const []const u8,
+    contracts: []const []const u8,
+};
+
+const Flag = enum { @"--json" };
+
+fn parse_args(args: []const []const u8) ?Options {
+    var opts: Options = .{};
+    var saw_json = false;
+    for (args[1..]) |arg| {
+        if (arg.len == 0) return null;
+        if (std.meta.stringToEnum(Flag, arg)) |flag| switch (flag) {
+            .@"--json" => {
+                if (saw_json) return null;
+                saw_json = true;
+                opts.format = .json;
+                continue;
+            },
+        };
+        if (arg[0] == '-') return null;
+        if (opts.base != null) return null;
+        opts.base = arg;
+    }
+    return opts;
+}
+
+fn sorted_prefixes(arena: std.mem.Allocator, scan: Scan) ![]const Prefix {
+    var prefixes: std.ArrayList(Prefix) = .empty;
+    var it = scan.prefixes.iterator();
+    while (it.next()) |entry| {
+        try prefixes.append(arena, .{ .name = entry.key_ptr.*, .count = entry.value_ptr.* });
+    }
+    std.mem.sort(Prefix, prefixes.items, {}, Prefix.before);
+    return prefixes.items[0..@min(prefixes.items.len, FILTERS_SHOWN)];
+}
+
+fn make_json_area(arena: std.mem.Allocator, area: Area, scan: Scan) !JsonArea {
+    const shown = try sorted_prefixes(arena, scan);
+    const filters = try arena.alloc([]const u8, shown.len);
+    for (shown, filters) |prefix, *slot| slot.* = prefix.name;
+    var contracts: std.ArrayList([]const u8) = .empty;
+    var contract_it = area.contracts.iterator();
+    while (contract_it.next()) |contract| {
+        try contracts.append(arena, CONTRACT_FILTERS.get(contract));
+    }
+    return .{
+        .name = area.name,
+        .folder = area.folder,
+        .tests = scan.tests,
+        .filters = filters,
+        .contracts = contracts.items,
+    };
+}
+
+fn append_unique(
+    arena: std.mem.Allocator,
+    seen: *std.StringHashMapUnmanaged(void),
+    out: *std.ArrayList([]const u8),
+    items: []const []const u8,
+) !void {
+    for (items) |item| {
+        const gop = try seen.getOrPut(arena, item);
+        if (!gop.found_existing) try out.append(arena, item);
+    }
+}
+
+fn write_json(
+    arena: std.mem.Allocator,
+    out: *std.Io.Writer,
+    base: ?[]const u8,
+    areas: []const JsonArea,
+) !void {
+    var all_filters: std.ArrayList([]const u8) = .empty;
+    var seen_filters: std.StringHashMapUnmanaged(void) = .empty;
+    var all_contracts: std.ArrayList([]const u8) = .empty;
+    var seen_contracts: std.StringHashMapUnmanaged(void) = .empty;
+    for (areas) |area| {
+        try append_unique(arena, &seen_filters, &all_filters, area.filters);
+        try append_unique(arena, &seen_contracts, &all_contracts, area.contracts);
+    }
+    const payload: JsonPlan = .{
+        .base = base,
+        .areas = areas,
+        .filters = all_filters.items,
+        .contracts = all_contracts.items,
+    };
+    const encoded = try std.json.Stringify.valueAlloc(
+        arena,
+        payload,
+        .{ .emit_null_optional_fields = false },
+    );
+    try out.writeAll(encoded);
+    try out.writeByte('\n');
+}
 
 /// The name of the test that a source line declares.
 fn test_name(line: []const u8) ?[]const u8 {
@@ -139,13 +253,7 @@ fn write_area(init: std.process.Init, out: *std.Io.Writer, area: Area, scan: Sca
     var root_it = roots.iterator();
     while (root_it.next()) |root| try out.print(" zig build test_{t};", .{root});
     try out.writeAll("\nfilters:  ");
-    var prefixes: std.ArrayList(Prefix) = .empty;
-    var it = scan.prefixes.iterator();
-    while (it.next()) |entry| {
-        try prefixes.append(arena, .{ .name = entry.key_ptr.*, .count = entry.value_ptr.* });
-    }
-    std.mem.sort(Prefix, prefixes.items, {}, Prefix.before);
-    const shown = prefixes.items[0..@min(prefixes.items.len, FILTERS_SHOWN)];
+    const shown = try sorted_prefixes(arena, scan);
     for (shown) |prefix| try out.print(" -Dfilter=\"{s}\" ({d});", .{ prefix.name, prefix.count });
     try out.writeAll("\n");
     if (area.contracts.count() != 0) {
@@ -188,41 +296,51 @@ pub fn main(init: std.process.Init) u8 {
 }
 
 fn run(init: std.process.Init) !u8 {
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const base: ?[]const u8 = switch (args.len) {
-        1 => null,
-        2 => args[1],
-        else => "",
-    };
-    if (base) |ref| if (ref.len == 0 or ref[0] == '-') {
-        std.log.err("usage: verify_table [BASE]", .{});
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    const opts = parse_args(args) orelse {
+        std.log.err("usage: verify_table [--json] [BASE]", .{});
         return 2;
     };
-    const names: ?[]u8 = if (base) |ref| try changed_names(init, ref) else null;
+    const names: ?[]u8 = if (opts.base) |ref| try changed_names(init, ref) else null;
     defer if (names) |list| init.gpa.free(list);
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &buffer);
     const out = &stdout.interface;
     var found: Contracts = .empty;
+    var json_areas: std.ArrayList(JsonArea) = .empty;
     for (AREAS) |area| {
         const scan = try scan_area(init, area.folder, &found);
         if (names) |list| if (!touches(list, area.folder)) continue;
-        try write_area(init, out, area, scan);
+        switch (opts.format) {
+            .text => try write_area(init, out, area, scan),
+            .json => try json_areas.append(arena, try make_json_area(arena, area, scan)),
+        }
     }
-    if (names) |list| {
-        const roots = try impact.from_diff(list);
-        try out.print("## lane {s}...HEAD\nsteps:    ", .{base.?});
-        var it = roots.iterator();
-        while (it.next()) |root| try out.print(" zig build test_{t};", .{root});
-        try out.print("\nor:        zig build test_impact -Dbase={s}\n", .{base.?});
+    if (opts.format == .text) {
+        if (names) |list| {
+            const roots = try impact.from_diff(list);
+            try out.print("## lane {s}...HEAD\nsteps:    ", .{opts.base.?});
+            var it = roots.iterator();
+            while (it.next()) |root| try out.print(" zig build test_{t};", .{root});
+            try out.print("\nor:        zig build test_impact -Dbase={s}\n", .{opts.base.?});
+        }
     }
     var failed = false;
     for (std.enums.values(Contract)) |contract| {
         if (found.contains(contract)) continue;
-        try out.print("FAIL no test matches the contract filter \"{s}\"\n", .{
-            CONTRACT_FILTERS.get(contract),
-        });
+        switch (opts.format) {
+            .text => try out.print("FAIL no test matches the contract filter \"{s}\"\n", .{
+                CONTRACT_FILTERS.get(contract),
+            }),
+            .json => std.log.err("FAIL no test matches the contract filter \"{s}\"", .{
+                CONTRACT_FILTERS.get(contract),
+            }),
+        }
         failed = true;
+    }
+    if (opts.format == .json and !failed) {
+        try write_json(arena, out, opts.base, json_areas.items);
     }
     try out.flush();
     return @intFromBool(failed);
@@ -267,4 +385,71 @@ test "verify table: each area folder selects the steps of test_impact" {
         impact.Roots.initMany(&.{ .ymui, .app, .gui }),
         impact.path_roots("ui/ymui/"),
     );
+}
+
+test "verify table: parse_args accepts text, --json, BASE in either order and rejects bad flags" {
+    const text_all = parse_args(&.{"verify_table"}).?;
+    try std.testing.expectEqual(Format.text, text_all.format);
+    try std.testing.expectEqual(@as(?[]const u8, null), text_all.base);
+
+    const text_base = parse_args(&.{ "verify_table", "main" }).?;
+    try std.testing.expectEqual(Format.text, text_base.format);
+    try std.testing.expectEqualStrings("main", text_base.base.?);
+
+    const json_base = parse_args(&.{ "verify_table", "--json", "main" }).?;
+    try std.testing.expectEqual(Format.json, json_base.format);
+    try std.testing.expectEqualStrings("main", json_base.base.?);
+
+    const base_json = parse_args(&.{ "verify_table", "main", "--json" }).?;
+    try std.testing.expectEqual(Format.json, base_json.format);
+    try std.testing.expectEqualStrings("main", base_json.base.?);
+
+    try std.testing.expectEqual(@as(?Options, null), parse_args(&.{ "verify_table", "--bad" }));
+    try std.testing.expectEqual(
+        @as(?Options, null),
+        parse_args(&.{ "verify_table", "--json", "--json" }),
+    );
+    try std.testing.expectEqual(
+        @as(?Options, null),
+        parse_args(&.{ "verify_table", "main", "other" }),
+    );
+}
+
+test "verify table: --json output prints areas, deduplicated filters and contracts as one JSON" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const areas = [_]JsonArea{
+        .{
+            .name = "server codemode",
+            .folder = "server/src/codemode",
+            .tests = 10,
+            .filters = &.{ "codemode helpers", "steps_lane" },
+            .contracts = &.{ "bench request: ", "contract_b" },
+        },
+        .{
+            .name = "harness",
+            .folder = "server/src/harness",
+            .tests = 5,
+            .filters = &.{ "steps_lane", "harness" },
+            .contracts = &.{"bench request: "},
+        },
+    };
+    var out_buf: std.Io.Writer.Allocating = .init(arena);
+    try write_json(arena, &out_buf.writer, "main", &areas);
+    const line = std.mem.trimEnd(u8, out_buf.written(), "\n");
+    try std.testing.expect(std.mem.findScalar(u8, line, '\n') == null);
+
+    const parsed = try std.json.parseFromSliceLeaky(JsonPlan, arena, line, .{});
+    try std.testing.expectEqualStrings("main", parsed.base.?);
+    try std.testing.expectEqual(@as(usize, 2), parsed.areas.len);
+    try std.testing.expectEqualStrings("server codemode", parsed.areas[0].name);
+    try std.testing.expectEqual(@as(usize, 3), parsed.filters.len);
+    try std.testing.expectEqualStrings("codemode helpers", parsed.filters[0]);
+    try std.testing.expectEqualStrings("steps_lane", parsed.filters[1]);
+    try std.testing.expectEqualStrings("harness", parsed.filters[2]);
+    try std.testing.expectEqual(@as(usize, 2), parsed.contracts.len);
+    try std.testing.expectEqualStrings("bench request: ", parsed.contracts[0]);
+    try std.testing.expectEqualStrings("contract_b", parsed.contracts[1]);
 }

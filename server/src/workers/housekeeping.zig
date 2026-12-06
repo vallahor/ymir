@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const worker_db = @import("db.zig");
 const branch_ledger = @import("branch_ledger.zig");
+const created_paths = @import("created_paths.zig");
 const Run = @import("run.zig").Run;
 const State = @import("run.zig").State;
 const Cleanup = @import("run.zig").Cleanup;
@@ -966,6 +967,18 @@ fn remove_row(
             row.why = try arena.print("git could not remove the worktree {s}", .{row.worktree});
             return;
         }
+        _ = created_paths.mark_removed(
+            scheduler.db,
+            row.id,
+            .worktree,
+            row.worktree,
+            now,
+        ) catch |err| {
+            std.log.warn("workers: created_paths worktree removal for {s} failed: {t}", .{
+                row.id,
+                err,
+            });
+        };
         note = try arena.print("worktree {s} removed; ", .{row.worktree});
     }
     if (row.has_branch) {
@@ -1003,7 +1016,19 @@ fn remove_row(
                     err,
                 });
             };
+            created_paths.record(scheduler.db, row.id, .bundle, p.path, now) catch |err| {
+                std.log.warn("workers: created_paths bundle for {s} failed: {t}", .{
+                    row.id,
+                    err,
+                });
+            };
         }
+        _ = created_paths.mark_removed(scheduler.db, row.id, .branch, row.branch, now) catch |err| {
+            std.log.warn("workers: created_paths branch removal for {s} failed: {t}", .{
+                row.id,
+                err,
+            });
+        };
         note = try arena.print("{s}branch {s} deleted at {s}; ", .{ note, row.branch, row.head });
     }
     if (row.state != null) try mark(arena, scheduler, runs, caller.id, row.*, note, true, now);

@@ -496,6 +496,85 @@ fn dropped(point: u21) bool {
     return (point >= 0x80 and point <= 0x9f) or (point >= 0xfff9 and point <= 0xfffb);
 }
 
+/// Shared predicate bounds for grep auto-bodies and the guide Body hint: at most 3 distinct
+/// definitions in at most 2 files, with no hit outside a definition.
+pub const BODY_DEFS_MAX: usize = 3;
+pub const BODY_FILES_MAX: usize = 2;
+
+/// Tracks whether a grep's hits lie in 1..BODY_DEFS_MAX definitions across at most
+/// BODY_FILES_MAX files, with every hit inside a definition.
+pub const BodyTargets = struct {
+    files: [BODY_FILES_MAX][]const u8 = undefined,
+    names: [BODY_FILES_MAX][BODY_DEFS_MAX][]const u8 = undefined,
+    name_counts: [BODY_FILES_MAX]usize = @splat(0),
+    file_count: usize = 0,
+    total: usize = 0,
+    rejected: bool = false,
+
+    pub fn add(self: *BodyTargets, path: []const u8, name: []const u8) bool {
+        if (self.rejected) return false;
+        if (path.len == 0) return true;
+        if (name.len == 0) {
+            self.rejected = true;
+            return false;
+        }
+        var file_index: ?usize = null;
+        for (self.files[0..self.file_count], 0..) |known, index| {
+            if (std.mem.eql(u8, known, path)) {
+                file_index = index;
+                break;
+            }
+        }
+        if (file_index == null) {
+            if (self.file_count == BODY_FILES_MAX) {
+                self.rejected = true;
+                return false;
+            }
+            self.files[self.file_count] = path;
+            file_index = self.file_count;
+            self.file_count += 1;
+        }
+        const fi = file_index.?;
+        for (self.names[fi][0..self.name_counts[fi]]) |known| {
+            if (std.mem.eql(u8, known, name)) return true;
+        }
+        if (self.total >= BODY_DEFS_MAX) {
+            self.rejected = true;
+            return false;
+        }
+        self.names[fi][self.name_counts[fi]] = name;
+        self.name_counts[fi] += 1;
+        self.total += 1;
+        return true;
+    }
+
+    pub fn ok(self: *const BodyTargets) bool {
+        return !self.rejected and self.total > 0;
+    }
+};
+
+/// True when `text` starts with a definition body header (`Name · path:first-last · N line(s)`).
+pub fn is_body_report(text: []const u8) bool {
+    const first_line = text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
+    const sep = " \xc2\xb7 ";
+    const first_sep = std.mem.find(u8, first_line, sep) orelse return false;
+    if (first_sep == 0) return false;
+    const after_name = first_line[first_sep + sep.len ..];
+    const second_sep = std.mem.find(u8, after_name, sep) orelse return false;
+    const loc = after_name[0..second_sep];
+    const colon = std.mem.findScalarLast(u8, loc, ':') orelse return false;
+    const range = loc[colon + 1 ..];
+    const dash = std.mem.findScalar(u8, range, '-') orelse return false;
+    if (dash == 0 or dash + 1 >= range.len) return false;
+    for (range[0..dash]) |c| if (!std.ascii.isDigit(c)) return false;
+    for (range[dash + 1 ..]) |c| if (!std.ascii.isDigit(c)) return false;
+    const rest = after_name[second_sep + sep.len ..];
+    var i: usize = 0;
+    while (i < rest.len and std.ascii.isDigit(rest[i])) i += 1;
+    if (i == 0) return false;
+    return std.mem.startsWith(u8, rest[i..], " line");
+}
+
 const testing = std.testing;
 
 const RenderKind = enum { read, grep };

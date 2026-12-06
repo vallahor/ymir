@@ -135,6 +135,7 @@ pub fn open_with_timeout(
             try migrate_project(db, s, refusal);
             try extend_project_mail(db, refusal);
             try extend_project_run(db, refusal);
+            try drop_legacy_net_tables(db);
             return db;
         } else if (kind == .session and found >= 1 and found < s.version) {
             try use_wal(db);
@@ -148,6 +149,7 @@ pub fn open_with_timeout(
             try extend_project_mail(db, refusal);
             try extend_project_run(db, refusal);
         }
+        if (kind == .project) try drop_legacy_net_tables(db);
         if (kind == .planner and found == s.version) try extend_planner_step(db, refusal);
         return db;
     }
@@ -208,6 +210,21 @@ fn extend_project_mail(db: Db, refusal: *Refusal) OpenError!void {
             try db.exec("ALTER TABLE mail ADD COLUMN " ++ @tagName(column) ++ " " ++ sql_type);
         }
     }
+    try db.commit();
+}
+
+/// One-time cleanup of the removed Petri-net tables from existing project.db files.
+/// Idempotent: returns without a write transaction when none of the three tables exist.
+fn drop_legacy_net_tables(db: Db) OpenError!void {
+    const has_net = try table_exists(db, "net_run") or
+        try table_exists(db, "net_event") or
+        try table_exists(db, "net_claim");
+    if (!has_net) return;
+    try db.begin_immediate();
+    errdefer db.rollback();
+    try db.exec("DROP TABLE IF EXISTS net_claim");
+    try db.exec("DROP TABLE IF EXISTS net_event");
+    try db.exec("DROP TABLE IF EXISTS net_run");
     try db.commit();
 }
 

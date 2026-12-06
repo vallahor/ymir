@@ -15,6 +15,17 @@ const SPACE = " \t\r\n\x0b\x0c";
 pub const CHANGED_FILES_MAX: usize = 512;
 /// Most failure lines extracted from a failed step's output.
 pub const FAILURE_LINES_MAX: usize = failure_lines.FAILURE_LINES_MAX;
+/// Maximum byte length accepted from a `.ymir/checks.json` `"plan"` command's JSON output.
+pub const PLAN_BYTES_MAX: usize = 64 * 1024;
+/// Maximum number of derived test filter names (filters + contracts) accepted from a plan.
+pub const PLAN_FILTERS_MAX: usize = 128;
+/// Maximum byte length of a single derived test filter name.
+pub const PLAN_FILTER_NAME_MAX: usize = 256;
+
+pub const PlanFiltersResult = union(enum) {
+    filters: []const []const u8,
+    err: []const u8,
+};
 
 pub const ChangedResult = union(enum) {
     files: []const []const u8,
@@ -199,6 +210,114 @@ pub fn resolve_tests(
     }
     return .{ .missing = "steps: no tests runner configured " ++
         "(no build.zig and no \"tests\" runner in .ymir/checks.json)" };
+}
+
+/// Parses the JSON output of a project `"plan"` command and returns deduplicated filters and
+/// contract filters, enforcing `PLAN_BYTES_MAX`, `PLAN_FILTERS_MAX` and `PLAN_FILTER_NAME_MAX`.
+pub fn parse_plan_json(
+    arena: Allocator,
+    raw: []const u8,
+) Allocator.Error!PlanFiltersResult {
+    if (raw.len > PLAN_BYTES_MAX) {
+        return .{ .err = try arena.print(
+            "steps: plan output exceeds {d} bytes",
+            .{PLAN_BYTES_MAX},
+        ) };
+    }
+    const trimmed = std.mem.trim(u8, raw, SPACE);
+    if (trimmed.len == 0) {
+        return .{ .err = "steps: plan returned empty output" };
+    }
+    const root = try parse_plan_object(arena, trimmed) orelse {
+        return .{ .err = "steps: plan output is not valid JSON" };
+    };
+    const filters_val = root.object.get("filters");
+    const contracts_val = root.object.get("contracts");
+    if (filters_val == null and contracts_val == null) {
+        return .{ .err = "steps: plan JSON has no \"filters\" or \"contracts\"" };
+    }
+    var out: std.ArrayList([]const u8) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    if (filters_val) |v| {
+        if (try collect_plan_names(arena, "filters", v, &seen, &out)) |err_msg| {
+            return .{ .err = err_msg };
+        }
+    }
+    if (contracts_val) |v| {
+        if (try collect_plan_names(arena, "contracts", v, &seen, &out)) |err_msg| {
+            return .{ .err = err_msg };
+        }
+    }
+    return .{ .filters = out.items };
+}
+
+fn parse_plan_object(arena: Allocator, trimmed: []const u8) Allocator.Error!?std.json.Value {
+    const whole = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        trimmed,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    if (whole) |v| {
+        if (v == .object) return v;
+    }
+    // Fallback when build stderr lines precede or follow a single-line JSON object.
+    var lines = std.mem.splitScalar(u8, trimmed, '\n');
+    while (lines.next()) |line| {
+        const candidate = std.mem.trim(u8, line, SPACE);
+        if (candidate.len < 2 or candidate[0] != '{' or candidate[candidate.len - 1] != '}') {
+            continue;
+        }
+        const parsed = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            candidate,
+            .{},
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (parsed == .object) return parsed;
+    }
+    return null;
+}
+
+fn collect_plan_names(
+    arena: Allocator,
+    field_name: []const u8,
+    val: std.json.Value,
+    seen: *std.StringHashMapUnmanaged(void),
+    out: *std.ArrayList([]const u8),
+) Allocator.Error!?[]const u8 {
+    if (val != .array) {
+        return try arena.print("steps: plan \"{s}\" must be an array", .{field_name});
+    }
+    for (val.array.items) |item| {
+        if (item != .string) {
+            return try arena.print("steps: plan \"{s}\" item must be a string", .{field_name});
+        }
+        const name = std.mem.trim(u8, item.string, SPACE);
+        if (name.len == 0) continue;
+        if (name.len > PLAN_FILTER_NAME_MAX) {
+            return try arena.print(
+                "steps: plan filter exceeds {d} bytes",
+                .{PLAN_FILTER_NAME_MAX},
+            );
+        }
+        const gop = try seen.getOrPut(arena, name);
+        if (gop.found_existing) continue;
+        if (out.items.len >= PLAN_FILTERS_MAX) {
+            return try arena.print(
+                "steps: plan has more than {d} filters",
+                .{PLAN_FILTERS_MAX},
+            );
+        }
+        try out.append(arena, name);
+    }
+    return null;
 }
 
 /// Changed and untracked existing files in `root` relative to the merge base.
@@ -544,4 +663,67 @@ test "steps_lane: env name validation and bash command composition" {
         "cd 'work/a'\\''b' && A='1' Z='a $b' zig build check",
         composed,
     );
+}
+
+test "steps_lane: parse_plan_json extracts deduplicated filters, contracts and enforces limits" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Valid JSON with filters + contracts + duplicate + stderr line.
+    const mixed = "info: compiling verify_table\n" ++
+        "{\"filters\":[\"a\",\"b\",\"a\"],\"contracts\":[\"b\",\"c\"]}\n";
+    switch (try parse_plan_json(arena, mixed)) {
+        .filters => |list| {
+            try std.testing.expectEqual(@as(usize, 3), list.len);
+            try std.testing.expectEqualStrings("a", list[0]);
+            try std.testing.expectEqualStrings("b", list[1]);
+            try std.testing.expectEqualStrings("c", list[2]);
+        },
+        .err => |why| {
+            std.debug.print("unexpected err: {s}\n", .{why});
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    // Empty arrays are valid (diff touched no mapped area).
+    switch (try parse_plan_json(arena, "{\"filters\":[],\"contracts\":[]}")) {
+        .filters => |list| try std.testing.expectEqual(@as(usize, 0), list.len),
+        .err => return error.TestUnexpectedResult,
+    }
+
+    // Missing keys and invalid JSON fail.
+    try std.testing.expect((try parse_plan_json(arena, "{}")) == .err);
+    try std.testing.expect((try parse_plan_json(arena, "not json")) == .err);
+    try std.testing.expect((try parse_plan_json(arena, "{\"filters\":\"bad\"}")) == .err);
+
+    // Output byte limit.
+    const too_big = try arena.alloc(u8, PLAN_BYTES_MAX + 1);
+    @memset(too_big, ' ');
+    switch (try parse_plan_json(arena, too_big)) {
+        .err => |why| try std.testing.expect(std.mem.find(u8, why, "exceeds") != null),
+        .filters => return error.TestUnexpectedResult,
+    }
+
+    // Filter name byte limit.
+    const long_name = try arena.alloc(u8, PLAN_FILTER_NAME_MAX + 1);
+    @memset(long_name, 'x');
+    const long_json = try arena.print("{{\"filters\":[\"{s}\"]}}", .{long_name});
+    switch (try parse_plan_json(arena, long_json)) {
+        .err => |why| try std.testing.expect(std.mem.find(u8, why, "exceeds") != null),
+        .filters => return error.TestUnexpectedResult,
+    }
+
+    // Filter count limit.
+    var many: std.ArrayList(u8) = .empty;
+    try many.appendSlice(arena, "{\"filters\":[");
+    for (0..PLAN_FILTERS_MAX + 1) |idx| {
+        if (idx > 0) try many.append(arena, ',');
+        try many.print(arena, "\"f{d}\"", .{idx});
+    }
+    try many.appendSlice(arena, "]}");
+    switch (try parse_plan_json(arena, many.items)) {
+        .err => |why| try std.testing.expect(std.mem.find(u8, why, "more than") != null),
+        .filters => return error.TestUnexpectedResult,
+    }
 }

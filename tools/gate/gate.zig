@@ -15,6 +15,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const common = @import("common.zig");
+const triage = @import("triage.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -397,6 +398,12 @@ fn gate_in_root(
     try summary.writeAll("DONE\n");
     try summary.flush();
     try output.print("gate: {s}\n", .{summary_path});
+    if (failed) {
+        triage.run_for_gate(arena, io, output, out, src, places.commit) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => try output.print_err("gate: triage failed: {t}\n", .{err}),
+        };
+    }
     if (options.tag) try tag_green(arena, io, output, places, .{
         .failed = failed,
         .default_steps = options.steps.supersetOf(DEFAULT_STEPS),
