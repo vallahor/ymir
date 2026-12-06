@@ -3132,7 +3132,7 @@ test "task kind: bogus kind at start is refused with the seven names" {
     try rig.init();
     defer rig.deinit();
     const expected = "worker: kind must be one of: " ++
-        "code, fix, review, investigate, design, docs, integrate";
+        "code, fix, review, investigate, design, docs, integrate, eval";
     const got = try rig.go(
         "local ok, why = pcall(start, {task='fix it', kind='bogus', " ++
             "scout_skip='no files'}); assert(not ok); return why",

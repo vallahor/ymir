@@ -1301,7 +1301,7 @@ test "workers run: first line skips marks and blank lines, and cuts at a charact
 test "task kind: closed set parses at the edge and round-trips on Run" {
     const gpa = testing.allocator;
     try testing.expectEqualStrings(
-        "code, fix, review, investigate, design, docs, integrate",
+        "code, fix, review, investigate, design, docs, integrate, eval",
         TaskKind.NAMES,
     );
     for (std.enums.values(TaskKind)) |kind| {

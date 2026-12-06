@@ -174,7 +174,8 @@ const WORKER_SCHEMA =
     "\"enum\":[\"adaptive\",\"off\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"]," ++
     "\"type\":\"string\"},\"group\":{\"type\":\"string\"},\"id\":{\"description\":\"worker id or name\"," ++
     "\"type\":\"string\"},\"kind\":{\"description\":\"start: task kind\"," ++
-    "\"enum\":[\"code\",\"fix\",\"review\",\"investigate\",\"design\",\"docs\",\"integrate\"]," ++
+    "\"enum\":[\"code\",\"fix\",\"review\",\"investigate\",\"design\",\"docs\",\"integrate\"," ++
+    "\"eval\"]," ++
     "\"type\":\"string\"},\"lessons\":{\"description\":\"start: receiver lessons about-query\"," ++
     "\"type\":\"string\"},\"max\":{\"description\":\"limit: workers of your tree at once\"," ++
     "\"type\":\"integer\"},\"metadata\":{\"type\":\"object\"},\"minutes\":{" ++
@@ -265,7 +266,7 @@ const PLAN_SCHEMA =
     " entries only\"},\"steps\":{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"str" ++
     "ing\"},{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"kind\":" ++
     "{\"type\":\"string\",\"enum\":[\"code\",\"fix\",\"review\",\"investigate\",\"design\"," ++
-    "\"docs\",\"integrate\"]},\"who\":" ++
+    "\"docs\",\"integrate\",\"eval\"]},\"who\":" ++
     "{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"design\":{\"type\":\"boole" ++
     "an\"},\"needs\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"uses\":{\"ty" ++
     "pe\":\"array\",\"items\":{\"type\":\"integer\"}},\"accept\":{\"type\":\"array\",\"it" ++
