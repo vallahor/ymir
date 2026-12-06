@@ -47,7 +47,7 @@ pub const Call = struct {
 pub const RunFacts = struct {
     /// The run's own id: a child's name resolves to it.
     id: []const u8,
-    agent: run_module.Agent,
+    role: run_module.Role,
     /// Empty: the run has no model of its own.
     model: []const u8,
     worktree: bool,
@@ -325,6 +325,19 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "worker_start",
         .start,
     },
+    .{ "subagent", .start },
+    .{
+        "subagent_worker",
+        .start,
+    },
+    .{
+        "subagent_reviewer",
+        .start,
+    },
+    .{
+        "subagent_specialist",
+        .start,
+    },
     .{ "consult", .consult },       .{ "approval", .free },        .{ "proc_stack", .free },
     .{ "worker_look", .look },      .{ "reload_settings", .free }, .{ "read_link", .free },
 });
@@ -452,7 +465,7 @@ fn coordination_actions(
         .start => {
             // As a consultant's consult: the tool refuses a consultant's start.
             if (policy.role == .consultant) return;
-            try out.append(arena, try start_spawn(arena, runs, document, ROOT));
+            try start_spawn(arena, out, runs, call.tool, document, ROOT);
         },
         .worker => {
             const id = string_member(document, "id") orelse "";
@@ -464,21 +477,16 @@ fn coordination_actions(
                 return;
             };
             switch (std.meta.stringToEnum(WorkerVerb, word) orelse return) {
-                .start => try out.append(arena, try start_spawn(arena, runs, document, ROOT)),
+                .start => try start_spawn(arena, out, runs, call.tool, document, ROOT),
                 // The scheduler resumes the run as it was: a given model does not count.
-                .@"resume" => try out.append(arena, try run_spawn(
-                    arena,
-                    runs,
-                    try runs.run(arena, id),
-                    "",
-                )),
+                .@"resume" => try run_spawn(arena, out, runs, try runs.run(arena, id), ""),
                 .model => {
                     // An ended run's next start runs on the new model; a live run's switch
                     // starts nothing.
                     const model = given(trimmed(string_member(document, "model"))) orelse return;
                     const found = try runs.run(arena, id) orelse return;
                     if (found.state.live()) return;
-                    try out.append(arena, try run_spawn(arena, runs, found, model));
+                    try run_spawn(arena, out, runs, found, model);
                 },
                 .cancel => try out.append(arena, .{ .kind = .signal, .target = id }),
             }
@@ -496,7 +504,7 @@ fn coordination_actions(
             const found = try runs.run(arena, string_member(document, "to") orelse "") orelse
                 return;
             if (!found.child or found.state.live()) return;
-            try out.append(arena, try run_spawn(arena, runs, found, ""));
+            try run_spawn(arena, out, runs, found, "");
         },
         .plan => {
             if (verb) |word| {
@@ -519,7 +527,7 @@ fn coordination_actions(
                     if (document.tag(step) != .object) continue;
                     if (document.find(step, "task") == null) continue;
                     if (out.items.len > CALL_ACTIONS_MAX) return;
-                    try out.append(arena, try start_spawn(arena, runs, document, step));
+                    try start_spawn(arena, out, runs, "start", document, step);
                 }
             } else if (document.find(ROOT, "step") != null) {
                 try out.append(arena, .{ .kind = .plan, .target = "step" });
@@ -569,55 +577,108 @@ fn msg_recipients(
     try out.append(arena, .{ .kind = .msg, .target = "supervisor" });
 }
 
-/// The spawn of a start, from the object at `object` (the call, or a plan step): the given
-/// agent, model and worktree, else a worker, the caller's model and the worktree default (none
-/// for a review of `of`).
+const SubagentTool = enum {
+    subagent,
+    subagent_worker,
+    subagent_reviewer,
+    subagent_specialist,
+};
+
+fn spawn_role_of(
+    tool_name: []const u8,
+    document: *const Document,
+    object: Index,
+) run_module.Role {
+    if (std.meta.stringToEnum(SubagentTool, tool_name)) |sub_tool| {
+        return switch (sub_tool) {
+            .subagent_worker => .worker,
+            .subagent_reviewer => .reviewer,
+            .subagent_specialist => .specialist,
+            .subagent => blk: {
+                const raw = given(string_in(document, object, "role")) orelse break :blk .worker;
+                const sub = run_module.SubagentRole.parse(raw) catch break :blk .worker;
+                break :blk sub.to_role();
+            },
+        };
+    }
+    if (given(string_in(document, object, "of")) != null) return .reviewer;
+    if (given(string_in(document, object, "kind"))) |kind_word| {
+        if ((run_module.TaskKind.parse(kind_word) catch null) == .review) return .reviewer;
+    }
+    if (document.find(object, "metadata")) |meta| {
+        if (document.tag(meta) == .object) {
+            if (given(string_in(document, meta, "role"))) |meta_role| {
+                if (run_module.Role.parse_alias(meta_role) catch null) |parsed| {
+                    if (parsed != .worker) return parsed;
+                }
+            }
+        }
+    }
+    if (given(string_in(document, object, "agent"))) |agent_word| {
+        if (run_module.Role.parse_alias(agent_word) catch null) |parsed| return parsed;
+    }
+    return .worker;
+}
+
+/// The spawn of a start, from the object at `object` (the call, or a plan step): the decoded
+/// role's policy word, model and worktree (none for a reviewer).
 fn start_spawn(
     arena: std.mem.Allocator,
+    out: *std.ArrayList(Action),
     runs: Runs,
+    tool_name: []const u8,
     document: *const Document,
     object: Index,
-) Error!Action {
-    const agent = given(string_in(document, object, "agent")) orelse "worker";
+) Error!void {
+    const role = spawn_role_of(tool_name, document, object);
     const model = given(string_in(document, object, "model")) orelse
         try runs.caller_model(arena);
-    const worktree = if (document.find(object, "worktree")) |value| switch (document.tag(value)) {
+    const worktree = if (role == .reviewer)
+        false
+    else if (document.find(object, "worktree")) |value| switch (document.tag(value)) {
         .true => true,
         .false => false,
-        .null, .integer, .float, .string, .array, .object => try default_worktree(
-            arena,
-            runs,
-            document,
-            object,
-        ),
-    } else try default_worktree(arena, runs, document, object);
-    return spawn_action(arena, agent, model, worktree);
+        .null, .integer, .float, .string, .array, .object => try runs.worktree_default(arena),
+    } else try runs.worktree_default(arena);
+    // The subagent tools are new: no rule named their starts "worker".
+    const was_worker = role != .worker and std.meta.stringToEnum(SubagentTool, tool_name) == null;
+    try append_spawn(arena, out, role, model, worktree, was_worker);
 }
 
-fn default_worktree(
-    arena: std.mem.Allocator,
-    runs: Runs,
-    document: *const Document,
-    object: Index,
-) Error!bool {
-    if (given(string_in(document, object, "of")) != null) return false;
-    return runs.worktree_default(arena);
-}
-
-/// The spawn of a run's resume: the run's own agent, model and worktree; `model`, when set,
-/// in place of its own. No run: a worker on the caller's model (the resume then fails).
+/// The spawn of a run's resume: the run's own role policy word, model and worktree; `model`,
+/// when set, in place of its own. No run: a worker on the caller's model (the resume then fails).
 fn run_spawn(
     arena: std.mem.Allocator,
+    out: *std.ArrayList(Action),
     runs: Runs,
     found: ?RunFacts,
     model: []const u8,
-) Error!Action {
+) Error!void {
     const run = found orelse {
         const caller_model = given(model) orelse try runs.caller_model(arena);
-        return spawn_action(arena, "worker", caller_model, false);
+        return out.append(arena, try spawn_action(arena, "worker", caller_model, false));
     };
     const run_model = given(model) orelse given(run.model) orelse try runs.caller_model(arena);
-    return spawn_action(arena, @tagName(run.agent), run_model, run.worktree);
+    try append_spawn(arena, out, run.role, run_model, run.worktree, run.role == .orchestrator);
+}
+
+/// A role's spawn action, plus a `worker` action when `was_worker`: before the role split a
+/// start without an explicit agent (also with of=, kind=review or a metadata role) and the
+/// resume of a supervisor run were "spawn worker ...", so an existing `deny spawn worker *`
+/// rule keeps refusing them. The strongest verdict wins.
+fn append_spawn(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(Action),
+    role: run_module.Role,
+    model: []const u8,
+    worktree: bool,
+    was_worker: bool,
+) Error!void {
+    const word = role.policy_spawn_word();
+    try out.append(arena, try spawn_action(arena, word, model, worktree));
+    if (was_worker) {
+        try out.append(arena, try spawn_action(arena, "worker", model, worktree));
+    }
 }
 
 fn spawn_action(
@@ -3762,7 +3823,8 @@ test "coordination actions: each tool and helper gives the actions of its effect
             .tool = "worker",
             .args = "{\"action\":\"start\",\"task\":\"x\",\"agent\":\"reviewer\"," ++
                 "\"worktree\":false}",
-            .actions = "spawn reviewer model=main-model worktree=no;",
+            .actions = "spawn reviewer model=main-model worktree=no;" ++
+                "spawn worker model=main-model worktree=no;",
         },
         .{
             .tool = "worker",
@@ -3877,7 +3939,7 @@ test "coordination actions: coord gives the actions of the helper its verb names
     const rows = [_]RunFacts{
         .{
             .id = "yw_r",
-            .agent = .reviewer,
+            .role = .reviewer,
             .model = "p/claude-opus-4",
             .worktree = true,
             .state = .done,
@@ -3885,7 +3947,7 @@ test "coordination actions: coord gives the actions of the helper its verb names
         },
         .{
             .id = "yw_live",
-            .agent = .worker,
+            .role = .worker,
             .model = "p/claude-opus-4",
             .worktree = false,
             .state = .running,
@@ -3908,7 +3970,8 @@ test "coordination actions: coord gives the actions of the helper its verb names
         },
         .{
             .args = "{\"verb\":\"start\",\"task\":\"x\",\"of\":\"yw_a\"}",
-            .actions = "spawn worker model=main-model worktree=no;",
+            .actions = "spawn reviewer model=main-model worktree=no;" ++
+                "spawn worker model=main-model worktree=no;",
             .runs = &in_tree,
         },
         .{ .args = "{\"verb\":\"close\",\"step\":1}", .actions = "plan close;" },
@@ -4047,7 +4110,7 @@ test "coordination actions: a coord deny is the deny of the helper its verb name
     const rows = [_]RunFacts{
         .{
             .id = "yw_r",
-            .agent = .reviewer,
+            .role = .reviewer,
             .model = "p/claude-opus-4",
             .worktree = true,
             .state = .done,
@@ -4055,7 +4118,7 @@ test "coordination actions: a coord deny is the deny of the helper its verb name
         },
         .{
             .id = "yw_live",
-            .agent = .worker,
+            .role = .worker,
             .model = "p/claude-opus-4",
             .worktree = false,
             .state = .running,
@@ -4102,7 +4165,7 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
     const fixed: FixedRuns = .{ .model = "p/caller-model", .rows = &.{
         .{
             .id = "yw_r",
-            .agent = .reviewer,
+            .role = .reviewer,
             .model = "p/claude-opus-4",
             .worktree = true,
             .state = .done,
@@ -4110,7 +4173,7 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
         },
         .{
             .id = "yw_s",
-            .agent = .worker,
+            .role = .worker,
             .model = "p/claude-sonnet-4",
             .worktree = false,
             .state = .done,
@@ -4118,7 +4181,7 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
         },
         .{
             .id = "yw_live",
-            .agent = .worker,
+            .role = .worker,
             .model = "p/claude-opus-4",
             .worktree = false,
             .state = .running,
@@ -4126,7 +4189,7 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
         },
         .{
             .id = "yw_other",
-            .agent = .worker,
+            .role = .worker,
             .model = "p/claude-opus-4",
             .worktree = false,
             .state = .done,
@@ -4465,4 +4528,206 @@ test "pw3 b1: unreadable leaf case variant is denied on case-insensitive volume"
     const on_disk = try tmp.dir.realPathFileAlloc(io, "work/secrets.env", arena);
     try testing.expectEqualStrings("secrets.env", std.fs.path.basename(on_disk));
     try testing.expectEqualStrings("KEY=1\n", try tmp.dir.readFile(io, "work/secrets.env", &buf));
+}
+
+test "orch-role b2: spawn action derives from decoded role and keeps supervisor deny" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rule_layers = [_]?[]const u8{
+        "{\"rules\":[{\"deny\":\"spawn supervisor *\"}]}",
+    };
+    var policy = try Policy.load(
+        testing.allocator,
+        &rule_layers,
+        .{ .home = "/h", .workspace = "/p" },
+    );
+    defer policy.deinit();
+    const rows = [_]RunFacts{
+        .{
+            .id = "yw_o",
+            .role = .orchestrator,
+            .model = "p/m1",
+            .worktree = false,
+            .state = .done,
+            .child = true,
+        },
+    };
+    const fixed: FixedRuns = .{
+        .model = "main-model",
+        .rows = &rows,
+    };
+    const meta_start = try check(
+        arena,
+        &policy,
+        .{
+            .tool = "start",
+            .args = "{\"task\":\"x\",\"metadata\":{\"role\":\"supervisor\"}}",
+            .runs = fixed.runs(),
+        },
+        .main,
+        .{},
+        .{},
+    );
+    try testing.expectEqual(Decision.deny, meta_start.decision);
+
+    const res_orch = try check(
+        arena,
+        &policy,
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"resume\",\"id\":\"yw_o\"}",
+            .runs = fixed.runs(),
+        },
+        .main,
+        .{},
+        .{},
+    );
+    try testing.expectEqual(Decision.deny, res_orch.decision);
+
+    const kind_rev = try actions_of(
+        arena,
+        &policy,
+        .{ .tool = "start", .args = "{\"task\":\"x\",\"kind\":\"review\"}", .runs = fixed.runs() },
+        .{},
+    );
+    try testing.expect(kind_rev.refusal == null);
+    try testing.expectEqual(@as(usize, 2), kind_rev.actions.len);
+    try testing.expectEqualStrings(
+        "reviewer model=main-model worktree=no",
+        kind_rev.actions[0].target,
+    );
+    try testing.expectEqualStrings(
+        "worker model=main-model worktree=no",
+        kind_rev.actions[1].target,
+    );
+}
+
+test "orch-role b2: a deny spawn worker rule still refuses every start main named worker" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rule_layers = [_]?[]const u8{
+        "{\"rules\":[{\"deny\":\"spawn worker *\"}]}",
+    };
+    var policy = try Policy.load(
+        testing.allocator,
+        &rule_layers,
+        .{ .home = "/h", .workspace = "/p" },
+    );
+    defer policy.deinit();
+    const rows = [_]RunFacts{
+        .{
+            .id = "yw_o",
+            .role = .orchestrator,
+            .model = "p/m1",
+            .worktree = false,
+            .state = .done,
+            .child = true,
+        },
+    };
+    const fixed: FixedRuns = .{ .model = "main-model", .rows = &rows };
+    const cases = [_]struct { tool: []const u8, args: []const u8 }{
+        .{ .tool = "start", .args = "{\"task\":\"x\",\"metadata\":{\"role\":\"supervisor\"}}" },
+        .{ .tool = "start", .args = "{\"task\":\"x\",\"agent\":\"supervisor\"}" },
+        .{ .tool = "start", .args = "{\"task\":\"x\",\"kind\":\"review\"}" },
+        .{ .tool = "start", .args = "{\"task\":\"x\",\"of\":\"yw_o\"}" },
+        .{ .tool = "worker", .args = "{\"action\":\"resume\",\"id\":\"yw_o\"}" },
+    };
+    for (cases) |c| {
+        const outcome = try check(
+            arena,
+            &policy,
+            .{ .tool = c.tool, .args = c.args, .runs = fixed.runs() },
+            .main,
+            .{},
+            .{},
+        );
+        try testing.expectEqual(Decision.deny, outcome.decision);
+    }
+}
+
+test "orch-role b3: native subagent tools pass through policy gate" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rule_layers = [_]?[]const u8{
+        "{\"rules\":[{\"deny\":\"spawn reviewer *\"}]}",
+    };
+    var policy = try Policy.load(
+        testing.allocator,
+        &rule_layers,
+        .{ .home = "/h", .workspace = "/p" },
+    );
+    defer policy.deinit();
+    const fixed: FixedRuns = .{ .model = "main-model", .worktree = true };
+
+    const worker_out = try check(
+        arena,
+        &policy,
+        .{
+            .tool = "subagent",
+            .args = "{\"role\":\"worker\",\"task\":\"x\"}",
+            .runs = fixed.runs(),
+        },
+        .main,
+        .{},
+        .{},
+    );
+    try testing.expectEqual(Decision.allow, worker_out.decision);
+    try testing.expectEqual(@as(usize, 1), worker_out.actions.len);
+    try testing.expectEqualStrings(
+        "worker model=main-model worktree=yes",
+        worker_out.actions[0].target,
+    );
+
+    const rev_out = try check(
+        arena,
+        &policy,
+        .{
+            .tool = "subagent",
+            .args = "{\"role\":\"reviewer\",\"of\":\"yw_a\",\"task\":\"x\"}",
+            .runs = fixed.runs(),
+        },
+        .main,
+        .{},
+        .{},
+    );
+    try testing.expectEqual(Decision.deny, rev_out.decision);
+    try testing.expect(rev_out.actions.len == 1);
+    try testing.expectEqualStrings(
+        "reviewer model=main-model worktree=no",
+        rev_out.actions[0].target,
+    );
+
+    const per_role_rev = try check(
+        arena,
+        &policy,
+        .{
+            .tool = "subagent_reviewer",
+            .args = "{\"of\":\"yw_a\",\"task\":\"x\"}",
+            .runs = fixed.runs(),
+        },
+        .main,
+        .{},
+        .{},
+    );
+    try testing.expectEqual(Decision.deny, per_role_rev.decision);
+
+    const per_role_spec = try actions_of(
+        arena,
+        &policy,
+        .{
+            .tool = "subagent_specialist",
+            .args = "{\"name\":\"sec\",\"task\":\"x\"}",
+            .runs = fixed.runs(),
+        },
+        .{},
+    );
+    try testing.expect(per_role_spec.refusal == null);
+    try testing.expectEqual(@as(usize, 1), per_role_spec.actions.len);
+    try testing.expectEqualStrings(
+        "specialist model=main-model worktree=yes",
+        per_role_spec.actions[0].target,
+    );
 }

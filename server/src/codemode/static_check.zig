@@ -336,23 +336,6 @@ fn helper_problem(
     const valid = helpers.SPECS.get(helper).fields orelse return null;
     var have: std.StringHashMapUnmanaged(void) = .empty;
     for (fields) |field| try have.put(arena, field.key, {});
-    const start_fields = @import("start_fields.zig");
-    const net_form: ?start_fields.NetForm = if (helper != .start)
-        null
-    else if (have.contains("net"))
-        .net
-    else if (have.contains("net_strategy"))
-        .net_strategy
-    else
-        null;
-    if (net_form) |form| {
-        var keys: std.ArrayList([]const u8) = .empty;
-        for (fields) |field| {
-            if (tool_fields.is_option(field.key)) continue;
-            try keys.append(arena, field.key);
-        }
-        return start_fields.net_problem(arena, form, keys.items);
-    }
     var meant: std.ArrayList([]const u8) = .empty;
     var unknown: std.ArrayList([]const u8) = .empty;
     for (fields) |field| {

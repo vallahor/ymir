@@ -1,5 +1,7 @@
 # Nets tab removed; worker views show net state
 
+Superseded 2026-12-06 by nets-become-workflow-plus-agents: the net engine is removed.
+
 - Created: 2026-12-04
 - Updated: 2026-12-04
 - Verified: not yet

@@ -25,13 +25,19 @@ pub const WorkerRole = enum(u8) {
     unknown,
     worker,
     supervisor,
+    orchestrator,
+    reviewer,
+    specialist,
     oracle,
 
     pub fn parse(raw: []const u8) WorkerRole {
         if (raw.len == 0) return .unknown;
         const map = std.StaticStringMap(WorkerRole).initComptime(.{
             .{ "worker", .worker },
-            .{ "supervisor", .supervisor },
+            .{ "supervisor", .orchestrator },
+            .{ "orchestrator", .orchestrator },
+            .{ "reviewer", .reviewer },
+            .{ "specialist", .specialist },
             .{ "oracle", .oracle },
         });
         return map.get(raw) orelse .unknown;
@@ -41,7 +47,9 @@ pub const WorkerRole = enum(u8) {
         return switch (role) {
             .unknown => "",
             .worker => "worker",
-            .supervisor => "supervisor",
+            .supervisor, .orchestrator => "orchestrator",
+            .reviewer => "reviewer",
+            .specialist => "specialist",
             .oracle => "oracle",
         };
     }
@@ -332,16 +340,6 @@ pub fn worker_activity_text(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) [
     };
 }
 
-/// The net that started a worker, as its row and its tab name it.
-pub const NetFacts = struct {
-    name: []const u8,
-    /// The transition whose worker operation started the run.
-    at: []const u8,
-    state: wire.NetRunState,
-    /// Why the net failed; "": no failure.
-    reason: []const u8 = "",
-};
-
 /// What a worker does now: the facts of its "now" line and its detail line.
 pub const NowFacts = struct {
     snapshot: Snapshot,
@@ -354,20 +352,17 @@ pub const NowFacts = struct {
     blocked_reason: []const u8 = "",
     step: u32 = 0,
     step_title: []const u8 = "",
-    net: ?NetFacts = null,
 };
 
 pub const NOW_BYTES_MAX = 320;
 
 /// The "now" line (activity or state, with what holds or blocks the worker) and the detail
-/// line (the plan step and the net).
+/// line (the plan step).
 pub const Now = struct {
     line: []const u8 = "",
     detail: []const u8 = "",
     /// The line names a running tool or what holds/blocks the worker, not only its state.
     live: bool = false,
-    /// True when the worker's driving net is in `failed` state.
-    net_failed: bool = false,
 };
 
 pub const NowBuffers = struct {
@@ -382,7 +377,6 @@ pub const NowBuffers = struct {
 pub fn worker_now(facts: NowFacts, buffers: *NowBuffers) Now {
     var now: Now = .{
         .detail = now_detail(facts, &buffers.detail),
-        .net_failed = if (facts.net) |n| n.state == .failed else false,
     };
     const snapshot = facts.snapshot;
     if (snapshot.needs_you or snapshot.is_cleaning() or snapshot.paused) {
@@ -500,16 +494,6 @@ fn now_detail(facts: NowFacts, buffer: *[NOW_BYTES_MAX]u8) []const u8 {
     } else if (facts.step_title.len > 0) {
         w.writeAll(facts.step_title) catch return w.buffered();
     }
-    const net = facts.net orelse return w.buffered();
-    if (w.buffered().len > 0) w.writeAll(" · ") catch return w.buffered();
-    if (net.name.len > 0) {
-        w.print("Net {s}", .{net.name}) catch return w.buffered();
-    } else {
-        w.writeAll("Net") catch return w.buffered();
-    }
-    if (net.at.len > 0) w.print(" at {s}", .{net.at}) catch return w.buffered();
-    w.print(" · {t}", .{net.state}) catch return w.buffered();
-    if (net.reason.len > 0) w.print(": {s}", .{net.reason}) catch return w.buffered();
     return w.buffered();
 }
 
@@ -746,7 +730,7 @@ pub const DisplayTitleInput = struct {
 /// - Reviewers with a target derive `"review of <TARGET>"`, `"re-review of <TARGET>"`, or
 ///   `"review of <TARGET> · <topic>"` where `<TARGET>` is the target's lane code (else its
 ///   short name).
-/// - Empty names fall back to `plan_label`, else a role-specific title (`"Supervisor"`,
+/// - Empty names fall back to `plan_label`, else a role-specific title (`"Orchestrator"`,
 ///   `"Oracle"`, `"Reviewer"`, `"Unnamed worker"`).
 pub fn derived_display_title(
     input: DisplayTitleInput,
@@ -770,7 +754,9 @@ pub fn derived_display_title(
 
     return switch (input.role) {
         .oracle => "Oracle",
-        .supervisor => "Supervisor",
+        .supervisor, .orchestrator => "Orchestrator",
+        .reviewer => "Reviewer",
+        .specialist => "Specialist",
         .worker, .unknown => if (input.specialty == .review) "Reviewer" else "Unnamed worker",
     };
 }
@@ -980,9 +966,10 @@ fn clip_utf8_ellipsis(text: []const u8, limit: usize, out: []u8) []const u8 {
 /// `triangle`. The shape names the role; the status changes only its color.
 pub fn worker_role_icon(role: WorkerRole, specialty: WorkerSpecialty) Icon {
     return switch (role) {
-        .supervisor => .diamond,
+        .supervisor, .orchestrator => .diamond,
+        .reviewer => .circle,
         .oracle => .triangle,
-        .worker, .unknown => if (specialty == .review) .circle else .square,
+        .worker, .specialist, .unknown => if (specialty == .review) .circle else .square,
     };
 }
 
@@ -996,7 +983,9 @@ pub fn worker_metadata_label(snapshot: Snapshot, buffer: *[METADATA_BYTES_MAX]u8
         WorkerRole.parse(snapshot.agent);
 
     const role_label: []const u8 = switch (effective_role) {
-        .supervisor => "Supervisor",
+        .supervisor, .orchestrator => "Orchestrator",
+        .reviewer => "Reviewer",
+        .specialist => "Specialist",
         .oracle => "Oracle",
         .worker => if (is_review) "Reviewer" else "Worker",
         .unknown => if (is_review)
@@ -1009,7 +998,9 @@ pub fn worker_metadata_label(snapshot: Snapshot, buffer: *[METADATA_BYTES_MAX]u8
 
     const specialty_tag: []const u8 = switch (snapshot.specialty) {
         .unknown => "",
-        .review => if (effective_role == .worker or effective_role == .unknown)
+        .review => if (effective_role == .worker or
+            effective_role == .reviewer or
+            effective_role == .unknown)
             ""
         else
             snapshot.specialty.tag(),
@@ -1407,7 +1398,7 @@ test "worker metadata label: display role once and specialty only when informati
         .role = .worker,
         .agent = "worker",
     }, &buf));
-    try testing.expectEqualStrings("Supervisor", worker_metadata_label(.{
+    try testing.expectEqualStrings("Orchestrator", worker_metadata_label(.{
         .role = .supervisor,
         .agent = "supervisor",
     }, &buf));
@@ -1429,7 +1420,7 @@ test "worker metadata label: display role once and specialty only when informati
         .role = .unknown,
         .agent = "worker",
     }, &buf));
-    try testing.expectEqualStrings("Supervisor", worker_metadata_label(.{
+    try testing.expectEqualStrings("Orchestrator", worker_metadata_label(.{
         .role = .unknown,
         .agent = "supervisor",
     }, &buf));
@@ -1542,7 +1533,7 @@ test "derived display title: normalizes codes, reviews, long names and fallbacks
     try testing.expect(long_out.len <= DISPLAY_TITLE_BUF_MAX);
 
     // Role-aware empty fallbacks and plan step fallback.
-    try testing.expectEqualStrings("Supervisor", derived_display_title(.{
+    try testing.expectEqualStrings("Orchestrator", derived_display_title(.{
         .role = .supervisor,
     }, &buf));
     try testing.expectEqualStrings("Oracle", derived_display_title(.{

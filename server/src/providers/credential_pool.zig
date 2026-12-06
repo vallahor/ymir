@@ -4,7 +4,7 @@
 //! parallel workers through the shared pool in `<state>/global.db`. Tracks active leases
 //! for load spread, short RPM/TPM cooldowns, 5-hour usage window exhaustion, and auth failures
 //! requiring re-login. Supports explicit per-slot, per-batch, and per-(model, effort) failover
-//! without unconfigured escalation, plus Settings safety caps over Net routing intent.
+//! without unconfigured escalation, plus Settings safety caps over workflow routing intent.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -307,7 +307,7 @@ pub const AllowedTarget = struct {
 };
 
 /// Hard safety ceiling owned exclusively by the Settings layer.
-/// A Net may narrow or reorder targets within this cap, never bypass or raise it.
+/// A workflow may narrow or reorder targets within this cap, never bypass or raise it.
 pub const SafetyCap = struct {
     /// Global ceiling on effort across all targets.
     max_effort: thinking.Level = .xhigh,
@@ -366,7 +366,7 @@ pub fn mask_credential_hint(
     };
 }
 
-/// Named routing profile defined in Settings so Nets select profiles without naming raw keys.
+/// Named routing profile defined in Settings so workflows select profiles without naming raw keys.
 pub const NamedProfile = struct {
     name: []const u8,
     batch: []const u8 = "",
@@ -380,32 +380,65 @@ pub const SettingsRoutingPolicy = struct {
     profiles: []const NamedProfile = &.{},
 };
 
-/// High-level target preference specified by a Net (`.lua` or `.md`).
-/// Never contains raw API keys, secrets, or slot IDs.
-pub const NetTargetPreference = struct {
+/// High-level target preference specified by a workflow.
+pub const TargetPreference = struct {
     provider: []const u8,
     model: []const u8,
     effort: thinking.Level,
     batch: []const u8 = "",
 };
 
-/// High-level routing intent from a Net workflow.
+/// High-level routing intent from a workflow.
 /// Intersected and clamped against `SettingsRoutingPolicy.safety_cap` by `resolve_routing`.
-pub const NetRoutingIntent = struct {
+pub const RoutingIntent = struct {
     /// Optional named profile defined in Settings (e.g. `"impl-medium"`).
     profile: []const u8 = "",
     /// Optional batch restriction (e.g. `"impl-medium"`).
     batch: []const u8 = "",
     /// Optional preferred `(provider, model, effort, batch)` failover order.
-    preferred_targets: []const NetTargetPreference = &.{},
-    /// Optional effort cap requested by the Net (can only lower the Settings cap).
+    preferred_targets: []const TargetPreference = &.{},
+    /// Optional effort cap requested by the workflow (can only lower the Settings cap).
     max_effort: ?thinking.Level = null,
     /// When true, a permitted model whose requested effort exceeds the cap is clamped down to
     /// the cap instead of being dropped. Disallowed models/providers are always dropped.
     clamp_effort: bool = false,
 };
 
-/// Outcome of intersecting `NetRoutingIntent` with `SettingsRoutingPolicy` and acquiring a slot.
+/// High-level routing spec inputs (no raw API keys or credential slot IDs).
+pub const RoutingSpec = struct {
+    profile: []const u8 = "",
+    batch: []const u8 = "",
+    target_specs: []const []const u8 = &.{},
+    max_effort: ?thinking.Level = null,
+    clamp_effort: bool = false,
+};
+
+pub const RoutingIntentError = Allocator.Error || error{ InvalidPolicy, TooManyTargets };
+
+/// Parses a workflow's high-level routing spec into a `RoutingIntent` for `resolve_routing`.
+pub fn routing_intent_from_spec(
+    arena: Allocator,
+    spec: RoutingSpec,
+) RoutingIntentError!RoutingIntent {
+    if (spec.target_specs.len > FAILOVER_TARGETS_MAX) {
+        return error.TooManyTargets;
+    }
+    const prefs = try arena.alloc(TargetPreference, spec.target_specs.len);
+    for (spec.target_specs, 0..) |raw, i| {
+        var pref = try parse_target_spec(raw);
+        if (pref.batch.len == 0) pref.batch = spec.batch;
+        prefs[i] = pref;
+    }
+    return .{
+        .profile = spec.profile,
+        .batch = spec.batch,
+        .preferred_targets = prefs,
+        .max_effort = spec.max_effort,
+        .clamp_effort = spec.clamp_effort,
+    };
+}
+
+/// Outcome of intersecting `RoutingIntent` with `SettingsRoutingPolicy` and acquiring a slot.
 pub const ResolvedRouting = struct {
     selection: FallbackSelection,
     /// Targets dropped because they violated Settings `SafetyCap`.
@@ -431,9 +464,9 @@ pub fn model_effort_key(
         return error.KeyTooLong;
 }
 
-/// Parses `"provider:model@effort"` or `"provider:model@effort#batch"` into a Net preference.
+/// Parses `"provider:model@effort"` or `"provider:model@effort#batch"` into a target preference.
 /// Accepts no raw keys or secrets.
-pub fn parse_net_target_spec(spec: []const u8) error{InvalidPolicy}!NetTargetPreference {
+pub fn parse_target_spec(spec: []const u8) error{InvalidPolicy}!TargetPreference {
     const trimmed = std.mem.trim(u8, spec, " \t\r\n");
     const colon = std.mem.findScalar(u8, trimmed, ':') orelse return error.InvalidPolicy;
     const provider = trimmed[0..colon];
@@ -1371,15 +1404,15 @@ pub const CredentialPool = struct {
     }
 };
 
-/// Resolves a Net's high-level routing intent against Settings safety caps and acquires a
+/// Resolves a workflow's high-level routing intent against Settings safety caps and acquires a
 /// healthy slot from `pool`.
 ///
-/// Settings owns the hard safety ceiling (`SafetyCap`) and all keys/batches. A Net can choose a
-/// named profile, restrict to a batch, or reorder allowed targets, and can never escalate above
+/// Settings owns the hard safety ceiling (`SafetyCap`) and all keys/batches. A workflow can choose
+/// a named profile, restrict to a batch, or reorder allowed targets, and can never escalate above
 /// Settings `max_effort` or select a disallowed `(provider, model, batch)` or raw `slot_id`.
 pub fn resolve_routing(
     settings_policy: *const SettingsRoutingPolicy,
-    net_intent: ?*const NetRoutingIntent,
+    routing_intent: ?*const RoutingIntent,
     pool: *CredentialPool,
     gpa: Allocator,
     now_ms: i64,
@@ -1387,9 +1420,9 @@ pub fn resolve_routing(
     const cap = settings_policy.safety_cap;
     if (cap.allowed_targets.len > ALLOWED_TARGETS_MAX) return error.TooManyTargets;
 
-    const effective_global_cap = if (net_intent) |intent|
-        if (intent.max_effort) |net_cap|
-            stricter_effort(cap.max_effort, net_cap)
+    const effective_global_cap = if (routing_intent) |intent|
+        if (intent.max_effort) |intent_cap|
+            stricter_effort(cap.max_effort, intent_cap)
         else
             cap.max_effort
     else
@@ -1401,7 +1434,7 @@ pub fn resolve_routing(
     var db_targets: []OwnedFailoverTarget = &.{};
     defer free_owned_targets(gpa, db_targets);
 
-    if (net_intent) |intent| {
+    if (routing_intent) |intent| {
         if (intent.preferred_targets.len > FAILOVER_TARGETS_MAX) return error.TooManyTargets;
         if (intent.preferred_targets.len > 0) {
             for (intent.preferred_targets) |pref| {
@@ -1486,7 +1519,7 @@ pub fn resolve_routing(
         }
     }
 
-    const clamp_effort = if (net_intent) |intent| intent.clamp_effort else false;
+    const clamp_effort = if (routing_intent) |intent| intent.clamp_effort else false;
     var permitted: [FAILOVER_TARGETS_MAX]FailoverTarget = undefined;
     var permitted_len: usize = 0;
     var dropped_by_cap: u32 = 0;
@@ -2389,7 +2422,7 @@ test "credential_pool: select_with_fallback obeys slot -> batch -> model_effort 
     try testing.expectEqualStrings("m-me", r3.selected.model);
 }
 
-test "credential_pool: NetRoutingIntent customizes order while Settings SafetyCap clamps" {
+test "credential_pool: RoutingIntent customizes order while Settings SafetyCap clamps" {
     // no reference test: new multi-key and 5h-window rotation feature
     const gpa = testing.allocator;
     var pool: CredentialPool = try .open_memory();
@@ -2451,10 +2484,10 @@ test "credential_pool: NetRoutingIntent customizes order while Settings SafetyCa
     };
 
     const now: i64 = 90_000;
-    // Case A: Net tries to load gpt-6.2-astra high (disallowed model + batch + effort) first,
+    // Case A: Workflow tries to load gpt-6.2-astra high (disallowed model + batch + effort) first,
     // then prefers claude-sonnet-4-6 medium over gpt-6.2-sol medium.
-    // SafetyCap drops the disallowed astra target and honors the Net's allowed preference order!
-    const net_intent: NetRoutingIntent = .{
+    // SafetyCap drops the disallowed astra target and honors the allowed preference order.
+    const routing_intent: RoutingIntent = .{
         .batch = "impl-medium",
         .max_effort = .high, // Attempt to raise cap above Settings medium -> ignored!
         .preferred_targets = &.{
@@ -2476,7 +2509,7 @@ test "credential_pool: NetRoutingIntent customizes order while Settings SafetyCa
             },
         },
     };
-    var resolved = try resolve_routing(&settings_policy, &net_intent, &pool, gpa, now);
+    var resolved = try resolve_routing(&settings_policy, &routing_intent, &pool, gpa, now);
     defer resolved.deinit(gpa);
     try testing.expectEqual(@as(u32, 1), resolved.dropped_by_cap);
     try testing.expectEqual(@as(u32, 2), resolved.candidates_considered);
@@ -2485,9 +2518,9 @@ test "credential_pool: NetRoutingIntent customizes order while Settings SafetyCa
     try testing.expectEqualStrings("claude-sonnet-4-6", resolved.selection.selected.model);
     try testing.expectEqual(thinking.Level.medium, resolved.selection.selected.effort);
 
-    // Case B: Net requests an allowed model at high effort with clamp_effort = true -> clamped
+    // Case B: Workflow requests an allowed model at high effort with clamp_effort = true -> clamped
     // down to Settings max_effort (.medium).
-    const clamp_intent: NetRoutingIntent = .{
+    const clamp_intent: RoutingIntent = .{
         .batch = "impl-medium",
         .clamp_effort = true,
         .preferred_targets = &.{.{
@@ -2503,8 +2536,8 @@ test "credential_pool: NetRoutingIntent customizes order while Settings SafetyCa
     try testing.expectEqualStrings("gpt-6.2-sol", clamped.selection.selected.model);
     try testing.expectEqual(thinking.Level.medium, clamped.selection.selected.effort);
 
-    // Case C: Net selects named profile without seeing raw keys, and narrows effort to .low.
-    const profile_intent: NetRoutingIntent = .{
+    // Case C: Workflow selects named profile without seeing raw keys, and narrows effort to .low.
+    const profile_intent: RoutingIntent = .{
         .profile = "impl-default",
         .max_effort = .low,
         .clamp_effort = true,
@@ -2514,8 +2547,8 @@ test "credential_pool: NetRoutingIntent customizes order while Settings SafetyCa
     try testing.expectEqual(@as(u32, 1), prof.clamped_by_cap);
     try testing.expectEqual(thinking.Level.low, prof.selection.selected.effort);
 
-    // Case D: Spec parser works cleanly for Markdown/Lua Net specs.
-    const parsed = try parse_net_target_spec("openai-chatgpt:gpt-6.2-sol@medium#impl-medium");
+    // Case D: Spec parser works cleanly for workflow routing specs.
+    const parsed = try parse_target_spec("openai-chatgpt:gpt-6.2-sol@medium#impl-medium");
     try testing.expectEqualStrings("openai-chatgpt", parsed.provider);
     try testing.expectEqualStrings("gpt-6.2-sol", parsed.model);
     try testing.expectEqual(thinking.Level.medium, parsed.effort);

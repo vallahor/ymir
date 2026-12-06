@@ -20,7 +20,7 @@ move 900 800
 wait 800
 move "=legacy-review-slug"
 wait "=legacy-review-slug" 3000
-expect "=Supervisor"
+expect "=Orchestrator"
 wait "Task: Tally the rest" 3000
 expect-not "Description: No description"
 expect-not "Description: Tally"
