@@ -997,6 +997,13 @@ fn msg(
             const ended = coordination.ended_child(args.to) catch |err|
                 return failed(arena, "msg", err);
             if (ended) {
+                coordination.coordinator.may_call(arena, .child_resume) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Refused => return .{
+                        .text = coordination.coordinator.last_refusal,
+                        .failed = true,
+                    },
+                };
                 const reply = request(
                     coordination,
                     arena,
@@ -3749,6 +3756,13 @@ fn native_worker(
         .start => return coordination.worker_start(arena, args_json),
         .steer => return coordination.steer_worker(arena, args.id, args.text),
         .@"resume" => {
+            coordination.coordinator.may_call(arena, .child_resume) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Refused => return .{
+                    .text = coordination.coordinator.last_refusal,
+                    .failed = true,
+                },
+            };
             const found = coordination.run_state(arena, args.id) catch |err|
                 return failed(arena, "worker", err);
             if (found.state == null) return refused(
@@ -23160,4 +23174,95 @@ test "runner coordination: brief_of appends handoff packet only when handoff_on_
         .{base_note},
     );
     try testing.expectEqualStrings(expected_on, parsed_on.object.get("note").?.string);
+}
+
+test "route: codemode msg resume refuses non-starter roles and sends no resume request" {
+    const gpa = testing.allocator;
+    const roles = [_]run_module.Role{ .worker, .reviewer, .specialist, .consultant, .oracle };
+    var stop: std.atomic.Value(bool) = .init(false);
+    for (roles) |role| {
+        var clock: clock_module.FakeClock = .{};
+        var coordination: Coordination = undefined;
+        try coordination.open(gpa, testing.io, clock.clock(), .{
+            .project_db = ":memory:",
+            .planner_db = ":memory:",
+            .reply_timeout_ms = 20,
+            .caller = .{ .id = "caller_1", .session = "s_1", .cwd = "/p", .role = role },
+        });
+        defer coordination.deinit();
+        try db_module.run_put(coordination.db, gpa, &.{
+            .id = "yw_child",
+            .parent = "caller_1",
+            .name = "child",
+            .role = .worker,
+            .state = .done,
+        }, "s_1", null);
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const res = try Coordination.helper_call(
+            &coordination,
+            arena,
+            .msg,
+            "{\"to\":\"yw_child\",\"text\":\"continue\"}",
+            &stop,
+        );
+        try testing.expect(res.failed);
+        const expected = try route.text(
+            arena,
+            route.check(role, .child_resume).?,
+            .{ .role = role, .call = .child_resume },
+        );
+        try testing.expectEqualStrings(expected, res.text);
+
+        var st = try coordination.db.prepare("SELECT count(*) FROM request");
+        defer st.finalize();
+        try testing.expect(try st.step());
+        try testing.expectEqual(@as(i64, 0), st.column_int(0));
+    }
+}
+
+test "route: native worker resume refuses non-starter roles and sends no resume request" {
+    const gpa = testing.allocator;
+    const roles = [_]run_module.Role{ .worker, .reviewer, .specialist, .consultant, .oracle };
+    for (roles) |role| {
+        var clock: clock_module.FakeClock = .{};
+        var coordination: Coordination = undefined;
+        try coordination.open(gpa, testing.io, clock.clock(), .{
+            .project_db = ":memory:",
+            .planner_db = ":memory:",
+            .reply_timeout_ms = 20,
+            .caller = .{ .id = "caller_1", .session = "s_1", .cwd = "/p", .role = role },
+        });
+        defer coordination.deinit();
+        try db_module.run_put(coordination.db, gpa, &.{
+            .id = "yw_child",
+            .parent = "caller_1",
+            .name = "child",
+            .role = .worker,
+            .state = .done,
+        }, "s_1", null);
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const res = try native_worker(
+            &coordination,
+            arena,
+            "{\"action\":\"resume\",\"id\":\"yw_child\",\"text\":\"continue\"}",
+        );
+        try testing.expect(res.failed);
+        const expected = try route.text(
+            arena,
+            route.check(role, .child_resume).?,
+            .{ .role = role, .call = .child_resume },
+        );
+        try testing.expectEqualStrings(expected, res.text);
+
+        var st = try coordination.db.prepare("SELECT count(*) FROM request");
+        defer st.finalize();
+        try testing.expect(try st.step());
+        try testing.expectEqual(@as(i64, 0), st.column_int(0));
+    }
 }
