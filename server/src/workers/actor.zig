@@ -173,8 +173,9 @@ pub const Msg = union(enum) {
     exited: Exit,
     /// `reason`: the run's error (who cancelled it); empty: none.
     cancel: struct { run: u32, reason: []const u8 = "" },
-    /// A person pauses a live run: its process ends and it sleeps until a resume.
-    pause: struct { run: u32 },
+    /// A person or owner pauses a live run (e.g. for a slot or a quota): its process ends
+    /// and it sleeps with its WIP kept until a resume. Its children keep running.
+    pause: struct { run: u32, reason: []const u8 = "" },
     /// The parent (or a person) sends a run text: a done or sleeping run starts again.
     @"resume": struct { run: u32, text: []const u8 },
     /// The run's done{} gave its status.
@@ -512,6 +513,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             run.wait_kind = .paused;
             run.wait_until = 0;
             try run.set(actor.gpa, "wait_arg", "");
+            if (p.reason.len != 0) try run.set(actor.gpa, "error", p.reason);
             try out.add(.{ .persist = p.run });
         },
         .report => |r| {
@@ -543,7 +545,19 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                         run.ended_ms = 0;
                         run.nudged = false;
                         try run.set(actor.gpa, "error", "");
-                    } else try run.set(actor.gpa, "note", "");
+                        switch (run.cleanup) {
+                            .waiting, .asked, .approved => {
+                                run.cleanup = .none;
+                                try run.set(actor.gpa, "cleanup_why", "");
+                            },
+                            .none, .done, .deleted => {},
+                        }
+                    } else {
+                        try run.set(actor.gpa, "note", "");
+                        if (run.wait_kind == .paused or run.wait_kind == .limit) {
+                            try run.set(actor.gpa, "error", "");
+                        }
+                    }
                     // No text: it goes on from where it was (reference:
                     // src/worker_host/actor.odin:243, :330).
                     const text = if (r.text.len == 0) RETRY_TEXT else r.text;
@@ -1244,9 +1258,10 @@ fn end(
     try out.add(.{ .usage = .{ .run = index, .point = .end } });
     if (state == .done) return;
     try actor.group_fallout(index, now_ms, out);
-    // Only a cancel takes the subtree down. The children of a failed or dead run go on:
-    // their ends go to the nearest live ancestor (`report_to`), and a resume finds them.
-    if (state == .cancelled) try actor.cancel_children(index, now_ms, out);
+    // Only an explicit cancel takes the subtree down. A limit stop, failure or death leaves
+    // the children running: their ends go to the nearest live ancestor (`report_to`), and a
+    // resume finds them.
+    if (state == .cancelled and cause == .cancelled) try actor.cancel_children(index, now_ms, out);
 }
 
 /// Each live child of run `index` ends cancelled, and its own subtree with it.
@@ -1271,7 +1286,10 @@ pub fn report_to(actor: *Actor, index: u32) []const u8 {
         if (run.retry_at != 0) return recipient;
         switch (run.state) {
             .failed, .died => recipient = run.parent,
-            .queued, .running, .sleeping, .done, .cancelled => return recipient,
+            .cancelled => if (run.cause != .cancelled) {
+                recipient = run.parent;
+            } else return recipient,
+            .queued, .running, .sleeping, .done => return recipient,
         }
     }
     return recipient;
@@ -2431,4 +2449,141 @@ test "workers actor: a long call that keeps progress is never told" {
     try testing.expectEqual(run_module.LongCheck.progress, f.actor.get(w).long_check);
     try testing.expect(f.actor.get(w).long_running);
     try testing.expect(!f.actor.get(w).stalled);
+}
+
+test "workers actor: a paused or limit-stopped parent keeps 2 live children and their branches" {
+    var f = Fixture.init(.{ .slots_max = 16, .session_slots_max = 16 });
+    defer f.deinit();
+    const p = try f.admit("yw_p", "sup:s1", .{});
+    const c1 = try f.admit("yw_c1", "yw_p", .{});
+    const c2 = try f.admit("yw_c2", "yw_p", .{});
+    try f.actor.get(p).set(testing.allocator, "wt_path", "/w/yw_p");
+    try f.actor.get(p).set(testing.allocator, "wt_branch", "ymir/yw_p");
+    try f.actor.get(c1).set(testing.allocator, "wt_path", "/w/yw_c1");
+    try f.actor.get(c1).set(testing.allocator, "wt_branch", "ymir/yw_c1");
+    try f.actor.get(c2).set(testing.allocator, "wt_path", "/w/yw_c2");
+    try f.actor.get(c2).set(testing.allocator, "wt_branch", "ymir/yw_c2");
+
+    // Pause puts the parent to sleeping with its WIP kept; both children keep running.
+    try f.send(.{ .pause = .{ .run = p } });
+    try testing.expect(f.has(.{ .kill = p }));
+    try testing.expectEqual(State.sleeping, f.state(p));
+    try testing.expectEqual(WaitKind.paused, f.actor.get(p).wait_kind);
+    try testing.expectEqual(Cleanup.none, f.actor.get(p).cleanup);
+    try testing.expectEqualStrings("ymir/yw_p", f.actor.get(p).wt_branch);
+    try testing.expectEqual(State.running, f.state(c1));
+    try testing.expectEqual(State.running, f.state(c2));
+    try testing.expectEqualStrings("ymir/yw_c1", f.actor.get(c1).wt_branch);
+    try testing.expectEqualStrings("ymir/yw_c2", f.actor.get(c2).wt_branch);
+    try testing.expect(!f.has(.{ .kill = c1 }));
+    try testing.expect(!f.has(.{ .kill = c2 }));
+
+    // Resume, then a quota/limit hold sleeps the parent with its WIP and children intact.
+    try f.send(.{ .@"resume" = .{ .run = p, .text = "slot free" } });
+    try testing.expectEqual(State.running, f.state(p));
+    try f.send(.{ .limit = .{ .run = p, .act = .hold, .reason = "quota hold" } });
+    try testing.expectEqual(State.sleeping, f.state(p));
+    try testing.expectEqual(WaitKind.limit, f.actor.get(p).wait_kind);
+    try testing.expectEqual(Cleanup.none, f.actor.get(p).cleanup);
+    try testing.expectEqual(State.running, f.state(c1));
+    try testing.expectEqual(State.running, f.state(c2));
+
+    // A limit stop (not an explicit user/owner cancel) never cascades to children.
+    try f.send(.{ .@"resume" = .{ .run = p, .text = "go on" } });
+    try f.send(.{ .limit = .{ .run = p, .act = .stop, .reason = "quota cap" } });
+    try testing.expectEqual(State.cancelled, f.state(p));
+    try testing.expectEqual(EndCause.limit, f.actor.get(p).cause);
+    try testing.expectEqual(State.running, f.state(c1));
+    try testing.expectEqual(State.running, f.state(c2));
+    try testing.expectEqualStrings("ymir/yw_c1", f.actor.get(c1).wt_branch);
+    try testing.expectEqualStrings("ymir/yw_c2", f.actor.get(c2).wt_branch);
+    try testing.expect(!f.has(.{ .kill = c1 }));
+    try testing.expect(!f.has(.{ .kill = c2 }));
+    try testing.expectEqualStrings("sup:s1", f.actor.report_to(c1));
+}
+
+test "workers actor: an HTTP 400 signature error leaves the run resumable" {
+    var f = Fixture.init(.{ .slots_max = 16, .session_slots_max = 16 });
+    defer f.deinit();
+    const w = try f.admit("yw_sig", "sup:s1", .{});
+    const child = try f.admit("yw_child", "yw_sig", .{});
+    try f.actor.get(w).set(testing.allocator, "wt_path", "/w/yw_sig");
+    try f.actor.get(w).set(testing.allocator, "wt_branch", "ymir/yw_sig");
+
+    const sig_err = "HTTP 400: invalid_request_error: messages.3.content.0: " ++
+        "Invalid signature in thinking block";
+    const cause = run_module.cause_of_failure(.{
+        .class = .permanent,
+        .status = 400,
+        .message = sig_err,
+    });
+    try testing.expectEqual(EndCause.provider, cause);
+    try f.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{
+        .cause = cause,
+        .@"error" = sig_err,
+    } } } });
+    try testing.expectEqual(State.failed, f.state(w));
+    try testing.expectEqual(EndCause.provider, f.actor.get(w).cause);
+    try testing.expectEqualStrings(sig_err, f.actor.get(w).@"error");
+    try testing.expectEqual(State.running, f.state(child));
+
+    // Resume continues the run, clears pending cleanup and error, and keeps its branch.
+    try f.send(.{ .@"resume" = .{ .run = w, .text = "" } });
+    try testing.expect(f.has(.{ .spawn = w }));
+    try testing.expectEqual(State.running, f.state(w));
+    try testing.expectEqualStrings("", f.actor.get(w).@"error");
+    try testing.expectEqual(Cleanup.none, f.actor.get(w).cleanup);
+    try testing.expectEqualStrings("", f.actor.get(w).cleanup_why);
+    try testing.expectEqualStrings("ymir/yw_sig", f.actor.get(w).wt_branch);
+    try testing.expect(std.mem.find(u8, f.actor.get(w).note, "Invalid signature") != null);
+
+    // 429 overload and curl network error also leave the run resumable.
+    const curl_err = "curl: (56) Recv failure: Connection reset by peer";
+    try f.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{
+        .cause = run_module.cause_of_failure(.{ .class = .transient, .message = curl_err }),
+        .@"error" = curl_err,
+    } } } });
+    try testing.expectEqual(State.failed, f.state(w));
+    try f.send(.{ .@"resume" = .{ .run = w, .text = "continue after curl" } });
+    try testing.expect(f.has(.{ .spawn = w }));
+    try testing.expectEqual(State.running, f.state(w));
+    try testing.expectEqual(Cleanup.none, f.actor.get(w).cleanup);
+
+    const rate_err = "HTTP 429: rate limit exceeded";
+    try f.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{
+        .cause = run_module.cause_of_failure(.{
+            .class = .transient,
+            .status = 429,
+            .message = rate_err,
+        }),
+        .@"error" = rate_err,
+    } } } });
+    try testing.expectEqual(State.failed, f.state(w));
+    try f.send(.{ .@"resume" = .{ .run = w, .text = "continue after 429" } });
+    try testing.expect(f.has(.{ .spawn = w }));
+    try testing.expectEqual(State.running, f.state(w));
+    try testing.expectEqual(Cleanup.none, f.actor.get(w).cleanup);
+}
+
+test "workers actor: an explicit cancel still cascades to children" {
+    var f = Fixture.init(.{ .slots_max = 16, .session_slots_max = 16 });
+    defer f.deinit();
+    const p = try f.admit("yw_p", "sup:s1", .{});
+    const c1 = try f.admit("yw_c1", "yw_p", .{});
+    const c2 = try f.admit("yw_c2", "yw_p", .{});
+    const g = try f.admit("yw_g", "yw_c1", .{});
+
+    try f.send(.{ .cancel = .{ .run = p, .reason = "cancelled by user" } });
+    try testing.expect(f.has(.{ .kill = p }));
+    try testing.expect(f.has(.{ .kill = c1 }));
+    try testing.expect(f.has(.{ .kill = c2 }));
+    try testing.expect(f.has(.{ .kill = g }));
+    try testing.expectEqual(State.cancelled, f.state(p));
+    try testing.expectEqual(EndCause.cancelled, f.actor.get(p).cause);
+    try testing.expectEqual(State.cancelled, f.state(c1));
+    try testing.expectEqual(EndCause.cancelled, f.actor.get(c1).cause);
+    try testing.expectEqual(State.cancelled, f.state(c2));
+    try testing.expectEqual(EndCause.cancelled, f.actor.get(c2).cause);
+    try testing.expectEqual(State.cancelled, f.state(g));
+    try testing.expectEqual(EndCause.cancelled, f.actor.get(g).cause);
 }

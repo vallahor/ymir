@@ -29,6 +29,7 @@ pub const SERVE_MAX: u32 = 64;
 pub const Kind = enum {
     start,
     cancel,
+    pause,
     @"resume",
     cleanup,
     report,
@@ -301,28 +302,39 @@ fn handle(
             };
             return .{ .ok = true, .id = run.id };
         },
-        .cancel, .@"resume" => {
+        .cancel, .pause, .@"resume" => {
             // A live row that no entry holds is adopted first, not refused.
             const found = if (request.kind == .@"resume")
                 try scheduler.find_for_resume(request.id)
             else
                 try scheduler.find_or_adopt(request.id);
             const index = found orelse return .{ .ok = false, .@"error" = "no such run" };
-            // A done run's held end notice goes at once: its waiters are released.
-            if (request.kind == .cancel) {
-                _ = try risk_review.cancel(scheduler, arena, index);
-                const reason = if (request.text.len != 0)
-                    request.text
-                else
-                    try arena.print("cancelled by {s}", .{sender});
-                try scheduler.send(.{ .cancel = .{ .run = index, .reason = reason } });
-            } else scheduler.send(.{ .@"resume" = .{
-                .run = index,
-                .text = request.text,
-            } }) catch |err| switch (err) {
-                error.CleanupBusy => return .{ .ok = false, .@"error" = Scheduler.CLEANUP_BUSY },
-                else => |rest| return rest,
-            };
+            switch (request.kind) {
+                .cancel => {
+                    // A done run's held end notice goes at once: its waiters are released.
+                    _ = try risk_review.cancel(scheduler, arena, index);
+                    const reason = if (request.text.len != 0)
+                        request.text
+                    else
+                        try arena.print("cancelled by {s}", .{sender});
+                    try scheduler.send(.{ .cancel = .{ .run = index, .reason = reason } });
+                },
+                .pause => try scheduler.send(.{ .pause = .{
+                    .run = index,
+                    .reason = request.text,
+                } }),
+                .@"resume" => scheduler.send(.{ .@"resume" = .{
+                    .run = index,
+                    .text = request.text,
+                } }) catch |err| switch (err) {
+                    error.CleanupBusy => return .{
+                        .ok = false,
+                        .@"error" = Scheduler.CLEANUP_BUSY,
+                    },
+                    else => |rest| return rest,
+                },
+                else => unreachable,
+            }
             return .{ .ok = true, .id = request.id };
         },
         .model => {
@@ -848,6 +860,75 @@ test "worker model change: refuses credential slot label as provider" {
         "claude-subscription/claude-opus-5-5",
         scheduler.actor.get(0).model,
     );
+}
+
+test "workers requests: pause sleeps a parent with its WIP and keeps 2 live children" {
+    const gpa = testing.allocator;
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{};
+    var context: u8 = 0;
+    var s: Scheduler = .init(gpa, t.db, fake.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
+        .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
+    });
+    defer s.deinit();
+
+    var p_run: Run = .{};
+    try p_run.set(gpa, "id", "yw_p");
+    try p_run.set(gpa, "parent", "sup:s1");
+    try p_run.set(gpa, "wt_path", "/w/yw_p");
+    try p_run.set(gpa, "wt_branch", "ymir/yw_p");
+    const p = try s.start(p_run);
+
+    var c1_run: Run = .{};
+    try c1_run.set(gpa, "id", "yw_c1");
+    try c1_run.set(gpa, "parent", "yw_p");
+    try c1_run.set(gpa, "wt_path", "/w/yw_c1");
+    try c1_run.set(gpa, "wt_branch", "ymir/yw_c1");
+    const c1 = try s.start(c1_run);
+
+    var c2_run: Run = .{};
+    try c2_run.set(gpa, "id", "yw_c2");
+    try c2_run.set(gpa, "parent", "yw_p");
+    try c2_run.set(gpa, "wt_path", "/w/yw_c2");
+    try c2_run.set(gpa, "wt_branch", "ymir/yw_c2");
+    const c2 = try s.start(c2_run);
+
+    const call_id = try send(t.db, gpa, "sup:s1", .{
+        .kind = .pause,
+        .id = "yw_p",
+        .text = "slot pause",
+    }, 1);
+    try testing.expectEqual(@as(u32, 1), try serve(&s));
+    var reply_row = (try db_module.reply_take(t.db, gpa, call_id)).?;
+    defer reply_row.deinit(gpa);
+    try testing.expectEqualStrings("{\"ok\":true,\"id\":\"yw_p\",\"error\":\"\"}", reply_row.text);
+
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(p).state);
+    try testing.expectEqual(run_module.WaitKind.paused, s.actor.get(p).wait_kind);
+    try testing.expectEqualStrings("slot pause", s.actor.get(p).@"error");
+    try testing.expectEqual(run_module.Cleanup.none, s.actor.get(p).cleanup);
+    try testing.expectEqualStrings("ymir/yw_p", s.actor.get(p).wt_branch);
+    try testing.expectEqual(run_module.State.running, s.actor.get(c1).state);
+    try testing.expectEqual(run_module.State.running, s.actor.get(c2).state);
+    try testing.expectEqualStrings("ymir/yw_c1", s.actor.get(c1).wt_branch);
+    try testing.expectEqualStrings("ymir/yw_c2", s.actor.get(c2).wt_branch);
+
+    const resume_id = try send(t.db, gpa, "sup:s1", .{
+        .kind = .@"resume",
+        .id = "yw_p",
+        .text = "slot free",
+    }, 2);
+    try testing.expectEqual(@as(u32, 1), try serve(&s));
+    var resume_row = (try db_module.reply_take(t.db, gpa, resume_id)).?;
+    defer resume_row.deinit(gpa);
+    try testing.expectEqualStrings("{\"ok\":true,\"id\":\"yw_p\",\"error\":\"\"}", resume_row.text);
+    try testing.expectEqual(run_module.State.running, s.actor.get(p).state);
+    try testing.expectEqualStrings("", s.actor.get(p).@"error");
 }
 
 fn run_rows(db: Db, id: []const u8) !i64 {
