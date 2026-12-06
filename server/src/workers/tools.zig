@@ -135,7 +135,7 @@ const WORKER_SCHEMA =
     "{\"properties\":{\"action\":{\"enum\":[\"start\",\"status\"," ++
     "\"wait\",\"steer\",\"cancel\",\"resume\",\"give\"," ++
     "\"cleanup\",\"limit\",\"model\",\"activity\",\"brief\",\"find\"," ++
-    "\"delete\",\"orphans\",\"purge\"],\"type\":\"string\"},\"agent\":{\"description\":" ++
+    "\"delete\",\"orphans\",\"purge\",\"lane\"],\"type\":\"string\"},\"agent\":{\"description\":" ++
     "\"start: agent role (worker or supervisor; default worker)\"," ++
     "\"enum\":[\"worker\",\"supervisor\"]," ++
     "\"type\":\"string\"},\"display_description\":{\"description\":\"UI objective, ≤320 bytes\"," ++
@@ -170,7 +170,9 @@ const WORKER_SCHEMA =
     "\"type\":\"string\"}}}},\"effort\":{\"description\":\"start, model: thinking level;" ++
     " wins over a :thinking suffix\"," ++
     "\"enum\":[\"adaptive\",\"off\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"]," ++
-    "\"type\":\"string\"},\"group\":{\"type\":\"string\"},\"id\":{\"description\":\"worker id or name\"," ++
+    "\"type\":\"string\"},\"base\":{\"description\":\"lane: base branch or ref " ++
+    "(default main)\",\"type\":\"string\"}," ++
+    "\"group\":{\"type\":\"string\"},\"id\":{\"description\":\"worker id or name\"," ++
     "\"type\":\"string\"},\"kind\":{\"description\":\"start: task kind\"," ++
     "\"enum\":[\"code\",\"fix\",\"review\",\"investigate\",\"design\",\"docs\",\"integrate\"]," ++
     "\"type\":\"string\"},\"lessons\":{\"description\":\"start: receiver lessons about-query\"," ++
