@@ -9,6 +9,7 @@ const start_context = @import("../workers/start_context.zig");
 
 test {
     _ = @import("db_read.zig");
+    _ = @import("commitments_test.zig");
 }
 
 const Case = struct { source: []const u8, text: []const u8 };
