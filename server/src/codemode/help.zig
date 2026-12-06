@@ -761,7 +761,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "worker", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "id", "cancel", "model", "effort", "brief", "name" },
+            .fields = &.{ "id", "cancel", "force", "reason", "model", "effort", "brief", "name" },
             .required = &.{"id"},
         },
     } } },

@@ -3355,6 +3355,7 @@ fn native_worker(
         wait,
         status,
         cancel,
+        give,
         model,
         brief,
         activity,
@@ -3364,7 +3365,10 @@ fn native_worker(
     const NativeArgs = struct {
         action: []const u8,
         id: []const u8 = "",
+        to: []const u8 = "",
         text: []const u8 = "",
+        reason: []const u8 = "",
+        force: bool = false,
         timeout: ?f64 = null,
         max: i64 = 0,
         dry: bool = true,
@@ -3421,11 +3425,21 @@ fn native_worker(
             return coordination.wait_helper(arena, payload, coordination.coordinator.stop orelse
                 &stopped);
         },
+        .give => return coordination.give_worker(arena, args.id, args.to),
         .status, .cancel, .model, .brief => {
             var legacy: WorkerArgs = .{};
             legacy.id = .{ .string = args.id };
             legacy.cancel = action == .cancel;
             legacy.brief = action == .brief;
+            if (action == .cancel) {
+                legacy.force = args.force;
+                legacy.reason = if (args.reason.len > 0)
+                    args.reason
+                else if (!args.force)
+                    args.text
+                else
+                    "";
+            }
             if (action == .model) {
                 legacy.model = "";
                 if (input.object.get("model")) |item| {
@@ -3611,11 +3625,50 @@ fn main_plan_id(coordination: *Coordination) db_module.Error!i64 {
 const WorkerArgs = struct {
     id: std.json.Value = .null,
     cancel: bool = false,
+    force: bool = false,
+    reason: []const u8 = "",
     model: ?[]const u8 = null,
     effort: ?[]const u8 = null,
     brief: bool = false,
     name: ?[]const u8 = null,
 };
+
+fn give_worker(
+    coordination: *Coordination,
+    arena: Allocator,
+    id: []const u8,
+    to: []const u8,
+) Allocator.Error!catalog_module.Result {
+    if (id.len == 0) return refused(arena, "worker give: id is required", .{});
+    if (to.len == 0) return refused(arena, "worker give: to is required", .{});
+    const found = coordination.run_state(arena, id) catch |err|
+        return failed(arena, "worker give", err);
+    if (found.state == null) return refused(
+        arena,
+        "no worker {s}",
+        .{try link_module.quote_alloc(arena, id)},
+    );
+    const target = coordination.run_state(arena, to) catch |err|
+        return failed(arena, "worker give", err);
+    if (target.state == null) return refused(
+        arena,
+        "no worker {s}",
+        .{try link_module.quote_alloc(arena, to)},
+    );
+    const reply = request(coordination, arena, .{
+        .kind = .give,
+        .id = found.id,
+        .to = target.id,
+    }) catch |err| switch (err) {
+        error.NoReply => return .{
+            .text = "worker: the session host's worker scheduler did not answer",
+            .failed = true,
+        },
+        else => return failed(arena, "worker give", err),
+    };
+    if (!reply.ok) return refused(arena, "worker give: {s}", .{reply.@"error"});
+    return .{ .text = try arena.print("Done: gave {s} to {s}.", .{ found.id, target.id }) };
+}
 
 fn worker_facts(
     coordination: *Coordination,
@@ -3770,7 +3823,12 @@ fn worker(
         const reply = request(
             coordination,
             arena,
-            .{ .kind = .cancel, .id = found.id },
+            .{
+                .kind = .cancel,
+                .id = found.id,
+                .cancel_mode = if (args.force) .forced else .guarded,
+                .text = args.reason,
+            },
         ) catch |err| switch (err) {
             error.NoReply => return .{
                 .text = "worker: the session host's worker scheduler did not answer",
@@ -14387,4 +14445,454 @@ test "peer: S1 msg to net run refuses a locked session without leaking state or 
         "{\"to\":\"net_nr_live_two\",\"place\":\"job\",\"text\":\"ok\"}",
     );
     try testing.expect(!unlocked_put.failed);
+}
+
+test "ORCH-S2(a): worker give transfers ownership to O and revokes P" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &project_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &planner_buffer,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var system_clock: clock_module.SystemClock = .init(io);
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    // Seed runs in the scheduler before starting the host loop.
+    _ = try host.scheduler.start(try (run_module.Run{
+        .id = "yw_orch",
+        .parent = "sup:s_1",
+        .cwd = "/p",
+        .task = "orchestrate",
+    }).clone(gpa));
+    const x_idx = try host.scheduler.start(try (run_module.Run{
+        .id = "yw_x",
+        .parent = "sup:s_1",
+        .cwd = "/p",
+        .task = "lane x",
+    }).clone(gpa));
+    _ = try host.scheduler.start(try (run_module.Run{
+        .id = "yw_child_of_x",
+        .parent = "yw_x",
+        .cwd = "/p",
+        .task = "child of x",
+    }).clone(gpa));
+    const dead_idx = try host.scheduler.start(try (run_module.Run{
+        .id = "yw_dead_orch",
+        .parent = "sup:s_1",
+        .cwd = "/p",
+        .task = "ended orch",
+    }).clone(gpa));
+    _ = try host.scheduler.start(try (run_module.Run{
+        .id = "yw_other_sess",
+        .parent = "sup:s_2",
+        .cwd = "/p",
+        .task = "other session",
+    }).clone(gpa));
+    try host.scheduler.send(.{ .turn_ended = .{ .run = x_idx, .end = .{ .done = "first pass" } } });
+    try host.scheduler.send(.{ .turn_ended = .{ .run = dead_idx, .end = .{ .done = "done" } } });
+
+    const host_thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    var joined = false;
+    defer if (!joined) {
+        host.stop.store(true, .release);
+        host_thread.join();
+    };
+
+    var coord_p: Coordination = undefined;
+    try coord_p.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
+        .reply_timeout_ms = 10_000,
+    });
+    defer coord_p.deinit();
+
+    var coord_o: Coordination = undefined;
+    try coord_o.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "yw_orch", .session = "s_1", .cwd = "/p", .role = .worker },
+        .reply_timeout_ms = 10_000,
+    });
+    defer coord_o.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Before give: O messaging ended yw_x does not resume it.
+    const before_msg = try coord_o.msg(arena, "{\"to\":\"yw_x\",\"text\":\"rework\"}");
+    try testing.expect(std.mem.find(u8, before_msg.details_json, "\"resumed\"") == null);
+
+    // P hands yw_x to O.
+    const given = try native_worker(
+        &coord_p,
+        arena,
+        "{\"action\":\"give\",\"id\":\"yw_x\",\"to\":\"yw_orch\"}",
+    );
+    try testing.expect(!given.failed);
+
+    // DB run row parent column and data JSON both name yw_orch.
+    {
+        var st = try coord_p.db.prepare("SELECT parent, data FROM run WHERE id = 'yw_x'");
+        defer st.finalize();
+        try testing.expect(try st.step());
+        try testing.expectEqualStrings("yw_orch", st.column_text(0));
+        const decoded = try run_module.Run.decode(arena, st.column_text(1));
+        try testing.expectEqualStrings("yw_orch", decoded.parent);
+    }
+
+    // O got one mail saying it now owns yw_x.
+    {
+        var st = try coord_o.db.prepare("SELECT text FROM mail WHERE recipient = 'yw_orch'");
+        defer st.finalize();
+        var ownership_notices: usize = 0;
+        while (try st.step()) {
+            if (std.mem.find(u8, st.column_text(0), "yw_x") != null) ownership_notices += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), ownership_notices);
+    }
+
+    // O sends msg{to="yw_x"} to the ended run -> resumes yw_x.
+    const resumed_msg = try coord_o.msg(arena, "{\"to\":\"yw_x\",\"text\":\"fix blocker\"}");
+    try testing.expect(!resumed_msg.failed);
+    try testing.expect(std.mem.find(u8, resumed_msg.details_json, "\"resumed\":\"yw_x\"") != null);
+
+    // O can check status and steer yw_x.
+    const st_res = try native_worker(&coord_o, arena, "{\"action\":\"status\",\"id\":\"yw_x\"}");
+    try testing.expect(!st_res.failed);
+    const steer_res = try native_worker(
+        &coord_o,
+        arena,
+        "{\"action\":\"steer\",\"id\":\"yw_x\",\"text\":\"stay focused\"}",
+    );
+    try testing.expect(!steer_res.failed);
+
+    // P lost control rights: resume, cancel, give are all refused.
+    const p_resume = try native_worker(
+        &coord_p,
+        arena,
+        "{\"action\":\"resume\",\"id\":\"yw_x\",\"text\":\"no\"}",
+    );
+    try testing.expect(p_resume.failed);
+    const p_cancel = try native_worker(&coord_p, arena, "{\"action\":\"cancel\",\"id\":\"yw_x\"}");
+    try testing.expect(p_cancel.failed);
+    const p_give = try native_worker(
+        &coord_p,
+        arena,
+        "{\"action\":\"give\",\"id\":\"yw_x\",\"to\":\"yw_orch\"}",
+    );
+    try testing.expect(p_give.failed);
+
+    // O's invalid give targets are refused: self, descendant (cycle), non-live, other session.
+    const self_give = try native_worker(
+        &coord_o,
+        arena,
+        "{\"action\":\"give\",\"id\":\"yw_x\",\"to\":\"yw_x\"}",
+    );
+    try testing.expect(self_give.failed);
+    const cycle_give = try native_worker(
+        &coord_o,
+        arena,
+        "{\"action\":\"give\",\"id\":\"yw_x\",\"to\":\"yw_child_of_x\"}",
+    );
+    try testing.expect(cycle_give.failed);
+    const dead_give = try native_worker(
+        &coord_o,
+        arena,
+        "{\"action\":\"give\",\"id\":\"yw_x\",\"to\":\"yw_dead_orch\"}",
+    );
+    try testing.expect(dead_give.failed);
+    const cross_sess_give = try native_worker(
+        &coord_o,
+        arena,
+        "{\"action\":\"give\",\"id\":\"yw_x\",\"to\":\"yw_other_sess\"}",
+    );
+    try testing.expect(cross_sess_give.failed);
+
+    // O cancels yw_x (0 turns, no commits): child_end goes to O, not P.
+    const p_ends_before = count_child_ends: {
+        var st = try coord_p.db.prepare(
+            "SELECT count(*) FROM mail " ++
+                "WHERE recipient = 'sup:s_1' AND kind = 'child_end' AND run = 'yw_x'",
+        );
+        defer st.finalize();
+        try testing.expect(try st.step());
+        break :count_child_ends st.column_int(0);
+    };
+    const o_cancel = try native_worker(&coord_o, arena, "{\"action\":\"cancel\",\"id\":\"yw_x\"}");
+    try testing.expect(!o_cancel.failed);
+
+    const o_ends = count_o_ends: {
+        var st = try coord_o.db.prepare(
+            "SELECT count(*) FROM mail " ++
+                "WHERE recipient = 'yw_orch' AND kind = 'child_end' AND run = 'yw_x'",
+        );
+        defer st.finalize();
+        try testing.expect(try st.step());
+        break :count_o_ends st.column_int(0);
+    };
+    try testing.expectEqual(@as(i64, 1), o_ends);
+    const p_ends_after = count_p_after: {
+        var st = try coord_p.db.prepare(
+            "SELECT count(*) FROM mail " ++
+                "WHERE recipient = 'sup:s_1' AND kind = 'child_end' AND run = 'yw_x'",
+        );
+        defer st.finalize();
+        try testing.expect(try st.step());
+        break :count_p_after st.column_int(0);
+    };
+    try testing.expectEqual(p_ends_before, p_ends_after);
+
+    // O can wait on ended yw_x (returns immediately without error).
+    const o_wait = try native_worker(
+        &coord_o,
+        arena,
+        "{\"action\":\"wait\",\"id\":\"yw_x\",\"timeout\":1}",
+    );
+    try testing.expect(!o_wait.failed);
+
+    // P messaging ended yw_x does not resume it; O's worker resume works.
+    const p_msg_ended = try coord_p.msg(arena, "{\"to\":\"yw_x\",\"text\":\"no\"}");
+    try testing.expect(std.mem.find(u8, p_msg_ended.details_json, "\"resumed\"") == null);
+    const o_resume = try native_worker(
+        &coord_o,
+        arena,
+        "{\"action\":\"resume\",\"id\":\"yw_x\",\"text\":\"again\"}",
+    );
+    try testing.expect(!o_resume.failed);
+
+    // Stop host thread and verify scheduler's in-memory entry has parent == "yw_orch".
+    host.stop.store(true, .release);
+    host_thread.join();
+    joined = true;
+    const in_mem = host.scheduler.actor.find("yw_x").?;
+    try testing.expectEqualStrings("yw_orch", host.scheduler.actor.get(in_mem).parent);
+}
+
+test "ORCH-S2(b): cancel guard requires force and reason for work" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Create a temp git repo and a worktree with 1 commit ahead of base.
+    const nested = try git_facts.test_repo(arena, io, &tmp);
+    const repo_root = std.fs.path.dirname(nested).?;
+    const base_sha_raw = (try @import("../workers/risk_review.zig").git(
+        arena,
+        io,
+        repo_root,
+        &.{ "rev-parse", "HEAD" },
+    )).?;
+    const base_sha = std.mem.trim(u8, base_sha_raw, " \t\r\n");
+    const wt_c = try arena.print("{s}/wt_c", .{repo_root});
+    _ = (try @import("../workers/risk_review.zig").git(
+        arena,
+        io,
+        repo_root,
+        &.{ "worktree", "add", "-b", "ymir/yw_c", wt_c, base_sha },
+    )).?;
+    try std.Io.Dir.writeFile(.cwd(), io, .{
+        .sub_path = try arena.print("{s}/work.txt", .{wt_c}),
+        .data = "work\n",
+    });
+    _ = (try @import("../workers/risk_review.zig").git(arena, io, wt_c, &.{ "add", "work.txt" })).?;
+    _ = (try @import("../workers/risk_review.zig").git(
+        arena,
+        io,
+        wt_c,
+        &.{ "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "work" },
+    )).?;
+    const tip_sha_raw = (try @import("../workers/risk_review.zig").git(
+        arena,
+        io,
+        wt_c,
+        &.{ "rev-parse", "HEAD" },
+    )).?;
+    const tip_sha = std.mem.trim(u8, tip_sha_raw, " \t\r\n");
+
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &project_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &planner_buffer,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var system_clock: clock_module.SystemClock = .init(io);
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .io = io,
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    // 1) Queued run with 0 turns and no commits.
+    try db_module.run_put(host.db, arena, &.{
+        .id = "yw_q",
+        .parent = "sup:s_1",
+        .cwd = repo_root,
+        .task = "queued",
+        .state = .queued,
+        .turns = 0,
+    }, "s_1", null);
+    // 2) Running run with turns > 0 and no commits.
+    const t_idx = try host.scheduler.start(try (run_module.Run{
+        .id = "yw_t",
+        .parent = "sup:s_1",
+        .cwd = repo_root,
+        .task = "has turns",
+        .turns = 2,
+    }).clone(gpa));
+    _ = t_idx;
+    // 3) Running run with 0 turns and 1 commit ahead of base.
+    const c_idx = try host.scheduler.start(try (run_module.Run{
+        .id = "yw_c",
+        .parent = "sup:s_1",
+        .cwd = repo_root,
+        .task = "has commit",
+        .worktree = true,
+        .wt_path = wt_c,
+        .wt_branch = "ymir/yw_c",
+        .wt_base = base_sha,
+        .turns = 0,
+    }).clone(gpa));
+    _ = c_idx;
+
+    const host_thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        host_thread.join();
+    }
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = repo_root, .role = .main },
+        .reply_timeout_ms = 10_000,
+    });
+    defer coord.deinit();
+
+    // Queued 0-turn run with no commits cancels as today.
+    const q_cancel = try native_worker(&coord, arena, "{\"action\":\"cancel\",\"id\":\"yw_q\"}");
+    try testing.expect(!q_cancel.failed);
+
+    // Run with turns > 0 is refused without force+reason (native_worker and codemode worker{}).
+    const t_refused = try native_worker(&coord, arena, "{\"action\":\"cancel\",\"id\":\"yw_t\"}");
+    try testing.expect(t_refused.failed);
+    try testing.expect(std.mem.find(u8, t_refused.text, "2") != null);
+    try testing.expect(std.mem.find(u8, t_refused.text, "0") != null);
+    try testing.expect(std.mem.find(u8, t_refused.text, "force=true") != null);
+    try testing.expect(std.mem.find(u8, t_refused.text, "reason=") != null);
+
+    const t_helper_refused = try coord.worker(arena, "{\"id\":\"yw_t\",\"cancel\":true}");
+    try testing.expect(t_helper_refused.failed);
+
+    const t_no_reason = try native_worker(
+        &coord,
+        arena,
+        "{\"action\":\"cancel\",\"id\":\"yw_t\",\"force\":true}",
+    );
+    try testing.expect(t_no_reason.failed);
+
+    const t_blank_reason = try native_worker(
+        &coord,
+        arena,
+        "{\"action\":\"cancel\",\"id\":\"yw_t\",\"force\":true,\"reason\":\"   \"}",
+    );
+    try testing.expect(t_blank_reason.failed);
+
+    const t_forced = try native_worker(
+        &coord,
+        arena,
+        "{\"action\":\"cancel\",\"id\":\"yw_t\",\"force\":true,\"reason\":\"superseded\"}",
+    );
+    try testing.expect(!t_forced.failed);
+
+    // Run with commits ahead of base is refused without force+reason.
+    const c_refused = try native_worker(&coord, arena, "{\"action\":\"cancel\",\"id\":\"yw_c\"}");
+    try testing.expect(c_refused.failed);
+    try testing.expect(std.mem.find(u8, c_refused.text, "1") != null);
+    try testing.expect(std.mem.find(u8, c_refused.text, "force=true") != null);
+    try testing.expect(std.mem.find(u8, c_refused.text, "reason=") != null);
+
+    // Forced cancel via codemode worker{} succeeds and records reason and branch tip.
+    const c_forced = try coord.worker(
+        arena,
+        "{\"id\":\"yw_c\",\"cancel\":true,\"force\":true,\"reason\":\"abandoned branch\"}",
+    );
+    try testing.expect(!c_forced.failed);
+
+    // Verify reason and tip are recorded in run row and event table.
+    {
+        var st = try coord.db.prepare("SELECT data FROM run WHERE id = 'yw_c'");
+        defer st.finalize();
+        try testing.expect(try st.step());
+        const decoded = try run_module.Run.decode(arena, st.column_text(0));
+        try testing.expectEqual(run_module.State.cancelled, decoded.state);
+        try testing.expectEqualStrings(tip_sha, decoded.wt_tip);
+        try testing.expect(std.mem.find(u8, decoded.@"error", "abandoned branch") != null);
+    }
+    {
+        var st = try coord.db.prepare(
+            "SELECT text FROM event " ++
+                "WHERE run = 'yw_c' AND kind = 'cancelled' ORDER BY at DESC LIMIT 1",
+        );
+        defer st.finalize();
+        try testing.expect(try st.step());
+        const ev = st.column_text(0);
+        try testing.expect(std.mem.find(u8, ev, "abandoned branch") != null);
+        try testing.expect(std.mem.find(u8, ev, tip_sha) != null);
+    }
 }

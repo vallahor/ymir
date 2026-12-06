@@ -125,7 +125,7 @@ const START_FIELDS = [_][]const u8{
 
 const WORKER_SCHEMA =
     "{\"properties\":{\"action\":{\"enum\":[\"start\",\"status\"," ++
-    "\"list\",\"wait\",\"steer\",\"cancel\",\"resume\",\"link\",\"monitor\"," ++
+    "\"list\",\"wait\",\"steer\",\"cancel\",\"resume\",\"give\",\"link\",\"monitor\"," ++
     "\"cleanup\",\"limit\",\"model\",\"activity\",\"brief\",\"find\"," ++
     "\"delete\",\"orphans\",\"purge\"],\"type\":\"string\"},\"agent\":{\"description\":" ++
     "\"start: agent kind (default worker)\"," ++
@@ -207,7 +207,12 @@ const WORKER_SCHEMA =
     "and source changes; the answer gives the head commit to recover them\"," ++
     "\"type\":\"boolean\"},\"expect\":{\"description\":\"delete: the count that must go," ++
     " else nothing goes\"," ++
-    "\"type\":\"integer\"},\"worktree\":{\"description\":\"start: own git worktree (ymir" ++
+    "\"type\":\"integer\"},\"to\":{\"description\":\"give: live run id or name in your " ++
+    "session tree that takes ownership\",\"type\":\"string\"},\"force\":{\"description\":" ++
+    "\"cancel: required with reason when the run has turns or commits ahead of base\"," ++
+    "\"type\":\"boolean\"},\"reason\":{\"description\":\"cancel: required with force=true " ++
+    "when the run has turns or commits ahead of base\",\"type\":\"string\"},\"worktree\":{" ++
+    "\"description\":\"start: own git worktree (ymir" ++
     "/<id>); default true in a git checkout with a commit, false with of; false: your fo" ++
     "lder\"," ++
     "\"type\":\"boolean\"}},\"required\":[\"action\"],\"type\":\"object\"}";
@@ -1145,7 +1150,11 @@ fn sleep_mail_waits(coordinator: *Coordinator) bool {
 /// Ends child run `id` through the scheduler: a caller stop and a wait limit end a consultant,
 /// and a net stop ends the worker of an open operation.
 pub fn cancel_run(coordinator: *Coordinator, arena: Allocator, id: []const u8) void {
-    const reply = coordinator.control.request(arena, .{ .kind = .cancel, .id = id }) catch |err| {
+    const reply = coordinator.control.request(arena, .{
+        .kind = .cancel,
+        .id = id,
+        .cancel_mode = .internal,
+    }) catch |err| {
         std.log.warn("coordination: the cancel of run {s} failed: {t}", .{ id, err });
         return;
     };

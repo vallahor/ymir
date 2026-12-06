@@ -247,6 +247,7 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         .cleaner = &project.cleaner,
         .state_root = h.config.state_root,
         .probe = .{ .context = project, .cpu_fn = tool_cpu },
+        .io = h.io,
     });
     // Without its bell row the runners are not rung: the slice still reads their rows.
     if (h.bell) |*bell| db_module.bell_put(
