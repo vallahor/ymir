@@ -23,7 +23,7 @@ const REF_BYTES_MAX: usize = 320;
 const SHA_BYTES_MAX: usize = 64;
 /// Maximum bytes of a reason text.
 pub const REASON_BYTES_MAX: usize = 1024;
-/// Maximum bytes of a review verdict text stored on a branch row.
+/// Maximum bytes of a durable review verdict text (stored in `review` and `branch`).
 pub const VERDICT_TEXT_BYTES_MAX: usize = 64 * 1024;
 /// Output cap for git subprocesses.
 const GIT_OUTPUT_MAX: usize = 16 * 1024;
@@ -35,6 +35,7 @@ pub const Error = sqlite.Error || store.OpenError || error{
     DispositionNotAllowed,
     ReasonRequired,
     ReasonTooLong,
+    VerdictTextTooLong,
     SelfVerdict,
     InvalidRow,
 };
@@ -139,11 +140,23 @@ pub const Row = struct {
     reason: []const u8 = "",
 };
 
-/// Ensures the `branch` table and its index exist in `project.db`.
+/// One durable row of the `review` table.
+pub const ReviewRow = struct {
+    id: i64 = 0,
+    lane: []const u8 = "",
+    reviewer: []const u8 = "",
+    verdict: Verdict = .approve,
+    text: []const u8 = "",
+    at: i64 = 0,
+};
+
+/// Ensures the `branch` and `review` tables and their indexes exist in `project.db`.
 pub fn ensure(db: Db) Error!void {
     var refusal: store.Refusal = .{};
     try store.ensure(db, schema.in_place.branch, &refusal);
     try store.ensure(db, schema.in_place.branch_disposition, &refusal);
+    try store.ensure(db, schema.in_place.review, &refusal);
+    try store.ensure(db, schema.in_place.review_lane, &refusal);
 }
 
 /// Records `merge_pending` when a run ends with commits ahead of base.
@@ -241,8 +254,37 @@ pub fn set_disposition(
     return db.changes() > 0;
 }
 
-/// Records a review verdict on the branch row for `run_id`.
-/// Refuses when a run tries to file a verdict on itself; returns false when no row exists.
+/// Inserts one durable review row for `lane` by `reviewer`.
+/// Refuses self-verdicts and text above `VERDICT_TEXT_BYTES_MAX` (never cuts silently).
+pub fn record_review(
+    db: Db,
+    lane: []const u8,
+    reviewer: []const u8,
+    verdict: Verdict,
+    verdict_text: []const u8,
+    now_ms: i64,
+) Error!i64 {
+    if (lane.len == 0) return error.InvalidRow;
+    if (std.mem.eql(u8, lane, reviewer)) return error.SelfVerdict;
+    const trimmed = std.mem.trim(u8, verdict_text, " \t\r\n");
+    if (trimmed.len > VERDICT_TEXT_BYTES_MAX) return error.VerdictTextTooLong;
+    try ensure(db);
+    var stmt = try db.prepare(
+        \\INSERT INTO review (lane, reviewer, verdict, text, at)
+        \\ VALUES (?1, ?2, ?3, ?4, ?5)
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, lane);
+    try stmt.bind_text(2, reviewer);
+    try stmt.bind_text(3, @tagName(verdict));
+    try stmt.bind_text(4, trimmed);
+    try stmt.bind_int(5, now_ms);
+    _ = try stmt.step();
+    return db.last_insert_rowid();
+}
+
+/// Records a review verdict on the branch row for `run_id` and appends a durable `review` row.
+/// Refuses self-verdicts and text above `VERDICT_TEXT_BYTES_MAX`; returns false if no row.
 pub fn set_verdict(
     db: Db,
     run_id: []const u8,
@@ -250,14 +292,23 @@ pub fn set_verdict(
     verdict_run: []const u8,
     verdict_text: []const u8,
 ) Error!bool {
+    return set_verdict_at(db, run_id, verdict, verdict_run, verdict_text, 0);
+}
+
+/// Records a review verdict with timestamp `now_ms` on the branch row and in `review`.
+pub fn set_verdict_at(
+    db: Db,
+    run_id: []const u8,
+    verdict: Verdict,
+    verdict_run: []const u8,
+    verdict_text: []const u8,
+    now_ms: i64,
+) Error!bool {
     if (run_id.len == 0) return false;
     if (std.mem.eql(u8, run_id, verdict_run)) return error.SelfVerdict;
-    try ensure(db);
     const trimmed = std.mem.trim(u8, verdict_text, " \t\r\n");
-    const clipped = if (trimmed.len > VERDICT_TEXT_BYTES_MAX)
-        trimmed[0..VERDICT_TEXT_BYTES_MAX]
-    else
-        trimmed;
+    if (trimmed.len > VERDICT_TEXT_BYTES_MAX) return error.VerdictTextTooLong;
+    try ensure(db);
     var stmt = try db.prepare(
         \\UPDATE branch SET verdict = ?1, verdict_run = ?2, verdict_text = ?3
         \\ WHERE run = ?4
@@ -265,10 +316,66 @@ pub fn set_verdict(
     defer stmt.finalize();
     try stmt.bind_text(1, @tagName(verdict));
     try stmt.bind_text(2, verdict_run);
-    try stmt.bind_text(3, clipped);
+    try stmt.bind_text(3, trimmed);
     try stmt.bind_text(4, run_id);
     _ = try stmt.step();
-    return db.changes() > 0;
+    if (db.changes() == 0) return false;
+    _ = try record_review(db, run_id, verdict_run, verdict, trimmed, now_ms);
+    return true;
+}
+
+/// Lists every durable review row for `lane` in chronological order, owned by `arena`.
+pub fn list_reviews(db: Db, arena: Allocator, lane: []const u8) Error![]const ReviewRow {
+    if (lane.len == 0) return &.{};
+    if (!try review_table_exists(db)) return &.{};
+    var stmt = try db.prepare(
+        \\SELECT id, lane, reviewer, verdict, text, at
+        \\ FROM review WHERE lane = ?1 ORDER BY at ASC, id ASC
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, lane);
+    var rows: std.ArrayList(ReviewRow) = .empty;
+    while (try stmt.step()) {
+        try rows.append(arena, .{
+            .id = stmt.column_int(0),
+            .lane = try arena.dupe(u8, stmt.column_text(1)),
+            .reviewer = try arena.dupe(u8, stmt.column_text(2)),
+            .verdict = try Verdict.parse(stmt.column_text(3)),
+            .text = try arena.dupe(u8, stmt.column_text(4)),
+            .at = stmt.column_int(5),
+        });
+    }
+    return rows.items;
+}
+
+/// Returns the latest durable verdict recorded by `reviewer` on `lane`, if any.
+pub fn latest_verdict_by(db: Db, lane: []const u8, reviewer: []const u8) Error!?Verdict {
+    if (lane.len == 0 or reviewer.len == 0) return null;
+    if (!try review_table_exists(db)) return null;
+    var stmt = try db.prepare(
+        \\SELECT verdict FROM review WHERE lane = ?1 AND reviewer = ?2
+        \\ ORDER BY id DESC LIMIT 1
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, lane);
+    try stmt.bind_text(2, reviewer);
+    if (!try stmt.step()) return null;
+    return try Verdict.parse(stmt.column_text(0));
+}
+
+/// Returns the latest lane reviewed by `reviewer` in `review`, owned by `arena`.
+pub fn latest_lane_by(db: Db, arena: Allocator, reviewer: []const u8) Error!?[]const u8 {
+    if (reviewer.len == 0) return null;
+    if (!try review_table_exists(db)) return null;
+    var stmt = try db.prepare(
+        \\SELECT lane FROM review WHERE reviewer = ?1 ORDER BY id DESC LIMIT 1
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, reviewer);
+    if (!try stmt.step()) return null;
+    const lane = stmt.column_text(0);
+    if (lane.len == 0) return null;
+    return try arena.dupe(u8, lane);
 }
 
 /// Stores the verified bundle path on an open branch row for `run_id`.
@@ -359,6 +466,14 @@ pub fn has_open_branch(db: Db, run_id: []const u8) Error!bool {
 fn table_exists(db: Db) sqlite.Error!bool {
     var stmt = try db.prepare(
         "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'branch' LIMIT 1",
+    );
+    defer stmt.finalize();
+    return stmt.step();
+}
+
+fn review_table_exists(db: Db) sqlite.Error!bool {
+    var stmt = try db.prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'review' LIMIT 1",
     );
     defer stmt.finalize();
     return stmt.step();

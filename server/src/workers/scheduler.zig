@@ -286,8 +286,17 @@ fn record_review_verdict(scheduler: *Scheduler, index: u32) void {
         return;
     }) orelse return;
     if (existing.verdict != null and std.mem.eql(u8, existing.verdict_run, run.id)) return;
+    if (branch_ledger.latest_verdict_by(scheduler.db, run.of, run.id) catch null != null) return;
     const summary = review_summary(scheduler.db, arena, run);
-    _ = branch_ledger.set_verdict(scheduler.db, run.of, verdict, run.id, summary) catch |err| {
+    const now = if (run.ended_ms != 0) run.ended_ms else scheduler.clock.wall_ms();
+    _ = branch_ledger.set_verdict_at(
+        scheduler.db,
+        run.of,
+        verdict,
+        run.id,
+        summary,
+        now,
+    ) catch |err| {
         std.log.warn("workers: branch verdict for {s} by {s} failed: {t}", .{
             run.of, run.id, err,
         });

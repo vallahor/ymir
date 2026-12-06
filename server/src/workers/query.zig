@@ -5,6 +5,7 @@ const Result = @import("../codemode/catalog.zig").Result;
 const Caller = @import("tools.zig").Caller;
 const planner = @import("planner.zig");
 const backlog = @import("backlog.zig");
+const branch_ledger = @import("branch_ledger.zig");
 const quote_alloc = @import("link.zig").quote_alloc;
 const settings_layers = @import("../settings/layers.zig");
 const peer = @import("../policy/peer.zig");
@@ -22,6 +23,7 @@ const Coded = enum {
     entry_verdict,
     backlog_kind,
     backlog_state,
+    review_verdict,
 
     fn names(coded: Coded) []const [:0]const u8 {
         return switch (coded) {
@@ -31,12 +33,13 @@ const Coded = enum {
             .entry_verdict => @typeInfo(planner.Verdict).@"enum".field_names,
             .backlog_kind => @typeInfo(backlog.Kind).@"enum".field_names,
             .backlog_state => @typeInfo(backlog.State).@"enum".field_names,
+            .review_verdict => @typeInfo(branch_ledger.Verdict).@"enum".field_names,
         };
     }
 
     fn is_text(coded: Coded) bool {
         return switch (coded) {
-            .backlog_kind, .backlog_state => true,
+            .backlog_kind, .backlog_state, .review_verdict => true,
             .plan_state, .step_state, .entry_kind, .entry_verdict => false,
         };
     }
@@ -87,6 +90,7 @@ const From = enum {
     projects,
     sessions,
     branches,
+    reviews,
     backlog,
     requests,
 };
@@ -182,6 +186,8 @@ const Field = enum {
     decision,
     answer_ref,
     answer_by,
+    lane,
+    reviewer,
 };
 const entities = std.EnumArray(From, Entity).init(.{
     .runs = .{
@@ -362,6 +368,24 @@ const entities = std.EnumArray(From, Entity).init(.{
         .relations = &.{
             .{ .name = .run, .target = .runs },
             .{ .name = .verdict_run, .target = .runs },
+        },
+    },
+    .reviews = .{
+        .database = .project,
+        .table = "review",
+        .fields = &.{
+            .{ .name = .id, .kind = .integer },
+            .{ .name = .lane, .kind = .text },
+            .{ .name = .reviewer, .kind = .text },
+            .{ .name = .verdict, .kind = .text, .coded = .review_verdict },
+            .{ .name = .text, .kind = .text },
+            .{ .name = .at, .kind = .integer },
+        },
+        .shown = &.{ .id, .lane, .reviewer, .verdict, .text, .at },
+        .order = .{ .field = .at, .descending = false },
+        .relations = &.{
+            .{ .name = .lane, .target = .runs },
+            .{ .name = .reviewer, .target = .runs },
         },
     },
     .lessons = .{
@@ -684,6 +708,7 @@ fn scope(from: From, alias: []const u8, arena: Allocator) Allocator.Error!?[]con
         .projects,
         .sessions,
         .branches,
+        .reviews,
         .backlog,
         => null,
         .requests => try arena.print(
@@ -1148,6 +1173,7 @@ fn defaults(builder: *Builder, out: *Writer, where: std.json.ObjectMap) BuildErr
         .projects,
         .sessions,
         .branches,
+        .reviews,
         => {},
     }
 }
@@ -1226,6 +1252,7 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
         .projects,
         .sessions,
         .branches,
+        .reviews,
         .backlog,
         .requests,
         => try sql.writer.print(" FROM {s}.\"{s}\" AS t", .{
@@ -1706,6 +1733,7 @@ fn read(
             .lessons => "id,topic,title,symptom,cause,fix,paths,created,updated,verified_commit",
             .branches => "run,branch,tip,ahead,disposition,by,at,bundle," ++
                 "verdict,verdict_run,verdict_text,reason",
+            .reviews => "id,lane,reviewer,verdict,text,at",
             .reports, .checks => "run,at,data",
             .runs,
             .events,
@@ -2597,6 +2625,7 @@ fn render_rows(
     var rows: Writer.Allocating = .init(arena);
     var ops_column: ?usize = null;
     var locked_column: ?usize = null;
+    var full_verdict_column: ?usize = null;
     if (cross_head.len != 0) try text.writer.print("{s}\n", .{cross_head});
     if (scope_text.len != 0) try text.writer.print("scope: {s}\n", .{scope_text});
     for (0..columns) |index| {
@@ -2610,6 +2639,11 @@ fn render_rows(
             std.meta.stringToEnum(Field, header[index]) == .locked)
         {
             locked_column = index;
+        }
+        if ((source == .reviews and std.meta.stringToEnum(Field, header[index]) == .text) or
+            (source == .branches and std.meta.stringToEnum(Field, header[index]) == .verdict_text))
+        {
+            full_verdict_column = index;
         }
         try text.writer.writeAll(header[index]);
     }
@@ -2649,7 +2683,11 @@ fn render_rows(
                 try rows.writer.writeAll(word);
                 try text.writer.writeAll(word);
             } else {
-                try cell(arena, &rows.writer, &text.writer, statement, @intCast(index));
+                const max_bytes: usize = if (full_verdict_column == index)
+                    branch_ledger.VERDICT_TEXT_BYTES_MAX
+                else
+                    CELL_BYTES_MAX;
+                try cell(arena, &rows.writer, &text.writer, statement, @intCast(index), max_bytes);
             }
         }
         try rows.writer.writeByte('}');
@@ -2687,6 +2725,7 @@ fn cell(
     text: *Writer,
     statement: sqlite.Statement,
     index: u32,
+    max_bytes: usize,
 ) WriteError!void {
     const string = switch (statement.column_type(index)) {
         .integer => {
@@ -2706,8 +2745,8 @@ fn cell(
         .blob => try arena.print("(blob {d} bytes)", .{statement.column_blob(index).len}),
         .text => str: {
             const value = statement.column_text(index);
-            if (value.len <= CELL_BYTES_MAX) break :str value;
-            var cut: usize = CELL_BYTES_MAX;
+            if (value.len <= max_bytes) break :str value;
+            var cut: usize = max_bytes;
             while (cut > 0 and value[cut] & 0xc0 == 0x80) cut -= 1;
             break :str try arena.print("{s}… ({d} bytes; substr(col, {d}, N) reads on)", .{
                 value[0..cut], value.len, cut + 1,
@@ -3184,6 +3223,7 @@ test "query map: scope: each scoped entity's condition comes first in WHERE; a j
             .projects,
             .sessions,
             .branches,
+            .reviews,
             .backlog,
             => {
                 try testing.expect(try scope(from, "t", arena) == null);

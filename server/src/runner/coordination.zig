@@ -2381,6 +2381,9 @@ fn review(
     }) catch |err| return bad_args(arena, .review, err);
     const run_id = std.mem.trim(u8, args.run, " \t\r\n");
     const caller_id = coordination.coordinator.caller.id;
+    if (std.mem.trim(u8, args.text, " \t\r\n").len > branch_ledger.VERDICT_TEXT_BYTES_MAX) {
+        return branch_review_failed(arena, run_id, error.VerdictTextTooLong);
+    }
     if (run_id.len > 0) {
         if (std.mem.eql(u8, run_id, caller_id)) {
             return .{
@@ -2413,14 +2416,16 @@ fn review(
         ) catch |err| return failed(arena, "review", err)
     else
         0;
+    const now_ms = coordination.clock.wall_ms();
     const write_plan = run_id.len == 0 or effective_step > 0 or (!has_plan and is_reviewer);
     if (!write_plan) {
-        const updated = branch_ledger.set_verdict(
+        const updated = branch_ledger.set_verdict_at(
             coordination.db,
             run_id,
             verdict,
             caller_id,
             args.text,
+            now_ms,
         ) catch |err| return branch_review_failed(arena, run_id, err);
         if (!updated) {
             return .{
@@ -2445,13 +2450,33 @@ fn review(
     } });
     if (result.failed) return result;
     if (run_id.len > 0) {
-        _ = branch_ledger.set_verdict(
+        _ = branch_ledger.set_verdict_at(
             coordination.db,
             run_id,
             verdict,
             caller_id,
             args.text,
+            now_ms,
         ) catch |err| return branch_review_failed(arena, run_id, err);
+    } else if (coordination.resolve_review_of(arena, caller_id) catch null) |of_lane| {
+        const updated = branch_ledger.set_verdict_at(
+            coordination.db,
+            of_lane,
+            verdict,
+            caller_id,
+            args.text,
+            now_ms,
+        ) catch |err| return branch_review_failed(arena, of_lane, err);
+        if (!updated) {
+            _ = branch_ledger.record_review(
+                coordination.db,
+                of_lane,
+                caller_id,
+                verdict,
+                args.text,
+                now_ms,
+            ) catch |err| return branch_review_failed(arena, of_lane, err);
+        }
     }
     switch (verdict) {
         .approve => {
@@ -2493,6 +2518,23 @@ fn resolve_review_step(
     return 0;
 }
 
+fn resolve_review_of(
+    coordination: *Coordination,
+    arena: Allocator,
+    caller_id: []const u8,
+) !?[]const u8 {
+    if (caller_id.len == 0) return null;
+    var stmt = try coordination.db.prepare(
+        "SELECT coalesce(json_extract(data, '$.of'), '') FROM run WHERE id = ?1 LIMIT 1",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, caller_id);
+    if (!try stmt.step()) return null;
+    const lane = std.mem.trim(u8, stmt.column_text(0), " \t\r\n");
+    if (lane.len == 0 or std.mem.eql(u8, lane, caller_id)) return null;
+    return try arena.dupe(u8, lane);
+}
+
 fn branch_review_failed(
     arena: Allocator,
     run_id: []const u8,
@@ -2502,6 +2544,10 @@ fn branch_review_failed(
         error.OutOfMemory => error.OutOfMemory,
         error.SelfVerdict => .{
             .text = try arena.print("review: run {s} cannot file a verdict on itself", .{run_id}),
+            .failed = true,
+        },
+        error.VerdictTextTooLong => .{
+            .text = "review: verdict text exceeds the 64 KiB limit",
             .failed = true,
         },
         else => .{
@@ -4322,6 +4368,7 @@ fn done(
         "{s}\nCheck notes: {s}",
         .{ summary, try std.mem.join(arena, "; ", notes.items) },
     );
+    const summary_cut = summary.len > RESULT_TEXT_MAX;
     summary = try clip(arena, summary);
     if (status == .blocked and summary.len == 0) return .{ .text = "report{}: status \"blocked\"" ++
         " needs the reason in summary=\"...\": what stops you and what you need.", .failed = true };
@@ -4385,6 +4432,7 @@ fn done(
     const data = try std.json.Stringify.valueAlloc(arena, .{
         .status = @tagName(status),
         .summary = summary,
+        .summary_cut = @as(?bool, if (summary_cut) true else null),
         .checks = checks.items,
         .issues = lists[0],
         .not_checked = lists[1],
@@ -4397,7 +4445,7 @@ fn done(
         .at = at_ms,
         .line = line,
         .red_green = evidence,
-    }, .{});
+    }, .{ .emit_null_optional_fields = false });
     const me = coordination.coordinator.caller.id;
     if (db_module.result_put(coordination.db, me, at_ms, data)) |_| {
         coordination.report_end.store(.filed, .release);
@@ -4420,6 +4468,7 @@ pub fn handoff(coordination: *Coordination, arena: Allocator) (db_module.Error |
     const Fields = struct {
         status: run_module.Report,
         summary: []const u8,
+        summary_cut: bool = false,
         checks: []const ResultCheck,
         issues: []const []const u8,
         not_checked: []const []const u8,
@@ -4439,6 +4488,18 @@ pub fn handoff(coordination: *Coordination, arena: Allocator) (db_module.Error |
     for (record.red_green) |e| try w.print("\nRecorded evidence: {s}: {t} ({t}: {s})", .{
         e.@"test", e.verdict, e.how, e.detail,
     });
+    if (run.kind == .review and record.summary_cut) {
+        const lane = if (run.of.len > 0)
+            run.of
+        else
+            (branch_ledger.latest_lane_by(coordination.db, arena, id) catch null) orelse "";
+        if (lane.len > 0) {
+            try w.print(
+                "\nFull verdict: query{{from=\"reviews\", where={{lane=\"{s}\"}}}}",
+                .{lane},
+            );
+        }
+    }
     return out.written();
 }
 
@@ -7538,6 +7599,12 @@ fn verdict_of(
         return null;
     };
     if (planned != .none or of.len == 0) return planned;
+    if (branch_ledger.latest_verdict_by(coordination.db, of, id) catch null) |rev_verdict| {
+        return switch (rev_verdict) {
+            .approve => .approve,
+            .changes => .changes,
+        };
+    }
     const row = branch_ledger.get(coordination.db, arena, of) catch |err| {
         std.log.warn("coordination: branch verdict of {s} was not read: {t}", .{ of, err });
         return planned;
@@ -16580,4 +16647,204 @@ test "runner coordination: KEEP-SPOOF model backlog/request kind=said refused" {
         &stop,
     );
     try testing.expect(!triage.failed);
+}
+
+test "runner coordination: KEEP-A1 review keeps every round and refuses text over 64 KiB" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "yw_rev1", .session = "s_a1", .cwd = root, .role = .reviewer },
+    });
+    defer coordination.deinit();
+
+    try branch_ledger.record_run_end(
+        coordination.db,
+        "yw_lane_a1",
+        "ymir/yw_lane_a1",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        1,
+        1_700_000_000_000,
+    );
+
+    // Round 1: 5000-byte changes verdict (> 4000 cell cap and > 2022 answer cap).
+    const r1_body = try arena.alloc(u8, 5000);
+    @memset(r1_body, 'a');
+    @memcpy(r1_body[0..8], "ROUND1::");
+    @memcpy(r1_body[4992..5000], "::R1END!");
+    const r1_json = try std.json.Stringify.valueAlloc(arena, .{
+        .verdict = "changes",
+        .text = r1_body,
+        .run = "yw_lane_a1",
+    }, .{});
+    const r1 = try coordination.review(arena, r1_json);
+    try testing.expect(!r1.failed);
+
+    // Round 2: 5000-byte approve verdict from a second review round.
+    clock.wall += 5_000;
+    const r2_body = try arena.alloc(u8, 5000);
+    @memset(r2_body, 'b');
+    @memcpy(r2_body[0..8], "ROUND2::");
+    @memcpy(r2_body[4992..5000], "::R2END!");
+    const r2_json = try std.json.Stringify.valueAlloc(arena, .{
+        .verdict = "approve",
+        .text = r2_body,
+        .run = "yw_lane_a1",
+    }, .{});
+    const r2 = try coordination.review(arena, r2_json);
+    try testing.expect(!r2.failed);
+
+    // Over 64 KiB: must be refused, never cut silently.
+    const too_big = try arena.alloc(u8, branch_ledger.VERDICT_TEXT_BYTES_MAX + 1);
+    @memset(too_big, 'x');
+    const r3_json = try std.json.Stringify.valueAlloc(arena, .{
+        .verdict = "approve",
+        .text = too_big,
+        .run = "yw_lane_a1",
+    }, .{});
+    const r3 = try coordination.review(arena, r3_json);
+    try testing.expect(r3.failed);
+    try testing.expect(std.mem.find(u8, r3.text, "64 KiB") != null);
+
+    // Both round 1 and round 2 are kept in full via query{from="reviews"}.
+    const parsed_args = try std.json.parseFromSliceLeaky(
+        worker_query.Args,
+        arena,
+        "{\"from\":\"reviews\",\"where\":{\"lane\":\"yw_lane_a1\"}}",
+        .{},
+    );
+    const q = try worker_query.run(.{
+        .project = coordination.db,
+        .planner = coordination.planner_db,
+        .session = "",
+        .caller = .{ .id = "sup:s_a1", .session = "s_a1", .cwd = root },
+        .io = io,
+        .root = root,
+    }, arena, parsed_args);
+    try testing.expect(!q.failed);
+    try testing.expect(std.mem.find(u8, q.text, r1_body) != null);
+    try testing.expect(std.mem.find(u8, q.text, r2_body) != null);
+}
+
+test "runner coordination: KEEP-A4 reviewer notice and answer name verdict route when cut" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+
+    var refusal: store.Refusal = .{};
+    var sched_db = try store.open(.project, db_path, .read_write, &refusal);
+    defer sched_db.close();
+    const TestRunners = struct {
+        fn spawn(_: *anyopaque, _: *const run_module.Run) void {}
+        fn kill(_: *anyopaque, _: *const run_module.Run) void {}
+        fn runners(self: *@This()) Scheduler.Runners {
+            return .{ .context = self, .vtable = &.{ .spawn = spawn, .kill = kill } };
+        }
+    };
+    const TestPreparer = struct {
+        fn begin(_: *anyopaque, _: u32, _: *const run_module.Run) void {}
+        fn preparer(self: *@This()) Scheduler.Preparer {
+            return .{ .context = self, .begin_fn = begin };
+        }
+    };
+    var runners: TestRunners = .{};
+    var preparer: TestPreparer = .{};
+    var scheduler = Scheduler.init(gpa, sched_db, clock.clock(), .{
+        .runners = runners.runners(),
+        .preparer = preparer.preparer(),
+        .state_root = root,
+    });
+    defer scheduler.deinit();
+
+    // 1. Cut summary on a review run (kind=.review, of="yw_lane_a4").
+    var rev_run: run_module.Run = .{};
+    try rev_run.set(gpa, "id", "yw_rev_a4_cut");
+    try rev_run.set(gpa, "parent", "sup:s_a4");
+    try rev_run.set(gpa, "of", "yw_lane_a4");
+    rev_run.kind = .review;
+    rev_run.state = .running;
+    rev_run.report = .pass;
+    defer rev_run.deinit(gpa);
+    try db_module.run_put(sched_db, gpa, &rev_run, "s_a4", null);
+
+    const long_summary = try arena.alloc(u8, RESULT_TEXT_MAX + 500);
+    @memset(long_summary, 'z');
+    const clipped = try clip(arena, long_summary);
+    const cut_data = try std.json.Stringify.valueAlloc(arena, .{
+        .status = "pass",
+        .summary = clipped,
+        .summary_cut = true,
+        .checks = &[_]ResultCheck{},
+        .issues = &[_][]const u8{},
+        .not_checked = &[_][]const u8{},
+        .sha = "",
+        .red_green = &[_]red_green.Evidence{},
+    }, .{});
+    try db_module.result_put(sched_db, "yw_rev_a4_cut", clock.wall, cut_data);
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "yw_rev_a4_cut", .session = "s_a4", .cwd = root, .role = .reviewer },
+    });
+    defer coord.deinit();
+    coord.report_end.store(.ending, .release);
+
+    const answer_cut = (try coord.handoff(arena)) orelse return error.MissingReport;
+    const expected_line = "Full verdict: query{from=\"reviews\", where={lane=\"yw_lane_a4\"}}";
+    try testing.expect(std.mem.find(u8, answer_cut, expected_line) != null);
+
+    // Feed through scheduler so runs.answer and child_end mail both receive it.
+    var sched_rev: run_module.Run = .{ .kind = .review, .agent = .reviewer };
+    try sched_rev.set(gpa, "id", "yw_rev_a4_sched");
+    try sched_rev.set(gpa, "parent", "sup:s_a4");
+    try sched_rev.set(gpa, "of", "yw_lane_a4");
+    const idx = try scheduler.start(sched_rev);
+    try scheduler.send(.{ .report = .{ .run = idx, .status = .pass } });
+    try scheduler.send(.{ .turn_ended = .{ .run = idx, .end = .{ .done = answer_cut } } });
+    const stored_answer = (try db_module.run_answer(sched_db, gpa, "yw_rev_a4_sched")).?;
+    defer gpa.free(stored_answer);
+    try testing.expect(std.mem.find(u8, stored_answer, expected_line) != null);
+    const notices = try db_module.mail_take(sched_db, arena, "sup:s_a4", 10);
+    try testing.expect(notices.len >= 1);
+    try testing.expect(std.mem.find(u8, notices[0].text, expected_line) != null);
+
+    // 2. Uncut summary does not add the Full verdict line.
+    const short_data = try std.json.Stringify.valueAlloc(arena, .{
+        .status = "pass",
+        .summary = "short review ok",
+        .summary_cut = false,
+        .checks = &[_]ResultCheck{},
+        .issues = &[_][]const u8{},
+        .not_checked = &[_][]const u8{},
+        .sha = "",
+        .red_green = &[_]red_green.Evidence{},
+    }, .{});
+    try db_module.result_put(sched_db, "yw_rev_a4_cut", clock.wall + 1, short_data);
+    const answer_short = (try coord.handoff(arena)) orelse return error.MissingReport;
+    try testing.expect(std.mem.find(u8, answer_short, "Full verdict:") == null);
 }
