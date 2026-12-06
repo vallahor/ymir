@@ -2349,7 +2349,7 @@ fn close_eval_checks(
     );
     const current_tip = if (target.wt_tip.len > 0)
         target.wt_tip
-    else if (eval_run.of_tip.len > 0 and target.cwd.len > 0)
+    else if (target.cwd.len > 0)
         if (try git_facts.read(arena, coordination.io, target.cwd)) |f| f.head else ""
     else
         "";
@@ -2362,6 +2362,15 @@ fn close_eval_checks(
             eval_run.of,
             if (current_tip.len > 0) current_tip else "none",
         },
+    );
+    // No git tip on either side (a project without git): the target must have ended before
+    // the eval started, so a later rework or resume makes the eval stale.
+    const ended_before_eval = target.ended_ms > 0 and eval_run.created_ms > 0 and
+        target.ended_ms <= eval_run.created_ms;
+    if (current_tip.len == 0 and !ended_before_eval) return try refused(
+        arena,
+        "close: eval run {s} is stale (no git tip; {s} did not end before the eval started).",
+        .{ eval_id, eval_run.of },
     );
     const raw = (db_module.result_get(coordination.db, arena, &eval_run) catch |err|
         return try refused(
@@ -19214,7 +19223,13 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     }, 1000)).ok;
 
     // Seed worker runs and start eval run in scheduler so report requests succeed.
-    var w1: run_module.Run = .{ .kind = .code, .role = .worker, .plan = plan_id, .step = 1 };
+    var w1: run_module.Run = .{
+        .kind = .code,
+        .role = .worker,
+        .plan = plan_id,
+        .step = 1,
+        .ended_ms = 5,
+    };
     defer w1.deinit(gpa);
     try w1.set(gpa, "id", "yw_w1");
     try w1.set(gpa, "parent", "sup:s_1");
@@ -19226,12 +19241,15 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     try w2.set(gpa, "parent", "sup:s_1");
     try db_module.run_put(eval_coord.db, arena, &w2, "s_1", null);
 
-    var ev1: run_module.Run = .{ .kind = .eval, .role = .reviewer };
-    errdefer ev1.deinit(gpa);
-    try ev1.set(gpa, "id", "yw_eval_1");
-    try ev1.set(gpa, "parent", "sup:s_1");
-    try ev1.set(gpa, "of", "yw_w1");
-    _ = try host.scheduler.start(ev1);
+    {
+        // The scheduler owns ev1 after start: the errdefer must not reach later failures.
+        var ev1: run_module.Run = .{ .kind = .eval, .role = .reviewer, .created_ms = 10 };
+        errdefer ev1.deinit(gpa);
+        try ev1.set(gpa, "id", "yw_eval_1");
+        try ev1.set(gpa, "parent", "sup:s_1");
+        try ev1.set(gpa, "of", "yw_w1");
+        _ = try host.scheduler.start(ev1);
+    }
 
     const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
     defer {
@@ -19411,7 +19429,7 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
 
     // 10. Eval verdict fail -> refused.
-    var ev_fail: run_module.Run = .{ .kind = .eval, .role = .reviewer };
+    var ev_fail: run_module.Run = .{ .kind = .eval, .role = .reviewer, .created_ms = 10 };
     defer ev_fail.deinit(gpa);
     try ev_fail.set(gpa, "id", "yw_eval_fail");
     try ev_fail.set(gpa, "parent", "sup:s_1");
@@ -19441,7 +19459,7 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
 
     // 11. Eval criteria count mismatch -> refused.
-    var ev_cnt: run_module.Run = .{ .kind = .eval, .role = .reviewer };
+    var ev_cnt: run_module.Run = .{ .kind = .eval, .role = .reviewer, .created_ms = 10 };
     defer ev_cnt.deinit(gpa);
     try ev_cnt.set(gpa, "id", "yw_eval_cnt");
     try ev_cnt.set(gpa, "parent", "sup:s_1");
@@ -19466,6 +19484,27 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     try testing.expectEqualStrings(
         "close: eval run yw_eval_cnt has 1 criteria, but step 1 has 2 acceptance criteria.",
         cnt_close.text,
+    );
+
+    // 11b. No git tip and the target has not ended before the eval started -> refused.
+    var ev_nogit: run_module.Run = .{ .kind = .eval, .role = .reviewer, .created_ms = 10 };
+    defer ev_nogit.deinit(gpa);
+    try ev_nogit.set(gpa, "id", "yw_eval_nogit");
+    try ev_nogit.set(gpa, "parent", "sup:s_1");
+    try ev_nogit.set(gpa, "of", "yw_w2");
+    try db_module.run_put(owner.db, arena, &ev_nogit, "s_1", null);
+    const nogit_close = try Coordination.helper_call(
+        &owner,
+        arena,
+        .close,
+        "{\"step\":2,\"eval\":\"yw_eval_nogit\"}",
+        &stop,
+    );
+    try testing.expect(nogit_close.failed);
+    try testing.expectEqualStrings(
+        "close: eval run yw_eval_nogit is stale (no git tip; yw_w2 did not end before " ++
+            "the eval started).",
+        nogit_close.text,
     );
 
     // 12. Valid pass eval closes step 1 with per-criterion checks!
