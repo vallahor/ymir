@@ -2331,27 +2331,27 @@ test "harness: grep with no expand names each hit's definition; expand turns it 
     const where = "hint: codemode where{text=";
     const cases = [_]GrepCase{
         .{ .args = "{\"pattern\":\"helper ::\",\"path\":\"src\"}", .want = &.{
-            "summary: 1 occurrence of helper :: in 1 file\nshown: all\n\"src/a.odin\"[1]" ++
-                "{line,role,enclosing,text:raw}:\n  7,def,helper,helper :: proc(n: int) -> int {\n",
+            "helper · src/a.odin:7-9 · 3 lines\n",
+            "     7\thelper :: proc(n: int) -> int {\n",
         }, .not = &.{} },
         .{ .args = "{\"pattern\":\"helper ::\",\"path\":\"src/a.odin\"}", .want = &.{
-            "\"src/a.odin\"[1]{line,role,enclosing,text:raw}:\n" ++
-                "  7,def,helper,helper :: proc(n: int) -> int {\n",
+            "helper · src/a.odin:7-9 · 3 lines\n",
+            "     7\thelper :: proc(n: int) -> int {\n",
         }, .not = &.{} },
         .{ .args = "{\"pattern\":\"def \",\"path\":\"py\"}", .want = &.{
-            "summary: 2 occurrences of def  in 1 file\n",
-            "\"py/b.py\"[2]{",
-            "\n  2,ref,get,def get(self):\n",
-            "\n  5,ref,top,def top(a):\n",
+            "Box.get · py/b.py:2-3 · 2 lines\n",
+            "     2\t    def get(self):\n",
+            "top · py/b.py:5-6 · 2 lines\n",
+            "     5\tdef top(a):\n",
         }, .not = &.{} },
         .{
             .args = "{\"pattern\":\"return\",\"path\":\"py\"}",
-            .want = &.{ "\n  3,ref,get,return 1\n", "\n  6,ref,top,return a\n" },
+            .want = &.{ "     3\t        return 1\n", "     6\t    return a\n" },
             .not = &.{"hint:"},
         },
         .{
             .args = "{\"pattern\":\"return\",\"path\":\"src\"}",
-            .want = &.{"\n  8,ref,helper,return n * 2\n"},
+            .want = &.{"     8\t\treturn n * 2\n"},
             .not = &.{"hint:"},
         },
         .{ .args = "{\"pattern\":\"return n\",\"path\":\"src\",\"expand\":true}", .want = &.{
@@ -2379,12 +2379,17 @@ test "harness: grep with no expand names each hit's definition; expand turns it 
         },
         .{
             .args = "{\"pattern\":\"n * 2\",\"path\":\"src\",\"literal\":true}",
-            .want = &.{ "\n  8,ref,helper,return n * 2\n", where ++ "\"n * 2\"}" },
-            .not = &.{},
+            .want = &.{ "helper · src/a.odin:7-9", "     8\t\treturn n * 2\n" },
+            .not = &.{where},
         },
         .{
             .args = "{\"pattern\":\"return a\",\"path\":\"py\"}",
-            .want = &.{ "\n  6,ref,top,return a\n", where },
+            .want = &.{ "top · py/b.py:5-6", "     6\t    return a\n" },
+            .not = &.{where},
+        },
+        .{
+            .args = "{\"pattern\":\"hit = 1\",\"path\":\"cap\",\"literal\":true}",
+            .want = &.{ "\n  2,ref,f,hit = 1\n", where ++ "\"hit = 1\"}" },
             .not = &.{},
         },
         .{
@@ -2872,7 +2877,7 @@ test "harness: a path inside the root shows relative, a path outside stays absol
         .{
             .tool = .grep,
             .args = try arena.print("{{\"pattern\":\"alpha\",\"path\":\"{s}/src\"}}", .{root}),
-            .want = "\"src/a.odin\"[1]",
+            .want = "alpha · src/a.odin:3-3",
             .in_tree = true,
         },
         .{
@@ -2942,7 +2947,7 @@ test "harness: a path inside the root shows relative, a path outside stays absol
         .{
             .tool = .grep,
             .args = try arena.print("{{\"pattern\":\"beta\",\"path\":\"{s}\"}}", .{other}),
-            .want = try arena.print("\"{s}/b.odin\"[1]", .{other}),
+            .want = try arena.print("beta2 · {s}/b.odin:3-3", .{other}),
             .in_tree = false,
         },
     };

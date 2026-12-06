@@ -94,6 +94,7 @@ pub const Stop = packed struct {
     deadline: bool = false,
     entries: bool = false,
     source_size: bool = false,
+    scan_bytes: bool = false,
     parses: bool = false,
     output: bool = false,
     read_scope: bool = false,
@@ -101,8 +102,8 @@ pub const Stop = packed struct {
     other: bool = false,
 
     pub fn any(stop: Stop) bool {
-        return stop.deadline or stop.entries or stop.source_size or stop.parses or stop.output or
-            stop.read_scope or stop.other;
+        return stop.deadline or stop.entries or stop.source_size or stop.scan_bytes or
+            stop.parses or stop.output or stop.read_scope or stop.other;
     }
 
     /// The bounds as one line ("" when none).
@@ -114,6 +115,7 @@ pub const Stop = packed struct {
         ));
         if (stop.entries) try parts.append(arena, "entry bound");
         if (stop.source_size) try parts.append(arena, "source size bound");
+        if (stop.scan_bytes) try parts.append(arena, "scan byte bound");
         if (stop.parses) try parts.append(arena, "parse budget");
         if (stop.read_scope) try parts.append(arena, "read scope");
         if (stop.output) try parts.append(arena, "output budget");

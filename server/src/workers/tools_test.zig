@@ -14,8 +14,6 @@ const planner = @import("planner.zig");
 const requests = @import("requests.zig");
 const Scheduler = @import("scheduler.zig");
 const Coordinator = @import("tools.zig");
-const net_handlers = @import("../nets/handlers.zig");
-const net_engine = @import("../nets/engine.zig");
 
 const Run = run_module.Run;
 
@@ -311,253 +309,6 @@ test "workers tools: a start with a request id starts once and returns the first
     try testing.expectEqual(2, rig.scheduler.actor.entries.items.len);
 }
 
-// no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits: no nets in the reference)
-// spec: docs/workers.md:541 (a `worker` handler takes `task` and the optional `model` only)
-// spec: docs/orchestration/examples/lane-gate-merge.md:32 (`work.run` returns `{task = ...}`)
-test "workers tools: a net worker handler starts a run with only task and model" {
-    var rig: Rig = undefined;
-    try rig.init();
-    defer rig.deinit();
-    const arena = rig.arena.allocator();
-    const record = try net_handlers.worker_start(
-        arena,
-        .{ .gate = .{}, .stop = &rig.stop },
-        &rig.coordinator,
-        .{ .task = "Reply done." },
-        "nr_1.1",
-    );
-    try testing.expectEqualStrings("", record.tail);
-    try testing.expectEqual(net_handlers.Outcome.ok, record.outcome);
-    try testing.expectEqual(net_handlers.WorkerStatus.running, record.status);
-    var buffer: [19]u8 = undefined;
-    const id = run_module.request_run_id(&buffer, "sup:s1", "nr_1.1");
-    try testing.expectEqualStrings(id, record.run);
-    try testing.expectEqual(1, rig.scheduler.actor.entries.items.len);
-    try testing.expectEqualStrings(id, rig.scheduler.actor.get(0).id);
-}
-
-// no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits)
-// spec: docs/workers.md:541
-test "workers tools: a net worker handler passes its scout or scout_skip on" {
-    var rig: Rig = undefined;
-    try rig.init();
-    defer rig.deinit();
-    const arena = rig.arena.allocator();
-    const policy: net_handlers.Policy = .{ .gate = .{}, .stop = &rig.stop };
-    const scouted = try net_handlers.worker_start(arena, policy, &rig.coordinator, .{
-        .task = "Reply done.",
-        .scout = "[{\"path\":\"src\"}]",
-    }, "nr_1.1");
-    try testing.expectEqualStrings("", scouted.tail);
-    try testing.expectEqual(net_handlers.Outcome.ok, scouted.outcome);
-    const seed = rig.scheduler.actor.get(0).scout_seed;
-    try testing.expect(std.mem.find(u8, seed, "\"path\":\"src\"") != null);
-    const blank = try net_handlers.worker_start(arena, policy, &rig.coordinator, .{
-        .task = "Reply done.",
-        .scout_skip = " ",
-    }, "nr_1.2");
-    try testing.expectEqual(net_handlers.Outcome.failed, blank.outcome);
-    try testing.expectEqualStrings("worker: scout_skip must be a nonempty reason", blank.tail);
-    const both = try net_handlers.worker_start(arena, policy, &rig.coordinator, .{
-        .task = "Reply done.",
-        .scout = "[{\"path\":\"src\"}]",
-        .scout_skip = "no files",
-    }, "nr_1.3");
-    try testing.expectEqual(net_handlers.Outcome.failed, both.outcome);
-    try testing.expectEqualStrings("worker: choose scout or scout_skip, not both", both.tail);
-    try testing.expectEqual(1, rig.scheduler.actor.entries.items.len);
-}
-
-// no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits: no nets in the reference)
-// spec: docs/workers.md:676 (`stop` cancels the open operations: it ends a worker run)
-test "workers tools: a net stop ends the worker run of an open worker operation" {
-    var rig: Rig = undefined;
-    try rig.init();
-    defer rig.deinit();
-    const arena = rig.arena.allocator();
-    const record = try net_handlers.worker_start(
-        arena,
-        .{ .gate = .{}, .stop = &rig.stop },
-        &rig.coordinator,
-        .{ .task = "Reply done." },
-        "nr_1.1",
-    );
-    try testing.expectEqual(net_handlers.WorkerStatus.running, record.status);
-    try testing.expect(!rig.scheduler.actor.get(0).state.terminal());
-    try net_handlers.worker_cancel(arena, &rig.coordinator, "nr_1.1");
-    try testing.expectEqual(run_module.State.cancelled, rig.scheduler.actor.get(0).state);
-    // An operation with no run cancels nothing.
-    try net_handlers.worker_cancel(arena, &rig.coordinator, "nr_1.2");
-    try testing.expectEqual(1, rig.scheduler.actor.entries.items.len);
-}
-
-const NET_WORKER =
-    \\# net worker-stop
-    \\
-    \\## Purpose
-    \\
-    \\Start one worker.
-    \\
-    \\## Places
-    \\
-    \\| place | capacity | note |
-    \\|---|---|---|
-    \\| job | 1 | task |
-    \\| done | - | result |
-    \\
-    \\## Transitions
-    \\
-    \\| transition | in | out | handler | note |
-    \\|---|---|---|---|---|
-    \\| run_w | job | done | worker | spawn worker |
-    \\
-    \\## Code
-    \\
-    \\```lua run_w.run
-    \\return {task = tok.job.task}
-    \\```
-    \\
-    \\```lua run_w.done
-    \\return {done = {{status = res.status}}}
-    \\```
-    \\
-;
-
-const NET_INBOX =
-    \\# net inbox
-    \\
-    \\## Purpose
-    \\
-    \\Take jobs by message.
-    \\
-    \\## Places
-    \\
-    \\| place | capacity | note |
-    \\|---|---|---|
-    \\| job | 1 | a job |
-    \\| done | - | - |
-    \\
-    \\## Inbox
-    \\
-    \\| place | note |
-    \\|---|---|
-    \\| job | the job text |
-    \\
-    \\## Transitions
-    \\
-    \\| transition | in | out | handler | note |
-    \\|---|---|---|---|---|
-    \\| finish | job | done | lua | - |
-    \\
-;
-
-fn start_inbox_net(rig: *Rig, id: []const u8) !void {
-    const started = try net_engine.start(
-        testing.allocator,
-        rig.arena.allocator(),
-        rig.db,
-        id,
-        NET_INBOX,
-        &.{},
-        "sup:s1",
-        1_000,
-    );
-    var run = switch (started) {
-        .run => |value| value,
-        .refused, .failed => return error.TestUnexpectedResult,
-    };
-    run.deinit(testing.allocator);
-}
-
-fn job_tokens(rig: *Rig, id: []const u8) ![]const []const u8 {
-    var run = try net_engine.recover(testing.allocator, rig.db, id);
-    defer run.deinit(testing.allocator);
-    const arena = rig.arena.allocator();
-    const tokens = try run.place_tokens(arena, @fromBackingInt(0));
-    const copies = try arena.alloc([]const u8, tokens.len);
-    for (tokens, copies) |token, *copy| copy.* = try arena.dupe(u8, token);
-    return copies;
-}
-
-// no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits)
-// spec: docs/workers.md:150
-test "workers tools: a msg to a net puts its text as a token on an inbox place" {
-    var rig: Rig = undefined;
-    try rig.init();
-    defer rig.deinit();
-    const arena = rig.arena.allocator();
-    try start_inbox_net(&rig, "nr_1");
-    const put = try rig.coordinator.helper_msg(arena, .{
-        .to = "net_nr_1",
-        .place = "job",
-        .text = "first",
-    });
-    try testing.expectEqualStrings("Put a token on place \"job\" of net run nr_1.", put.text);
-    try testing.expect(!put.failed);
-    const tokens = try job_tokens(&rig, "nr_1");
-    try testing.expectEqual(1, tokens.len);
-    try testing.expectEqualStrings("\"first\"", tokens[0]);
-
-    const full = try rig.coordinator.helper_msg(arena, .{
-        .to = "net_nr_1",
-        .place = "job",
-        .text = "second",
-    });
-    try testing.expect(full.failed);
-    try testing.expectEqualStrings("msg: the net run nr_1 refused the token: the place " ++
-        "\"job\" is full (capacity 1)", full.text);
-    const undeclared = try rig.coordinator.helper_msg(arena, .{
-        .to = "net_nr_1",
-        .place = "done",
-        .text = "x",
-    });
-    try testing.expect(undeclared.failed);
-    try testing.expectEqualStrings("msg: the net run nr_1 has no inbox place \"done\"; " ++
-        "its inbox places: job", undeclared.text);
-    const unknown = try rig.coordinator.helper_msg(arena, .{
-        .to = "net_nr_9",
-        .place = "job",
-        .text = "x",
-    });
-    try testing.expect(unknown.failed);
-    try testing.expectEqualStrings("msg: no net run nr_9", unknown.text);
-    const no_place = try rig.coordinator.helper_msg(arena, .{ .to = "net_nr_1", .text = "x" });
-    try testing.expect(no_place.failed);
-    try testing.expectEqualStrings("msg to a net needs place=: " ++
-        "msg{to=\"net_nr_1\", place=\"P\", text=\"...\"}", no_place.text);
-    const no_net = try rig.coordinator.helper_msg(arena, .{
-        .to = "sup:s1",
-        .place = "job",
-        .text = "x",
-    });
-    try testing.expect(no_net.failed);
-    try testing.expectEqualStrings(
-        "msg: place= needs a net address: to=\"net_<run>\"",
-        no_net.text,
-    );
-
-    // The script route takes place= too.
-    try start_inbox_net(&rig, "nr_2");
-    const scripted = try rig.go("return msg{to='net_nr_2', place='job', text='by script'}.text");
-    try testing.expectEqualStrings("Put a token on place \"job\" of net run nr_2.", scripted.text);
-    try testing.expectEqualStrings("\"by script\"", (try job_tokens(&rig, "nr_2"))[0]);
-
-    var run = try net_engine.recover(testing.allocator, rig.db, "nr_2");
-    defer run.deinit(testing.allocator);
-    const stop = try net_engine.control(&run, testing.allocator, rig.db, .stop, "sup:s1", 2_000);
-    try testing.expect(stop);
-    const stopped = try rig.coordinator.helper_msg(arena, .{
-        .to = "net_nr_2",
-        .place = "job",
-        .text = "late",
-    });
-    try testing.expect(stopped.failed);
-    try testing.expectEqualStrings(
-        "msg: the net run nr_2 is stopped; it takes no message",
-        stopped.text,
-    );
-}
-
 // no reference test: git grep -n -i 'request_id\|idempot' a0301b53d -- src/worker_host
 test "workers tools: a msg with a request id sends once and returns the first result" {
     var rig: Rig = undefined;
@@ -754,24 +505,6 @@ test "start scout: a task that names checkout files gets their recipe; its scout
         bare.text,
     );
 
-    // A net worker with neither field: the same recipe for a task that names a file, the
-    // handler's own reason for a task that names none.
-    const policy: net_handlers.Policy = .{ .gate = .{}, .stop = &rig.stop };
-    const net_named = try net_handlers.worker_start(arena, policy, &rig.coordinator, .{
-        .task = "Fix src/a.zig.",
-    }, "nr_1.1");
-    try testing.expectEqualStrings("", net_named.tail);
-    try testing.expectEqual(net_handlers.Outcome.ok, net_named.outcome);
-    try testing.expectEqualStrings(
-        rig.scheduler.actor.get(1).scout_seed,
-        rig.scheduler.actor.get(2).scout_seed,
-    );
-    const net_plain = try net_handlers.worker_start(arena, policy, &rig.coordinator, .{
-        .task = "Reply done.",
-    }, "nr_1.2");
-    try testing.expectEqual(net_handlers.Outcome.ok, net_plain.outcome);
-    try testing.expectEqualStrings("", rig.scheduler.actor.get(3).scout_seed);
-
     // A file the sender's policy does not let it read is not a name: the skip passes and
     // no result shows the file.
     rig.coordinator.scout.?.gate = .{ .check_fn = struct {
@@ -786,7 +519,7 @@ test "start scout: a task that names checkout files gets their recipe; its scout
     );
     try testing.expect(!denied.failed);
     try testing.expect(std.mem.find(u8, denied.text, "src/a.zig") == null);
-    try testing.expectEqual(5, rig.scheduler.actor.entries.items.len);
+    try testing.expectEqual(3, rig.scheduler.actor.entries.items.len);
 }
 
 // reference: src/agent_core/worker_scout_test.odin:20
@@ -3850,22 +3583,11 @@ test "orch-role b4: start refuses specialist and extra role aliases" {
     try testing.expect(r5.failed);
 }
 
-test "orch-role b5: net start and specialty=review read back role and real prompt role" {
+test "orch-role b5: specialty=review reads back role and real prompt role" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
     const arena = rig.arena.allocator();
-    const net_rec = try net_handlers.worker_start(
-        arena,
-        .{ .gate = .{}, .stop = &rig.stop },
-        &rig.coordinator,
-        .{ .task = "net task", .scout_skip = "no files" },
-        "op_net",
-    );
-    try testing.expectEqual(net_handlers.Outcome.ok, net_rec.outcome);
-    const net_row = (try db_module.run_get(rig.db, arena, rig.scheduler.actor.get(0).id)).?;
-    try testing.expectEqual(run_module.Role.worker, net_row.role);
-    try expect_prompt_role_line(net_row, "Role: worker.");
 
     // N9: specialty=review stays a worker; only kind=review -> reviewer.
     const spec_res = try rig.coordinator.worker_start(
@@ -3875,7 +3597,7 @@ test "orch-role b5: net start and specialty=review read back role and real promp
         .{},
     );
     try testing.expect(!spec_res.failed);
-    const spec_row = (try db_module.run_get(rig.db, arena, rig.scheduler.actor.get(1).id)).?;
+    const spec_row = (try db_module.run_get(rig.db, arena, rig.scheduler.actor.get(0).id)).?;
     try testing.expectEqual(run_module.Role.worker, spec_row.role);
     try expect_prompt_role_line(spec_row, "Role: worker.");
 
@@ -3889,7 +3611,7 @@ test "orch-role b5: net start and specialty=review read back role and real promp
     const cancel_code = try std.fmt.allocPrint(
         arena,
         "local t = {{id='{s}'}}; pcall(subagent.cancel, t); return tostring(t.cancel)",
-        .{net_row.id},
+        .{spec_row.id},
     );
     const cancel_res = try rig.go(cancel_code);
     try testing.expect(!cancel_res.failed);

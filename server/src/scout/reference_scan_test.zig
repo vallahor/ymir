@@ -536,6 +536,7 @@ test "reference scout: exhausted scope shows the read hint" {
         .{ "tools/t.txt", try arena.print("marker\n{s}", .{padding}) },
     });
     var scout = try fixture.scout();
+    scout.bounds.scan_bytes_max = 256 * 1024;
     var store: Store = .init(testing.allocator, "ab".*);
     defer store.deinit();
     store.root = scout.tree.checkout;
@@ -550,7 +551,7 @@ test "reference scout: exhausted scope shows the read hint" {
     try testing.expectStringStartsWith(evidence, "Evidence s1-");
     try testing.expectEqualStrings(
         "h (occurrences): no_match; partial\n" ++
-            "  Stopped: source size bound; 0 files searched; " ++
+            "  Stopped: scan byte bound; 0 files searched; " ++
             "no match here does not establish absence. Not searched: docs/ (1 file). Next: " ++
             "no narrower scope than docs; read known line ranges with " ++
             "tools.read{path=\"docs\",offset=N,limit=M}\n",

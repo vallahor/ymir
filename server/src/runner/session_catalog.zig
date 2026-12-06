@@ -329,20 +329,6 @@ pub const SessionCatalog = struct {
             coordination.red_green_runtime = .{ .harness = inputs.harness, .gate = inputs.gate };
             session.codemode.coordination = coordination.helpers();
             session.codemode.consultant = coordination.coordinator.caller.role == .consultant;
-            session.codemode.net = .{
-                .db = coordination.db,
-                .gpa = gpa,
-                .owner = coordination.coordinator.caller.id,
-                .clock = inputs.clock,
-                .io = io,
-                .catalog = top,
-                .workspace = inputs.root,
-                .gate = inputs.gate,
-                .checker = &session.check,
-                .check_mutex = &session.check_catalog.check_mutex,
-                .admission = &session.harness.admission,
-                .coordinator = &coordination.coordinator,
-            };
         }
         if (inputs.policy) |policy| {
             session.policy_hooks = .{ .gate = policy };
@@ -6394,6 +6380,7 @@ test "explore reference: the result and guide give only one filled template" {
     const arena = project.memory.allocator();
     const cwd = try project.fixture.dir.realPathFileAlloc(testing.io, "repo", arena);
     try reference_explore_files(&project);
+    try project.write("src/b/b.odin", "package b\n\nmore :: proc() {\n\t_ = add_two(2)\n}\n");
     for ([_]bool{ true, false }) |on| {
         try project.start();
         defer project.session.deinit();

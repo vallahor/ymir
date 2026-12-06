@@ -505,10 +505,10 @@ test "reference scout: quote narrow and continue on the public single-file route
         .finder = finder.finder(),
         .store = null,
         .session = "",
-        .bounds = .{ .source_bytes_max = 1 },
+        .bounds = .{ .source_bytes_max = 1, .scan_bytes_max = 1 },
     };
     const expected = "Retention: unavailable\nh (occurrences): no_match; partial\n" ++
-        "  Stopped: source size bound; 0 files searched; no match here does not establish " ++
+        "  Stopped: scan byte bound; 0 files searched; no match here does not establish " ++
         "absence. Not searched: big.odin (1 file). Next: no narrower scope than big.odin; " ++
         "read known line ranges with tools.read{path=\"big.odin\",offset=N,limit=M}\n";
     for ([_][]const u8{ name, absolute }) |path| {
@@ -553,7 +553,7 @@ test "reference scout: load source first and name unread roots" {
         .finder = finder.finder(),
         .store = null,
         .session = "",
-        .bounds = .{ .source_bytes_max = code.len + 1 },
+        .bounds = .{ .source_bytes_max = code.len + 1, .scan_bytes_max = 1 },
     };
     const occurrence = "\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\"," ++
         "\"pattern\":\"marker\"}]}";
@@ -583,7 +583,7 @@ test "reference scout: load source first and name unread roots" {
     try testing.expectEqual(1, hits.groups.len);
     try testing.expect(std.mem.endsWith(u8, hits.groups[0].path, "src/a.odin"));
     try testing.expect(hits.partial);
-    try expect_contains(hits.stop, "source size bound");
+    try expect_contains(hits.stop, "scan byte bound");
     try expect_text(try std.fs.path.join(arena, &.{ root, "src" }), hits.focus);
     try testing.expectEqual(2, hits.unsearched.len);
     for ([_][]const u8{ "docs", "tools" }, hits.unsearched) |name, unsearched| {
@@ -1415,6 +1415,78 @@ test "scout query: bounds stop a scan, mark it partial and name the bound" {
         \\{"path":"src","queries":[{"id":"s","op":"symbols"}]}
     , .{ .parses_max = 1 });
     try testing.expect(parses.result.packet.queries.items[0].stop.parses);
+}
+
+test "scout query: occurrences scans files over the source size bound" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = [_]File{
+        .{
+            .path = "src/large.zig",
+            .data = "// padding line one to exceed the file size bound cleanly\n" ++
+                "// padding line two to exceed the file size bound cleanly\n" ++
+                "pub const needle = 42;\n",
+        },
+        .{
+            .path = "src/second.zig",
+            .data = "pub const other = needle;\n",
+        },
+    };
+    const out = try run(arena, &files,
+        \\{"path":"src","queries":[{"id":"h","op":"occurrences","pattern":"needle"}]}
+    , .{ .file_bytes_max = 64, .source_bytes_max = 16 });
+    const q = out.result.packet.queries.items[0];
+    try testing.expect(!out.result.packet.partial);
+    try testing.expect(!q.partial);
+    try testing.expect(!q.stop.any());
+    try testing.expectEqual(@as(usize, 0), q.unsearched.items.len);
+    try testing.expectEqual(@as(u32, 2), q.searched);
+    try testing.expectEqual(@as(u32, 2), q.hits);
+    try testing.expectEqual(@as(usize, 2), q.groups.items.len);
+    try testing.expectEqualStrings("src/large.zig", q.groups.items[0].path);
+    try testing.expectEqual(@as(u32, 3), q.groups.items[0].ranges.items[0].first);
+    try testing.expectEqualStrings(
+        "pub const needle = 42;",
+        q.groups.items[0].ranges.items[0].text,
+    );
+    try testing.expectEqualStrings("src/second.zig", q.groups.items[1].path);
+    try testing.expectEqual(@as(u32, 1), q.groups.items[1].ranges.items[0].first);
+    try testing.expectEqualStrings("", q.groups.items[0].ranges.items[0].def);
+
+    // The scan byte bound cuts occurrences, names itself and lists unread files.
+    const cut = try run(arena, &files,
+        \\{"path":"src","queries":[{"id":"h","op":"occurrences","pattern":"needle"}]}
+    , .{ .file_bytes_max = 64, .source_bytes_max = 16, .scan_bytes_max = 100 });
+    const cut_q = cut.result.packet.queries.items[0];
+    try testing.expect(cut_q.partial);
+    try testing.expect(cut_q.stop.scan_bytes);
+    try testing.expect(!cut_q.stop.source_size);
+    try testing.expect(std.mem.find(u8, cut.text, "  Stopped: scan byte bound;") != null);
+    try testing.expectEqual(@as(usize, 1), cut_q.unsearched.items.len);
+    try testing.expectEqual(@as(u32, 1), cut_q.hits);
+    try testing.expectEqualStrings("src/second.zig", cut_q.groups.items[0].path);
+
+    // Binary and generated oversized files are skipped without false hits or partial stop.
+    const skipped_files = [_]File{
+        .{
+            .path = "src/bin.dat",
+            .data = "needle\x00" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        },
+        .{
+            .path = "src/gen.zig",
+            .data = "// Code generated by tool. DO NOT EDIT.\n" ++
+                "// padding to exceed the file size bound cleanly\n" ++
+                "pub const needle = 1;\n",
+        },
+    };
+    const skipped = try run(arena, &skipped_files,
+        \\{"path":"src","queries":[{"id":"h","op":"occurrences","pattern":"needle"}]}
+    , .{ .file_bytes_max = 32 });
+    const skipped_q = skipped.result.packet.queries.items[0];
+    try testing.expect(!skipped_q.partial);
+    try testing.expectEqual(@as(u32, 0), skipped_q.hits);
+    try testing.expectEqual(@as(u32, 0), skipped_q.searched);
 }
 
 test "scout query: hits past the byte share page with a runnable continuation" {
@@ -3122,6 +3194,9 @@ test "scout reference: query parse budget and unavailable grammar" {
     }
     try queries.writer.writeAll("]}");
     fixture.memory.files = &files;
+    const saved_scan = fixture.scout.bounds.scan_bytes_max;
+    defer fixture.scout.bounds.scan_bytes_max = saved_scan;
+    fixture.scout.bounds.scan_bytes_max = fixture.scout.bounds.file_bytes_max;
     const partial = try fixture.scout.call(arena, "{\"json\":true,\"path\":\"oversize.odin\"," ++
         "\"queries\":[" ++
         "{\"id\":\"o\",\"op\":\"occurrences\",\"pattern\":\"hidden_marker\"}," ++
