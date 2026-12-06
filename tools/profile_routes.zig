@@ -270,7 +270,7 @@ fn run(init: std.process.Init) !void {
         diff.result,
         app_mod.diff_view.FILES_MAX,
     );
-    try app.take_git_diff(files.files);
+    app.take_diff(files.files);
     if (app.diff.count == 0) return error.EmptyPatch;
     if (!std.mem.eql(u8, app.diff.path(0), "fixture.zig")) return error.WrongPatch;
     try draw(&r, &app, ctx);
