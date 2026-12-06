@@ -123,7 +123,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "region", "region{path:string, line:integer} -> string: the innermost definition holding the " ++
         "line, \"first-last signature (in Parent)\" (tools.read{path, region=line})." },
     .{ "wait_mail", "wait_mail{seconds?:number, call?:integer} -> mail text, or nil and the text after " ++
-        "the time (untimed, default 30, max 120); call=N: only the answer to your call #N " ++
+        "the time (untimed, default 30, max 86400); call=N: only the answer to your call #N " ++
         "(msg call returns at once)." },
     .{ "wait_workers", "wait_workers{ids:string[], seconds?:number} -> {[id]={id, " ++
         "state:\"ended\"|\"waiting\"|\"running\"|\"timeout\", " ++
@@ -733,7 +733,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "wait", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "ids", "seconds" },
+            .fields = &.{ "ids", "mail", "seconds" },
             .required = &.{"ids"},
         },
         .{
@@ -749,7 +749,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "wait_workers", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "ids", "seconds" },
+            .fields = &.{ "ids", "mail", "seconds" },
             .required = &.{},
         },
     } } },

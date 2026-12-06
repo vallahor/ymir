@@ -2527,6 +2527,8 @@ fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
             ids = value.table_value(list);
         }
         try value.raw_set_str(&ev.o, ev.arena, q, "ids", ids);
+        const mail = Field.get(ev, fields, "mail");
+        if (value.truthy(mail)) try value.raw_set_str(&ev.o, ev.arena, q, "mail", mail);
         if (target.kind != .function) return eval.throw_at_caller(ev, try ev.arena.print(
             "attempt to call a {s} value (global 'wait_workers')",
             .{value.type_name(target)},

@@ -1238,9 +1238,12 @@ pub fn net_owner(
 ) (sqlite.Error || Allocator.Error)!?[]const u8 {
     if (!std.mem.startsWith(u8, address, NET_PREFIX)) return null;
     if (!try net_run_table_exists(place.project)) return null;
-    var statement = try place.project.prepare("SELECT owner FROM main.net_run WHERE id=?1 LIMIT 1");
+    var statement = try place.project.prepare(
+        "SELECT owner FROM main.net_run WHERE id=?1 OR id=?2 LIMIT 1",
+    );
     defer statement.finalize();
     try statement.bind_text(1, address[NET_PREFIX.len..]);
+    try statement.bind_text(2, address);
     if (!try statement.step()) return null;
     return try arena.dupe(u8, statement.column_text(0));
 }
@@ -1264,10 +1267,11 @@ pub fn tree_id(place: Place, id: []const u8) sqlite.Error!bool {
     if (std.mem.startsWith(u8, id, NET_PREFIX)) {
         if (!try net_run_table_exists(place.project)) return false;
         var statement = try place.project.prepare(
-            "SELECT owner FROM main.net_run WHERE id=?1 LIMIT 1",
+            "SELECT owner FROM main.net_run WHERE id=?1 OR id=?2 LIMIT 1",
         );
         defer statement.finalize();
         try statement.bind_text(1, id[NET_PREFIX.len..]);
+        try statement.bind_text(2, id);
         if (!try statement.step()) return false;
         return tree_id_actor(place, statement.column_text(0));
     }
