@@ -1129,7 +1129,8 @@ test "workers tools: plan native signature gives the verbs and argument types" {
         "e it is active), state?:\"todo\" | \"active\" | \"done\" | \"skipped\" | \"bloc" ++
         "ked\", step?:integer (1-based; append: default the next), steps?:(strin" ++
         "g | {accept?:(string)[], design?:boolean, kind?:\"code\" | \"fix\" | \"revi" ++
-        "ew\" | \"investigate\" | \"design\" | \"docs\" | \"integrate\", needs?:(intege" ++
+        "ew\" | \"investigate\" | \"design\" | \"docs\" | \"integrate\" | \"eval\", " ++
+        "needs?:(intege" ++
         "r)[], skills?:(string)[], summary?:string, title:string, uses?:(intege" ++
         "r)[], who?:str" ++
         "ing})[], summary?:string, text?:string (entry body), title?:string, us" ++
@@ -1216,7 +1217,7 @@ test "workers tools: claim, decisions and plan carry the reference schema bytes"
     }
 }
 
-const REFERENCE_PLAN_LEN: usize = 2160;
+const REFERENCE_PLAN_LEN: usize = 2167;
 const REFERENCE_PLAN_END = "scription\":\"show step=N: entries after this id (next: N)\"}}}";
 
 test "workers tools: plan with a create action shows the outline" {
