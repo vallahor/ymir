@@ -3455,6 +3455,7 @@ fn native_worker(
         activity,
         limit,
         purge,
+        cleanup,
     };
     const NativeArgs = struct {
         action: []const u8,
@@ -3551,7 +3552,38 @@ fn native_worker(
         .activity => return coordination.worker_look(arena, .worker_activity, args_json),
         .limit => return coordination.worker_limit(arena, args.max),
         .purge => return coordination.worker_purge(arena, args.dry),
+        .cleanup => return coordination.cleanup_worker(arena, args.id),
     }
+}
+
+/// worker{action="cleanup", id}: the parent approves the removal of an ended run's tree; the
+/// host's scheduler checks that the run waits for its cleanup and removes the tree.
+fn cleanup_worker(
+    coordination: *Coordination,
+    arena: Allocator,
+    id: []const u8,
+) Allocator.Error!catalog_module.Result {
+    if (id.len == 0) return refused(arena, "worker cleanup: id is required", .{});
+    const found = coordination.run_state(arena, id) catch |err|
+        return failed(arena, "worker cleanup", err);
+    if (found.state == null) return refused(
+        arena,
+        "no worker {s}",
+        .{try link_module.quote_alloc(arena, id)},
+    );
+    const reply = request(coordination, arena, .{
+        .kind = .cleanup,
+        .id = found.id,
+        .how = .approve,
+    }) catch |err| switch (err) {
+        error.NoReply => return .{
+            .text = "worker: the session host's worker scheduler did not answer",
+            .failed = true,
+        },
+        else => return failed(arena, "worker cleanup", err),
+    };
+    if (!reply.ok) return refused(arena, "worker cleanup: {s}", .{reply.@"error"});
+    return .{ .text = try arena.print("Done: cleanup {s}.", .{found.id}) };
 }
 
 /// worker{action="purge", dry?}: the maintenance of ended runs; the host's scheduler counts
