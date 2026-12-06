@@ -154,9 +154,8 @@ test "quote refusal: worker refusals quote the action, id, plan and field" {
         .{
             .source = "return select(2, pcall(tools.worker, {action=" ++ LUA_VALUE ++ "}))",
             .text = "worker: unknown action \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\". " ++
-                "Actions: start, status, list, wait, steer, cancel, resume, give, link, " ++
-                "monitor, cleanup, limit, model, activity, brief, find, delete, orphans, purge, " ++
-                "lane.",
+                "Actions: start, status, wait, steer, cancel, resume, give, cleanup, " ++
+                "limit, model, activity, brief, find, delete, orphans, purge, lane.",
         },
         .{
             .source = "return select(2, pcall(tools.worker_look, {action=" ++ LUA_VALUE ++ "}))",
@@ -716,10 +715,10 @@ test "worker lane: reports tip, merged_base, tests, golden diff, checks, and bas
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const rel_root = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const rel_root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
     const tmp_root = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, rel_root, arena);
-    const repo = try std.fmt.allocPrint(arena, "{s}/repo", .{tmp_root});
-    const wt = try std.fmt.allocPrint(arena, "{s}/wt_child", .{tmp_root});
+    const repo = try arena.print("{s}/repo", .{tmp_root});
+    const wt = try arena.print("{s}/wt_child", .{tmp_root});
     try std.Io.Dir.cwd().createDirPath(testing.io, repo);
 
     _ = try lane_git(arena, repo, &.{ "init", "-b", "main" });
@@ -829,12 +828,12 @@ test "worker lane: reports tip, merged_base, tests, golden diff, checks, and bas
         options,
     );
     try testing.expect(!res1.failed);
-    try testing.expect(std.mem.indexOf(u8, res1.text, tip) != null);
-    try testing.expect(std.mem.indexOf(u8, res1.text, "merged_base: true") != null);
-    try testing.expect(std.mem.indexOf(u8, res1.text, "added lane test") != null);
-    try testing.expect(std.mem.indexOf(u8, res1.text, "-old golden line") != null);
-    try testing.expect(std.mem.indexOf(u8, res1.text, "+new golden line") != null);
-    try testing.expect(std.mem.indexOf(u8, res1.text, "zig build check") != null);
+    try testing.expect(std.mem.find(u8, res1.text, tip) != null);
+    try testing.expect(std.mem.find(u8, res1.text, "merged_base: true") != null);
+    try testing.expect(std.mem.find(u8, res1.text, "added lane test") != null);
+    try testing.expect(std.mem.find(u8, res1.text, "-old golden line") != null);
+    try testing.expect(std.mem.find(u8, res1.text, "+new golden line") != null);
+    try testing.expect(std.mem.find(u8, res1.text, "zig build check") != null);
 
     // Structured output check.
     const res1_json = try codemode.run(
@@ -846,7 +845,7 @@ test "worker lane: reports tip, merged_base, tests, golden diff, checks, and bas
             "tostring(r.git.in_base) .. ':' .. r.git.tip",
         options,
     );
-    const expected_structured = try std.fmt.allocPrint(arena, "true:false:{s}", .{tip});
+    const expected_structured = try arena.print("true:false:{s}", .{tip});
     try testing.expectEqualStrings(expected_structured, res1_json.text);
 
     // Case 2: base moves after the branch -> merged_base=false and next says to merge base first.
@@ -862,8 +861,8 @@ test "worker lane: reports tip, merged_base, tests, golden diff, checks, and bas
         options,
     );
     try testing.expect(!res2.failed);
-    try testing.expect(std.mem.indexOf(u8, res2.text, "merged_base: false") != null);
-    try testing.expect(std.mem.indexOf(u8, res2.text, "merge base into the lane first") != null);
+    try testing.expect(std.mem.find(u8, res2.text, "merged_base: false") != null);
+    try testing.expect(std.mem.find(u8, res2.text, "merge base into the lane first") != null);
 
     // Case 3: unknown and non-own runs are refused with "no worker ...".
     const res_unknown = try codemode.run(
@@ -903,7 +902,7 @@ test "worker lane: reports tip, merged_base, tests, golden diff, checks, and bas
         options,
     );
     try testing.expect(!res_base.failed);
-    try testing.expect(std.mem.indexOf(u8, res_base.text, tip) != null);
+    try testing.expect(std.mem.find(u8, res_base.text, tip) != null);
 
     // Ancestor admission: grandchild run under yw_child is admitted by sup:s_lane.
     const grand: run_module.Run = .{
@@ -927,7 +926,7 @@ test "worker lane: reports tip, merged_base, tests, golden diff, checks, and bas
         options,
     );
     try testing.expect(!res_grand.failed);
-    try testing.expect(std.mem.indexOf(u8, res_grand.text, tip) != null);
+    try testing.expect(std.mem.find(u8, res_grand.text, tip) != null);
 
     // Case 4: lane tip merged into base -> in_base=true and next says already in base.
     _ = try lane_git(arena, repo, &.{ "merge", "--no-ff", "ymir/yw_child", "-m", "Merge child" });
@@ -939,6 +938,6 @@ test "worker lane: reports tip, merged_base, tests, golden diff, checks, and bas
         options,
     );
     try testing.expect(!res_merged.failed);
-    try testing.expect(std.mem.indexOf(u8, res_merged.text, "in_base: true") != null);
-    try testing.expect(std.mem.indexOf(u8, res_merged.text, "already in base: clean up") != null);
+    try testing.expect(std.mem.find(u8, res_merged.text, "in_base: true") != null);
+    try testing.expect(std.mem.find(u8, res_merged.text, "already in base: clean up") != null);
 }

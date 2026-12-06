@@ -131,7 +131,7 @@ const START_FIELDS = [_][]const u8{
 
 const WORKER_SCHEMA =
     "{\"properties\":{\"action\":{\"enum\":[\"start\",\"status\"," ++
-    "\"list\",\"wait\",\"steer\",\"cancel\",\"resume\",\"give\",\"link\",\"monitor\"," ++
+    "\"wait\",\"steer\",\"cancel\",\"resume\",\"give\"," ++
     "\"cleanup\",\"limit\",\"model\",\"activity\",\"brief\",\"find\"," ++
     "\"delete\",\"orphans\",\"purge\",\"lane\"],\"type\":\"string\"},\"agent\":{\"description\":" ++
     "\"start: agent role (worker or supervisor; default worker)\"," ++
@@ -193,8 +193,8 @@ const WORKER_SCHEMA =
     "ext; cancel: why\"," ++
     "\"type\":\"string\"},\"timeout\":{\"description\":\"wait: seconds, default 30, max 86400\"," ++
     "\"type\":\"number\"},\"mail\":{\"description\":\"wait: wake on any unread mail and " ++
-    "return it\",\"type\":\"boolean\"},\"tree\":{\"description\":\"list: these runs only; " ++
-    "find, delet" ++
+    "return it\",\"type\":\"boolean\"},\"tree\":{\"description\":" ++
+    "\"find, delet" ++
     "e: me (the runs you command, default) or all (your session's tree)\"," ++
     "\"enum\":[\"me\",\"parent\",\"children\",\"siblings\",\"all\"]," ++
     "\"type\":\"string\"},\"ids\":{\"description\":\"find, delete: run ids or names (orp" ++
@@ -294,7 +294,7 @@ const WORKER_DESCRIPTION =
     "ter integration instead of manual worktree lifecycle management. Only the parent or supe" ++
     "rvisor acts on a run. wait: until its end or mail worth a turn " ++
     "(default 30 s, max 86400 s); status: stat" ++
-    "e, cleanup, worktree, merge, last events; link: couple failures; cleanup: after the merg" ++
+    "e, cleanup, worktree, merge, last events; cleanup: after the merg" ++
     "e; model: switch model; activity: progress (no id: all yours), brief: task, steers, mail" ++
     ", report.";
 
