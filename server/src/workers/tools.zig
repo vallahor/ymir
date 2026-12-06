@@ -136,7 +136,7 @@ const WORKER_SCHEMA =
     "{\"properties\":{\"action\":{\"enum\":[\"start\",\"status\"," ++
     "\"wait\",\"steer\",\"cancel\",\"resume\",\"give\"," ++
     "\"cleanup\",\"limit\",\"model\",\"activity\",\"brief\",\"find\"," ++
-    "\"delete\",\"orphans\",\"purge\"],\"type\":\"string\"},\"agent\":{\"description\":" ++
+    "\"delete\",\"orphans\",\"purge\",\"lane\"],\"type\":\"string\"},\"agent\":{\"description\":" ++
     "\"start: agent role (worker or supervisor; default worker)\"," ++
     "\"enum\":[\"worker\",\"supervisor\"]," ++
     "\"type\":\"string\"},\"display_description\":{\"description\":\"UI objective, ≤320 bytes\"," ++
@@ -171,7 +171,9 @@ const WORKER_SCHEMA =
     "\"type\":\"string\"}}}},\"effort\":{\"description\":\"start, model: thinking level;" ++
     " wins over a :thinking suffix\"," ++
     "\"enum\":[\"adaptive\",\"off\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"]," ++
-    "\"type\":\"string\"},\"group\":{\"type\":\"string\"},\"id\":{\"description\":\"worker id or name\"," ++
+    "\"type\":\"string\"},\"base\":{\"description\":\"lane: base branch or ref " ++
+    "(default main)\",\"type\":\"string\"}," ++
+    "\"group\":{\"type\":\"string\"},\"id\":{\"description\":\"worker id or name\"," ++
     "\"type\":\"string\"},\"kind\":{\"description\":\"start: task kind\"," ++
     "\"enum\":[\"code\",\"fix\",\"review\",\"investigate\",\"design\",\"docs\",\"integrate\"," ++
     "\"eval\"]," ++
@@ -469,13 +471,15 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "workflow",
-        .description = "Start or resume a durable workflow run (action: run or resume).",
+        .description = "Start, resume, or patch a durable workflow run " ++
+            "(action: run, resume, or patch).",
         .schema_json = "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{" ++
-            "\"action\":{\"type\":\"string\",\"enum\":[\"run\",\"resume\"]}," ++
-            "\"code\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}," ++
-            "\"args\":{},\"ref\":{\"type\":\"string\"}}}",
+            "\"action\":{\"type\":\"string\",\"enum\":[\"run\",\"resume\",\"patch\"]}," ++
+            "\"code\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}," ++
+            "\"name\":{\"type\":\"string\"},\"args\":{},\"ref\":{\"type\":\"string\"}," ++
+            "\"run\":{\"type\":\"string\"}}}",
         .effect = .agents,
-        .fields = &.{ "action", "code", "name", "args", "ref" },
+        .fields = &.{ "action", "code", "path", "name", "args", "ref", "run" },
         .strict = true,
     },
     .{

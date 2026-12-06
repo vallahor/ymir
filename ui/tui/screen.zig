@@ -474,8 +474,16 @@ pub fn draw(
     try footer(&status, app);
     const usage_available = app.status.usage.available();
     if (usage_available) try usage_footer(&status, &app.status.usage);
+    const workflow_available = app.workflow_text().len > 0;
+    if (workflow_available) {
+        try status.put(app.workflow_text(), .dim, false);
+        try status.newline();
+    }
     const cursor = try layout_prompt(&prompt, &app.editor);
-    const status_rows: u16 = if (usage_available and height > 2) 2 else 1;
+    const wanted_status: u16 = 1 +
+        @as(u16, @intFromBool(usage_available)) +
+        @as(u16, @intFromBool(workflow_available));
+    const status_rows: u16 = if (height > wanted_status) wanted_status else 1;
     const text_rows = height - status_rows;
     const prompt_rows: u16 = @intCast(@min(prompt.lines.items.len, PROMPT_ROWS_MAX, text_rows));
     const prompt_start = @min(cursor.y -| (prompt_rows -| 1), prompt.lines.items.len - prompt_rows);
