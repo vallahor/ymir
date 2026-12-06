@@ -198,7 +198,7 @@ pub fn write_text(
         .retry_wait, .provider => try w.print(" ({t})", .{run.cause}),
         .retrying_provider => if (run.retry_of > 0)
             try w.print(" (attempt {d} of {d})", .{ run.retry_n, run.retry_of }),
-        .no_report => if (run.nudged) try w.writeAll(" (nudged once)"),
+        .no_report => if (run.nudged or run.no_done_nudged) try w.writeAll(" (nudged once)"),
         .drifting => try w.print(" ({t})", .{run.drift}),
         .long_running => {
             try w.print(" ({s}", .{run.tool_name});
@@ -285,6 +285,7 @@ pub fn failed_reason(run: *const Run) Reason {
         .host_restart => .host_restart,
         .limit => .limit,
         .step_limit => .step_limit,
+        .no_report => .no_report,
         .none, .done, .other => switch (run.state) {
             .cancelled => .cancelled,
             .died => .crash,
