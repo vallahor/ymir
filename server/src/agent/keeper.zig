@@ -13,6 +13,8 @@ pub const TRIAGE_THRESHOLD: u32 = 5;
 pub const BATCH_MAX: u32 = backlog.BLOCK_ITEMS_MAX;
 /// Maximum output tokens requested for a keeper side call.
 pub const MAX_OUTPUT_TOKENS: u32 = 1024;
+/// Maximum trimmed bytes of a `said` row eligible for whole-row `ack` triage.
+pub const ACK_MAX_BYTES: usize = backlog.ACK_MAX_BYTES;
 
 /// Closed set of keeper classifications.
 pub const Class = backlog.TriageClass;

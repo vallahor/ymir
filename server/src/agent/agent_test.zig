@@ -11421,6 +11421,12 @@ test "keeper S9 A2: fold triages 3 said rows into 1 constraint, 1 request and 0 
         .{ .kind = .said, .text = "Sounds good, thanks!", .actor = .user },
         3,
     )).ok;
+    _ = (try backlog.add(
+        ldb,
+        "proj_s9",
+        .{ .kind = .said, .text = "Untriaged follow-up note.", .actor = .user },
+        4,
+    )).ok;
 
     var clock: FakeClock = .{};
     var sources: NoteSources = .{
@@ -11463,8 +11469,10 @@ test "keeper S9 A2: fold triages 3 said rows into 1 constraint, 1 request and 0 
     try testing.expect(std.mem.find(u8, block, "[open]: Please add CSV export.") != null);
     try testing.expect(std.mem.find(u8, block, "Sounds good, thanks!") == null);
     const c_pos = std.mem.find(u8, block, "[constraint]: Never drop user rows.").?;
+    const s_pos = std.mem.find(u8, block, "[said]: Untriaged follow-up note.").?;
     const r_pos = std.mem.find(u8, block, "[open]: Please add CSV export.").?;
-    try testing.expect(c_pos < r_pos);
+    try testing.expect(c_pos < s_pos);
+    try testing.expect(s_pos < r_pos);
     // The fold note sent on the next turn includes the triaged ledger block.
     try testing.expect(
         std.mem.find(u8, out.written(), "[constraint]: Never drop user rows.") != null,
@@ -11770,8 +11778,8 @@ test "keeper S9 A4: keeper extracts exact verbatim substrings and never drops or
     sources.workers.?.backlog_project = "proj_a4";
 
     const keeper_json =
-        "[{\"id\":1,\"kind\":\"request\",\"span\":\"please add JSON export\"}," ++
-        "{\"id\":1,\"kind\":\"constraint\",\"span\":\"never touch auth.zig\"}]";
+        "[{\"id\":1,\"kind\":\"request\",\"span\":\"Hey, please add JSON export\"}," ++
+        "{\"id\":1,\"kind\":\"constraint\",\"span\":\"and never touch auth.zig.\"}]";
     const replies = [_]fake.Reply{
         .{ .script = .{ .text = "first" } },
         .{ .script = .{ .text = keeper_json } },
