@@ -282,6 +282,10 @@ Notes on the served methods:
   `started_ms`, `ended_ms`, `worktree`, `base`, `result`, `error` and `plan_summary`.
   Optional `running_tool` carries the current `call` (the first line, at most 120 bytes) and
   `since_ms` (Unix time in milliseconds). No running tool clears the previous call.
+  Optional `workflow` appears on runs with `role` / `agent` `"workflow"` and carries the workflow
+  progress from its last `workflow_step` row in `project.db`: `name`, `step` (the 1-based step
+  number `n`), `verb` (the step verb enum name), `state` (`pending`, `running`, `done`, `failed`),
+  and `reason` (the failure error text or cause when `state` is `failed`, empty otherwise).
 - Tool call items (`item.started`, `item.completed` and snapshot `items`) include `started_ms`, `ended_ms`,
   `duration_ms` and `tool_verb` when known. Compaction items carry `tokens_before`, `tokens_after` and
   `x-ymir/reduction_kind` (`history_summary` or `tool_results`).
