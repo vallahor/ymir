@@ -19,4 +19,4 @@ drag "Paragraph 39 explains" "Paragraph 40 explains"
 expect "FINAL LINE."
 # from the middle of line 39 to the middle of line 40, not the whole answer
 key cmd+c
-expect-clip "=le project so the answer is long enough to scroll.\n\nParagraph 40 explains a detail of the samp"
+expect-clip "=ple project so the answer is long enough to scroll.\n\nParagraph 40 explains a detail of the sam"
