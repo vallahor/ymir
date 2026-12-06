@@ -22,6 +22,7 @@ const actor_module = @import("actor.zig");
 const Pool = @import("../loop/pool.zig");
 const restore = @import("restore.zig");
 const retained = @import("retained_tree.zig");
+const created_paths = @import("created_paths.zig");
 const Token = @import("../loop/loop.zig").Token;
 
 const Run = run_module.Run;
@@ -115,6 +116,9 @@ const Job = struct {
     outcome: ?actor_module.Prepared = null,
     /// Restore uses its own snapshot, not pointers into the scheduler's run table.
     recovery: ?Recovery = null,
+    /// True when this prep run created the worktree folder / branch (not adopted pre-existing).
+    created_worktree: bool = false,
+    created_branch: bool = false,
     /// The host's stop cancelled git: the job has no outcome.
     canceled: bool = false,
 
@@ -294,6 +298,29 @@ pub fn finish(prep: *Prep, scheduler: *Scheduler, token: Token) Scheduler.Error!
             .ready => unreachable,
         }
     }
+    switch (job.outcome.?) {
+        .ready => |tree| {
+            const run_id = job.id();
+            const now = scheduler.clock.wall_ms();
+            if (job.created_worktree) {
+                created_paths.record(scheduler.db, run_id, .worktree, tree.path, now) catch |err| {
+                    std.log.warn("workers: created_paths worktree for {s} failed: {t}", .{
+                        run_id,
+                        err,
+                    });
+                };
+            }
+            if (job.created_branch) {
+                created_paths.record(scheduler.db, run_id, .branch, tree.branch, now) catch |err| {
+                    std.log.warn("workers: created_paths branch for {s} failed: {t}", .{
+                        run_id,
+                        err,
+                    });
+                };
+            }
+        },
+        .failed => {},
+    }
     const sent = scheduler.send(.{ .prepared = .{ .run = index, .outcome = job.outcome.? } });
     job.* = .{};
     try sent;
@@ -328,6 +355,20 @@ fn save_recovery(scheduler: *Scheduler, index: u32, recovery: *Recovery, save: r
         run.* = before;
     }
     try scheduler.persist(index);
+    if (save == .owner and source.wt_saved_path.len > 0) {
+        created_paths.record(
+            scheduler.db,
+            run.id,
+            .worktree,
+            source.wt_saved_path,
+            scheduler.clock.wall_ms(),
+        ) catch |err| {
+            std.log.warn("workers: created_paths restored worktree for {s} failed: {t}", .{
+                run.id,
+                err,
+            });
+        };
+    }
     var old = before;
     old.deinit(scheduler.gpa);
 
@@ -442,7 +483,11 @@ fn worktree_add(job: *Job) std.process.RunError!bool {
     const base = if (job.base_len == 0) "HEAD" else job.base_buffer[0..job.base_len];
     const args = [_][]const u8{ "worktree", "add", "-b", job.branch, job.path, base };
     switch (try git_run(job.io, fixed.allocator(), job.root, &args, OUTPUT_MAX)) {
-        .succeeded => return true,
+        .succeeded => {
+            job.created_worktree = true;
+            job.created_branch = true;
+            return true;
+        },
         .failed => |stderr| {
             const first = first_line(stderr);
             job.outcome = .{ .failed = std.mem.print(
@@ -670,7 +715,10 @@ fn leftover_adopt(job: *Job) std.process.RunError!bool {
             &.{ "worktree", "add", job.path, job.branch },
             OUTPUT_MAX,
         )) {
-            .succeeded => true,
+            .succeeded => blk: {
+                job.created_worktree = true;
+                break :blk true;
+            },
             .failed => |stderr| refuse(
                 job,
                 "git worktree add of the branch {s} failed: {s}",

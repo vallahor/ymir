@@ -6,6 +6,7 @@ const Caller = @import("tools.zig").Caller;
 const planner = @import("planner.zig");
 const backlog = @import("backlog.zig");
 const branch_ledger = @import("branch_ledger.zig");
+const created_paths = @import("created_paths.zig");
 const quote_alloc = @import("link.zig").quote_alloc;
 const settings_layers = @import("../settings/layers.zig");
 const peer = @import("../policy/peer.zig");
@@ -24,6 +25,7 @@ const Coded = enum {
     backlog_kind,
     backlog_state,
     review_verdict,
+    created_kind,
 
     fn names(coded: Coded) []const [:0]const u8 {
         return switch (coded) {
@@ -34,12 +36,13 @@ const Coded = enum {
             .backlog_kind => @typeInfo(backlog.Kind).@"enum".field_names,
             .backlog_state => @typeInfo(backlog.State).@"enum".field_names,
             .review_verdict => @typeInfo(branch_ledger.Verdict).@"enum".field_names,
+            .created_kind => @typeInfo(created_paths.Kind).@"enum".field_names,
         };
     }
 
     fn is_text(coded: Coded) bool {
         return switch (coded) {
-            .backlog_kind, .backlog_state, .review_verdict => true,
+            .backlog_kind, .backlog_state, .review_verdict, .created_kind => true,
             .plan_state, .step_state, .entry_kind, .entry_verdict => false,
         };
     }
@@ -51,6 +54,7 @@ const Column = struct {
     path: ?[]const u8 = null,
     coded: ?Coded = null,
     cast_integer: bool = false,
+    not_null: bool = false,
 };
 const Relation = struct { name: Field, target: From };
 const Entity = struct {
@@ -91,6 +95,7 @@ const From = enum {
     sessions,
     branches,
     reviews,
+    created,
     backlog,
     requests,
 };
@@ -188,6 +193,10 @@ const Field = enum {
     answer_by,
     lane,
     reviewer,
+    path,
+    created_at,
+    removed_at,
+    removed,
 };
 const entities = std.EnumArray(From, Entity).init(.{
     .runs = .{
@@ -387,6 +396,21 @@ const entities = std.EnumArray(From, Entity).init(.{
             .{ .name = .lane, .target = .runs },
             .{ .name = .reviewer, .target = .runs },
         },
+    },
+    .created = .{
+        .database = .project,
+        .table = "created_path",
+        .fields = &.{
+            .{ .name = .run, .kind = .text },
+            .{ .name = .kind, .kind = .text, .coded = .created_kind },
+            .{ .name = .path, .kind = .text },
+            .{ .name = .created_at, .kind = .integer },
+            .{ .name = .removed_at, .kind = .integer },
+            .{ .name = .removed, .kind = .boolean, .column = "removed_at", .not_null = true },
+        },
+        .shown = &.{ .run, .kind, .path, .created_at, .removed_at },
+        .order = .{ .field = .created_at, .descending = false },
+        .relations = &.{.{ .name = .run, .target = .runs }},
     },
     .lessons = .{
         .database = .project,
@@ -686,7 +710,10 @@ fn scope(from: From, alias: []const u8, arena: Allocator) Allocator.Error!?[]con
         .runs => try arena.print("({s}.id IN ({s}) OR {s}.supervisor IN ({s}))", .{
             alias, TREE, alias, TREE,
         }),
-        .events, .reports, .checks => try arena.print("{s}.run IN ({s})", .{ alias, TREE }),
+        .events, .reports, .checks, .created => try arena.print(
+            "{s}.run IN ({s})",
+            .{ alias, TREE },
+        ),
         // Scheduler request and reply rows use mail for transport, not for messages.
         .mail => try arena.print(
             "({0s}.sender IN ({1s}) OR {0s}.recipient IN ({1s}))" ++
@@ -764,7 +791,9 @@ const Reference = struct {
         const base = try arena.print("{s}.\"{s}\"", .{
             ref.alias, column.column orelse @tagName(column.name),
         });
-        const value = if (column.path) |path|
+        const value = if (column.not_null)
+            try arena.print("({s} IS NOT NULL)", .{base})
+        else if (column.path) |path|
             try arena.print("json_extract({s}, '{s}')", .{ base, path })
         else if (column.cast_integer)
             try arena.print("CAST({s} AS INTEGER)", .{base})
@@ -1174,6 +1203,7 @@ fn defaults(builder: *Builder, out: *Writer, where: std.json.ObjectMap) BuildErr
         .sessions,
         .branches,
         .reviews,
+        .created,
         => {},
     }
 }
@@ -1253,6 +1283,7 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
         .sessions,
         .branches,
         .reviews,
+        .created,
         .backlog,
         .requests,
         => try sql.writer.print(" FROM {s}.\"{s}\" AS t", .{
@@ -1734,6 +1765,7 @@ fn read(
             .branches => "run,branch,tip,ahead,disposition,by,at,bundle," ++
                 "verdict,verdict_run,verdict_text,reason",
             .reviews => "id,lane,reviewer,verdict,text,at",
+            .created => "run,kind,path,created_at,removed_at",
             .reports, .checks => "run,at,data",
             .runs,
             .events,

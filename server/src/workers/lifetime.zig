@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const db_module = @import("db.zig");
 const branch_ledger = @import("branch_ledger.zig");
+const created_paths = @import("created_paths.zig");
 const Actor = @import("actor.zig");
 const paths = @import("../platform/paths.zig");
 const run_module = @import("run.zig");
@@ -263,6 +264,7 @@ pub fn purge(db: Db, arena: Allocator, actor: *Actor, options: Options) Error!Ou
                     arena,
                     listed,
                     options.dry,
+                    options.now_ms,
                     &outcome.folders,
                 )
             else
@@ -672,6 +674,7 @@ fn folders_cleared(
     arena: Allocator,
     listed: []const []const u8,
     dry: bool,
+    now_ms: i64,
     count: *FolderCount,
 ) Allocator.Error![]const []const u8 {
     var ids: std.ArrayList([]const u8) = try .initCapacity(arena, listed.len);
@@ -699,7 +702,25 @@ fn folders_cleared(
             };
         count.files += cleared.files;
         count.bytes += cleared.bytes;
-        if (cleared.folder) count.folders += 1;
+        if (cleared.folder) {
+            count.folders += 1;
+            if (!dry) {
+                if (paths.run_file(arena, .native, folders.root, .run, id)) |folder| {
+                    _ = created_paths.mark_removed(
+                        db,
+                        id,
+                        .run_folder,
+                        folder,
+                        now_ms,
+                    ) catch |err| {
+                        std.log.warn("workers: created_paths run_folder removal for {s}: {t}", .{
+                            id,
+                            err,
+                        });
+                    };
+                } else |_| {}
+            }
+        }
         ids.appendAssumeCapacity(id);
     }
     return ids.items;

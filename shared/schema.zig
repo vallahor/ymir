@@ -585,6 +585,19 @@ pub const in_place = struct {
     pub const review_lane: Object = .{ .name = "review_lane", .sql =
         \\CREATE INDEX review_lane ON review (lane, at, id)
     };
+    /// project.db: per-run paths and refs created by the engine (workers/created_paths.zig).
+    pub const created_path: Object = .{ .name = "created_path", .sql =
+        \\CREATE TABLE created_path (run TEXT NOT NULL,
+        \\ kind TEXT NOT NULL CHECK(kind IN
+        \\ ('worktree','branch','run_folder','run_out','scratch','bundle')),
+        \\ path TEXT NOT NULL,
+        \\ created_at INTEGER NOT NULL,
+        \\ removed_at INTEGER,
+        \\ UNIQUE (run, kind, path))
+    };
+    pub const created_path_run: Object = .{ .name = "created_path_run", .sql =
+        \\CREATE INDEX created_path_run ON created_path (run, removed_at)
+    };
     /// project.db: the search index; only when SQLite has FTS5.
     pub const search_fts: Object = .{ .name = "search_fts", .sql =
         \\CREATE VIRTUAL TABLE search_fts USING fts5(title, body, terms, path, tokenize='unicode61 remove_diacritics 2', prefix='2 3')
