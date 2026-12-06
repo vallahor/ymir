@@ -599,6 +599,7 @@ pub fn build(b: *std.Build) void {
     const diff_lint = b.step("diff_lint", "Lint the Zig lines added in BASE...HEAD (-Dbase=BASE)");
     const verify_table = b.addRunArtifact(tool_exe(b, "verify_table"));
     verify_table.setCwd(b.path("."));
+    verify_table.addPassthruArgs();
     verify_table.has_side_effects = true;
     if (base) |ref| {
         const run = b.addRunArtifact(tool_exe(b, "diff_lint"));
