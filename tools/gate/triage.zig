@@ -1815,6 +1815,7 @@ const GroupBuilder = struct {
     recent_files: std.ArrayList(FileMergeHit) = .empty,
     seen_recent: std.StringHashMapUnmanaged(void) = .empty,
     locations: std.ArrayList(LaneLocation) = .empty,
+    seen_locations: std.StringHashMapUnmanaged(void) = .empty,
 };
 
 fn get_or_add_group(
@@ -1846,22 +1847,46 @@ fn get_or_add_group(
 fn group_tier(g: GroupBuilder) u8 {
     if (g.text_causes.items.len > 0) return 0;
     if (g.causes.items.len > 0) return 1;
-    if (g.recent_files.items.len > 0) return 2;
-    if (g.merge_commit != null) return 3;
-    if (std.mem.eql(u8, g.lane, LANE_MAIN_DIRECT)) return 4;
-    return 5;
+    if (g.locations.items.len > 0 and !std.mem.eql(u8, g.lane, LANE_UNBLAMED)) return 2;
+    if (g.recent_files.items.len > 0) return 3;
+    return 4;
 }
 
 fn group_less_than(_: void, a: GroupBuilder, b: GroupBuilder) bool {
     const ta = group_tier(a);
     const tb = group_tier(b);
     if (ta != tb) return ta < tb;
-    if (ta <= 2) {
-        const sa = a.text_causes.items.len * 16 + a.causes.items.len * 4 +
-            a.recent_files.items.len + a.locations.items.len;
-        const sb = b.text_causes.items.len * 16 + b.causes.items.len * 4 +
-            b.recent_files.items.len + b.locations.items.len;
-        if (sa != sb) return sa > sb;
+    switch (ta) {
+        0 => {
+            if (a.text_causes.items.len != b.text_causes.items.len) {
+                return a.text_causes.items.len > b.text_causes.items.len;
+            }
+            if (a.seen_locations.count() != b.seen_locations.count()) {
+                return a.seen_locations.count() > b.seen_locations.count();
+            }
+        },
+        1 => {
+            if (a.causes.items.len != b.causes.items.len) {
+                return a.causes.items.len > b.causes.items.len;
+            }
+            if (a.seen_locations.count() != b.seen_locations.count()) {
+                return a.seen_locations.count() > b.seen_locations.count();
+            }
+        },
+        2 => {
+            const da = a.seen_locations.count();
+            const db = b.seen_locations.count();
+            if (da != db) return da > db;
+            const a_merged = a.merge_commit != null;
+            const b_merged = b.merge_commit != null;
+            if (a_merged != b_merged) return a_merged;
+        },
+        3 => {
+            if (a.recent_files.items.len != b.recent_files.items.len) {
+                return a.recent_files.items.len > b.recent_files.items.len;
+            }
+        },
+        else => {},
     }
     return a.order < b.order;
 }
@@ -1923,6 +1948,8 @@ fn group_by_lane(
                 loc.merge_commit,
                 loc.merge_subject,
             );
+            const lkey = try arena.print("{s}\x00{s}:{d}", .{ step.name, loc.path, loc.line });
+            try groups.items[g_idx].seen_locations.put(arena, lkey, {});
             try groups.items[g_idx].locations.append(arena, .{
                 .path = loc.path,
                 .line = loc.line,
@@ -1941,14 +1968,9 @@ fn group_by_lane(
     var recent_lanes_shown: usize = 0;
     for (groups.items) |g| {
         const tier = group_tier(g);
-        var recent_files = g.recent_files.items;
-        if (tier == 2) {
-            if (recent_lanes_shown >= RECENT_MERGES_MAX) {
-                if (g.locations.items.len == 0) continue;
-                recent_files = &.{};
-            } else {
-                recent_lanes_shown += 1;
-            }
+        if (tier == 3) {
+            if (recent_lanes_shown >= RECENT_MERGES_MAX) continue;
+            recent_lanes_shown += 1;
         }
         try out.append(arena, .{
             .lane = g.lane,
@@ -1956,7 +1978,7 @@ fn group_by_lane(
             .merge_subject = g.merge_subject,
             .text_causes = g.text_causes.items,
             .causes = g.causes.items,
-            .recent_files = recent_files,
+            .recent_files = g.recent_files.items,
             .locations = g.locations.items,
         });
     }
@@ -2519,7 +2541,7 @@ test "triage: passing summary and missing log stay valid" {
     try std.testing.expect(std.mem.find(u8, miss_txt, "log missing") != null);
 }
 
-test "triage: recent merge touching failing test file ranks above old line blame" {
+test "triage: direct line blame ranks above recent-merge-only lane that touched file" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2614,9 +2636,9 @@ test "triage: recent merge touching failing test file ranks above old line blame
     )).?;
     const lane_pos = std.mem.find(u8, txt, "lane: ymir/lane-count") orelse
         return error.TestUnexpectedResult;
-    if (std.mem.find(u8, txt, "lane: main (direct)")) |main_pos| {
-        try std.testing.expect(lane_pos < main_pos);
-    }
+    const main_pos = std.mem.find(u8, txt, "lane: main (direct)") orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expect(main_pos < lane_pos);
     try std.testing.expect(std.mem.find(u8, txt, merge_sha[0..8]) != null);
 
     const json_bytes = (try common.read_or_null(
@@ -2627,8 +2649,9 @@ test "triage: recent merge touching failing test file ranks above old line blame
     )).?;
     const parsed = try std.json.parseFromSlice(std.json.Value, arena, json_bytes, .{});
     const lanes = parsed.value.object.get("lanes").?.array.items;
-    try std.testing.expect(lanes.len >= 1);
-    try std.testing.expectEqualStrings("ymir/lane-count", lanes[0].object.get("lane").?.string);
+    try std.testing.expect(lanes.len >= 2);
+    try std.testing.expectEqualStrings(LANE_MAIN_DIRECT, lanes[0].object.get("lane").?.string);
+    try std.testing.expectEqualStrings("ymir/lane-count", lanes[1].object.get("lane").?.string);
 }
 
 test "triage: deleted doc and missing heading at line 0 name the merge and use failures label" {
@@ -3129,4 +3152,113 @@ test "triage: recent merges skip main-into-lane merges and cap at RECENT_MERGES_
     try std.testing.expectEqualStrings("refs/lanes/l4", merges[0].lane);
     try std.testing.expectEqualStrings("refs/lanes/l3", merges[1].lane);
     try std.testing.expectEqualStrings("refs/lanes/l2", merges[2].lane);
+}
+
+test "triage: lane ranking orders text, field, blamed item count, then recent-merge-only" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const touched_only: []const MergeEntry = &.{
+        .{
+            .merge_commit = "1111111111111111",
+            .merge_subject = "Merge commit refs/lanes/touched into main",
+            .lane = "refs/lanes/touched",
+        },
+    };
+    const steps: []const StepReport = &.{
+        .{
+            .name = "test",
+            .status = "exit 1",
+            .status_kind = .exited,
+            .locations = &.{
+                .{
+                    .path = "server/src/a_test.zig",
+                    .line = 10,
+                    .commit = "2222222222222222",
+                    .author = "Alice",
+                    .summary = "One blamed item",
+                    .merge_commit = "aaaa111111111111",
+                    .merge_subject = "Merge commit refs/lanes/one_item into main",
+                    .lane = "refs/lanes/one_item",
+                    .recent_merges = touched_only,
+                },
+            },
+            .text_causes = &.{
+                .{
+                    .word = "base",
+                    .change = .added,
+                    .path = "server/src/schema.zig",
+                    .commit = "5555555555555555",
+                    .author = "Eve",
+                    .summary = "Add base",
+                    .merge_commit = "eeee555555555555",
+                    .merge_subject = "Merge commit refs/lanes/text_cause into main",
+                    .lane = "refs/lanes/text_cause",
+                    .step = "test",
+                },
+            },
+            .field_causes = &.{
+                .{
+                    .field = "legacy",
+                    .struct_path = "server/src/run.zig",
+                    .commit = "4444444444444444",
+                    .author = "Dan",
+                    .summary = "Remove legacy",
+                    .merge_commit = "dddd444444444444",
+                    .merge_subject = "Merge commit refs/lanes/field_cause into main",
+                    .lane = "refs/lanes/field_cause",
+                    .step = "test",
+                },
+            },
+        },
+        .{
+            .name = "doc_check",
+            .status = "exit 1",
+            .status_kind = .exited,
+            .locations = &.{
+                .{
+                    .path = "docs/one.md",
+                    .line = 0,
+                    .reason = "deleted",
+                    .commit = "3333333333333333",
+                    .author = "Bob",
+                    .summary = "Remove docs",
+                    .merge_commit = "bbbb333333333333",
+                    .merge_subject = "Merge commit refs/lanes/three_items into main",
+                    .lane = "refs/lanes/three_items",
+                },
+                .{
+                    .path = "docs/two.md",
+                    .line = 0,
+                    .reason = "changed in range",
+                    .commit = "3333333333333333",
+                    .author = "Bob",
+                    .summary = "Remove docs",
+                    .merge_commit = "bbbb333333333333",
+                    .merge_subject = "Merge commit refs/lanes/three_items into main",
+                    .lane = "refs/lanes/three_items",
+                },
+                .{
+                    .path = "docs/three.md",
+                    .line = 0,
+                    .reason = "deleted",
+                    .commit = "3333333333333333",
+                    .author = "Bob",
+                    .summary = "Remove docs",
+                    .merge_commit = "bbbb333333333333",
+                    .merge_subject = "Merge commit refs/lanes/three_items into main",
+                    .lane = "refs/lanes/three_items",
+                },
+            },
+        },
+    };
+
+    const lanes = try group_by_lane(arena, steps);
+    try std.testing.expectEqual(@as(usize, 5), lanes.len);
+    try std.testing.expectEqualStrings("refs/lanes/text_cause", lanes[0].lane);
+    try std.testing.expectEqualStrings("refs/lanes/field_cause", lanes[1].lane);
+    try std.testing.expectEqualStrings("refs/lanes/three_items", lanes[2].lane);
+    try std.testing.expectEqualStrings("refs/lanes/one_item", lanes[3].lane);
+    try std.testing.expectEqualStrings("refs/lanes/touched", lanes[4].lane);
 }
