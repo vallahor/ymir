@@ -643,8 +643,43 @@ fn emit_label(
     shown: []const u8,
     options: element.LabelOptions,
 ) Error!void {
-    const id = try marks.label_id(ctx, src, shown, options);
-    record_run(link_opts, events, id, shown, options.role);
+    if (std.mem.findScalar(u8, shown, '\t') == null) {
+        const id = try marks.label_id(ctx, src, shown, options);
+        record_run(link_opts, events, id, shown, options.role);
+        return;
+    }
+    const base: usize = switch (options.key) {
+        .number => |number| number * (2 * LABEL_TABS_MAX + 2),
+        else => 0,
+    };
+    var part = options;
+    var rest = shown;
+    var index: usize = 0;
+    for (0..LABEL_TABS_MAX) |_| {
+        const tab = std.mem.findScalar(u8, rest, '\t') orelse break;
+        if (tab > 0) {
+            part.key = .{ .number = base + index };
+            const id = try marks.label_id(ctx, src, rest[0..tab], part);
+            record_run(link_opts, events, id, rest[0..tab], options.role);
+        }
+        var end = tab;
+        while (end < rest.len and rest[end] == '\t') end += 1;
+        const columns: f32 = @floatFromInt((end - tab) * rich.TAB_COLUMNS);
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const tab_width = columns * ctx.text_advance(options.role, " ");
+        var tab_box = div().key(base + index + 1).w(.{ .fixed = tab_width })
+            .h(.{ .fixed = ctx.metrics.line }).at(@src());
+        if (marks_selected(marks, rest[tab..end])) tab_box = tab_box.bg(.text_selection);
+        const tab_id = try tree.lower_id(ctx, tab_box);
+        record_run(link_opts, events, tab_id, rest[tab..end], options.role);
+        index += 2;
+        rest = rest[end..];
+    }
+    if (rest.len == 0) return;
+    part.key = .{ .number = base + index };
+    const id = try marks.label_id(ctx, src, rest, part);
+    record_run(link_opts, events, id, rest, options.role);
 }
 
 fn handle_file_chip(

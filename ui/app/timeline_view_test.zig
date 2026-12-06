@@ -337,8 +337,10 @@ fn expect_fresh_equal(
     timeline: *const Timeline,
     layout: timeline_view.Layout,
 ) !void {
-    var fresh: timeline_view.View = .{ .open = incremental.open };
+    var fresh: timeline_view.View = .{};
     defer fresh.deinit(gpa);
+    var open_it = incremental.open.iterator(.{});
+    while (open_it.next()) |open_row| fresh.set_open(@intCast(open_row), true);
     try fresh.build(gpa, timeline, layout);
     try testing.expectEqual(fresh.line_count(), incremental.line_count());
     for (0..timeline.row_count()) |row_usize| {
@@ -3884,6 +3886,58 @@ test "timeline extra rows: group_digits, reduction_label, and expandable compact
     f.view.set_open(0, true);
     const expanded = try f.frame();
     _ = try label_box(&expanded, "Kept key facts.");
+}
+
+test "compaction row: inserting an item before an open row keeps the compaction row closed" {
+    const before_snap =
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+        \\{"id":"c0","kind":"compaction","status":"completed","data":{
+        \\"summary":"Earlier summary body.","tokens_before":30000,"tokens_after":10000,
+        \\"x-ymir/reduction_kind":"history_summary"}}
+        \\]}
+    ;
+    const after_snap =
+        \\{"snapshot_seq":2,"session":{"id":"s","status":"idle","last_seq":2},"items":[
+        \\{"id":"c1","kind":"compaction","status":"completed","data":{
+        \\"summary":"Compacted summary body.","tokens_before":50000,"tokens_after":12000,
+        \\"x-ymir/reduction_kind":"history_summary"}},
+        \\{"id":"c0","kind":"compaction","status":"completed","data":{
+        \\"summary":"Earlier summary body.","tokens_before":30000,"tokens_after":10000,
+        \\"x-ymir/reduction_kind":"history_summary"}}
+        \\]}
+    ;
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.load(before_snap);
+    _ = try f.frame();
+    f.view.set_open(0, true);
+    const open_before = try f.frame();
+    _ = try label_box(&open_before, "Earlier summary body.");
+
+    try f.load(after_snap);
+    const after = try f.frame();
+    _ = try label_box(&after, "History summarized · ~50,000 → ~12,000 tokens");
+    try testing.expectError(error.LabelNotShown, label_box(&after, "Compacted summary body."));
+    _ = try label_box(&after, "Earlier summary body.");
+}
+
+test "compaction row: summary with tab renders spacing between line number and code" {
+    const snap =
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+        \\{"id":"c1","kind":"compaction","status":"completed","data":{
+        \\"summary":"433\tfunction!","tokens_before":50000,"tokens_after":12000,
+        \\"x-ymir/reduction_kind":"history_summary"}}
+        \\]}
+    ;
+    var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+    defer f.deinit();
+    try f.load(snap);
+    _ = try f.frame();
+    f.view.set_open(0, true);
+    const expanded = try f.frame();
+    const num_box = try label_box(&expanded, "433");
+    const code_box = try label_box(&expanded, "function!");
+    try testing.expect(code_box.x > num_box.x + num_box.width + 1.0);
 }
 
 // reference: src/gui/app_tools.odin:645-881 (tool_input_block, out_wraps, tool_out_full, out_piece)
