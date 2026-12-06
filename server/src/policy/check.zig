@@ -663,8 +663,9 @@ fn run_spawn(
 }
 
 /// A role's spawn action, plus a `worker` action when `was_worker`: before the role split a
-/// start of any role and the resume of a supervisor run were "spawn worker ...", so an
-/// existing `deny spawn worker *` rule keeps refusing them. The strongest verdict wins.
+/// start without an explicit agent (also with of=, kind=review or a metadata role) and the
+/// resume of a supervisor run were "spawn worker ...", so an existing `deny spawn worker *`
+/// rule keeps refusing them. The strongest verdict wins.
 fn append_spawn(
     arena: std.mem.Allocator,
     out: *std.ArrayList(Action),
