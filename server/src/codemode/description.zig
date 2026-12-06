@@ -149,8 +149,8 @@ pub const TAIL =
     "deliver{verb,status,summary,checks?,result?}: main/oracle ends an inline stage.\n" ++
     \\close{step,checks="claimed"|{{n=1,pass=true},...}}: the owner closes a step (a check per criterion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.
     \\msg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}.
-    \\Reads: query{from="steps"|"runs"|"mail"|...}. Also consult{question,handoff}, decisions, ask_user; checkpoint and rewind act after the script.
-    ;
+    \\Reads: query{from="steps"|"runs"|"mail"|...}. Also agent.oracle{question,handoff},
+    ++ " agent.status{}, decisions, ask_user; checkpoint and rewind act after the script.";
 /// The end of the `Helpers (` line for a worker that must file a report.
 pub const REPORT_HELPER = " Last: " ++
     "done{status=\"pass\"|\"issues\"|\"blocked\",summary,checks,issues,not_checked,red_green} " ++

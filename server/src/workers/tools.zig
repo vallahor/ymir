@@ -369,6 +369,8 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "consult",
+        // Scripts reach it only as agent.oracle{}: consult{} and tools.consult{} are removed.
+        .listed = false,
         .description = "Ask a read-only consultant one question; its answer is this call's " ++
             "result. Blocks until it ends or you are stopped. No recursion.",
         .schema_json = CONSULT_SCHEMA,
@@ -1285,7 +1287,7 @@ fn start_metadata(arena: Allocator, given: ?std.json.Value) Allocator.Error!?Dec
             .version => if (field != .integer or field.integer != METADATA_VERSION) return null,
             .role => {
                 if (field != .string or field.string.len > METADATA_TAG_BYTES_MAX) return null;
-                const parsed = run_module.Role.parse_alias(field.string) catch return null;
+                const parsed = run_module.Role.parse(field.string) catch return null;
                 switch (parsed) {
                     .worker, .orchestrator => declared.role = parsed,
                     .main, .oracle, .consultant, .reviewer, .specialist, .workflow => return null,
@@ -1483,6 +1485,16 @@ fn subagent_start(
     fixed_role: ?run_module.SubagentRole,
     args_json: []const u8,
 ) CallError!Result {
+    switch (try subagent.decode_orchestrator_start(arena, args_json)) {
+        .not_orchestrator => {},
+        .refused => |why| return .{ .text = why, .failed = true },
+        .ok => |payload| {
+            if (coordinator.caller.role != .main) {
+                return .{ .text = subagent.ORCHESTRATOR_MAIN_ONLY_ERROR, .failed = true };
+            }
+            return coordinator.start_with_options(arena, try parse(StartArgs, arena, payload), .{});
+        },
+    }
     return switch (try subagent.decode_start(arena, fixed_role, null, args_json)) {
         .refused => |why| .{ .text = why, .failed = true },
         .inline_stage => |stage| blk: {

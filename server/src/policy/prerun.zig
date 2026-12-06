@@ -105,9 +105,9 @@ pub const Callee = struct {
 };
 
 const TableKind = enum { tools, subagent, agent };
-const AgentVerb = enum { summarize };
+const AgentVerb = enum { summarize, orchestrator, oracle, status };
 
-/// `tools.NAME`, `subagent.<start-verb>`, `agent.summarize`, or a global helper `NAME`.
+/// `tools.NAME`, `subagent.<start-verb>`, `agent.<verb>`, or a global helper `NAME`.
 pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
     const node = ast.full(id);
     switch (node.kind) {
@@ -134,11 +134,22 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
                     };
                 },
                 .agent => blk: {
-                    _ = std.meta.stringToEnum(AgentVerb, field) orelse return null;
-                    break :blk .{
-                        .name = "subagent",
-                        .native = false,
-                        .injected_role = "reviewer",
+                    const verb = std.meta.stringToEnum(AgentVerb, field) orelse return null;
+                    break :blk switch (verb) {
+                        .summarize => .{
+                            .name = "subagent",
+                            .native = false,
+                            .injected_role = "reviewer",
+                        },
+                        .orchestrator => .{
+                            .name = "subagent",
+                            .native = false,
+                            .injected_role = "orchestrator",
+                        },
+                        // agent.oracle is the consult tool: the gate checks the same call.
+                        .oracle => .{ .name = "consult", .native = true },
+                        // agent.status reads; it starts nothing.
+                        .status => return null,
                     };
                 },
             };
@@ -848,4 +859,33 @@ test "policy_prerun: subagent.code and agent.summarize refuse before earlier wri
     try testing.expectEqual(@as(usize, 2), result.refused.len);
     try testing.expect(std.mem.find(u8, result.text, "deny spawn worker *") != null);
     try testing.expect(std.mem.find(u8, result.text, "deny spawn reviewer *") != null);
+}
+
+test "policy_prerun: agent.orchestrator and agent.oracle refuse before earlier write" {
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    const source =
+        \\tools.write{path="a.txt", content="b"}
+        \\agent.orchestrator{goal="x", scout_skip="none"}
+        \\agent.oracle{question="q"}
+        \\agent.status{}
+    ;
+    try testing.expect(try parser.parse(source, .{}));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const calls = try literal_calls(arena.allocator(), &parser.ast);
+    // agent.status starts nothing: it is no call the policy checks.
+    try testing.expectEqual(@as(usize, 3), calls.len);
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"spawn supervisor *\"},{\"deny\":\"spawn consultant *\"}]}"},
+        .{ .workspace = "/p" },
+    );
+    defer policy.deinit();
+    const result =
+        try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
+    try testing.expectEqual(@as(usize, 2), result.refused.len);
+    try testing.expect(std.mem.find(u8, result.text, "deny spawn supervisor *") != null);
+    try testing.expect(std.mem.find(u8, result.text, "deny spawn consultant *") != null);
 }

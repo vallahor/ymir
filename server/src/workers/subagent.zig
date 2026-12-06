@@ -171,6 +171,107 @@ pub const SummarizeAudience = enum {
         return std.meta.stringToEnum(SummarizeAudience, text) orelse error.UnknownAudience;
     }
 };
+pub const AGENT_ORCHESTRATOR_GOAL_ERROR =
+    "agent.orchestrator: goal is required: agent.orchestrator{goal=\"...\", scout_skip=\"...\"}";
+pub const AGENT_ORCHESTRATOR_ACCEPT_ERROR = "agent.orchestrator: accept is required: " ++
+    "agent.orchestrator{goal=\"...\", accept={\"...\"}, scout_skip=\"...\"}";
+pub const AGENT_ORCHESTRATOR_LIMITS_ERROR = "agent.orchestrator: limits must be a string";
+/// Bounds the acceptance list that goes into the orchestrator's task.
+const ACCEPT_COUNT_MAX = 32;
+pub const ORCHESTRATOR_MAIN_ONLY_ERROR = "agent.orchestrator: only main starts an orchestrator";
+
+/// `agent.orchestrator{goal, accept, limits?, ...}` as a subagent payload: role orchestrator;
+/// the task is the goal, then one "- " line per acceptance criterion, then the limits.
+pub const AgentOrchestrator = union(enum) {
+    ok: []const u8,
+    refused: []const u8,
+};
+
+pub fn decode_agent_orchestrator(
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!AgentOrchestrator {
+    var parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .refused = "agent.orchestrator: the arguments are not JSON" },
+        };
+    if (parsed != .object) {
+        return .{ .refused = "agent.orchestrator: arguments must be a table or object" };
+    }
+    const obj = &parsed.object;
+    const goal = obj.get("goal") orelse return .{ .refused = AGENT_ORCHESTRATOR_GOAL_ERROR };
+    if (goal != .string) return .{ .refused = AGENT_ORCHESTRATOR_GOAL_ERROR };
+    if (std.mem.trim(u8, goal.string, " \t\r\n").len == 0) {
+        return .{ .refused = AGENT_ORCHESTRATOR_GOAL_ERROR };
+    }
+    const accept = obj.get("accept") orelse return .{ .refused = AGENT_ORCHESTRATOR_ACCEPT_ERROR };
+    if (accept != .array) return .{ .refused = AGENT_ORCHESTRATOR_ACCEPT_ERROR };
+    const items = accept.array.items;
+    if (items.len == 0) return .{ .refused = AGENT_ORCHESTRATOR_ACCEPT_ERROR };
+    if (items.len > ACCEPT_COUNT_MAX) {
+        return .{ .refused = "agent.orchestrator: at most 32 accept items" };
+    }
+    var task: std.Io.Writer.Allocating = .init(arena);
+    task.writer.print("{s}\nAccept:", .{goal.string}) catch return error.OutOfMemory;
+    for (items) |item| {
+        if (item != .string) return .{ .refused = AGENT_ORCHESTRATOR_ACCEPT_ERROR };
+        if (std.mem.trim(u8, item.string, " \t\r\n").len == 0) {
+            return .{ .refused = AGENT_ORCHESTRATOR_ACCEPT_ERROR };
+        }
+        task.writer.print("\n- {s}", .{item.string}) catch return error.OutOfMemory;
+    }
+    if (obj.get("limits")) |limits| {
+        if (limits != .string) return .{ .refused = AGENT_ORCHESTRATOR_LIMITS_ERROR };
+        task.writer.print("\nLimits: {s}", .{limits.string}) catch return error.OutOfMemory;
+    }
+    _ = obj.orderedRemove("goal");
+    _ = obj.orderedRemove("accept");
+    _ = obj.orderedRemove("limits");
+    try obj.put(arena, "task", .{ .string = task.written() });
+    try obj.put(arena, "role", .{ .string = @tagName(run_module.Role.orchestrator) });
+    return .{ .ok = try std.json.Stringify.valueAlloc(arena, parsed, .{}) };
+}
+
+/// A subagent start with role orchestrator: its start payload, with the role in the metadata.
+pub const OrchestratorStart = union(enum) {
+    not_orchestrator,
+    ok: []const u8,
+    refused: []const u8,
+};
+
+pub fn decode_orchestrator_start(
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!OrchestratorStart {
+    var parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // decode_start gives the refusal.
+            else => return .not_orchestrator,
+        };
+    if (parsed != .object) return .not_orchestrator;
+    const obj = &parsed.object;
+    const given = obj.get("role") orelse return .not_orchestrator;
+    if (given != .string) return .not_orchestrator;
+    const role = run_module.Role.parse(given.string) catch return .not_orchestrator;
+    switch (role) {
+        .orchestrator => {},
+        .main, .oracle, .worker, .reviewer, .specialist, .consultant, .workflow => {
+            return .not_orchestrator;
+        },
+    }
+    if (obj.get("metadata") != null) {
+        return .{ .refused = "agent.orchestrator: metadata is set by the call" };
+    }
+    _ = obj.swapRemove("role");
+    var metadata: std.json.ObjectMap = .empty;
+    try metadata.put(arena, "role", .{ .string = @tagName(role) });
+    try obj.put(arena, "metadata", .{ .object = metadata });
+    if (!obj.contains("task")) try obj.put(arena, "task", .{ .string = "" });
+    return .{ .ok = try std.json.Stringify.valueAlloc(arena, parsed, .{}) };
+}
+
 pub const INLINE_BOOL_ERROR = "subagent: inline must be a boolean";
 pub const INLINE_SPECIALIST_ERROR = "subagent: inline=true is not supported for specialist";
 pub const INLINE_SUMMARIZE_ERROR = "subagent: inline=true is not supported for summarize";

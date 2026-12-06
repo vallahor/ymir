@@ -569,7 +569,14 @@ fn spawn_role_of(
 ) run_module.Role {
     if (std.meta.stringToEnum(SubagentTool, tool_name) != null) {
         const raw = given(string_in(document, object, "role")) orelse return .worker;
-        const sub = run_module.SubagentRole.parse(raw) catch return .worker;
+        const sub = run_module.SubagentRole.parse(raw) catch {
+            // agent.orchestrator{} is a subagent start with role orchestrator.
+            const role = run_module.Role.parse(raw) catch return .worker;
+            return switch (role) {
+                .orchestrator => .orchestrator,
+                .main, .oracle, .worker, .reviewer, .specialist, .consultant, .workflow => .worker,
+            };
+        };
         return sub.to_role();
     }
     if (given(string_in(document, object, "of")) != null) return .reviewer;
@@ -580,14 +587,14 @@ fn spawn_role_of(
     if (document.find(object, "metadata")) |meta| {
         if (document.tag(meta) == .object) {
             if (given(string_in(document, meta, "role"))) |meta_role| {
-                if (run_module.Role.parse_alias(meta_role) catch null) |parsed| {
+                if (run_module.Role.parse(meta_role) catch null) |parsed| {
                     if (parsed != .worker) return parsed;
                 }
             }
         }
     }
     if (given(string_in(document, object, "agent"))) |agent_word| {
-        if (run_module.Role.parse_alias(agent_word) catch null) |parsed| return parsed;
+        if (run_module.Role.parse(agent_word) catch null) |parsed| return parsed;
     }
     return .worker;
 }
@@ -4534,7 +4541,8 @@ test "orch-role b2: spawn action derives from decoded role and keeps supervisor 
         &policy,
         .{
             .tool = "worker",
-            .args = "{\"action\":\"start\",\"task\":\"x\",\"metadata\":{\"role\":\"supervisor\"}}",
+            .args = "{\"action\":\"start\",\"task\":\"x\"," ++
+                "\"metadata\":{\"role\":\"orchestrator\"}}",
             .runs = fixed.runs(),
         },
         .main,
@@ -4542,6 +4550,37 @@ test "orch-role b2: spawn action derives from decoded role and keeps supervisor 
         .{},
     );
     try testing.expectEqual(Decision.deny, meta_start.decision);
+
+    // agent.orchestrator reaches the gate as a subagent start with role orchestrator.
+    const agent_start = try check(
+        arena,
+        &policy,
+        .{
+            .tool = "subagent",
+            .args = "{\"role\":\"orchestrator\",\"goal\":\"x\"}",
+            .runs = fixed.runs(),
+        },
+        .main,
+        .{},
+        .{},
+    );
+    try testing.expectEqual(Decision.deny, agent_start.decision);
+
+    // The edge takes only the canonical role names: "supervisor" is no orchestrator.
+    for ([_][]const u8{
+        "{\"action\":\"start\",\"task\":\"x\",\"metadata\":{\"role\":\"supervisor\"}}",
+        "{\"action\":\"start\",\"task\":\"x\",\"agent\":\"supervisor\"}",
+    }) |args| {
+        const legacy = try actions_of(
+            arena,
+            &policy,
+            .{ .tool = "worker", .args = args, .runs = fixed.runs() },
+            .{},
+        );
+        try testing.expect(legacy.refusal == null);
+        try testing.expectEqual(@as(usize, 1), legacy.actions.len);
+        try testing.expect(std.mem.startsWith(u8, legacy.actions[0].target, "worker "));
+    }
 
     const res_orch = try check(
         arena,
