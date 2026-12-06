@@ -958,4 +958,24 @@ test "branch ledger: KEEP-A2 supervisor reads every verdict in full after review
     try testing.expect(!result.failed);
     try testing.expect(std.mem.find(u8, result.text, v1) != null);
     try testing.expect(std.mem.find(u8, result.text, v2) != null);
+
+    // branches.verdict_text keeps the standard CELL_BYTES_MAX marker.
+    const branch_args = try std.json.parseFromSliceLeaky(
+        query.Args,
+        arena,
+        "{\"from\":\"branches\",\"select\":[\"run\",\"verdict_text\"]," ++
+            "\"where\":{\"run\":\"yw_lane_a2\"}}",
+        .{},
+    );
+    const branch_res = try query.run(.{
+        .project = db,
+        .planner = planner_db,
+        .session = "",
+        .caller = .{ .id = "sup:s_a2", .session = "s_a2", .cwd = root },
+        .io = io,
+        .root = root,
+    }, arena, branch_args);
+    try testing.expect(!branch_res.failed);
+    try testing.expect(std.mem.find(u8, branch_res.text, "::V2_END!!") == null);
+    try testing.expect(std.mem.find(u8, branch_res.text, "bytes; substr(col,") != null);
 }

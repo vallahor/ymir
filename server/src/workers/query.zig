@@ -2640,9 +2640,7 @@ fn render_rows(
         {
             locked_column = index;
         }
-        if ((source == .reviews and std.meta.stringToEnum(Field, header[index]) == .text) or
-            (source == .branches and std.meta.stringToEnum(Field, header[index]) == .verdict_text))
-        {
+        if (source == .reviews and std.meta.stringToEnum(Field, header[index]) == .text) {
             full_verdict_column = index;
         }
         try text.writer.writeAll(header[index]);

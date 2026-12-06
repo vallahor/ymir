@@ -356,7 +356,7 @@ fn held_by_none(
     actor: *Actor,
     nets: *const NetHolds,
     page: []const []const u8,
-) Error![]const []const u8 {
+) Allocator.Error![]const []const u8 {
     var ids: std.ArrayList([]const u8) = try .initCapacity(arena, page.len);
     for (page) |id| {
         if (actor.find(id)) |index| {
@@ -369,7 +369,7 @@ fn held_by_none(
         }
         if (has_actor_child(actor, id)) continue;
         if (nets.names(id)) continue;
-        if (try review_lane_open(db, actor, id)) continue;
+        if (review_lane_open(db, actor, id)) continue;
         ids.appendAssumeCapacity(id);
     }
     return ids.items;
@@ -377,7 +377,19 @@ fn held_by_none(
 
 /// True when `id` is a review run (`kind == .review`, non-empty `of`) whose lane run is not
 /// ended or whose lane branch row has no final disposition (`merged`, `rejected`, `superseded`).
-fn review_lane_open(db: Db, actor: *const Actor, id: []const u8) Error!bool {
+/// Holds only `id` on a database error; treats an unknown lane state as terminal.
+fn review_lane_open(db: Db, actor: *const Actor, id: []const u8) bool {
+    return review_lane_open_raw(db, actor, id) catch |err| {
+        std.log.warn("workers: review lane check for {s} failed: {t}", .{ id, err });
+        return true;
+    };
+}
+
+fn review_lane_open_raw(
+    db: Db,
+    actor: *const Actor,
+    id: []const u8,
+) (Error || branch_ledger.Error)!bool {
     var of_buf: [128]u8 = undefined;
     const ReviewTarget = struct { kind: run_module.TaskKind, of: []const u8 };
     const target: ReviewTarget = if (actor.find(id)) |index| blk: {
@@ -407,17 +419,18 @@ fn review_lane_open(db: Db, actor: *const Actor, id: []const u8) Error!bool {
         defer lane_stmt.finalize();
         try lane_stmt.bind_text(1, target.of);
         if (try lane_stmt.step()) {
-            const state = std.meta.stringToEnum(run_module.State, lane_stmt.column_text(0)) orelse
-                return true;
-            if (!state.terminal()) return true;
+            const raw_state = lane_stmt.column_text(0);
+            if (std.meta.stringToEnum(run_module.State, raw_state)) |state| {
+                if (!state.terminal()) return true;
+            } else {
+                std.log.warn(
+                    "workers: review {s} lane {s} has unknown state {s}; treating as terminal",
+                    .{ id, target.of, raw_state },
+                );
+            }
         }
     }
-    return branch_ledger.has_open_branch(db, target.of) catch |err| {
-        std.log.warn("workers: review lane check for {s} (of {s}) failed: {t}", .{
-            id, target.of, err,
-        });
-        return true;
-    };
+    return try branch_ledger.has_open_branch(db, target.of);
 }
 
 fn has_actor_child(actor: *const Actor, id: []const u8) bool {
@@ -1766,4 +1779,39 @@ test "workers lifetime: KEEP-A3 review run exempt until lane is ended and branch
 
     const after_grace = try live_folders(t.db, arena, &actor, folders);
     try testing.expectEqual(@as(u32, 1), after_grace.whole);
+}
+
+test "workers lifetime: KEEP-A3 unknown lane state treated as terminal" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+
+    const lane: run_module.Run = .{
+        .id = "yw_lane_unk",
+        .parent = "sup:s1",
+        .state = .done,
+    };
+    try put_run(t.db, lane);
+    var upd = try t.db.prepare("UPDATE run SET state = 'bogus' WHERE id = 'yw_lane_unk'");
+    defer upd.finalize();
+    _ = try upd.step();
+
+    var rev = ended_run("yw_rev_unk");
+    rev.kind = .review;
+    rev.of = "yw_lane_unk";
+    rev.cleanup = .deleted;
+    try put_run(t.db, rev);
+    try put_notice(t.db, "yw_rev_unk", "sup:s1", ENDED_AT + 1);
+
+    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const folders: Folders = .{ .io = io, .root = root };
+    const purged = try live_folders(t.db, arena, &actor, folders);
+    try testing.expectEqual(@as(u32, 1), purged.whole);
 }
