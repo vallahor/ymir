@@ -1000,9 +1000,11 @@ pub fn handoff_on_resume(
     gpa: std.mem.Allocator,
     stack: *const Stack,
 ) std.mem.Allocator.Error!bool {
+    const BoolWord = enum { true, false };
     const merged = try merge(gpa, stack, @tagName(table.Key.handoff_on_resume));
     // merge gives only true or false.
-    return std.mem.eql(u8, std.mem.trim(u8, merged.value.?, &std.ascii.whitespace), "true");
+    const word = std.mem.trim(u8, merged.value.?, &std.ascii.whitespace);
+    return (std.meta.stringToEnum(BoolWord, word) orelse .false) == .true;
 }
 
 /// The `codemode_stream` setting as the stream's mode. `env_value` (YMIR_CODEMODE_STREAM)

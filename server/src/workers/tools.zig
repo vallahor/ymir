@@ -447,7 +447,8 @@ pub const TOOLS = [_]Tool{
     .{
         .name = "handoff",
         .listed = false,
-        .description = "Build a deterministic resume packet for a run from stored db and git state.",
+        .description = "Build a deterministic resume packet for a run from stored db and " ++
+            "git state.",
         .schema_json = schema_of(handoff_module.Args),
         .effect = .read,
         .fields = &.{"of"},

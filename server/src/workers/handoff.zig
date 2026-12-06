@@ -475,13 +475,19 @@ fn collect_typed_result(
     packet.typed_result = tr;
 
     const nested = if (obj.get("result")) |rv| (if (rv == .object) rv.object else null) else null;
-    const oq_val = if (nested) |n| (n.get("open_questions") orelse obj.get("open_questions")) else obj.get("open_questions");
+    const oq_val = if (nested) |n|
+        (n.get("open_questions") orelse obj.get("open_questions"))
+    else
+        obj.get("open_questions");
     if (oq_val) |v| {
         const parsed = try parse_string_list(arena, v, OPEN_QUESTIONS_MAX);
         packet.open_questions = parsed.items;
         packet.open_questions_more = parsed.more;
     }
-    const dn_val = if (nested) |n| (n.get("decisions_needed") orelse obj.get("decisions_needed")) else obj.get("decisions_needed");
+    const dn_val = if (nested) |n|
+        (n.get("decisions_needed") orelse obj.get("decisions_needed"))
+    else
+        obj.get("decisions_needed");
     if (dn_val) |v| {
         const parsed = try parse_string_list(arena, v, DECISIONS_NEEDED_MAX);
         packet.decisions_needed = parsed.items;
@@ -1316,7 +1322,11 @@ test "workers handoff: renders full packet matching golden" {
         .decisions_needed = &.{"Confirm default for handoff_on_resume after bench"},
         .decisions_needed_more = 1,
         .unread_mail = &.{
-            .{ .id = 42, .from = "yw_c1", .text = "finished renderer and golden test\nsecond line" },
+            .{
+                .id = 42,
+                .from = "yw_c1",
+                .text = "finished renderer and golden test\nsecond line",
+            },
         },
         .unread_mail_more = 2,
         .children = &.{
@@ -1532,8 +1542,11 @@ test "workers handoff: collector fills packet from db, planner, journal, mail, g
         proj_db,
         "yw_col_1",
         1900,
-        \\{"status":"issues","summary":"Partial collector pass","checks":[{"cmd":"zig build check","exit":0}],"issues":["one open issue"],"not_checked":["full gate"],"kind":"investigate","result":{"open_questions":["Which default?"],"decisions_needed":["Pick bench cutoff"]}}
-        ,
+        "{\"status\":\"issues\",\"summary\":\"Partial collector pass\"," ++
+            "\"checks\":[{\"cmd\":\"zig build check\",\"exit\":0}]," ++
+            "\"issues\":[\"one open issue\"],\"not_checked\":[\"full gate\"]," ++
+            "\"kind\":\"investigate\",\"result\":{\"open_questions\":[\"Which default?\"]," ++
+            "\"decisions_needed\":[\"Pick bench cutoff\"]}}",
     );
 
     const step_ref = try journal.journal_begin(proj_db, "yw_col_1", .code, "{}", 1200);
@@ -1607,7 +1620,7 @@ test "workers handoff: collector fills packet from db, planner, journal, mail, g
     try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(proj_db, "yw_col_1"));
 }
 
-test "workers handoff: collector leaves git sections empty without error when directory has no git" {
+test "workers handoff: collector leaves git sections empty when directory has no git" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

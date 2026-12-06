@@ -276,6 +276,8 @@ const MESSAGE_ROLES = std.StaticStringMap(MessageRole).initComptime(.{
     .{ "toolResult", .tool_result },
 });
 
+const ContentPartKind = enum { toolCall };
+
 /// One bounded message summary extracted from the transcript.
 pub const TranscriptMessage = struct {
     role: MessageRole,
@@ -357,7 +359,11 @@ pub fn transcript_read_messages(
             .assistant => {
                 for (content.array.items) |part| {
                     if (part != .object) continue;
-                    if (!std.mem.eql(u8, string_of(part.object.get("type")), "toolCall")) continue;
+                    const kind = std.meta.stringToEnum(
+                        ContentPartKind,
+                        string_of(part.object.get("type")),
+                    ) orelse continue;
+                    if (kind != .toolCall) continue;
                     const name = string_of(part.object.get("name"));
                     seen.tool = name;
                     const args = try std.json.Stringify.valueAlloc(
@@ -430,7 +436,11 @@ fn message_summary(
             if (text_part.len > 0) return text_part;
             for (content.array.items) |part| {
                 if (part != .object) continue;
-                if (!std.mem.eql(u8, string_of(part.object.get("type")), "toolCall")) continue;
+                const kind = std.meta.stringToEnum(
+                    ContentPartKind,
+                    string_of(part.object.get("type")),
+                ) orelse continue;
+                if (kind != .toolCall) continue;
                 const name = string_of(part.object.get("name"));
                 if (name.len > 0) return try arena.print("[toolCall: {s}]", .{name});
             }
