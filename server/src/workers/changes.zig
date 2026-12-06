@@ -137,6 +137,48 @@ pub fn reader_id(caller: Caller) []const u8 {
     return if (caller.id.len > 0) caller.id else caller.session;
 }
 
+/// Scoped reader key for summarize{} so scoped summaries never overwrite the caller's
+/// changes{} cursor or sibling summaries.
+pub fn summarize_reader_id(
+    arena: Allocator,
+    caller: Caller,
+    scope: Scope,
+) Allocator.Error![]const u8 {
+    const base = reader_id(caller);
+    return switch (scope) {
+        .caller => arena.print("summarize:{s}:caller", .{base}),
+        .run_subtree => |of| arena.print("summarize:{s}:run:{s}", .{ base, of }),
+        .session => arena.print("summarize:{s}:session", .{base}),
+        .project => arena.print("summarize:{s}:project", .{base}),
+    };
+}
+
+/// True when `next_cursor` is strictly after `current_cursor` in changes{} item order.
+pub fn cursor_is_after(next_cursor: []const u8, current_cursor: []const u8) bool {
+    const next = parse_cursor_str(next_cursor) catch return false;
+    if (next == .none) return false;
+    const cur = parse_cursor_str(current_cursor) catch Cursor.none;
+    return switch (cur) {
+        .none => true,
+        .time => |ct| switch (next) {
+            .none => false,
+            .time => |nt| nt > ct,
+            .item => |ni| ni.at > ct,
+        },
+        .item => |ci| switch (next) {
+            .none => false,
+            .time => |nt| nt > ci.at,
+            .item => |ni| blk: {
+                if (ni.at != ci.at) break :blk ni.at > ci.at;
+                const nk = @backingInt(ni.kind);
+                const ck = @backingInt(ci.kind);
+                if (nk != ck) break :blk nk > ck;
+                break :blk compare_ids(ni.kind, ni.id, ci.id) == .gt;
+            },
+        },
+    };
+}
+
 const SourceBound = struct {
     cut: bool = false,
     last_at: i64 = 0,

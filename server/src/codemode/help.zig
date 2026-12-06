@@ -600,7 +600,11 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "done", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "status", "summary", "text", "checks", "issues", "not_checked", "red_green", "red_green_verify" },
+            .fields = &.{
+                "status", "summary",     "text",      "checks",
+                "issues", "not_checked", "red_green", "red_green_verify",
+                "doing",  "done_since",  "next",      "cursor",
+            },
             .required = &.{"status"},
         },
     } } },

@@ -7171,3 +7171,20 @@ test "codemode helpers: summarize signature and contract pinned" {
         agent_sig.text,
     );
 }
+
+test "orch-verbs summarize: rework done ARGUMENTS includes summarize fields" {
+    const help = @import("help.zig");
+    const done_args = help.ARGUMENTS.get("done") orelse return error.TestExpectedEqual;
+    try testing.expectEqual(@as(usize, 1), done_args.variants.len);
+    const fields = done_args.variants[0].fields;
+    for ([_][]const u8{ "doing", "done_since", "next", "cursor" }) |want| {
+        var found = false;
+        for (fields) |f| {
+            if (std.mem.eql(u8, f, want)) {
+                found = true;
+                break;
+            }
+        }
+        try testing.expect(found);
+    }
+}

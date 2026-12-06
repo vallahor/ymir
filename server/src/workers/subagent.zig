@@ -256,6 +256,7 @@ pub const SummarizeAudience = enum {
 };
 pub const INLINE_BOOL_ERROR = "subagent: inline must be a boolean";
 pub const INLINE_SPECIALIST_ERROR = "subagent: inline=true is not supported for specialist";
+pub const INLINE_SUMMARIZE_ERROR = "subagent: inline=true is not supported for summarize";
 
 /// Stage checklist for an inline verb contract.
 pub fn stage_checklist(kind: TaskKind) []const []const u8 {
@@ -437,6 +438,7 @@ pub fn decode_start(
     if (is_inline) {
         if (sub_role == .specialist) return .{ .refused = INLINE_SPECIALIST_ERROR };
         const kind = resolved_kind orelse .code;
+        if (kind == .summarize) return .{ .refused = INLINE_SUMMARIZE_ERROR };
         return .{ .inline_stage = try inline_contract(arena, kind, sub_role, of_text) };
     }
 
@@ -838,5 +840,19 @@ test "orch-verbs summarize: verb summarize, task kind summarize, and decode help
             try testing.expect(std.mem.find(u8, dec.payload_json, "\"audience\":\"user\"") != null);
         },
         .refused, .inline_stage => return error.TestExpectedEqual,
+    }
+}
+
+test "orch-verbs summarize: rework inline=true refused for summarize" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    switch (try decode_start(arena, .reviewer, .summarize, "{\"inline\":true,\"of\":\"yw_1\"}")) {
+        .refused => |msg| try testing.expectEqualStrings(
+            "subagent: inline=true is not supported for summarize",
+            msg,
+        ),
+        .ok, .inline_stage => return error.TestExpectedEqual,
     }
 }

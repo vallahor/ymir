@@ -2206,7 +2206,8 @@ fn summarize_task(
         .session => .session,
         .project => .project,
     } else .{ .run_subtree = args.of };
-    const reader = changes_module.reader_id(coordinator.caller);
+    const reader = try changes_module.summarize_reader_id(arena, coordinator.caller, scope);
+    const is_peek = if (args.since) |v| v != .null else false;
     const collected = try changes_module.collect(
         coordinator.changes_place(),
         arena,
@@ -2228,6 +2229,7 @@ fn summarize_task(
     const facts: run_module.SummarizeFacts = .{
         .reader = reader,
         .cursor = collected.cursor,
+        .advance = !is_peek,
         .item_ids = item_ids.items,
         .commits = commits.items,
     };

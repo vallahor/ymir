@@ -752,6 +752,7 @@ pub const SummarizeCommit = struct {
 pub const SummarizeFacts = struct {
     reader: []const u8 = "",
     cursor: []const u8 = "",
+    advance: bool = true,
     item_ids: []const []const u8 = &.{},
     commits: []const SummarizeCommit = &.{},
 };
