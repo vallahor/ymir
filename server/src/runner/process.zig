@@ -11335,7 +11335,7 @@ test "runner process: an orchestrator's plan, start, review and close keep a pla
     const SCRIPT =
         \\local p = plan{title='ship', steps={{title='build', accept='it builds'}, {title='test', accept={'unit', 'e2e'}}}}
         \\local shown = plan{}
-        \\local _, noname = pcall(start, {task='x'})
+        \\local _, noname = pcall(subagent.code, {task='x'})
         \\local _, done_state = pcall(plan, {step=1, state='done'})
         \\local r = review{verdict='approve', text='looks right', step=1}
         \\local _, own = pcall(close, {step=2, checks='claimed'})
@@ -11371,7 +11371,7 @@ test "runner process: an orchestrator's plan, start, review and close keep a pla
         "criteria; give one check per criterion, checks={{n=1, pass=true, note=\"...\"}} (n: " ++
         "the number), or checks=\"claimed\": 1 \"it builds\";|false 2 \"\" P1 step 1 " ++
         "\"build\": done; next: step 2 \"test\" is active|ended,next_owner,next_step,plan,text" ++
-        comptime trace_tail(8, "  1,plan,ok,-\n  2,plan,ok,-\n  3,start,failed,-\n  4," ++
+        comptime trace_tail(8, "  1,plan,ok,-\n  2,plan,ok,-\n  3,coord,failed,-\n  4," ++
             "plan,failed,-\n  5,review,ok,-\n  6,close,failed,-\n  7,close,failed,-\n" ++
             "  8,close,ok,-"), output.text);
 
@@ -11380,9 +11380,11 @@ test "runner process: an orchestrator's plan, start, review and close keep a pla
     var reviewer: CoordinationRig = undefined;
     try reviewer.init(.{ .id = "yw_r", .role = .reviewer });
     defer reviewer.deinit();
-    const refused = try reviewer.run("local _, e = pcall(start, {task='x', name='y'}) return e");
+    const refused = try reviewer.run(
+        "local _, e = pcall(subagent.code, {task='x', name='y'}) return e",
+    );
     try testing.expectEqualStrings(
-        STARTS_NOTHING ++ comptime trace_tail(1, "  1,start,failed,-"),
+        STARTS_NOTHING ++ comptime trace_tail(1, "  1,coord,failed,-"),
         refused.text,
     );
     var worker: CoordinationRig = undefined;
@@ -12214,7 +12216,7 @@ test "runner process: case 35 control refusals and the worker brief" {
         \\end
         \\local parent_run, extra = parent()
         \\assert(parent_run.id == 'sup:s_1' and parent_run.kind == 'session' and extra == nil)
-        \\refuses(start, 'x', 'start refused: bad arguments')
+        \\refuses(subagent.code, 'x', 'subagent.code: give a table of arguments')
         \\refuses(decide, {id=3}, 'result is required')
         \\refuses(decide, nil, 'what is required; why is required; evidence is required')
         \\refuses(close, {}, 'step= is required')

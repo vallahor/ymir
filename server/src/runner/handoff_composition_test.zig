@@ -93,7 +93,7 @@ test "worker_scout: first request uses the receiver checkout" {
     ), .read_write, &refusal);
     defer planner_db.close();
 
-    // Real Lua worker_start helper + host receipt + project.db persistence.
+    // Real Lua subagent helper + host receipt + project.db persistence.
     const EmptyCatalog = struct {
         fn list(_: *anyopaque) []const codemode_catalog.Tool {
             return &.{};
@@ -176,7 +176,10 @@ test "worker_scout: first request uses the receiver checkout" {
         gpa,
         arena,
         coord.catalog(),
-        \\local id,receipt=worker_start{task="Supervise source inspection.",name="supervisor",worktree=false,scout={{path="src",mode="tree"}}}; assert(type(id)=="string" and id~="", receipt); text(id)
+        \\local r=subagent.code{task="Supervise source inspection.",name="supervisor",
+        \\  worktree=false,scout={{path="src",mode="tree"}}}
+        \\local id,receipt=r.run,r.text
+        \\assert(type(id)=="string" and id~="", receipt); text(id)
     ,
         .{ .stop = &stop_flag },
     );
@@ -193,7 +196,13 @@ test "worker_scout: first request uses the receiver checkout" {
         gpa,
         arena,
         coord.catalog(),
-        \\local id,receipt=worker_start{task="Inspect only the assigned source.",name="narrow child",worktree=false,lessons="scout parse budget",scout={{path="src/narrow",queries={{id="fact",op="symbols",symbol="Worker_Checkout_Fact"}},run={"fact"},json=true}}}; assert(type(id)=="string" and id~="", receipt); assert(not receipt:find("Worker_Checkout_Fact",1,true), receipt); text(id)
+        \\local r=subagent.code{task="Inspect only the assigned source.",name="narrow child",
+        \\  worktree=false,lessons="scout parse budget",scout={{path="src/narrow",
+        \\  queries={{id="fact",op="symbols",symbol="Worker_Checkout_Fact"}},run={"fact"},
+        \\  json=true}}}
+        \\local id,receipt=r.run,r.text
+        \\assert(type(id)=="string" and id~="", receipt)
+        \\assert(not receipt:find("Worker_Checkout_Fact",1,true), receipt); text(id)
     ,
         .{ .stop = &stop_flag },
     );
@@ -204,7 +213,12 @@ test "worker_scout: first request uses the receiver checkout" {
 
     // 3. Supervisor starts review child of the narrow child with body query and view="full".
     const review_lua = try arena.print(
-        \\local id,receipt=worker_start{{task="Review Worker_Checkout_Fact and its body.",name="review child",of="{s}",worktree=false,scout={{{{path="src/narrow",queries={{{{id="fact",op="body",symbol="Worker_Checkout_Fact"}}}},run={{"fact"}},view="full"}}}}}}; assert(type(id)=="string" and id~="", receipt); text(id)
+        \\local r=subagent.review{{task="Review Worker_Checkout_Fact and its body.",
+        \\  name="review child",of="{s}",worktree=false,scout={{{{path="src/narrow",
+        \\  queries={{{{id="fact",op="body",symbol="Worker_Checkout_Fact"}}}},run={{"fact"}},
+        \\  view="full"}}}}}}
+        \\local id,receipt=r.run,r.text
+        \\assert(type(id)=="string" and id~="", receipt); text(id)
     ,
         .{child_id},
     );
@@ -218,7 +232,12 @@ test "worker_scout: first request uses the receiver checkout" {
         gpa,
         arena,
         coord.catalog(),
-        \\local id,receipt=worker_start{task="Inspect the assigned source without orientation.",name="plain child",worktree=false,scout_skip="The assigned source is already specified; this fixture checks an unscouted first request."}; assert(receipt:find("Scout skipped:",1,true) and receipt:find("The assigned source is already specified",1,true),receipt); text(id)
+        \\local r=subagent.code{task="Inspect the assigned source without orientation.",
+        \\  name="plain child",worktree=false,scout_skip="The assigned source is already " ..
+        \\  "specified; this fixture checks an unscouted first request."}
+        \\local id,receipt=r.run,r.text
+        \\assert(receipt:find("Scout skipped:",1,true) and
+        \\  receipt:find("The assigned source is already specified",1,true),receipt); text(id)
     ,
         .{ .stop = &stop_flag },
     );
