@@ -3125,7 +3125,7 @@ test "coordination tools: the nested TOOL_CATALOG entry of plan, worker, msg and
         "git checkout with a commit",
         "managed worktree",
         "worktree-include",
-        "With of",
+        "with of, it reads the target run's tree",
         "worktree=false",
         "scheduler owns placement, status and cleanup tracking",
     }) |phrase| try testing.expect(std.mem.find(u8, worker.description, phrase) != null);
