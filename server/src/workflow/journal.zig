@@ -202,6 +202,32 @@ pub fn journal_retry(db: Db, ref: StepRef, now_ms: i64) Error!u32 {
     return std.math.cast(u32, sel.column_int(0)) orelse error.BadRow;
 }
 
+pub fn journal_state(db: Db, ref: StepRef) Error!?State {
+    if (ref.run.len == 0 or ref.n == 0) return null;
+    try ensure(db);
+    var stmt = try db.prepare(
+        "SELECT state FROM workflow_step WHERE run = ?1 AND n = ?2",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, ref.run);
+    try stmt.bind_int(2, ref.n);
+    if (!try stmt.step()) return null;
+    return std.meta.stringToEnum(State, stmt.column_text(0)) orelse error.BadRow;
+}
+
+pub fn journal_mark_running(db: Db, ref: StepRef) Error!void {
+    assert(ref.run.len > 0 and ref.n >= 1);
+    try ensure(db);
+    var stmt = try db.prepare(
+        "UPDATE workflow_step SET state = ?3 WHERE run = ?1 AND n = ?2",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, ref.run);
+    try stmt.bind_int(2, ref.n);
+    try stmt.bind_text(3, @tagName(State.running));
+    _ = try stmt.step();
+}
+
 pub fn journal_load(db: Db, arena: Allocator, owner: []const u8) Error![]Step {
     try ensure(db);
     var stmt = try db.prepare(
