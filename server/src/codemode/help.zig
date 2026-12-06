@@ -111,7 +111,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "handoff", "handoff{of:string} -> {run, text}: builds a deterministic resume packet " ++
         "for run `of` from stored db and git state, with no model call. Allowed for main, " ++
         "oracle and orchestrators that own or are an ancestor of `of`." },
-    .{ "claim", "...\" line, so the edit after it never runs." },
+    .{ "claim", "claim{paths:string[], priority?:integer} -> true; a busy path raises its \"busy: " ++
+        "...\" line, so the edit after it never runs." },
     .{ "await", "await is gone: call tools directly; independent calls already run in parallel." },
     .{ "check", "check{paths?:string[]} -> 3 values, not a table: local ok, report, items = " ++
         "check{...}. ok:boolean (true when clean), report:string (text), items:{path, line, " ++
