@@ -1643,10 +1643,6 @@ fn step_task(
     return out.written();
 }
 
-/// The task of a reviewer: its own task, the criteria and notes of the step it reviews (the
-/// target's step while that plan is open, else the step it reviews for) and the review call
-/// with the step its verdict goes to (`for_plan`/`for_step` when the caller gave a step, else
-/// the target's). A review on no plan step gets the call that puts the verdict on its run.
 fn of_in_caller_tree(
     coordinator: *Coordinator,
     arena: Allocator,
@@ -1710,6 +1706,10 @@ fn normalize_tree(arena: Allocator, io: ?std.Io, raw: []const u8) Allocator.Erro
     return std.fs.path.resolve(arena, &.{raw});
 }
 
+/// The task of a reviewer: its own task, the criteria and notes of the step it reviews (the
+/// target's step while that plan is open, else the step it reviews for) and the review call
+/// with the step its verdict goes to (`for_plan`/`for_step` when the caller gave a step, else
+/// the target's). A review on no plan step gets the call that puts the verdict on its run.
 fn reviewer_task(
     coordinator: *Coordinator,
     arena: Allocator,
