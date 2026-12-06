@@ -11,6 +11,7 @@ pub const backlog = @import("backlog.zig");
 pub const risk_review = @import("risk_review.zig");
 pub const git_facts = @import("git_facts.zig");
 pub const result = @import("result.zig");
+pub const changes = @import("changes.zig");
 pub const lane_report = @import("lane_report.zig");
 pub const branch_ledger = @import("branch_ledger.zig");
 pub const retention = @import("retention.zig");
@@ -52,6 +53,7 @@ test {
     _ = @import("tools_test.zig");
     _ = @import("link.zig");
     _ = @import("query.zig");
+    _ = changes;
     _ = requests;
     _ = Scheduler;
     _ = planner;

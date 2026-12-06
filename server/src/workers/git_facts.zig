@@ -157,6 +157,60 @@ fn count_of(field: ?[]const u8) ?u32 {
     return std.fmt.parseInt(u32, field orelse return null, 10) catch null;
 }
 
+pub const Commit = struct {
+    sha: []const u8,
+    at_ms: i64,
+    subject: []const u8,
+    branch: []const u8,
+};
+
+/// Reads up to `max` commits from `cwd`. When `base_ref` is non-empty and differs from
+/// `branch`, lists `base_ref..HEAD`; otherwise lists `HEAD`. Returns empty when `cwd` is
+/// empty, not a git repo, or has no commits.
+pub fn commits_on(
+    arena: Allocator,
+    io: Io,
+    cwd: []const u8,
+    base_ref: []const u8,
+    max: u32,
+) error{OutOfMemory}![]const Commit {
+    if (cwd.len == 0 or max == 0) return &.{};
+    const branch_out = (try risk_review.git(
+        arena,
+        io,
+        cwd,
+        &.{ "rev-parse", "--abbrev-ref", "HEAD" },
+    )) orelse return &.{};
+    const branch = name_of(std.mem.trim(u8, branch_out, " \t\r\n"));
+    var limit_buf: [24]u8 = undefined;
+    const limit_arg = std.fmt.bufPrint(&limit_buf, "-n{d}", .{max}) catch unreachable;
+    const use_range = base_ref.len > 0 and !std.mem.eql(u8, branch, base_ref);
+    const range = if (use_range) try arena.print("{s}..HEAD", .{base_ref}) else "HEAD";
+    const out = (try risk_review.git(
+        arena,
+        io,
+        cwd,
+        &.{ "log", "--format=%H\x1f%ct\x1f%s", limit_arg, range },
+    )) orelse return &.{};
+    var commits: std.ArrayList(Commit) = .empty;
+    var lines = std.mem.tokenizeAny(u8, out, "\r\n");
+    while (lines.next()) |line| {
+        var fields = std.mem.splitScalar(u8, line, '\x1f');
+        const sha = fields.next() orelse continue;
+        const ct_str = fields.next() orelse continue;
+        const subject = std.mem.trim(u8, fields.rest(), " \t\r\n");
+        if (sha.len == 0) continue;
+        const ct = std.fmt.parseInt(i64, ct_str, 10) catch continue;
+        try commits.append(arena, .{
+            .sha = sha,
+            .at_ms = ct *| 1000,
+            .subject = subject,
+            .branch = branch,
+        });
+    }
+    return commits.items;
+}
+
 /// The first `SHORT_LEN` characters of the commit id `head`.
 pub fn short(head: []const u8) []const u8 {
     return head[0..@min(head.len, SHORT_LEN)];
@@ -242,4 +296,24 @@ test "git facts: a worktree with 2 commits and one uncommitted file; the main ch
     try testing.expectEqual(null, try read(arena, io, ""));
     const missing = try std.fs.path.join(arena, &.{ tree, "missing" });
     try testing.expectEqual(null, try read(arena, io, missing));
+}
+
+test "git facts: commits_on lists branch commits ahead of base" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree = try test_repo(arena, io, &tmp);
+
+    const branch_commits = try commits_on(arena, io, tree, "main", 16);
+    try testing.expectEqual(@as(usize, 2), branch_commits.len);
+    try testing.expectEqualStrings("two", branch_commits[0].subject);
+    try testing.expectEqualStrings("one", branch_commits[1].subject);
+    try testing.expectEqualStrings("ymir/w", branch_commits[0].branch);
+    try testing.expect(branch_commits[0].at_ms > 0);
+
+    const empty = try commits_on(arena, io, "", "", 16);
+    try testing.expectEqual(@as(usize, 0), empty.len);
 }

@@ -4988,7 +4988,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
 /// result), as the reference marks it.
 fn textual(helper: helpers.Helper) bool {
     return switch (helper) {
-        .plan, .start, .close, .review, .msg, .worker, .db, .query, .transcript => true,
+        .plan, .start, .close, .review, .msg, .worker, .db, .query, .changes, .transcript => true,
         else => false,
     };
 }

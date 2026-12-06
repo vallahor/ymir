@@ -26,6 +26,7 @@ const start_scout = @import("start_scout.zig");
 const worker_name = @import("worker_name.zig");
 const git = @import("risk_review.zig").git;
 const query_module = @import("query.zig");
+const changes_module = @import("changes.zig");
 const peer = @import("../policy/peer.zig");
 const approval_module = @import("../policy/approval.zig");
 const age_text = @import("../agent/focus.zig").age_text;
@@ -95,6 +96,7 @@ pub const Name = enum {
     wait,
     consult,
     query,
+    changes,
     approval,
     claim,
     decisions,
@@ -429,6 +431,15 @@ pub const TOOLS = [_]Tool{
         .fields = &.{
             "from", "where", "select", "order", "limit", "count", "group", "of", "project",
         },
+        .strict = true,
+    },
+    .{
+        .name = "changes",
+        .listed = false,
+        .description = "List commits, ended child runs, mail and checks since the reader's cursor.",
+        .schema_json = schema_of(changes_module.Args),
+        .effect = .read,
+        .fields = &.{ "since", "limit" },
         .strict = true,
     },
     .{
@@ -843,6 +854,7 @@ pub fn call(
         .msg,
         .wait,
         .query,
+        .changes,
         .consult,
         .approval,
         .claim,
@@ -928,6 +940,18 @@ fn dispatch(
             arena,
             try parse(query_module.Args, arena, args_json),
         ),
+        .changes => blk: {
+            const res = try changes_module.run(
+                coordinator.changes_place(),
+                arena,
+                try parse(changes_module.Args, arena, args_json),
+            );
+            break :blk .{
+                .text = res.text,
+                .details_json = res.details_json,
+                .failed = res.failed,
+            };
+        },
         .consult => {
             if (removed_consult_key(arena, args_json)) |key| return coordinator.refuse(
                 arena,
@@ -4038,6 +4062,15 @@ fn approval(coordinator: *Coordinator, arena: Allocator, args: ApprovalArgs) Cal
         .{args.id},
     );
     return .{ .text = try arena.print("approval #{d}: {t}", .{ args.id, given }) };
+}
+
+pub fn changes_place(coordinator: Coordinator) changes_module.Place {
+    return .{
+        .project = coordinator.db,
+        .caller = coordinator.caller,
+        .io = coordinator.io,
+        .now_ms = coordinator.clock.wall_ms(),
+    };
 }
 
 pub fn query_place(coordinator: Coordinator) query_module.Place {

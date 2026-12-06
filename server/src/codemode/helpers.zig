@@ -81,6 +81,7 @@ pub const Helper = enum {
     review,
     msg,
     query,
+    changes,
     me,
     parent,
     children,
@@ -118,6 +119,7 @@ pub const COORDINATION = [_]Helper{
     .review,
     .msg,
     .query,
+    .changes,
     .me,
     .parent,
     .children,
@@ -478,6 +480,11 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         },
         .usage = "query{from, where?, select?, limit?}",
         .returns = "{rows, count, more, text}",
+    },
+    .changes = .{
+        .fields = &.{ "since", "limit" },
+        .usage = "changes{since?, limit?}",
+        .returns = "{items, cursor, cut, text}",
     },
     .me = .{ .fields = &.{}, .usage = "me()", .returns = "this run" },
     .parent = .{ .fields = &.{}, .usage = "parent()", .returns = "the parent run" },
@@ -893,6 +900,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .review = null,
     .msg = null,
     .query = null,
+    .changes = null,
     .me = null,
     .parent = null,
     .children = null,
@@ -1112,9 +1120,9 @@ const TOOL_ALIASES = [_][]const u8{
     "claim",           "check",        "around",       "outline",   "region",      "refs",
     "where",           "read_all",     "read_json",    "jsonl",     "replace_all", "edit_files",
     "search",          "me",           "parent",       "children",  "siblings",    "workers",
-    "worker_activity", "brief_of",     "report",       "db",        "query",       "transcript",
-    "tests",           "headless",     "git",          "git_data",  "stacks",      "tail",
-    "wait_for",        "procs",        "store",        "load",
+    "worker_activity", "brief_of",     "report",       "db",        "query",       "changes",
+    "transcript",      "tests",        "headless",     "git",       "git_data",    "stacks",
+    "tail",            "wait_for",     "procs",        "store",     "load",
 };
 
 /// TOOL_CATALOG's strict: the coordination tools whose schema lists every field.
