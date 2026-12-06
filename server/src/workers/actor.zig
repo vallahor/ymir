@@ -945,9 +945,13 @@ fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effec
         .done => |text| {
             run.retries = .{};
             try run.set(actor.gpa, "result", Run.first_line(text));
-            // A parent ending a turn without a report while children are still live sleeps
-            // until any child finishes or mail arrives, instead of terminating or nudging.
-            if (run.report == .none and run.cleanup == .none and actor.live_children(index) > 0) {
+            // An LLM parent ending a turn without a report while children are still live
+            // sleeps until any child finishes or mail arrives, instead of terminating or
+            // nudging. A Lua workflow script returns `.done` only when the script finishes
+            // (its waits use `.wait` / `.typed`), so it must not be forced back to sleep.
+            if (run.role != .workflow and run.report == .none and run.cleanup == .none and
+                actor.live_children(index) > 0)
+            {
                 actor.entries.items[index].wait_mail_fingerprint = null;
                 run.state = .sleeping;
                 run.wait_kind = .children;
@@ -2762,18 +2766,14 @@ test "workers actor: parent ending turn without report while children live auto-
     try testing.expectEqual(State.done, f.state(p_done));
     try testing.expect(f.has(.{ .end_notice = p_done }));
 
-    // (e) Workflow parent and subagent/worker parent get the same auto-sleep guarantee.
+    // (e) A Lua workflow script emits `.done` only after returning (its waits use `.wait`),
+    // so it finishes `.done` even with live children; a worker/subagent parent auto-sleeps.
     const wf = try f.admit("yw_wf", "sup:s1", .{});
     f.actor.get(wf).role = .workflow;
-    const wfc = try f.admit("yw_wfc", "yw_wf", .{});
-    try f.send(.{ .turn_ended = .{ .run = wf, .end = .{ .done = "step launched" } } });
-    try testing.expectEqual(State.sleeping, f.state(wf));
-    try testing.expect(!f.has(.{ .end_notice = wf }));
-    try testing.expect(!f.has(.{ .nudge_notice = wf }));
-    f.actor.get(wfc).report = .pass;
-    try f.send(.{ .turn_ended = .{ .run = wfc, .end = .{ .done = "wfc done" } } });
-    try f.send(.{ .told = .{ .run = wfc } });
-    try testing.expectEqual(State.running, f.state(wf));
+    _ = try f.admit("yw_wfc", "yw_wf", .{});
+    try f.send(.{ .turn_ended = .{ .run = wf, .end = .{ .done = "yw_wfc" } } });
+    try testing.expectEqual(State.done, f.state(wf));
+    try testing.expect(f.has(.{ .end_notice = wf }));
 
     const sub = try f.admit("yw_sub", "sup:s1", .{});
     f.actor.get(sub).role = .worker;
