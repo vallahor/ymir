@@ -60,6 +60,7 @@ const native_module = @import("../agent/agent.zig");
 const look_module = @import("../workers/look.zig");
 const link_module = @import("../workers/link.zig");
 const resume_note = @import("../workers/resume_note.zig");
+const handoff_module = @import("../workers/handoff.zig");
 const focus_age_text = @import("../agent/focus.zig").age_text;
 
 gpa: Allocator,
@@ -82,6 +83,8 @@ ask_card: ?*ask_card_module.Card = null,
 backlog_project: []const u8 = "",
 /// The risk review settings of a worker's done{}; off: no review.
 risk: risk_review.Settings = .{},
+/// Append the deterministic handoff packet after a resume note when true.
+handoff_on_resume: bool = false,
 /// The worker's agent: with `review_model` unset and no reviewer route, its model is the
 /// reviewer's model (`risk_review.reviewer_model`). Null: none, the host's default.
 agent: ?agent_module.Agent = null,
@@ -134,6 +137,8 @@ pub const Options = struct {
     global_settings: ?[]const u8 = null,
     /// Trust state of the project working tree.
     tree: settings_layers.Tree = .{ .trusted = null },
+    /// Append the deterministic handoff packet after a resume note when true.
+    handoff_on_resume: bool = false,
 };
 
 pub const OpenError = store.OpenError || db_module.Error || std.Io.net.IpAddress.BindError;
@@ -179,6 +184,7 @@ pub fn open(
         .reply_timeout_ms = options.reply_timeout_ms,
         .root = options.root,
         .session_db = options.session_db,
+        .handoff_on_resume = options.handoff_on_resume,
         .db_notes = .{ .project_path = options.project_db, .planner_path = options.planner_db },
         .coordinator = .{
             .db = db,
@@ -429,6 +435,7 @@ fn owner_helper_call(
         .wait => coordination.wait_helper(arena, args_json, stop),
         .query => coordination.query(arena, args_json),
         .changes => coordination.changes_call(arena, args_json),
+        .handoff => coordination.handoff_call(arena, args_json),
         .db => db_read.db(
             coordination.coordinator.query_place(),
             coordination.io,
@@ -2957,6 +2964,14 @@ fn changes_call(
     return coordination.coordinator.call(arena, .changes, args_json);
 }
 
+fn handoff_call(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    return coordination.coordinator.call(arena, .handoff, args_json);
+}
+
 /// The entry of a main session, which has no run row: me() in the session, and the parent()
 /// of a worker it started. The reference names it "main" with the state "session".
 const SESSION_NAME = "main";
@@ -3314,6 +3329,14 @@ fn worker_brief(
             "";
         note = resume_note.text(arena, coordination.io, run, rows_log.log(), ledger) catch
             return error.OutOfMemory;
+        if (coordination.handoff_on_resume) {
+            note = try handoff_module.append_after_note(.{
+                .project = coordination.db,
+                .planner = coordination.planner_db,
+                .io = coordination.io,
+                .log = rows_log.log(),
+            }, arena, run.id, note);
+        }
         try writer.print("\n\nResume note (the host's, at its last stop):\n{s}", .{note});
     }
     const Later = struct { at: i64, from: []const u8, kind: @FieldType(BriefLater, "kind"), text: []const u8 };
@@ -22032,4 +22055,313 @@ test "orch-verbs summarize: rework cursor safety, empty cursor, and out-of-windo
             "cite an item id from the provided facts.",
         out_of_win.text,
     );
+}
+
+test "runner coordination: handoff{} enforces role, ownership, ancestor, args and pins help" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 5000 };
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    var main_coord: Coordination = undefined;
+    try main_coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_ho", .session = "s_ho", .cwd = "", .role = .main },
+    });
+    defer main_coord.deinit();
+
+    var child: run_module.Run = .{
+        .id = "yw_h_child",
+        .parent = "sup:s_ho",
+        .task = "Direct child task",
+        .role = .worker,
+        .kind = .fix,
+        .state = .done,
+        .cause = .done,
+        .created_ms = 1000,
+    };
+    try db_module.run_put(main_coord.db, gpa, &child, "s_ho", null);
+
+    var orch: run_module.Run = .{
+        .id = "yw_h_orch",
+        .parent = "sup:s_ho",
+        .task = "Orchestrator lane",
+        .role = .orchestrator,
+        .kind = .code,
+        .state = .running,
+        .created_ms = 1100,
+    };
+    try db_module.run_put(main_coord.db, gpa, &orch, "s_ho", null);
+
+    var grand: run_module.Run = .{
+        .id = "yw_h_grand",
+        .parent = "yw_h_orch",
+        .task = "Grandchild task",
+        .role = .worker,
+        .kind = .code,
+        .state = .died,
+        .cause = .step_limit,
+        .created_ms = 1200,
+    };
+    try db_module.run_put(main_coord.db, gpa, &grand, "s_ho", null);
+
+    var other: run_module.Run = .{
+        .id = "yw_h_other",
+        .parent = "sup:s_other",
+        .task = "Other session secret task",
+        .role = .worker,
+        .kind = .code,
+        .state = .done,
+        .created_ms = 1300,
+    };
+    try db_module.run_put(main_coord.db, gpa, &other, "s_other", null);
+
+    // Main succeeds on direct child and grandchild; refuses other session and missing of.
+    const r_child = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .handoff,
+        "{\"of\":\"yw_h_child\"}",
+        &stop,
+    );
+    try testing.expect(!r_child.failed);
+    try testing.expectEqualStrings(
+        "[handoff yw_h_child]\n" ++
+            "Goal:\n" ++
+            "  Direct child task\n" ++
+            "Role: worker (fix)\n" ++
+            "State: done (done)",
+        r_child.text,
+    );
+
+    const r_grand = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .handoff,
+        "{\"of\":\"yw_h_grand\"}",
+        &stop,
+    );
+    try testing.expect(!r_grand.failed);
+    try testing.expectEqualStrings(
+        "[handoff yw_h_grand]\n" ++
+            "Goal:\n" ++
+            "  Grandchild task\n" ++
+            "Role: worker (code)\n" ++
+            "State: died (step_limit)",
+        r_grand.text,
+    );
+
+    const r_other = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .handoff,
+        "{\"of\":\"yw_h_other\"}",
+        &stop,
+    );
+    try testing.expect(r_other.failed);
+    try testing.expectEqualStrings(
+        "handoff: yw_h_other is not a run you own or command.",
+        r_other.text,
+    );
+
+    const r_empty = try Coordination.helper_call(&main_coord, arena, .handoff, "{}", &stop);
+    try testing.expect(r_empty.failed);
+    try testing.expectEqualStrings(
+        "handoff: of is required: handoff{of=\"<run id>\"}",
+        r_empty.text,
+    );
+
+    // Oracle succeeds on source session's run and refuses other session's run.
+    var oracle_coord: Coordination = undefined;
+    try oracle_coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_ho", .session = "s_ora", .cwd = "", .role = .oracle },
+    });
+    defer oracle_coord.deinit();
+    const r_ora_ok = try Coordination.helper_call(
+        &oracle_coord,
+        arena,
+        .handoff,
+        "{\"of\":\"yw_h_child\"}",
+        &stop,
+    );
+    try testing.expect(!r_ora_ok.failed);
+    try testing.expectEqualStrings(r_child.text, r_ora_ok.text);
+
+    const r_ora_deny = try Coordination.helper_call(
+        &oracle_coord,
+        arena,
+        .handoff,
+        "{\"of\":\"yw_h_other\"}",
+        &stop,
+    );
+    try testing.expect(r_ora_deny.failed);
+    try testing.expectEqualStrings(
+        "handoff: yw_h_other is not a run you own or command.",
+        r_ora_deny.text,
+    );
+
+    // Orchestrator succeeds on its own descendant and itself; refuses sibling worker.
+    var orch_coord: Coordination = undefined;
+    try orch_coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "yw_h_orch", .session = "s_ho", .cwd = "", .role = .orchestrator },
+    });
+    defer orch_coord.deinit();
+    const r_orch_ok = try Coordination.helper_call(
+        &orch_coord,
+        arena,
+        .handoff,
+        "{\"of\":\"yw_h_grand\"}",
+        &stop,
+    );
+    try testing.expect(!r_orch_ok.failed);
+    try testing.expectEqualStrings(r_grand.text, r_orch_ok.text);
+
+    const r_orch_sib = try Coordination.helper_call(
+        &orch_coord,
+        arena,
+        .handoff,
+        "{\"of\":\"yw_h_child\"}",
+        &stop,
+    );
+    try testing.expect(r_orch_sib.failed);
+    try testing.expectEqualStrings(
+        "handoff: yw_h_child is not a run you own or command.",
+        r_orch_sib.text,
+    );
+
+    // Worker and reviewer roles are refused with the pinned role text.
+    var worker_coord: Coordination = undefined;
+    try worker_coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "yw_h_child", .session = "s_ho", .cwd = "", .role = .worker },
+    });
+    defer worker_coord.deinit();
+    const r_worker = try Coordination.helper_call(
+        &worker_coord,
+        arena,
+        .handoff,
+        "{\"of\":\"yw_h_child\"}",
+        &stop,
+    );
+    try testing.expect(r_worker.failed);
+    try testing.expectEqualStrings(
+        "handoff: only main, oracle or an orchestrator may build a handoff packet.",
+        r_worker.text,
+    );
+
+    // Pin help/contract string for handoff{}.
+    const help_module = @import("../codemode/help.zig");
+    try testing.expectEqualStrings(
+        "handoff{of:string} -> {run, text}: builds a deterministic resume packet " ++
+            "for run `of` from stored db and git state, with no model call. Allowed for main, " ++
+            "oracle and orchestrators that own or are an ancestor of `of`.",
+        help_module.SIGNATURES.get("handoff").?,
+    );
+}
+
+test "runner coordination: brief_of appends handoff packet only when handoff_on_resume is true" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 6000 };
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    var off_coord: Coordination = undefined;
+    try off_coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_hr", .session = "s_hr", .cwd = "", .role = .main },
+        .handoff_on_resume = false,
+    });
+    defer off_coord.deinit();
+
+    const note_head = try resume_note.head(arena, .died, .step_limit, "step cap");
+    var child: run_module.Run = .{
+        .id = "yw_hr_1",
+        .parent = "sup:s_hr",
+        .task = "Resume target task",
+        .role = .worker,
+        .kind = .code,
+        .state = .died,
+        .cause = .step_limit,
+        .note = note_head,
+        .created_ms = 1000,
+    };
+    try db_module.run_put(off_coord.db, gpa, &child, "s_hr", null);
+
+    const base_note = try resume_note.text(arena, io, &child, .none, "");
+    const res_off = try Coordination.helper_call(
+        &off_coord,
+        arena,
+        .brief_of,
+        "{\"id\":\"yw_hr_1\"}",
+        &stop,
+    );
+    try testing.expect(!res_off.failed);
+    const parsed_off = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        res_off.details_json,
+        .{},
+    );
+    try testing.expectEqualStrings(base_note, parsed_off.object.get("note").?.string);
+
+    var on_coord: Coordination = undefined;
+    try on_coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_hr", .session = "s_hr", .cwd = "", .role = .main },
+        .handoff_on_resume = true,
+    });
+    defer on_coord.deinit();
+
+    const res_on = try Coordination.helper_call(
+        &on_coord,
+        arena,
+        .brief_of,
+        "{\"id\":\"yw_hr_1\"}",
+        &stop,
+    );
+    try testing.expect(!res_on.failed);
+    const parsed_on = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        res_on.details_json,
+        .{},
+    );
+    const expected_on = try arena.print(
+        "{s}\n\n[handoff yw_hr_1]\nGoal:\n  Resume target task\nRole: worker (code)\n" ++
+            "State: died (step_limit)",
+        .{base_note},
+    );
+    try testing.expectEqualStrings(expected_on, parsed_on.object.get("note").?.string);
 }

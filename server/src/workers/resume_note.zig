@@ -89,7 +89,7 @@ pub fn write(
     assert(run.note.len > 0);
     try w.writeAll(run.note);
     if (run.plan > 0) try w.print("\n- Plan {d} step {d}.", .{ run.plan, run.step });
-    if (run.wt_path.len > 0 and exists(io, run.wt_path)) {
+    if (run.wt_path.len > 0 and path_exists(io, run.wt_path)) {
         try worktree_write(w, arena, io, run);
     } else if (run.worktree and run.wt_path.len == 0) try w.writeAll("\n- No worktree yet.");
     const seen = try transcript_read(arena, log);
@@ -112,38 +112,110 @@ pub fn write(
     }
 }
 
-fn exists(io: Io, path: []const u8) bool {
+/// Shared existence check for worktree and checkout folders.
+pub fn path_exists(io: Io, path: []const u8) bool {
+    if (path.len == 0) return false;
     std.Io.Dir.cwd().access(io, path, .{}) catch return false;
     return true;
 }
 
-/// The branch's commits ahead of its base and the worktree's uncommitted files.
-fn worktree_write(w: *Writer, arena: Allocator, io: Io, run: *const Run) Error!void {
-    const facts = try git_facts.read(arena, io, run.wt_path) orelse return;
-    const base = if (run.wt_base.len > 0) run.wt_base else facts.base;
-    if (run.wt_branch.len > 0 and base.len > 0) {
+/// Worktree and git facts read once and shared by the resume note and handoff packet.
+pub const WorktreeInfo = struct {
+    facts: git_facts.GitFacts = .{},
+    branch: []const u8 = "",
+    base: []const u8 = "",
+    ahead_text: []const u8 = "",
+    ahead: ?u32 = null,
+    head_line: []const u8 = "",
+    uncommitted: []const []const u8 = &.{},
+    uncommitted_more: u32 = 0,
+};
+
+/// Reads git facts, ahead count against `base_hint`, optional head commit line, and up to
+/// `uncommitted_max` uncommitted file paths from `cwd`. Returns null when `cwd` is absent or
+/// is not a git checkout.
+pub fn worktree_read(
+    arena: Allocator,
+    io: Io,
+    cwd: []const u8,
+    branch_hint: []const u8,
+    base_hint: []const u8,
+    uncommitted_max: u32,
+) error{OutOfMemory}!?WorktreeInfo {
+    if (!path_exists(io, cwd)) return null;
+    const facts = (try git_facts.read_with_base(arena, io, cwd, base_hint)) orelse return null;
+    const base = if (base_hint.len > 0) base_hint else facts.base;
+    const branch = if (branch_hint.len > 0) branch_hint else facts.branch;
+    var info: WorktreeInfo = .{
+        .facts = facts,
+        .branch = branch,
+        .base = base,
+        .ahead = facts.ahead,
+    };
+    if (branch.len > 0 and base.len > 0) {
         const range = try arena.print("{s}..HEAD", .{base});
         const count_args = [_][]const u8{ "rev-list", "--count", range };
-        const count = try risk_review.git(arena, io, run.wt_path, &count_args);
-        if (count) |raw| {
+        if (try risk_review.git(arena, io, cwd, &count_args)) |raw| {
             const ahead = std.mem.trim(u8, raw, " \t\r\n");
-            try w.print(
-                "\n- Branch {s}: {s} commits ahead of {s}",
-                .{ run.wt_branch, ahead, base },
-            );
+            info.ahead_text = ahead;
+            info.ahead = std.fmt.parseInt(u32, ahead, 10) catch info.ahead;
             if (!std.mem.eql(u8, ahead, "0")) {
                 const log_args = [_][]const u8{ "log", "-1", "--format=%h %s" };
-                const last = try risk_review.git(arena, io, run.wt_path, &log_args) orelse "";
-                const line = std.mem.trim(u8, last, " \t\r\n");
-                if (line.len > 0) {
-                    try w.writeAll("; head ");
-                    try clip_write(w, line);
-                }
+                const last = try risk_review.git(arena, io, cwd, &log_args) orelse "";
+                info.head_line = std.mem.trim(u8, last, " \t\r\n");
             }
-            try w.writeByte('.');
         }
     }
-    const dirty = facts.dirty orelse return;
+    if (uncommitted_max > 0 and (facts.dirty orelse 0) > 0) {
+        if (try risk_review.git(arena, io, cwd, &.{ "status", "--porcelain" })) |status| {
+            var paths: std.ArrayList([]const u8) = .empty;
+            var lines = std.mem.tokenizeAny(u8, status, "\r\n");
+            while (lines.next()) |line| {
+                const path = porcelain_path(line);
+                if (path.len == 0) continue;
+                if (paths.items.len < uncommitted_max) {
+                    try paths.append(arena, path);
+                } else {
+                    info.uncommitted_more +|= 1;
+                }
+            }
+            info.uncommitted = paths.items;
+        }
+    }
+    return info;
+}
+
+fn porcelain_path(line: []const u8) []const u8 {
+    if (line.len < 4) return "";
+    const rest = std.mem.trim(u8, line[3..], " \t\r");
+    if (std.mem.find(u8, rest, " -> ")) |at| {
+        return std.mem.trim(u8, rest[at + 4 ..], " \t\r");
+    }
+    return rest;
+}
+
+/// The branch's commits ahead of its base and the worktree's uncommitted files.
+fn worktree_write(w: *Writer, arena: Allocator, io: Io, run: *const Run) Error!void {
+    const info = (try worktree_read(
+        arena,
+        io,
+        run.wt_path,
+        run.wt_branch,
+        run.wt_base,
+        0,
+    )) orelse return;
+    if (run.wt_branch.len > 0 and info.base.len > 0 and info.ahead_text.len > 0) {
+        try w.print(
+            "\n- Branch {s}: {s} commits ahead of {s}",
+            .{ run.wt_branch, info.ahead_text, info.base },
+        );
+        if (info.head_line.len > 0) {
+            try w.writeAll("; head ");
+            try clip_write(w, info.head_line);
+        }
+        try w.writeByte('.');
+    }
+    const dirty = info.facts.dirty orelse return;
     if (dirty == 0) {
         try w.print("\n- Worktree {s}: clean.", .{run.wt_path});
     } else try w.print("\n- Worktree {s}: {d} files not committed.", .{ run.wt_path, dirty });
@@ -190,11 +262,37 @@ pub fn check_call(name: []const u8, args: []const u8) bool {
     return false;
 }
 
-const Seen = struct {
+/// Closed set of transcript message roles recognized by the resume note and handoff readers.
+pub const MessageRole = enum {
+    user,
+    assistant,
+    tool_result,
+};
+
+const MESSAGE_ROLES = std.StaticStringMap(MessageRole).initComptime(.{
+    .{ "user", .user },
+    .{ "custom", .user },
+    .{ "assistant", .assistant },
+    .{ "toolResult", .tool_result },
+});
+
+const ContentPartKind = enum { toolCall };
+
+/// One bounded message summary extracted from the transcript.
+pub const TranscriptMessage = struct {
+    role: MessageRole,
+    text: []const u8,
+};
+
+pub const Seen = struct {
     /// The name of the last tool call.
     tool: []const u8 = "",
     /// The last check call and the first line of its result: "codemode: ok"; empty: none.
     check: []const u8 = "",
+    /// Bounded tail of messages (chronological order) when requested by `transcript_read_messages`.
+    messages: []const TranscriptMessage = &.{},
+    /// Count of older messages omitted from `messages`.
+    messages_more: u32 = 0,
 };
 
 const Rows = struct {
@@ -217,7 +315,17 @@ const Rows = struct {
 };
 
 /// The last tool call and the last check call in the newest rows of `log`.
-fn transcript_read(arena: Allocator, log: transcript.Log) error{OutOfMemory}!Seen {
+pub fn transcript_read(arena: Allocator, log: transcript.Log) error{OutOfMemory}!Seen {
+    return transcript_read_messages(arena, log, 0);
+}
+
+/// Like `transcript_read`, and when `messages_max > 0` also collects the last `messages_max`
+/// messages in chronological order with `messages_more` counting omitted older ones.
+pub fn transcript_read_messages(
+    arena: Allocator,
+    log: transcript.Log,
+    messages_max: u32,
+) error{OutOfMemory}!Seen {
     var rows: Rows = .{ .arena = arena };
     if (log.newest_fn) |newest| {
         newest(log.context, .{ .context = &rows, .row_fn = Rows.row }) catch |err| switch (err) {
@@ -229,6 +337,7 @@ fn transcript_read(arena: Allocator, log: transcript.Log) error{OutOfMemory}!See
     var call_id: []const u8 = "";
     var call_name: []const u8 = "";
     var result: []const u8 = "";
+    var collected: std.ArrayList(TranscriptMessage) = .empty;
     var index = rows.len;
     while (index > 0) {
         index -= 1;
@@ -237,41 +346,57 @@ fn transcript_read(arena: Allocator, log: transcript.Log) error{OutOfMemory}!See
             continue;
         if (parsed != .object) continue;
         const message = parsed.object;
-        const role = string_of(message.get("role"));
+        const role = MESSAGE_ROLES.get(string_of(message.get("role"))) orelse continue;
         const content = message.get("content") orelse continue;
+        if (messages_max > 0) {
+            if (try message_summary(arena, role, message, content)) |summary| {
+                try collected.append(arena, .{ .role = role, .text = summary });
+            }
+        }
         if (content != .array) continue;
-        if (std.mem.eql(u8, role, "assistant")) {
-            for (content.array.items) |part| {
-                if (part != .object) continue;
-                if (!std.mem.eql(u8, string_of(part.object.get("type")), "toolCall")) continue;
-                const name = string_of(part.object.get("name"));
-                seen.tool = name;
-                const args = try std.json.Stringify.valueAlloc(
-                    arena,
-                    part.object.get("arguments") orelse .null,
-                    .{},
-                );
-                if (!check_call(name, args)) continue;
-                call_id = string_of(part.object.get("id"));
-                call_name = name;
-                result = "";
-            }
-        } else if (std.mem.eql(u8, role, "toolResult")) {
-            const id = string_of(message.get("toolCallId"));
-            if (call_id.len == 0 or !std.mem.eql(u8, id, call_id)) continue;
-            var first: []const u8 = "";
-            for (content.array.items) |part| {
-                if (part != .object) continue;
-                const part_text = string_of(part.object.get("text"));
-                if (std.mem.trim(u8, part_text, " \t\r\n").len == 0) continue;
-                first = part_text;
-                break;
-            }
-            const failed = if (message.get("isError")) |v| v == .bool and v.bool else false;
-            var out: std.Io.Writer.Allocating = .init(arena);
-            if (failed) out.writer.writeAll("error: ") catch return error.OutOfMemory;
-            clip_write(&out.writer, first) catch return error.OutOfMemory;
-            result = out.written();
+        switch (role) {
+            .user => {},
+            .assistant => {
+                for (content.array.items) |part| {
+                    if (part != .object) continue;
+                    const kind = std.meta.stringToEnum(
+                        ContentPartKind,
+                        string_of(part.object.get("type")),
+                    ) orelse continue;
+                    if (kind != .toolCall) continue;
+                    const name = string_of(part.object.get("name"));
+                    seen.tool = name;
+                    const args = try std.json.Stringify.valueAlloc(
+                        arena,
+                        part.object.get("arguments") orelse .null,
+                        .{},
+                    );
+                    if (!check_call(name, args)) continue;
+                    call_id = string_of(part.object.get("id"));
+                    call_name = name;
+                    result = "";
+                }
+            },
+            .tool_result => {
+                const id = string_of(message.get("toolCallId"));
+                if (call_id.len == 0 or !std.mem.eql(u8, id, call_id)) continue;
+                const first = first_content_text(content.array.items);
+                const failed = if (message.get("isError")) |v| v == .bool and v.bool else false;
+                var out: std.Io.Writer.Allocating = .init(arena);
+                if (failed) out.writer.writeAll("error: ") catch return error.OutOfMemory;
+                clip_write(&out.writer, first) catch return error.OutOfMemory;
+                result = out.written();
+            },
+        }
+    }
+    if (messages_max > 0 and collected.items.len > 0) {
+        const limit: usize = @intCast(messages_max);
+        if (collected.items.len > limit) {
+            const cut = collected.items.len - limit;
+            seen.messages = collected.items[cut..];
+            seen.messages_more = @intCast(@min(cut, std.math.maxInt(u32)));
+        } else {
+            seen.messages = collected.items;
         }
     }
     if (call_id.len == 0) return seen;
@@ -280,6 +405,54 @@ fn transcript_read(arena: Allocator, log: transcript.Log) error{OutOfMemory}!See
     else
         try arena.print("{s}: {s}", .{ call_name, result });
     return seen;
+}
+
+fn first_content_text(items: []const std.json.Value) []const u8 {
+    for (items) |part| {
+        if (part != .object) continue;
+        const part_text = string_of(part.object.get("text"));
+        if (std.mem.trim(u8, part_text, " \t\r\n").len == 0) continue;
+        return part_text;
+    }
+    return "";
+}
+
+fn message_summary(
+    arena: Allocator,
+    role: MessageRole,
+    message: std.json.ObjectMap,
+    content: std.json.Value,
+) error{OutOfMemory}!?[]const u8 {
+    if (content == .string) {
+        const trimmed = std.mem.trim(u8, content.string, " \t\r\n");
+        if (trimmed.len == 0) return null;
+        return trimmed;
+    }
+    if (content != .array) return null;
+    const text_part = first_content_text(content.array.items);
+    switch (role) {
+        .user => return if (text_part.len > 0) text_part else null,
+        .assistant => {
+            if (text_part.len > 0) return text_part;
+            for (content.array.items) |part| {
+                if (part != .object) continue;
+                const kind = std.meta.stringToEnum(
+                    ContentPartKind,
+                    string_of(part.object.get("type")),
+                ) orelse continue;
+                if (kind != .toolCall) continue;
+                const name = string_of(part.object.get("name"));
+                if (name.len > 0) return try arena.print("[toolCall: {s}]", .{name});
+            }
+            return null;
+        },
+        .tool_result => {
+            if (text_part.len == 0) return null;
+            const failed = if (message.get("isError")) |v| v == .bool and v.bool else false;
+            if (!failed) return text_part;
+            return try arena.print("error: {s}", .{text_part});
+        },
+    }
 }
 
 fn string_of(value: ?std.json.Value) []const u8 {
