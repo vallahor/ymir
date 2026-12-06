@@ -66,6 +66,8 @@ pub const Kind = enum {
     boolean,
     /// An object of backend id to `{path, max_children}`.
     backends,
+    /// An object of start verb (or `default`) to `{model, effort, allowed}`.
+    verb_models,
 };
 
 pub const Setting = struct {
@@ -105,6 +107,7 @@ pub const Setting = struct {
             .unsigned_integer => "an integer from 0 to 4294967295",
             .boolean => "true or false",
             .backends => "an object of backend id (\"claude-code\", \"antigravity\") to {path, max_children}",
+            .verb_models => "an object of start verb or \"default\" to {model, effort, allowed}",
         };
     }
 };
@@ -154,6 +157,28 @@ const PROMPT_VARIANT_VALUES = values: {
     for (variants, &names) |variant, *name| name.* = @tagName(variant);
     break :values names;
 };
+/// The keys of `verb_models`: the start verbs, and `default` for the fields a verb does not set.
+pub const VerbModelKey = enum {
+    default,
+    code,
+    fix,
+    investigate,
+    design,
+    docs,
+    review,
+    eval,
+    summarize,
+    specialist,
+    integrate,
+    rework,
+    repro,
+    bench,
+    cleanup,
+    orchestrator,
+    oracle,
+};
+/// The `effort` of a `verb_models` entry.
+pub const VerbEffort = enum { low, medium, high, xhigh };
 pub const EFFORT_ESCALATE_VALUES = [_][]const u8{ "off", "on", "force" };
 pub const SESSION_START_VALUES = [_][]const u8{ "launch_folder", "git_root" };
 /// The tags of `backends.Order` (search/backends.zig; layers.zig checks that they agree).
@@ -249,6 +274,7 @@ pub const Key = enum(u8) {
     review_model,
     review_timeout,
     summarize_model,
+    verb_models,
     idle_alarm_min,
     keep_awake,
     languages,
@@ -495,6 +521,14 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .effect = "The cheap model used by subagent.summarize{} and agent.summarize{} " ++
                 "when model= is not given.",
         },
+        .verb_models = .{
+            .kind = .verb_models,
+            .layers = ALL,
+            .effect = "The model per start verb: model is the verb's default model, effort its " ++
+                "effort (low, medium, high, xhigh), allowed the only models a model= override " ++
+                "may name. A field the verb does not set comes from default. A layer replaces " ++
+                "the object of the layers below whole.",
+        },
         .keep_awake = .{
             .kind = .choice,
             .choices = std.meta.fieldNames(KeepAwake),
@@ -690,4 +724,17 @@ test "settings table: lookups and expect texts" {
     try testing.expect(!layers_of("env").contains(.project_shared));
     try testing.expect(is_removed("workers_budget"));
     try testing.expect(is_own_key("x-ymir/start"));
+}
+
+test "settings table: verb_models lookup and expect text" {
+    const setting = find("verb_models") orelse return error.MissingKey;
+    try testing.expectEqual(Kind.verb_models, setting.kind);
+    try testing.expectEqualStrings(
+        "an object of start verb or \"default\" to {model, effort, allowed}",
+        expect_of(index_of("verb_models").?),
+    );
+    try testing.expect(layers_of("verb_models").contains(.session));
+    try testing.expectEqual(VerbModelKey.default, std.meta.stringToEnum(VerbModelKey, "default").?);
+    try testing.expectEqual(VerbModelKey.oracle, std.meta.stringToEnum(VerbModelKey, "oracle").?);
+    try testing.expect(std.meta.stringToEnum(VerbModelKey, "nope") == null);
 }

@@ -149,7 +149,55 @@ fn valid_document(document: *const Document, setting: *const table.Setting) bool
             std.math.cast(u32, document.integer(root)) != null,
         .boolean => return tag == .true or tag == .false,
         .backends => return valid_backends(document),
+        .verb_models => return valid_verb_models(document),
     }
+}
+
+/// The fields of one `verb_models` entry.
+const VerbModelField = enum { model, effort, allowed };
+
+/// The most models of one `verb_models` `allowed` list; a longer list is refused.
+pub const VERB_ALLOWED_MAX: u32 = 64;
+
+/// An object of start verb (or `default`) to `{model?, effort?, allowed?}`.
+fn valid_verb_models(document: *const Document) bool {
+    if (document.tag(.root) != .object) return false;
+    for (0..document.len(.root)) |position| {
+        const entry = document.member(.root, @intCast(position));
+        if (std.meta.stringToEnum(table.VerbModelKey, entry.name) == null) return false;
+        if (!valid_verb_entry(document, entry.value)) return false;
+    }
+    return true;
+}
+
+fn valid_verb_entry(document: *const Document, entry: Index) bool {
+    if (document.tag(entry) != .object) return false;
+    for (0..document.len(entry)) |position| {
+        const item = document.member(entry, @intCast(position));
+        const field = std.meta.stringToEnum(VerbModelField, item.name) orelse return false;
+        const ok = switch (field) {
+            .model => document.tag(item.value) == .string and
+                is_model(document.string(item.value)),
+            .effort => document.tag(item.value) == .string and
+                std.meta.stringToEnum(table.VerbEffort, document.string(item.value)) != null,
+            .allowed => valid_allowed_models(document, item.value),
+        };
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// A non-empty array of at most VERB_ALLOWED_MAX `provider/id` strings.
+fn valid_allowed_models(document: *const Document, list: Index) bool {
+    if (document.tag(list) != .array) return false;
+    const count = document.len(list);
+    if (count == 0 or count > VERB_ALLOWED_MAX) return false;
+    for (0..count) |position| {
+        const item = document.element(list, @intCast(position));
+        if (document.tag(item) != .string) return false;
+        if (!is_model(document.string(item))) return false;
+    }
+    return true;
 }
 
 fn is_choice(choices: []const []const u8, text: []const u8) bool {
@@ -848,6 +896,76 @@ pub fn summarize_model(
     return table.SUMMARIZE_MODEL_DEFAULT;
 }
 
+pub const VerbModelKey = table.VerbModelKey;
+pub const VerbEffort = table.VerbEffort;
+
+/// One verb's `verb_models` entry, with the `default` entry's fields where the verb sets none.
+pub const VerbModelSpec = struct {
+    model: ?[]const u8 = null,
+    effort: ?VerbEffort = null,
+    /// Empty: any model may be named.
+    allowed: []const []const u8 = &.{},
+};
+
+/// The effective `verb_models` entry of `verb`. The strings live in `arena` and `stack`.
+pub fn verb_model_of(
+    arena: std.mem.Allocator,
+    stack: *const Stack,
+    verb: VerbModelKey,
+) std.mem.Allocator.Error!VerbModelSpec {
+    const merged = try merge(arena, stack, @tagName(table.Key.verb_models));
+    const text = merged.value orelse return .{};
+    const document = Document.parse(arena, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => unreachable, // merge gives only valid values
+    };
+    var spec: VerbModelSpec = .{};
+    // The default entry first; the verb's own fields go over it.
+    try verb_entry_apply(arena, &document, .default, &spec);
+    if (verb != .default) try verb_entry_apply(arena, &document, verb, &spec);
+    return spec;
+}
+
+/// Set the fields of `spec` that the entry of `verb` in the valid `document` gives.
+fn verb_entry_apply(
+    arena: std.mem.Allocator,
+    document: *const Document,
+    verb: VerbModelKey,
+    spec: *VerbModelSpec,
+) std.mem.Allocator.Error!void {
+    const entry = document.find(.root, @tagName(verb)) orelse return;
+    for (0..document.len(entry)) |position| {
+        const item = document.member(entry, @intCast(position));
+        // valid_verb_models admits only the known fields and values.
+        switch (std.meta.stringToEnum(VerbModelField, item.name).?) {
+            .model => spec.model = try arena.dupe(u8, document.string(item.value)),
+            .effort => spec.effort = std.meta.stringToEnum(
+                VerbEffort,
+                document.string(item.value),
+            ).?,
+            .allowed => {
+                const count = document.len(item.value);
+                assert(count > 0 and count <= VERB_ALLOWED_MAX);
+                const models = try arena.alloc([]const u8, count);
+                for (models, 0..) |*model, index| {
+                    const element = document.element(item.value, @intCast(index));
+                    model.* = try arena.dupe(u8, document.string(element));
+                }
+                spec.allowed = models;
+            },
+        }
+    }
+}
+
+/// May a `model=` override name `requested_model` under `spec`?
+pub fn is_model_allowed_for_verb(spec: VerbModelSpec, requested_model: []const u8) bool {
+    if (spec.allowed.len == 0) return true;
+    for (spec.allowed) |model| {
+        if (std.mem.eql(u8, model, requested_model)) return true;
+    }
+    return false;
+}
+
 /// The `review_risky`, `review_model` and `review_timeout` settings. The strings are views
 /// into `stack`.
 pub fn risk_review(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!RiskReview {
@@ -1374,6 +1492,7 @@ fn narrowable(key: table.Key) ?Narrowable {
         .review_timeout, .languages, .test_parsers, .auto_download, .search, .theme => null,
         .idle_alarm_min, .keep_awake, .test_reuse, .prompt_variant => null,
         .claude_attribution, .backends, .retention_days, .handoff_on_resume => null,
+        .verb_models => null,
     };
 }
 
@@ -2563,4 +2682,103 @@ test "settings layers: summarize_model key defaults to catalog cheap model and m
     }} });
     const over = try merge(arena, &stack, "summarize_model");
     try testing.expectEqualStrings("\"anthropic/claude-haiku-4-5\"", over.value.?);
+}
+test "settings verb_models: valid values pass and bad values are refused" {
+    const setting = table.find("verb_models") orelse return error.MissingKey;
+    const gpa = testing.allocator;
+    const good = [_][]const u8{
+        "{}",
+        "{\"code\":{\"model\":\"p/m\"}}",
+        "{\"review\":{\"effort\":\"xhigh\"},\"default\":{\"model\":\"p/d\",\"effort\":\"low\"}}",
+        "{\"fix\":{\"model\":\"p/m\",\"effort\":\"medium\",\"allowed\":[\"p/m\",\"q/n\"]}}",
+        "{\"oracle\":{}}",
+    };
+    for (good) |text| try testing.expect(try valid(gpa, setting, text));
+    const bad = [_][]const u8{
+        // A verb the start verbs do not have.
+        "{\"nope\":{\"model\":\"p/m\"}}",
+        // A field an entry does not have.
+        "{\"code\":{\"model\":\"p/m\",\"color\":\"red\"}}",
+        // A model without a provider.
+        "{\"code\":{\"model\":\"plain\"}}",
+        "{\"code\":{\"model\":7}}",
+        // An effort that is not low, medium, high or xhigh.
+        "{\"code\":{\"effort\":\"max\"}}",
+        "{\"code\":{\"effort\":1}}",
+        // An empty, non-array or non-string allowed list.
+        "{\"code\":{\"allowed\":[]}}",
+        "{\"code\":{\"allowed\":\"p/m\"}}",
+        "{\"code\":{\"allowed\":[\"p/m\",3]}}",
+        "{\"code\":{\"allowed\":[\"nope\"]}}",
+        // A root or an entry that is not an object.
+        "[]",
+        "\"p/m\"",
+        "{\"code\":\"p/m\"}",
+    };
+    for (bad) |text| {
+        if (try valid(gpa, setting, text)) {
+            std.debug.print("accepted: {s}\n", .{text});
+            return error.TestUnexpectedResult;
+        }
+    }
+    const refused = try write_check(gpa, .project, "verb_models", "[]");
+    try testing.expectEqual(WriteCheck.bad_value, refused);
+}
+
+test "settings verb_models: a verb's fields win over default; unset gives an empty spec" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var stack = empty_stack();
+    const unset = try verb_model_of(arena, &stack, .code);
+    try testing.expect(unset.model == null);
+    try testing.expect(unset.effort == null);
+    try testing.expectEqual(0, unset.allowed.len);
+
+    stack.set(.global, .{ .members = &.{.{
+        .key = "verb_models",
+        .value = "{\"default\":{\"model\":\"p/d\",\"effort\":\"low\",\"allowed\":[\"p/d\"]}," ++
+            "\"review\":{\"model\":\"p/r\",\"allowed\":[\"p/r\",\"q/r\"]}}",
+    }} });
+    const review = try verb_model_of(arena, &stack, .review);
+    try testing.expectEqualStrings("p/r", review.model.?);
+    try testing.expectEqual(VerbEffort.low, review.effort.?);
+    try testing.expectEqual(2, review.allowed.len);
+    try testing.expectEqualStrings("p/r", review.allowed[0]);
+    try testing.expectEqualStrings("q/r", review.allowed[1]);
+    const code = try verb_model_of(arena, &stack, .code);
+    try testing.expectEqualStrings("p/d", code.model.?);
+    try testing.expectEqual(VerbEffort.low, code.effort.?);
+    try testing.expectEqual(1, code.allowed.len);
+    try testing.expectEqualStrings("p/d", code.allowed[0]);
+
+    // A higher layer replaces the object whole: global's default is gone.
+    stack.set(.project, .{ .members = &.{.{
+        .key = "verb_models",
+        .value = "{\"code\":{\"effort\":\"high\"}}",
+    }} });
+    const project_code = try verb_model_of(arena, &stack, .code);
+    try testing.expect(project_code.model == null);
+    try testing.expectEqual(VerbEffort.high, project_code.effort.?);
+    try testing.expectEqual(0, project_code.allowed.len);
+    const project_review = try verb_model_of(arena, &stack, .review);
+    try testing.expect(project_review.model == null);
+    try testing.expect(project_review.effort == null);
+
+    // A bad session value is refused and the project value stays.
+    stack.set(.session, .{ .members = &.{.{
+        .key = "verb_models",
+        .value = "{\"code\":{\"effort\":\"max\"}}",
+    }} });
+    const kept = try verb_model_of(arena, &stack, .code);
+    try testing.expectEqual(VerbEffort.high, kept.effort.?);
+}
+
+test "settings verb_models: the allowed list limits a model override" {
+    try testing.expect(is_model_allowed_for_verb(.{}, "any/model"));
+    const spec: VerbModelSpec = .{ .allowed = &.{ "p/a", "p/b" } };
+    try testing.expect(is_model_allowed_for_verb(spec, "p/a"));
+    try testing.expect(is_model_allowed_for_verb(spec, "p/b"));
+    try testing.expect(!is_model_allowed_for_verb(spec, "p/c"));
+    try testing.expect(!is_model_allowed_for_verb(spec, ""));
 }
