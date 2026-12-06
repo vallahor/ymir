@@ -4783,3 +4783,30 @@ test "worker model change: known provider id is not refused when a slot shares i
     try testing.expectEqualStrings("", other_why);
     try testing.expectEqual(@as(u32, 1), s.slot_lookup_opens);
 }
+
+test "workers scheduler: a step limit end notice names step_limit and not provider" {
+    const run: Run = .{
+        .id = "yw_step",
+        .state = .failed,
+        .cause = .step_limit,
+        .@"error" = "the turn reached its step limit",
+    };
+    const event = child_end_event(testing.allocator, &run);
+    const notice = try end_text_event(
+        testing.allocator,
+        &run,
+        event,
+        .{},
+        "",
+        "",
+        false,
+        .{},
+    );
+    defer testing.allocator.free(notice);
+    try testing.expect(std.mem.find(u8, notice, "· cause step_limit") != null);
+    try testing.expect(std.mem.find(u8, notice, "Status: failed: step_limit") != null);
+    try testing.expect(
+        std.mem.find(u8, notice, "Next: resume it to continue (worker resume)") != null,
+    );
+    try testing.expect(std.mem.find(u8, notice, "provider") == null);
+}

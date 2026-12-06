@@ -552,6 +552,7 @@ const Item = struct {
     user_input: ?OwnedInput = null,
     user_mode: protocol.TurnMode = .steer,
     mention_original_bytes: i64 = 0,
+    failure_kind: seam.FailureKind = .other,
     provider_end: ?transport.Ended = null,
     /// The level of a `.note`.
     note_level: Login.Level = .info,
@@ -626,7 +627,11 @@ const Item = struct {
                 .audit_id = item.audit,
                 .nonce = item.approval_nonce,
             } },
-            .failure => .{ .failure = .{ .text = item.a, .provider_end = item.provider_end } },
+            .failure => .{ .failure = .{
+                .text = item.a,
+                .kind = item.failure_kind,
+                .provider_end = item.provider_end,
+            } },
             .done => .done,
             .retry_start => .{ .retry_start = item.retry.start },
             .retry_end => .{ .retry_end = item.retry.end },
@@ -1649,7 +1654,12 @@ fn turn(native: *Native) TurnError!TurnResult {
             },
         }
     }
-    try native.push_text(.failure, "the turn reached its step limit");
+    try native.push(.{
+        .kind = .failure,
+        .a = try native.gpa.dupe(u8, "the turn reached its step limit"),
+        .failure_kind = .step_limit,
+    });
+    native.wake.call();
     return .ended;
 }
 

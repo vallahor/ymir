@@ -2066,6 +2066,10 @@ fn worker_turn_with_control(
             .status = .failed,
             .text = runner.last_text.items,
             .provider_end = runner.last_provider_end,
+            .end_cause = switch (runner.last_failure_kind) {
+                .step_limit => .step_limit,
+                .other => null,
+            },
         },
         // No turn started: the run has no prompt.
         .running => .{ .status = .failed, .text = "the run has no prompt" },
