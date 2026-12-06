@@ -1559,13 +1559,57 @@ pub const Composer = struct {
         const inner = metrics.gap(.toolbar_pad);
         const minimum = 3 * metrics.line;
         const cap = @max(minimum, pane_height * 0.30);
+        const ExtentChipHook = struct {
+            composer: *const Composer,
+
+            fn find_chip(
+                context: *anyopaque,
+                draft: []const u8,
+                from: u32,
+                at: u32,
+            ) ?ymui.text_edit.Range {
+                const self: *const @This() = @ptrCast(@alignCast(context));
+                return self.composer.visual_chip_find(draft, from, at);
+            }
+
+            fn measure_chip(
+                context: *anyopaque,
+                frame_ctx: *const Context,
+                role: ymui.metrics.TextRole,
+                token: []const u8,
+            ) f32 {
+                const self: *const @This() = @ptrCast(@alignCast(context));
+                return self.composer.chip_width(frame_ctx, role, token);
+            }
+
+            fn draw_chip(
+                _: *anyopaque,
+                _: *Context,
+                _: []const u8,
+                _: ymui.Id,
+                _: u32,
+                _: ymui.metrics.LabelType,
+            ) ymui.context.Error!bool {
+                unreachable;
+            }
+        };
         const lines_max: u16 = @intFromFloat(@min(@ceil(cap / pitch), std.math.maxInt(u16)));
-        const lines = ymui.Editor.desired_line_count(
+        var extent_hook: ExtentChipHook = .{ .composer = composer };
+        const caret = @min(composer.caret_to orelse composer.caret, composer.len);
+        const lines = ymui.Editor.desired_line_count_with_chips(
             ctx,
             composer.text(),
             .ui,
             wrap_width(metrics, width),
             lines_max,
+            composer.chips(),
+            .{
+                .context = &extent_hook,
+                .draw = ExtentChipHook.draw_chip,
+                .find = ExtentChipHook.find_chip,
+                .width = ExtentChipHook.measure_chip,
+            },
+            caret,
         );
         const wanted = pitch * @as(f32, @floatFromInt(lines)) + 2 * inner + top;
         const editor = std.math.clamp(wanted, minimum, cap);
@@ -1577,10 +1621,17 @@ pub const Composer = struct {
         };
     }
 
+    fn has_any_chip(composer: *const Composer) bool {
+        const draft = composer.text();
+        if (composer.chips().next(draft, 0) != null) return true;
+        const caret = @min(composer.caret_to orelse composer.caret, composer.len);
+        return composer.visual_chip_find(draft, 0, caret) != null;
+    }
+
     fn min_line_height(composer: *const Composer, ctx: *const Context) f32 {
         // A chip takes the reference line pitch, and the text beside it centers in that line
         // (reference: src/gui/app_layout.odin:94, src/gui/app_tokens.odin:341).
-        if (ctx.metrics.unit == .pixel and composer.chips().next(composer.text(), 0) != null) {
+        if (ctx.metrics.unit == .pixel and composer.has_any_chip()) {
             return ctx.metrics.chat.body_line;
         }
         return 0;

@@ -3314,3 +3314,72 @@ test "chip icon size: every chip kind uses Tag.ICON_SIZE matching the image chip
         try testing.expectEqual(image_side.?, cmd.box.height);
     }
 }
+
+test "composer chips: inline chips keep line pitch on same and following line" {
+    const cases = [_]struct {
+        draft: []const u8,
+        tag: []const u8,
+    }{
+        .{ .draft = "see @a.zig ok\nnext line", .tag = "file_mention_chip" },
+        .{ .draft = "see @b.zig:fn@ ok\nnext line", .tag = "symbol_mention_chip" },
+        .{ .draft = "see @worker:yw_1111111111111111 ok\nnext line", .tag = "worker_mention_chip" },
+    };
+    for ([_]f32{ 1, 2 }) |scale| {
+        for (cases) |c| {
+            var screen: Screen = .{};
+            try screen.init(.pixels(.{ .width = 1200, .height = 500 }, scale));
+            defer screen.deinit();
+            try add_test_worker(
+                &screen.app,
+                "{\"session\":\"yw_1111111111111111\",\"state\":\"running\",\"role\":\"worker\"," ++
+                    "\"name\":\"Wrk\"}",
+            );
+            screen.app.composer.set_text(c.draft);
+            try screen.settle();
+
+            const chip_id = screen.ctx.find_tag(c.tag) orelse return error.MissingChip;
+            const chip = screen.ctx.box_of(chip_id) orelse return error.MissingChip;
+            const before = text_box(screen.ctx, "see ") orelse return error.MissingText;
+            const after = text_box(screen.ctx, " ok") orelse return error.MissingText;
+            const next = text_box(screen.ctx, "next line") orelse return error.MissingText;
+            const caret = (screen.ctx.extras.caret orelse return error.MissingCaret).box;
+
+            const chip_mid = chip.y + chip.height / 2;
+            const expected_pitch = screen.ctx.metrics.chat.body_line;
+            try testing.expectApproxEqAbs(expected_pitch, chip.height, 0.5);
+            // Same line: horizontal spacing and vertical centering match the chip.
+            try testing.expectApproxEqAbs(before.x + before.width, chip.x, 0.5);
+            try testing.expectApproxEqAbs(chip.x + chip.width + 2 * scale, after.x, 0.5);
+            try testing.expectApproxEqAbs(chip_mid, before.y + before.height / 2, 0.5);
+            try testing.expectApproxEqAbs(chip_mid, after.y + after.height / 2, 0.5);
+            // Following line: sits one full chip pitch below, never overlapping the chip.
+            try testing.expect(next.y >= chip.y + chip.height);
+            const next_mid = next.y + next.height / 2;
+            try testing.expectApproxEqAbs(chip.y + 1.5 * chip.height, next_mid, 0.5);
+            try testing.expectApproxEqAbs(next_mid, caret.y + caret.height / 2, 0.5);
+        }
+    }
+}
+
+test "composer chips: extent line count uses rendered chip width" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 640, .height = 500 }, 1));
+    defer screen.deinit();
+    try add_test_worker(
+        &screen.app,
+        "{\"session\":\"yw_1111111111111111\",\"state\":\"running\",\"role\":\"worker\"," ++
+            "\"name\":\"Wrk\"}",
+    );
+    // Raw "@worker:yw_1111111111111111" is 27 chars (216 px), but renders as 88 px.
+    // At window width 360 (wrap_width = 312 px): 3 chips (3 * 88 + 2 * 8 = 280 px) fit on 1 line,
+    // while raw text (648+ px) would wrap to 3+ lines and grow the composer card height.
+    screen.t.frame_metrics = .pixels(.{ .width = 360, .height = 500 }, 1);
+    screen.app.composer.set_text("@worker:yw_1111111111111111 ");
+    try screen.settle();
+    const one_line_height = screen.app.composer.height_drawn;
+    screen.app.composer.set_text(
+        "@worker:yw_1111111111111111 @worker:yw_1111111111111111 @worker:yw_1111111111111111 ",
+    );
+    try screen.settle();
+    try testing.expectEqual(one_line_height, screen.app.composer.height_drawn);
+}
