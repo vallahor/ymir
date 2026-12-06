@@ -64,6 +64,10 @@ pub const SESSION_PREFIX = "sup:";
 const RETRY_TEXT = "You were interrupted (your process stopped). " ++
     "Go on with the task from where you were; do not redo finished steps.";
 
+/// The prompt for an orchestrator that continues automatically after reaching the step limit.
+pub const STEP_LIMIT_RESUME_TEXT = "[ymir step limit] Your previous turn reached its step " ++
+    "limit. Continue from where you left off; do not redo finished work.";
+
 /// The notice text a run gets when its turn ended without `report{}`.
 pub const NUDGE_TEXT = "[ymir report] Your turn ended without report{}. " ++
     "Call report{status, summary, checks} in codemode now (status \"pass\", \"issues\" or " ++
@@ -1155,6 +1159,24 @@ fn fail(
     out: *Effects,
 ) Error!void {
     const run = actor.get(index);
+    if (cause == .step_limit and run.is_orchestrator() and !run.released) {
+        const count = &run.retries.counts[@backingInt(EndCause.step_limit)];
+        if (count.* == 0) {
+            try actor.note_set(run, .failed, cause, message, .{});
+            try run.set(actor.gpa, "resume_text", STEP_LIMIT_RESUME_TEXT);
+            try run.set(actor.gpa, "error", "");
+            run.resume_task = false;
+            count.* = 1;
+            run.restarts += 1;
+            run.cause = cause;
+            run.previous_ended_ms = @max(run.previous_ended_ms, run.ended_ms);
+            run.ended_ms = 0;
+            run.nudged = false;
+            actor.requeue(index);
+            try out.add(.{ .persist = index });
+            return;
+        }
+    }
     if (run.restart == .transient and !run.released) {
         const spent = run.retries.counts[@backingInt(cause)];
         if (run_module.retry_delay_ms(cause, spent)) |delay_ms| {
@@ -1438,7 +1460,7 @@ fn running_in(actor: *Actor, session: []const u8) u32 {
     var count: u32 = 0;
     for (0..actor.entries.items.len) |i| {
         const run = actor.get(@intCast(i));
-        if (run.state != .running or run.role == .supervisor) continue;
+        if (run.state != .running or run.role == .orchestrator) continue;
         if (std.mem.eql(u8, actor.session_of(@intCast(i)), session)) count += 1;
     }
     return count;
@@ -1455,7 +1477,7 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
     var running_supervisors: u32 = 0;
     for (actor.entries.items) |entry| {
         if (entry.run.state != .running) continue;
-        if (entry.run.role == .supervisor) {
+        if (entry.run.role == .orchestrator) {
             running_supervisors += 1;
         } else {
             running_workers += 1;
@@ -1475,7 +1497,7 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         }
         const session = actor.session_of(index);
         // The limit that holds the run, and its value: the status text names both.
-        const hold: struct { run_module.Held, u32 } = if (run.role == .supervisor)
+        const hold: struct { run_module.Held, u32 } = if (run.role == .orchestrator)
             (if (running_supervisors >= actor.config.supervisor_slots_max)
                 .{ .supervisor, actor.config.supervisor_slots_max }
             else
@@ -1525,7 +1547,7 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         entry.idle_notice_sent = false;
         entry.tick_ms = now_ms;
         run.attempts += 1;
-        if (run.role == .supervisor) {
+        if (run.role == .orchestrator) {
             running_supervisors += 1;
         } else {
             running_workers += 1;
@@ -2604,4 +2626,62 @@ test "workers actor: an explicit cancel still cascades to children" {
     try testing.expectEqual(EndCause.cancelled, f.actor.get(c2).cause);
     try testing.expectEqual(State.cancelled, f.state(g));
     try testing.expectEqual(EndCause.cancelled, f.actor.get(g).cause);
+}
+
+test "workers actor: orchestrator continues once at step limit; a second in a row fails" {
+    var f = Fixture.init(.{ .nudge_report = false });
+    defer f.deinit();
+    // A regular worker fails at once on step_limit with no automatic resume.
+    const w = try f.admit("yw_w", "sup:s1", .{});
+    f.actor.get(w).role = .worker;
+    try f.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{
+        .cause = .step_limit,
+        .@"error" = "the turn reached its step limit",
+    } } } });
+    try testing.expectEqual(State.failed, f.state(w));
+    try testing.expectEqual(EndCause.step_limit, f.actor.get(w).cause);
+    try testing.expect(f.has(.{ .end_notice = w }));
+    try testing.expectEqual(@as(u32, 0), f.actor.get(w).restarts);
+
+    // An orchestrator (supervisor on this base) stays live and resumes automatically once.
+    const o = try f.admit("yw_orch", "sup:s1", .{});
+    f.actor.get(o).role = .orchestrator;
+    try f.send(.{ .turn_ended = .{ .run = o, .end = .{ .failed = .{
+        .cause = .step_limit,
+        .@"error" = "the turn reached its step limit",
+    } } } });
+    try testing.expectEqual(State.running, f.state(o));
+    try testing.expect(f.has(.{ .spawn = o }));
+    try testing.expect(!f.has(.{ .end_notice = o }));
+    try testing.expectEqual(@as(u32, 1), f.actor.get(o).restarts);
+    const slot = @backingInt(EndCause.step_limit);
+    try testing.expectEqual(@as(u8, 1), f.actor.get(o).retries.counts[slot]);
+    try testing.expectEqualStrings(STEP_LIMIT_RESUME_TEXT, f.actor.get(o).resume_text);
+    try testing.expect(!f.actor.get(o).resume_task);
+    try testing.expect(std.mem.find(u8, f.actor.get(o).note, "step_limit") != null);
+
+    // Progress (e.g. a wait turn) resets the consecutive step-limit counter.
+    try f.send(.{ .turn_ended = .{ .run = o, .end = .{ .wait = .{ .kind = .message } } } });
+    try testing.expectEqual(State.sleeping, f.state(o));
+    try testing.expectEqual(@as(u8, 0), f.actor.get(o).retries.counts[slot]);
+    try f.send(.{ .mail = .{ .run = o, .sender = "yw_child" } });
+    try testing.expectEqual(State.running, f.state(o));
+
+    // A step limit after progress auto-continues again once...
+    try f.send(.{ .turn_ended = .{ .run = o, .end = .{ .failed = .{
+        .cause = .step_limit,
+        .@"error" = "the turn reached its step limit",
+    } } } });
+    try testing.expectEqual(State.running, f.state(o));
+    try testing.expect(!f.has(.{ .end_notice = o }));
+    try testing.expectEqual(@as(u8, 1), f.actor.get(o).retries.counts[slot]);
+
+    // ...but a second step limit in a row with no progress fails as step_limit.
+    try f.send(.{ .turn_ended = .{ .run = o, .end = .{ .failed = .{
+        .cause = .step_limit,
+        .@"error" = "the turn reached its step limit",
+    } } } });
+    try testing.expectEqual(State.failed, f.state(o));
+    try testing.expectEqual(EndCause.step_limit, f.actor.get(o).cause);
+    try testing.expect(f.has(.{ .end_notice = o }));
 }

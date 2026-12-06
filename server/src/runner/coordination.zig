@@ -720,7 +720,7 @@ fn native_claim(
     const caller = coordination.coordinator.caller;
     switch (caller.role) {
         .consultant, .oracle => return .{ .text = "claim refused: read-only role", .failed = true },
-        .main, .worker, .reviewer => {},
+        .main, .orchestrator, .worker, .reviewer, .specialist => {},
     }
     switch (args.action) {
         .claim => {
@@ -788,7 +788,7 @@ fn claim(
             .text = "claim refused: an oracle only answers the workers' calls",
             .failed = true,
         },
-        .main, .worker, .reviewer => {},
+        .main, .orchestrator, .worker, .reviewer, .specialist => {},
     }
     const args = std.json.parseFromSliceLeaky(
         ClaimArgs,
@@ -1213,7 +1213,7 @@ test "runner coordination: the policy reads the run rows, so a deny rule refuses
         .id = "yw_r",
         .parent = "builder",
         .name = "checker",
-        .agent = .reviewer,
+        .role = .reviewer,
         .model = "p/claude-opus-4",
         .worktree = true,
         .state = .done,
@@ -1236,7 +1236,7 @@ test "runner coordination: the policy reads the run rows, so a deny rule refuses
     for ([_][]const u8{ "yw_r", "checker" }) |name| {
         const found = (try vtable.run(runs.context, arena, name)).?;
         try testing.expectEqualStrings("yw_r", found.id);
-        try testing.expectEqual(run_module.Agent.reviewer, found.agent);
+        try testing.expectEqual(run_module.Role.reviewer, found.role);
         try testing.expectEqualStrings("p/claude-opus-4", found.model);
         try testing.expect(found.worktree);
         try testing.expectEqual(run_module.State.done, found.state);
@@ -1499,7 +1499,7 @@ fn run_facts(
     const run = try run_module.Run.decode(arena, statement.column_text(2));
     return .{
         .id = try arena.dupe(u8, statement.column_text(0)),
-        .agent = run.agent,
+        .role = run.role,
         .model = run.model,
         .worktree = run.worktree,
         .state = state,
@@ -1592,7 +1592,7 @@ fn start_net(
                 "the main session starts workers",
             .failed = true,
         },
-        .main, .worker => {},
+        .main, .orchestrator, .worker, .specialist => {},
     }
     const start_fields = @import("../codemode/start_fields.zig");
     const form: start_fields.NetForm = if (net != null) .net else .net_strategy;
@@ -2774,6 +2774,7 @@ fn wait_helper(
             .id = ended.id,
             .state = shown.state,
             .status = shown.state,
+            .role = @tagName(ended.run.?.role),
             .phase = @tagName(shown.status.phase),
             .reason = @tagName(shown.status.reason),
             .next = if (shown.next.len > 0) shown.next else null,
@@ -2949,10 +2950,10 @@ fn runs_of(
     for (ordered, 0..) |*run, shown| {
         const status = Status.read(run, .{}).status;
         const row = try arena.print("{{\"id\":{f},\"name\":{f},\"state\":\"{t}\"," ++
-            "\"kind\":\"worker\",\"phase\":\"{t}\",\"reason\":\"{t}\",\"plan\":{d}," ++
-            "\"step\":{d}}}", .{
-            std.json.fmt(run.id, .{}), std.json.fmt(run.name, .{}), run.state, status.phase,
-            status.reason,             run.plan,                    run.step,
+            "\"kind\":\"worker\",\"role\":\"{t}\",\"phase\":\"{t}\",\"reason\":\"{t}\"," ++
+            "\"plan\":{d},\"step\":{d}}}", .{
+            std.json.fmt(run.id, .{}), std.json.fmt(run.name, .{}), run.state, run.role,
+            status.phase,              status.reason,               run.plan,  run.step,
         });
         // One byte for the opening bracket of the list.
         if (1 + rows.written().len + row.len > RUNS_JSON_MAX) {
@@ -3330,6 +3331,7 @@ const LookPlan = struct {
 const WorkerActivity = struct {
     id: []const u8,
     name: []const u8,
+    role: run_module.Role = .worker,
     state: run_module.State,
     branch: []const u8 = "",
     base: []const u8 = "",
@@ -3446,6 +3448,7 @@ fn look_activity(
     var x: WorkerActivity = .{
         .id = run.id,
         .name = run.name,
+        .role = run.role,
         .state = run.state,
         .minutes = minutes,
         .active_s = @divTrunc(run.active_ms, 1000),
@@ -3526,7 +3529,9 @@ fn look_activity(
     }
     var out: std.Io.Writer.Allocating = .init(arena);
     const writer = &out.writer;
-    try writer.print("{s} {t}", .{ if (run.name.len == 0) run.id else run.name, run.state });
+    try writer.print("{s} ({t}) {t}", .{
+        if (run.name.len == 0) run.id else run.name, run.role, run.state,
+    });
     if (x.plan.total > 0) try writer.print(" · {d} step {d} · {d}/{d}", .{
         run.plan, run.step, x.plan.done, x.plan.total,
     });
@@ -4041,7 +4046,7 @@ fn worker(
                 .text = "worker model: a consultant or oracle commands no workers",
                 .failed = true,
             },
-            .main, .worker, .reviewer => {},
+            .main, .orchestrator, .worker, .reviewer, .specialist => {},
         }
         if (args.model) |given| {
             model = std.mem.trim(u8, given, " \t\r\n");
@@ -4287,7 +4292,7 @@ fn done(
             .text = "report{}: only a worker run reports a result; this session is not one.",
             .failed = true,
         },
-        .worker, .reviewer, .consultant => {},
+        .orchestrator, .worker, .reviewer, .specialist, .consultant => {},
     }
     const args = parse_args(DoneArgs, arena, args_json) catch |err|
         return bad_args(arena, helper, err);
@@ -7804,7 +7809,7 @@ fn run_line_write(
     const task_max = 80;
     try w.writeAll(run.id);
     if (run.name.len > 0) try w.print(" ({s})", .{run.name});
-    try w.print(" · {t} · {t} · ", .{ run.agent, run.state });
+    try w.print(" · {t} · {t} · ", .{ run.role, run.state });
     try Status.write_text(w, run, status);
     try w.writeAll(" · answer cost own: ");
     const reported = if (run.cost_reported > 0) run.cost_reported else run.cost;
@@ -7815,7 +7820,6 @@ fn run_line_write(
     try w.print(" · usage own: {d} turns, {d} tokens, {d} s active; subtree: {d} tokens", .{
         run.calls, run.input + run.output, @divTrunc(run.active_ms, 1000), tree.input,
     });
-    if (run.role != .unknown) try w.print(" · role={t}", .{run.role});
     if (run.specialty != .unknown) try w.print(" · specialty={t}", .{run.specialty});
     if (run.stalled) try w.writeAll(" · stalled");
     if (run.state == .sleeping) {
@@ -8832,7 +8836,7 @@ test "worker look: the activity line and the brief give the reference text" {
         "2 commits (2 in the last 20 min, last ",
         " · 2 calls in the last 20 min (run active 4 min, started 30 min ago)",
         " · child kid done",
-        try arena.print("looked running · {d} step 1 · 0/3 · 2 commits", .{plan_id}),
+        try arena.print("looked (worker) running · {d} step 1 · 0/3 · 2 commits", .{plan_id}),
         "\nin the last 20 min: 2 calls (3 by its scripts), 0 edits, 1 reads, 2 tests; " ++
             "last edit 25 min ago\nymir/w on main: 2 files +2/-0 committed, " ++
             "1 files +1/-1 uncommitted\nlast commit: two",
@@ -8953,13 +8957,14 @@ test "runner coordination: plan create, the family and worker give the reference
     };
     for (&rows) |*row| try db_module.run_put(coordination.db, gpa, row, "s_1", null);
     const children = try coordination.runs_of(arena, .children);
-    const want_children = "[{\"id\":\"yw_live\",\"name\":\"live\"," ++
-        "\"state\":\"running\",\"kind\":\"worker\",\"phase\":\"running\"," ++
+    const want_children =
+        "[{\"id\":\"yw_live\",\"name\":\"live\",\"state\":\"running\",\"kind\":\"worker\"," ++
+        "\"role\":\"worker\",\"phase\":\"running\"," ++
         "\"reason\":\"working\",\"plan\":0,\"step\":0}," ++
         "{\"id\":\"yw_new\",\"name\":\"new\",\"state\":\"done\",\"kind\":\"worker\"," ++
-        "\"phase\":\"done\",\"reason\":\"answered\",\"plan\":0,\"step\":0}," ++
+        "\"role\":\"worker\",\"phase\":\"done\",\"reason\":\"answered\",\"plan\":0,\"step\":0}," ++
         "{\"id\":\"yw_old\",\"name\":\"old\",\"state\":\"done\",\"kind\":\"worker\"," ++
-        "\"phase\":\"done\",\"reason\":\"answered\",\"plan\":0,\"step\":0}]";
+        "\"role\":\"worker\",\"phase\":\"done\",\"reason\":\"answered\",\"plan\":0,\"step\":0}]";
     try testing.expectEqualStrings(want_children, children.details_json);
     const live_line = "yw_live (live) · worker · running";
     try testing.expect(std.mem.startsWith(u8, children.text, live_line));
@@ -9249,7 +9254,7 @@ const TestHost = struct {
             );
             if (host.answer.len > 0) {
                 for (host.scheduler.actor.entries.items, 0..) |entry, index| {
-                    if (entry.run.agent != .consultant or entry.run.state != .running) continue;
+                    if (entry.run.role != .consultant or entry.run.state != .running) continue;
                     host.scheduler.send(.{ .turn_ended = .{
                         .run = @intCast(index),
                         .end = .{ .done = host.answer },
@@ -9730,7 +9735,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
 
     // The row that came too late still starts its run. The helper forwards effort to the host.
     try testing.expectEqual(@as(usize, 4), host.scheduler.actor.entries.items.len);
-    try testing.expectEqual(run_module.Role.supervisor, host.scheduler.actor.get(3).role);
+    try testing.expectEqual(run_module.Role.orchestrator, host.scheduler.actor.get(3).role);
     const run = host.scheduler.actor.get(1);
     try testing.expectEqualStrings("builder", run.name);
     try testing.expectEqual(1, capture.starts);
@@ -9745,7 +9750,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     try testing.expectEqualStrings("start", (issued.object.get("verb") orelse
         return error.MissingVerb).string);
     const receipt = try arena.allocator().print(
-        "Started {s} (worker) in /p, with no worktree of its own. " ++
+        "Started {s} (subagent, worker) in /p, with no worktree of its own. " ++
             "You get a message when it ends; keep working meanwhile. Scout skipped: \"no files\".",
         .{run.id},
     );
@@ -12035,7 +12040,7 @@ test "runner coordination: a review run that ended without a verdict says so in 
     try db_module.run_put(coordination.db, gpa, &.{
         .id = "yw_rev",
         .parent = "yw_main",
-        .agent = .reviewer,
+        .role = .reviewer,
         .of = "yw_work",
         .state = .done,
     }, "s_1", null);
@@ -12079,7 +12084,7 @@ test "runner coordination: a review run that ended without a verdict says so in 
     try db_module.run_put(coordination.db, gpa, &.{
         .id = "yw_rev",
         .parent = "yw_main",
-        .agent = .reviewer,
+        .role = .reviewer,
         .of = "yw_work",
         .state = .done,
         .previous_ended_ms = 50,
@@ -12689,7 +12694,7 @@ test "runner coordination: consult{} with context=full seeds the consultant with
     try testing.expect(std.mem.startsWith(u8, got.text, "Use the bell.\n\n[consultant "));
     // The consultant's brief says its context is the caller's.
     const run = host.scheduler.actor.get(0);
-    try testing.expectEqual(run_module.Agent.consultant, run.agent);
+    try testing.expectEqual(run_module.Role.consultant, run.role);
     try testing.expect(std.mem.find(u8, run.task, " Your context above is the caller's own " ++
         "context up to this question.\n\nQuestion:\nhow do runners wake?\n\n" ++
         "Handoff from the caller:\nsee bell.zig") != null);
@@ -12907,7 +12912,7 @@ const QueryFixture = struct {
             .state = .done,
             .task = "the task",
             .model = "m/x",
-            .agent = .worker,
+            .role = .worker,
             .cost = 0.5,
             .input = 10,
             .output = 2,
@@ -15753,7 +15758,7 @@ test "KEEP-S6: review run calling review{run=ID} records verdict in wait and sta
     // Save the ended reviewer run and check parent wait{}/status sees the verdict without warning.
     var rev_run: run_module.Run = .{
         .kind = .review,
-        .agent = .reviewer,
+        .role = .reviewer,
         .state = .done,
         .report = .pass,
         .created_ms = 1_700_000_000_000,
@@ -15838,7 +15843,7 @@ test "KEEP-S6: review run done{pass} without review{} drops warning in notice an
     defer scheduler.deinit();
 
     // Review run R (of=yw_lane_b2) ends with done{status="pass"} and no review{} call.
-    var rev: run_module.Run = .{ .kind = .review, .agent = .reviewer };
+    var rev: run_module.Run = .{ .kind = .review, .role = .reviewer };
     try rev.set(gpa, "id", "yw_rev_b2");
     try rev.set(gpa, "parent", "sup:s_b2");
     try rev.set(gpa, "of", "yw_lane_b2");
@@ -16971,7 +16976,7 @@ test "runner coordination: KEEP-A4 reviewer notice and answer name verdict route
     try testing.expect(std.mem.find(u8, answer_cut, expected_line) != null);
 
     // Feed through scheduler so runs.answer and child_end mail both receive it.
-    var sched_rev: run_module.Run = .{ .kind = .review, .agent = .reviewer };
+    var sched_rev: run_module.Run = .{ .kind = .review, .role = .reviewer };
     try sched_rev.set(gpa, "id", "yw_rev_a4_sched");
     try sched_rev.set(gpa, "parent", "sup:s_a4");
     try sched_rev.set(gpa, "of", "yw_lane_a4");

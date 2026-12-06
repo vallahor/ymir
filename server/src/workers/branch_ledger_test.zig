@@ -489,7 +489,7 @@ test "KEEP-S6: review run end files branch verdict from done status and summary"
 
     // 1. Review run (kind=review, of=yw_lane1) ends with done{status="issues", summary=S},
     // with no review{} call: host files verdict=changes and verdict_text=S.
-    var rev1: run_module.Run = .{ .kind = .review, .agent = .reviewer };
+    var rev1: run_module.Run = .{ .kind = .review, .role = .reviewer };
     try rev1.set(gpa, "id", "yw_rev1");
     try rev1.set(gpa, "parent", "sup:s1");
     try rev1.set(gpa, "of", "yw_lane1");
@@ -510,7 +510,7 @@ test "KEEP-S6: review run end files branch verdict from done status and summary"
 
     // 2. Second review run ends with done{status="pass", summary=S2}, no review{} call:
     // host files verdict=approve.
-    var rev2: run_module.Run = .{ .kind = .review, .agent = .reviewer };
+    var rev2: run_module.Run = .{ .kind = .review, .role = .reviewer };
     try rev2.set(gpa, "id", "yw_rev2");
     try rev2.set(gpa, "parent", "sup:s1");
     try rev2.set(gpa, "of", "yw_lane1");
