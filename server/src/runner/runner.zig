@@ -387,9 +387,7 @@ const SANDBOX_LEVEL_CHOICES = choices: {
     break :choices text;
 };
 /// The author `via` of a prompt that an agent wrote (a worker's task).
-pub const AGENT_VIA = "agent";
-/// The author `via` prefix of a text that another session sent.
-const SESSION_VIA_PREFIX = "session:";
+pub const AGENT_VIA = protocol.Author.AGENT_VIA;
 /// The `x-ymir/status_key` of the header line of the two switches (mode and sandbox).
 const SWITCHES_STATUS_KEY = "switches";
 /// A `turn/start` text that starts with this and is not a command of the runner is a client's

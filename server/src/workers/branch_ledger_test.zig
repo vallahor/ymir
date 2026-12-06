@@ -670,7 +670,7 @@ test "branch ledger: A3 empty base..tip skips bundle and deletes branch cleanly"
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, bundle_path, .{}));
 }
 
-test "branch ledger: A4 final dispositions delete bundle; open dispositions keep it" {
+test "branch ledger: A4 merged deletes bundle; rejected, superseded, and held keep it" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -691,8 +691,8 @@ test "branch ledger: A4 final dispositions delete bundle; open dispositions keep
         expect_kept: bool,
     }{
         .{ .id = "yw_r_held", .disp = .held_for_user, .expect_kept = true },
-        .{ .id = "yw_r_rej", .disp = .rejected, .expect_kept = false },
-        .{ .id = "yw_r_sup", .disp = .superseded, .expect_kept = false },
+        .{ .id = "yw_r_rej", .disp = .rejected, .expect_kept = true },
+        .{ .id = "yw_r_sup", .disp = .superseded, .expect_kept = true },
         .{ .id = "yw_r_mrg", .disp = .merged, .expect_kept = false },
     };
 

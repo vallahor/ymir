@@ -1350,3 +1350,59 @@ test "workers housekeeping: leftovers and delete preview work past the run_load 
         .refused => return error.TestUnexpectedResult,
     }
 }
+
+test "workers housekeeping: N5 bundle failure returns bundle refusal text and keeps worktree" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try artifacts.test_build_repo(io, try arena.alloc(u8, 4 * 64 * 1024), root);
+
+    // Block the bundle path with a directory so prepare_bundle fails before worktree removal.
+    var bundle_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const bundle_path = branch_ledger.bundle_path_for(&bundle_buf, root, "yw_hk_n5").?;
+    try Io.Dir.cwd().createDirPath(io, bundle_path);
+
+    const wt_dir = try arena.print("{s}/wt_n5", .{root});
+    const add_argv = &.{ "worktree", "add", "-q", "-b", "ymir/yw_hk_n5", wt_dir };
+    _ = (try git(arena, io, root, add_argv)) orelse
+        return error.TestUnexpectedResult;
+    const fpath = try arena.print("{s}/work.txt", .{wt_dir});
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = fpath, .data = "work\n" });
+    _ = (try git(arena, io, wt_dir, &.{ "add", "work.txt" })) orelse
+        return error.TestUnexpectedResult;
+    _ = (try git(arena, io, wt_dir, &.{ "commit", "-q", "-m", "work" })) orelse
+        return error.TestUnexpectedResult;
+
+    var row: Row = .{
+        .id = "yw_hk_n5",
+        .branch = "ymir/yw_hk_n5",
+        .worktree = wt_dir,
+        .base = "HEAD",
+        .has_branch = true,
+        .has_worktree = true,
+    };
+    const repo: Repo = .{ .io = io, .root = root, .base = "HEAD" };
+    const runs: Runs = .{ .items = &.{} };
+    var sched: Scheduler = undefined;
+    try remove_row(
+        arena,
+        &sched,
+        repo,
+        runs,
+        .{ .id = "sup:s0", .session = "s0", .cwd = root },
+        &row,
+        10_000,
+    );
+    try testing.expectEqual(@as(?Decision, .refused), row.action);
+    try testing.expectEqualStrings(
+        "branch delete refused: no git bundle was written",
+        row.why,
+    );
+    // Worktree is still present because bundle failure aborted before removal.
+    try testing.expect(!absent(io, wt_dir));
+}

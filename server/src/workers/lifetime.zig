@@ -588,7 +588,6 @@ const SERVER_FILES = [_][]const u8{
     "session.db-shm",
     "session.db.writer-lock",
     "settings.json",
-    "branch.bundle",
 };
 
 /// `SERVER_FILES` as one lookup, for the names a folder scan reads.
@@ -598,7 +597,6 @@ const SERVER_NAMES = std.StaticStringMap(void).initComptime(.{
     .{"session.db-shm"},
     .{"session.db.writer-lock"},
     .{"settings.json"},
-    .{"branch.bundle"},
 });
 
 comptime {
@@ -1597,4 +1595,43 @@ test "workers lifetime: purge folds run costs into spend_daily and keeps rollup"
     defer total_rows.finalize();
     try testing.expect(try total_rows.step());
     try testing.expectEqual(@as(i64, 2), total_rows.column_int(0));
+}
+
+test "workers lifetime: B2 purge keeps branch.bundle when run has no branch row" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+
+    var run = ended_run("yw_nb");
+    run.cleanup = .deleted;
+    try put_run(t.db, run);
+    try put_notice(t.db, "yw_nb", "sup:s1", ENDED_AT + 1);
+
+    try tmp.dir.createDirPath(io, RUNS ++ "yw_nb");
+    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_nb/session.db", .data = "db" });
+    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_nb/branch.bundle", .data = "bundle" });
+
+    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const folders: Folders = .{ .io = io, .root = root };
+    const result = try live_folders(t.db, arena, &actor, folders);
+    try testing.expectEqual(@as(u32, 1), result.whole);
+    // session.db is cleared, but branch.bundle and its run folder must stay.
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(io, RUNS ++ "yw_nb/session.db", .{}),
+    );
+    const kept = try tmp.dir.readFileAlloc(
+        io,
+        RUNS ++ "yw_nb/branch.bundle",
+        arena,
+        .limited(32),
+    );
+    try testing.expectEqualStrings("bundle", kept);
 }

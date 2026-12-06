@@ -212,8 +212,7 @@ pub fn mark_merged(db: Db, io: Io, run_id: []const u8, now_ms: i64) Error!bool {
 }
 
 /// Sets a model-allowed disposition (`held_for_user`, `rejected`, `superseded`) with a reason.
-/// Final dispositions (`rejected`, `superseded`) delete the bundle file and clear `branch.bundle`;
-/// `held_for_user` keeps the bundle.
+/// Keeps any stored bundle file: only `merged` deletes the bundle (the work is in the target).
 pub fn set_disposition(
     db: Db,
     io: Io,
@@ -223,22 +222,15 @@ pub fn set_disposition(
     reason: []const u8,
     now_ms: i64,
 ) Error!bool {
+    _ = io;
     if (!disposition.model_allowed()) return error.DispositionNotAllowed;
     const trimmed = std.mem.trim(u8, reason, " \t\r\n");
     if (trimmed.len == 0) return error.ReasonRequired;
     if (trimmed.len > REASON_BYTES_MAX) return error.ReasonTooLong;
     try ensure(db);
-    var bundle_buf: [BUNDLE_PATH_MAX]u8 = undefined;
-    const old_bundle = if (disposition.is_final())
-        try read_bundle_path(db, run_id, &bundle_buf)
-    else
-        null;
-    const sql: [:0]const u8 = if (disposition.is_final())
-        "UPDATE branch SET disposition = ?1, by = ?2, at = ?3, reason = ?4, bundle = '' " ++
-            "WHERE run = ?5"
-    else
-        "UPDATE branch SET disposition = ?1, by = ?2, at = ?3, reason = ?4 WHERE run = ?5";
-    var stmt = try db.prepare(sql);
+    var stmt = try db.prepare(
+        "UPDATE branch SET disposition = ?1, by = ?2, at = ?3, reason = ?4 WHERE run = ?5",
+    );
     defer stmt.finalize();
     try stmt.bind_text(1, @tagName(disposition));
     try stmt.bind_text(2, by);
@@ -246,11 +238,7 @@ pub fn set_disposition(
     try stmt.bind_text(4, trimmed);
     try stmt.bind_text(5, run_id);
     _ = try stmt.step();
-    const updated = db.changes() > 0;
-    if (updated and disposition.is_final()) {
-        if (old_bundle) |path| delete_file_quiet(io, path);
-    }
-    return updated;
+    return db.changes() > 0;
 }
 
 /// Records a review verdict on the branch row for `run_id`.

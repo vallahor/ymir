@@ -123,9 +123,15 @@ pub const Author = struct {
     /// "local", "link:<id>", "session:<id>" or "agent".
     via: []const u8,
 
+    /// The author `via` of a prompt that an agent wrote (a worker's task).
+    pub const AGENT_VIA = "agent";
+    /// The author `via` prefix of a text that another session sent.
+    pub const SESSION_VIA_PREFIX = "session:";
+
     /// True when `via` identifies an agent-authored prompt (a worker task or another session).
     pub fn is_agent_via(via: []const u8) bool {
-        return std.mem.eql(u8, via, "agent") or std.mem.startsWith(u8, via, "session:");
+        return std.mem.eql(u8, via, AGENT_VIA) or
+            std.mem.startsWith(u8, via, SESSION_VIA_PREFIX);
     }
 
     pub fn is_agent(author: Author) bool {
