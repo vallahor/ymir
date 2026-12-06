@@ -5481,7 +5481,8 @@ fn result_eval_criteria(
                     ev = .{ .file = .{ .path = path, .line = line } };
                 } else {
                     return .{
-                        .why = "report{}: eval evidence must be {cmd, exit?, log?} or {path, line}.",
+                        .why = "report{}: eval evidence must be {cmd, exit?, log?} or " ++
+                            "{path, line}.",
                     };
                 }
             }
@@ -19232,7 +19233,8 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
         "yw_eval_fail",
         1002,
         "{\"kind\":\"eval\",\"result\":{\"verdict\":\"fail\",\"criteria\":[" ++
-            "{\"text\":\"builds\",\"verdict\":\"pass\",\"evidence\":{\"path\":\"a\",\"line\":1}}," ++
+            "{\"text\":\"builds\",\"verdict\":\"pass\"," ++
+            "\"evidence\":{\"path\":\"a\",\"line\":1}}," ++
             "{\"text\":\"tests pass\",\"verdict\":\"fail\"}]," ++
             "\"rework\":[{\"criterion\":\"2\",\"hint\":\"fix test\"}]}}",
     );

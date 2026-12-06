@@ -595,8 +595,16 @@ test "orch-verbs eval: result eval round-trip, line segment, and done hints" {
     const pass_res: Result = .{ .eval = .{
         .verdict = .pass,
         .criteria = &.{
-            .{ .text = "a", .verdict = .pass, .evidence = .{ .file = .{ .path = "x", .line = 1 } } },
-            .{ .text = "b", .verdict = .pass, .evidence = .{ .cmd = .{ .cmd = "t", .exit = 0 } } },
+            .{
+                .text = "a",
+                .verdict = .pass,
+                .evidence = .{ .file = .{ .path = "x", .line = 1 } },
+            },
+            .{
+                .text = "b",
+                .verdict = .pass,
+                .evidence = .{ .cmd = .{ .cmd = "t", .exit = 0 } },
+            },
         },
     } };
     var pass_out: Io.Writer.Allocating = .init(arena);
