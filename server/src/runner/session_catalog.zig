@@ -6344,7 +6344,7 @@ test "explore reference: the first search runs once per request and can be off" 
             try testing.expect(!result.is_error);
             try testing.expect(std.mem.startsWith(u8, result.text, "2\n"));
             const shown = on and round == 0;
-            const ranges = std.mem.count(u8, result.text, "src/a/a.odin:3-5 ");
+            const ranges = std.mem.count(u8, result.text, "src/a/a.odin:3-5 function add_two");
             try testing.expectEqual(@as(usize, @intFromBool(shown)), ranges);
             if (shown) {
                 try reference_contains(result.text, " add_two (tests: src/a/a_test.odin)\n" ++

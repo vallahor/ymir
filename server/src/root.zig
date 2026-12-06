@@ -98,6 +98,8 @@ pub const plugin = @import("plugin/root.zig");
 /// session.db: the writer lock, durable appends, snapshot and replay reads.
 pub const session = @import("session/session.zig");
 pub const workers = @import("workers/workers.zig");
+/// Durable workflows: journaled Lua orchestration above codemode on the workers actor.
+pub const workflow = @import("workflow/root.zig");
 /// Agent backends: external product clients driven with codemode as the only tool.
 pub const backend = @import("backend/root.zig");
 /// The session runner: one writer per session, its queue, its agent and its folders.
@@ -172,6 +174,7 @@ pub const cli = struct {
 };
 
 test {
+    _ = workflow;
     _ = @import("catalog/model_catalog.zig");
     _ = sqlite;
     _ = home_secrets;
