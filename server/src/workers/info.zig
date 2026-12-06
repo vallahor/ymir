@@ -512,26 +512,16 @@ test "workers info: load_net_ops names the net, transition and failure of a net'
     defer db.close();
     try testing.expectEqual(0, (try load_net_ops(arena, db)).len);
 
-    const net_store = @import("../nets/store.zig");
-    try net_store.append(db, .{
-        .run = "nr_1",
-        .seq = 1,
-        .at_ms = 10,
-        .kind = .started,
-        .data = "{}",
-        .state = .running,
-        .name = "review",
-        .owner = "s_main",
-    });
-    const fired = "{\"number\":3,\"transition\":\"build\"}";
-    try net_store.append(db, .{
-        .run = "nr_1",
-        .seq = 2,
-        .at_ms = 20,
-        .kind = .fired,
-        .data = fired,
-        .state = .running,
-    });
+    try db.exec(
+        \\CREATE TABLE net_run (id TEXT PRIMARY KEY, name TEXT NOT NULL, owner TEXT NOT NULL,
+        \\ state TEXT NOT NULL, started INTEGER NOT NULL, updated INTEGER NOT NULL);
+        \\CREATE TABLE net_event (run TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL,
+        \\ kind TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (run, seq)) WITHOUT ROWID;
+        \\INSERT INTO net_run VALUES ('nr_1', 'review', 's_main', 'running', 10, 20);
+        \\INSERT INTO net_event VALUES ('nr_1', 1, 10, 'started', '{}');
+        \\INSERT INTO net_event VALUES
+        \\ ('nr_1', 2, 20, 'fired', '{"number":3,"transition":"build"}');
+    );
     var id_buffer: [19]u8 = undefined;
     const worker = run_module.request_run_id(&id_buffer, "s_main", "nr_1.3");
     const ops = try load_net_ops(arena, db);
@@ -543,15 +533,11 @@ test "workers info: load_net_ops names the net, transition and failure of a net'
     try testing.expectEqualStrings("", running.reason);
     try testing.expectEqual(null, net_of(ops, "yw_0000000000000000"));
 
-    const failed_data = "{\"message\":\"the check failed\"}";
-    try net_store.append(db, .{
-        .run = "nr_1",
-        .seq = 3,
-        .at_ms = 30,
-        .kind = .failed,
-        .data = failed_data,
-        .state = .failed,
-    });
+    try db.exec(
+        \\UPDATE net_run SET state = 'failed', updated = 30 WHERE id = 'nr_1';
+        \\INSERT INTO net_event VALUES
+        \\ ('nr_1', 3, 30, 'failed', '{"message":"the check failed"}');
+    );
     const failed = net_of(try load_net_ops(arena, db), worker) orelse return error.NoNet;
     try testing.expectEqual(protocol.XNetRunState.failed, failed.state);
     try testing.expectEqualStrings("the check failed", failed.reason);

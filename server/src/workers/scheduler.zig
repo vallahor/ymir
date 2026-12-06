@@ -4399,7 +4399,6 @@ test "workers scheduler: a long call with no progress gets one urgent mail with 
 
 // no reference test: automatic overnight worker failover via CredentialPool is new in Ymir
 test "workers scheduler: failover rotates on login within SafetyCap without escalating" {
-    const net_driver = @import("../host/net_driver.zig");
     var rig = try Rig.init();
     defer rig.deinit();
 
@@ -4437,18 +4436,18 @@ test "workers scheduler: failover rotates on login within SafetyCap without esca
             arena: std.mem.Allocator,
             _: *const Run,
         ) error{OutOfMemory}!?credential_pool.NetRoutingIntent {
-            return net_driver.routing_intent_from_spec(arena, .{
-                .batch = "impl-med",
-                // Net asks for xhigh first (must be dropped by Settings SafetyCap!), then medium.
-                .target_specs = &.{
-                    "antigravity:claude-sonnet-4-6@medium",
-                    "openai-chatgpt:gpt-5.4@xhigh",
-                    "openai-chatgpt:gpt-5.4@medium",
-                },
-            }) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return null,
+            const specs = [_][]const u8{
+                "antigravity:claude-sonnet-4-6@medium",
+                "openai-chatgpt:gpt-5.4@xhigh",
+                "openai-chatgpt:gpt-5.4@medium",
             };
+            const prefs = try arena.alloc(credential_pool.NetTargetPreference, specs.len);
+            for (specs, 0..) |raw, i| {
+                var pref = credential_pool.parse_net_target_spec(raw) catch return null;
+                if (pref.batch.len == 0) pref.batch = "impl-med";
+                prefs[i] = pref;
+            }
+            return .{ .batch = "impl-med", .preferred_targets = prefs };
         }
     };
     var dummy_ctx: u8 = 0;
