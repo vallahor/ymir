@@ -2656,7 +2656,7 @@ test "workers actor: orchestrator continues once at step limit; a second in a ro
     try testing.expectEqual(@as(u32, 1), f.actor.get(o).restarts);
     const slot = @backingInt(EndCause.step_limit);
     try testing.expectEqual(@as(u8, 1), f.actor.get(o).retries.counts[slot]);
-    try testing.expect(f.actor.get(o).resume_text.len > 0);
+    try testing.expectEqualStrings(STEP_LIMIT_RESUME_TEXT, f.actor.get(o).resume_text);
     try testing.expect(!f.actor.get(o).resume_task);
     try testing.expect(std.mem.find(u8, f.actor.get(o).note, "step_limit") != null);
 
