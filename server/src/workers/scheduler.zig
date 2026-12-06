@@ -24,6 +24,7 @@ const protocol = @import("../wire/protocol.zig");
 const sources = @import("../search/sources.zig");
 const risk_review = @import("risk_review.zig");
 const git_facts = @import("git_facts.zig");
+const branch_ledger = @import("branch_ledger.zig");
 const progress = @import("progress.zig");
 const store = @import("../store/store.zig");
 const red_green = @import("red_green.zig");
@@ -223,6 +224,29 @@ pub const NO_VERDICT_TEXT = "No verdict recorded: this review run ended without 
     "verdict: tools.worker{{action=\"resume\", id=\"{s}\", text=\"record your verdict\"}}. " ++
     "A verdict you record yourself must come from your own review of the diff; it shows as " ++
     "recorded by you.";
+
+/// Records `merge_pending` in the branch ledger when an ended run is ahead of its base.
+fn record_branch_end(scheduler: *Scheduler, index: u32) void {
+    const run = scheduler.actor.get(index);
+    if (run.report_git.len == 0) return;
+    var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer arena_state.deinit();
+    const facts = std.json.parseFromSliceLeaky(
+        git_facts.GitFacts,
+        arena_state.allocator(),
+        run.report_git,
+        .{ .ignore_unknown_fields = true },
+    ) catch return;
+    const ahead = facts.ahead orelse return;
+    if (ahead == 0) return;
+    const branch_name = if (facts.branch.len != 0) facts.branch else run.wt_branch;
+    const tip = if (facts.head.len != 0) facts.head else run.wt_tip;
+    if (branch_name.len == 0) return;
+    const now = if (run.ended_ms != 0) run.ended_ms else scheduler.clock.wall_ms();
+    branch_ledger.record_run_end(scheduler.db, run.id, branch_name, tip, ahead, now) catch |err| {
+        std.log.warn("workers: branch ledger record for {s} failed: {t}", .{ run.id, err });
+    };
+}
 
 fn child_end_event(arena: std.mem.Allocator, run: *const Run) db_module.ChildEnd {
     const status: db_module.EndStatus = switch (run.state) {
@@ -1042,6 +1066,7 @@ fn run_effect(scheduler: *Scheduler, effect: Effect, save_now: ?u32) Error!void 
         .kill => |index| scheduler.options.runners.kill(scheduler.actor.get(index)),
         .end_notice => |index| {
             scheduler.end_event(index);
+            scheduler.record_branch_end(index);
             // First: every end lets its claims go, so the next in line gets them.
             try scheduler.release_claims(index);
             const decision: NoticeHook.Decision = if (scheduler.options.notice) |hook| hook.decide(

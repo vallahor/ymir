@@ -3,6 +3,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const worker_db = @import("db.zig");
+const branch_ledger = @import("branch_ledger.zig");
 const Run = @import("run.zig").Run;
 const State = @import("run.zig").State;
 const Cleanup = @import("run.zig").Cleanup;
@@ -950,7 +951,23 @@ fn remove_row(
         const unused = for (after.checkouts) |tree| {
             if (eql(tree.branch, row.branch)) break false;
         } else after.root.len != 0;
-        if (!unused or (try git(arena, repo.io, repo.root, &.{
+        var bundle_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+        const bundle_path = branch_ledger.bundle_path_for(&bundle_buf, repo.root, row.id) orelse "";
+        var git_mem: [32 * 1024]u8 = undefined;
+        const bundled = unused and blk: {
+            branch_ledger.create_bundle(repo.io, &git_mem, repo.root, row.branch, bundle_path) catch
+                break :blk false;
+            break :blk true;
+        };
+        if (bundled) {
+            _ = branch_ledger.set_bundle(scheduler.db, row.id, bundle_path) catch |err| {
+                std.log.warn("workers: housekeeping bundle update for {s} failed: {t}", .{
+                    row.id,
+                    err,
+                });
+            };
+        }
+        if (!bundled or (try git(arena, repo.io, repo.root, &.{
             "update-ref", "--no-deref", "-d", ref, row.head,
         })) == null) {
             // Record a failed compare-and-delete even without a worktree removal.

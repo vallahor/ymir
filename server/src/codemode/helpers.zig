@@ -106,6 +106,7 @@ pub const Helper = enum {
     ask_user,
     consult,
     backlog,
+    branch,
 };
 
 /// The coordination helpers: each calls `Coordination.call`.
@@ -137,6 +138,7 @@ pub const COORDINATION = [_]Helper{
     .report,
     .decide,
     .backlog,
+    .branch,
 };
 
 pub fn is_coordination(helper: Helper) bool {
@@ -586,6 +588,12 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "backlog{id=N, blocked=NEED}",
         .returns = "{id, state, text}",
     },
+    .branch = .{
+        .fields = &.{ "run", "disposition", "reason" },
+        .usage = "branch{run=ID, disposition=\"held_for_user\"|\"rejected\"|\"superseded\", " ++
+            "reason=TEXT}",
+        .returns = "{run, disposition, text}",
+    },
     .net = .{
         .fields = &.{
             "check", "start", "tokens", "status", "edit", "text", "base", "pause", "resume",
@@ -891,6 +899,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .ask_user = null,
     .consult = null,
     .backlog = null,
+    .branch = null,
 });
 
 /// Binds the native helpers as globals over `tools` (the script's tools table), then sets

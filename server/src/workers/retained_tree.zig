@@ -4,6 +4,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Run = @import("run.zig").Run;
+const branch_ledger = @import("branch_ledger.zig");
 const prep = @import("prep.zig");
 const artifacts = @import("cleanup_artifacts.zig");
 const eql = std.mem.eql;
@@ -358,9 +359,17 @@ pub fn ready_to_remove(io: Io, memory: []u8, saved: *const Run) Error!?Refusal {
     return null;
 }
 
-/// A merged managed branch can go only if it still points to the saved tip.
-pub fn remove_merged_branch(io: Io, memory: []u8, saved: *const Run, id: []const u8, base: []const u8) Error!bool {
-    if (base.len == 0 or eql(u8, base, "HEAD")) return false;
+/// A merged managed branch can go only after a verified git bundle is written and it still
+/// points to the saved tip.
+pub fn remove_merged_branch(
+    io: Io,
+    memory: []u8,
+    saved: *const Run,
+    id: []const u8,
+    base: []const u8,
+    bundle_path: []const u8,
+) Error!bool {
+    if (base.len == 0 or eql(u8, base, "HEAD") or bundle_path.len == 0) return false;
     var buffer: [REF_BYTES_MAX]u8 = undefined;
     const ref = std.mem.print(&buffer, "refs/heads/ymir/{s}", .{id}) catch return false;
     if (!eql(u8, ref["refs/heads/".len..], saved.wt_branch)) return false;
@@ -376,5 +385,16 @@ pub fn remove_merged_branch(io: Io, memory: []u8, saved: *const Run, id: []const
         const branch = std.mem.cutPrefix(u8, entry, "branch ") orelse continue;
         if (eql(u8, branch, ref)) return false;
     }
-    return (try output(io, memory, saved.wt_repo, &.{ "update-ref", "--no-deref", "-d", ref, saved.wt_tip })) != null;
+    branch_ledger.delete_ref_with_bundle(
+        io,
+        memory,
+        saved.wt_repo,
+        saved.wt_branch,
+        saved.wt_tip,
+        bundle_path,
+    ) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return false,
+    };
+    return true;
 }

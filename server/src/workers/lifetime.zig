@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const db_module = @import("db.zig");
+const branch_ledger = @import("branch_ledger.zig");
 const Actor = @import("actor.zig");
 const paths = @import("../platform/paths.zig");
 const run_module = @import("run.zig");
@@ -255,7 +256,14 @@ pub fn purge(db: Db, arena: Allocator, actor: *Actor, options: Options) Error!Ou
             // The server files go before the rows: a crash between them leaves rows that the
             // next purge takes again, never a session that no row names.
             const batch = if (tier == .whole and options.folders != null)
-                try folders_cleared(options.folders.?, arena, listed, options.dry, &outcome.folders)
+                try folders_cleared(
+                    db,
+                    options.folders.?,
+                    arena,
+                    listed,
+                    options.dry,
+                    &outcome.folders,
+                )
             else
                 listed;
             if (batch.len == 0) continue;
@@ -519,6 +527,7 @@ comptime {
 /// The ids of `listed` whose run folder holds no server file now (`dry`: would hold none).
 /// A run whose server files stay keeps its rows: the next purge tries again.
 fn folders_cleared(
+    db: Db,
     folders: Folders,
     arena: Allocator,
     listed: []const []const u8,
@@ -527,6 +536,16 @@ fn folders_cleared(
 ) Allocator.Error![]const []const u8 {
     var ids: std.ArrayList([]const u8) = try .initCapacity(arena, listed.len);
     for (listed) |id| {
+        const open_branch = branch_ledger.has_open_branch(db, id) catch |err| blk: {
+            std.log.warn("workers: branch ledger check for {s} failed: {t}", .{ id, err });
+            break :blk true;
+        };
+        if (open_branch) {
+            // Keep the run folder while the branch row has a non-final disposition;
+            // the run row itself still goes.
+            ids.appendAssumeCapacity(id);
+            continue;
+        }
         const cleared = clear_folder(folders.io, arena, folders.root, id, dry) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,

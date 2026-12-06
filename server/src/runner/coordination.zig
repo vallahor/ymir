@@ -35,6 +35,7 @@ const ask_card_module = @import("ask_card.zig");
 const backlog = @import("../workers/backlog.zig");
 const risk_review = @import("../workers/risk_review.zig");
 const git_facts = @import("../workers/git_facts.zig");
+const branch_ledger = @import("../workers/branch_ledger.zig");
 const red_green = @import("../workers/red_green.zig");
 const Status = @import("../workers/status.zig");
 const limits_module = @import("../workers/limits.zig");
@@ -402,6 +403,7 @@ fn owner_helper_call(
         .ask_user => coordination.ask_user(arena, args_json, stop),
         .consult => coordination.consult(arena, args_json, stop),
         .backlog => coordination.backlog_call(arena, args_json),
+        .branch => coordination.branch_call(arena, args_json),
         .search, .lessons, .lesson => coordination.lessons_call(arena, helper, args_json),
         else => .{ .text = try arena.print(
             "{t}: not available in this server yet",
@@ -6232,6 +6234,87 @@ const BacklogArgs = struct {
 const BACKLOG_USER_ONLY = "backlog refused: only the user answers, approves, rejects, opens or " ++
     "removes an item; the agent adds items and marks them done or blocked. Ask with ask_user{} " ++
     "instead.";
+
+const BranchArgs = struct {
+    run: ?[]const u8 = null,
+    disposition: ?[]const u8 = null,
+    reason: ?[]const u8 = null,
+};
+
+/// branch{run=ID, disposition="held_for_user"|"rejected"|"superseded", reason=TEXT}: sets a
+/// branch ledger disposition with a reason.
+fn branch_call(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    const usage = comptime helpers_module.SPECS.get(.branch).usage;
+    const args = parse_args(BranchArgs, arena, args_json) catch |err|
+        return bad_args(arena, .branch, err);
+    const run_id = args.run orelse return .{
+        .text = "branch: run is required; " ++ usage,
+        .failed = true,
+    };
+    const disp_text = args.disposition orelse return .{
+        .text = "branch: disposition is required; " ++ usage,
+        .failed = true,
+    };
+    const reason = args.reason orelse return .{
+        .text = "branch: reason is required; " ++ usage,
+        .failed = true,
+    };
+    const disp = branch_ledger.Disposition.parse(disp_text) catch return .{
+        .text = try arena.print(
+            "branch: unknown disposition '{s}'; use held_for_user, rejected or superseded",
+            .{disp_text},
+        ),
+        .failed = true,
+    };
+    if (!disp.model_allowed()) return .{
+        .text = try arena.print(
+            "branch: disposition '{t}' is host-only; use held_for_user, rejected or superseded",
+            .{disp},
+        ),
+        .failed = true,
+    };
+    const now = coordination.clock.wall_ms();
+    const updated = branch_ledger.set_disposition(
+        coordination.db,
+        run_id,
+        disp,
+        coordination.coordinator.caller.id,
+        reason,
+        now,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ReasonRequired => return .{
+            .text = "branch: reason must not be empty; " ++ usage,
+            .failed = true,
+        },
+        error.ReasonTooLong => return .{
+            .text = try arena.print(
+                "branch: reason exceeds {d} bytes",
+                .{branch_ledger.REASON_BYTES_MAX},
+            ),
+            .failed = true,
+        },
+        else => return .{
+            .text = try arena.print("branch: database error ({t})", .{err}),
+            .failed = true,
+        },
+    };
+    if (!updated) return .{
+        .text = try arena.print("branch: no branch row for run {s}", .{run_id}),
+        .failed = true,
+    };
+    const summary = try arena.print("branch {s}: {t}", .{ run_id, disp });
+    const details = try std.json.Stringify.valueAlloc(arena, .{
+        .run = run_id,
+        .disposition = @tagName(disp),
+        .text = summary,
+    }, .{});
+    return .{ .text = summary, .details_json = details };
+}
 
 /// backlog{add=TEXT, kind?}, backlog{id=N, done=REF}, backlog{id=N, blocked=NEED}: the agent's
 /// part of the project's backlog (workers/backlog.zig).
