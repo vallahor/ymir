@@ -202,6 +202,10 @@ const ToolClass = enum {
     /// `worker_look`: its `report` action files the caller's result (the plan verb done); the
     /// other actions read.
     look,
+    /// `workflow`: the verb is the `action` argument (the helpers `workflow.start`, `.run`,
+    /// `.resume` and `.patch` give it too). Each verb spawns a workflow run: a start or a run
+    /// (an inline one too) spawns a new one, a resume or a patch runs one again (C18).
+    workflow,
 };
 
 /// The `action` words of the worker tool that make an action; the others read or wait.
@@ -214,6 +218,8 @@ const PlanVerb = enum { create, step, entry, decide };
 const PlanWord = enum { done, review };
 /// The `action` words of worker_look that act; the others read.
 const LookVerb = enum { report };
+/// The `action` words of the workflow tool; each one spawns.
+const WorkflowVerb = enum { start, run, @"resume", patch };
 
 /// The plan verb of each other plan tool.
 const PLAN_VERBS = std.StaticStringMap([]const u8).initComptime(.{
@@ -322,7 +328,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
     },
     .{ "worker", .worker },         .{ "subagent", .start },   .{ "consult", .consult },
     .{ "approval", .free },         .{ "proc_stack", .free },  .{ "worker_look", .look },
-    .{ "reload_settings", .free },  .{ "read_link", .free },
+    .{ "reload_settings", .free },  .{ "read_link", .free },   .{ "workflow", .workflow },
 });
 
 /// The actions of a call; or why the call is refused before any rule (an unknown tool,
@@ -522,6 +528,12 @@ fn coordination_actions(
         },
         .look => switch (std.meta.stringToEnum(LookVerb, verb orelse return) orelse return) {
             .report => try out.append(arena, .{ .kind = .plan, .target = "done" }),
+        },
+        .workflow => {
+            // The helpers send the action in the arguments, as the tool does.
+            const word = verb orelse string_member(document, "action") orelse return;
+            _ = std.meta.stringToEnum(WorkflowVerb, word) orelse return;
+            try append_spawn(arena, out, .workflow, try runs.caller_model(arena), false, false);
         },
         .free, .read, .write, .bash, .powershell, .git => unreachable,
     }
@@ -814,7 +826,7 @@ pub fn actions_of_bound(
             try out.append(arena, .{ .kind = .exec, .target = git_command(&document) });
             return .{ .actions = out.items };
         },
-        .msg, .plan, .plan_verb, .worker, .start, .consult, .look => {
+        .msg, .plan, .plan_verb, .worker, .start, .consult, .look, .workflow => {
             const verb = if (call.helper) null else string_member(&document, "action");
             try coordination_actions(arena, policy, call, &document, known, verb, &out);
             if (out.items.len > CALL_ACTIONS_MAX) return .{ .refusal = TOO_MANY_ACTIONS };

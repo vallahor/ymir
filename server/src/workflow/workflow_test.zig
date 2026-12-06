@@ -1190,15 +1190,18 @@ test "workflow W3.9: golden texts for workflow tool, codemode helper, decide, an
         if (std.mem.eql(u8, tool.name, "workflow")) {
             found_tool = true;
             try testing.expectEqualStrings(
-                "Start, resume, or patch a durable workflow run (action: run, resume, or patch).",
+                "Start, resume, or patch a durable workflow run " ++
+                    "(action: start, run, resume, or patch; inline=true: you run each stage " ++
+                    "and end it with deliver{}).",
                 tool.description,
             );
             try testing.expectEqualStrings(
                 "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{" ++
-                    "\"action\":{\"type\":\"string\",\"enum\":[\"run\",\"resume\",\"patch\"]}," ++
+                    "\"action\":{\"type\":\"string\"," ++
+                    "\"enum\":[\"start\",\"run\",\"resume\",\"patch\"]}," ++
                     "\"code\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}," ++
                     "\"name\":{\"type\":\"string\"},\"args\":{},\"ref\":{\"type\":\"string\"}," ++
-                    "\"run\":{\"type\":\"string\"}}}",
+                    "\"run\":{\"type\":\"string\"},\"inline\":{\"type\":\"boolean\"}}}",
                 tool.schema_json,
             );
         }
@@ -1208,7 +1211,8 @@ test "workflow W3.9: golden texts for workflow tool, codemode helper, decide, an
     // 2. Codemode workflow helper usage text.
     const helpers = @import("../codemode/helpers.zig");
     try testing.expectEqualStrings(
-        "workflow.run{code=LUA | path=PATH, name?, args?}, " ++
+        "workflow.start{code=LUA | path=PATH, name?, args?, inline?}, " ++
+            "workflow.run{code=LUA | path=PATH, name?, args?, inline?}, " ++
             "workflow.resume{ref=ID_OR_NAME}, or workflow.patch{run=ID_OR_NAME, code=LUA}",
         helpers.SPECS.get(.workflow).usage,
     );

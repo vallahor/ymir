@@ -3094,6 +3094,18 @@ test "codemode helpers: the coordination helpers bind through the interface pass
             "\"code\":\"return 1\",\"name\":\"deploy\"}",
         desk.seen,
     );
+    const wf_start = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "local r = workflow.start{code='return 1', inline=true} return r.id",
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(!wf_start.failed);
+    try testing.expectEqualStrings(
+        "workflow {\"action\":\"start\",\"code\":\"return 1\",\"inline\":true}",
+        desk.seen,
+    );
     const wf_res = try codemode.run(
         testing.allocator,
         arena,
@@ -7061,8 +7073,10 @@ test "workflow W2 help and contract: signature and contract golden" {
     );
     try testing.expect(!sig.failed);
     const expected_sig =
-        "workflow.run{code:string | path:string, name?:string, args?:any} -> " ++
-        "{run:string, text:string}; workflow.resume{ref:string} -> {run:string, text:string}; " ++
+        "workflow.start{code:string | path:string, name?:string, args?:any, " ++
+        "inline?:boolean} -> {run:string, text:string}; workflow.run{code:string | path:string, " ++
+        "name?:string, args?:any, inline?:boolean} -> {run:string, text:string}; " ++
+        "workflow.resume{ref:string} -> {run:string, text:string}; " ++
         "workflow.patch{run:string, code:string} -> {run:string, text:string}." ++
         "\nAs data (fields, required ones, return modes): contract(\"workflow\")." ++
         "\n\nBindings: args, subagent.start{task, kind?, name?, model?, worktree?, group?, " ++
@@ -7073,9 +7087,12 @@ test "workflow W2 help and contract: signature and contract golden" {
         "\nTips: pass long briefs in args={...} (avoid nested brackets in code); set " ++
         "worktree=false to edit the current checkout; pass scout={{paths={...}}} when " ++
         "tasks name checkout source (caller scout ids do not cross into a workflow; " ++
-        "scout_skip is refused for source tasks); start and wait in one script with " ++
-        "local w = workflow.run{...}; " ++
-        "text(wait{ids={w.run}})." ++
+        "scout_skip is refused for source tasks); an orchestrator starts and waits in one " ++
+        "script with local w = workflow.run{...}; text(wait{ids={w.run}}); main uses " ++
+        "workflow.start{...}, and its end comes as mail." ++
+        "\nInline: with inline=true, or `--- inline=true` as the first line, each " ++
+        "subagent.start is a stage brief that you run; deliver{verb=KIND, status, summary, " ++
+        "result} ends it and returns the next one." ++
         "\nExamples (also under examples/workflows/):\n" ++
         \\-- simple (examples/workflows/simple.lua):
         \\local c = subagent.start{
@@ -7120,10 +7137,13 @@ test "workflow W2 help and contract: signature and contract golden" {
     try testing.expect(std.mem.startsWith(
         u8,
         sig_run.text,
-        "workflow.run{code:string | path:string, name?:string, args?:any} -> " ++
-            "{run:string, text:string}: starts a durable workflow from inline Lua (code) or a " ++
-            "workspace file (path inside the workspace after symlink resolution, read with the " ++
-            "caller's read policy, 64 KiB cap).",
+        "workflow.run{code:string | path:string, name?:string, args?:any, " ++
+            "inline?:boolean} -> {run:string, text:string}: starts a durable workflow from " ++
+            "inline Lua (code) or a workspace file (path inside the workspace after symlink " ++
+            "resolution, read with the caller's read policy, 64 KiB cap). Without inline it " ++
+            "is the orchestrator's form. inline=true or a first line `--- inline=true` (main " ++
+            "and orchestrator): text is the first stage brief; you do the stage and end it " ++
+            "with deliver{}, which returns the next brief or the end.",
     ));
     try testing.expect(std.mem.find(u8, sig_run.text, "examples/workflows/simple.lua") != null);
     try testing.expect(
@@ -7147,8 +7167,8 @@ test "workflow W2 help and contract: signature and contract golden" {
     );
     try testing.expect(!con.failed);
     try testing.expectEqualStrings(
-        \\workflow.run args 1 (helper check): {code, name?, args?}
-        \\workflow.run args 2 (helper check): {path, name?, args?}
+        \\workflow.run args 1 (helper check): {code, name?, args?, inline?}
+        \\workflow.run args 2 (helper check): {path, name?, args?, inline?}
         \\workflow.run returns data (always): {run, text}
     ,
         con.text,

@@ -450,14 +450,16 @@ pub const TOOLS = [_]Tool{
     .{
         .name = "workflow",
         .description = "Start, resume, or patch a durable workflow run " ++
-            "(action: run, resume, or patch).",
+            "(action: start, run, resume, or patch; inline=true: you run each stage and " ++
+            "end it with deliver{}).",
         .schema_json = "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{" ++
-            "\"action\":{\"type\":\"string\",\"enum\":[\"run\",\"resume\",\"patch\"]}," ++
+            "\"action\":{\"type\":\"string\"," ++
+            "\"enum\":[\"start\",\"run\",\"resume\",\"patch\"]}," ++
             "\"code\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}," ++
             "\"name\":{\"type\":\"string\"},\"args\":{},\"ref\":{\"type\":\"string\"}," ++
-            "\"run\":{\"type\":\"string\"}}}",
+            "\"run\":{\"type\":\"string\"},\"inline\":{\"type\":\"boolean\"}}}",
         .effect = .agents,
-        .fields = &.{ "action", "code", "path", "name", "args", "ref", "run" },
+        .fields = &.{ "action", "code", "path", "name", "args", "ref", "run", "inline" },
         .strict = true,
     },
     .{

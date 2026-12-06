@@ -143,10 +143,12 @@ pub const TAIL =
     "subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> " ++
     "{run,role,text} (inline=true: stage checklist + schema, starts nothing); " ++
     "subagent.list|status|msg|cancel|wait.\n" ++
-    "workflow.run|resume|patch (signature(\"workflow\")).\n" ++
+    "workflow.start (main: async, its end comes as mail)|run (orchestrator)|resume|patch; " ++
+    "inline=true: you run each stage and deliver{} ends it (signature(\"workflow\")).\n" ++
     "done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work " ++
     "ends (never closes a step). " ++
-    "deliver{verb,status,summary,checks?,result?}: main/oracle ends an inline stage.\n" ++
+    "deliver{verb,status,summary,checks?,result?}: main/oracle/orchestrator ends an inline " ++
+    "stage.\n" ++
     \\close{step,checks="claimed"|{{n=1,pass=true},...}}: the owner closes a step (a check per criterion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.
     \\msg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}.
     \\Reads: query{from="steps"|"runs"|"mail"|...}. Also agent.oracle{question,handoff},

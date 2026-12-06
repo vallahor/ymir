@@ -3549,6 +3549,129 @@ fn wake_ready_workflows(scheduler: *Scheduler, effects: *Effects) Error!void {
     }
 }
 
+/// The callbacks of a dry replay: every effect is refused; only the owner's mail is read.
+const DryReplayContext = struct {
+    scheduler: *Scheduler,
+    owner: []const u8,
+
+    fn no_start(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+        _: workflow_runtime.ChildSpec,
+    ) workflow_runtime.CallbackError!workflow_runtime.StartResult {
+        return .{ .refused = "dry replay forbids effects" };
+    }
+    fn no_lookup(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+        _: []const u8,
+    ) workflow_runtime.CallbackError!?workflow_runtime.ChildStatus {
+        return null;
+    }
+    fn no_list(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+    ) workflow_runtime.CallbackError![]const workflow_runtime.ChildStatus {
+        return &.{};
+    }
+    fn no_cleanup(
+        _: ?*anyopaque,
+        _: std.mem.Allocator,
+        _: []const u8,
+    ) workflow_runtime.CallbackError!workflow_journal.Outcome {
+        return .{ .failed = .{
+            .cause = .@"error",
+            .result = "{\"ok\":false,\"error\":\"dry replay forbids effects\"}",
+        } };
+    }
+    fn no_handoff(
+        _: ?*anyopaque,
+        _: std.mem.Allocator,
+        _: []const u8,
+    ) workflow_runtime.CallbackError!workflow_journal.Outcome {
+        return .{ .failed = .{
+            .cause = .@"error",
+            .result = "{\"ok\":false,\"error\":\"dry replay forbids effects\"}",
+        } };
+    }
+    fn read_mail(
+        raw: *anyopaque,
+        mail_arena: std.mem.Allocator,
+    ) workflow_runtime.CallbackError![]const workflow_runtime.MailItem {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        var stmt = self.scheduler.db.prepare(
+            "SELECT id, sender, text, coalesce(kind, ''), coalesce(run, ''), at " ++
+                "FROM mail WHERE recipient = ?1 ORDER BY id ASC LIMIT 256",
+        ) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.Failed;
+        defer stmt.finalize();
+        stmt.bind_text(1, self.owner) catch |e|
+            return if (e == error.OutOfMemory) error.OutOfMemory else error.Failed;
+        var list: std.ArrayList(workflow_runtime.MailItem) = .empty;
+        while (stmt.step() catch |e|
+            return if (e == error.OutOfMemory) error.OutOfMemory else error.Failed)
+        {
+            try list.append(mail_arena, .{
+                .id = stmt.column_int(0),
+                .sender = try mail_arena.dupe(u8, stmt.column_text(1)),
+                .text = try mail_arena.dupe(u8, stmt.column_text(2)),
+                .kind = try mail_arena.dupe(u8, stmt.column_text(3)),
+                .run = try mail_arena.dupe(u8, stmt.column_text(4)),
+                .at = stmt.column_int(5),
+            });
+        }
+        return list.items;
+    }
+};
+
+/// Dry-replays `code` for workflow `owner` with no effects: against its journal for a patch, or
+/// from the start for a new run (C21). Returns the refusal (the line and the reason), or null.
+pub fn dry_run_workflow(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    owner: []const u8,
+    code: []const u8,
+    args_json: []const u8,
+    exec_mode: run_module.ExecMode,
+) Error!?[]const u8 {
+    const gpa = scheduler.gpa;
+    var ctx: DryReplayContext = .{ .scheduler = scheduler, .owner = owner };
+    const verbs = [_]workflow_runtime.VerbHandler{
+        .{
+            .verb = .cleanup,
+            .name = "cleanup",
+            .call = DryReplayContext.no_cleanup,
+            .ctx = &ctx,
+        },
+        .{
+            .verb = .handoff,
+            .name = "handoff",
+            .call = DryReplayContext.no_handoff,
+            .ctx = &ctx,
+        },
+    };
+    var dry = try workflow_runtime.dry_replay(gpa, .{
+        .db = scheduler.db,
+        .owner = owner,
+        .code = code,
+        .args_json = args_json,
+        .now_ms = scheduler.clock.wall_ms(),
+        .callbacks = .{
+            .ctx = &ctx,
+            .start_child = DryReplayContext.no_start,
+            .lookup_child = DryReplayContext.no_lookup,
+            .list_children = DryReplayContext.no_list,
+            .read_mail = DryReplayContext.read_mail,
+        },
+        .verbs = &verbs,
+        .exec_mode = runtime_exec_mode(exec_mode),
+    });
+    defer dry.deinit(gpa);
+    return switch (dry) {
+        .refused => |why| try arena.dupe(u8, why),
+        .ok => null,
+    };
+}
+
 /// Validates `new_code` against the workflow's journal via a side-effect-free dry replay.
 /// On match, replaces `workflow_code`, persists it, and resumes the workflow; returns `null`.
 /// On mismatch or error, leaves the workflow unchanged and returns the refusal text.
@@ -3565,116 +3688,13 @@ pub fn patch_workflow(
     const args_json = try gpa.dupe(u8, run.workflow_args);
     defer gpa.free(args_json);
 
-    const DryCtx = struct {
-        scheduler: *Scheduler,
-        owner: []const u8,
-
-        fn no_start(
-            _: *anyopaque,
-            _: std.mem.Allocator,
-            _: workflow_runtime.ChildSpec,
-        ) workflow_runtime.CallbackError!workflow_runtime.StartResult {
-            return .{ .refused = "dry replay forbids effects" };
-        }
-        fn no_lookup(
-            _: *anyopaque,
-            _: std.mem.Allocator,
-            _: []const u8,
-        ) workflow_runtime.CallbackError!?workflow_runtime.ChildStatus {
-            return null;
-        }
-        fn no_list(
-            _: *anyopaque,
-            _: std.mem.Allocator,
-        ) workflow_runtime.CallbackError![]const workflow_runtime.ChildStatus {
-            return &.{};
-        }
-        fn no_cleanup(
-            _: ?*anyopaque,
-            _: std.mem.Allocator,
-            _: []const u8,
-        ) workflow_runtime.CallbackError!workflow_journal.Outcome {
-            return .{ .failed = .{
-                .cause = .@"error",
-                .result = "{\"ok\":false,\"error\":\"dry replay forbids effects\"}",
-            } };
-        }
-        fn no_handoff(
-            _: ?*anyopaque,
-            _: std.mem.Allocator,
-            _: []const u8,
-        ) workflow_runtime.CallbackError!workflow_journal.Outcome {
-            return .{ .failed = .{
-                .cause = .@"error",
-                .result = "{\"ok\":false,\"error\":\"dry replay forbids effects\"}",
-            } };
-        }
-        fn read_mail(
-            raw: *anyopaque,
-            mail_arena: std.mem.Allocator,
-        ) workflow_runtime.CallbackError![]const workflow_runtime.MailItem {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            var stmt = self.scheduler.db.prepare(
-                "SELECT id, sender, text, coalesce(kind, ''), coalesce(run, ''), at " ++
-                    "FROM mail WHERE recipient = ?1 ORDER BY id ASC LIMIT 256",
-            ) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.Failed;
-            defer stmt.finalize();
-            stmt.bind_text(1, self.owner) catch |e|
-                return if (e == error.OutOfMemory) error.OutOfMemory else error.Failed;
-            var list: std.ArrayList(workflow_runtime.MailItem) = .empty;
-            while (stmt.step() catch |e|
-                return if (e == error.OutOfMemory) error.OutOfMemory else error.Failed)
-            {
-                try list.append(mail_arena, .{
-                    .id = stmt.column_int(0),
-                    .sender = try mail_arena.dupe(u8, stmt.column_text(1)),
-                    .text = try mail_arena.dupe(u8, stmt.column_text(2)),
-                    .kind = try mail_arena.dupe(u8, stmt.column_text(3)),
-                    .run = try mail_arena.dupe(u8, stmt.column_text(4)),
-                    .at = stmt.column_int(5),
-                });
-            }
-            return list.items;
-        }
-    };
-
-    var ctx: DryCtx = .{ .scheduler = scheduler, .owner = owner };
-    const verbs = [_]workflow_runtime.VerbHandler{
-        .{
-            .verb = .cleanup,
-            .name = "cleanup",
-            .call = DryCtx.no_cleanup,
-            .ctx = &ctx,
-        },
-        .{
-            .verb = .handoff,
-            .name = "handoff",
-            .call = DryCtx.no_handoff,
-            .ctx = &ctx,
-        },
-    };
-    var dry = try workflow_runtime.dry_replay(gpa, .{
-        .db = scheduler.db,
-        .owner = owner,
-        .code = new_code,
-        .args_json = args_json,
-        .now_ms = scheduler.clock.wall_ms(),
-        .callbacks = .{
-            .ctx = &ctx,
-            .start_child = DryCtx.no_start,
-            .lookup_child = DryCtx.no_lookup,
-            .list_children = DryCtx.no_list,
-            .read_mail = DryCtx.read_mail,
-        },
-        .verbs = &verbs,
-        .exec_mode = runtime_exec_mode(run.exec_mode),
-    });
-    defer dry.deinit(gpa);
-
-    switch (dry) {
-        .refused => |why| return try arena.dupe(u8, why),
-        .ok => {},
-    }
+    if (try scheduler.dry_run_workflow(
+        arena,
+        owner,
+        new_code,
+        args_json,
+        run.exec_mode,
+    )) |why| return why;
 
     const old_code = try gpa.dupe(u8, scheduler.actor.get(index).workflow_code);
     defer gpa.free(old_code);

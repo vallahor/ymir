@@ -22,8 +22,15 @@ pub const CoordCall = enum {
     plan_start,
     /// `msg{}` to an ended own child: it resumes the child.
     child_resume,
-    /// `workflow{}` and `workflow.run/resume/patch`.
+    /// `workflow{}` and `workflow.resume/patch`: the owner's control of a workflow.
     workflow,
+    /// `workflow.start{}`: main's async workflow; its end comes as mail.
+    workflow_start,
+    /// `workflow.run{}` without inline: the orchestrator's workflow.
+    workflow_run,
+    /// `workflow.run{..., inline=true}` or a leading `--- inline=true`: the caller runs each
+    /// stage and ends it with `deliver{}`.
+    workflow_inline,
     /// `agent.*`.
     agent,
     /// `worker{}`: the control of a started worker.
@@ -42,7 +49,15 @@ pub const CoordCall = enum {
     /// True for a call that starts or resumes a run.
     pub fn starts(call: CoordCall) bool {
         return switch (call) {
-            .start, .plan_start, .child_resume, .workflow, .agent => true,
+            .start,
+            .plan_start,
+            .child_resume,
+            .workflow,
+            .workflow_start,
+            .workflow_run,
+            .workflow_inline,
+            .agent,
+            => true,
             .subagent_inline,
             .subagent_manage,
             .plan,
@@ -115,6 +130,11 @@ pub const RouteRefusal = enum {
     subagent_starts_nothing,
     consultant_starts_nothing,
     oracle_starts_nothing,
+    /// A workflow form the role does not use (C7): main starts with `workflow.start{}` or runs
+    /// inline; the orchestrator runs with `workflow.run{}`.
+    wrong_workflow_form,
+    /// The dry run of a workflow failed before any run was created (C21).
+    workflow_dry_run,
 };
 
 /// What a refusal text names.
@@ -122,7 +142,38 @@ pub const Context = struct {
     role: Role = .main,
     call: CoordCall = .start,
     removed: ?RemovedCall = null,
+    /// workflow_dry_run: the line and the reason of the failure.
+    detail: []const u8 = "",
 };
+
+/// True when the role uses this workflow form; every other call is true.
+fn workflow_form_allowed(role: Role, call: CoordCall) bool {
+    return switch (call) {
+        .workflow_start => role == .main,
+        .workflow_run => role == .orchestrator,
+        .workflow_inline => role == .main or role == .orchestrator,
+        .start,
+        .subagent_inline,
+        .subagent_manage,
+        .plan,
+        .plan_start,
+        .child_resume,
+        .workflow,
+        .agent,
+        .worker,
+        .msg,
+        .done,
+        .deliver,
+        .close,
+        .review,
+        .approval,
+        .decision,
+        .consult,
+        .wait,
+        .handoff,
+        => true,
+    };
+}
 
 /// The start refusal of a role; null: the role starts runs.
 pub fn start_refusal(role: Role) ?RouteRefusal {
@@ -145,7 +196,8 @@ const TABLE: [ROLE_COUNT][CALL_COUNT]bool = table: {
     for (std.enums.values(Role)) |role| {
         for (std.enums.values(CoordCall)) |call| {
             table[@backingInt(role)][@backingInt(call)] =
-                !call.starts() or start_refusal(role) == null;
+                (!call.starts() or start_refusal(role) == null) and
+                workflow_form_allowed(role, call);
         }
     }
     break :table table;
@@ -159,7 +211,10 @@ pub fn allowed(role: Role, call: CoordCall) bool {
 /// The refusal of a call; null: the route admits it.
 pub fn check(role: Role, call: CoordCall) ?RouteRefusal {
     if (allowed(role, call)) return null;
-    if (call.starts()) return start_refusal(role) orelse .not_in_role;
+    if (call.starts()) {
+        if (start_refusal(role)) |refusal| return refusal;
+    }
+    if (!workflow_form_allowed(role, call)) return .wrong_workflow_form;
     return .not_in_role;
 }
 
@@ -172,6 +227,22 @@ pub fn text(arena: Allocator, refusal: RouteRefusal, context: Context) Allocator
         .oracle_starts_nothing => "start refused: an oracle only answers the workers' calls; " ++
             "the main session starts workers",
         .removed => @as(RemovedCall, context.removed orelse .start).refusal_text(),
+        .wrong_workflow_form => switch (context.role) {
+            .main => "workflow.run{} without inline is the orchestrator's form. Use " ++
+                "workflow.start{...} (async; its end comes as mail) or " ++
+                "workflow.run{..., inline=true} (you run each stage and end it with deliver{}).",
+            .orchestrator => "workflow.start{} is the main session's form. Use " ++
+                "workflow.run{...} or workflow.run{..., inline=true}.",
+            .worker, .reviewer, .specialist, .consultant, .oracle, .workflow => try arena.print(
+                "{t}: not a {t} call. workflow.start{{...}} is for the main session; " ++
+                    "workflow.run{{...}} is for an orchestrator.",
+                .{ context.call, context.role },
+            ),
+        },
+        .workflow_dry_run => try arena.print(
+            "workflow: the dry run failed, so nothing started: {s}",
+            .{context.detail},
+        ),
         .not_in_role => not_in_role: {
             var out: std.Io.Writer.Allocating = .init(arena);
             const writer = &out.writer;
@@ -196,12 +267,23 @@ pub fn text(arena: Allocator, refusal: RouteRefusal, context: Context) Allocator
 test "route: table rows per role" {
     const testing = std.testing;
     // The calls each role may not make; every other call is allowed.
-    const STARTS = [_]CoordCall{ .start, .plan_start, .child_resume, .workflow, .agent };
-    const NONE = [_]CoordCall{};
+    const STARTS = [_]CoordCall{
+        .start,
+        .plan_start,
+        .child_resume,
+        .workflow,
+        .workflow_start,
+        .workflow_run,
+        .workflow_inline,
+        .agent,
+    };
+    const MAIN = [_]CoordCall{.workflow_run};
+    const ORCHESTRATOR = [_]CoordCall{.workflow_start};
+    const WORKFLOW = [_]CoordCall{ .workflow_start, .workflow_run, .workflow_inline };
     const rows = .{
-        .{ Role.main, &NONE },
-        .{ Role.orchestrator, &NONE },
-        .{ Role.workflow, &NONE },
+        .{ Role.main, &MAIN },
+        .{ Role.orchestrator, &ORCHESTRATOR },
+        .{ Role.workflow, &WORKFLOW },
         .{ Role.worker, &STARTS },
         .{ Role.reviewer, &STARTS },
         .{ Role.specialist, &STARTS },
@@ -235,6 +317,18 @@ test "route: table rows per role" {
     for ([_]Role{ .main, .orchestrator, .workflow }) |role| {
         try testing.expectEqual(@as(?RouteRefusal, null), start_refusal(role));
     }
+    // C7: main has no plain workflow.run, an orchestrator no workflow.start; both run inline.
+    const WRONG: ?RouteRefusal = .wrong_workflow_form;
+    try testing.expectEqual(WRONG, check(.main, .workflow_run));
+    try testing.expectEqual(WRONG, check(.orchestrator, .workflow_start));
+    try testing.expectEqual(@as(?RouteRefusal, null), check(.main, .workflow_start));
+    try testing.expectEqual(@as(?RouteRefusal, null), check(.main, .workflow_inline));
+    try testing.expectEqual(@as(?RouteRefusal, null), check(.orchestrator, .workflow_run));
+    try testing.expectEqual(@as(?RouteRefusal, null), check(.orchestrator, .workflow_inline));
+    try testing.expectEqual(
+        @as(?RouteRefusal, .subagent_starts_nothing),
+        check(.worker, .workflow_start),
+    );
 }
 
 test "route: refusal texts" {
@@ -273,5 +367,20 @@ test "route: refusal texts" {
     try testing.expectEqualStrings(
         "consult{} is removed. Use agent.oracle{question=..., handoff=...}.",
         try text(arena, .removed, .{ .removed = RemovedCall.parse_global("consult").? }),
+    );
+    try testing.expectEqualStrings(
+        "workflow.run{} without inline is the orchestrator's form. Use " ++
+            "workflow.start{...} (async; its end comes as mail) or " ++
+            "workflow.run{..., inline=true} (you run each stage and end it with deliver{}).",
+        try text(arena, .wrong_workflow_form, .{ .role = .main, .call = .workflow_run }),
+    );
+    try testing.expectEqualStrings(
+        "workflow.start{} is the main session's form. Use " ++
+            "workflow.run{...} or workflow.run{..., inline=true}.",
+        try text(arena, .wrong_workflow_form, .{ .role = .orchestrator, .call = .workflow_start }),
+    );
+    try testing.expectEqualStrings(
+        "workflow: the dry run failed, so nothing started: workflow:2: boom",
+        try text(arena, .workflow_dry_run, .{ .detail = "workflow:2: boom" }),
     );
 }

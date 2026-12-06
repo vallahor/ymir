@@ -15,6 +15,7 @@ const red_green = @import("red_green.zig");
 const actor_module = @import("actor.zig");
 const limits_module = @import("limits.zig");
 const peer = @import("../policy/peer.zig");
+const route_module = @import("route.zig");
 
 const Run = run_module.Run;
 const Db = db_module.Db;
@@ -33,6 +34,8 @@ pub const Kind = enum {
     pause,
     @"resume",
     workflow_patch,
+    /// The result of the open inline stage of workflow `id` (`deliver{}`).
+    workflow_deliver,
     cleanup,
     report,
     model,
@@ -109,6 +112,26 @@ pub const Request = struct {
     dry: bool = true,
     /// peer_resolve / peer_sessions: optional project id or root path.
     project: []const u8 = "",
+    /// workflow_deliver: the verb of the stage; `text` holds its result as JSON.
+    verb: ?run_module.TaskKind = null,
+};
+
+/// Where an inline workflow stands after a start or a `deliver{}`.
+pub const InlineReply = union(enum) {
+    /// The next stage that the caller runs and ends with `deliver{}`.
+    stage: Stage,
+    /// The workflow ended; its result.
+    done: []const u8,
+    /// The workflow failed; its error.
+    failed: []const u8,
+    /// The workflow waits on a child or a timer; its end comes as mail.
+    waiting,
+
+    pub const Stage = struct {
+        seq: u32,
+        kind: run_module.TaskKind,
+        task: []const u8,
+    };
 };
 
 pub const Reply = struct {
@@ -119,7 +142,30 @@ pub const Reply = struct {
     peer_resolve: ?peer.ResolveResult = null,
     peer_projects: ?[]const peer.ProjectRow = null,
     peer_sessions: ?peer.SessionsResult = null,
+    /// start of an inline_local workflow and workflow_deliver: the next stage or the end.
+    inline_state: ?InlineReply = null,
 };
+
+/// The state of inline workflow `id` after a start or a delivered stage.
+fn inline_state(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    id: []const u8,
+) std.mem.Allocator.Error!InlineReply {
+    const index = scheduler.actor.find(id) orelse return .{ .failed = "no such run" };
+    const run = scheduler.actor.get(index);
+    switch (run.state) {
+        .done => return .{ .done = try arena.dupe(u8, run.result) },
+        .failed, .cancelled, .died => return .{ .failed = try arena.dupe(u8, run.@"error") },
+        .sleeping, .queued, .running => {},
+    }
+    const stage = scheduler.active_inline_stage(id) orelse return .waiting;
+    return .{ .stage = .{
+        .seq = stage.step_seq,
+        .kind = stage.kind,
+        .task = try arena.dupe(u8, stage.task),
+    } };
+}
 
 pub const HousekeepReply = struct { text: []const u8, details_json: []const u8 = "" };
 
@@ -271,7 +317,8 @@ pub fn answer(
     const has_extra = reply.housekeep != null or
         reply.peer_resolve != null or
         reply.peer_projects != null or
-        reply.peer_sessions != null;
+        reply.peer_sessions != null or
+        reply.inline_state != null;
     const text = if (has_extra)
         try std.json.Stringify.valueAlloc(arena, reply, .{ .emit_null_optional_fields = false })
     else
@@ -329,6 +376,19 @@ fn handle(
             if (run.id.len == 0) return .{ .ok = false, .@"error" = "start needs a run id" };
             if (scheduler.actor.find(run.id) != null)
                 return .{ .ok = false, .@"error" = "run id in use" };
+            // C21: a workflow that fails its dry run starts nothing and creates no run.
+            if (run.role == .workflow) {
+                if (try scheduler.dry_run_workflow(
+                    arena,
+                    run.id,
+                    run.workflow_code,
+                    run.workflow_args,
+                    run.exec_mode,
+                )) |why| return .{
+                    .ok = false,
+                    .@"error" = try route_module.text(arena, .workflow_dry_run, .{ .detail = why }),
+                };
+            }
             const owned = try run.clone(scheduler.gpa);
             _ = scheduler.start(owned) catch |err| switch (err) {
                 error.LimitRefused => return .{
@@ -337,7 +397,38 @@ fn handle(
                 },
                 else => |e| return e,
             };
+            if (run.role == .workflow and run.exec_mode == .inline_local) return .{
+                .ok = true,
+                .id = run.id,
+                .inline_state = try inline_state(scheduler, arena, run.id),
+            };
             return .{ .ok = true, .id = run.id };
+        },
+        .workflow_deliver => {
+            const verb = request.verb orelse return .{
+                .ok = false,
+                .@"error" = "deliver{}: verb is required",
+            };
+            var delivered = scheduler.deliver_inline_stage(
+                request.id,
+                sender,
+                verb,
+                .{ .done = request.text },
+                scheduler.clock.wall_ms(),
+            ) catch |err| return .{ .ok = false, .@"error" = switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NotFound, error.NotOwner => "deliver{}: no such workflow",
+                error.WorkflowNotLive => "deliver{}: the workflow has ended",
+                error.NoOpenStage, error.NotRunning => "deliver{}: the workflow has no open stage",
+                error.VerbMismatch => "deliver{}: the verb is not the verb of the open stage",
+                else => try arena.print("deliver{{}}: the stage was not saved ({t})", .{err}),
+            } };
+            delivered.deinit(scheduler.gpa);
+            return .{
+                .ok = true,
+                .id = request.id,
+                .inline_state = try inline_state(scheduler, arena, request.id),
+            };
         },
         .cancel, .pause, .@"resume" => {
             // A live row that no entry holds is adopted first, not refused.
