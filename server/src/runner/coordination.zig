@@ -36,6 +36,7 @@ const backlog = @import("../workers/backlog.zig");
 const risk_review = @import("../workers/risk_review.zig");
 const git_facts = @import("../workers/git_facts.zig");
 const branch_ledger = @import("../workers/branch_ledger.zig");
+const created_paths = @import("../workers/created_paths.zig");
 const red_green = @import("../workers/red_green.zig");
 const Status = @import("../workers/status.zig");
 const limits_module = @import("../workers/limits.zig");
@@ -6304,10 +6305,14 @@ const BranchArgs = struct {
     run: ?[]const u8 = null,
     disposition: ?[]const u8 = null,
     reason: ?[]const u8 = null,
+    prune: ?bool = null,
+    runs: ?[]const []const u8 = null,
+    confirm: ?bool = null,
 };
 
 /// branch{run=ID, disposition="held_for_user"|"rejected"|"superseded", reason=TEXT}: sets a
 /// branch ledger disposition with a reason.
+/// branch{prune=true, run?|runs?, confirm?}: lists or deletes stored branch bundles.
 fn branch_call(
     coordination: *Coordination,
     arena: Allocator,
@@ -6316,6 +6321,9 @@ fn branch_call(
     const usage = comptime helpers_module.SPECS.get(.branch).usage;
     const args = parse_args(BranchArgs, arena, args_json) catch |err|
         return bad_args(arena, .branch, err);
+    if (args.prune != null or args.runs != null or args.confirm != null) {
+        return coordination.branch_prune_call(arena, args);
+    }
     const run_id = args.run orelse return .{
         .text = "branch: run is required; " ++ usage,
         .failed = true,
@@ -6377,6 +6385,247 @@ fn branch_call(
     const details = try std.json.Stringify.valueAlloc(arena, .{
         .run = run_id,
         .disposition = @tagName(disp),
+        .text = summary,
+    }, .{});
+    return .{ .text = summary, .details_json = details };
+}
+
+fn format_bundle_age(arena: Allocator, now_ms: i64, at_ms: i64) Allocator.Error![]const u8 {
+    const age_ms: i64 = if (now_ms > at_ms) now_ms - at_ms else 0;
+    if (age_ms >= std.time.ms_per_day) {
+        return arena.print("{d}d", .{@divFloor(age_ms, std.time.ms_per_day)});
+    }
+    if (age_ms >= std.time.ms_per_hour) {
+        return arena.print("{d}h", .{@divFloor(age_ms, std.time.ms_per_hour)});
+    }
+    if (age_ms >= std.time.ms_per_min) {
+        return arena.print("{d}m", .{@divFloor(age_ms, std.time.ms_per_min)});
+    }
+    return arena.print("{d}s", .{@divFloor(age_ms, std.time.ms_per_s)});
+}
+
+fn branch_prune_call(
+    coordination: *Coordination,
+    arena: Allocator,
+    args: BranchArgs,
+) Allocator.Error!catalog_module.Result {
+    const usage = comptime helpers_module.SPECS.get(.branch).usage;
+    if (args.prune != true) return .{
+        .text = "branch: prune=true is required with runs or confirm; " ++ usage,
+        .failed = true,
+    };
+    if (args.disposition != null or args.reason != null) return .{
+        .text = "branch: prune takes no disposition or reason; " ++ usage,
+        .failed = true,
+    };
+    if (args.run != null and args.runs != null) return .{
+        .text = "branch: use run or runs, not both; " ++ usage,
+        .failed = true,
+    };
+    if (args.runs) |runs| {
+        if (runs.len == 0) return .{
+            .text = "branch: runs must not be empty; " ++
+                "omit runs to delete rejected/superseded bundles",
+            .failed = true,
+        };
+    }
+    const confirm = args.confirm orelse false;
+    if (confirm and coordination.coordinator.caller.role != .main) return .{
+        .text = "branch prune: only the main session deletes branch bundles; " ++
+            "ask your supervisor (msg) if you need one removed",
+        .failed = true,
+    };
+
+    const stored = branch_ledger.list_bundles(coordination.db, coordination.io, arena) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{
+                .text = try arena.print("branch prune: database error ({t})", .{err}),
+                .failed = true,
+            },
+        };
+
+    var selected: std.ArrayList(branch_ledger.StoredBundle) = .empty;
+    if (args.run) |wanted| {
+        var found = false;
+        for (stored) |item| {
+            if (std.mem.eql(u8, item.run, wanted)) {
+                try selected.append(arena, item);
+                found = true;
+                break;
+            }
+        }
+        if (!found) return .{
+            .text = try arena.print("branch prune: no stored bundle for run {s}", .{wanted}),
+            .failed = true,
+        };
+    } else if (args.runs) |wanted_runs| {
+        for (wanted_runs) |wanted| {
+            var found = false;
+            for (stored) |item| {
+                if (std.mem.eql(u8, item.run, wanted)) {
+                    try selected.append(arena, item);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return .{
+                .text = try arena.print("branch prune: no stored bundle for run {s}", .{wanted}),
+                .failed = true,
+            };
+        }
+    } else {
+        try selected.appendSlice(arena, stored);
+    }
+
+    const explicit_selection = args.run != null or args.runs != null;
+    const now = coordination.clock.wall_ms();
+    if (!confirm) {
+        return branch_prune_list_result(arena, selected.items, now);
+    }
+
+    var deleted_runs: std.ArrayList([]const u8) = .empty;
+    var bytes_freed: u64 = 0;
+    var kept_count: usize = 0;
+    for (selected.items) |item| {
+        if (!explicit_selection and !item.disposition.auto_prunable()) {
+            kept_count += 1;
+            continue;
+        }
+        const pruned = branch_ledger.prune_one(
+            coordination.db,
+            coordination.io,
+            coordination.root,
+            item,
+            .user,
+            now,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{
+                .text = try arena.print("branch prune: database error ({t})", .{err}),
+                .failed = true,
+            },
+        };
+        if (pruned) {
+            try deleted_runs.append(arena, item.run);
+            bytes_freed += item.size;
+        }
+    }
+    const summary = if (deleted_runs.items.len == 0 and kept_count == 0)
+        "branch prune: no stored bundles"
+    else if (kept_count > 0)
+        try arena.print(
+            "branch prune: deleted {d} {s} ({d} bytes); kept {d} held/open {s}",
+            .{
+                deleted_runs.items.len,
+                if (deleted_runs.items.len == 1) "bundle" else "bundles",
+                bytes_freed,
+                kept_count,
+                if (kept_count == 1) "bundle" else "bundles",
+            },
+        )
+    else
+        try arena.print(
+            "branch prune: deleted {d} {s} ({d} bytes)",
+            .{
+                deleted_runs.items.len,
+                if (deleted_runs.items.len == 1) "bundle" else "bundles",
+                bytes_freed,
+            },
+        );
+    const details = try std.json.Stringify.valueAlloc(arena, .{
+        .pruned = true,
+        .deleted = deleted_runs.items.len,
+        .kept = kept_count,
+        .bytes_freed = bytes_freed,
+        .runs = deleted_runs.items,
+        .text = summary,
+    }, .{});
+    return .{ .text = summary, .details_json = details };
+}
+
+fn branch_prune_list_result(
+    arena: Allocator,
+    items: []const branch_ledger.StoredBundle,
+    now_ms: i64,
+) Allocator.Error!catalog_module.Result {
+    const DetailItem = struct {
+        run: []const u8,
+        branch: []const u8,
+        tip: []const u8,
+        disposition: []const u8,
+        size: u64,
+        age_ms: i64,
+        missing: bool,
+        auto_prunable: bool,
+    };
+    if (items.len == 0) {
+        const empty_msg = "branch prune: no stored bundles";
+        const details = try std.json.Stringify.valueAlloc(arena, .{
+            .pruned = false,
+            .count = @as(usize, 0),
+            .kept = @as(usize, 0),
+            .total_bytes = @as(u64, 0),
+            .bundles = &[_]DetailItem{},
+            .text = empty_msg,
+        }, .{});
+        return .{ .text = empty_msg, .details_json = details };
+    }
+    var detail_items: std.ArrayList(DetailItem) = .empty;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var total_bytes: u64 = 0;
+    var kept_count: usize = 0;
+    for (items) |item| {
+        const age_ms: i64 = if (now_ms > item.at) now_ms - item.at else 0;
+        const age_text = try format_bundle_age(arena, now_ms, item.at);
+        const auto_prunable = item.disposition.auto_prunable();
+        const marker: []const u8 = if (auto_prunable)
+            ""
+        else if (item.disposition == .held_for_user)
+            " (kept: held)"
+        else
+            " (kept: open)";
+        if (!auto_prunable) kept_count += 1;
+        total_bytes +|= item.size;
+        try detail_items.append(arena, .{
+            .run = item.run,
+            .branch = item.branch,
+            .tip = item.tip,
+            .disposition = @tagName(item.disposition),
+            .size = item.size,
+            .age_ms = age_ms,
+            .missing = item.missing,
+            .auto_prunable = auto_prunable,
+        });
+        out.writer.print(
+            "{s}  {s}  {s}  {t}  {d} B  {s}{s}\n",
+            .{ item.run, item.branch, item.tip, item.disposition, item.size, age_text, marker },
+        ) catch return error.OutOfMemory;
+    }
+    if (kept_count > 0) {
+        out.writer.print(
+            "total: {d} {s} ({d} bytes). Pass confirm=true to delete rejected/superseded " ++
+                "({d} kept unless named by run/runs).",
+            .{
+                items.len,
+                if (items.len == 1) "bundle" else "bundles",
+                total_bytes,
+                kept_count,
+            },
+        ) catch return error.OutOfMemory;
+    } else {
+        out.writer.print(
+            "total: {d} {s} ({d} bytes). Pass confirm=true to delete.",
+            .{ items.len, if (items.len == 1) "bundle" else "bundles", total_bytes },
+        ) catch return error.OutOfMemory;
+    }
+    const summary = out.written();
+    const details = try std.json.Stringify.valueAlloc(arena, .{
+        .pruned = false,
+        .count = items.len,
+        .kept = kept_count,
+        .total_bytes = total_bytes,
+        .bundles = detail_items.items,
         .text = summary,
     }, .{});
     return .{ .text = summary, .details_json = details };
@@ -7979,7 +8228,22 @@ fn seed_context(context: *anyopaque, arena: Allocator, id: []const u8) Coordinat
     const coordination: *Coordination = @ptrCast(@alignCast(context));
     if (coordination.session_db.len == 0 or coordination.root.len == 0) return error.NoContext;
     const folder = try paths.run_file(arena, .native, coordination.root, .run, id);
+    const existed = if (std.Io.Dir.cwd().statFile(
+        coordination.io,
+        folder,
+        .{ .follow_symlinks = false },
+    )) |_| true else |_| false;
     try std.Io.Dir.cwd().createDirPath(coordination.io, folder);
+    if (!existed) {
+        created_paths.record_in_project(
+            coordination.io,
+            coordination.root,
+            id,
+            .run_folder,
+            folder,
+            coordination.clock.wall_ms(),
+        );
+    }
     const target = try arena.dupeSentinel(
         u8,
         try paths.join(arena, .native, &.{ folder, "session.db" }),
@@ -16400,4 +16664,320 @@ test "runner coordination: KEEP-A4 reviewer notice and answer name verdict route
     try db_module.result_put(sched_db, "yw_rev_a4_cut", clock.wall + 1, short_data);
     const answer_short = (try coord.handoff(arena)) orelse return error.MissingReport;
     try testing.expect(std.mem.find(u8, answer_short, "Full verdict:") == null);
+}
+fn write_test_bundle(
+    io: Io,
+    arena: Allocator,
+    root: []const u8,
+    run_id: []const u8,
+    size: usize,
+) ![]const u8 {
+    const run_dir = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "runs", run_id });
+    try Io.Dir.cwd().createDirPath(io, run_dir);
+    var bbuf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const bpath = branch_ledger.bundle_path_for(&bbuf, root, run_id) orelse
+        return error.PathTooLong;
+    const owned = try arena.dupe(u8, bpath);
+    const data = try arena.alloc(u8, size);
+    @memset(data, 'x');
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = owned, .data = data });
+    return owned;
+}
+
+fn test_bundle_exists(io: Io, path: []const u8) bool {
+    _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
+    return true;
+}
+
+test "runner coordination: KEEP-A13 branch prune list does not delete" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 50 * std.time.ms_per_day };
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_a13", .session = "s_a13", .cwd = root, .role = .main },
+    });
+    defer coord.deinit();
+
+    const p1 = try write_test_bundle(io, arena, root, "yw_list_1", 321);
+    const p_held = try write_test_bundle(io, arena, root, "yw_list_held", 100);
+    const p_open = try write_test_bundle(io, arena, root, "yw_list_open", 200);
+    try branch_ledger.record_run_end(
+        coord.db,
+        "yw_list_1",
+        "ymir/list-1",
+        "sha_list_1",
+        2,
+        clock.wall - 5 * std.time.ms_per_day,
+    );
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_list_1", p1));
+    try testing.expect(try branch_ledger.set_disposition(
+        coord.db,
+        io,
+        "yw_list_1",
+        .rejected,
+        "sup:s_a13",
+        "not needed",
+        clock.wall - 5 * std.time.ms_per_day,
+    ));
+    try branch_ledger.record_run_end(
+        coord.db,
+        "yw_list_held",
+        "ymir/list-held",
+        "sha_held",
+        1,
+        clock.wall - 2 * std.time.ms_per_day,
+    );
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_list_held", p_held));
+    try testing.expect(try branch_ledger.set_disposition(
+        coord.db,
+        io,
+        "yw_list_held",
+        .held_for_user,
+        "sup:s_a13",
+        "keep for user",
+        clock.wall - 2 * std.time.ms_per_day,
+    ));
+    try branch_ledger.record_run_end(
+        coord.db,
+        "yw_list_open",
+        "ymir/list-open",
+        "sha_open",
+        1,
+        clock.wall - std.time.ms_per_day,
+    );
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_list_open", p_open));
+
+    const res = try coord.branch_call(arena, "{\"prune\":true}");
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "yw_list_1") != null);
+    try testing.expect(std.mem.find(u8, res.text, "ymir/list-1") != null);
+    try testing.expect(std.mem.find(u8, res.text, "sha_list_1") != null);
+    try testing.expect(std.mem.find(u8, res.text, "rejected") != null);
+    try testing.expect(std.mem.find(u8, res.text, "321") != null);
+    try testing.expect(std.mem.find(u8, res.text, "5d") != null);
+    try testing.expect(std.mem.find(u8, res.text, "(kept: held)") != null);
+    try testing.expect(std.mem.find(u8, res.text, "(kept: open)") != null);
+    try testing.expect(std.mem.find(u8, res.text, "2 kept unless named") != null);
+    try testing.expect(test_bundle_exists(io, p1));
+    try testing.expect(test_bundle_exists(io, p_held));
+    try testing.expect(test_bundle_exists(io, p_open));
+
+    const row = (try branch_ledger.get(coord.db, arena, "yw_list_1")) orelse
+        return error.MissingRow;
+    try testing.expectEqualStrings(p1, row.bundle);
+    const events = try branch_ledger.list_events(coord.db, arena, null);
+    try testing.expectEqual(@as(usize, 0), events.len);
+}
+
+test "runner coordination: KEEP-A13 branch prune confirm deletes and records events" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 50 * std.time.ms_per_day };
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_a13", .session = "s_a13", .cwd = root, .role = .main },
+    });
+    defer coord.deinit();
+
+    const p_rej = try write_test_bundle(io, arena, root, "yw_del_rej", 111);
+    const p_sup = try write_test_bundle(io, arena, root, "yw_del_sup", 222);
+    const p_held = try write_test_bundle(io, arena, root, "yw_del_held", 333);
+    const p_pend = try write_test_bundle(io, arena, root, "yw_del_pend", 444);
+
+    try branch_ledger.record_run_end(coord.db, "yw_del_rej", "ymir/dr", "sha_dr", 1, clock.wall);
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_del_rej", p_rej));
+    try testing.expect(try branch_ledger.set_disposition(
+        coord.db,
+        io,
+        "yw_del_rej",
+        .rejected,
+        "sup:s_a13",
+        "rejected",
+        clock.wall,
+    ));
+
+    try branch_ledger.record_run_end(coord.db, "yw_del_sup", "ymir/ds", "sha_ds", 1, clock.wall);
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_del_sup", p_sup));
+    try testing.expect(try branch_ledger.set_disposition(
+        coord.db,
+        io,
+        "yw_del_sup",
+        .superseded,
+        "sup:s_a13",
+        "superseded",
+        clock.wall,
+    ));
+
+    try branch_ledger.record_run_end(coord.db, "yw_del_held", "ymir/dh", "sha_dh", 1, clock.wall);
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_del_held", p_held));
+    try testing.expect(try branch_ledger.set_disposition(
+        coord.db,
+        io,
+        "yw_del_held",
+        .held_for_user,
+        "sup:s_a13",
+        "held",
+        clock.wall,
+    ));
+
+    try branch_ledger.record_run_end(coord.db, "yw_del_pend", "ymir/dp", "sha_dp", 1, clock.wall);
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_del_pend", p_pend));
+
+    // Bare confirm deletes only rejected and superseded; held_for_user and merge_pending stay.
+    const r_bare = try coord.branch_call(arena, "{\"prune\":true,\"confirm\":true}");
+    try testing.expect(!r_bare.failed);
+    try testing.expect(std.mem.find(u8, r_bare.text, "deleted 2 bundles (333 bytes)") != null);
+    try testing.expect(std.mem.find(u8, r_bare.text, "kept 2") != null);
+    try testing.expect(!test_bundle_exists(io, p_rej));
+    try testing.expect(!test_bundle_exists(io, p_sup));
+    try testing.expect(test_bundle_exists(io, p_held));
+    try testing.expect(test_bundle_exists(io, p_pend));
+
+    const events_rej = try branch_ledger.list_events(coord.db, arena, "yw_del_rej");
+    try testing.expectEqual(@as(usize, 1), events_rej.len);
+    try testing.expectEqualStrings("ymir/dr", events_rej[0].branch);
+    try testing.expectEqualStrings("sha_dr", events_rej[0].tip);
+    try testing.expectEqual(@as(u64, 111), events_rej[0].size);
+    try testing.expectEqual(branch_ledger.PruneReason.user, events_rej[0].reason);
+
+    const events_held_before = try branch_ledger.list_events(coord.db, arena, "yw_del_held");
+    try testing.expectEqual(@as(usize, 0), events_held_before.len);
+
+    // Naming a held run deletes it and records a user event; merge_pending still stays.
+    const r_named = try coord.branch_call(
+        arena,
+        "{\"prune\":true,\"run\":\"yw_del_held\",\"confirm\":true}",
+    );
+    try testing.expect(!r_named.failed);
+    try testing.expect(!test_bundle_exists(io, p_held));
+    try testing.expect(test_bundle_exists(io, p_pend));
+
+    const events_held = try branch_ledger.list_events(coord.db, arena, "yw_del_held");
+    try testing.expectEqual(@as(usize, 1), events_held.len);
+    try testing.expectEqualStrings("ymir/dh", events_held[0].branch);
+    try testing.expectEqualStrings("sha_dh", events_held[0].tip);
+    try testing.expectEqual(@as(u64, 333), events_held[0].size);
+    try testing.expectEqual(branch_ledger.PruneReason.user, events_held[0].reason);
+}
+
+test "runner coordination: KEEP-A13 worker refused on branch prune delete" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 50 * std.time.ms_per_day };
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "yw_worker_1", .session = "s_a13", .cwd = root, .role = .worker },
+    });
+    defer coord.deinit();
+
+    const p1 = try write_test_bundle(io, arena, root, "yw_keep_w", 99);
+    try branch_ledger.record_run_end(coord.db, "yw_keep_w", "ymir/kw", "sha_kw", 1, clock.wall);
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_keep_w", p1));
+
+    // Worker cannot delete with confirm=true.
+    const denied = try coord.branch_call(arena, "{\"prune\":true,\"confirm\":true}");
+    try testing.expect(denied.failed);
+    try testing.expect(std.mem.find(u8, denied.text, "only the main session") != null);
+    try testing.expect(test_bundle_exists(io, p1));
+    const events_after_deny = try branch_ledger.list_events(coord.db, arena, null);
+    try testing.expectEqual(@as(usize, 0), events_after_deny.len);
+
+    // Listing remains open.
+    const listed = try coord.branch_call(arena, "{\"prune\":true}");
+    try testing.expect(!listed.failed);
+    try testing.expect(std.mem.find(u8, listed.text, "yw_keep_w") != null);
+}
+
+test "runner coordination: seed_context records created run_folder and skips existing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const local_dir = try std.fs.path.join(arena, &.{ root, ".ymir/local" });
+    try Io.Dir.cwd().createDirPath(io, local_dir);
+    const db_path = try std.fs.path.joinZ(arena, &.{ local_dir, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ local_dir, "planner.db" });
+    const src_session = try std.fs.path.joinZ(arena, &.{ local_dir, "caller_session.db" });
+
+    var refusal: store.Refusal = .{};
+    var sched_db = try store.open(.project, db_path, .read_write, &refusal);
+    defer sched_db.close();
+    var p_db = try store.open(.planner, planner_path, .read_write, &refusal);
+    defer p_db.close();
+    var s_db = try store.open(.session, src_session, .read_write, &refusal);
+    try store.ensure(s_db, schema.in_place.agent_message, &refusal);
+    s_db.close();
+
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .session_db = src_session,
+        .root = root,
+        .caller = .{ .id = "sup:s_seed", .session = "s_seed", .cwd = root },
+    });
+    defer coord.deinit();
+
+    // 1. Fresh consult run folder is created by seed_context and recorded as open run_folder.
+    try seed_context(&coord, arena, "yw_seed_new");
+    const new_rows = try created_paths.list_open(sched_db, arena, "yw_seed_new");
+    try testing.expectEqual(@as(usize, 1), new_rows.len);
+    const expected = try paths.run_file(arena, .native, root, .run, "yw_seed_new");
+    try testing.expectEqual(created_paths.Kind.run_folder, new_rows[0].kind);
+    try testing.expectEqualStrings(expected, new_rows[0].path);
+    try testing.expectEqual(@as(?i64, null), new_rows[0].removed_at);
+
+    // 2. Pre-existing run folder is NOT recorded as created.
+    const pre_folder = try paths.run_file(arena, .native, root, .run, "yw_seed_pre");
+    try Io.Dir.cwd().createDirPath(io, pre_folder);
+    try seed_context(&coord, arena, "yw_seed_pre");
+    const pre_rows = try created_paths.list_open(sched_db, arena, "yw_seed_pre");
+    try testing.expectEqual(@as(usize, 0), pre_rows.len);
 }

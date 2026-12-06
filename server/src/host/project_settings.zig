@@ -61,6 +61,28 @@ fn read_idle_alarm(h: *host.Host, root: []const u8) !u32 {
     return layers.idle_alarm_min(arena, &loaded.stack);
 }
 
+/// Retention age in days for automatic pruning of stored data.
+pub fn retention_days(h: *host.Host, root: []const u8) u32 {
+    return read_retention_days(h, root) catch |err| {
+        std.log.warn("workers: cannot read retention_days: {t}", .{err});
+        return table.RETENTION_DEFAULT_DAYS;
+    };
+}
+
+fn read_retention_days(h: *host.Host, root: []const u8) !u32 {
+    var memory: std.heap.ArenaAllocator = .init(h.gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const loaded = try files.load(
+        arena,
+        h.io,
+        .cwd(),
+        try settings_files(h, root),
+        try project_tree(h, root),
+    );
+    return layers.retention_days(arena, &loaded.stack);
+}
+
 fn settings_files(h: *host.Host, root: []const u8) !files.Files {
     const arena = h.arena.allocator();
     return .{

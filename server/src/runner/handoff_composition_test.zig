@@ -366,7 +366,7 @@ fn expect_checkout_request(
     };
     for (noise) |part| try testing.expect(std.mem.find(u8, evidence, part) == null);
     const has_body = std.mem.find(u8, evidence, REVIEW_MARKER) != null;
-    try testing.expectEqual(row.agent == .reviewer, has_body);
+    try testing.expectEqual(row.role == .reviewer, has_body);
 }
 
 const Case = struct {

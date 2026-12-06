@@ -595,10 +595,11 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{id, state, text}",
     },
     .branch = .{
-        .fields = &.{ "run", "disposition", "reason" },
+        .fields = &.{ "run", "disposition", "reason", "prune", "runs", "confirm" },
         .usage = "branch{run=ID, disposition=\"held_for_user\"|\"rejected\"|\"superseded\", " ++
-            "reason=TEXT}",
-        .returns = "{run, disposition, text}",
+            "reason=TEXT} or branch{prune=true, run?|runs?, confirm?}",
+        .returns = "{run?, disposition?, pruned?, count?, deleted?, total_bytes?, " ++
+            "bytes_freed?, bundles?, runs?, text}",
     },
     .request = .{
         .fields = &.{
