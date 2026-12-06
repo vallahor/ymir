@@ -388,6 +388,7 @@ fn owner_helper_call(
         .review => coordination.review(arena, args_json),
         .wait => coordination.wait_helper(arena, args_json, stop),
         .query => coordination.query(arena, args_json),
+        .changes => coordination.changes_call(arena, args_json),
         .db => db_read.db(
             coordination.coordinator.query_place(),
             coordination.io,
@@ -2862,6 +2863,14 @@ fn query(
 ) Allocator.Error!catalog_module.Result {
     coordination.coordinator.backlog_project = coordination.backlog_project;
     return coordination.coordinator.call(arena, .query, args_json);
+}
+
+fn changes_call(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    return coordination.coordinator.call(arena, .changes, args_json);
 }
 
 /// The entry of a main session, which has no run row: me() in the session, and the parent()
@@ -19440,4 +19449,77 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     try testing.expectEqual(planner.StepState.done, after_plan.steps[0].state);
     try testing.expectEqual(@as(?bool, true), after_plan.steps[0].criteria[0].pass);
     try testing.expectEqual(@as(?bool, true), after_plan.steps[0].criteria[1].pass);
+}
+
+test "runner coordination: changes{} returns subtree items, pins help and advances cursor" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 5000 };
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_chg", .session = "s_chg", .cwd = "", .role = .main },
+    });
+    defer coord.deinit();
+
+    var child: run_module.Run = .{
+        .id = "yw_chg_1",
+        .parent = "sup:s_chg",
+        .state = .done,
+        .created_ms = 1000,
+        .ended_ms = 2000,
+    };
+    try db_module.run_put(coord.db, gpa, &child, "s_chg", null);
+    try db_module.result_put(
+        coord.db,
+        "yw_chg_1",
+        2000,
+        \\{"status":"pass","summary":"ok","line":"pass · done","kind":"code"}
+        ,
+    );
+    const mail_id = try db_module.mail_send(coord.db, .{
+        .event_kind = .message,
+        .sender = "yw_chg_1",
+        .recipient = "sup:s_chg",
+        .text = "finished\nmore details",
+    }, 3000);
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    const first = try Coordination.helper_call(&coord, arena, .changes, "{}", &stop);
+    try testing.expect(!first.failed);
+    const expected = try arena.print(
+        "run yw_chg_1 done · pass · done\n" ++
+            "mail #{d} from yw_chg_1: finished\n" ++
+            "cursor 3000:mail:{d}",
+        .{ mail_id, mail_id },
+    );
+    try testing.expectEqualStrings(expected, first.text);
+
+    // Second call with no new events returns "no changes" with the stored cursor.
+    const second = try Coordination.helper_call(&coord, arena, .changes, "{}", &stop);
+    try testing.expect(!second.failed);
+    const exp_empty = try arena.print("no changes\ncursor 3000:mail:{d}", .{mail_id});
+    try testing.expectEqualStrings(exp_empty, second.text);
+
+    // Pin help/contract string for changes{}.
+    const help_module = @import("../codemode/help.zig");
+    try testing.expectEqualStrings(
+        "changes{since?:cursor|ms, limit?:integer (max 50)} -> {items, cursor, cut, text}: " ++
+            "commits, ended child runs, mail and checks in your subtree since your cursor, " ++
+            "oldest first. since= overrides the stored cursor (\"<at>:<kind>:<id>\" or ms " ++
+            "integer). When cut=true, call changes{} again to continue.",
+        help_module.SIGNATURES.get("changes").?,
+    );
 }

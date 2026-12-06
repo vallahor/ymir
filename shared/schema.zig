@@ -488,6 +488,11 @@ pub const in_place = struct {
     pub const run_result: Object = .{ .name = "run_result", .sql =
         \\CREATE TABLE run_result (run TEXT PRIMARY KEY, at INTEGER NOT NULL, data TEXT NOT NULL)
     };
+    /// project.db: per-reader cursor for changes{}.
+    pub const changes_cursor: Object = .{ .name = "changes_cursor", .sql =
+        \\CREATE TABLE changes_cursor (reader TEXT PRIMARY KEY,
+        \\ cursor TEXT NOT NULL, at INTEGER NOT NULL)
+    };
     /// project.db: a worker's test record; `run_test_run` goes with it.
     pub const run_test: Object = .{ .name = "run_test", .sql =
         \\CREATE TABLE run_test (run TEXT NOT NULL, at INTEGER NOT NULL, data TEXT NOT NULL)
