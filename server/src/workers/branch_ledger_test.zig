@@ -843,3 +843,139 @@ test "branch ledger: A5 force discard bundles before removing worktree or branch
     try testing.expect(!(try git_branch_exists(io, gpa, root, "ymir/yw_a5")));
     try branch_ledger.verify_bundle(io, memory, root, bundle_path);
 }
+
+test "branch ledger: KEEP-A2 supervisor reads every verdict in full after reviewer purge" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+    var planner_db = try store.open(.planner, planner_path, .read_write, &refusal);
+    defer planner_db.close();
+
+    const base_ms: i64 = 1_700_000_000_000;
+    try branch_ledger.record_run_end(
+        db,
+        "yw_lane_a2",
+        "ymir/yw_lane_a2",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        2,
+        base_ms,
+    );
+
+    const v1 = try arena.alloc(u8, 5200);
+    @memset(v1, '1');
+    @memcpy(v1[0..10], "V1_START::");
+    @memcpy(v1[5190..5200], "::V1_END!!");
+    const v2 = try arena.alloc(u8, 5200);
+    @memset(v2, '2');
+    @memcpy(v2[0..10], "V2_START::");
+    @memcpy(v2[5190..5200], "::V2_END!!");
+
+    try testing.expect(try branch_ledger.set_verdict(
+        db,
+        "yw_lane_a2",
+        .changes,
+        "yw_rev_a2_1",
+        v1,
+    ));
+    try testing.expect(try branch_ledger.set_verdict(
+        db,
+        "yw_lane_a2",
+        .approve,
+        "yw_rev_a2_2",
+        v2,
+    ));
+
+    // Seed both reviewer runs, their session.db files, and settled end notices.
+    for ([_][]const u8{ "yw_rev_a2_1", "yw_rev_a2_2" }) |rid| {
+        var r: run_module.Run = .{};
+        try r.set(gpa, "id", rid);
+        try r.set(gpa, "parent", "sup:s_a2");
+        try r.set(gpa, "of", "yw_lane_a2");
+        r.kind = .review;
+        r.state = .done;
+        r.told = true;
+        r.ended_ms = base_ms + 1_000;
+        r.cleanup = .deleted;
+        defer r.deinit(gpa);
+        try db_module.run_put(db, gpa, &r, "s_a2", null);
+
+        var ins = try db.prepare(
+            \\INSERT INTO mail (run, sender, recipient, text, at, read, delivered, kind)
+            \\ VALUES (?1, 'ymir', 'sup:s_a2', 'done', ?2, 1, ?2, 'child_end')
+        );
+        defer ins.finalize();
+        try ins.bind_text(1, rid);
+        try ins.bind_int(2, base_ms + 1_001);
+        _ = try ins.step();
+
+        const run_dir = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "runs", rid });
+        try Io.Dir.cwd().createDirPath(io, run_dir);
+        const sess = try std.fs.path.join(arena, &.{ run_dir, "session.db" });
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = sess, .data = "rev-session" });
+    }
+
+    // Mark lane final so reviewer runs can be purged.
+    try testing.expect(try branch_ledger.mark_merged(db, io, "yw_lane_a2", base_ms + 2_000));
+
+    var actor: @import("actor.zig") = .init(gpa, .{});
+    defer actor.deinit();
+    const purged = try lifetime.purge(db, arena, &actor, .{
+        .scope = .live,
+        .dry = false,
+        .now_ms = base_ms + 1_001 + lifetime.GRACE_MS + 1_000,
+        .folders = .{ .io = io, .root = root },
+    });
+    try testing.expectEqual(@as(u32, 2), purged.whole);
+    try testing.expect(try db_module.run_get(db, arena, "yw_rev_a2_1") == null);
+    try testing.expect(try db_module.run_get(db, arena, "yw_rev_a2_2") == null);
+
+    // Supervisor reads BOTH verdicts in full via query{from="reviews"}.
+    const parsed_args = try std.json.parseFromSliceLeaky(
+        query.Args,
+        arena,
+        "{\"from\":\"reviews\",\"where\":{\"lane\":\"yw_lane_a2\"}}",
+        .{},
+    );
+    const result = try query.run(.{
+        .project = db,
+        .planner = planner_db,
+        .session = "",
+        .caller = .{ .id = "sup:s_a2", .session = "s_a2", .cwd = root },
+        .io = io,
+        .root = root,
+    }, arena, parsed_args);
+    try testing.expect(!result.failed);
+    try testing.expect(std.mem.find(u8, result.text, v1) != null);
+    try testing.expect(std.mem.find(u8, result.text, v2) != null);
+
+    // branches.verdict_text keeps the standard CELL_BYTES_MAX marker.
+    const branch_args = try std.json.parseFromSliceLeaky(
+        query.Args,
+        arena,
+        "{\"from\":\"branches\",\"select\":[\"run\",\"verdict_text\"]," ++
+            "\"where\":{\"run\":\"yw_lane_a2\"}}",
+        .{},
+    );
+    const branch_res = try query.run(.{
+        .project = db,
+        .planner = planner_db,
+        .session = "",
+        .caller = .{ .id = "sup:s_a2", .session = "s_a2", .cwd = root },
+        .io = io,
+        .root = root,
+    }, arena, branch_args);
+    try testing.expect(!branch_res.failed);
+    try testing.expect(std.mem.find(u8, branch_res.text, "::V2_END!!") == null);
+    try testing.expect(std.mem.find(u8, branch_res.text, "bytes; substr(col,") != null);
+}

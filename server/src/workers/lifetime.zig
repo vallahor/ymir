@@ -312,7 +312,7 @@ fn eligible(
         const page = try ids_page(db, arena, sql, cutoff, after);
         if (page.len == 0) break;
         after = page[page.len - 1];
-        try ids.appendSlice(arena, try held_by_none(arena, actor, nets, page));
+        try ids.appendSlice(arena, try held_by_none(db, arena, actor, nets, page));
     }
     return ids.items;
 }
@@ -349,8 +349,9 @@ fn ids_page(
 
 /// The ids whose actor entry, if any, agrees that the run ended, was told and was saved, and
 /// that no run of the actor has as its parent (a child with no row yet holds its parent too),
-/// and that no open operation of a live net names.
+/// that no open operation of a live net names, and that are not review runs of an open lane.
 fn held_by_none(
+    db: Db,
     arena: Allocator,
     actor: *Actor,
     nets: *const NetHolds,
@@ -368,9 +369,68 @@ fn held_by_none(
         }
         if (has_actor_child(actor, id)) continue;
         if (nets.names(id)) continue;
+        if (review_lane_open(db, actor, id)) continue;
         ids.appendAssumeCapacity(id);
     }
     return ids.items;
+}
+
+/// True when `id` is a review run (`kind == .review`, non-empty `of`) whose lane run is not
+/// ended or whose lane branch row has no final disposition (`merged`, `rejected`, `superseded`).
+/// Holds only `id` on a database error; treats an unknown lane state as terminal.
+fn review_lane_open(db: Db, actor: *const Actor, id: []const u8) bool {
+    return review_lane_open_raw(db, actor, id) catch |err| {
+        std.log.warn("workers: review lane check for {s} failed: {t}", .{ id, err });
+        return true;
+    };
+}
+
+fn review_lane_open_raw(
+    db: Db,
+    actor: *const Actor,
+    id: []const u8,
+) (Error || branch_ledger.Error)!bool {
+    var of_buf: [128]u8 = undefined;
+    const ReviewTarget = struct { kind: run_module.TaskKind, of: []const u8 };
+    const target: ReviewTarget = if (actor.find(id)) |index| blk: {
+        const run = &actor.entries.items[index].run;
+        break :blk .{ .kind = run.kind, .of = run.of };
+    } else blk: {
+        var stmt = try db.prepare(
+            "SELECT coalesce(json_extract(data, '$.kind'), ''), " ++
+                "coalesce(json_extract(data, '$.of'), '') FROM run WHERE id = ?1 LIMIT 1",
+        );
+        defer stmt.finalize();
+        try stmt.bind_text(1, id);
+        if (!try stmt.step()) return false;
+        const kind = std.meta.stringToEnum(run_module.TaskKind, stmt.column_text(0)) orelse
+            return false;
+        const raw_of = stmt.column_text(1);
+        if (raw_of.len == 0 or raw_of.len > of_buf.len) return false;
+        @memcpy(of_buf[0..raw_of.len], raw_of);
+        break :blk .{ .kind = kind, .of = of_buf[0..raw_of.len] };
+    };
+    if (target.kind != .review or target.of.len == 0) return false;
+    if (actor.find(target.of)) |lane_index| {
+        if (!actor.entries.items[lane_index].run.state.terminal()) return true;
+    }
+    {
+        var lane_stmt = try db.prepare("SELECT state FROM run WHERE id = ?1 LIMIT 1");
+        defer lane_stmt.finalize();
+        try lane_stmt.bind_text(1, target.of);
+        if (try lane_stmt.step()) {
+            const raw_state = lane_stmt.column_text(0);
+            if (std.meta.stringToEnum(run_module.State, raw_state)) |state| {
+                if (!state.terminal()) return true;
+            } else {
+                std.log.warn(
+                    "workers: review {s} lane {s} has unknown state {s}; treating as terminal",
+                    .{ id, target.of, raw_state },
+                );
+            }
+        }
+    }
+    return try branch_ledger.has_open_branch(db, target.of);
 }
 
 fn has_actor_child(actor: *const Actor, id: []const u8) bool {
@@ -1634,4 +1694,124 @@ test "workers lifetime: B2 purge keeps branch.bundle when run has no branch row"
         .limited(32),
     );
     try testing.expectEqualStrings("bundle", kept);
+}
+
+test "workers lifetime: KEEP-A3 review run exempt until lane is ended and branch final" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+
+    // Seed live lane run (not ended yet).
+    var lane: run_module.Run = .{
+        .id = "yw_lane_a3",
+        .parent = "sup:s1",
+        .state = .running,
+    };
+    try put_run(t.db, lane);
+
+    // Seed ended review run of that lane with a settled notice past GRACE_MS.
+    var rev = ended_run("yw_rev_a3");
+    rev.kind = .review;
+    rev.of = "yw_lane_a3";
+    rev.cleanup = .deleted;
+    try put_run(t.db, rev);
+    try put_notice(t.db, "yw_rev_a3", "sup:s1", ENDED_AT + 1);
+
+    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const folders: Folders = .{ .io = io, .root = root };
+
+    // Side 1: lane run is still running -> review run is exempt from purge (dry and live).
+    const dry_live_lane = try purge(t.db, arena, &actor, .{
+        .scope = .live,
+        .dry = true,
+        .now_ms = NOW,
+        .folders = folders,
+    });
+    try testing.expectEqual(@as(u32, 0), dry_live_lane.whole);
+    const live_lane = try live_folders(t.db, arena, &actor, folders);
+    try testing.expectEqual(@as(u32, 0), live_lane.whole);
+
+    // Side 2: lane run ends, but branch row is merge_pending -> review run still exempt.
+    lane.state = .done;
+    lane.ended_ms = ENDED_AT;
+    lane.told = true;
+    try put_run(t.db, lane);
+    try branch_ledger.record_run_end(
+        t.db,
+        "yw_lane_a3",
+        "ymir/yw_lane_a3",
+        "cccccccccccccccccccccccccccccccccccccccc",
+        1,
+        ENDED_AT,
+    );
+    const open_branch = try live_folders(t.db, arena, &actor, folders);
+    try testing.expectEqual(@as(u32, 0), open_branch.whole);
+
+    // Still exempt under held_for_user.
+    try testing.expect(try branch_ledger.set_disposition(
+        t.db,
+        io,
+        "yw_lane_a3",
+        .held_for_user,
+        "sup:s1",
+        "waiting",
+        ENDED_AT + 10,
+    ));
+    const held_branch = try live_folders(t.db, arena, &actor, folders);
+    try testing.expectEqual(@as(u32, 0), held_branch.whole);
+
+    // Side 3: branch becomes final (merged) -> normal grace applies.
+    try testing.expect(try branch_ledger.mark_merged(t.db, io, "yw_lane_a3", ENDED_AT + 20));
+    const before_grace = try purge(t.db, arena, &actor, .{
+        .scope = .live,
+        .dry = false,
+        .now_ms = ENDED_AT + 1 + GRACE_MS - 1,
+        .folders = folders,
+    });
+    try testing.expectEqual(@as(u32, 0), before_grace.whole);
+
+    const after_grace = try live_folders(t.db, arena, &actor, folders);
+    try testing.expectEqual(@as(u32, 1), after_grace.whole);
+}
+
+test "workers lifetime: KEEP-A3 unknown lane state treated as terminal" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+
+    const lane: run_module.Run = .{
+        .id = "yw_lane_unk",
+        .parent = "sup:s1",
+        .state = .done,
+    };
+    try put_run(t.db, lane);
+    var upd = try t.db.prepare("UPDATE run SET state = 'bogus' WHERE id = 'yw_lane_unk'");
+    defer upd.finalize();
+    _ = try upd.step();
+
+    var rev = ended_run("yw_rev_unk");
+    rev.kind = .review;
+    rev.of = "yw_lane_unk";
+    rev.cleanup = .deleted;
+    try put_run(t.db, rev);
+    try put_notice(t.db, "yw_rev_unk", "sup:s1", ENDED_AT + 1);
+
+    const root = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const folders: Folders = .{ .io = io, .root = root };
+    const purged = try live_folders(t.db, arena, &actor, folders);
+    try testing.expectEqual(@as(u32, 1), purged.whole);
 }
