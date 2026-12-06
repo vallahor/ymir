@@ -3458,12 +3458,13 @@ test "reviewer start: no worktree and cwd follows target tree" {
     try testing.expectEqualStrings(root, r2.cwd);
 
     // (a3) of=X where X has wt_path: reviewer cwd is X's wt_path and no worktree.
-    const wt_x1 = "/lanes/wt_x1";
+    rig.coordinator.root = root;
+    const wt_x1 = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "worktrees", "yw_x1" });
     try db_module.run_put(rig.db, arena, &.{
         .id = "yw_x1",
         .parent = "sup:s1",
         .name = "lane x1",
-        .cwd = "/lanes/orig_x1",
+        .cwd = root,
         .wt_path = wt_x1,
         .task = "implement",
     }, "s1", null);
@@ -3477,7 +3478,7 @@ test "reviewer start: no worktree and cwd follows target tree" {
     try testing.expectEqualStrings(wt_x1, r3.cwd);
 
     // (a4) of=X where X has empty wt_path: reviewer cwd falls back to X's cwd.
-    const cwd_x2 = "/lanes/cwd_x2";
+    const cwd_x2 = try std.fs.path.join(arena, &.{ root, "sub_x2" });
     try db_module.run_put(rig.db, arena, &.{
         .id = "yw_x2",
         .parent = "sup:s1",
@@ -3505,18 +3506,22 @@ test "reviewer start: scout_skip accepted with named files and scout resolves ag
     const arena = rig.arena.allocator();
     const base = try rig.tmp.dir.realPathFileAlloc(io, ".", arena);
     try rig.tmp.dir.createDirPath(io, "caller/src");
-    try rig.tmp.dir.createDirPath(io, "lane/src");
+    try rig.tmp.dir.createDirPath(io, "caller/.ymir/local/worktrees/yw_lane/src");
     try rig.tmp.dir.writeFile(io, .{
         .sub_path = "caller/src/caller_only.zig",
         .data = "pub fn a() void {}\n",
     });
     try rig.tmp.dir.writeFile(io, .{
-        .sub_path = "lane/src/lane_only.zig",
+        .sub_path = "caller/.ymir/local/worktrees/yw_lane/src/lane_only.zig",
         .data = "pub fn b() void {}\n",
     });
     const caller_dir = try std.fs.path.join(arena, &.{ base, "caller" });
-    const lane_dir = try std.fs.path.join(arena, &.{ base, "lane" });
+    const lane_dir = try std.fs.path.join(
+        arena,
+        &.{ base, "caller", ".ymir", "local", "worktrees", "yw_lane" },
+    );
     rig.coordinator.io = io;
+    rig.coordinator.root = caller_dir;
     rig.coordinator.caller.cwd = caller_dir;
 
     const scout_tool = @import("../scout/tool.zig");
@@ -3571,4 +3576,69 @@ test "reviewer start: scout_skip accepted with named files and scout resolves ag
             " kind='review', of='yw_lane'}",
     );
     try testing.expect(rev_missing.failed);
+}
+
+test "reviewer start B2: of=X refuses foreign session and out-of-project trees" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const io = testing.io;
+    const arena = rig.arena.allocator();
+    const root = try rig.tmp.dir.realPathFileAlloc(io, ".", arena);
+    rig.coordinator.io = io;
+    rig.coordinator.root = root;
+    rig.coordinator.caller.cwd = root;
+
+    // Foreign session run: must be refused even if its wt_path is under worktrees.
+    const foreign_wt = try std.fs.path.join(
+        arena,
+        &.{ root, ".ymir", "local", "worktrees", "yw_foreign" },
+    );
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_foreign",
+        .parent = "sup:s2",
+        .name = "foreign",
+        .cwd = root,
+        .wt_path = foreign_wt,
+        .task = "other session",
+    }, "s2", null);
+    const r_foreign = try rig.go(
+        "return start{task='review foreign',name='rev f',of='yw_foreign',scout_skip='no files'}",
+    );
+    try testing.expect(r_foreign.failed);
+
+    // Same-session run pointing outside the project/caller root: must be refused.
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_escape",
+        .parent = "sup:s1",
+        .name = "escape",
+        .cwd = "/outside/evil",
+        .wt_path = "/outside/evil",
+        .task = "escape",
+    }, "s1", null);
+    const r_escape = try rig.go(
+        "return start{task='review escape',name='rev e',of='yw_escape',scout_skip='no files'}",
+    );
+    try testing.expect(r_escape.failed);
+}
+
+test "reviewer start N5: review start in non-git folder" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const io = testing.io;
+    const arena = rig.arena.allocator();
+    const root = try rig.tmp.dir.realPathFileAlloc(io, ".", arena);
+    rig.coordinator.io = io;
+    rig.coordinator.root = root;
+    rig.coordinator.caller.cwd = root;
+
+    const r = try rig.go(
+        "return start{task='review non-git',name='rev nongit',kind='review',scout_skip='no files'}",
+    );
+    try testing.expect(!r.failed);
+    const run = rig.scheduler.actor.get(0);
+    try testing.expect(!run.worktree);
+    try testing.expectEqualStrings("", run.worktree_base);
+    try testing.expectEqualStrings(root, run.cwd);
 }

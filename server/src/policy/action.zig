@@ -80,6 +80,9 @@ pub fn is_file(kind: Kind) bool {
 pub const Action = struct {
     kind: Kind,
     target: []const u8,
+    /// When `kind == .exec`, the exact words of a single, unwrapped, non-compound bash command
+    /// whose program word contains no `/`; empty otherwise.
+    simple_argv: []const []const u8 = &.{},
 };
 
 /// The order is the strength: deny > ask > allow.

@@ -259,6 +259,28 @@ pub fn load_reviewer_checks(
     }
 }
 
+fn file_inside_worktree(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    file: []const u8,
+    workspace: []const u8,
+    project: []const u8,
+) std.mem.Allocator.Error!bool {
+    if (workspace.len == 0 or project.len == 0) return false;
+    if (std.mem.eql(u8, workspace, project)) return false;
+    const paths = @import("../platform/paths.zig");
+    if (paths.is_inside(.native, file, workspace)) return true;
+    const real_ws = paths.real_path(arena, io, workspace) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    const real_file = paths.real_path(arena, io, file) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return paths.is_inside(.native, real_file, real_ws);
+}
+
 fn load_reviewer_checks_into(
     policy: *Policy,
     gpa: std.mem.Allocator,
@@ -268,58 +290,61 @@ fn load_reviewer_checks_into(
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    var prefixes: std.ArrayList([]const []const u8) = .empty;
-    const loaded = try checks_config.load(arena, io, files);
+    var trusted_files: std.ArrayList([]const u8) = .empty;
+    for (files) |file| {
+        if (try file_inside_worktree(
+            arena,
+            io,
+            file,
+            policy.roots.workspace,
+            policy.roots.project,
+        )) continue;
+        try trusted_files.append(arena, file);
+    }
+    var patterns: std.ArrayList([]const []const u8) = .empty;
+    const loaded = try checks_config.load(arena, io, trusted_files.items);
     for (loaded.config.runners) |runner| {
-        try append_argv_prefix(arena, &prefixes, runner.run);
+        try append_argv_pattern(arena, &patterns, runner.run);
     }
     for (loaded.config.gate) |entry| {
         if (std.meta.stringToEnum(checks_config.Kind, entry) != null) continue;
-        try append_shell_prefix(arena, &prefixes, entry);
+        try append_shell_pattern(arena, &patterns, entry);
     }
     const empty_languages: settings_languages.Table = .{};
     const table: *const settings_languages.Table = if (policy.languages) |*lang|
         lang
     else
         &empty_languages;
-    const checkers = try checks_lint.load(arena, io, table, files);
+    const checkers = try checks_lint.load(arena, io, table, trusted_files.items);
     for (checkers) |checker| {
         if (!checker.enabled) continue;
-        try append_argv_prefix(arena, &prefixes, checker.run);
+        try append_argv_pattern(arena, &patterns, checker.run);
     }
-    try policy.set_reviewer_checks(prefixes.items);
+    try policy.set_reviewer_checks(patterns.items);
 }
 
-fn append_argv_prefix(
+fn append_argv_pattern(
     arena: std.mem.Allocator,
     out: *std.ArrayList([]const []const u8),
     argv: []const []const u8,
 ) std.mem.Allocator.Error!void {
-    var static_words: std.ArrayList([]const u8) = .empty;
-    for (argv) |word| {
-        if (std.mem.findScalar(u8, word, '{') != null or
-            std.mem.findScalar(u8, word, '}') != null) break;
-        if (word.len > 0) try static_words.append(arena, word);
-    }
-    if (static_words.items.len == 0) return;
-    const runner: checks_config.Runner = .{ .id = "check", .run = static_words.items };
-    const joined = try checks_config.words(arena, &runner, &.{}, &.{});
-    try append_shell_prefix(arena, out, joined);
+    if (argv.len == 0 or argv[0].len == 0) return;
+    if (std.mem.findAny(u8, argv[0], "/{}") != null) return;
+    if (bash_parse.Program.of(argv[0]) == .git) return;
+    const copy = try arena.dupe([]const u8, argv);
+    try out.append(arena, copy);
 }
 
-fn append_shell_prefix(
+fn append_shell_pattern(
     arena: std.mem.Allocator,
     out: *std.ArrayList([]const []const u8),
     command: []const u8,
 ) std.mem.Allocator.Error!void {
     const parsed = try bash_parse.parse(arena, command, .{ .cwd = "/" });
-    for (parsed.actions) |act| {
-        if (act.kind != .exec) continue;
-        var words: std.ArrayList([]const u8) = .empty;
-        var iter = std.mem.tokenizeScalar(u8, act.target, ' ');
-        while (iter.next()) |word| try words.append(arena, word);
-        if (words.items.len > 0) try out.append(arena, words.items);
-    }
+    if (parsed.hard_lock != null or parsed.actions.len != 1) return;
+    const act = parsed.actions[0];
+    if (act.kind != .exec or act.simple_argv.len == 0) return;
+    try append_argv_pattern(arena, out, act.simple_argv);
 }
 
 pub fn build(

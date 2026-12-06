@@ -278,8 +278,9 @@ const PLAN_SCHEMA =
 const WORKER_DESCRIPTION =
     "Delegate a finite task; start returns the id, the end comes as mail. In a git checkout w" ++
     "ith a commit, start creates a managed worktree by default and copies configured worktree" ++
-    "-include paths. With of, the default is the caller's tree; worktree=false also uses the " ++
-    "caller's tree. The scheduler owns placement, status and cleanup tracking; use cleanup af" ++
+    "-include paths. A review run (kind=review or of) never gets its own worktree; with of, " ++
+    "it reads the target run's tree. worktree=false uses the caller's tree. The scheduler owns " ++
+    "placement, status and cleanup tracking; use cleanup af" ++
     "ter integration instead of manual worktree lifecycle management. Only the parent or supe" ++
     "rvisor acts on a run. wait: until its end or mail worth a turn (≤10 min); status: stat" ++
     "e, cleanup, worktree, merge, last events; link: couple failures; cleanup: after the merg" ++
@@ -1454,10 +1455,34 @@ fn start_with_options(
         try db_module.run_get(coordinator.db, arena, args.of)
     else
         null;
+    if (args.of.len != 0) {
+        if (target == null) {
+            if (is_review) return coordinator.refuse(
+                arena,
+                "worker start: of={s} was not found",
+                .{args.of},
+            );
+        } else if (!try coordinator.of_in_caller_tree(arena, args.of)) {
+            return coordinator.refuse(
+                arena,
+                "worker start: of={s} is not in the caller's session",
+                .{args.of},
+            );
+        }
+    }
     const run_cwd: []const u8 = if (is_review) review_cwd: {
         if (target) |of| {
-            if (of.wt_path.len > 0) break :review_cwd of.wt_path;
-            if (of.cwd.len > 0) break :review_cwd of.cwd;
+            const of_tree = if (of.wt_path.len > 0) of.wt_path else of.cwd;
+            if (of_tree.len > 0) {
+                if (!try coordinator.of_tree_allowed(arena, of_tree)) {
+                    return coordinator.refuse(
+                        arena,
+                        "worker start: of={s} tree is outside the caller's project",
+                        .{args.of},
+                    );
+                }
+                break :review_cwd of_tree;
+            }
         }
         break :review_cwd coordinator.caller.cwd;
     } else coordinator.caller.cwd;
@@ -1610,6 +1635,69 @@ fn step_task(
 /// target's step while that plan is open, else the step it reviews for) and the review call
 /// with the step its verdict goes to (`for_plan`/`for_step` when the caller gave a step, else
 /// the target's). A review on no plan step gets the call that puts the verdict on its run.
+fn of_in_caller_tree(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    id: []const u8,
+) db_module.Error!bool {
+    if (coordinator.caller.session.len > 0) {
+        if (try db_module.run_session(coordinator.db, arena, id)) |session| {
+            if (session.len > 0 and std.mem.eql(u8, session, coordinator.caller.session)) {
+                return true;
+            }
+        }
+    }
+    var current: []const u8 = id;
+    for (0..db_module.HOPS_MAX) |_| {
+        const parent = (try db_module.run_parent(
+            coordinator.db,
+            arena,
+            current,
+        )) orelse return false;
+        if (parent.len == 0) return false;
+        if (std.mem.eql(u8, parent, coordinator.caller.id)) return true;
+        current = parent;
+    }
+    return false;
+}
+
+fn of_tree_allowed(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    tree: []const u8,
+) Allocator.Error!bool {
+    const clean = try normalize_tree(arena, coordinator.io, tree);
+    const project_base = if (coordinator.root.len > 0)
+        coordinator.root
+    else
+        coordinator.caller.cwd;
+    if (project_base.len > 0) {
+        const wt_raw = try std.fs.path.join(
+            arena,
+            &.{ project_base, ".ymir", "local", "worktrees" },
+        );
+        const wt_root = try normalize_tree(arena, coordinator.io, wt_raw);
+        if (paths.is_inside(.native, clean, wt_root)) return true;
+    }
+    if (coordinator.caller.cwd.len > 0) {
+        const caller_root = try normalize_tree(arena, coordinator.io, coordinator.caller.cwd);
+        if (paths.is_inside(.native, clean, caller_root)) return true;
+    }
+    return false;
+}
+
+fn normalize_tree(arena: Allocator, io: ?std.Io, raw: []const u8) Allocator.Error![]const u8 {
+    if (io) |real_io| {
+        if (paths.real_path(arena, real_io, raw)) |resolved|
+            return resolved
+        else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
+    }
+    return std.fs.path.resolve(arena, &.{raw});
+}
+
 fn reviewer_task(
     coordinator: *Coordinator,
     arena: Allocator,

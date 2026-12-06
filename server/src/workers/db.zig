@@ -764,6 +764,15 @@ pub fn run_parent(db: Db, gpa: std.mem.Allocator, id: []const u8) Error!?[]const
     return try gpa.dupe(u8, statement.column_text(0));
 }
 
+/// The session of run `id`; null: no such run.
+pub fn run_session(db: Db, gpa: std.mem.Allocator, id: []const u8) Error!?[]const u8 {
+    var statement = try db.prepare("SELECT session FROM run WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    if (!try statement.step()) return null;
+    return try gpa.dupe(u8, statement.column_text(0));
+}
+
 /// Takes the unread rows of `recipient` that are not calls: a busy agent's next request
 /// gets them. Its calls stay unread for the mail watch and the oracle.
 pub fn notice_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, limit: u32) Error![]Mail {

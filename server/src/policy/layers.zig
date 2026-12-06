@@ -393,27 +393,36 @@ pub const Policy = struct {
     }
 
     fn reviewer_temp_writable(policy: *const Policy, path: []const u8) bool {
-        return descendant(path, policy.roots.scratch) or descendant(path, policy.roots.tmp);
+        return descendant(path, policy.roots.scratch);
     }
 
-    fn reviewer_check_allowed(policy: *const Policy, target: []const u8) bool {
-        if (policy.reviewer_checks.len == 0) return false;
-        var first_iter = std.mem.tokenizeScalar(u8, target, ' ');
-        const first = first_iter.next() orelse return false;
-        const prog = basename(first);
-        if (Program.of(prog) == .git) return false;
-        for (policy.reviewer_checks) |prefix| {
-            if (prefix.len == 0) continue;
-            if (!std.mem.eql(u8, prog, basename(prefix[0]))) continue;
-            var iter = std.mem.tokenizeScalar(u8, target, ' ');
-            _ = iter.next();
+    fn pattern_word_matches(actual: []const u8, expected: []const u8) bool {
+        const open = std.mem.findScalar(u8, expected, '{');
+        const close = std.mem.findScalarLast(u8, expected, '}');
+        if (open == null and close == null) return std.mem.eql(u8, actual, expected);
+        const start = open orelse return false;
+        const end = close orelse return false;
+        if (end <= start) return false;
+        const prefix = expected[0..start];
+        const suffix = expected[end + 1 ..];
+        if (std.mem.findScalar(u8, prefix, '}') != null) return false;
+        if (std.mem.findScalar(u8, suffix, '{') != null) return false;
+        if (prefix.len == 0 and suffix.len == 0) return actual.len > 0;
+        return actual.len >= prefix.len + suffix.len and
+            std.mem.startsWith(u8, actual, prefix) and
+            std.mem.endsWith(u8, actual, suffix);
+    }
+
+    fn reviewer_check_allowed(policy: *const Policy, argv: []const []const u8) bool {
+        if (policy.reviewer_checks.len == 0 or argv.len == 0) return false;
+        if (std.mem.findScalar(u8, argv[0], '/') != null) return false;
+        if (Program.of(argv[0]) == .git) return false;
+        for (policy.reviewer_checks) |pattern| {
+            if (pattern.len != argv.len) continue;
+            if (!std.mem.eql(u8, argv[0], pattern[0])) continue;
             var matched = true;
-            for (prefix[1..]) |expected| {
-                const actual = iter.next() orelse {
-                    matched = false;
-                    break;
-                };
-                if (!std.mem.eql(u8, actual, expected)) {
+            for (pattern[1..], argv[1..]) |expected, actual| {
+                if (!pattern_word_matches(actual, expected)) {
                     matched = false;
                     break;
                 }
@@ -474,7 +483,7 @@ pub const Policy = struct {
                 if (subject.kind == .file_write and policy.reviewer_temp_writable(subject.target)) {
                     return allow;
                 }
-                if (subject.kind == .exec and policy.reviewer_check_allowed(subject.target)) {
+                if (subject.kind == .exec and policy.reviewer_check_allowed(subject.simple_argv)) {
                     return allow;
                 }
                 const denial = read_only_denial(subject) orelse return allow;
