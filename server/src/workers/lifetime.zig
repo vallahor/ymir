@@ -10,6 +10,7 @@ const Io = std.Io;
 const db_module = @import("db.zig");
 const branch_ledger = @import("branch_ledger.zig");
 const retention = @import("retention.zig");
+const settings_table = @import("../settings/table.zig");
 const Actor = @import("actor.zig");
 const paths = @import("../platform/paths.zig");
 const run_module = @import("run.zig");
@@ -64,8 +65,8 @@ pub const Options = struct {
     now_ms: i64,
     /// The project whose run folders go with the rows of a whole run; null: the folders stay.
     folders: ?Folders = null,
-    /// Retention age in days from project settings; null reads `retention_days` from `db`.
-    retention_days: ?u32 = null,
+    /// Retention age in days from project settings (default 30).
+    retention_days: u32 = settings_table.RETENTION_DEFAULT_DAYS,
 };
 
 /// The project root of the run folders `<root>/.ymir/local/runs/<id>`.
@@ -83,6 +84,10 @@ pub const Outcome = struct {
     gone: []const Gone = &.{},
     /// Rejected or superseded branch bundles pruned during this pass.
     bundles_pruned: u32 = 0,
+    /// True when stored non-prunable bundles remain above the total size limit after this pass.
+    bundles_over_limit: bool = false,
+    /// Remaining stored bundle bytes after this pass.
+    bundles_remaining_bytes: u64 = 0,
     /// The server files and the emptied run folders of the whole runs (`SERVER_FILES`).
     folders: FolderCount = .{},
     /// A tier stopped at `BATCHES_MAX`: more runs may wait.
@@ -292,16 +297,13 @@ pub fn purge(db: Db, arena: Allocator, actor: *Actor, options: Options) Error!Ou
     }
     if (!options.dry) {
         if (options.folders) |folders| {
-            const max_age_ms: ?i64 = if (options.retention_days) |days|
-                retention.max_age_ms_for(days)
-            else
-                null;
-            const pruned = retention.prune_pass_with(
+            const pruned = retention.prune_pass(
                 db,
                 folders.io,
+                folders.root,
                 arena,
                 options.now_ms,
-                .{ .max_age_ms = max_age_ms },
+                .{ .max_age_ms = retention.max_age_ms_for(options.retention_days) },
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => blk: {
@@ -310,6 +312,8 @@ pub fn purge(db: Db, arena: Allocator, actor: *Actor, options: Options) Error!Ou
                 },
             };
             outcome.bundles_pruned = pruned.pruned;
+            outcome.bundles_over_limit = pruned.over_limit_non_prunable;
+            outcome.bundles_remaining_bytes = pruned.remaining_bytes;
         }
     }
     outcome.gone = try gone.toOwnedSlice(arena);

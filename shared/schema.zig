@@ -590,7 +590,7 @@ pub const in_place = struct {
         \\CREATE TABLE branch_event (id INTEGER PRIMARY KEY AUTOINCREMENT,
         \\ run TEXT NOT NULL, branch TEXT NOT NULL, tip TEXT NOT NULL DEFAULT '',
         \\ size INTEGER NOT NULL DEFAULT 0,
-        \\ reason TEXT NOT NULL CHECK(reason IN ('age','total','user')),
+        \\ reason TEXT NOT NULL CHECK(reason IN ('age','total','user','missing')),
         \\ at INTEGER NOT NULL)
     };
     pub const branch_event_run: Object = .{ .name = "branch_event_run", .sql =

@@ -11,17 +11,11 @@ const branch_ledger = @import("branch_ledger.zig");
 
 pub const Db = sqlite.Db;
 pub const Error = branch_ledger.Error;
+pub const PruneOptions = branch_ledger.PruneOptions;
 pub const PruneOutcome = branch_ledger.PruneOutcome;
 
-/// Options for one bounded retention prune pass.
-pub const PruneOptions = struct {
-    /// Explicit age limit in milliseconds; null reads `retention_days` from `db` (default 30d).
-    max_age_ms: ?i64 = null,
-    /// Maximum total bytes across all stored bundles before oldest-first pruning.
-    max_total_bytes: u64 = branch_ledger.BUNDLE_TOTAL_BYTES_MAX,
-    /// Maximum items deleted in one pass.
-    max_deletes: u32 = branch_ledger.PRUNE_PASS_MAX,
-};
+/// Minimum interval between repeated over-limit non-prunable bundle warnings (1 hour).
+pub const OVER_LIMIT_WARN_INTERVAL_MS: i64 = std.time.ms_per_hour;
 
 /// Converts a positive day count into milliseconds.
 pub fn max_age_ms_for(days: u32) i64 {
@@ -29,46 +23,21 @@ pub fn max_age_ms_for(days: u32) i64 {
     return @as(i64, safe_days) * std.time.ms_per_day;
 }
 
-/// Reads `retention_days` from `db`'s `setting` table; missing or invalid returns default (30).
-pub fn read_retention_days(db: Db) Error!u32 {
-    if (!try setting_table_exists(db)) return settings_table.RETENTION_DEFAULT_DAYS;
-    var stmt = try db.prepare("SELECT value FROM setting WHERE key = ?1 LIMIT 1");
-    defer stmt.finalize();
-    try stmt.bind_text(1, @tagName(settings_table.Key.retention_days));
-    if (!try stmt.step()) return settings_table.RETENTION_DEFAULT_DAYS;
-    const raw = std.mem.trim(u8, stmt.column_text(0), &std.ascii.whitespace);
-    const days = std.fmt.parseInt(u32, raw, 10) catch return settings_table.RETENTION_DEFAULT_DAYS;
-    return if (days > 0) days else settings_table.RETENTION_DEFAULT_DAYS;
+/// Returns true when the over-limit non-prunable warning should be logged at `now_ms`.
+pub fn should_warn_over_limit(last_warn_ms: i64, now_ms: i64) bool {
+    return last_warn_ms == 0 or now_ms - last_warn_ms >= OVER_LIMIT_WARN_INTERVAL_MS;
 }
 
-/// Runs one bounded retention prune pass using `retention_days` from `db` (default 30 days)
-/// and the 2 GiB bundle total cap.
-pub fn prune_pass(db: Db, io: Io, arena: Allocator, now_ms: i64) Error!PruneOutcome {
-    return prune_pass_with(db, io, arena, now_ms, .{});
-}
-
-/// Runs one bounded retention prune pass with optional overrides.
-pub fn prune_pass_with(
+/// Runs one bounded retention prune pass using `options`.
+pub fn prune_pass(
     db: Db,
     io: Io,
+    project_root: []const u8,
     arena: Allocator,
     now_ms: i64,
     options: PruneOptions,
 ) Error!PruneOutcome {
-    const max_age_ms = options.max_age_ms orelse max_age_ms_for(try read_retention_days(db));
-    return branch_ledger.prune_bundles(db, io, arena, now_ms, .{
-        .max_age_ms = max_age_ms,
-        .max_total_bytes = options.max_total_bytes,
-        .max_deletes = options.max_deletes,
-    });
-}
-
-fn setting_table_exists(db: Db) sqlite.Error!bool {
-    var stmt = try db.prepare(
-        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'setting' LIMIT 1",
-    );
-    defer stmt.finalize();
-    return stmt.step();
+    return branch_ledger.prune_bundles(db, io, project_root, arena, now_ms, options);
 }
 
 const testing = std.testing;
@@ -84,14 +53,16 @@ test "workers retention: KEEP-A13 changed retention_days setting changes age lim
 
     // 1. Settings layer parses retention_days (default 30, overridden to 7).
     var stack: settings_layers.Stack = .initFill(.{});
-    try testing.expectEqual(@as(u32, 30), try settings_layers.retention_days(arena, &stack));
+    const default_days = try settings_layers.retention_days(arena, &stack);
+    try testing.expectEqual(@as(u32, 30), default_days);
     const local_members = [_]settings_layers.Member{
         .{ .key = @tagName(settings_table.Key.retention_days), .value = "7" },
     };
     stack.set(.project, .{ .members = &local_members });
-    try testing.expectEqual(@as(u32, 7), try settings_layers.retention_days(arena, &stack));
+    const custom_days = try settings_layers.retention_days(arena, &stack);
+    try testing.expectEqual(@as(u32, 7), custom_days);
 
-    // 2. prune_pass reads retention_days from project.db setting table.
+    // 2. prune_pass applies the age limit supplied via PruneOptions.
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
     var refusal: store.Refusal = .{};
@@ -121,18 +92,27 @@ test "workers retention: KEEP-A13 changed retention_days setting changes age lim
     ));
 
     // Default 30 days: 10-day-old bundle is kept.
-    const kept = try prune_pass(db, io, arena, now_ms);
+    const kept = try prune_pass(db, io, root, arena, now_ms, .{
+        .max_age_ms = max_age_ms_for(default_days),
+    });
     try testing.expectEqual(@as(u32, 0), kept.pruned);
 
     // Lower setting to 7 days: 10-day-old bundle is now pruned with reason .age.
-    try db.exec(
-        "INSERT OR REPLACE INTO setting (key, value, at) VALUES ('retention_days', '7', 1)",
-    );
-    const pruned = try prune_pass(db, io, arena, now_ms);
+    const pruned = try prune_pass(db, io, root, arena, now_ms, .{
+        .max_age_ms = max_age_ms_for(custom_days),
+    });
     try testing.expectEqual(@as(u32, 1), pruned.pruned);
     try testing.expectEqual(@as(u64, 12), pruned.bytes_freed);
 
     const events = try branch_ledger.list_events(db, arena, "yw_ret_1");
     try testing.expectEqual(@as(usize, 1), events.len);
     try testing.expectEqual(branch_ledger.PruneReason.age, events[0].reason);
+}
+
+test "workers retention: KEEP-A13 over-limit warning throttled to once per hour" {
+    const start: i64 = 10 * std.time.ms_per_hour;
+    try testing.expect(should_warn_over_limit(0, start));
+    try testing.expect(!should_warn_over_limit(start, start + 60 * std.time.ms_per_s));
+    try testing.expect(!should_warn_over_limit(start, start + OVER_LIMIT_WARN_INTERVAL_MS - 1));
+    try testing.expect(should_warn_over_limit(start, start + OVER_LIMIT_WARN_INTERVAL_MS));
 }

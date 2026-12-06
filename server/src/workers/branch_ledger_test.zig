@@ -1164,7 +1164,7 @@ test "branch ledger: KEEP-A13 total-size prune deletes oldest first" {
         now_ms - 1_000,
     ));
 
-    const outcome = try branch_ledger.prune_bundles(db, io, arena, now_ms, .{
+    const outcome = try branch_ledger.prune_bundles(db, io, root, arena, now_ms, .{
         .max_total_bytes = 150,
     });
     try testing.expectEqual(@as(u32, 2), outcome.pruned);
@@ -1221,7 +1221,7 @@ test "branch ledger: KEEP-A13 held and merge_pending never pruned over limit" {
     try branch_ledger.record_run_end(db, "yw_pend_1", "ymir/pend", "sha_p", 1, old_at);
     try testing.expect(try branch_ledger.set_bundle(db, "yw_pend_1", p_pend));
 
-    const outcome = try branch_ledger.prune_bundles(db, io, arena, now_ms, .{
+    const outcome = try branch_ledger.prune_bundles(db, io, root, arena, now_ms, .{
         .max_total_bytes = 100,
     });
     try testing.expectEqual(@as(u32, 0), outcome.pruned);
@@ -1259,7 +1259,7 @@ test "branch ledger: KEEP-A13 merged path unchanged and records no prune event" 
     try testing.expectEqual(branch_ledger.Disposition.merged, row.disposition);
     try testing.expectEqualStrings("", row.bundle);
 
-    const outcome = try branch_ledger.prune_bundles(db, io, arena, now_ms, .{});
+    const outcome = try branch_ledger.prune_bundles(db, io, root, arena, now_ms, .{});
     try testing.expectEqual(@as(u32, 0), outcome.pruned);
     const events = try branch_ledger.list_events(db, arena, null);
     try testing.expectEqual(@as(usize, 0), events.len);
@@ -1304,7 +1304,7 @@ test "branch ledger: KEEP-A13 missing file counts as size 0 and clears path with
         now_ms - 1_000,
     ));
 
-    const outcome = try branch_ledger.prune_bundles(db, io, arena, now_ms, .{});
+    const outcome = try branch_ledger.prune_bundles(db, io, root, arena, now_ms, .{});
     try testing.expectEqual(@as(u32, 1), outcome.pruned);
     try testing.expectEqual(@as(u64, 0), outcome.bytes_freed);
 
@@ -1317,5 +1317,46 @@ test "branch ledger: KEEP-A13 missing file counts as size 0 and clears path with
     try testing.expectEqualStrings("ymir/missing", events[0].branch);
     try testing.expectEqualStrings("sha_miss", events[0].tip);
     try testing.expectEqual(@as(u64, 0), events[0].size);
-    try testing.expectEqual(branch_ledger.PruneReason.age, events[0].reason);
+    try testing.expectEqual(branch_ledger.PruneReason.missing, events[0].reason);
+}
+
+test "branch ledger: KEEP-A13 prune_one refuses mismatched bundle path" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    const now_ms: i64 = 100 * std.time.ms_per_day;
+    const old_at = now_ms - 60 * std.time.ms_per_day;
+    const wrong_path = try std.fs.path.join(arena, &.{ root, "not-a-bundle.txt" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = wrong_path, .data = "keep-me" });
+
+    try branch_ledger.record_run_end(db, "yw_bad_path", "ymir/bad", "sha_bad", 1, old_at);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_bad_path", wrong_path));
+    try testing.expect(try branch_ledger.set_disposition(
+        db,
+        io,
+        "yw_bad_path",
+        .rejected,
+        "sup:s1",
+        "old",
+        old_at,
+    ));
+
+    const outcome = try branch_ledger.prune_bundles(db, io, root, arena, now_ms, .{});
+    try testing.expectEqual(@as(u32, 0), outcome.pruned);
+    try testing.expect(bundle_exists(io, wrong_path));
+    const row = (try branch_ledger.get(db, arena, "yw_bad_path")) orelse return error.MissingRow;
+    try testing.expectEqualStrings(wrong_path, row.bundle);
+    const events = try branch_ledger.list_events(db, arena, "yw_bad_path");
+    try testing.expectEqual(@as(usize, 0), events.len);
 }

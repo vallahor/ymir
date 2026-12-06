@@ -6662,7 +6662,8 @@ fn branch_prune_call(
     };
     if (args.runs) |runs| {
         if (runs.len == 0) return .{
-            .text = "branch: runs must not be empty; omit runs to delete all listed bundles",
+            .text = "branch: runs must not be empty; " ++
+                "omit runs to delete rejected/superseded bundles",
             .failed = true,
         };
     }
@@ -6715,6 +6716,7 @@ fn branch_prune_call(
         try selected.appendSlice(arena, stored);
     }
 
+    const explicit_selection = args.run != null or args.runs != null;
     const now = coordination.clock.wall_ms();
     if (!confirm) {
         return branch_prune_list_result(arena, selected.items, now);
@@ -6722,10 +6724,16 @@ fn branch_prune_call(
 
     var deleted_runs: std.ArrayList([]const u8) = .empty;
     var bytes_freed: u64 = 0;
+    var kept_count: usize = 0;
     for (selected.items) |item| {
+        if (!explicit_selection and !item.disposition.auto_prunable()) {
+            kept_count += 1;
+            continue;
+        }
         const pruned = branch_ledger.prune_one(
             coordination.db,
             coordination.io,
+            coordination.root,
             item,
             .user,
             now,
@@ -6741,8 +6749,19 @@ fn branch_prune_call(
             bytes_freed += item.size;
         }
     }
-    const summary = if (deleted_runs.items.len == 0)
+    const summary = if (deleted_runs.items.len == 0 and kept_count == 0)
         "branch prune: no stored bundles"
+    else if (kept_count > 0)
+        try arena.print(
+            "branch prune: deleted {d} {s} ({d} bytes); kept {d} held/open {s}",
+            .{
+                deleted_runs.items.len,
+                if (deleted_runs.items.len == 1) "bundle" else "bundles",
+                bytes_freed,
+                kept_count,
+                if (kept_count == 1) "bundle" else "bundles",
+            },
+        )
     else
         try arena.print(
             "branch prune: deleted {d} {s} ({d} bytes)",
@@ -6755,6 +6774,7 @@ fn branch_prune_call(
     const details = try std.json.Stringify.valueAlloc(arena, .{
         .pruned = true,
         .deleted = deleted_runs.items.len,
+        .kept = kept_count,
         .bytes_freed = bytes_freed,
         .runs = deleted_runs.items,
         .text = summary,
@@ -6775,12 +6795,14 @@ fn branch_prune_list_result(
         size: u64,
         age_ms: i64,
         missing: bool,
+        auto_prunable: bool,
     };
     if (items.len == 0) {
         const empty_msg = "branch prune: no stored bundles";
         const details = try std.json.Stringify.valueAlloc(arena, .{
             .pruned = false,
             .count = @as(usize, 0),
+            .kept = @as(usize, 0),
             .total_bytes = @as(u64, 0),
             .bundles = &[_]DetailItem{},
             .text = empty_msg,
@@ -6790,9 +6812,18 @@ fn branch_prune_list_result(
     var detail_items: std.ArrayList(DetailItem) = .empty;
     var out: std.Io.Writer.Allocating = .init(arena);
     var total_bytes: u64 = 0;
+    var kept_count: usize = 0;
     for (items) |item| {
         const age_ms: i64 = if (now_ms > item.at) now_ms - item.at else 0;
         const age_text = try format_bundle_age(arena, now_ms, item.at);
+        const auto_prunable = item.disposition.auto_prunable();
+        const marker: []const u8 = if (auto_prunable)
+            ""
+        else if (item.disposition == .held_for_user)
+            " (kept: held)"
+        else
+            " (kept: open)";
+        if (!auto_prunable) kept_count += 1;
         total_bytes +|= item.size;
         try detail_items.append(arena, .{
             .run = item.run,
@@ -6802,20 +6833,35 @@ fn branch_prune_list_result(
             .size = item.size,
             .age_ms = age_ms,
             .missing = item.missing,
+            .auto_prunable = auto_prunable,
         });
         out.writer.print(
-            "{s}  {s}  {s}  {t}  {d} B  {s}\n",
-            .{ item.run, item.branch, item.tip, item.disposition, item.size, age_text },
+            "{s}  {s}  {s}  {t}  {d} B  {s}{s}\n",
+            .{ item.run, item.branch, item.tip, item.disposition, item.size, age_text, marker },
         ) catch return error.OutOfMemory;
     }
-    out.writer.print(
-        "total: {d} {s} ({d} bytes). Pass confirm=true to delete.",
-        .{ items.len, if (items.len == 1) "bundle" else "bundles", total_bytes },
-    ) catch return error.OutOfMemory;
+    if (kept_count > 0) {
+        out.writer.print(
+            "total: {d} {s} ({d} bytes). Pass confirm=true to delete rejected/superseded " ++
+                "({d} kept unless named by run/runs).",
+            .{
+                items.len,
+                if (items.len == 1) "bundle" else "bundles",
+                total_bytes,
+                kept_count,
+            },
+        ) catch return error.OutOfMemory;
+    } else {
+        out.writer.print(
+            "total: {d} {s} ({d} bytes). Pass confirm=true to delete.",
+            .{ items.len, if (items.len == 1) "bundle" else "bundles", total_bytes },
+        ) catch return error.OutOfMemory;
+    }
     const summary = out.written();
     const details = try std.json.Stringify.valueAlloc(arena, .{
         .pruned = false,
         .count = items.len,
+        .kept = kept_count,
         .total_bytes = total_bytes,
         .bundles = detail_items.items,
         .text = summary,
@@ -17218,6 +17264,8 @@ test "runner coordination: KEEP-A13 branch prune list does not delete" {
     defer coord.deinit();
 
     const p1 = try write_test_bundle(io, arena, root, "yw_list_1", 321);
+    const p_held = try write_test_bundle(io, arena, root, "yw_list_held", 100);
+    const p_open = try write_test_bundle(io, arena, root, "yw_list_open", 200);
     try branch_ledger.record_run_end(
         coord.db,
         "yw_list_1",
@@ -17236,6 +17284,33 @@ test "runner coordination: KEEP-A13 branch prune list does not delete" {
         "not needed",
         clock.wall - 5 * std.time.ms_per_day,
     ));
+    try branch_ledger.record_run_end(
+        coord.db,
+        "yw_list_held",
+        "ymir/list-held",
+        "sha_held",
+        1,
+        clock.wall - 2 * std.time.ms_per_day,
+    );
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_list_held", p_held));
+    try testing.expect(try branch_ledger.set_disposition(
+        coord.db,
+        io,
+        "yw_list_held",
+        .held_for_user,
+        "sup:s_a13",
+        "keep for user",
+        clock.wall - 2 * std.time.ms_per_day,
+    ));
+    try branch_ledger.record_run_end(
+        coord.db,
+        "yw_list_open",
+        "ymir/list-open",
+        "sha_open",
+        1,
+        clock.wall - std.time.ms_per_day,
+    );
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_list_open", p_open));
 
     const res = try coord.branch_call(arena, "{\"prune\":true}");
     try testing.expect(!res.failed);
@@ -17245,7 +17320,12 @@ test "runner coordination: KEEP-A13 branch prune list does not delete" {
     try testing.expect(std.mem.find(u8, res.text, "rejected") != null);
     try testing.expect(std.mem.find(u8, res.text, "321") != null);
     try testing.expect(std.mem.find(u8, res.text, "5d") != null);
+    try testing.expect(std.mem.find(u8, res.text, "(kept: held)") != null);
+    try testing.expect(std.mem.find(u8, res.text, "(kept: open)") != null);
+    try testing.expect(std.mem.find(u8, res.text, "2 kept unless named") != null);
     try testing.expect(test_bundle_exists(io, p1));
+    try testing.expect(test_bundle_exists(io, p_held));
+    try testing.expect(test_bundle_exists(io, p_open));
 
     const row = (try branch_ledger.get(coord.db, arena, "yw_list_1")) orelse
         return error.MissingRow;
@@ -17277,40 +17357,85 @@ test "runner coordination: KEEP-A13 branch prune confirm deletes and records eve
     });
     defer coord.deinit();
 
-    const p1 = try write_test_bundle(io, arena, root, "yw_del_1", 111);
-    const p2 = try write_test_bundle(io, arena, root, "yw_del_2", 222);
-    try branch_ledger.record_run_end(coord.db, "yw_del_1", "ymir/d1", "sha_d1", 1, clock.wall);
-    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_del_1", p1));
-    try branch_ledger.record_run_end(coord.db, "yw_del_2", "ymir/d2", "sha_d2", 1, clock.wall);
-    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_del_2", p2));
+    const p_rej = try write_test_bundle(io, arena, root, "yw_del_rej", 111);
+    const p_sup = try write_test_bundle(io, arena, root, "yw_del_sup", 222);
+    const p_held = try write_test_bundle(io, arena, root, "yw_del_held", 333);
+    const p_pend = try write_test_bundle(io, arena, root, "yw_del_pend", 444);
 
-    // Delete only named run yw_del_1.
-    const r1 = try coord.branch_call(
+    try branch_ledger.record_run_end(coord.db, "yw_del_rej", "ymir/dr", "sha_dr", 1, clock.wall);
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_del_rej", p_rej));
+    try testing.expect(try branch_ledger.set_disposition(
+        coord.db,
+        io,
+        "yw_del_rej",
+        .rejected,
+        "sup:s_a13",
+        "rejected",
+        clock.wall,
+    ));
+
+    try branch_ledger.record_run_end(coord.db, "yw_del_sup", "ymir/ds", "sha_ds", 1, clock.wall);
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_del_sup", p_sup));
+    try testing.expect(try branch_ledger.set_disposition(
+        coord.db,
+        io,
+        "yw_del_sup",
+        .superseded,
+        "sup:s_a13",
+        "superseded",
+        clock.wall,
+    ));
+
+    try branch_ledger.record_run_end(coord.db, "yw_del_held", "ymir/dh", "sha_dh", 1, clock.wall);
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_del_held", p_held));
+    try testing.expect(try branch_ledger.set_disposition(
+        coord.db,
+        io,
+        "yw_del_held",
+        .held_for_user,
+        "sup:s_a13",
+        "held",
+        clock.wall,
+    ));
+
+    try branch_ledger.record_run_end(coord.db, "yw_del_pend", "ymir/dp", "sha_dp", 1, clock.wall);
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_del_pend", p_pend));
+
+    // Bare confirm deletes only rejected and superseded; held_for_user and merge_pending stay.
+    const r_bare = try coord.branch_call(arena, "{\"prune\":true,\"confirm\":true}");
+    try testing.expect(!r_bare.failed);
+    try testing.expect(std.mem.find(u8, r_bare.text, "deleted 2 bundles (333 bytes)") != null);
+    try testing.expect(std.mem.find(u8, r_bare.text, "kept 2") != null);
+    try testing.expect(!test_bundle_exists(io, p_rej));
+    try testing.expect(!test_bundle_exists(io, p_sup));
+    try testing.expect(test_bundle_exists(io, p_held));
+    try testing.expect(test_bundle_exists(io, p_pend));
+
+    const events_rej = try branch_ledger.list_events(coord.db, arena, "yw_del_rej");
+    try testing.expectEqual(@as(usize, 1), events_rej.len);
+    try testing.expectEqualStrings("ymir/dr", events_rej[0].branch);
+    try testing.expectEqualStrings("sha_dr", events_rej[0].tip);
+    try testing.expectEqual(@as(u64, 111), events_rej[0].size);
+    try testing.expectEqual(branch_ledger.PruneReason.user, events_rej[0].reason);
+
+    const events_held_before = try branch_ledger.list_events(coord.db, arena, "yw_del_held");
+    try testing.expectEqual(@as(usize, 0), events_held_before.len);
+
+    // Naming a held run deletes it and records a user event; merge_pending still stays.
+    const r_named = try coord.branch_call(
         arena,
-        "{\"prune\":true,\"runs\":[\"yw_del_1\"],\"confirm\":true}",
+        "{\"prune\":true,\"run\":\"yw_del_held\",\"confirm\":true}",
     );
-    try testing.expect(!r1.failed);
-    try testing.expect(!test_bundle_exists(io, p1));
-    try testing.expect(test_bundle_exists(io, p2));
+    try testing.expect(!r_named.failed);
+    try testing.expect(!test_bundle_exists(io, p_held));
+    try testing.expect(test_bundle_exists(io, p_pend));
 
-    const events1 = try branch_ledger.list_events(coord.db, arena, "yw_del_1");
-    try testing.expectEqual(@as(usize, 1), events1.len);
-    try testing.expectEqualStrings("ymir/d1", events1[0].branch);
-    try testing.expectEqualStrings("sha_d1", events1[0].tip);
-    try testing.expectEqual(@as(u64, 111), events1[0].size);
-    try testing.expectEqual(branch_ledger.PruneReason.user, events1[0].reason);
-
-    // Delete remaining listed bundles with confirm=true and no runs filter.
-    const r2 = try coord.branch_call(arena, "{\"prune\":true,\"confirm\":true}");
-    try testing.expect(!r2.failed);
-    try testing.expect(!test_bundle_exists(io, p2));
-
-    const events2 = try branch_ledger.list_events(coord.db, arena, "yw_del_2");
-    try testing.expectEqual(@as(usize, 1), events2.len);
-    try testing.expectEqualStrings("ymir/d2", events2[0].branch);
-    try testing.expectEqualStrings("sha_d2", events2[0].tip);
-    try testing.expectEqual(@as(u64, 222), events2[0].size);
-    try testing.expectEqual(branch_ledger.PruneReason.user, events2[0].reason);
+    const events_held = try branch_ledger.list_events(coord.db, arena, "yw_del_held");
+    try testing.expectEqual(@as(usize, 1), events_held.len);
+    try testing.expectEqualStrings("ymir/dh", events_held[0].branch);
+    try testing.expectEqualStrings("sha_dh", events_held[0].tip);
+    try testing.expectEqual(@as(u64, 333), events_held[0].size);
+    try testing.expectEqual(branch_ledger.PruneReason.user, events_held[0].reason);
 }
 
 test "runner coordination: KEEP-A13 worker refused on branch prune delete" {
@@ -17345,6 +17470,8 @@ test "runner coordination: KEEP-A13 worker refused on branch prune delete" {
     try testing.expect(denied.failed);
     try testing.expect(std.mem.find(u8, denied.text, "only the main session") != null);
     try testing.expect(test_bundle_exists(io, p1));
+    const events_after_deny = try branch_ledger.list_events(coord.db, arena, null);
+    try testing.expectEqual(@as(usize, 0), events_after_deny.len);
 
     // Listing remains open.
     const listed = try coord.branch_call(arena, "{\"prune\":true}");

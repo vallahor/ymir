@@ -135,6 +135,7 @@ pub const PruneReason = enum {
     age,
     total,
     user,
+    missing,
 
     pub fn parse(text: []const u8) Error!PruneReason {
         return std.meta.stringToEnum(PruneReason, text) orelse error.InvalidPruneReason;
@@ -556,15 +557,32 @@ pub fn list_events(db: Db, arena: Allocator, run_id: ?[]const u8) Error![]const 
 }
 
 /// Prunes one stored bundle: clears `branch.bundle` and records `branch_event` in one
-/// transaction, then deletes the file after commit.
+/// transaction, then deletes the file after commit. Refuses if `item.bundle` does not match
+/// `bundle_path_for(project_root, item.run)`.
 pub fn prune_one(
     db: Db,
     io: Io,
+    project_root: []const u8,
     item: StoredBundle,
     reason: PruneReason,
     now_ms: i64,
 ) Error!bool {
     if (item.run.len == 0) return false;
+    var expected_buf: [BUNDLE_PATH_MAX]u8 = undefined;
+    const expected = bundle_path_for(&expected_buf, project_root, item.run) orelse {
+        std.log.warn(
+            "workers: refusing bundle prune for run {s}: invalid bundle path",
+            .{item.run},
+        );
+        return false;
+    };
+    if (!std.mem.eql(u8, item.bundle, expected)) {
+        std.log.warn(
+            "workers: refusing bundle prune for run {s}: path {s} does not match expected {s}",
+            .{ item.run, item.bundle, expected },
+        );
+        return false;
+    }
     try ensure(db);
     try db.exec("BEGIN IMMEDIATE");
     errdefer db.exec("ROLLBACK") catch |err| {
@@ -607,6 +625,7 @@ pub fn prune_one(
 pub fn prune_bundles(
     db: Db,
     io: Io,
+    project_root: []const u8,
     arena: Allocator,
     now_ms: i64,
     options: PruneOptions,
@@ -627,12 +646,12 @@ pub fn prune_bundles(
         if (!item.disposition.auto_prunable()) continue;
         const expired = now_ms > item.at and now_ms - item.at > options.max_age_ms;
         if (!item.missing and !expired) continue;
-        const reason: PruneReason = .age;
+        const reason: PruneReason = if (expired) .age else .missing;
         if (outcome.pruned >= options.max_deletes) {
             outcome.truncated = true;
             break;
         }
-        if (try prune_one(db, io, item, reason, now_ms)) {
+        if (try prune_one(db, io, project_root, item, reason, now_ms)) {
             pruned_mask[i] = true;
             outcome.pruned += 1;
             outcome.bytes_freed += item.size;
@@ -649,7 +668,7 @@ pub fn prune_bundles(
                 outcome.truncated = true;
                 break;
             }
-            if (try prune_one(db, io, item, .total, now_ms)) {
+            if (try prune_one(db, io, project_root, item, .total, now_ms)) {
                 pruned_mask[i] = true;
                 outcome.pruned += 1;
                 outcome.bytes_freed += item.size;
@@ -661,10 +680,6 @@ pub fn prune_bundles(
     outcome.remaining_bytes = total_bytes;
     if (total_bytes > options.max_total_bytes and !outcome.truncated) {
         outcome.over_limit_non_prunable = true;
-        std.log.warn(
-            "workers: stored non-prunable branch bundles ({d} bytes) exceed limit ({d} bytes)",
-            .{ total_bytes, options.max_total_bytes },
-        );
     }
     return outcome;
 }
