@@ -32,6 +32,7 @@ const artifacts = @import("cleanup_artifacts.zig");
 const build_gate = @import("../harness/build_gate.zig");
 const branch_ledger = @import("branch_ledger.zig");
 const created_paths = @import("created_paths.zig");
+const sqlite = @import("../store/sqlite.zig");
 
 const Run = run_module.Run;
 const Cleanup = run_module.Cleanup;
@@ -118,6 +119,104 @@ fn held_text(
     return std.mem.print(buffer, prefix ++ "physical cleanup held: {s} has uncommitted, " ++
         "untracked or ignored files that are not build outputs ({s}); source acceptance " ++
         "is separate", .{ path, held }) catch unreachable;
+}
+
+/// Closed set of host-side reasons a cleanup route refuses to delete a run's tree/branch.
+pub const CleanupRefusal = enum {
+    not_merged_not_saved,
+    dirty_tree,
+    run_live,
+    needs_person,
+};
+
+/// Inputs to the host-side merged-or-saved route guard (`check_route_delete`).
+pub const RouteCleanupCheck = struct {
+    run_id: []const u8,
+    base: []const u8,
+    live: bool,
+    facts: Facts,
+    has_verified_bundle: bool,
+    person_approved: bool = false,
+};
+
+/// Evaluates whether a cleanup route may delete a run's worktree and branch.
+/// Precedence: `run_live` > `dirty_tree` > `needs_person` > `not_merged_not_saved`.
+pub fn check_route_delete(check: RouteCleanupCheck) ?CleanupRefusal {
+    if (check.live) return .run_live;
+    if (check.facts.dirty) return .dirty_tree;
+    if (check.facts.held.len > 0 and !check.person_approved) return .needs_person;
+    if (!check.facts.merged and !check.has_verified_bundle) return .not_merged_not_saved;
+    return null;
+}
+
+/// Formats actionable model-visible refusal text for a `CleanupRefusal` variant.
+pub fn cleanup_refusal_text(
+    gpa: std.mem.Allocator,
+    refusal: CleanupRefusal,
+    run_id: []const u8,
+    base: []const u8,
+) ![]u8 {
+    return switch (refusal) {
+        .not_merged_not_saved => std.fmt.allocPrint(
+            gpa,
+            "subagent.cleanup: {s} branch is not in {s} and has no verified bundle; " ++
+                "subagent.handoff{{id=\"{s}\", save=true}} or merge it first.",
+            .{ run_id, base, run_id },
+        ),
+        .dirty_tree => std.fmt.allocPrint(
+            gpa,
+            "subagent.cleanup: {s} has uncommitted changes; " ++
+                "commit, stash, or inspect before deleting.",
+            .{run_id},
+        ),
+        .run_live => std.fmt.allocPrint(
+            gpa,
+            "subagent.cleanup: {s} is still running; " ++
+                "subagent.wait{{ids={{\"{s}\"}}}} or subagent.cancel{{id=\"{s}\"}} first.",
+            .{ run_id, run_id, run_id },
+        ),
+        .needs_person => std.fmt.allocPrint(
+            gpa,
+            "subagent.cleanup: {s} is held and requires person approval before deleting.",
+            .{run_id},
+        ),
+    };
+}
+
+/// Reports whether `run_id` has a recorded bundle in `branch_ledger` at `bundle_path_for`
+/// that exists on disk as a non-empty regular file and passes `git bundle verify`.
+/// Propagates database, unexpected stat, and unexpected verify errors.
+pub fn has_verified_bundle_for_run(
+    db: *sqlite.Db,
+    gpa: std.mem.Allocator,
+    io: Io,
+    repo_root: []const u8,
+    run_id: []const u8,
+) !bool {
+    if (run_id.len == 0 or repo_root.len == 0) return false;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const row = (try branch_ledger.get(db.*, arena.allocator(), run_id)) orelse return false;
+    if (row.bundle.len == 0) return false;
+    var expected_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const expected_path = branch_ledger.bundle_path_for(&expected_buf, repo_root, run_id) orelse
+        return false;
+    if (!std.mem.eql(u8, row.bundle, expected_path)) return false;
+    const stat = Io.Dir.cwd().statFile(io, row.bundle, .{ .follow_symlinks = false }) catch |err| {
+        return switch (err) {
+            error.FileNotFound, error.NotDir => false,
+            else => err,
+        };
+    };
+    if (stat.kind != .file or stat.size == 0) return false;
+    const memory = try arena.allocator().alloc(u8, 64 * 1024);
+    branch_ledger.verify_bundle(io, memory, repo_root, row.bundle) catch |err| {
+        return switch (err) {
+            error.BundleVerifyFailed, error.BundleFailed => false,
+            else => err,
+        };
+    };
+    return true;
 }
 
 /// Why a sender may not decide a cleanup.
@@ -2789,4 +2888,397 @@ test "workers cleanup: evidence move lands under out/ and never populates top-le
     );
     defer testing.allocator.free(moved);
     try testing.expectEqualStrings("red-before-fix\n", moved);
+}
+
+test "workers cleanup: C25 check_route_delete refuses variants with precedence" {
+    // Each variant individually.
+    try testing.expectEqual(
+        @as(?CleanupRefusal, .run_live),
+        check_route_delete(.{
+            .run_id = "yw_1",
+            .base = "main",
+            .live = true,
+            .facts = .{ .merged = true, .dirty = false },
+            .has_verified_bundle = true,
+        }),
+    );
+    try testing.expectEqual(
+        @as(?CleanupRefusal, .dirty_tree),
+        check_route_delete(.{
+            .run_id = "yw_1",
+            .base = "main",
+            .live = false,
+            .facts = .{ .merged = true, .dirty = true },
+            .has_verified_bundle = true,
+        }),
+    );
+    try testing.expectEqual(
+        @as(?CleanupRefusal, .needs_person),
+        check_route_delete(.{
+            .run_id = "yw_1",
+            .base = "main",
+            .live = false,
+            .facts = .{ .merged = true, .dirty = false, .held = "notes.txt" },
+            .has_verified_bundle = true,
+            .person_approved = false,
+        }),
+    );
+    try testing.expectEqual(
+        @as(?CleanupRefusal, .not_merged_not_saved),
+        check_route_delete(.{
+            .run_id = "yw_1",
+            .base = "main",
+            .live = false,
+            .facts = .{ .merged = false, .dirty = false },
+            .has_verified_bundle = false,
+        }),
+    );
+
+    // Precedence: run_live > dirty_tree > needs_person > not_merged_not_saved.
+    try testing.expectEqual(
+        @as(?CleanupRefusal, .run_live),
+        check_route_delete(.{
+            .run_id = "yw_1",
+            .base = "main",
+            .live = true,
+            .facts = .{ .merged = false, .dirty = true, .held = "a.txt" },
+            .has_verified_bundle = false,
+            .person_approved = false,
+        }),
+    );
+    try testing.expectEqual(
+        @as(?CleanupRefusal, .dirty_tree),
+        check_route_delete(.{
+            .run_id = "yw_1",
+            .base = "main",
+            .live = false,
+            .facts = .{ .merged = false, .dirty = true, .held = "a.txt" },
+            .has_verified_bundle = false,
+            .person_approved = false,
+        }),
+    );
+    try testing.expectEqual(
+        @as(?CleanupRefusal, .needs_person),
+        check_route_delete(.{
+            .run_id = "yw_1",
+            .base = "main",
+            .live = false,
+            .facts = .{ .merged = false, .dirty = false, .held = "a.txt" },
+            .has_verified_bundle = false,
+            .person_approved = false,
+        }),
+    );
+}
+
+test "workers cleanup: C25 check_route_delete allows merged, saved, or approved" {
+    // Clean and merged.
+    try testing.expectEqual(
+        @as(?CleanupRefusal, null),
+        check_route_delete(.{
+            .run_id = "yw_2",
+            .base = "main",
+            .live = false,
+            .facts = .{ .merged = true, .dirty = false },
+            .has_verified_bundle = false,
+        }),
+    );
+    // Unmerged, but saved in a verified bundle.
+    try testing.expectEqual(
+        @as(?CleanupRefusal, null),
+        check_route_delete(.{
+            .run_id = "yw_2",
+            .base = "main",
+            .live = false,
+            .facts = .{ .merged = false, .dirty = false },
+            .has_verified_bundle = true,
+        }),
+    );
+    // Held, but person approved and merged.
+    try testing.expectEqual(
+        @as(?CleanupRefusal, null),
+        check_route_delete(.{
+            .run_id = "yw_2",
+            .base = "main",
+            .live = false,
+            .facts = .{ .merged = true, .dirty = false, .held = "notes.txt" },
+            .has_verified_bundle = false,
+            .person_approved = true,
+        }),
+    );
+    // Held and person approved, but still unmerged with no verified bundle -> refused.
+    try testing.expectEqual(
+        @as(?CleanupRefusal, .not_merged_not_saved),
+        check_route_delete(.{
+            .run_id = "yw_2",
+            .base = "main",
+            .live = false,
+            .facts = .{ .merged = false, .dirty = false, .held = "notes.txt" },
+            .has_verified_bundle = false,
+            .person_approved = true,
+        }),
+    );
+}
+
+test "workers cleanup: C25 cleanup_refusal_text formats every variant" {
+    const t_unmerged = try cleanup_refusal_text(
+        testing.allocator,
+        .not_merged_not_saved,
+        "yw_abc",
+        "main",
+    );
+    defer testing.allocator.free(t_unmerged);
+    try testing.expectEqualStrings(
+        "subagent.cleanup: yw_abc branch is not in main and has no verified bundle; " ++
+            "subagent.handoff{id=\"yw_abc\", save=true} or merge it first.",
+        t_unmerged,
+    );
+
+    const t_dirty = try cleanup_refusal_text(
+        testing.allocator,
+        .dirty_tree,
+        "yw_abc",
+        "main",
+    );
+    defer testing.allocator.free(t_dirty);
+    try testing.expectEqualStrings(
+        "subagent.cleanup: yw_abc has uncommitted changes; " ++
+            "commit, stash, or inspect before deleting.",
+        t_dirty,
+    );
+
+    const t_live = try cleanup_refusal_text(
+        testing.allocator,
+        .run_live,
+        "yw_abc",
+        "main",
+    );
+    defer testing.allocator.free(t_live);
+    try testing.expectEqualStrings(
+        "subagent.cleanup: yw_abc is still running; " ++
+            "subagent.wait{ids={\"yw_abc\"}} or subagent.cancel{id=\"yw_abc\"} first.",
+        t_live,
+    );
+
+    const t_person = try cleanup_refusal_text(
+        testing.allocator,
+        .needs_person,
+        "yw_abc",
+        "main",
+    );
+    defer testing.allocator.free(t_person);
+    try testing.expectEqualStrings(
+        "subagent.cleanup: yw_abc is held and requires person approval before deleting.",
+        t_person,
+    );
+}
+
+test "workers cleanup: C25 has_verified_bundle_for_run verifies path, bundle, and tip" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [512]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..root_len];
+
+    const memory = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(memory);
+
+    // Initialize a real git repo with a worker branch one commit ahead of base.
+    try testing.expect((try git(io, memory, root, &.{ "init", "-q" })) == .succeeded);
+    try testing.expect((try git(io, memory, root, &.{
+        "-c",        "user.email=t@t", "-c",            "user.name=t",
+        "commit",    "-q",             "--allow-empty", "-m",
+        "base init",
+    })) == .succeeded);
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "checkout", "-q", "-b", "ymir/yw_ok" },
+    )) == .succeeded);
+    try tmp.dir.writeFile(io, .{ .sub_path = "work.txt", .data = "bundle payload\n" });
+    try testing.expect((try git(io, memory, root, &.{ "add", "work.txt" })) == .succeeded);
+    try testing.expect((try git(io, memory, root, &.{
+        "-c",     "user.email=t@t", "-c", "user.name=t",
+        "commit", "-q",             "-m", "worker commit",
+    })) == .succeeded);
+    try testing.expect((try git(io, memory, root, &.{ "checkout", "-q", "-" })) == .succeeded);
+
+    var db = try sqlite.Db.open(":memory:", .read_write_create);
+    defer db.close();
+
+    // Missing branch table -> false.
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_none",
+    ));
+
+    try branch_ledger.ensure(db);
+
+    // Empty run_id, empty repo_root, and missing row -> false.
+    try testing.expect(!try has_verified_bundle_for_run(&db, testing.allocator, io, root, ""));
+    try testing.expect(!try has_verified_bundle_for_run(&db, testing.allocator, io, "", "yw_ok"));
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_missing",
+    ));
+
+    // Row without a bundle path -> false.
+    try branch_ledger.record_run_end(db, "yw_nobundle", "ymir/yw_nobundle", "deadbeef", 1, 100);
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_nobundle",
+    ));
+
+    // Row pointing to a missing file at expected bundle_path_for -> false.
+    var bbuf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const missing_path = branch_ledger.bundle_path_for(&bbuf, root, "yw_gone").?;
+    try branch_ledger.record_run_end(db, "yw_gone", "ymir/yw_gone", "deadbeef", 1, 100);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_gone", missing_path));
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_gone",
+    ));
+
+    // Row pointing to an empty (0-byte) file at expected bundle_path_for -> false.
+    const empty_path = branch_ledger.bundle_path_for(&bbuf, root, "yw_empty").?;
+    try tmp.dir.createDirPath(io, ".ymir/local/runs/yw_empty");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/local/runs/yw_empty/branch.bundle",
+        .data = "",
+    });
+    try branch_ledger.record_run_end(db, "yw_empty", "ymir/yw_empty", "deadbeef", 1, 100);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_empty", empty_path));
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_empty",
+    ));
+
+    // Row pointing to a directory at expected bundle_path_for -> false.
+    const dir_path = branch_ledger.bundle_path_for(&bbuf, root, "yw_dir").?;
+    try tmp.dir.createDirPath(io, ".ymir/local/runs/yw_dir/branch.bundle");
+    try branch_ledger.record_run_end(db, "yw_dir", "ymir/yw_dir", "deadbeef", 1, 100);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_dir", dir_path));
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_dir",
+    ));
+
+    // Header-only fake bundle (0 refs) at expected bundle_path_for -> false.
+    const fake_path = branch_ledger.bundle_path_for(&bbuf, root, "yw_fake").?;
+    try tmp.dir.createDirPath(io, ".ymir/local/runs/yw_fake");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/local/runs/yw_fake/branch.bundle",
+        .data = "# v2 git bundle\n",
+    });
+    try branch_ledger.record_run_end(db, "yw_fake", "ymir/yw_fake", "deadbeef", 1, 100);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_fake", fake_path));
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_fake",
+    ));
+
+    // Corrupted non-bundle payload at expected bundle_path_for -> false.
+    const corrupt_path = branch_ledger.bundle_path_for(&bbuf, root, "yw_corrupt").?;
+    try tmp.dir.createDirPath(io, ".ymir/local/runs/yw_corrupt");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/local/runs/yw_corrupt/branch.bundle",
+        .data = "not a git bundle\n",
+    });
+    try branch_ledger.record_run_end(db, "yw_corrupt", "ymir/yw_corrupt", "deadbeef", 1, 100);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_corrupt", corrupt_path));
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_corrupt",
+    ));
+
+    // Real git bundle stored at a forged/outside path (not bundle_path_for) -> false.
+    const outside_path = try std.fmt.allocPrint(testing.allocator, "{s}/outside.bundle", .{root});
+    defer testing.allocator.free(outside_path);
+    try testing.expectEqual(
+        branch_ledger.BundleOutcome.written,
+        try branch_ledger.create_bundle(io, memory, root, "ymir/yw_ok", outside_path, .{}),
+    );
+    try branch_ledger.record_run_end(db, "yw_forged", "ymir/yw_ok", "deadbeef", 1, 100);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_forged", outside_path));
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_forged",
+    ));
+
+    // Real git bundle created via branch_ledger.create_bundle at bundle_path_for -> true.
+    const ok_path = branch_ledger.bundle_path_for(&bbuf, root, "yw_ok").?;
+    try testing.expectEqual(
+        branch_ledger.BundleOutcome.written,
+        try branch_ledger.create_bundle(io, memory, root, "ymir/yw_ok", ok_path, .{}),
+    );
+    try branch_ledger.record_run_end(db, "yw_ok", "ymir/yw_ok", "aaa111", 1, 100);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_ok", ok_path));
+    try testing.expect(try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_ok",
+    ));
+
+    // record_run_end with unchanged tip keeps the recorded bundle.
+    try branch_ledger.record_run_end(db, "yw_ok", "ymir/yw_ok", "aaa111", 1, 200);
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const row = (try branch_ledger.get(db, arena.allocator(), "yw_ok")).?;
+        try testing.expectEqualStrings(ok_path, row.bundle);
+    }
+    try testing.expect(try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_ok",
+    ));
+
+    // record_run_end with a new tip clears the stale bundle path.
+    try branch_ledger.record_run_end(db, "yw_ok", "ymir/yw_ok", "bbb222", 2, 300);
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const row = (try branch_ledger.get(db, arena.allocator(), "yw_ok")).?;
+        try testing.expectEqualStrings("", row.bundle);
+    }
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_ok",
+    ));
 }
