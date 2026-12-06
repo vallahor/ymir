@@ -100,6 +100,8 @@ pub const session = @import("session/session.zig");
 pub const workers = @import("workers/workers.zig");
 /// Durable nets: the handlers of a transition and their typed records.
 pub const nets = @import("nets/root.zig");
+/// Durable workflows: journaled Lua orchestration above codemode on the workers actor.
+pub const workflow = @import("workflow/root.zig");
 /// Agent backends: external product clients driven with codemode as the only tool.
 pub const backend = @import("backend/root.zig");
 /// The session runner: one writer per session, its queue, its agent and its folders.
@@ -176,6 +178,7 @@ pub const cli = struct {
 
 test {
     _ = nets;
+    _ = workflow;
     _ = @import("catalog/model_catalog.zig");
     _ = sqlite;
     _ = home_secrets;

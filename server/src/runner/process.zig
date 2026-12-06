@@ -240,7 +240,7 @@ fn has_worker_flag(args: []const []const u8) bool {
 /// The policy role of a run's agent kind.
 fn role_of(agent: WorkerAgent) policy_layers.Role {
     return switch (agent) {
-        .worker => .worker,
+        .worker, .workflow => .worker,
         .reviewer => .reviewer,
         .consultant => .consultant,
     };
@@ -250,7 +250,7 @@ fn role_of(agent: WorkerAgent) policy_layers.Role {
 /// may use.
 fn caller_role_of(agent: WorkerAgent) Coordinator.Role {
     return switch (agent) {
-        .worker => .worker,
+        .worker, .workflow => .worker,
         .reviewer => .reviewer,
         .consultant => .consultant,
     };
@@ -432,7 +432,7 @@ fn focus_role_of(agent: WorkerAgent) Focus.Role {
     return switch (agent) {
         .worker => .worker,
         .reviewer => .reviewer,
-        .consultant => .off,
+        .consultant, .workflow => .off,
     };
 }
 

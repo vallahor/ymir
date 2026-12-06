@@ -561,7 +561,7 @@ pub const Drift = enum {
 };
 
 /// The agent kind of a run.
-pub const Agent = enum { worker, reviewer, consultant };
+pub const Agent = enum { worker, reviewer, consultant, workflow };
 
 /// What a start asks for. It picks the default strategy; it grants nothing.
 pub const TaskKind = enum {
@@ -612,6 +612,8 @@ pub fn parse(comptime E: type, text: []const u8) error{UnknownName}!E {
 pub const LESSONS_MAX = 512;
 /// The longest one-line result kept on the row.
 pub const RESULT_MAX = 300;
+/// The longest workflow program stored on a run row (64 KiB).
+pub const WORKFLOW_CODE_MAX = 64 * 1024;
 
 /// The security mode of a run's agent. In the row it is the `mode` setting word, and ""
 /// for `.default` (the session's mode, else auto), so rows written before the enum still
@@ -901,6 +903,14 @@ pub const Run = struct {
     report_git: []const u8 = "",
     /// The current report line and red-green evidence (`red_green.Report` as JSON).
     report_red_green: []const u8 = "",
+    /// Durable workflow program text (agent == .workflow, cap WORKFLOW_CODE_MAX).
+    workflow_code: []const u8 = "",
+    /// Durable workflow source path (empty for inline code).
+    workflow_path: []const u8 = "",
+    /// Stable workflow reference name, unique among live workflows of a project.
+    workflow_name: []const u8 = "",
+    /// Durable workflow arguments as JSON (empty: none).
+    workflow_args: []const u8 = "",
 
     const INFO = @typeInfo(Run).@"struct";
 
