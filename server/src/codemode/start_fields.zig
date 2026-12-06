@@ -12,7 +12,7 @@ pub const TEXT = text: {
     break :text list;
 };
 
-pub const Form = enum { start, worker_start, coordination };
+pub const Form = enum { coordination };
 
 /// The typed parser handles invalid JSON and bad types. This check names unknown fields.
 pub fn unknown(
@@ -81,8 +81,7 @@ pub fn unknown(
     std.mem.sort([]const u8, fields.items, {}, less_than);
     var out: std.ArrayList(u8) = .empty;
     try out.print(arena, "{s}: ", .{switch (form) {
-        .start, .coordination => "start",
-        .worker_start => "worker_start",
+        .coordination => "start",
     }});
     for (fields.items, 0..) |key, i| {
         if (i != 0) try out.appendSlice(arena, "; ");

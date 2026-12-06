@@ -1744,7 +1744,7 @@ test "codemode: parallel is an unknown name: a call gives the unknown-name resul
             "no code ran: the check before the run found it\nhint: there is no parallel: the " ++
             "helpers are text, print, store, load, around, outline, region, refs, where, " ++
             "claim, check, tests, headless, steps, gate, git, git_data, stacks, tail, " ++
-            "wait_for, procs, search, wait_mail, wait_workers, plan_create, worker_start, " ++
+            "wait_for, procs, search, wait_mail, wait_workers, plan_create, " ++
             "decision, step_done, me, parent, children, siblings, workers, worker_activity, " ++
             "brief_of, report, db, query, transcript, read_all, read_json, jsonl, lines, " ++
             "replace_all, edit_files, signature, outcome, await, fmt; tools.NAME{...} calls a " ++
@@ -6085,4 +6085,48 @@ test "reviewer policy N1: allowlist ignores lane worktree checks.json" {
     );
     try testing.expect(!r_lane.is_error);
     try testing.expect(std.mem.find(u8, strip_trace(r_lane.text), "Blocked") != null);
+}
+
+test "prerun: start{} refuses with removed and names subagent.code, no effect" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("tools.write{path='a', content='b'}\nstart{task='x'}", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    try testing.expect(std.mem.find(u8, r.result.text, "start{} is removed") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "subagent.code{task=...}") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "workflow.start{...}") != null);
+}
+
+test "prerun: worker_start{} refuses with removed and names subagent.code, no effect" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("tools.write{path='a', content='b'}\nworker_start{task='x'}", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    try testing.expect(std.mem.find(u8, r.result.text, "worker_start{} is removed") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "subagent.code{task=...}") != null);
+}
+
+test "prerun: subagent.worker{} refuses with removed and names subagent.<kind>, no effect" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        "tools.write{path='a', content='b'}\nsubagent.worker{kind='code', task='x'}",
+        r.opts(),
+    );
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    try testing.expect(std.mem.find(u8, r.result.text, "subagent.worker{} is removed") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "subagent.<kind>{}") != null);
+}
+
+test "prerun: subagent.reviewer{} refuses with removed and names subagent.review, no effect" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("tools.write{path='a', content='b'}\nsubagent.reviewer{of='run-1'}", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    try testing.expect(std.mem.find(u8, r.result.text, "subagent.reviewer{} is removed") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "subagent.review{of=...}") != null);
 }

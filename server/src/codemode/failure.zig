@@ -726,16 +726,16 @@ const ONE_CALL = std.StaticStringMap(void).initComptime(
 /// The words after which the order of the calls cannot be told from the source: a branch, a
 /// loop, a function, or a helper that makes many calls.
 const MANY = std.StaticStringMap(void).initComptime(.{
-    .{"for"},          .{"while"},     .{"repeat"},       .{"function"},    .{"goto"},      .{"if"},
-    .{"and"},          .{"or"},        .{"pcall"},        .{"xpcall"},      .{"around"},
+    .{"for"},          .{"while"},     .{"repeat"},      .{"function"},  .{"goto"},   .{"if"},
+    .{"and"},          .{"or"},        .{"pcall"},       .{"xpcall"},    .{"around"},
     .{
         "replace_all",
     },
-    .{"edit_files"},   .{"tests"},     .{"headless"},     .{"steps"},       .{"gate"},
+    .{"edit_files"},   .{"tests"},     .{"headless"},    .{"steps"},     .{"gate"},
     .{
         "jsonl",
     },
-    .{"wait_workers"}, .{"wait_mail"}, .{"worker_start"}, .{"plan_create"}, .{"step_done"},
+    .{"wait_workers"}, .{"wait_mail"}, .{"plan_create"}, .{"step_done"},
     .{
         "claim",
     },

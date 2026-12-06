@@ -200,13 +200,12 @@ fn concat_text(
 
 /// Helpers that make no policy action of their own; the rest map to a tool.
 const HELPER_TOOLS = std.StaticStringMap([]const u8).initComptime(.{
-    .{ "start", "start" },
+    .{ "subagent", "subagent" },
     .{ "plan", "plan" },
     .{ "close", "close" },
     .{ "review", "review" },
     .{ "msg", "msg" },
     .{ "worker", "worker" },
-    .{ "worker_start", "worker_start" },
     .{ "consult", "consult" },
     .{ "done", "done" },
     .{ "report", "report" },

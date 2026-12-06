@@ -10,7 +10,7 @@ const Role = run.Role;
 /// with steps starts their tasks (`plan_start`), and a `msg{}` to an ended own child resumes
 /// it (`child_resume`).
 pub const CoordCall = enum {
-    /// `start{}`, `worker_start{}` and a `subagent.<verb>{}` that starts a child.
+    /// A `subagent.<verb>{}` that starts a child.
     start,
     /// `subagent.<verb>{inline=true}`: it returns a stage contract and starts no child.
     subagent_inline,
@@ -62,10 +62,52 @@ pub const CoordCall = enum {
     }
 };
 
+/// A removed coordination call that C3 refuses before any effect.
+pub const RemovedCall = enum {
+    start,
+    worker_start,
+    subagent_worker,
+    subagent_reviewer,
+
+    /// Parse a bare global or `tools.<name>` removed call name.
+    pub fn parse_global(name: []const u8) ?RemovedCall {
+        const Global = enum { start, worker_start };
+        const matched = std.meta.stringToEnum(Global, name) orelse return null;
+        return switch (matched) {
+            .start => .start,
+            .worker_start => .worker_start,
+        };
+    }
+
+    /// Parse a removed `subagent.<field>` call name.
+    pub fn parse_subagent_field(field: []const u8) ?RemovedCall {
+        const Field = enum { worker, reviewer };
+        const matched = std.meta.stringToEnum(Field, field) orelse return null;
+        return switch (matched) {
+            .worker => .subagent_worker,
+            .reviewer => .subagent_reviewer,
+        };
+    }
+
+    /// The refusal text for a removed call, naming its replacement.
+    pub fn refusal_text(removed: RemovedCall) []const u8 {
+        return switch (removed) {
+            .start => "start{} is removed. One lane: subagent.code{task=...}. " ++
+                "Several steps: workflow.start{...}.",
+            .worker_start => "worker_start{} is removed. Use subagent.code{task=...}.",
+            .subagent_worker => "subagent.worker{} is removed. Use subagent.<kind>{} " ++
+                "(code, fix, investigate, design, docs).",
+            .subagent_reviewer => "subagent.reviewer{} is removed. Use subagent.review{of=...}.",
+        };
+    }
+};
+
 /// A refusal of the route. `text` makes its words.
 pub const RouteRefusal = enum {
     /// The role has no such call.
     not_in_role,
+    /// A removed coordination call (C3).
+    removed,
     /// A worker, a reviewer or a specialist starts nothing (C6).
     subagent_starts_nothing,
     consultant_starts_nothing,
@@ -74,8 +116,9 @@ pub const RouteRefusal = enum {
 
 /// What a refusal text names.
 pub const Context = struct {
-    role: Role,
-    call: CoordCall,
+    role: Role = .main,
+    call: CoordCall = .start,
+    removed: ?RemovedCall = null,
 };
 
 /// The start refusal of a role; null: the role starts runs.
@@ -125,6 +168,7 @@ pub fn text(arena: Allocator, refusal: RouteRefusal, context: Context) Allocator
         .consultant_starts_nothing => "start refused: a consultant starts no workers",
         .oracle_starts_nothing => "start refused: an oracle only answers the workers' calls; " ++
             "the main session starts workers",
+        .removed => @as(RemovedCall, context.removed orelse .start).refusal_text(),
         .not_in_role => not_in_role: {
             var out: std.Io.Writer.Allocating = .init(arena);
             const writer = &out.writer;
@@ -204,5 +248,23 @@ test "route: refusal texts" {
             "plan, worker, msg, done, deliver, close, review, approval, decision, consult, " ++
             "wait, handoff.",
         try text(arena, .not_in_role, .{ .role = .reviewer, .call = .plan_start }),
+    );
+    try testing.expectEqualStrings(
+        "start{} is removed. One lane: subagent.code{task=...}. " ++
+            "Several steps: workflow.start{...}.",
+        try text(arena, .removed, .{ .removed = .start }),
+    );
+    try testing.expectEqualStrings(
+        "worker_start{} is removed. Use subagent.code{task=...}.",
+        try text(arena, .removed, .{ .removed = .worker_start }),
+    );
+    try testing.expectEqualStrings(
+        "subagent.worker{} is removed. Use subagent.<kind>{} " ++
+            "(code, fix, investigate, design, docs).",
+        try text(arena, .removed, .{ .removed = .subagent_worker }),
+    );
+    try testing.expectEqualStrings(
+        "subagent.reviewer{} is removed. Use subagent.review{of=...}.",
+        try text(arena, .removed, .{ .removed = .subagent_reviewer }),
     );
 }

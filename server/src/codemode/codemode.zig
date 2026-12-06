@@ -1887,7 +1887,7 @@ fn coordination_refusal(
     const runner = runner_of(ev);
     const gate = runner.options.gate orelse return null;
     const name: []const u8, const args: []const u8 = switch (helper) {
-        .plan, .start, .close, .review, .msg, .worker => .{
+        .plan, .close, .review, .msg, .worker => .{
             "coord",
             try coord_args(ev.arena, helper, args_json),
         },
@@ -1897,7 +1897,7 @@ fn coordination_refusal(
             try fields_after(ev.arena, "\"action\":\"step\",\"state\":\"done\"", args_json),
         },
         .decision => .{ "plan", try fields_after(ev.arena, "\"action\":\"decide\"", args_json) },
-        .worker_start, .consult, .done, .report, .deliver, .decide => .{
+        .subagent, .consult, .done, .report, .deliver, .decide => .{
             @tagName(helper), args_json,
         },
         else => return null,
@@ -3136,12 +3136,12 @@ fn named_only(ev: *Eval, t: TableId) bool {
 /// The refusal of a field or action that a tool no longer takes; null: none. It comes before
 /// the field check, so a strict tool does not drop the field as unknown.
 fn removed_control(ev: *Eval, name: []const u8, fields: TableId) LuaFailure!?[]const u8 {
-    const Removable = enum { worker, worker_start, consult };
+    const Removable = enum { worker, consult };
     const RemovedAction = enum { budget };
     const tool = std.meta.stringToEnum(Removable, name) orelse return null;
     const o = &ev.o;
     switch (tool) {
-        .worker, .worker_start => {
+        .worker => {
             if (value.raw_get_str(o, fields, "explore").kind != .nil)
                 return try ev.arena.print("{s}: explore has been removed; use scout", .{name});
             const action = value.raw_get_str(o, fields, "action");
@@ -4593,7 +4593,7 @@ fn call_coordination(
     args_json: []const u8,
 ) LuaFailure!Result {
     switch (helper) {
-        .start => {},
+        .subagent => {},
         else => return link.call(
             link.context,
             ev.arena,
@@ -4629,7 +4629,6 @@ fn call_coordination(
 
 fn setup_subagent(ev: *Eval, wait_fn: Value) LuaFailure!void {
     const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
-    const start_fn = value.raw_get_str(&ev.o, ev.globals, "start");
     const worker_fn = value.raw_get_str(&ev.o, ev.globals, "worker");
     const workers_fn = value.raw_get_str(&ev.o, ev.globals, "workers");
     const msg_fn = value.raw_get_str(&ev.o, ev.globals, "msg");
@@ -4645,13 +4644,10 @@ fn setup_subagent(ev: *Eval, wait_fn: Value) LuaFailure!void {
             .eval,
             .summarize,
             .specialist,
-            .worker,
-            .reviewer,
             => blk: {
                 const f = try lib.builtin(ev, verb_name, lua_subagent_start);
                 const vals = try ev.arena.dupe(Value, &.{
                     value.int_value(@backingInt(verb)),
-                    start_fn,
                 });
                 ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
                 break :blk f;
@@ -4679,16 +4675,75 @@ fn setup_subagent(ev: *Eval, wait_fn: Value) LuaFailure!void {
 
 fn setup_agent(ev: *Eval) LuaFailure!void {
     const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
-    const start_fn = value.raw_get_str(&ev.o, ev.globals, "start");
     const f = try lib.builtin(ev, "summarize", lua_agent_summarize);
-    const vals = try ev.arena.dupe(Value, &.{start_fn});
-    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
     try value.raw_set_str(&ev.o, ev.arena, tbl, "summarize", f);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "agent", value.table_value(tbl));
 }
 
-fn lua_agent_summarize(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const start_fn = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0];
+fn payload_with_role(
+    arena: Allocator,
+    role: subagent_module.SubagentRole,
+    specialist: []const u8,
+    payload_json: []const u8,
+) Allocator.Error![]const u8 {
+    var parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, payload_json, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return payload_json,
+        };
+    if (parsed != .object) return payload_json;
+    try parsed.object.put(arena, "role", .{ .string = @tagName(role) });
+    if (specialist.len > 0) try parsed.object.put(arena, "specialist", .{ .string = specialist });
+    return std.json.Stringify.valueAlloc(arena, parsed, .{});
+}
+
+fn call_subagent_start(
+    ev: *Eval,
+    role: subagent_module.SubagentRole,
+    specialist: []const u8,
+    payload_json: []const u8,
+) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const with_role = try payload_with_role(ev.arena, role, specialist, payload_json);
+    const link = runner.options.coordination;
+    if (link != null) {
+        if (try coordination_refusal(ev, .subagent, with_role)) |refused| {
+            return eval.throw(ev, refused);
+        }
+    }
+    try drain_handles(runner, runner.handles.len);
+    try check_call_stop(ev, runner);
+    const result = if (link) |coord|
+        try call_coordination(ev, runner, coord, .subagent, payload_json)
+    else if (runner.catalog.find("subagent") != null)
+        try call_catalog(ev, runner, "subagent", with_role, true)
+    else
+        return eval.throw(ev, "subagent: not available in this server yet");
+    if (result.failed) {
+        if (link != null) return tool_error(ev, "coord", result.text);
+        return eval.throw(ev, result.text);
+    }
+    if (result.details_json.len > 0) {
+        const details = try json.decode(
+            ev,
+            try value.str_copy(&ev.o, ev.arena, result.details_json),
+        );
+        if (details.kind == .table) {
+            const text_field = value.raw_get_str(&ev.o, details.u.t, "text");
+            if (text_field.kind == .nil) try value.raw_set_str(
+                &ev.o,
+                ev.arena,
+                details.u.t,
+                "text",
+                try value.str_copy(&ev.o, ev.arena, result.text),
+            );
+            return lib.ret1(ev, helpers.text_result(ev, details.u.t));
+        }
+    }
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
+}
+
+fn lua_agent_summarize(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const given = lib.arg(args, 0);
     if (given.kind != .table) return eval.throw(ev, "agent.summarize: give a table of arguments");
     const args_json = try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, given, 0)}));
@@ -4696,20 +4751,13 @@ fn lua_agent_summarize(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]c
     return switch (decoded) {
         .refused => |why| eval.throw(ev, why),
         .inline_stage => eval.throw(ev, "agent.summarize: inline=true is not supported"),
-        .ok => |dec| blk: {
-            const payload = try json.decode(
-                ev,
-                try value.str_copy(&ev.o, ev.arena, dec.payload_json),
-            );
-            break :blk eval.call_value(ev, start_fn, &.{payload});
-        },
+        .ok => |dec| call_subagent_start(ev, dec.role, dec.specialist, dec.payload_json),
     };
 }
 
 fn lua_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
     const verb: subagent_module.Verb = @fromBackingInt(@intCast(vals[0].u.i));
-    const start_fn = vals[1];
     const given = lib.arg(args, 0);
     if (given.kind != .table) return eval.throw(ev, try ev.arena.print(
         "subagent.{t}: give a table of arguments",
@@ -4742,13 +4790,7 @@ fn lua_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]co
             ev.o.tables.items(.text_key)[@backingInt(details.u.t)] = value.str_of(key);
             break :blk lib.ret1(ev, details);
         },
-        .ok => |dec| blk: {
-            const payload = try json.decode(
-                ev,
-                try value.str_copy(&ev.o, ev.arena, dec.payload_json),
-            );
-            break :blk eval.call_value(ev, start_fn, &.{payload});
-        },
+        .ok => |dec| call_subagent_start(ev, dec.role, dec.specialist, dec.payload_json),
     };
 }
 
@@ -4899,7 +4941,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     try eval.check_stop(ev, 0);
     if (result.failed) {
         if (db_query) return tool_error(ev, "db_query", result.text);
-        if (helper == .start and link != null) return tool_error(ev, "coord", result.text);
+        if (helper == .subagent and link != null) return tool_error(ev, "coord", result.text);
     }
     // A coordination error has no position; a done{} that misses its form (the text ends with
     // the form) names the line of its call.
@@ -4980,14 +5022,13 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         return lib.ret1(ev, try helpers.worker_look_result(ev, details));
     }
     switch (helper) {
-        .worker_start, .plan_create, .decision, .step_done => {
+        .plan_create, .decision, .step_done => {
             const details = if (result.details_json.len > 0)
                 try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json))
             else
                 NIL;
             const first = if (helper == .step_done) details else if (details.kind == .table)
                 value.raw_get_str(&ev.o, details.u.t, switch (helper) {
-                    .worker_start => "run",
                     .plan_create => "plan",
                     .decision => "decision",
                     else => unreachable,
@@ -5001,8 +5042,6 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
                 try value.raw_set_str(&ev.o, ev.arena, note, "steps", value.raw_get_str(&ev.o, fields.u.t, "steps"));
                 const note_json = try json.encode(ev, &.{value.table_value(note)});
                 try amend_record(ev, 0, name, note_json, result.text, false);
-            } else if (helper == .worker_start) {
-                try amend_record(ev, 0, name, call_json, result.text, false);
             }
             return lib.ret2(ev, first, try value.str_copy(&ev.o, ev.arena, result.text));
         },
@@ -5040,7 +5079,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
 fn textual(helper: helpers.Helper) bool {
     return switch (helper) {
         .plan,
-        .start,
+        .subagent,
         .close,
         .review,
         .msg,

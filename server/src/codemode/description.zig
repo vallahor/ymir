@@ -60,7 +60,7 @@ const HEAD_FAILURES =
     "symbol=\"send\"}},view=\"full\"}) -- 1-8 queries; from= uses an earlier query's hits; " ++
     "ops: orient files symbols body occurrences references definition; literal pattern. " ++
     "Cite its rows (path:line); do not reread. By id: scout{recall=\"s3-ab\"} reprints; " ++
-    "start scout={{clone=\"s3-ab\"}} hands it on.\n" ++
+    "subagent.code{..., scout={{clone=\"s3-ab\"}}} hands it on.\n" ++
     \\
 ;
 /// Only when an LSP server covers a project file type.
@@ -124,17 +124,15 @@ pub const DESC_HEAD =
 /// Main sessions and supervisors only: an agent that cannot plan does not get it. It starts
 /// with a line break: DESC_HEAD ends without one, and DESC_TAIL starts with one.
 pub const DELEGATE =
-    "\nFor isolated implementation, use start{} in its managed worktree; " ++
+    "\nFor isolated implementation, use subagent.code{} in its managed worktree; " ++
     "no manual git worktree add.\n" ++
-    "Brief: base, scope, dependencies, limits, acceptance checks and report. For a " ++
-    "multi-slice goal, main starts a supervisor with start{agent=\"supervisor\", ...} and " ++
-    "passes the goal, cloned scout id and known facts; the supervisor plans, splits slices, " ++
-    "briefs workers, reviews and integrates.\n" ++
+    "Brief: base, scope, dependencies, limits, acceptance checks and report.\n" ++
     \\Pass the code you read in the brief to spare a reread.
-    \\text(start{task=[=[<goal, scope, check, report>
+    \\text(subagent.code{task=[=[<goal, scope, check, report>
     \\Evidence: <path:lines: what they show>
     \\First script: <next call>]=],name="<2-5 words>",scout={{clone="<scout id>"}}})
-    \\No scout id: scout={{path="<file or folder>"}}, or name the files in the task: start runs their scout. scout_skip="<why>" only for a task with no checkout source.
+    ++ "\nNo scout id: scout={{path=\"<file or folder>\"}}, or name the files in the task: " ++
+    "subagent runs their scout. scout_skip=\"<why>\" only for a task with no checkout source.\n" ++
     \\Use pushed mail; work or end turn. Wait only on explicit user wait or a blocking dependency with no useful work left; no polling. Verify acceptance, review and integration before closing a step.
     ;
 pub const TAIL =
@@ -144,8 +142,7 @@ pub const TAIL =
     "the tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. " ++
     "subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> " ++
     "{run,role,text} (inline=true: stage checklist + schema, starts nothing); " ++
-    "subagent.list|status|msg|cancel|wait. " ++
-    "Alias: start{task,kind?,agent?,step?,of?,scout|scout_skip}.\n" ++
+    "subagent.list|status|msg|cancel|wait.\n" ++
     "workflow.run|resume|patch (signature(\"workflow\")).\n" ++
     "done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work " ++
     "ends (never closes a step). " ++
@@ -429,8 +426,8 @@ test "reference: codemode payload failure contract" {
     }) |contract| try reference_contains_text(head, contract);
     try reference_contains_text(TAIL, "verdict=approve|changes");
     for ([_][]const u8{
-        "plan{title", "start{task", "done{status", "close{step", "review{verdict",
-        "msg{to",     "worker{id",  "wait{ids",
+        "plan{title", "subagent.code", "done{status", "close{step", "review{verdict",
+        "msg{to",     "worker{id",     "wait{ids",
     }) |form| try reference_contains_text(TAIL, form);
     try testing.expect(std.mem.find(u8, TAIL, "tools.ymir_") == null);
     try testing.expect(std.mem.find(u8, head, "a failure raises (a bash exit other than 0 too)") ==
@@ -475,13 +472,13 @@ test "codemode description: the supervisor form equals the main form" {
     );
 }
 
-test "codemode description: main and supervisor forms name agent supervisor" {
+test "codemode description: main and orchestrator forms name subagent.code" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     for ([_]Form{ .main, .orchestrator }) |form| {
         const text = try build(arena.allocator(), .{ .form = form });
-        try testing.expect(std.mem.find(u8, text, "agent") != null);
-        try testing.expect(std.mem.find(u8, text, "supervisor") != null);
+        try testing.expect(std.mem.find(u8, text, "subagent.code") != null);
+        try testing.expect(std.mem.find(u8, text, "Alias: start{") == null);
     }
 }
 

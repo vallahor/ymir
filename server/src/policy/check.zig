@@ -195,7 +195,7 @@ const ToolClass = enum {
     /// `worker`: the verb is the `action` argument; without one, the codemode helper
     /// `worker{id, cancel?, model?}`.
     worker,
-    /// `start` and `worker_start`: start a worker.
+    /// `subagent`: start a subagent run.
     start,
     /// Starts a consultant.
     consult,
@@ -228,7 +228,7 @@ pub fn is_bash(tool: []const u8) bool {
 }
 
 const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
-    .{ "ask_user", .free },         .{ "skill", .free },           .{ "db_query", .free },
+    .{ "ask_user", .free },         .{ "skill", .free },       .{ "db_query", .free },
     .{
         "lesson_store",
         .free,
@@ -238,7 +238,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "lessons",
         .free,
     },
-    .{ "search_index", .free },     .{ "claim", .free },           .{ "store", .free },
+    .{ "search_index", .free },     .{ "claim", .free },       .{ "store", .free },
     .{ "load", .free },             .{ "pick", .free },
     .{
         "json",
@@ -249,10 +249,10 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "tests",
         .free,
     },
-    .{ "gate", .free },             .{ "steps", .free },           .{ "headless", .free },
+    .{ "gate", .free },             .{ "steps", .free },       .{ "headless", .free },
     .{ "test_run", .free },         .{ "query", .free },
     // The outline receiver admits every candidate through the search read scope.
-              .{ "code_outline", .free },
+          .{ "code_outline", .free },
     // The checker asks the gate for each path, command and formatter write.
     .{ "check", .free },
     .{
@@ -264,7 +264,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "wait_for",
         .free,
     },
-    .{ "procs", .free },            .{ "me", .free },              .{ "parent", .free },
+    .{ "procs", .free },            .{ "me", .free },          .{ "parent", .free },
     .{ "children", .free },         .{ "siblings", .free },
     .{
         "checkpoint",
@@ -280,7 +280,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "grep",
         .read,
     },
-    .{ "find", .read },             .{ "ls", .read },              .{ "scout", .read },
+    .{ "find", .read },             .{ "ls", .read },          .{ "scout", .read },
     .{ "lsp", .read },
     .{
         "read_lines",
@@ -291,7 +291,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "region",
         .read,
     },
-    .{ "refs", .read },             .{ "where", .read },           .{ "search", .read },
+    .{ "refs", .read },             .{ "where", .read },       .{ "search", .read },
     .{ "tail", .read },
     .{
         "read_all",
@@ -302,8 +302,8 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "replace_all",
         .write,
     },
-    .{ "powershell", .powershell }, .{ "bash", .bash },            .{ "git", .git },
-    .{ "git_data", .git },          .{ "git_state", .git },        .{ "msg", .msg },
+    .{ "powershell", .powershell }, .{ "bash", .bash },        .{ "git", .git },
+    .{ "git_data", .git },          .{ "git_state", .git },    .{ "msg", .msg },
     .{ "plan", .plan },
     .{
         "close",
@@ -314,32 +314,15 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "decide",
         .plan_verb,
     },
-    .{ "done", .plan_verb },        .{ "report", .plan_verb },     .{ "step_done", .plan_verb },
+    .{ "done", .plan_verb },        .{ "report", .plan_verb }, .{ "step_done", .plan_verb },
     .{ "decision", .plan_verb },
     .{
         "plan_create",
         .plan_verb,
     },
-    .{ "worker", .worker },         .{ "start", .start },
-    .{
-        "worker_start",
-        .start,
-    },
-    .{ "subagent", .start },
-    .{
-        "subagent_worker",
-        .start,
-    },
-    .{
-        "subagent_reviewer",
-        .start,
-    },
-    .{
-        "subagent_specialist",
-        .start,
-    },
-    .{ "consult", .consult },       .{ "approval", .free },        .{ "proc_stack", .free },
-    .{ "worker_look", .look },      .{ "reload_settings", .free }, .{ "read_link", .free },
+    .{ "worker", .worker },         .{ "subagent", .start },   .{ "consult", .consult },
+    .{ "approval", .free },         .{ "proc_stack", .free },  .{ "worker_look", .look },
+    .{ "reload_settings", .free },  .{ "read_link", .free },
 });
 
 /// The actions of a call; or why the call is refused before any rule (an unknown tool,
@@ -577,29 +560,17 @@ fn msg_recipients(
     try out.append(arena, .{ .kind = .msg, .target = "supervisor" });
 }
 
-const SubagentTool = enum {
-    subagent,
-    subagent_worker,
-    subagent_reviewer,
-    subagent_specialist,
-};
+const SubagentTool = enum { subagent };
 
 fn spawn_role_of(
     tool_name: []const u8,
     document: *const Document,
     object: Index,
 ) run_module.Role {
-    if (std.meta.stringToEnum(SubagentTool, tool_name)) |sub_tool| {
-        return switch (sub_tool) {
-            .subagent_worker => .worker,
-            .subagent_reviewer => .reviewer,
-            .subagent_specialist => .specialist,
-            .subagent => blk: {
-                const raw = given(string_in(document, object, "role")) orelse break :blk .worker;
-                const sub = run_module.SubagentRole.parse(raw) catch break :blk .worker;
-                break :blk sub.to_role();
-            },
-        };
+    if (std.meta.stringToEnum(SubagentTool, tool_name) != null) {
+        const raw = given(string_in(document, object, "role")) orelse return .worker;
+        const sub = run_module.SubagentRole.parse(raw) catch return .worker;
+        return sub.to_role();
     }
     if (given(string_in(document, object, "of")) != null) return .reviewer;
     if (given(string_in(document, object, "kind"))) |kind_word| {
@@ -4701,34 +4672,20 @@ test "orch-role b3: native subagent tools pass through policy gate" {
         rev_out.actions[0].target,
     );
 
-    const per_role_rev = try check(
+    const spec_out = try actions_of(
         arena,
         &policy,
         .{
-            .tool = "subagent_reviewer",
-            .args = "{\"of\":\"yw_a\",\"task\":\"x\"}",
-            .runs = fixed.runs(),
-        },
-        .main,
-        .{},
-        .{},
-    );
-    try testing.expectEqual(Decision.deny, per_role_rev.decision);
-
-    const per_role_spec = try actions_of(
-        arena,
-        &policy,
-        .{
-            .tool = "subagent_specialist",
-            .args = "{\"name\":\"sec\",\"task\":\"x\"}",
+            .tool = "subagent",
+            .args = "{\"role\":\"specialist\",\"name\":\"sec\",\"task\":\"x\"}",
             .runs = fixed.runs(),
         },
         .{},
     );
-    try testing.expect(per_role_spec.refusal == null);
-    try testing.expectEqual(@as(usize, 1), per_role_spec.actions.len);
+    try testing.expect(spec_out.refusal == null);
+    try testing.expectEqual(@as(usize, 1), spec_out.actions.len);
     try testing.expectEqualStrings(
         "specialist model=main-model worktree=yes",
-        per_role_spec.actions[0].target,
+        spec_out.actions[0].target,
     );
 }

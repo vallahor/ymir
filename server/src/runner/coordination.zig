@@ -427,8 +427,7 @@ fn owner_helper_call(
     return switch (helper) {
         .claim => coordination.claim(arena, args_json),
         .msg => coordination.msg(arena, args_json),
-        .start => coordination.start(arena, args_json),
-        .worker_start => coordination.worker_start(arena, args_json),
+        .subagent => coordination.start(arena, args_json),
         .plan_create, .decision, .step_done => coordination.plan_action(arena, helper, args_json),
         .wait_workers => coordination.wait_workers(arena, args_json, stop),
         .plan => coordination.plan(arena, args_json),
@@ -646,7 +645,7 @@ fn coord_tool(
         .failed = true,
     }) {
         .plan => .plan,
-        .start => .start,
+        .start => .subagent,
         .close => .close,
         .review => .review,
         .msg => .msg,
@@ -1169,6 +1168,7 @@ const ForwardArgs = union(enum) {
 
     fn name(args: ForwardArgs) Coordinator.Name {
         return switch (args) {
+            .start => .subagent,
             .plan_create, .plan_step, .plan_show => .plan,
             inline else => |_, tag| @field(Coordinator.Name, @tagName(tag)),
         };
@@ -1189,6 +1189,7 @@ fn forward(
         ),
         inline else => |payload| try std.json.Stringify.valueAlloc(arena, payload, .{}),
     };
+    if (args == .start) return coordination.coordinator.worker_start(arena, json, .{});
     return coordination.coordinator.call(arena, args.name(), json);
 }
 
@@ -1472,7 +1473,7 @@ fn subagent_start_refusal(
     const refusal = route.check(role, call) orelse return null;
     switch (refusal) {
         .subagent_starts_nothing => {},
-        .not_in_role, .consultant_starts_nothing, .oracle_starts_nothing => return null,
+        .not_in_role, .removed, .consultant_starts_nothing, .oracle_starts_nothing => return null,
     }
     const words = try route.text(arena, refusal, .{ .role = role, .call = call });
     return .{ .text = words, .failed = true };
@@ -1584,8 +1585,8 @@ fn start(
         return .{ .text = refusal, .failed = true };
     }
     const fields = parse_args(std.json.Value, arena, args_json) catch |err|
-        return bad_args(arena, .start, err);
-    if (fields != .object) return bad_args(arena, .start, error.UnexpectedToken);
+        return bad_args(arena, .subagent, err);
+    if (fields != .object) return bad_args(arena, .subagent, error.UnexpectedToken);
     if (coordination.coordinator.caller.role == .consultant) return .{
         .text = "worker start: a consultant starts and commands no workers",
         .failed = true,
@@ -1602,7 +1603,7 @@ fn start(
     const args = std.json.parseFromValueLeaky(StartArgs, arena, fields, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
-    }) catch |err| return bad_args(arena, .start, err);
+    }) catch |err| return bad_args(arena, .subagent, err);
     const task = args.task orelse return task_required;
     if (args.step != 0)
         coordination.use_plan(args.plan) catch |err| return failed(arena, "start", err);
@@ -1681,7 +1682,7 @@ fn worker_start(
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
     var args = parse_args(std.json.Value, arena, args_json) catch |err|
-        return bad_args(arena, .worker_start, err);
+        return bad_args(arena, .worker, err);
     if (args != .object) return .{ .text = "worker: the arguments are not JSON", .failed = true };
     const object = &args.object;
     if (object.get("effort")) |effort| {
@@ -11401,7 +11402,7 @@ test "worker model: accepts openai-chatgpt models that start accepts" {
     const bad_start = try Coordination.helper_call(
         &coordination,
         arena,
-        .start,
+        .subagent,
         "{\"task\":\"work\",\"name\":\"check\",\"model\":\"bad\",\"scout_skip\":\"none\"}",
         &stop,
     );

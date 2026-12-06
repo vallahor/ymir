@@ -50,7 +50,6 @@ const REQUIRED = std.EnumArray(helpers.Helper, []const []const u8).initDefault(&
     .brief_of = &.{"id"},
     .tail = &.{"path"},
     .read_lines = &.{ "path", "lines" },
-    .start = &.{"task"},
     .done = &.{"status"},
     .deliver = &.{"verb"},
     .review = &.{"verdict"},
@@ -380,10 +379,7 @@ fn helper_problem(
         .{
             @tagName(helper),
             try std.mem.join(arena, "; ", meant.items),
-            if (helper == .start)
-                @import("start_fields.zig").TEXT
-            else
-                try std.mem.join(arena, ", ", valid),
+            try std.mem.join(arena, ", ", valid),
         },
     );
 }

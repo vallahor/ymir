@@ -2758,9 +2758,9 @@ test "policy_prerun: literal denies refuse the script; an ask does not, in a wor
         .line = 1,
     };
     const start: prerun_module.LiteralCall = .{
-        .name = "start",
+        .name = "subagent",
         .native = false,
-        .args = "{\"task\":\"x\",\"model\":\"p/opus-4\",\"worktree\":false}",
+        .args = "{\"role\":\"worker\",\"task\":\"x\",\"model\":\"p/opus-4\",\"worktree\":false}",
         .line = 2,
     };
     const pack: prerun_module.LiteralCall = .{
@@ -2776,12 +2776,12 @@ test "policy_prerun: literal denies refuse the script; an ask does not, in a wor
         u8,
         two,
         prerun_module.REFUSED ++ " its 2 refused calls: " ++
-            "tools.bash{...} (bash npm publish), start{...}.",
+            "tools.bash{...} (bash npm publish), subagent{...}.",
     ));
     try testing.expect(std.mem.find(u8, two, "\"deny exec npm publish *\"") != null);
     try testing.expect(std.mem.find(u8, two, "\"deny spawn * model=*opus*\"") != null);
     const one = try gate.prerun(arena, &.{start}, "script-2");
-    const one_text = prerun_module.REFUSED ++ " its start{...} call.";
+    const one_text = prerun_module.REFUSED ++ " its subagent{...} call.";
     try testing.expect(std.mem.startsWith(u8, one, one_text));
     // Seven refused calls: five are shown, the rule is named once.
     const seven_calls: [7]prerun_module.LiteralCall = @splat(publish);
