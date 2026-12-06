@@ -1934,3 +1934,275 @@ test "workflow WF-4A: start_child refuses when persisted run id belongs to anoth
     try testing.expectEqual(run_module.State.done, stored.state);
     try testing.expectEqualStrings("foreign result", stored.result);
 }
+
+test "workflow WF-4B: handoff returns deterministic packet for child run with zero LLM call" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000410";
+    const child_id = "yw_0000000000000411";
+
+    var child: Run = .{
+        .role = .worker,
+        .state = .done,
+        .report = .pass,
+    };
+    defer child.deinit(gpa);
+    try child.set(gpa, "id", child_id);
+    try child.set(gpa, "parent", owner);
+    try child.set(gpa, "task", "implement feature X");
+    try child.set(gpa, "result", "feature X done");
+    try workers_db.run_put(rig.t.db, gpa, &child, "sup:s1", null);
+
+    const wf = try make_workflow(
+        owner,
+        "sup:s1",
+        "wf4b-child-handoff",
+        \\local h = handoff{of="yw_0000000000000411"}
+        \\local flat = string.gsub(tostring(h.text), "\n", " / ")
+        \\return tostring(h.ok) .. "|" .. tostring(h.run) .. "|" .. flat
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    const res = s.actor.get(wf_idx).result;
+    try testing.expect(std.mem.startsWith(u8, res, "true|" ++ child_id ++ "|"));
+    try testing.expect(std.mem.indexOf(u8, res, "[handoff " ++ child_id ++ "]") != null);
+    try testing.expect(std.mem.indexOf(u8, res, "implement feature X") != null);
+    try testing.expect(std.mem.indexOf(u8, res, "done") != null);
+    try testing.expectEqual(@as(usize, 0), rig.runners.spawned.items.len);
+}
+
+test "workflow WF-4B: handoff allows self and descendant runs and refuses foreign runs" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000412";
+    const child_id = "yw_0000000000000413";
+    const grandchild_id = "yw_0000000000000414";
+    const foreign_id = "yw_0000000000000415";
+
+    var child: Run = .{ .role = .orchestrator, .state = .done, .report = .pass };
+    defer child.deinit(gpa);
+    try child.set(gpa, "id", child_id);
+    try child.set(gpa, "parent", owner);
+    try child.set(gpa, "task", "child orchestrator");
+    try workers_db.run_put(rig.t.db, gpa, &child, "sup:s1", null);
+
+    var grandchild: Run = .{ .role = .worker, .state = .done, .report = .pass };
+    defer grandchild.deinit(gpa);
+    try grandchild.set(gpa, "id", grandchild_id);
+    try grandchild.set(gpa, "parent", child_id);
+    try grandchild.set(gpa, "task", "grandchild leaf task");
+    try workers_db.run_put(rig.t.db, gpa, &grandchild, "sup:s1", null);
+
+    var foreign: Run = .{ .role = .worker, .state = .done, .report = .pass };
+    defer foreign.deinit(gpa);
+    try foreign.set(gpa, "id", foreign_id);
+    try foreign.set(gpa, "parent", "yw_0000000000009999");
+    try foreign.set(gpa, "task", "foreign secret task");
+    try workers_db.run_put(rig.t.db, gpa, &foreign, "sup:s2", null);
+
+    const wf = try make_workflow(
+        owner,
+        "sup:s1",
+        "wf4b-ownership",
+        \\local function has(s, needle)
+        \\  return s ~= nil and string.find(s, needle, 1, true) ~= nil
+        \\end
+        \\local h_self = handoff{of="yw_0000000000000412"}
+        \\local h_desc = handoff{of="yw_0000000000000414"}
+        \\local h_for = handoff{of="yw_0000000000000415"}
+        \\return table.concat({
+        \\  tostring(h_self.ok),
+        \\  tostring(h_self.run),
+        \\  tostring(has(h_self.text, "[handoff yw_0000000000000412]")),
+        \\  tostring(h_desc.ok),
+        \\  tostring(h_desc.run),
+        \\  tostring(has(h_desc.text, "[handoff yw_0000000000000414]")),
+        \\  tostring(has(h_desc.text, "grandchild leaf task")),
+        \\  tostring(h_for.ok),
+        \\  tostring(h_for.error),
+        \\  tostring(has(h_for.error, "foreign secret task")),
+        \\}, "|")
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    const expected = "true|" ++ owner ++ "|true|true|" ++ grandchild_id ++
+        "|true|true|false|handoff: " ++ foreign_id ++
+        " is not a run you own or command.|false";
+    try testing.expectEqualStrings(expected, s.actor.get(wf_idx).result);
+    try testing.expectEqual(@as(usize, 0), rig.runners.spawned.items.len);
+}
+
+test "workflow WF-4B: handoff refuses missing, empty, or non-table input without crashing" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    const owner = "yw_0000000000000416";
+    const wf = try make_workflow(
+        owner,
+        "sup:s1",
+        "wf4b-bad-args",
+        \\local a = handoff{}
+        \\local b = handoff{of=""}
+        \\local c = handoff("not-a-table")
+        \\local d = handoff{of=42}
+        \\return table.concat({
+        \\  tostring(a.ok) .. "|" .. tostring(a.error),
+        \\  tostring(b.ok) .. "|" .. tostring(b.error),
+        \\  tostring(c.ok) .. "|" .. tostring(c.error),
+        \\  tostring(d.ok) .. "|" .. tostring(d.error),
+        \\}, ";;")
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    const expected_line = "false|handoff: of is required: handoff{of=\"<run id>\"}";
+    var parts = std.mem.splitSequence(u8, s.actor.get(wf_idx).result, ";;");
+    for (0..4) |_| {
+        const part = parts.next() orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(expected_line, part);
+    }
+    try testing.expect(parts.next() == null);
+}
+
+test "workflow WF-4B: handoff journal step replays cached packet on resume" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000417";
+    const child_id = "yw_0000000000000418";
+
+    var child: Run = .{ .role = .worker, .state = .done, .report = .pass };
+    defer child.deinit(gpa);
+    try child.set(gpa, "id", child_id);
+    try child.set(gpa, "parent", owner);
+    try child.set(gpa, "task", "initial task v1");
+    try child.set(gpa, "result", "initial result v1");
+    try workers_db.run_put(rig.t.db, gpa, &child, "sup:s1", null);
+
+    const wf = try make_workflow(
+        owner,
+        "sup:s1",
+        "wf4b-journal-replay",
+        \\local h = handoff{of="yw_0000000000000418"}
+        \\local ans = decide{question="Continue?"}
+        \\local flat = string.gsub(tostring(h.text), "\n", " / ")
+        \\return tostring(h.ok) .. "|" .. flat .. "||" .. tostring(ans)
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(run_module.WaitKind.reply, s.actor.get(wf_idx).wait_kind);
+
+    // Verify journal step 1 recorded .handoff as .done.
+    {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const steps = try journal.journal_load(rig.t.db, arena.allocator(), owner);
+        try testing.expect(steps.len >= 2);
+        try testing.expectEqual(journal.Verb.handoff, steps[0].verb);
+        try testing.expectEqual(journal.State.done, steps[0].state);
+    }
+
+    // Mutate underlying child run in SQLite before resuming.
+    try child.set(gpa, "task", "mutated task v2");
+    try child.set(gpa, "result", "mutated result v2");
+    try workers_db.run_put(rig.t.db, gpa, &child, "sup:s1", null);
+
+    var call = (try latest_call_from(rig.t.db, gpa, owner)).?;
+    defer call.deinit(gpa);
+    _ = try workers_db.mail_send(rig.t.db, .{
+        .event_kind = .reply,
+        .sender = "sup:s1",
+        .recipient = owner,
+        .text = "proceed",
+        .reply_to = call.id,
+    }, 10_500);
+    try s.check_mail();
+
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    const res = s.actor.get(wf_idx).result;
+    try testing.expect(std.mem.indexOf(u8, res, "initial task v1") != null);
+    try testing.expect(std.mem.indexOf(u8, res, "mutated task v2") == null);
+    try testing.expect(std.mem.endsWith(u8, res, "||proceed"));
+}
+
+test "workflow WF-4B: patch_workflow dry-replays journaled handoff and runs post-patch handoff" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000419";
+    const child_id = "yw_0000000000000420";
+
+    var child: Run = .{ .role = .worker, .state = .done, .report = .pass };
+    defer child.deinit(gpa);
+    try child.set(gpa, "id", child_id);
+    try child.set(gpa, "parent", owner);
+    try child.set(gpa, "task", "patched child task");
+    try workers_db.run_put(rig.t.db, gpa, &child, "sup:s1", null);
+
+    // Pre-seed journal step 1 as a completed handoff step.
+    const s1 = try journal.journal_begin(
+        rig.t.db,
+        owner,
+        .handoff,
+        "{\"of\":\"" ++ child_id ++ "\"}",
+        10_000,
+    );
+    try journal.journal_end(
+        rig.t.db,
+        s1,
+        .{ .done = "{\"ok\":true,\"run\":\"" ++ child_id ++ "\",\"text\":\"[handoff cached]\"}" },
+        10_100,
+    );
+
+    // Start with diverged code -> suspends waiting for decide/patch.
+    const wf = try make_workflow(
+        owner,
+        "sup:s1",
+        "wf4b-patch-handoff",
+        "local a = subagent.start{task=\"wrong\"}\nreturn a.run",
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const reply = try send_patch_request(
+        &s,
+        rig.t.db,
+        arena.allocator(),
+        "sup:s1",
+        "wf4b-patch-handoff",
+        \\local h1 = handoff{of="yw_0000000000000420"}
+        \\local h2 = handoff{of="yw_0000000000000419"}
+        \\return tostring(h1.text) .. "||" .. tostring(h2.ok) .. "|" .. tostring(h2.run)
+    ,
+        10_500,
+    );
+    try testing.expect(reply.ok);
+    try testing.expectEqualStrings(owner, reply.id);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings(
+        "[handoff cached]||true|" ++ owner,
+        s.actor.get(wf_idx).result,
+    );
+    try testing.expectEqual(@as(usize, 0), rig.runners.spawned.items.len);
+}

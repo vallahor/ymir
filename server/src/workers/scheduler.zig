@@ -38,6 +38,7 @@ const prices = @import("../spend/prices.zig");
 const workflow_journal = @import("../workflow/journal.zig");
 const workflow_runtime = @import("../workflow/runtime.zig");
 const workflow_cleanup = @import("../workflow/cleanup.zig");
+const handoff_module = @import("handoff.zig");
 const Coordinator = @import("tools.zig");
 const requests_module = @import("requests.zig");
 
@@ -2712,7 +2713,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         skills: []const u8,
         model: []const u8,
 
-        const MapError = Error || branch_ledger.Error;
+        const MapError = Error || branch_ledger.Error || handoff_module.CollectError;
 
         fn map_err(err: MapError) workflow_runtime.CallbackError {
             return if (err == error.OutOfMemory) error.OutOfMemory else error.Failed;
@@ -2997,6 +2998,87 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         }
     }.call;
 
+    const verb_handoff = struct {
+        const HandoffOk = struct {
+            ok: bool = true,
+            run: []const u8,
+            text: []const u8,
+        };
+        const HandoffErr = struct {
+            ok: bool = false,
+            @"error": []const u8,
+        };
+
+        fn parse_of(
+            arena: std.mem.Allocator,
+            input_json: []const u8,
+        ) std.mem.Allocator.Error![]const u8 {
+            const parsed = std.json.parseFromSlice(
+                std.json.Value,
+                arena,
+                input_json,
+                .{},
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return "",
+            };
+            if (parsed.value != .object) return "";
+            const val = parsed.value.object.get("of") orelse return "";
+            if (val != .string) return "";
+            return val.string;
+        }
+
+        fn call(
+            raw: ?*anyopaque,
+            arena: std.mem.Allocator,
+            input_json: []const u8,
+        ) workflow_runtime.CallbackError!workflow_journal.Outcome {
+            const self: *Ctx = @ptrCast(@alignCast(raw.?));
+            const of = try parse_of(arena, input_json);
+            var planner_db: ?Db = null;
+            defer if (planner_db) |*db| db.close();
+            if (self.scheduler.options.state_root.len > 0) {
+                planner_db = open_planner_for_limits(arena, self.scheduler.options.state_root);
+            }
+            const caller: Coordinator.Caller = .{
+                .id = self.owner,
+                .session = self.parent,
+                .cwd = self.cwd,
+                .policy = self.policy,
+                .skills = self.skills,
+                .role = .workflow,
+            };
+            const place: handoff_module.Place = .{
+                .project = self.scheduler.db,
+                .planner = planner_db,
+                .caller = caller,
+                .io = self.scheduler.options.io,
+                .query = .{
+                    .project = self.scheduler.db,
+                    .planner = planner_db orelse self.scheduler.db,
+                    .session = "",
+                    .caller = caller,
+                    .io = self.scheduler.options.io,
+                    .root = self.cwd,
+                },
+            };
+            const res = handoff_module.run(place, arena, .{ .of = of }) catch |e|
+                return Ctx.map_err(e);
+            if (res.failed) {
+                const json = try std.json.Stringify.valueAlloc(arena, HandoffErr{
+                    .@"error" = res.text,
+                }, .{});
+                return .{ .failed = .{ .cause = .refused, .result = json } };
+            }
+            const target = std.mem.trim(u8, of, " \t\r\n");
+            const json = try std.json.Stringify.valueAlloc(arena, HandoffOk{
+                .run = target,
+                .text = res.text,
+            }, .{});
+            return .{ .done = json };
+        }
+    }.call;
+
     var ctx: Ctx = .{
         .scheduler = scheduler,
         .owner = owner,
@@ -3011,6 +3093,12 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             .verb = .cleanup,
             .name = "cleanup",
             .call = verb_cleanup,
+            .ctx = &ctx,
+        },
+        .{
+            .verb = .handoff,
+            .name = "handoff",
+            .call = verb_handoff,
             .ctx = &ctx,
         },
     };
@@ -3145,6 +3233,16 @@ pub fn patch_workflow(
                 .result = "{\"ok\":false,\"error\":\"dry replay forbids effects\"}",
             } };
         }
+        fn no_handoff(
+            _: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) workflow_runtime.CallbackError!workflow_journal.Outcome {
+            return .{ .failed = .{
+                .cause = .@"error",
+                .result = "{\"ok\":false,\"error\":\"dry replay forbids effects\"}",
+            } };
+        }
         fn read_mail(
             raw: *anyopaque,
             mail_arena: std.mem.Allocator,
@@ -3180,6 +3278,12 @@ pub fn patch_workflow(
             .verb = .cleanup,
             .name = "cleanup",
             .call = DryCtx.no_cleanup,
+            .ctx = &ctx,
+        },
+        .{
+            .verb = .handoff,
+            .name = "handoff",
+            .call = DryCtx.no_handoff,
             .ctx = &ctx,
         },
     };
