@@ -221,16 +221,12 @@ const PARENT_ENDED = "NOT EXISTS (SELECT 1 FROM run p WHERE p.id = r.parent AND 
     "coalesce(json_extract(p.data, '$.retry_at'), 0) = 0))";
 /// Rule 7: evidence retention expiry (`retention_days`, default 30). `?4`: `now_ms - max_age_ms`.
 const RETENTION_EXPIRED = "r.ended <= ?4";
-/// Children of a live (non-terminal) workflow run stay until the workflow ends.
-const NO_LIVE_WORKFLOW_PARENT = "NOT EXISTS (SELECT 1 FROM run p WHERE p.id = r.parent AND " ++
-    "p.state IN ('queued', 'running', 'sleeping') AND json_extract(p.data, '$.role') = 'workflow')";
 
 /// The ids of one batch after `?3`, at most `?2`, in id order.
 fn select_sql(comptime scope: Scope, comptime tier: Tier) [:0]const u8 {
     const rules = switch (tier) {
         .whole => " AND " ++ RESOLVED ++ " AND " ++ NO_CHILD ++ " AND " ++ NO_UNREAD_NOTICE ++
-            " AND " ++ PARENT_ENDED ++ " AND " ++ RETENTION_EXPIRED ++ " AND " ++
-            NO_LIVE_WORKFLOW_PARENT,
+            " AND " ++ PARENT_ENDED ++ " AND " ++ RETENTION_EXPIRED,
         // Only a run that still has such rows: one scan of each table, not one per run.
         .partial => " AND NOT " ++ RESOLVED ++ " AND r.id IN (SELECT run FROM event UNION " ++
             "SELECT sender FROM request UNION SELECT unit FROM search_unit WHERE source = " ++

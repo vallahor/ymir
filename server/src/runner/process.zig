@@ -1016,6 +1016,7 @@ pub fn run(
         !init.environ_map.contains(lifeline.OWNER_ENV)) lifeline.self(io) else null;
     // A worker's chain takes the denies and asks of the policy in force.
     if (coordinated) coordination.coordinator.policy = gate.chain_source();
+    if (coordinated) coordination.policy_gate = &gate;
     // The db notes of `.ymir/notes.json` come only from a trusted tree, as the hints do.
     if (coordinated and loads.notes) coordination.db_notes.root = launch;
     // The coordination actions read the caller's model and the run rows; the gate drops them
@@ -3275,7 +3276,10 @@ const TrustFeed = struct {
         feed.parts.trusted.store(true, .release);
         feed.codemode.notes = loads.notes;
         feed.note_sources.project_hints.root = feed.launch;
-        if (feed.coordination) |coordination| coordination.db_notes.root = feed.launch;
+        if (feed.coordination) |coordination| {
+            coordination.db_notes.root = feed.launch;
+            coordination.coordinator.tree = .{ .trusted = answer.hosts };
+        }
         if (feed.note_sources.focus) |*worker_focus_state| worker_focus_state.notes = loads.notes;
         feed.secrets.tree_trusted.store(true, .release);
         feed.sandbox.tree_trusted.store(true, .release);

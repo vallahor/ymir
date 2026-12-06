@@ -6961,3 +6961,97 @@ test "start contract: names agent with worker and supervisor" {
     try testing.expect(!s.failed);
     try testing.expect(std.mem.find(u8, s.text, "agent?:\"worker\"|\"supervisor\"") != null);
 }
+
+test "workflow W2 help and contract: signature and contract golden" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cat: StepsPolicyCatalog = .{ .arena = arena };
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    const sig = try codemode.run(
+        testing.allocator,
+        arena,
+        cat.catalog(),
+        "return signature('workflow')",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!sig.failed);
+    const expected_sig =
+        "workflow.run{code:string | path:string, name?:string, args?:any} -> " ++
+        "{run:string, text:string}; workflow.resume{ref:string} -> {run:string, text:string}." ++
+        "\nAs data (fields, required ones, return modes): contract(\"workflow\")." ++
+        "\n\nBindings: args, subagent.start{task, kind?, name?, model?, worktree?, group?, " ++
+        "of?, scout?, scout_skip?}, wait{runs?}, sleep{ms}, state.mail{}." ++
+        "\nReplay rule: a program must call the same steps in the same order; " ++
+        "reads of state are not steps." ++
+        "\nExamples (also under examples/workflows/):\n" ++
+        \\-- simple (examples/workflows/simple.lua):
+        \\local c = subagent.start{
+        \\  task = args.task or "implement change", kind = "code", scout_skip = "example",
+        \\}
+        \\local w = wait{runs = {c.run}}
+        \\return w.runs[1].result
+        \\-- intermediate (examples/workflows/review_loop.lua):
+        \\local c = subagent.start{
+        \\  task = args.task or "implement", kind = "code", scout_skip = "example",
+        \\}
+        \\local w = wait{runs = {c.run}}
+        \\local r = subagent.start{
+        \\  task = "review " .. c.run, kind = "review", of = c.run, scout_skip = "example",
+        \\}
+        \\local rw = wait{runs = {r.run}}
+        \\if rw.runs[1].result:find("changes", 1, true) then
+        \\  local f = subagent.start{task = "rework", kind = "fix", scout_skip = "example"}
+        \\  return wait{runs = {f.run}}.runs[1].result
+        \\end
+        \\return w.runs[1].result
+        \\-- advanced (examples/workflows/parallel_lanes.lua):
+        \\local a = subagent.start{
+        \\  task = args.a or "lane A", kind = "code", scout_skip = "example",
+        \\}
+        \\local b = subagent.start{
+        \\  task = args.b or "lane B", kind = "code", scout_skip = "example",
+        \\}
+        \\local w = wait{runs = {a.run, b.run}}
+        \\return w.runs[1].result .. "; " .. w.runs[2].result
+        ;
+    try testing.expectEqualStrings(expected_sig, sig.text);
+
+    const sig_run = try codemode.run(
+        testing.allocator,
+        arena,
+        cat.catalog(),
+        "return signature('workflow.run')",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!sig_run.failed);
+    try testing.expect(std.mem.find(u8, sig_run.text, "examples/workflows/simple.lua") != null);
+    try testing.expect(
+        std.mem.find(u8, sig_run.text, "examples/workflows/review_loop.lua") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, sig_run.text, "examples/workflows/parallel_lanes.lua") != null,
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        sig_run.text,
+        "a program must call the same steps in the same order; reads of state are not steps",
+    ) != null);
+
+    const con = try codemode.run(
+        testing.allocator,
+        arena,
+        cat.catalog(),
+        "return contract('workflow.run')",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!con.failed);
+    try testing.expectEqualStrings(
+        \\workflow.run args 1 (helper check): {code, name?, args?}
+        \\workflow.run args 2 (helper check): {path, name?, args?}
+        \\workflow.run returns data (always): {run, text}
+    ,
+        con.text,
+    );
+}
