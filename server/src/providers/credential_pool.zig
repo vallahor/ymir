@@ -2486,7 +2486,7 @@ test "credential_pool: RoutingIntent customizes order while Settings SafetyCap c
     const now: i64 = 90_000;
     // Case A: Workflow tries to load gpt-6.2-astra high (disallowed model + batch + effort) first,
     // then prefers claude-sonnet-4-6 medium over gpt-6.2-sol medium.
-    // SafetyCap drops the disallowed astra target and honors the workflow's allowed preference order!
+    // SafetyCap drops the disallowed astra target and honors the allowed preference order.
     const routing_intent: RoutingIntent = .{
         .batch = "impl-medium",
         .max_effort = .high, // Attempt to raise cap above Settings medium -> ignored!

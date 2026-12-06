@@ -4438,7 +4438,7 @@ test "workers scheduler: failover rotates on login within SafetyCap without esca
         ) error{OutOfMemory}!?credential_pool.RoutingIntent {
             return credential_pool.routing_intent_from_spec(arena, .{
                 .batch = "impl-med",
-                // Workflow asks for xhigh first (must be dropped by Settings SafetyCap!), then medium.
+                // Workflow asks for xhigh first (dropped by SafetyCap), then medium.
                 .target_specs = &.{
                     "antigravity:claude-sonnet-4-6@medium",
                     "openai-chatgpt:gpt-5.4@xhigh",
