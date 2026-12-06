@@ -3091,6 +3091,8 @@ const GrepRun = struct {
     plain: std.ArrayList(PlainLine) = .empty,
     items: std.ArrayList(GrepItem) = .empty,
     bodies: ?read_defs.GrepBodies = null,
+    auto_bodies: ?read_defs.GrepBodies = null,
+    auto_targets: model_text.BodyTargets = .{},
     structured: bool,
     /// expand: the shown matches outside every definition, as "path:line:text".
     outside: std.ArrayList([]const u8) = .empty,
@@ -3157,6 +3159,7 @@ const GrepRun = struct {
     /// The model rows of `file`'s matches, each with its role and enclosing definition.
     fn add_rows(run: *GrepRun, scratch: std.mem.Allocator, file: GrepFile) error{OutOfMemory}!void {
         var defs: ?read_defs.FileDefs = null;
+        var picks: std.ArrayList(read_defs.Entry) = .empty;
         for (file.matches, 0..) |match, index| {
             if (run.rows.items.len >= run.limit) return;
             if (index == 0) defs = try run.defs_of(scratch, file);
@@ -3190,6 +3193,27 @@ const GrepRun = struct {
             });
             if (file.grammar) run.code_hits += 1;
             if (run.map) try run.add_map_hit(file.shown, line, text, entries);
+            if (run.auto_bodies != null) {
+                if (run.auto_targets.add(file.shown, symbol)) {
+                    if (owner) |entry| try read_defs.keep_grep_body(scratch, &picks, entry);
+                }
+            }
+        }
+        if (run.auto_bodies) |*bodies| {
+            if (!run.auto_targets.rejected and picks.items.len > 0) {
+                if (file.source_lines.len == 0) {
+                    run.auto_targets.rejected = true;
+                } else {
+                    try bodies.add(
+                        run.arena,
+                        scratch,
+                        file.shown,
+                        file.source_lines,
+                        picks.items,
+                        false,
+                    );
+                }
+            }
         }
     }
 
@@ -4119,6 +4143,12 @@ pub fn grep(
         .guesses = lines_state.finder(),
         .form = form,
         .bodies = if (form == .body) .{ .report = .init(arena) } else null,
+        .auto_bodies = if (form == .model and !structured and !args.boolean("list")) .{
+            .report = .init(arena),
+            .remaining = read_defs.AUTO_BODY_BYTES_MAX,
+            .cap_bytes = read_defs.AUTO_BODY_BYTES_MAX,
+            .line_cap = read_defs.AUTO_BODY_LINES_MAX,
+        } else null,
         .structured = structured,
         .nav = nav,
         .context_lines = context_lines,
@@ -4189,7 +4219,9 @@ pub fn grep(
                 });
             }
         }
-        if (records == null or form == .body) {
+        if (records == null or form == .body or
+            (run.auto_bodies != null and !run.auto_targets.rejected))
+        {
             var rest = bytes;
             while (rest.len > 0 and source.items.len < LINES_MAX) {
                 const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
@@ -4277,18 +4309,27 @@ pub fn grep(
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     const searches_text = text_search(pattern, args.boolean("literal"));
+    var auto_bodies_shown = false;
     switch (form) {
         .model => {
-            model_text.grep(
-                w,
-                pattern,
-                run.total,
-                run.files,
-                run.rows.items,
-                run.rows.items.len,
-            ) catch return error.OutOfMemory;
-            if (searches_text and run.code_hits > 0)
-                where_hint(w, pattern) catch return error.OutOfMemory;
+            if (run.auto_bodies != null and run.auto_targets.ok() and
+                run.total == run.rows.items.len and !truncated and
+                run.auto_bodies.?.shown > 0)
+            {
+                run.auto_bodies.?.write(w) catch return error.OutOfMemory;
+                auto_bodies_shown = true;
+            } else {
+                model_text.grep(
+                    w,
+                    pattern,
+                    run.total,
+                    run.files,
+                    run.rows.items,
+                    run.rows.items.len,
+                ) catch return error.OutOfMemory;
+                if (searches_text and run.code_hits > 0)
+                    where_hint(w, pattern) catch return error.OutOfMemory;
+            }
         },
         .body => if (!structured) write_grep_bodies(w, &run) catch return error.OutOfMemory,
         .plain, .definition => {
@@ -4303,7 +4344,7 @@ pub fn grep(
         },
     }
     var text: []const u8 = out.written();
-    if (run.map) {
+    if (run.map and !auto_bodies_shown) {
         const hits = run.map_hits.items;
         const map = try hit_map(arena, context.spill.?, context.spill_file, hits, run.total, text);
         if (map) |shown| text = shown;
@@ -8924,7 +8965,7 @@ test "harness files: grep rows carry a role and an enclosing definition, find an
     const columns = try fixture.search(
         grep,
         "{\"pattern\":\"ma[i]n\\\\b\",\"glob\":\"*.zig\"}",
-        false,
+        true,
     );
     fixture.context.grep_column = false;
     try testing.expectEqualStrings(
@@ -9560,10 +9601,16 @@ test "harness reference: search tools" {
     const bar_args = Args.parse(arena, "{\"pattern\":\"bar\"}");
     const bar = try grep(arena, &fixture.context, bar_args, false, search);
     errdefer std.debug.print("bar: {s}\n", .{bar.text});
-    try testing.expect(std.mem.find(u8, bar.text, "\"src/a.odin\"[1]{") != null);
-    try testing.expect(std.mem.find(u8, bar.text, "\n  2,") != null);
-    try testing.expect(std.mem.find(u8, bar.text, "\n  2,1,") == null);
-    try testing.expect(std.mem.find(u8, bar.text, ",bar :: foo\n") != null);
+    try testing.expectEqualStrings(
+        "bar · src/a.odin:2-2 · 1 line\n     2\tbar :: foo\n",
+        bar.text,
+    );
+    const bar_table = try grep(arena, &fixture.context, bar_args, true, search);
+    errdefer std.debug.print("bar_table: {s}\n", .{bar_table.text});
+    try testing.expect(std.mem.find(u8, bar_table.text, "\"src/a.odin\"[1]{") != null);
+    try testing.expect(std.mem.find(u8, bar_table.text, "\n  2,") != null);
+    try testing.expect(std.mem.find(u8, bar_table.text, "\n  2,1,") == null);
+    try testing.expect(std.mem.find(u8, bar_table.text, ",bar :: foo\n") != null);
     const absolute = try arena.print(
         "{{\"pattern\":\"foo\",\"path\":\"{s}/src/a.odin\",\"expand\":\"none\"}}",
         .{fixture.context.root},
@@ -10112,4 +10159,126 @@ test "harness files: denied FIFO gets io refusal without opening; 0444 and locke
         .lock_nonblocking = true,
     });
     exclusive.close(testing.io);
+}
+
+test "harness files: grep with few hits returns definition bodies under a line cap" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    var trees: TreeFinder = .{ .io = testing.io };
+    defer trees.deinit();
+    fixture.context.finder = trees.finder();
+
+    try fixture.put("src/a.zig",
+        \\// Doc of alpha.
+        \\fn alpha(x: i32) i32 {
+        \\    const needle = x + 1;
+        \\    return needle;
+        \\}
+        \\
+        \\fn beta() void {
+        \\    const shared = 1;
+        \\    _ = shared;
+        \\}
+        \\
+        \\fn gamma() void {
+        \\    const shared = 2;
+        \\    _ = shared;
+        \\}
+        \\
+    );
+    try fixture.put("src/b.zig",
+        \\fn delta() void {
+        \\    const shared = 3;
+        \\    _ = shared;
+        \\}
+        \\
+        \\fn epsilon() void {
+        \\    const four_hit = 1;
+        \\    _ = four_hit;
+        \\}
+        \\
+    );
+    try fixture.put("src/c.zig",
+        \\const outside_hit = 1;
+        \\fn zeta() void {
+        \\    const three_files = 1;
+        \\    _ = three_files;
+        \\}
+        \\
+    );
+
+    // 1 hit in 1 definition: returns the body directly, not the summary table.
+    const one = try fixture.search(grep, "{\"pattern\":\"needle\",\"path\":\"src\"}", false);
+    try testing.expect(!one.failed);
+    try testing.expectEqualStrings(
+        "alpha · src/a.zig:2-5 · 4 lines + 1 doc line\n" ++
+            "     1\t// Doc of alpha.\n" ++
+            "     2\tfn alpha(x: i32) i32 {\n" ++
+            "     3\t    const needle = x + 1;\n" ++
+            "     4\t    return needle;\n" ++
+            "     5\t}\n",
+        one.text,
+    );
+
+    // Structured=true keeps its table text and JSON items shape.
+    const structured = try fixture.search(grep, "{\"pattern\":\"needle\",\"path\":\"src\"}", true);
+    try testing.expect(!structured.failed);
+    try testing.expect(std.mem.startsWith(u8, structured.text, "summary: 2 occurrences of needle"));
+    try testing.expect(std.mem.find(u8, structured.details_json, "\"items\":[") != null);
+
+    // 3 definitions across 2 files: returns all 3 bodies.
+    const three = try fixture.search(grep, "{\"pattern\":\"shared\",\"path\":\"src\"}", false);
+    try testing.expect(!three.failed);
+    try testing.expect(std.mem.find(u8, three.text, "beta · src/a.zig:7-10") != null);
+    try testing.expect(std.mem.find(u8, three.text, "gamma · src/a.zig:12-15") != null);
+    try testing.expect(std.mem.find(u8, three.text, "delta · src/b.zig:1-4") != null);
+
+    // More than 3 definitions (4 defs in 2 files): falls back to the summary table.
+    const four = try fixture.search(
+        grep,
+        "{\"pattern\":\"shared|four_hit\",\"path\":\"src\"}",
+        false,
+    );
+    try testing.expect(!four.failed);
+    try testing.expect(std.mem.startsWith(u8, four.text, "summary: "));
+
+    // More than 2 files (3 defs in 3 files): falls back to the summary table.
+    const three_files = try fixture.search(
+        grep,
+        "{\"pattern\":\"needle|four_hit|three_files\",\"path\":\"src\"}",
+        false,
+    );
+    try testing.expect(!three_files.failed);
+    try testing.expect(std.mem.startsWith(u8, three_files.text, "summary: "));
+
+    // A hit outside every definition: falls back to the summary table.
+    try fixture.put("src/d.zig", "// stray comment\n");
+    const outside = try fixture.search(
+        grep,
+        "{\"pattern\":\"stray\",\"path\":\"src/d.zig\"}",
+        false,
+    );
+    try testing.expect(!outside.failed);
+    try testing.expect(std.mem.startsWith(u8, outside.text, "summary: "));
+
+    // A definition over 60 lines is cut at 60 lines with a cut marker.
+    var long: std.ArrayList(u8) = .empty;
+    try long.appendSlice(arena, "fn big() void {\n");
+    for (0..80) |i| {
+        try long.print(arena, "    const v{d} = {d};\n", .{ i, i });
+    }
+    try long.appendSlice(arena, "    const long_needle = 1;\n}\n");
+    try fixture.put("src/long.zig", long.items);
+    const cut = try fixture.search(
+        grep,
+        "{\"pattern\":\"long_needle\",\"path\":\"src/long.zig\"}",
+        false,
+    );
+    try testing.expect(!cut.failed);
+    try testing.expect(std.mem.find(u8, cut.text, "big · src/long.zig:1-83 · 83 lines") != null);
+    const want_cut = "[cut at 60 lines: lines 1-60 shown, 23 of 83 left out; " ++
+        "read on with offset=61]";
+    try testing.expect(std.mem.find(u8, cut.text, want_cut) != null);
 }

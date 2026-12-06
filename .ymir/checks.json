@@ -1,0 +1,3 @@
+{
+  "plan": ["zig", "build", "verify_table", "--", "--json", "{base}"]
+}

@@ -3300,7 +3300,9 @@ test "codemode helpers: done{} checks its fields and status before the coordinat
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
     const fields = "fields: status, summary, text, checks, issues, not_checked, red_green, " ++
-        "red_green_verify\nform: done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
+        "red_green_verify, text_changes, cause, answer, findings, open_questions, doc_path, " ++
+        "slices, decisions_needed, verdict, blockers, notes\nform: " ++
+        "done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
         "checks={{cmd=\"./test.sh\", exit=0}} or {{n=1, pass=true}}, issues={\"...\"}, " ++
         "not_checked={\"...\"}}";
     const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
@@ -3342,7 +3344,9 @@ test "codemode helpers: report, worker and db take the reference forms and refus
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
     const report_fields = "fields: status, summary, text, checks, issues, not_checked, " ++
-        "red_green, red_green_verify\nform: report{status=\"pass\"|\"issues\"|\"blocked\", " ++
+        "red_green, red_green_verify, text_changes, cause, answer, findings, open_questions, " ++
+        "doc_path, slices, decisions_needed, verdict, blockers, notes\nform: " ++
+        "report{status=\"pass\"|\"issues\"|\"blocked\", " ++
         "summary=\"...\", checks={{cmd=\"./test.sh\", exit=0}, ...} or " ++
         "{\"./test.sh exit 0\", ...}, issues={\"...\"}, not_checked={\"...\"}}";
     const db_needs_sql = "db: sql is required (one SELECT, or schema=true); fields: name, sql, " ++
@@ -5879,6 +5883,148 @@ test "codemode helpers: steps lane check runs check, fmt, filtered tests and sto
     }
 }
 
+test "codemode helpers: steps lane derives filters from plan command when none given" {
+    // skip: requires POSIX /bin/sh (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.createDirPath(io, "repo/src");
+    try tmp.dir.createDirPath(io, "repo/.ymir");
+    try tmp.dir.createDirPath(io, "logs");
+    const repo = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    const logs = try tmp.dir.realPathFileAlloc(io, "logs", arena);
+
+    const build_zig =
+        \\const std = @import("std");
+        \\
+        \\pub fn build(b: *std.Build) void {
+        \\    const target = b.standardTargetOptions(.{});
+        \\    const filters = b.option([]const []const u8, "filter", "test filters") orelse &.{};
+        \\    const mod = b.createModule(.{
+        \\        .root_source_file = b.path("src/lib.zig"),
+        \\        .target = target,
+        \\    });
+        \\    const check_test = b.addTest(.{ .root_module = mod });
+        \\    b.step("check", "check").dependOn(&check_test.step);
+        \\    const t = b.addTest(.{ .root_module = mod, .filters = filters });
+        \\    const run = b.addRunArtifact(t);
+        \\    b.step("test", "test").dependOn(&run.step);
+        \\}
+        \\
+    ;
+    const lib_zig =
+        \\const std = @import("std");
+        \\
+        \\test "pass_one" {
+        \\    try std.testing.expectEqual(@as(u32, 2), 1 + 1);
+        \\}
+        \\
+        \\test "pass_contract" {
+        \\    try std.testing.expectEqual(@as(u32, 4), 2 + 2);
+        \\}
+        \\
+        \\test "fail_two" {
+        \\    try std.testing.expectEqual(@as(u32, 3), 1 + 1);
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/build.zig", .data = build_zig });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/lib.zig", .data = lib_zig });
+    try fixture_git(arena, repo, &.{ "init", "-q", "-b", "main" });
+    try fixture_git(arena, repo, &.{ "add", "." });
+    try fixture_git(arena, repo, &.{
+        "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--no-gpg-sign", "-qm", "base",
+    });
+    try fixture_git(arena, repo, &.{ "checkout", "-q", "-b", "lane" });
+
+    // Configure a fake plan command that substitutes {base} and emits filters + contracts JSON.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/checks.json",
+        .data = "{\"runners\":[{\"id\":\"check\",\"run\":[\"sh\",\"-c\",\"echo check-ok\"]}]," ++
+            "\"plan\":[\"sh\",\"-c\"," ++
+            "\"test \\\"$1\\\" = \\\"main\\\" && printf " ++
+            "'{\\\"filters\\\":[\\\"pass_one\\\"]," ++
+            "\\\"contracts\\\":[\\\"pass_contract\\\"]}\\n'\"," ++
+            "\"plan\",\"{base}\"]}\n",
+    });
+
+    var shell: ShellFixtureCatalog = .{ .arena = arena, .cwd = repo };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const checks_path = try std.fs.path.join(arena, &.{ repo, ".ymir", "checks.json" });
+    const opts: codemode.Options = .{
+        .stop = &stop,
+        .root = repo,
+        .log_dir = logs,
+        .checks = .{ .io = io, .files = &.{checks_path} },
+    };
+
+    // 1. steps{base="main"} with no filters derives filters and contracts from the plan command.
+    {
+        const res = try codemode.run(testing.allocator, arena, shell.catalog(),
+            \\local r = steps{base="main"}
+            \\assert(r.ok == true)
+            \\assert(#r.steps == 3)
+            \\assert(r.steps[3].command:find("-Dfilter=pass_one", 1, true) ~= nil)
+            \\assert(r.steps[3].command:find("-Dfilter=pass_contract", 1, true) ~= nil)
+            \\assert(r.filters_source == "plan")
+            \\assert(#r.filters == 2)
+            \\assert(r.filters[1] == "pass_one" and r.filters[2] == "pass_contract")
+            \\assert(r.text:find("from the plan: pass_one, pass_contract", 1, true) ~= nil)
+            \\return "derived_ok"
+        , opts);
+        errdefer std.debug.print("plan case 1: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqualStrings("derived_ok", res.text);
+    }
+
+    // 2. Explicit filters skip the plan command and keep today's result shape.
+    {
+        const res = try codemode.run(testing.allocator, arena, shell.catalog(),
+            \\local r = steps{filters={"pass_one"}, base="main"}
+            \\assert(r.ok == true)
+            \\assert(r.filters == nil and r.filters_source == nil)
+            \\assert(r.text:find("from the plan:", 1, true) == nil)
+            \\assert(r.steps[3].command:find("-Dfilter=pass_one", 1, true) ~= nil)
+            \\assert(r.steps[3].command:find("-Dfilter=pass_contract", 1, true) == nil)
+            \\return "explicit_ok"
+        , opts);
+        errdefer std.debug.print("plan case 2: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqualStrings("explicit_ok", res.text);
+    }
+
+    // 3. Plan command failure fails the tests step cleanly without losing check/fmt results.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/checks.json",
+        .data =
+        \\{
+        \\  "runners": [{"id": "check", "run": ["sh", "-c", "echo check-ok"]}],
+        \\  "plan": ["sh", "-c", "echo plan-boom >&2; exit 2"]
+        \\}
+        \\
+        ,
+    });
+    {
+        const res = try codemode.run(testing.allocator, arena, shell.catalog(),
+            \\local r = steps{base="main"}
+            \\assert(r.ok == false)
+            \\assert(r.failed == "tests")
+            \\assert(#r.steps == 3)
+            \\assert(r.steps[1].ok == true and r.steps[2].ok == true and r.steps[3].ok == false)
+            \\assert(r.text:find("plan", 1, true) ~= nil)
+            \\return "plan_fail_ok"
+        , opts);
+        errdefer std.debug.print("plan case 3: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqualStrings("plan_fail_ok", res.text);
+    }
+}
+
 const StepsPolicyCatalog = struct {
     arena: Allocator,
     commands: std.ArrayList([]const u8) = .empty,
@@ -6814,4 +6960,98 @@ test "start contract: names agent with worker and supervisor" {
     );
     try testing.expect(!s.failed);
     try testing.expect(std.mem.find(u8, s.text, "agent?:\"worker\"|\"supervisor\"") != null);
+}
+
+test "workflow W2 help and contract: signature and contract golden" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cat: StepsPolicyCatalog = .{ .arena = arena };
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    const sig = try codemode.run(
+        testing.allocator,
+        arena,
+        cat.catalog(),
+        "return signature('workflow')",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!sig.failed);
+    const expected_sig =
+        "workflow.run{code:string | path:string, name?:string, args?:any} -> " ++
+        "{run:string, text:string}; workflow.resume{ref:string} -> {run:string, text:string}." ++
+        "\nAs data (fields, required ones, return modes): contract(\"workflow\")." ++
+        "\n\nBindings: args, subagent.start{task, kind?, name?, model?, worktree?, group?, " ++
+        "of?, scout?, scout_skip?}, wait{runs?}, sleep{ms}, state.mail{}." ++
+        "\nReplay rule: a program must call the same steps in the same order; " ++
+        "reads of state are not steps." ++
+        "\nExamples (also under examples/workflows/):\n" ++
+        \\-- simple (examples/workflows/simple.lua):
+        \\local c = subagent.start{
+        \\  task = args.task or "implement change", kind = "code", scout_skip = "example",
+        \\}
+        \\local w = wait{runs = {c.run}}
+        \\return w.runs[1].result
+        \\-- intermediate (examples/workflows/review_loop.lua):
+        \\local c = subagent.start{
+        \\  task = args.task or "implement", kind = "code", scout_skip = "example",
+        \\}
+        \\local w = wait{runs = {c.run}}
+        \\local r = subagent.start{
+        \\  task = "review " .. c.run, kind = "review", of = c.run, scout_skip = "example",
+        \\}
+        \\local rw = wait{runs = {r.run}}
+        \\if rw.runs[1].result:find("changes", 1, true) then
+        \\  local f = subagent.start{task = "rework", kind = "fix", scout_skip = "example"}
+        \\  return wait{runs = {f.run}}.runs[1].result
+        \\end
+        \\return w.runs[1].result
+        \\-- advanced (examples/workflows/parallel_lanes.lua):
+        \\local a = subagent.start{
+        \\  task = args.a or "lane A", kind = "code", scout_skip = "example",
+        \\}
+        \\local b = subagent.start{
+        \\  task = args.b or "lane B", kind = "code", scout_skip = "example",
+        \\}
+        \\local w = wait{runs = {a.run, b.run}}
+        \\return w.runs[1].result .. "; " .. w.runs[2].result
+        ;
+    try testing.expectEqualStrings(expected_sig, sig.text);
+
+    const sig_run = try codemode.run(
+        testing.allocator,
+        arena,
+        cat.catalog(),
+        "return signature('workflow.run')",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!sig_run.failed);
+    try testing.expect(std.mem.find(u8, sig_run.text, "examples/workflows/simple.lua") != null);
+    try testing.expect(
+        std.mem.find(u8, sig_run.text, "examples/workflows/review_loop.lua") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, sig_run.text, "examples/workflows/parallel_lanes.lua") != null,
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        sig_run.text,
+        "a program must call the same steps in the same order; reads of state are not steps",
+    ) != null);
+
+    const con = try codemode.run(
+        testing.allocator,
+        arena,
+        cat.catalog(),
+        "return contract('workflow.run')",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!con.failed);
+    try testing.expectEqualStrings(
+        \\workflow.run args 1 (helper check): {code, name?, args?}
+        \\workflow.run args 2 (helper check): {path, name?, args?}
+        \\workflow.run returns data (always): {run, text}
+    ,
+        con.text,
+    );
 }

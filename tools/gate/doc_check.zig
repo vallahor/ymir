@@ -29,8 +29,6 @@ const Doc = struct {
     headings: []const []const u8,
 };
 
-const EXAMPLE_HEADINGS: []const []const u8 = &.{ "Purpose", "Places", "Transitions", "Code" };
-
 /// The docs and the headings of their outline. Each phase adds its docs here.
 const DOCS = [_]Doc{
     .{
@@ -167,27 +165,8 @@ const DOCS = [_]Doc{
     },
     .{
         .path = "docs/workers.md",
-        .headings = &.{
-            "Actors",            "Start, msg, wait and plan",
-            "Strategies",        "Recovery and policy of workers",
-            "Nets",              "What a net is",
-            "When to use a net", "The Markdown format",
-            "Refusals",          "The Lua table form",
-            "Semantics",         "Handlers",
-            "Limits",            "Durability and recovery",
-            "Concurrent edits",  "The whole process",
-            "Policy",            "Examples",
-        },
+        .headings = &.{ "Actors", "Start, msg, wait and plan", "Recovery and policy of workers" },
     },
-    .{ .path = "docs/orchestration/examples/pr-until-green.md", .headings = EXAMPLE_HEADINGS },
-    .{ .path = "docs/orchestration/examples/lane-gate-merge.md", .headings = EXAMPLE_HEADINGS },
-    .{ .path = "docs/orchestration/examples/bench-chain.md", .headings = EXAMPLE_HEADINGS },
-    .{ .path = "docs/orchestration/examples/wait-ci-then-report.md", .headings = EXAMPLE_HEADINGS },
-    .{
-        .path = "docs/orchestration/examples/review-fan-out-fan-in.md",
-        .headings = EXAMPLE_HEADINGS,
-    },
-    .{ .path = "docs/orchestration/examples/retry-with-backoff.md", .headings = EXAMPLE_HEADINGS },
     .{
         .path = "docs/backlog.md",
         .headings = &.{

@@ -851,7 +851,7 @@ test "workers requests: purge counts by default, removes with dry=false and refu
     const gpa = testing.allocator;
     var t = try db_module.TestDb.init();
     defer t.deinit();
-    var fake: clock_module.FakeClock = .{ .wall = 10 * lifetime.GRACE_MS };
+    var fake: clock_module.FakeClock = .{ .wall = 31 * std.time.ms_per_day };
     var context: u8 = 0;
     var s: Scheduler = .init(gpa, t.db, fake.clock(), .{
         .runners = .{ .context = &context, .vtable = &.{
