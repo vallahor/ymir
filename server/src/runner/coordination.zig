@@ -1084,6 +1084,7 @@ const ForwardArgs = union(enum) {
     start: struct {
         task: []const u8,
         kind: ?[]const u8 = null,
+        agent: ?[]const u8 = null,
         step: u32,
         of: []const u8,
         scout: ?std.json.Value,
@@ -1410,6 +1411,7 @@ const REVIEWER_STARTS = "start refused: a reviewer starts no workers; it reviews
 const StartArgs = struct {
     task: ?[]const u8 = null,
     kind: ?[]const u8 = null,
+    agent: []const u8 = "",
     step: u32 = 0,
     plan: i64 = 0,
     of: []const u8 = "",
@@ -1536,6 +1538,7 @@ fn start(
     const result = try coordination.forward(arena, .{ .start = .{
         .task = task,
         .kind = args.kind,
+        .agent = if (args.agent.len > 0) args.agent else null,
         .step = args.step,
         .of = args.of,
         .scout = args.scout,
@@ -5426,7 +5429,8 @@ test "runner coordination: reference plan_create takes a string step" {
 test "runner coordination: reference start with no name checks the task type" {
     try expect_coordination_refusal(.main,
         \\return select(2, pcall(start, {task = {}}))
-    , "start refused: bad arguments (UnexpectedToken); start{task, kind?, step?, of?, scout or " ++
+    , "start refused: bad arguments (UnexpectedToken); start{task, kind?, agent?, step?, " ++
+        "of?, scout or " ++
         "scout_skip, name?, model?, effort?, worktree?, policy?, lessons?} or start{net, " ++
         "tokens?} or start{net_strategy, tokens?} (a net run)");
 }

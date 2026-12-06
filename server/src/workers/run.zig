@@ -392,6 +392,7 @@ pub const Held = enum {
     global,
     session,
     tree,
+    supervisor,
 
     pub const jsonParse = RowTagParser(Held, .none).parse;
 };

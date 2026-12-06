@@ -1127,7 +1127,7 @@ const Runner = struct {
                     out.held_by = "";
                     out.held_reason = "";
                 },
-                .none, .global, .session, .tree, .limit, .lock => {},
+                .none, .global, .session, .tree, .supervisor, .limit, .lock => {},
             }
         }
         if (string_listed(runner.paused_workers.items, info.session)) {

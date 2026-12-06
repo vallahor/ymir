@@ -124,22 +124,25 @@ pub const DESC_HEAD =
 /// Main sessions and supervisors only: an agent that cannot plan does not get it. It starts
 /// with a line break: DESC_HEAD ends without one, and DESC_TAIL starts with one.
 pub const DELEGATE =
-    \\
-    \\For isolated implementation, use start{} in its managed worktree; no manual git worktree add.
-    \\Brief: base, scope, dependencies, limits, acceptance checks and report. Main delegates supervision, child questions, review and integration; otherwise handle pushed mail.
+    "\nFor isolated implementation, use start{} in its managed worktree; " ++
+    "no manual git worktree add.\n" ++
+    "Brief: base, scope, dependencies, limits, acceptance checks and report. For a " ++
+    "multi-slice goal, main starts a supervisor with start{agent=\"supervisor\", ...} and " ++
+    "passes the goal, cloned scout id and known facts; the supervisor plans, splits slices, " ++
+    "briefs workers, reviews and integrates.\n" ++
     \\Pass the code you read in the brief to spare a reread.
     \\text(start{task=[=[<goal, scope, check, report>
     \\Evidence: <path:lines: what they show>
     \\First script: <next call>]=],name="<2-5 words>",scout={{clone="<scout id>"}}})
     \\No scout id: scout={{path="<file or folder>"}}, or name the files in the task: start runs their scout. scout_skip="<why>" only for a task with no checkout source.
     \\Use pushed mail; work or end turn. Wait only on explicit user wait or a blocking dependency with no useful work left; no polling. Verify acceptance, review and integration before closing a step.
-;
+    ;
 pub const TAIL =
     "\n" ++
     "Coordination (implicit run, plan, step, parent; a refusal names the fix): " ++
     "plan{title,steps={{title,kind?,accept?,needs?,task?,scout_skip?}}} creates and starts " ++
     "the tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. " ++
-    "start{task,kind?,step?,of?,scout|scout_skip} -> {run,text}.\n" ++
+    "start{task,kind?,agent?=worker|supervisor,step?,of?,scout|scout_skip} -> {run,text}.\n" ++
     \\done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a step).
     \\close{step,checks="claimed"|{{n=1,pass=true},...}}: the owner closes a step (a check per criterion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.
     \\msg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}.
@@ -464,6 +467,16 @@ test "codemode description: the supervisor form equals the main form" {
         .{ .form = .supervisor, .project_lines = &PROJECT_LINES, .tree_sitter = true },
         @embedFile("testdata/description_main.txt"),
     );
+}
+
+test "codemode description: main and supervisor forms name agent supervisor" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_]Form{ .main, .supervisor }) |form| {
+        const text = try build(arena.allocator(), .{ .form = form });
+        try testing.expect(std.mem.find(u8, text, "agent") != null);
+        try testing.expect(std.mem.find(u8, text, "supervisor") != null);
+    }
 }
 
 test "codemode description: the worker form has no delegate lines and has the report helper" {

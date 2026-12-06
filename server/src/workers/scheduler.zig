@@ -2636,6 +2636,36 @@ test "workers scheduler limits: the global limit counts every tree; a change hol
     try testing.expectEqual(@as(u32, 0), s.actor.get(b1).held_max);
 }
 
+test "workers scheduler limits: supervisors use own budget and never wait on worker slots" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    try limits_module.write(rig.t.db, .{ .global = 2, .session = 2 });
+    const w1 = try s.start(try new_run("yw_w1", "sup:a", false));
+    const w2 = try s.start(try new_run("yw_w2", "sup:a", false));
+    var sup1_run = try new_run("yw_s1", "sup:a", false);
+    sup1_run.role = .supervisor;
+    const s1 = try s.start(sup1_run);
+    const w3 = try s.start(try new_run("yw_w3", "sup:a", false));
+    try s.send(.tick);
+    try testing.expectEqual(run_module.State.running, s.actor.get(w1).state);
+    try testing.expectEqual(run_module.State.running, s.actor.get(w2).state);
+    try testing.expectEqual(run_module.State.running, s.actor.get(s1).state);
+    try testing.expectEqual(run_module.State.queued, s.actor.get(w3).state);
+    try testing.expectEqual(run_module.Held.global, s.actor.get(w3).held);
+
+    // Supervisors have their own cap separate from worker slots.
+    s.actor.config.supervisor_slots_max = 1;
+    var sup2_run = try new_run("yw_s2", "sup:b", false);
+    sup2_run.role = .supervisor;
+    const s2 = try s.start(sup2_run);
+    try s.send(.tick);
+    try testing.expectEqual(run_module.State.queued, s.actor.get(s2).state);
+    try testing.expectEqual(run_module.Held.supervisor, s.actor.get(s2).held);
+    try testing.expectEqual(@as(u32, 1), s.actor.get(s2).held_max);
+}
+
 // reference: src/worker_host/limits_test.odin:62 (test_limits_session)
 test "workers scheduler limits: the session limit counts one tree; another session still starts" {
     var rig = try Rig.init();

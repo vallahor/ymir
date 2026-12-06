@@ -69,10 +69,11 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "plan=ID: another plan." },
     .{ "start", "start{task:string, " ++
         "kind?:\"code\"|\"fix\"|\"review\"|\"investigate\"|\"design\"|\"docs\"|\"integrate\", " ++
+        "agent?:\"worker\"|\"supervisor\", " ++
         "step?:integer, of?:string, scout?|scout_skip?:string, plan?, " ++
         "name?:string (2-5 words), model?, effort?, " ++
-        "worktree?:boolean, lessons?} -> {run:string, text}: starts a worker (tools.worker " ++
-        "start); a refusal raises." },
+        "worktree?:boolean, lessons?} -> {run:string, text}: starts a worker or supervisor " ++
+        "(tools.worker start); a refusal raises." },
     .{ "done", "done{status:\"pass\"|\"issues\"|\"blocked\", summary:string, checks?:({cmd, exit}|{n, " ++
         "pass, note?})[], issues?, not_checked?, red_green?} -> {..., line}: your own work " ++
         "ends (report{}); it never closes a step." },
@@ -148,7 +149,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "kind?:\"code\"|\"fix\"|\"review\"|\"investigate\"|\"design\"|\"docs\"|\"integrate\", " ++
         "name?, model?, " ++
         "effort?:\"off\"|\"minimal\"|\"low\"|\"medium\"|\"high\"|\"xhigh\" (wins over a model :suffix), " ++
-        "plan?:integer, step?:integer, worktree?:boolean, of?, agent?, metadata?, " ++
+        "plan?:integer, step?:integer, worktree?:boolean, of?, " ++
+        "agent?:\"worker\"|\"supervisor\", metadata?, " ++
         "scout_skip?:string (nonempty justification for a task with no checkout source; " ++
         "refused when the task names checkout files. With neither scout nor scout_skip, start " ++
         "runs the scout of the files the task names; a task that names none needs one of the " ++
@@ -679,7 +681,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "start", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",       "kind", "step",  "plan",   "of",       "scout",
+                "task",       "kind", "agent", "step",   "plan",     "of",      "scout",
                 "scout_skip", "name", "model", "effort", "worktree", "lessons",
             },
             .required = &.{"task"},
