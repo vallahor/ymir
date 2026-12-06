@@ -30,7 +30,8 @@ fn expect_calls(cases: []const Case) !void {
     try coordination.open(gpa, testing.io, clock.clock(), .{
         .project_db = project_db,
         .planner_db = ":memory:",
-        .caller = .{ .id = "yw_data", .session = "s_1", .cwd = "/p", .role = .worker },
+        // An orchestrator: the cases start runs, and a subagent starts nothing.
+        .caller = .{ .id = "yw_data", .session = "s_1", .cwd = "/p", .role = .orchestrator },
     });
     defer coordination.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);

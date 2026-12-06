@@ -1,0 +1,208 @@
+//! The coordination route: one table says which role may make which coordination call, and
+//! one function turns a route refusal into its text.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const run = @import("run.zig");
+const Role = run.Role;
+
+/// A coordination call, as the route sees it. One tool can give more than one call: `plan{}`
+/// with steps starts their tasks (`plan_start`), and a `msg{}` to an ended own child resumes
+/// it (`child_resume`).
+pub const CoordCall = enum {
+    /// `start{}`, `worker_start{}` and a `subagent.<verb>{}` that starts a child.
+    start,
+    /// `subagent.<verb>{inline=true}`: it returns a stage contract and starts no child.
+    subagent_inline,
+    /// `subagent.list/status/msg/cancel/wait`.
+    subagent_manage,
+    /// `plan{}` without steps: show, list, step changes, entries, decisions.
+    plan,
+    /// `plan{}` with steps: it starts the step tasks.
+    plan_start,
+    /// `msg{}` to an ended own child: it resumes the child.
+    child_resume,
+    /// `workflow{}` and `workflow.run/resume/patch`.
+    workflow,
+    /// `agent.*`.
+    agent,
+    /// `worker{}`: the control of a started worker.
+    worker,
+    msg,
+    done,
+    deliver,
+    close,
+    review,
+    approval,
+    decision,
+    consult,
+    wait,
+    handoff,
+
+    /// True for a call that starts or resumes a run.
+    pub fn starts(call: CoordCall) bool {
+        return switch (call) {
+            .start, .plan_start, .child_resume, .workflow, .agent => true,
+            .subagent_inline,
+            .subagent_manage,
+            .plan,
+            .worker,
+            .msg,
+            .done,
+            .deliver,
+            .close,
+            .review,
+            .approval,
+            .decision,
+            .consult,
+            .wait,
+            .handoff,
+            => false,
+        };
+    }
+};
+
+/// A refusal of the route. `text` makes its words.
+pub const RouteRefusal = enum {
+    /// The role has no such call.
+    not_in_role,
+    /// A worker, a reviewer or a specialist starts nothing (C6).
+    subagent_starts_nothing,
+    consultant_starts_nothing,
+    oracle_starts_nothing,
+};
+
+/// What a refusal text names.
+pub const Context = struct {
+    role: Role,
+    call: CoordCall,
+};
+
+/// The start refusal of a role; null: the role starts runs.
+pub fn start_refusal(role: Role) ?RouteRefusal {
+    return switch (role) {
+        .main, .orchestrator, .workflow => null,
+        .worker, .reviewer, .specialist => .subagent_starts_nothing,
+        .consultant => .consultant_starts_nothing,
+        .oracle => .oracle_starts_nothing,
+    };
+}
+
+const ROLE_COUNT = std.enums.values(Role).len;
+const CALL_COUNT = std.enums.values(CoordCall).len;
+
+/// The route table, Role x CoordCall. A start is the role's to make only when the role has no
+/// start refusal. Every other call passes the route; a later check of that call (a deliver
+/// without a stage, a done of a session) keeps its own refusal.
+const TABLE: [ROLE_COUNT][CALL_COUNT]bool = table: {
+    var table: [ROLE_COUNT][CALL_COUNT]bool = undefined;
+    for (std.enums.values(Role)) |role| {
+        for (std.enums.values(CoordCall)) |call| {
+            table[@backingInt(role)][@backingInt(call)] =
+                !call.starts() or start_refusal(role) == null;
+        }
+    }
+    break :table table;
+};
+
+/// True when the role may make the call.
+pub fn allowed(role: Role, call: CoordCall) bool {
+    return TABLE[@backingInt(role)][@backingInt(call)];
+}
+
+/// The refusal of a call; null: the route admits it.
+pub fn check(role: Role, call: CoordCall) ?RouteRefusal {
+    if (allowed(role, call)) return null;
+    if (call.starts()) return start_refusal(role) orelse .not_in_role;
+    return .not_in_role;
+}
+
+/// The one place that makes the words of a route refusal.
+pub fn text(arena: Allocator, refusal: RouteRefusal, context: Context) Allocator.Error![]const u8 {
+    return switch (refusal) {
+        .subagent_starts_nothing => "a subagent starts nothing. Ask your parent: " ++
+            "msg{call=true, text=...}.",
+        .consultant_starts_nothing => "start refused: a consultant starts no workers",
+        .oracle_starts_nothing => "start refused: an oracle only answers the workers' calls; " ++
+            "the main session starts workers",
+        .not_in_role => not_in_role: {
+            var out: std.Io.Writer.Allocating = .init(arena);
+            const writer = &out.writer;
+            writer.print("{t}: not a {t} call. {t} uses:", .{
+                context.call,
+                context.role,
+                context.role,
+            }) catch return error.OutOfMemory;
+            var first = true;
+            for (std.enums.values(CoordCall)) |call| {
+                if (!allowed(context.role, call)) continue;
+                const separator: []const u8 = if (first) " " else ", ";
+                writer.print("{s}{t}", .{ separator, call }) catch return error.OutOfMemory;
+                first = false;
+            }
+            writer.writeByte('.') catch return error.OutOfMemory;
+            break :not_in_role out.written();
+        },
+    };
+}
+
+test "route: table rows per role" {
+    const testing = std.testing;
+    // The calls each role may not make; every other call is allowed.
+    const STARTS = [_]CoordCall{ .start, .plan_start, .child_resume, .workflow, .agent };
+    const NONE = [_]CoordCall{};
+    const rows = .{
+        .{ Role.main, &NONE },
+        .{ Role.orchestrator, &NONE },
+        .{ Role.workflow, &NONE },
+        .{ Role.worker, &STARTS },
+        .{ Role.reviewer, &STARTS },
+        .{ Role.specialist, &STARTS },
+        .{ Role.consultant, &STARTS },
+        .{ Role.oracle, &STARTS },
+    };
+    var seen: u32 = 0;
+    inline for (rows) |row| {
+        seen += 1;
+        for (std.enums.values(CoordCall)) |call| {
+            const refused = std.mem.findScalar(CoordCall, row[1], call) != null;
+            try testing.expectEqual(!refused, allowed(row[0], call));
+            if (refused) {
+                try testing.expect(check(row[0], call) != null);
+            } else {
+                try testing.expectEqual(@as(?RouteRefusal, null), check(row[0], call));
+            }
+        }
+    }
+    try testing.expectEqual(@as(u32, ROLE_COUNT), seen);
+
+    for ([_]Role{ .worker, .reviewer, .specialist }) |role| {
+        try testing.expectEqual(@as(?RouteRefusal, .subagent_starts_nothing), start_refusal(role));
+        try testing.expectEqual(@as(?RouteRefusal, .subagent_starts_nothing), check(role, .start));
+    }
+    try testing.expectEqual(
+        @as(?RouteRefusal, .consultant_starts_nothing),
+        check(.consultant, .start),
+    );
+    try testing.expectEqual(@as(?RouteRefusal, .oracle_starts_nothing), check(.oracle, .workflow));
+    for ([_]Role{ .main, .orchestrator, .workflow }) |role| {
+        try testing.expectEqual(@as(?RouteRefusal, null), start_refusal(role));
+    }
+}
+
+test "route: refusal texts" {
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try testing.expectEqualStrings(
+        "a subagent starts nothing. Ask your parent: msg{call=true, text=...}.",
+        try text(arena, .subagent_starts_nothing, .{ .role = .worker, .call = .start }),
+    );
+    try testing.expectEqualStrings(
+        "plan_start: not a reviewer call. reviewer uses: subagent_inline, subagent_manage, " ++
+            "plan, worker, msg, done, deliver, close, review, approval, decision, consult, " ++
+            "wait, handoff.",
+        try text(arena, .not_in_role, .{ .role = .reviewer, .call = .plan_start }),
+    );
+}
