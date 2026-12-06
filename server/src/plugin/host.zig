@@ -1024,6 +1024,9 @@ fn lock_within(host: *Host, wait_ms: u32) error{Timeout}!void {
             .deadline = deadline,
         }) catch |err| switch (err) {
             error.Canceled => {
+                // The wait may have taken the wake of an unlock: pass it on, or a thread
+                // parked in `lockUncancelable` can sleep forever.
+                host.io.futexWake(Io.Mutex.State, &mutex.state.raw, 1);
                 host.io.recancel();
                 return error.Timeout;
             },
@@ -1039,7 +1042,12 @@ fn invoke_provider(
     input: []const u8,
 ) provider_hook.Error![]const u8 {
     const host: *Host = @ptrCast(@alignCast(context));
-    host.lock_within(HOOK_LOCK_WAIT_MS) catch return error.HookBusy;
+    // The model phases run on the runner thread for a model list: they wait less.
+    const wait_ms: u32 = switch (phase) {
+        .request, .response => HOOK_LOCK_WAIT_MS,
+        .models_request, .models_response => QUERY_LOCK_WAIT_MS,
+    };
+    host.lock_within(wait_ms) catch return error.HookBusy;
     defer host.mutex.unlock(host.io);
     const entry = host.provider_entry(owner) orelse return error.HookStaleGeneration;
     const provider = entry.descriptor.provider;
