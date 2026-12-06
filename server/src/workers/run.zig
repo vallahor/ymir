@@ -1024,6 +1024,8 @@ pub const Run = struct {
     held_extra: u32 = 0,
     /// The run this one reviews (a reviewer's target id); empty: none.
     of: []const u8 = "",
+    /// The of-run tip recorded when an eval run started; empty: none recorded.
+    of_tip: []const u8 = "",
     plan: i64 = 0,
     step: u32 = 0,
     cause: EndCause = .none,
