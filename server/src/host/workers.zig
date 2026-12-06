@@ -30,6 +30,9 @@ const lifeline = @import("../platform/lifeline.zig");
 const cleanup_module = @import("../workers/cleanup.zig");
 const housekeeping = @import("../workers/housekeeping.zig");
 const lifetime = @import("../workers/lifetime.zig");
+const branch_ledger = @import("../workers/branch_ledger.zig");
+const retention = @import("../workers/retention.zig");
+const created_paths = @import("../workers/created_paths.zig");
 const protocol = @import("../wire/protocol.zig");
 const codec = @import("../wire/codec.zig");
 const frame = @import("../wire/frame.zig");
@@ -113,6 +116,8 @@ pub const Project = struct {
     delete_job: ?housekeeping.Job = null,
     /// The wall time of the last automatic purge of ended runs (`lifetime.purge`).
     purge_at_ms: i64 = 0,
+    /// The wall time of the last warning that non-prunable bundles exceed the total limit.
+    bundle_limit_warn_at_ms: i64 = 0,
     heads: risk_review.HeadReads = undefined,
     /// The pinned worker runner binary of this host's build; empty: the unpinned path.
     exe: [pin_module.PATH_MAX]u8 = undefined,
@@ -274,7 +279,6 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
     );
     serve(project);
     start_pending(h);
-    host.net_driver.on_project_open(h, index);
     return true;
 }
 
@@ -538,7 +542,6 @@ pub fn on_bell(h: *Host) void {
         if (project.open) serve(project);
     }
     start_pending(h);
-    host.net_driver.on_poke(h);
 }
 
 /// The slice: timers and wait timeouts end, waiting preparations start, and the rows are
@@ -557,7 +560,6 @@ pub fn on_slice(h: *Host) void {
         purge_ended(project);
     }
     start_pending(h);
-    host.net_driver.on_poke(h);
     arm_slice(h);
 }
 
@@ -576,15 +578,26 @@ fn purge_ended(project: *Project) void {
     project.purge_at_ms = now;
     var memory: std.heap.ArenaAllocator = .init(project.h.gpa);
     defer memory.deinit();
+    const root = project.h.projects.items[project.index].root;
     const outcome = lifetime.purge(project.db, memory.allocator(), &project.scheduler.actor, .{
         .scope = .live,
         .dry = false,
         .now_ms = now,
         .folders = folders_of(project),
+        .retention_days = @import("project_settings.zig").retention_days(project.h, root),
     }) catch |err| {
         std.log.warn("workers: the ended runs were not removed: {t}", .{err});
         return;
     };
+    if (outcome.bundles_over_limit and
+        retention.should_warn_over_limit(project.bundle_limit_warn_at_ms, now))
+    {
+        project.bundle_limit_warn_at_ms = now;
+        std.log.warn(
+            "workers: stored non-prunable branch bundles ({d} bytes) exceed limit ({d} bytes)",
+            .{ outcome.bundles_remaining_bytes, branch_ledger.BUNDLE_TOTAL_BYTES_MAX },
+        );
+    }
     if (outcome.whole + outcome.partial > 0) std.log.info(
         "workers: {d} ended runs removed, {d} kept their cleanup data",
         .{ outcome.whole, outcome.partial },
@@ -773,20 +786,14 @@ fn open_plugins(h: *Host, project: *Project, root: []const u8) void {
 fn publish_update(context: *anyopaque, run: *const Run, session: []const u8) void {
     const project: *Project = @ptrCast(@alignCast(context));
     const h = project.h;
-    if (run.state.terminal()) host.net_driver.on_worker_terminal(h, project.index);
     if (session.len == 0) return;
     var arena_state: std.heap.ArenaAllocator = .init(h.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const depth = depth_in_actor(&project.scheduler.actor, run);
     const plan_summary = load_project_plan_summary(h, arena, run.plan, run.step);
-    const net_ops = worker_info.load_net_ops(arena, project.scheduler.db) catch |err| blk: {
-        std.log.warn("workers: the net log was not read for {s}: {t}", .{ run.id, err });
-        break :blk &.{};
-    };
-    const net = worker_info.net_of(net_ops, run.id);
     const data: protocol.WorkerUpdatedData =
-        worker_info.from_run(arena, run, depth, plan_summary, net);
+        worker_info.from_run(arena, run, depth, plan_summary);
     if (host.runners.runner_of(h, session)) |slot| if (h.runners[slot].ready) {
         if (host.runners.send_worker_update(h, slot, &data)) return;
         const why = "its runner did not take it";
@@ -1425,7 +1432,26 @@ fn start_options(
 ) !Child.Options {
     const root = h.projects.items[project.index].root;
     const run_folder = try paths.run_file(arena, .native, root, .run, run.id);
+    const run_folder_existed = if (std.Io.Dir.cwd().statFile(
+        h.io,
+        run_folder,
+        .{ .follow_symlinks = false },
+    )) |_| true else |_| false;
     try std.Io.Dir.cwd().createDirPath(h.io, run_folder);
+    if (!run_folder_existed) {
+        created_paths.record(
+            project.db,
+            run.id,
+            .run_folder,
+            run_folder,
+            project.scheduler.clock.wall_ms(),
+        ) catch |err| {
+            std.log.warn("workers: created_paths run_folder for {s} failed: {t}", .{
+                run.id,
+                err,
+            });
+        };
+    }
     const session_db = try paths.join(arena, .native, &.{ run_folder, "session.db" });
     const cwd = if (run.worktree and
         run.wt_path.len > 0) run.wt_path else if (run.cwd.len > 0) run.cwd else root;

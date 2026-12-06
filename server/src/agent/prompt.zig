@@ -72,7 +72,7 @@ pub const PROMPT_STYLE =
 
 /// The role texts of the agents a run starts: fixed text in the cached head, not a change of
 /// tool authority. Each ends with the scratch rule.
-pub const PROMPT_SUPERVISOR = "\n\n" ++ @embedFile("roles/supervisor.txt") ++
+pub const PROMPT_ORCHESTRATOR = "\n\n" ++ @embedFile("roles/orchestrator.txt") ++
     PROMPT_START_SCOUT ++ PROMPT_SCRATCH;
 pub const PROMPT_ORACLE = "\n\n" ++ @embedFile("roles/oracle.txt");
 pub const PROMPT_WORKER = "\n\n" ++ @embedFile("roles/worker.txt") ++ PROMPT_SCRATCH;
@@ -96,7 +96,7 @@ pub const OUTCOME_TPL = "One call: verify, and in the same script read the faili
 /// The agent a head is written for.
 pub const Role = enum {
     main,
-    supervisor,
+    orchestrator,
     worker,
     reviewer,
     oracle,
@@ -105,7 +105,7 @@ pub const Role = enum {
     pub fn form(role: Role) description.Form {
         return switch (role) {
             .main => .main,
-            .supervisor => .supervisor,
+            .orchestrator => .orchestrator,
             .worker, .reviewer => .worker,
             .oracle => .oracle,
         };
@@ -118,7 +118,7 @@ const OutcomeLine = enum { none, tpl, guide };
 fn role_text(comptime role: Role) []const u8 {
     return switch (role) {
         .main => PROMPT_MAIN,
-        .supervisor => PROMPT_SUPERVISOR,
+        .orchestrator => PROMPT_ORCHESTRATOR,
         .worker => PROMPT_WORKER,
         .reviewer => PROMPT_REVIEWER,
         .oracle => PROMPT_ORACLE,
@@ -690,7 +690,7 @@ test "agent prompt: the main system text equals the reference bytes" {
 }
 
 test "agent prompt: the supervisor system text equals the reference bytes" {
-    try expect_golden(.supervisor, @embedFile("testdata/system_supervisor.txt"));
+    try expect_golden(.orchestrator, @embedFile("testdata/system_supervisor.txt"));
 }
 
 test "agent prompt: the worker system text equals the reference bytes" {
@@ -709,12 +709,12 @@ test "agent prompt: main delegates multi-slice work and supervisor states review
     try testing.expect(std.mem.find(u8, PROMPT_MAIN, "start{agent=\"supervisor\"") != null);
     try testing.expect(std.mem.find(u8, PROMPT_MAIN, "cloned scout id") != null);
     try testing.expect(std.mem.find(u8, PROMPT_MAIN, "If no supervisor is available") == null);
-    try testing.expect(std.mem.find(u8, PROMPT_SUPERVISOR, "plan{}") != null);
-    try testing.expect(std.mem.find(u8, PROMPT_SUPERVISOR, "kind=\"review\"") != null);
-    try testing.expect(std.mem.find(u8, PROMPT_SUPERVISOR, "rework") != null);
-    try testing.expect(std.mem.find(u8, PROMPT_SUPERVISOR, "re-review") != null);
-    try testing.expect(std.mem.find(u8, PROMPT_SUPERVISOR, "integrate") != null);
-    try testing.expect(std.mem.find(u8, PROMPT_SUPERVISOR, "escalate") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_ORCHESTRATOR, "plan{}") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_ORCHESTRATOR, "kind=\"review\"") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_ORCHESTRATOR, "rework") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_ORCHESTRATOR, "re-review") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_ORCHESTRATOR, "integrate") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_ORCHESTRATOR, "escalate") != null);
 }
 
 test "agent prompt: the outcome line: the guide's after the role, else the template before it" {
@@ -741,7 +741,7 @@ test "agent prompt: the outcome line: the guide's after the role, else the templ
 test "agent prompt: a reviewer's codemode form is a worker's; main and supervisor plan" {
     try testing.expectEqual(description.Form.worker, Role.reviewer.form());
     try testing.expectEqual(description.Form.worker, Role.worker.form());
-    try testing.expectEqual(description.Form.supervisor, Role.supervisor.form());
+    try testing.expectEqual(description.Form.orchestrator, Role.orchestrator.form());
     try testing.expectEqual(description.Form.main, Role.main.form());
     try testing.expectEqual(description.Form.oracle, Role.oracle.form());
 }

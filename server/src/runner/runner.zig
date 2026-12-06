@@ -62,9 +62,6 @@ const skills_module = @import("skills.zig");
 const trust_module = @import("../settings/trust.zig");
 const checks_config = @import("../codemode/checks_config.zig");
 const Procs = @import("../harness/procs.zig");
-const net_wire = @import("net_wire.zig");
-const net_helper = @import("../codemode/net_helper.zig");
-const net_store = @import("../nets/store.zig");
 const bash_tool = @import("../harness/bash.zig");
 const Spill = @import("../harness/spill.zig").Spill;
 const harness_files = @import("../harness/files.zig");
@@ -230,6 +227,7 @@ agent_waiting: bool = false,
 open_tools: std.ArrayList(OpenTool) = .empty,
 /// How the last turn ended and the agent's last text in it (a worker's answer).
 last_status: protocol.TurnStatus = .running,
+last_failure_kind: agent_module.FailureKind = .other,
 last_provider_end: ?@import("../providers/transport.zig").Ended = null,
 last_text: std.ArrayList(u8) = .empty,
 plugins: ?*Host,
@@ -252,14 +250,6 @@ command_stop: std.atomic.Value(bool) = .init(false),
 /// The client and the model share one session's skill selection and payload.
 skills: ?*@import("skill_session.zig") = null,
 coordinator: ?*@import("../workers/tools.zig") = null,
-/// Session-scoped net runtime for driving runner-scoped ops (`host/net.drive`).
-net_runtime: ?*const net_helper.Runtime = null,
-/// Background thread driving one `host/net.drive` run so the runner loop stays responsive.
-net_drive_job: ?*NetDriveJob = null,
-/// Pending `host/net.drive` run IDs waiting for the active background drive job to finish.
-net_drive_queue: std.ArrayList([]u8) = .empty,
-/// Runs that left a `worker` op open during background drive; settled on the loop between turns.
-net_loop_queue: std.ArrayList([]u8) = .empty,
 /// The process loop gates automatic turns while it owns a saved wait.
 holds_mail_wait: bool = false,
 mail_wait_cancelled: bool = false,
@@ -438,9 +428,6 @@ pub const HostNote = enum {
     /// `{data: WorkerUpdatedData}`: a worker of this session changed. The runner stores the
     /// `worker.updated` event, so it has a seq like the session's own events.
     @"host/worker.updated",
-    /// `{run: string}`: the host NetDriver asks this runner to drive open runner-scoped ops
-    /// (`.bash`, `.check`) of `run` through the session's policy and tool catalog.
-    @"host/net.drive",
 };
 /// Words of an x-ymir/start environment name that may hold a credential; codemode's os.getenv
 /// check (codemode/capability.zig) reads the same list.
@@ -1235,17 +1222,6 @@ fn end_stale_turn(runner: *Runner) !void {
 /// Ends the finds and the grammar jobs and waits for their threads. Call it before the
 /// loop that their wakes post to goes; `close` calls it too.
 pub fn end_jobs(runner: *Runner) void {
-    if (runner.net_drive_job) |job| {
-        job.stop.store(true, .release);
-        job.finish();
-        runner.net_drive_job = null;
-    }
-    for (runner.net_drive_queue.items) |queued| runner.gpa.free(queued);
-    runner.net_drive_queue.deinit(runner.gpa);
-    runner.net_drive_queue = .empty;
-    for (runner.net_loop_queue.items) |queued| runner.gpa.free(queued);
-    runner.net_loop_queue.deinit(runner.gpa);
-    runner.net_loop_queue = .empty;
     if (runner.finds) |finds| finds.destroy();
     runner.finds = null;
     if (runner.grammar_jobs) |jobs| jobs.destroy();
@@ -2415,6 +2391,7 @@ fn begin_prompt(
     var id_buffer: [ID_BYTES]u8 = undefined;
     const turn_id = runner.new_id(&id_buffer, "t");
     try runner.turn.appendSlice(runner.gpa, turn_id);
+    runner.last_failure_kind = .other;
     runner.last_provider_end = null;
     errdefer runner.turn.clearRetainingCapacity();
     var time_buffer: [24]u8 = undefined;
@@ -2603,6 +2580,7 @@ pub fn step(runner: *Runner) !void {
         .failure, .ended => {
             const text = if (output == .failure) output.failure.text else output.ended;
             if (output == .failure) {
+                runner.last_failure_kind = output.failure.kind;
                 runner.last_provider_end = output.failure.provider_end;
                 runner.failed_calls += 1;
             }
@@ -4074,139 +4052,6 @@ fn backlog_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     try runner.reply(message.id, protocol.XBacklogClearResult{ .removed = removed });
 }
 
-fn net_failed(
-    runner: *Runner,
-    arena: std.mem.Allocator,
-    id: codec.Raw,
-    err: net_wire.Error,
-) !void {
-    if (err == error.OutOfMemory) return error.OutOfMemory;
-    return runner.reply_kind(id, .internal, try arena.print("net: {t}", .{err}));
-}
-
-/// `x-ymir/net/list`: lists durable net runs in project.db, newest updated first.
-fn net_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-    const params = try runner.params_of(protocol.XNetListParams, arena, message) orelse return;
-    const asked = params.limit orelse net_store.LIST_LIMIT_DEFAULT;
-    if (asked < 1) return runner.reply_path(message.id, "limit", "limit: at least 1");
-    const limit: u32 = @intCast(@min(asked, net_store.LIST_LIMIT_MAX));
-    const result = net_wire.list(runner.project_db, arena, params.state, limit) catch |err|
-        return runner.net_failed(arena, message.id, err);
-    try runner.reply(message.id, result);
-}
-
-/// `x-ymir/net/get`: full durable net snapshot and recent log entries for history and replay.
-fn net_get(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-    const params = try runner.params_of(protocol.XNetGetParams, arena, message) orelse return;
-    if (params.run.len == 0)
-        return runner.reply_path(message.id, "run", "run: expected a net run id");
-    const asked = params.log_limit orelse net_store.LOG_LIMIT_DEFAULT;
-    if (asked < 1) return runner.reply_path(message.id, "log_limit", "log_limit: at least 1");
-    const limit: u32 = @intCast(@min(asked, net_store.LOG_LIMIT_MAX));
-    const outcome = net_wire.get(
-        runner.gpa,
-        arena,
-        runner.project_db,
-        params.run,
-        limit,
-    ) catch |err| return runner.net_failed(arena, message.id, err);
-    switch (outcome) {
-        .not_found => return runner.reply_kind(
-            message.id,
-            .not_found,
-            try arena.print("no such net run: {s}", .{params.run}),
-        ),
-        .found => |snapshot| try runner.reply(message.id, snapshot),
-    }
-}
-
-/// `x-ymir/net/edit`: edits a live net fenced by `base` digest; emits durable `x-ymir/net.updated`.
-fn net_edit(
-    runner: *Runner,
-    arena: std.mem.Allocator,
-    message: envelope.Message,
-    caller: Caller,
-) !void {
-    const params = try runner.params_of(protocol.XNetEditParams, arena, message) orelse return;
-    if (params.run.len == 0)
-        return runner.reply_path(message.id, "run", "run: expected a net run id");
-    const author = if (caller.author.id.len > 0) caller.author.id else runner.session_id;
-    const outcome = net_wire.edit(
-        runner.gpa,
-        arena,
-        runner.project_db,
-        params,
-        author,
-        runner.clock.wall_ms(),
-    ) catch |err| return runner.net_failed(arena, message.id, err);
-    switch (outcome) {
-        .not_found => return runner.reply_kind(
-            message.id,
-            .not_found,
-            try arena.print("no such net run: {s}", .{params.run}),
-        ),
-        .replied => |replied| {
-            var result = replied.result;
-            if (replied.event) |ev| {
-                result.seq = try runner.publish(
-                    .@"x-ymir/net.updated",
-                    null,
-                    null,
-                    caller.author,
-                    ev,
-                    null,
-                );
-            }
-            try runner.reply(message.id, result);
-        },
-    }
-}
-
-/// `x-ymir/net/control`: applies pause, resume, stop or step; emits durable `x-ymir/net.updated`.
-fn net_control(
-    runner: *Runner,
-    arena: std.mem.Allocator,
-    message: envelope.Message,
-    caller: Caller,
-) !void {
-    const params = try runner.params_of(protocol.XNetControlParams, arena, message) orelse return;
-    if (params.run.len == 0)
-        return runner.reply_path(message.id, "run", "run: expected a net run id");
-    if (params.action == .stop) runner.stop_net_drive(params.run);
-    const author = if (caller.author.id.len > 0) caller.author.id else runner.session_id;
-    const outcome = net_wire.control(
-        runner.gpa,
-        arena,
-        runner.project_db,
-        params,
-        author,
-        runner.clock.wall_ms(),
-        runner.coordinator,
-    ) catch |err| return runner.net_failed(arena, message.id, err);
-    switch (outcome) {
-        .not_found => return runner.reply_kind(
-            message.id,
-            .not_found,
-            try arena.print("no such net run: {s}", .{params.run}),
-        ),
-        .conflict => |reason| return runner.reply_kind(message.id, .conflict, reason),
-        .replied => |replied| {
-            var result = replied.result;
-            if (replied.event) |ev| {
-                result.seq = try runner.publish(
-                    .@"x-ymir/net.updated",
-                    null,
-                    null,
-                    caller.author,
-                    ev,
-                    null,
-                );
-            }
-            try runner.reply(message.id, result);
-        },
-    }
-}
-
 /// After a change of one item: `x-ymir/backlog.changed`, one notice line for the agent, and
 /// the item as the reply.
 fn backlog_changed(
@@ -4257,7 +4102,6 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         const note = std.meta.stringToEnum(HostNote, message.method) orelse return;
         return switch (note) {
             .@"host/worker.updated" => runner.worker_updated(arena, message),
-            .@"host/net.drive" => runner.net_drive(arena, message),
         };
     }
     if (message.kind != .request) return;
@@ -4324,10 +4168,6 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"x-ymir/providers/signin" => runner.provider_signin(arena, message),
         .@"x-ymir/providers/custom" => runner.provider_custom(arena, message),
         .@"x-ymir/providers/models" => runner.provider_models(arena, message),
-        .@"x-ymir/net/list" => runner.net_list(arena, message),
-        .@"x-ymir/net/get" => runner.net_get(arena, message),
-        .@"x-ymir/net/edit" => runner.net_edit(arena, message, caller),
-        .@"x-ymir/net/control" => runner.net_control(arena, message, caller),
         else => runner.reply_unsupported(
             message.id,
             message.method,
@@ -4342,251 +4182,6 @@ fn worker_updated(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     const Note = struct { data: protocol.WorkerUpdatedData };
     const note = codec.decode(Note, arena, message.params.json, null) catch return;
     _ = try runner.publish(.@"worker.updated", null, null, null, note.data, null);
-}
-
-const NET_DRIVE_QUEUE_MAX = 16;
-
-const NetDriveJob = struct {
-    gpa: std.mem.Allocator,
-    db: store.Db,
-    runtime: net_helper.Runtime,
-    run_id: []u8,
-    stop: std.atomic.Value(bool) = .init(false),
-    done: std.atomic.Value(bool) = .init(false),
-    thread: ?std.Thread = null,
-    outcome_arena: std.heap.ArenaAllocator,
-    outcome: ?net_helper.DriveRunOutcome = null,
-
-    fn start(
-        gpa: std.mem.Allocator,
-        db: store.Db,
-        runtime: net_helper.Runtime,
-        run_id: []const u8,
-    ) !*NetDriveJob {
-        const job = try gpa.create(NetDriveJob);
-        errdefer gpa.destroy(job);
-        const owned_run = try gpa.dupe(u8, run_id);
-        errdefer gpa.free(owned_run);
-        // The background thread drives only bash/check ops; never expose the session Coordinator.
-        var bg_runtime = runtime;
-        bg_runtime.coordinator = null;
-        bg_runtime.approval = null;
-        job.* = .{
-            .gpa = gpa,
-            .db = db,
-            .runtime = bg_runtime,
-            .run_id = owned_run,
-            .outcome_arena = .init(gpa),
-        };
-        job.thread = try std.Thread.spawn(.{}, run_thread, .{job});
-        return job;
-    }
-
-    fn run_thread(job: *NetDriveJob) void {
-        defer job.done.store(true, .release);
-        const driven = net_helper.drive_run(
-            job.gpa,
-            job.outcome_arena.allocator(),
-            job.db,
-            job.runtime,
-            null,
-            &job.stop,
-            job.run_id,
-            .background,
-        ) catch |err| {
-            switch (err) {
-                // An in-script drive holds the run and drives its bash and check ops itself.
-                error.RunBusy => {},
-                else => if (!job.stop.load(.acquire)) {
-                    std.log.warn("runner: host/net.drive {s} failed: {t}", .{ job.run_id, err });
-                },
-            }
-            return;
-        };
-        job.outcome = driven;
-    }
-
-    fn finish(job: *NetDriveJob) void {
-        if (job.thread) |thread| thread.join();
-        job.outcome_arena.deinit();
-        job.gpa.free(job.run_id);
-        job.gpa.destroy(job);
-    }
-};
-
-/// The host NetDriver's request to drive open runner-scoped ops of a durable net through this
-/// session's policy, sandbox, and tool catalog without blocking the runner loop.
-fn net_drive(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-    if (runner.busy()) return;
-    const rt = runner.net_runtime orelse return;
-    const Note = struct { run: []const u8 };
-    const note = codec.decode(Note, arena, message.params.json, null) catch return;
-    if (note.run.len == 0) return;
-    if (runner.net_drive_job) |job| {
-        if (std.mem.eql(u8, job.run_id, note.run)) return;
-        for (runner.net_drive_queue.items) |queued| {
-            if (std.mem.eql(u8, queued, note.run)) return;
-        }
-        if (runner.net_drive_queue.items.len >= NET_DRIVE_QUEUE_MAX) return;
-        const copy = try runner.gpa.dupe(u8, note.run);
-        errdefer runner.gpa.free(copy);
-        try runner.net_drive_queue.append(runner.gpa, copy);
-        return;
-    }
-    runner.net_drive_job = NetDriveJob.start(
-        runner.gpa,
-        runner.project_db,
-        rt.*,
-        note.run,
-    ) catch |err| {
-        std.log.warn("runner: host/net.drive {s} spawn failed: {t}", .{ note.run, err });
-        return;
-    };
-}
-
-/// Signals any active background net drive job for `run_id` to stop and removes it from the queue.
-fn stop_net_drive(runner: *Runner, run_id: []const u8) void {
-    if (runner.net_drive_job) |job| {
-        if (std.mem.eql(u8, job.run_id, run_id)) {
-            job.stop.store(true, .release);
-        }
-    }
-    remove_queued_run(runner.gpa, &runner.net_drive_queue, run_id);
-    remove_queued_run(runner.gpa, &runner.net_loop_queue, run_id);
-}
-
-fn remove_queued_run(
-    gpa: std.mem.Allocator,
-    queue: *std.ArrayList([]u8),
-    run_id: []const u8,
-) void {
-    var i: usize = 0;
-    while (i < queue.items.len) {
-        if (std.mem.eql(u8, queue.items[i], run_id)) {
-            gpa.free(queue.orderedRemove(i));
-        } else {
-            i += 1;
-        }
-    }
-}
-
-fn enqueue_net_loop_drive(runner: *Runner, run_id: []const u8) !void {
-    for (runner.net_loop_queue.items) |queued| {
-        if (std.mem.eql(u8, queued, run_id)) return;
-    }
-    if (runner.net_loop_queue.items.len >= NET_DRIVE_QUEUE_MAX) return;
-    const copy = try runner.gpa.dupe(u8, run_id);
-    errdefer runner.gpa.free(copy);
-    try runner.net_loop_queue.append(runner.gpa, copy);
-}
-
-/// The first queued loop drive whose run the background job does not hold: one driver per
-/// run (`net_helper.claim_run`). Null: none.
-fn next_loop_run(runner: *const Runner) ?usize {
-    for (runner.net_loop_queue.items, 0..) |queued, index| {
-        if (runner.net_drive_job) |job| {
-            if (std.mem.eql(u8, job.run_id, queued)) continue;
-        }
-        return index;
-    }
-    return null;
-}
-
-fn publish_net_updated(runner: *Runner, driven: net_helper.DriveRunOutcome) !void {
-    const ev: protocol.XNetUpdatedData = .{
-        .run = driven.run_id,
-        .name = driven.name,
-        .kind = switch (driven.state) {
-            .ended => .ended,
-            .failed => .failed,
-            .stopped => .stopped,
-            .paused => .paused,
-            .running => if (driven.settled > 0) .settled else .fired,
-        },
-        .state = switch (driven.state) {
-            .running => .running,
-            .paused => .paused,
-            .failed => .failed,
-            .stopped => .stopped,
-            .ended => .ended,
-        },
-        .digest = &driven.digest,
-        .net_seq = driven.seq,
-        .firings = driven.firings,
-        .@"error" = driven.failure,
-    };
-    _ = try runner.publish(.@"x-ymir/net.updated", null, null, null, ev, null);
-}
-
-/// A background net drive job is running or queued, or a loop-scoped worker drive is pending:
-/// the loop calls `net_drive_poll` until they settle.
-pub fn net_drive_runs(runner: *const Runner) bool {
-    return runner.net_drive_job != null or
-        runner.net_drive_queue.items.len > 0 or
-        runner.net_loop_queue.items.len > 0;
-}
-
-/// Reaps an ended background `host/net.drive` job, drives loop-scoped `worker` ops between turns,
-/// publishes `x-ymir/net.updated` if a run advanced, and starts the next queued run when idle.
-pub fn net_drive_poll(runner: *Runner) !void {
-    if (runner.net_drive_job) |job| {
-        if (!job.done.load(.acquire)) return;
-        runner.net_drive_job = null;
-        defer job.finish();
-        if (!job.stop.load(.acquire)) {
-            if (job.outcome) |driven| {
-                if (driven.advanced) try runner.publish_net_updated(driven);
-                if (driven.left_open_worker and driven.state == .running) {
-                    try runner.enqueue_net_loop_drive(driven.run_id);
-                }
-            }
-        }
-    }
-    const loop_index = if (runner.busy()) null else runner.next_loop_run();
-    if (loop_index) |index| {
-        const next_run = runner.net_loop_queue.orderedRemove(index);
-        var requeue = false;
-        defer if (requeue)
-            runner.net_loop_queue.appendAssumeCapacity(next_run)
-        else
-            runner.gpa.free(next_run);
-        if (runner.net_runtime) |rt| {
-            var loop_arena: std.heap.ArenaAllocator = .init(runner.gpa);
-            defer loop_arena.deinit();
-            var no_stop: std.atomic.Value(bool) = .init(false);
-            if (net_helper.drive_run(
-                runner.gpa,
-                loop_arena.allocator(),
-                runner.project_db,
-                rt.*,
-                null,
-                &no_stop,
-                next_run,
-                .loop_only,
-            )) |driven| {
-                if (driven.advanced) try runner.publish_net_updated(driven);
-            } else |err| switch (err) {
-                // Another driver holds the run: drive its worker ops at a later poll.
-                error.RunBusy => requeue = true,
-                else => std.log.warn("runner: loop net.drive {s} failed: {t}", .{ next_run, err }),
-            }
-        }
-    }
-    if (runner.net_drive_job == null and !runner.busy() and runner.net_drive_queue.items.len > 0) {
-        const next_run = runner.net_drive_queue.orderedRemove(0);
-        defer runner.gpa.free(next_run);
-        if (runner.net_runtime) |rt| {
-            runner.net_drive_job = NetDriveJob.start(
-                runner.gpa,
-                runner.project_db,
-                rt.*,
-                next_run,
-            ) catch |err| {
-                std.log.warn("runner: host/net.drive {s} spawn failed: {t}", .{ next_run, err });
-                return;
-            };
-        }
-    }
 }
 
 fn reply(
@@ -5117,105 +4712,6 @@ test "image input: enforce the count and decoded byte limits" {
         "input.images: more than 2 MiB of image data",
         (try input_problem(arena, .{ .text = "", .images = &.{ large, small } })).?,
     );
-}
-
-/// A runner for the net drive tests: only the fields that the net queues and `busy` read.
-fn net_test_runner(gpa: std.mem.Allocator) Runner {
-    var runner: Runner = undefined;
-    runner.gpa = gpa;
-    runner.turn = .empty;
-    runner.net_runtime = null;
-    runner.net_drive_job = null;
-    runner.net_drive_queue = .empty;
-    runner.net_loop_queue = .empty;
-    return runner;
-}
-
-fn net_test_runner_deinit(runner: *Runner) void {
-    for (runner.net_drive_queue.items) |run_id| runner.gpa.free(run_id);
-    runner.net_drive_queue.deinit(runner.gpa);
-    for (runner.net_loop_queue.items) |run_id| runner.gpa.free(run_id);
-    runner.net_loop_queue.deinit(runner.gpa);
-    runner.turn.deinit(runner.gpa);
-}
-
-const NetTestApproval = struct {
-    fn wait(
-        context: *anyopaque,
-        approval: agent_module.Approval,
-    ) std.mem.Allocator.Error!agent_module.ApprovalWait.Outcome {
-        _ = context;
-        _ = approval;
-        return .deny;
-    }
-};
-
-// no reference test: git -C /Users/vallahor/projects/odin/ymir grep -n net_drive a0301b53d -- src
-test "runner net: the background job runtime has no coordinator and no approval" {
-    const testing = std.testing;
-    var refusal: store.Refusal = .{};
-    var db = try store.open(.project, ":memory:", .read_write, &refusal);
-    defer db.close();
-    // The test holds the run, so the job's drive_run ends with RunBusy and touches nothing.
-    const claim = (try net_helper.claim_run(db, "net_bg_1", 0)) orelse
-        return error.TestClaimFailed;
-    defer claim.release();
-    var coordinator: @import("../workers/tools.zig") = undefined;
-    var approval_context: u8 = 0;
-    const runtime: net_helper.Runtime = .{
-        .owner = "s_1",
-        .workspace = "/w",
-        .coordinator = &coordinator,
-        .approval = .{ .context = &approval_context, .wait = NetTestApproval.wait },
-    };
-    const job = try NetDriveJob.start(testing.allocator, db, runtime, "net_bg_1");
-    defer job.finish();
-    try testing.expect(job.runtime.coordinator == null);
-    try testing.expect(job.runtime.approval == null);
-    try testing.expectEqualStrings("s_1", job.runtime.owner);
-    try testing.expectEqualStrings("/w", job.runtime.workspace);
-    try testing.expectEqualStrings("net_bg_1", job.run_id);
-    if (job.thread) |thread| thread.join();
-    job.thread = null;
-    try testing.expect(job.done.load(.acquire));
-    try testing.expectEqual(null, job.outcome);
-}
-
-// no reference test: git -C /Users/vallahor/projects/odin/ymir grep -n net_drive a0301b53d -- src
-test "runner net: the loop queue keeps at most NET_DRIVE_QUEUE_MAX runs, each once" {
-    const testing = std.testing;
-    var runner = net_test_runner(testing.allocator);
-    defer net_test_runner_deinit(&runner);
-    var name_buffer: [16]u8 = undefined;
-    for (0..NET_DRIVE_QUEUE_MAX + 4) |index| {
-        try runner.enqueue_net_loop_drive(try std.mem.print(&name_buffer, "net_{d}", .{index}));
-    }
-    try runner.enqueue_net_loop_drive("net_0");
-    try testing.expectEqual(NET_DRIVE_QUEUE_MAX, runner.net_loop_queue.items.len);
-    try testing.expectEqualStrings("net_0", runner.net_loop_queue.items[0]);
-    try testing.expectEqualStrings("net_15", runner.net_loop_queue.items[NET_DRIVE_QUEUE_MAX - 1]);
-    try testing.expect(runner.net_drive_runs());
-}
-
-// no reference test: git -C /Users/vallahor/projects/odin/ymir grep -n net_drive a0301b53d -- src
-test "runner net: a busy runner keeps its queued drives; an idle runner takes them" {
-    const testing = std.testing;
-    var runner = net_test_runner(testing.allocator);
-    defer net_test_runner_deinit(&runner);
-    try runner.enqueue_net_loop_drive("net_loop");
-    try runner.net_drive_queue.append(testing.allocator, try testing.allocator.dupe(u8, "net_bg"));
-    try runner.turn.appendSlice(testing.allocator, "t_1");
-    try testing.expect(runner.busy());
-    try runner.net_drive_poll();
-    try testing.expectEqual(1, runner.net_loop_queue.items.len);
-    try testing.expectEqual(1, runner.net_drive_queue.items.len);
-    runner.turn.clearRetainingCapacity();
-    try testing.expect(!runner.busy());
-    // No net runtime: the poll takes each queued run and drops it without a drive.
-    try runner.net_drive_poll();
-    try testing.expectEqual(0, runner.net_loop_queue.items.len);
-    try testing.expectEqual(0, runner.net_drive_queue.items.len);
-    try testing.expect(!runner.net_drive_runs());
 }
 
 fn turn_start(

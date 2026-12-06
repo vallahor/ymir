@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const worker_db = @import("db.zig");
 const branch_ledger = @import("branch_ledger.zig");
+const created_paths = @import("created_paths.zig");
 const Run = @import("run.zig").Run;
 const State = @import("run.zig").State;
 const Cleanup = @import("run.zig").Cleanup;
@@ -811,11 +812,12 @@ fn caller_of(runs: Runs, sender: []const u8, cwd: []const u8) ?Caller {
     }
     const run = runs.items[runs.by_id.get(sender) orelse return null];
     const session = runs.root(sender) orelse return null;
-    return .{ .id = sender, .session = session, .cwd = if (cwd.len != 0) cwd else run.cwd, .role = switch (run.agent) {
-        .worker => .worker,
-        .consultant => .consultant,
-        .reviewer => .reviewer,
-    } };
+    return .{
+        .id = sender,
+        .session = session,
+        .cwd = if (cwd.len != 0) cwd else run.cwd,
+        .role = run.role,
+    };
 }
 
 fn inode_at(io: Io, path: []const u8) ?Io.File.INode {
@@ -965,6 +967,18 @@ fn remove_row(
             row.why = try arena.print("git could not remove the worktree {s}", .{row.worktree});
             return;
         }
+        _ = created_paths.mark_removed(
+            scheduler.db,
+            row.id,
+            .worktree,
+            row.worktree,
+            now,
+        ) catch |err| {
+            std.log.warn("workers: created_paths worktree removal for {s} failed: {t}", .{
+                row.id,
+                err,
+            });
+        };
         note = try arena.print("worktree {s} removed; ", .{row.worktree});
     }
     if (row.has_branch) {
@@ -1002,7 +1016,19 @@ fn remove_row(
                     err,
                 });
             };
+            created_paths.record(scheduler.db, row.id, .bundle, p.path, now) catch |err| {
+                std.log.warn("workers: created_paths bundle for {s} failed: {t}", .{
+                    row.id,
+                    err,
+                });
+            };
         }
+        _ = created_paths.mark_removed(scheduler.db, row.id, .branch, row.branch, now) catch |err| {
+            std.log.warn("workers: created_paths branch removal for {s} failed: {t}", .{
+                row.id,
+                err,
+            });
+        };
         note = try arena.print("{s}branch {s} deleted at {s}; ", .{ note, row.branch, row.head });
     }
     if (row.state != null) try mark(arena, scheduler, runs, caller.id, row.*, note, true, now);

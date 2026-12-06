@@ -155,21 +155,21 @@ pub const Probe = struct {
 /// Maximum automatic failover rotations for a single worker run.
 pub const FAILOVER_ROTATIONS_MAX: u8 = 8;
 
-/// Optional resolver returning a Net's high-level routing intent for a worker run.
+/// Optional resolver returning a workflow's high-level routing intent for a worker run.
 /// Never touches raw API keys or slot IDs.
-pub const NetIntentResolver = struct {
+pub const RoutingIntentResolver = struct {
     context: *anyopaque,
     resolve_fn: *const fn (
         context: *anyopaque,
         arena: std.mem.Allocator,
         run: *const Run,
-    ) error{OutOfMemory}!?credential_pool.NetRoutingIntent,
+    ) error{OutOfMemory}!?credential_pool.RoutingIntent,
 
     pub fn resolve(
-        resolver: NetIntentResolver,
+        resolver: RoutingIntentResolver,
         arena: std.mem.Allocator,
         run: *const Run,
-    ) error{OutOfMemory}!?credential_pool.NetRoutingIntent {
+    ) error{OutOfMemory}!?credential_pool.RoutingIntent {
         return resolver.resolve_fn(resolver.context, arena, run);
     }
 };
@@ -178,10 +178,10 @@ pub const NetIntentResolver = struct {
 pub const Failover = struct {
     pool: *credential_pool.CredentialPool,
     policy: *const credential_pool.SettingsRoutingPolicy,
-    /// Optional default batch for workers without a Net routing intent.
+    /// Optional default batch for workers without a workflow routing intent.
     default_batch: []const u8 = "",
-    /// Optional per-run Net routing intent resolver (clamped by `policy.safety_cap`).
-    net_intent: ?NetIntentResolver = null,
+    /// Optional per-run workflow routing intent resolver (clamped by `policy.safety_cap`).
+    routing_intent: ?RoutingIntentResolver = null,
     /// Maximum automatic model/effort rotations for one worker run.
     max_rotations: u8 = FAILOVER_ROTATIONS_MAX,
 };
@@ -428,7 +428,7 @@ fn end_text_write(
     const code: i64 = if (event.status == .failed) 1 else event.exit;
     try w.print(
         "[ymir_worker {s}] **{t}** (runId `{s}`, exit {d})",
-        .{ head, run.agent, event.run, code },
+        .{ head, run.role, event.run, code },
     );
     if (run.name.len != 0) try w.print(" {s}", .{run.name});
     if (run.state != .done and
@@ -541,7 +541,7 @@ pub fn nudge_text(
         "report_nudge\n" ++
         "Its turn ended without report{{}}; the host asked it once to call report{{}}. Next: " ++
         "wait for its end (it comes next), or steer or cancel it.\n\nLast text:\n{s}", .{
-        run.agent,
+        run.role,
         run.id,
         name_space,
         run.name,
@@ -553,11 +553,11 @@ pub fn nudge_text(
 pub fn down_text(gpa: std.mem.Allocator, run: *const Run) error{OutOfMemory}![]u8 {
     if (run.@"error".len == 0) return gpa.print(
         "[ymir down] {s} ({t}) ended: {t}",
-        .{ run.id, run.agent, run.state },
+        .{ run.id, run.role, run.state },
     );
     return gpa.print(
         "[ymir down] {s} ({t}) ended: {t} — {s}",
-        .{ run.id, run.agent, run.state, run.@"error" },
+        .{ run.id, run.role, run.state, run.@"error" },
     );
 }
 
@@ -956,7 +956,7 @@ pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
     var gated = run;
     // A reviewer is a read-only leaf: the run under review keeps its review at any level.
     const level = scheduler.actor.level_under(run.parent);
-    if (run.agent != .reviewer and level > actor_module.NEST_MAX) {
+    if (run.role != .reviewer and level > actor_module.NEST_MAX) {
         const text = std.mem.print(
             &scheduler.refused_buffer,
             "workers nest at most {d} levels: {s} is at level {d}",
@@ -1451,7 +1451,7 @@ fn plan_facts(scheduler: *Scheduler, arena: std.mem.Allocator, run: *const Run) 
         std.log.warn("workers: the plan progress of {s} was not read: {t}", .{ run.id, err });
         break :text "";
     };
-    if (run.agent == .reviewer or run.of.len > 0) {
+    if (run.role == .reviewer or run.of.len > 0) {
         const verdict = planner.review_verdict(db, run.id) catch |err| verdict: {
             std.log.warn("workers: the verdict of {s} was not read: {t}", .{ run.id, err });
             break :verdict null;
@@ -1527,7 +1527,7 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
     // A consultant's answer is its caller's tool result: the notice is read history, and
     // the ring still ends the caller's wait. A risk reviewer's answer is its parent's
     // verdict, which goes in the parent's own end notice.
-    const read = run.agent == .consultant or risk_review.is_reviewer(run);
+    const read = run.role == .consultant or risk_review.is_reviewer(run);
     const urgent = !read and try end_urgent(gpa, run);
     const watchers = try db_module.monitors_of(scheduler.db, gpa, run.id);
     defer {
@@ -2234,7 +2234,7 @@ fn format_exhausted_targets(
     arena: std.mem.Allocator,
     pool: *credential_pool.CredentialPool,
     policy: *const credential_pool.SettingsRoutingPolicy,
-    net_intent: ?*const credential_pool.NetRoutingIntent,
+    routing_intent: ?*const credential_pool.RoutingIntent,
     ex: credential_pool.Exhausted,
     dropped_by_cap: u32,
     now_ms: i64,
@@ -2246,7 +2246,7 @@ fn format_exhausted_targets(
 
     var targets: [credential_pool.FAILOVER_TARGETS_MAX]credential_pool.FailoverTarget = undefined;
     var targets_len: usize = 0;
-    if (net_intent) |intent| {
+    if (routing_intent) |intent| {
         if (intent.preferred_targets.len > 0) {
             for (intent.preferred_targets) |pref| {
                 if (targets_len >= targets.len) break;
@@ -2354,7 +2354,7 @@ fn try_failover(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var resolved_intent: ?credential_pool.NetRoutingIntent = if (cfg.net_intent) |resolver|
+    var resolved_intent: ?credential_pool.RoutingIntent = if (cfg.routing_intent) |resolver|
         try resolver.resolve(arena, run)
     else
         null;
@@ -2408,8 +2408,8 @@ fn try_failover(
         } else |_| {}
     }
 
-    const intent_ptr: ?*const credential_pool.NetRoutingIntent = if (resolved_intent) |*ni|
-        ni
+    const intent_ptr: ?*const credential_pool.RoutingIntent = if (resolved_intent) |*ri|
+        ri
     else
         null;
     var routing = credential_pool.resolve_routing(
@@ -2943,7 +2943,7 @@ test "workers scheduler limits: supervisors use own budget and never wait on wor
     const w1 = try s.start(try new_run("yw_w1", "sup:a", false));
     const w2 = try s.start(try new_run("yw_w2", "sup:a", false));
     var sup1_run = try new_run("yw_s1", "sup:a", false);
-    sup1_run.role = .supervisor;
+    sup1_run.role = .orchestrator;
     const s1 = try s.start(sup1_run);
     const w3 = try s.start(try new_run("yw_w3", "sup:a", false));
     try s.send(.tick);
@@ -2956,7 +2956,7 @@ test "workers scheduler limits: supervisors use own budget and never wait on wor
     // Supervisors have their own cap separate from worker slots.
     s.actor.config.supervisor_slots_max = 1;
     var sup2_run = try new_run("yw_s2", "sup:b", false);
-    sup2_run.role = .supervisor;
+    sup2_run.role = .orchestrator;
     const s2 = try s.start(sup2_run);
     try s.send(.tick);
     try testing.expectEqual(run_module.State.queued, s.actor.get(s2).state);
@@ -3110,7 +3110,7 @@ test "supervisor stall A1: reviewer end keeps the verdict from the plan" {
     defer scheduler.deinit();
     scheduler.options.state_root = root;
     var run = try new_run("yw_r", "sup:s1", false);
-    run.agent = .reviewer;
+    run.role = .reviewer;
     const reviewer = try scheduler.start(run);
     try scheduler.send(.{ .turn_ended = .{ .run = reviewer, .end = .{ .done = "Approved" } } });
     const mail = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 2);
@@ -4399,7 +4399,6 @@ test "workers scheduler: a long call with no progress gets one urgent mail with 
 
 // no reference test: automatic overnight worker failover via CredentialPool is new in Ymir
 test "workers scheduler: failover rotates on login within SafetyCap without escalating" {
-    const net_driver = @import("../host/net_driver.zig");
     var rig = try Rig.init();
     defer rig.deinit();
 
@@ -4436,10 +4435,10 @@ test "workers scheduler: failover rotates on login within SafetyCap without esca
             _: *anyopaque,
             arena: std.mem.Allocator,
             _: *const Run,
-        ) error{OutOfMemory}!?credential_pool.NetRoutingIntent {
-            return net_driver.routing_intent_from_spec(arena, .{
+        ) error{OutOfMemory}!?credential_pool.RoutingIntent {
+            return credential_pool.routing_intent_from_spec(arena, .{
                 .batch = "impl-med",
-                // Net asks for xhigh first (must be dropped by Settings SafetyCap!), then medium.
+                // Workflow asks for xhigh first (dropped by SafetyCap), then medium.
                 .target_specs = &.{
                     "antigravity:claude-sonnet-4-6@medium",
                     "openai-chatgpt:gpt-5.4@xhigh",
@@ -4459,7 +4458,7 @@ test "workers scheduler: failover rotates on login within SafetyCap without esca
         .failover = .{
             .pool = &pool,
             .policy = &policy,
-            .net_intent = .{ .context = &dummy_ctx, .resolve_fn = IntentCtx.resolve },
+            .routing_intent = .{ .context = &dummy_ctx, .resolve_fn = IntentCtx.resolve },
         },
     });
     defer s.deinit();
@@ -4791,4 +4790,31 @@ test "worker model change: known provider id is not refused when a slot shares i
     });
     try testing.expectEqualStrings("", other_why);
     try testing.expectEqual(@as(u32, 1), s.slot_lookup_opens);
+}
+
+test "workers scheduler: a step limit end notice names step_limit and not provider" {
+    const run: Run = .{
+        .id = "yw_step",
+        .state = .failed,
+        .cause = .step_limit,
+        .@"error" = "the turn reached its step limit",
+    };
+    const event = child_end_event(testing.allocator, &run);
+    const notice = try end_text_event(
+        testing.allocator,
+        &run,
+        event,
+        .{},
+        "",
+        "",
+        false,
+        .{},
+    );
+    defer testing.allocator.free(notice);
+    try testing.expect(std.mem.find(u8, notice, "· cause step_limit") != null);
+    try testing.expect(std.mem.find(u8, notice, "Status: failed: step_limit") != null);
+    try testing.expect(
+        std.mem.find(u8, notice, "Next: resume it to continue (worker resume)") != null,
+    );
+    try testing.expect(std.mem.find(u8, notice, "provider") == null);
 }

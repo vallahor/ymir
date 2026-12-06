@@ -15,7 +15,6 @@ const agent_tools = @import("../agent/tools.zig");
 const seam = @import("../runner/agent.zig");
 const codemode = @import("codemode.zig");
 const helpers = @import("helpers.zig");
-const net_helper = @import("net_helper.zig");
 const catalog_module = @import("catalog.zig");
 const Stream = @import("stream.zig");
 const harness_catalog = @import("../harness/catalog.zig");
@@ -42,8 +41,6 @@ mode: Stream.Mode = .on,
 probe: ?Stream.Probe = null,
 /// The coordination helpers of the run's caller; null: they raise "not available".
 coordination: ?helpers.Coordination = null,
-/// Durable net runtime handles for net{}; empty allows only net{check=...}.
-net: net_helper.Runtime = .{},
 /// This runner started without a host or project store. Claim still checks current state.
 standalone_claims: ?codemode.StandaloneClaimant = null,
 /// The test runners and the gate of checks.json; the strings outlive the tool.
@@ -408,7 +405,6 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
         .prerun = codemode.Prerun.bind(tool.prerun, pick.id[0..id.len]),
         .probe = tool.probe,
         .coordination = tool.coordination,
-        .net = tool.net_runtime(tool.catalog, call.approval),
         .standalone_claims = tool.standalone_claims,
         .checks = tool.checks,
         .log_dir = tool.log_dir,
@@ -443,21 +439,6 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
 fn files(tool: *AgentTool) ?trace_module.Files {
     if (tool.workspace) |*workspace| return workspace.files();
     return null;
-}
-
-fn net_runtime(
-    tool: *const AgentTool,
-    catalog: catalog_module.Catalog,
-    approval: ?seam.ApprovalWait,
-) net_helper.Runtime {
-    var net = tool.net;
-    if (net.gpa == null) net.gpa = tool.gpa;
-    if (net.io == null) net.io = tool.io;
-    if (net.catalog == null) net.catalog = catalog;
-    if (net.workspace.len == 0) net.workspace = tool.root();
-    if (net.gate.context == null) net.gate = tool.gate;
-    net.approval = approval;
-    return net;
 }
 
 /// The workspace folder: its `.ymir/notes.json` gives the hint lines; "": none.
@@ -707,7 +688,6 @@ fn run_script(
         .prerun = codemode.Prerun.bind(tool.prerun, call.id),
         .gate = policy.evaluator_gate(),
         .coordination = tool.coordination,
-        .net = tool.net_runtime(catalog, call.approval),
         .standalone_claims = tool.standalone_claims,
         .checks = tool.checks,
         .log_dir = tool.log_dir,
@@ -839,8 +819,7 @@ fn write_spill(
     return path;
 }
 
-/// The evaluator's policy check of a script's calls: the nested refusal of the session gate. A
-/// net handler takes the same check (nets/handlers.zig), so its refusal is the script's.
+/// The evaluator's policy check of a script's calls: the nested refusal of the session gate.
 pub const NestedPolicy = struct {
     gate: seam.Gate,
     io: ?std.Io = null,

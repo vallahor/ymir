@@ -31,6 +31,7 @@ const paths = @import("../platform/paths.zig");
 const artifacts = @import("cleanup_artifacts.zig");
 const build_gate = @import("../harness/build_gate.zig");
 const branch_ledger = @import("branch_ledger.zig");
+const created_paths = @import("created_paths.zig");
 
 const Run = run_module.Run;
 const Cleanup = run_module.Cleanup;
@@ -268,7 +269,7 @@ pub fn remove(
     options: branch_ledger.BundleOptions,
     force: bool,
 ) !Outcome {
-    return remove_for_run(io, memory, root, path, branch, bundle_path, options, "", force);
+    return remove_for_run(io, memory, root, path, branch, bundle_path, options, "", force, null);
 }
 
 fn remove_for_run(
@@ -281,11 +282,13 @@ fn remove_for_run(
     options: branch_ledger.BundleOptions,
     run_id: []const u8,
     force: bool,
+    evidence_out: ?*EvidenceMoved,
 ) !Outcome {
-    move_run_evidence(io, root, path, run_id) catch |err| switch (err) {
+    const moved = move_run_evidence(io, root, path, run_id) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return .{ .refused = .{ .evidence_move = @errorName(err) } },
     };
+    if (evidence_out) |dst| dst.* = moved;
     var prepared: ?branch_ledger.PreparedBundle = null;
     if (branch.len != 0) {
         prepared = branch_ledger.prepare_bundle(
@@ -371,6 +374,9 @@ const Job = struct {
     retained: bool = false,
     worktree_removed: bool = false,
     branch_removed: bool = false,
+    recorded_wt_removed: bool = false,
+    recorded_branch_removed: bool = false,
+    evidence_moved: EvidenceMoved = .{},
     merged: bool = false,
     bundle_path_buffer: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined,
     bundle_path: []const u8 = "",
@@ -738,9 +744,86 @@ pub const Cleaner = struct {
                 });
             };
         }
+        const now = scheduler.clock.wall_ms();
+        if (job.evidence_moved.created_run_folder) {
+            var dst_buf: [prep_module.PATH_MAX + 128]u8 = undefined;
+            if (std.mem.print(&dst_buf, "{s}/.ymir/local/runs/{s}", .{ job.root, run.id })) |p| {
+                created_paths.record(scheduler.db, run.id, .run_folder, p, now) catch |err| {
+                    std.log.warn("workers: created_paths run_folder for {s} failed: {t}", .{
+                        run.id,
+                        err,
+                    });
+                };
+            } else |_| {}
+        }
+        if (job.evidence_moved.created_run_out) {
+            var out_buf: [prep_module.PATH_MAX + 128]u8 = undefined;
+            if (std.mem.print(&out_buf, "{s}/.ymir/local/runs/{s}/out", .{
+                job.root,
+                run.id,
+            })) |p| {
+                created_paths.record(scheduler.db, run.id, .run_out, p, now) catch |err| {
+                    std.log.warn("workers: created_paths run_out for {s} failed: {t}", .{
+                        run.id,
+                        err,
+                    });
+                };
+            } else |_| {}
+        }
+        if (job.evidence_moved.removed_src and job.path.len != 0) {
+            var src_buf: [prep_module.PATH_MAX + 128]u8 = undefined;
+            if (std.mem.print(&src_buf, "{s}/.ymir/local/runs/{s}", .{ job.path, run.id })) |p| {
+                _ = created_paths.mark_removed(
+                    scheduler.db,
+                    run.id,
+                    .run_folder,
+                    p,
+                    now,
+                ) catch |err| {
+                    std.log.warn("workers: created_paths evidence removal for {s} failed: {t}", .{
+                        run.id,
+                        err,
+                    });
+                };
+            } else |_| {}
+        }
         if (job.bundle_path.len != 0) {
             _ = branch_ledger.set_bundle(scheduler.db, run.id, job.bundle_path) catch |err| {
                 std.log.warn("workers: branch ledger bundle update for {s} failed: {t}", .{
+                    run.id,
+                    err,
+                });
+            };
+            created_paths.record(scheduler.db, run.id, .bundle, job.bundle_path, now) catch |err| {
+                std.log.warn("workers: created_paths bundle for {s} failed: {t}", .{
+                    run.id,
+                    err,
+                });
+            };
+        }
+        if (job.worktree_removed or job.recorded_wt_removed) {
+            _ = created_paths.mark_removed(
+                scheduler.db,
+                run.id,
+                .worktree,
+                job.path,
+                now,
+            ) catch |err| {
+                std.log.warn("workers: created_paths worktree removal for {s} failed: {t}", .{
+                    run.id,
+                    err,
+                });
+            };
+        }
+        if ((job.branch_removed or job.recorded_branch_removed) and job.branch.len != 0) {
+            _ = created_paths.mark_removed(
+                scheduler.db,
+                run.id,
+                .branch,
+                job.branch,
+                now,
+            ) catch |err| {
+                std.log.warn("workers: created_paths branch removal for {s} failed: {t}", .{
                     run.id,
                     err,
                 });
@@ -915,6 +998,7 @@ fn run_job(context: *anyopaque) void {
             .{ .base = job.base },
             job.before.id,
             true,
+            &job.evidence_moved,
         ) catch |err| switch (err) {
             error.Canceled => {
                 job.canceled = true;
@@ -931,6 +1015,8 @@ fn run_job(context: *anyopaque) void {
         };
         switch (outcome) {
             .removed => |branch_deleted| {
+                job.recorded_wt_removed = true;
+                job.recorded_branch_removed = branch_deleted;
                 if (branch_deleted and bpath.len != 0) {
                     if (Io.Dir.cwd().statFile(job.io, bpath, .{})) |_| {
                         job.bundle_path = bpath;
@@ -1050,7 +1136,12 @@ fn remove_retained(job: *Job) void {
         job.why = why.cleanup_text();
         return;
     }
-    move_run_evidence(job.io, job.root, saved.wt_saved_path, job.before.id) catch |err| {
+    job.evidence_moved = move_run_evidence(
+        job.io,
+        job.root,
+        saved.wt_saved_path,
+        job.before.id,
+    ) catch |err| {
         if (err == error.Canceled) {
             job.canceled = true;
             return;
@@ -1135,18 +1226,25 @@ const EvidenceMoveError = error{
     Io.Dir.Iterator.Error || Io.Dir.RenameError || Io.File.OpenError ||
     Io.File.Reader.Error || Io.File.Writer.Error || Io.Reader.Error || Io.Writer.Error;
 
+const EvidenceMoved = struct {
+    removed_src: bool = false,
+    created_run_folder: bool = false,
+    created_run_out: bool = false,
+};
+
 fn move_run_evidence(
     io: Io,
     project_root: []const u8,
     worktree_path: []const u8,
     run_id: []const u8,
-) EvidenceMoveError!void {
-    if (run_id.len == 0 or project_root.len == 0 or worktree_path.len == 0) return;
+) EvidenceMoveError!EvidenceMoved {
+    var result: EvidenceMoved = .{};
+    if (run_id.len == 0 or project_root.len == 0 or worktree_path.len == 0) return result;
     if (std.mem.eql(u8, run_id, ".") or std.mem.eql(u8, run_id, "..")) return error.BadName;
     for (run_id) |c| {
         if (std.fs.path.isSep(c) or c == '\\' or c == 0) return error.BadName;
     }
-    if (std.mem.eql(u8, project_root, worktree_path)) return;
+    if (std.mem.eql(u8, project_root, worktree_path)) return result;
     var src_buf: [prep_module.PATH_MAX + 128]u8 = undefined;
     var run_dst_buf: [prep_module.PATH_MAX + 128]u8 = undefined;
     const src = std.mem.print(&src_buf, "{s}/.ymir/local/runs/{s}", .{
@@ -1157,22 +1255,26 @@ fn move_run_evidence(
     }) catch return error.NameTooLong;
     const no_follow: Io.Dir.StatFileOptions = .{ .follow_symlinks = false };
     const stat = Io.Dir.cwd().statFile(io, src, no_follow) catch |err| switch (err) {
-        error.FileNotFound => return,
+        error.FileNotFound => return result,
         else => return err,
     };
     if (stat.kind != .directory) return error.NotDir;
     var src_dir = try Io.Dir.cwd().openDir(io, src, .{ .iterate = true, .follow_symlinks = false });
     defer src_dir.close(io);
+    const dst_existed = if (Io.Dir.cwd().statFile(io, run_dst, no_follow)) |_| true else |_| false;
     try Io.Dir.cwd().createDirPath(io, run_dst);
+    result.created_run_folder = !dst_existed;
     const run_dst_stat = try Io.Dir.cwd().statFile(io, run_dst, no_follow);
     if (run_dst_stat.kind != .directory) return error.NotDir;
     const dst_open: Io.Dir.OpenOptions = .{ .iterate = false, .follow_symlinks = false };
     var run_dst_dir = try Io.Dir.cwd().openDir(io, run_dst, dst_open);
     defer run_dst_dir.close(io);
+    var created_out = true;
     run_dst_dir.createDir(io, "out", .default_dir) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
+        error.PathAlreadyExists => created_out = false,
         else => return err,
     };
+    result.created_run_out = created_out;
     const out_stat = try run_dst_dir.statFile(io, "out", no_follow);
     if (out_stat.kind != .directory) return error.NotDir;
     var dst_dir = try run_dst_dir.openDir(io, "out", dst_open);
@@ -1183,6 +1285,7 @@ fn move_run_evidence(
         error.FileNotFound => {},
         else => return err,
     };
+    result.removed_src = true;
     for ([_][]const u8{ ".ymir/local/runs", ".ymir/local", ".ymir" }) |rel| {
         var dir_buf: [prep_module.PATH_MAX + 32]u8 = undefined;
         const dir_path = std.mem.print(&dir_buf, "{s}/{s}", .{ worktree_path, rel }) catch break;
@@ -1191,6 +1294,7 @@ fn move_run_evidence(
             else => return err,
         };
     }
+    return result;
 }
 
 fn move_dir_entries(

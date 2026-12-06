@@ -14,6 +14,7 @@ const assert = std.debug.assert;
 const catalog_module = @import("../codemode/catalog.zig");
 const clock_module = @import("../clock.zig");
 const run_module = @import("run.zig");
+const subagent = @import("subagent.zig");
 const db_module = @import("db.zig");
 const planner = @import("planner.zig");
 const plan_payload = @import("plan_payload.zig");
@@ -35,8 +36,6 @@ const link = @import("link.zig");
 const notes_module = @import("../agent/notes.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const status_push = @import("status_push.zig");
-const nets = @import("../nets/root.zig");
-const net_helper = @import("../codemode/net_helper.zig");
 
 const Catalog = catalog_module.Catalog;
 const Tool = catalog_module.Tool;
@@ -83,6 +82,10 @@ policy: ?policy_layers.ChainSource = null,
 pub const Name = enum {
     start,
     worker_start,
+    subagent,
+    subagent_worker,
+    subagent_reviewer,
+    subagent_specialist,
     plan,
     close,
     review,
@@ -123,6 +126,7 @@ const START_FIELDS = [_][]const u8{
     "scout",
     "scout_skip",
     "lessons",
+    "agent",
 };
 
 const WORKER_SCHEMA =
@@ -322,6 +326,34 @@ pub const TOOLS = [_]Tool{
         .schema_json = schema_of(Coordinator.StartArgs),
         .effect = .agents,
         .fields = &START_FIELDS,
+        .strict = true,
+    },
+    subagent.SUBAGENT_TOOL,
+    .{
+        .name = subagent.SUBAGENT_WORKER_TOOL.name,
+        .listed = false,
+        .description = subagent.SUBAGENT_WORKER_TOOL.description,
+        .schema_json = subagent.SUBAGENT_WORKER_TOOL.schema_json,
+        .effect = .agents,
+        .fields = subagent.SUBAGENT_WORKER_TOOL.fields,
+        .strict = true,
+    },
+    .{
+        .name = subagent.SUBAGENT_REVIEWER_TOOL.name,
+        .listed = false,
+        .description = subagent.SUBAGENT_REVIEWER_TOOL.description,
+        .schema_json = subagent.SUBAGENT_REVIEWER_TOOL.schema_json,
+        .effect = .agents,
+        .fields = subagent.SUBAGENT_REVIEWER_TOOL.fields,
+        .strict = true,
+    },
+    .{
+        .name = subagent.SUBAGENT_SPECIALIST_TOOL.name,
+        .listed = false,
+        .description = subagent.SUBAGENT_SPECIALIST_TOOL.description,
+        .schema_json = subagent.SUBAGENT_SPECIALIST_TOOL.schema_json,
+        .effect = .agents,
+        .fields = subagent.SUBAGENT_SPECIALIST_TOOL.fields,
         .strict = true,
     },
     .{
@@ -712,7 +744,7 @@ pub const Control = struct {
 };
 
 /// What the caller is: it decides which coordination tools it may use.
-pub const Role = enum { main, worker, reviewer, consultant, oracle };
+pub const Role = run_module.Role;
 
 /// The brief at the head of a consultant's task.
 const CONSULT_BRIEF = "You are a read-only consultant. Another agent (the caller) waits for " ++
@@ -774,6 +806,10 @@ pub fn call(
     const form: ?start_fields.Form = switch (name) {
         .start => .start,
         .worker_start => .worker_start,
+        .subagent,
+        .subagent_worker,
+        .subagent_reviewer,
+        .subagent_specialist,
         .plan,
         .close,
         .review,
@@ -847,6 +883,10 @@ fn dispatch(
 ) CallError!Result {
     return switch (name) {
         .start, .worker_start => coordinator.start(arena, try parse(StartArgs, arena, args_json)),
+        .subagent => coordinator.subagent_start(arena, null, args_json),
+        .subagent_worker => coordinator.subagent_start(arena, .worker, args_json),
+        .subagent_reviewer => coordinator.subagent_start(arena, .reviewer, args_json),
+        .subagent_specialist => coordinator.subagent_start(arena, .specialist, args_json),
         .plan => if (try plan_payload.check(arena, PLAN_SCHEMA, args_json)) |problem|
             coordinator.refuse(arena, "{s}", .{problem})
         else
@@ -936,7 +976,7 @@ fn may_start(coordinator: *Coordinator, arena: Allocator) error{ Refused, OutOfM
                 "workers",
             .{},
         ),
-        .main, .worker, .reviewer => {},
+        .main, .orchestrator, .worker, .reviewer, .specialist => {},
     }
 }
 
@@ -1005,7 +1045,7 @@ fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallE
             "consult: a consultant asks no consultant (no recursion)",
             .{},
         ),
-        .main, .worker, .reviewer => {},
+        .main, .orchestrator, .worker, .reviewer, .specialist => {},
     }
     const question = std.mem.trim(u8, args.question, " \t\r\n");
     if (question.len == 0) return coordinator.refuse(arena, "consult: the question is empty", .{});
@@ -1060,7 +1100,7 @@ fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallE
         .parent = coordinator.caller.id,
         .cwd = coordinator.caller.cwd,
         .task = task.written(),
-        .agent = .consultant,
+        .role = .consultant,
         // No model given: the caller's own.
         .model = try coordinator.control.start_model(arena, model),
         .policy = coordinator.caller.policy,
@@ -1193,20 +1233,20 @@ const StartArgs = struct {
     scout_skip: ?[]const u8 = null,
     lessons: []const u8 = "",
     metadata: ?std.json.Value = null,
-    /// The agent name; "supervisor" with no metadata declares the supervisor role.
+    /// Legacy alias for role ("worker" or "supervisor" -> orchestrator).
     agent: []const u8 = "",
 };
 
 const METADATA_VERSION = 1;
 const METADATA_BYTES_MAX = 4096;
 const METADATA_TAG_BYTES_MAX = 64;
-const Declared = struct { role: run_module.Role, specialty: run_module.Specialty };
+const Declared = struct { role: ?run_module.Role, specialty: run_module.Specialty };
 
-/// The role and specialty a start declares: worker and general unless given. Null: the
-/// metadata is refused (not an object, an unknown key, a version other than 1, a role or
-/// specialty that a start may not declare, or more than 4 KiB).
+/// The role and specialty a start declares. Null: the metadata is refused (not an object, an
+/// unknown key, a version other than 1, a role or specialty that a start may not declare, or
+/// more than 4 KiB).
 fn start_metadata(arena: Allocator, given: ?std.json.Value) Allocator.Error!?Declared {
-    var declared: Declared = .{ .role = .worker, .specialty = .general };
+    var declared: Declared = .{ .role = null, .specialty = .general };
     const value = given orelse return declared;
     if (value != .object) return null;
     const encoded = try std.json.Stringify.valueAlloc(arena, value, .{});
@@ -1218,11 +1258,10 @@ fn start_metadata(arena: Allocator, given: ?std.json.Value) Allocator.Error!?Dec
             .version => if (field != .integer or field.integer != METADATA_VERSION) return null,
             .role => {
                 if (field != .string or field.string.len > METADATA_TAG_BYTES_MAX) return null;
-                declared.role = std.meta.stringToEnum(run_module.Role, field.string) orelse
-                    return null;
-                switch (declared.role) {
-                    .worker, .supervisor => {},
-                    .unknown, .oracle => return null,
+                const parsed = run_module.Role.parse_alias(field.string) catch return null;
+                switch (parsed) {
+                    .worker, .orchestrator => declared.role = parsed,
+                    .main, .oracle, .consultant, .reviewer, .specialist => return null,
                 }
             },
             .specialty => {
@@ -1243,8 +1282,10 @@ pub const WorkerStartOptions = struct {
     restart: run_module.Restart = .transient,
     priority: i32 = 0,
     /// A repeat of a start with the same request id starts nothing and returns the first
-    /// result (docs/workers.md, decision 11); "": none.
     request_id: []const u8 = "",
+    /// Set only by `subagent_start` after `subagent.decode_start` validation.
+    subagent_role: ?run_module.SubagentRole = null,
+    subagent_specialist: []const u8 = "",
 };
 
 /// Worker starts through codemode can leave the run unnamed outside a plan.
@@ -1321,37 +1362,88 @@ fn start_kind(value: ?[]const u8) error{BadKind}!?run_module.TaskKind {
     return run_module.TaskKind.parse(raw) catch return error.BadKind;
 }
 
+const LegacyAgentAlias = enum { worker, supervisor };
+
 fn start_agent(value: []const u8) error{BadAgent}!?run_module.Role {
     if (value.len == 0) return null;
-    const role = std.meta.stringToEnum(run_module.Role, value) orelse return error.BadAgent;
-    return switch (role) {
-        .worker, .supervisor => role,
-        .unknown, .oracle => error.BadAgent,
+    const alias = std.meta.stringToEnum(LegacyAgentAlias, value) orelse return error.BadAgent;
+    return switch (alias) {
+        .worker => .worker,
+        .supervisor => .orchestrator,
     };
+}
+
+fn resolve_role(
+    subagent_role: ?run_module.SubagentRole,
+    explicit_agent: ?run_module.Role,
+    declared_role: ?run_module.Role,
+    of: []const u8,
+    explicit_kind: ?run_module.TaskKind,
+    step_kind: ?run_module.TaskKind,
+) error{OfRequiresReviewer}!run_module.Role {
+    if (subagent_role) |sr| {
+        const r = sr.to_role();
+        if (of.len != 0 and r != .reviewer) return error.OfRequiresReviewer;
+        return r;
+    }
+    if (of.len != 0) {
+        // As on main, of= with agent or role worker is a review of that run.
+        if (explicit_agent) |r| switch (r) {
+            .reviewer, .worker => {},
+            else => return error.OfRequiresReviewer,
+        };
+        if (declared_role) |r| switch (r) {
+            .reviewer, .worker => {},
+            else => return error.OfRequiresReviewer,
+        };
+        return .reviewer;
+    }
+    if (explicit_kind == .review or step_kind == .review) {
+        if (explicit_agent) |r| if (r != .worker) return error.OfRequiresReviewer;
+        if (declared_role) |r| if (r != .worker) return error.OfRequiresReviewer;
+        return .reviewer;
+    }
+    if (declared_role) |r| {
+        if (r != .worker) return r;
+    }
+    if (explicit_agent) |r| {
+        if (r != .worker) return r;
+    }
+    return declared_role orelse explicit_agent orelse .worker;
 }
 
 fn resolve_task_kind(
     explicit: ?run_module.TaskKind,
     step_kind: ?run_module.TaskKind,
-    agent: run_module.Agent,
-    agent_name: []const u8,
+    role: run_module.Role,
     specialty: run_module.Specialty,
     worktree: ?bool,
 ) run_module.TaskKind {
     if (explicit) |kind| return kind;
     if (step_kind) |kind| return kind;
-    if (agent == .reviewer or
-        std.meta.stringToEnum(run_module.Agent, agent_name) == .reviewer or
-        specialty == .review)
-    {
-        return .review;
-    }
+    if (role == .reviewer or specialty == .review) return .review;
     if (worktree == false or specialty == .exploration) return .investigate;
     return .code;
 }
 
 fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError!Result {
     return coordinator.start_with_options(arena, args, null);
+}
+
+fn subagent_start(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    fixed_role: ?run_module.SubagentRole,
+    args_json: []const u8,
+) CallError!Result {
+    return switch (try subagent.decode_start(arena, fixed_role, null, args_json)) {
+        .refused => |why| .{ .text = why, .failed = true },
+        .ok => |dec| coordinator.start_with_options(
+            arena,
+            try parse(StartArgs, arena, dec.payload_json),
+            .{ .subagent_role = dec.role, .subagent_specialist = dec.specialist },
+        ),
+    };
 }
 
 fn blank_task(task: []const u8) bool {
@@ -1403,15 +1495,10 @@ fn start_with_options(
         .text = AGENT_ERROR,
         .failed = true,
     };
-    var declared = try start_metadata(arena, args.metadata) orelse return .{
+    const declared = try start_metadata(arena, args.metadata) orelse return .{
         .text = "worker: bad worker metadata or JSON",
         .failed = true,
     };
-    // A named supervisor agent keeps its role with no metadata object
-    // (src/worker_host/start_metadata.odin:68).
-    if (args.metadata == null) {
-        if (explicit_agent) |role| declared.role = role;
-    }
     if (coordinator.caller.role == .consultant) return coordinator.refuse(
         arena,
         "worker start: a consultant starts and commands no workers",
@@ -1453,16 +1540,27 @@ fn start_with_options(
         const message = try coordinator.check_start_step(arena, args.step, &name, &step_kind);
         if (message) |why| return coordinator.refuse(arena, "worker: not started: {s}", .{why});
     }
-    const agent: run_module.Agent = if (args.of.len != 0) .reviewer else .worker;
+    const sub_role = if (options) |extra| extra.subagent_role else null;
+    const role = resolve_role(
+        sub_role,
+        explicit_agent,
+        declared.role,
+        args.of,
+        explicit_kind,
+        step_kind,
+    ) catch return coordinator.refuse(
+        arena,
+        "worker start: of= requires role reviewer",
+        .{},
+    );
     const task_kind = resolve_task_kind(
         explicit_kind,
         step_kind,
-        agent,
-        args.agent,
+        role,
         declared.specialty,
         args.worktree,
     );
-    const is_review = task_kind == .review or agent == .reviewer;
+    const is_review = role == .reviewer or task_kind == .review;
     const target: ?Run = if (args.of.len != 0)
         try db_module.run_get(coordinator.db, arena, args.of)
     else
@@ -1585,9 +1683,9 @@ fn start_with_options(
         .restart = if (options) |extra| extra.restart else .transient,
         .priority = if (options) |extra| extra.priority else 0,
         .of = args.of,
-        .agent = agent,
         .kind = task_kind,
-        .role = declared.role,
+        .role = role,
+        .specialist = if (options) |extra| extra.subagent_specialist else "",
         .specialty = declared.specialty,
         .plan = step_plan,
         .step = args.step,
@@ -1780,12 +1878,16 @@ fn started_result(
         try arena.print("\nIt needs a name: worker{{id=\"{s}\", name=\"...\"}} renames it.", .{id})
     else
         "";
+    const role_tag = if (run.role.is_subagent())
+        try arena.print("subagent, {t}", .{run.role})
+    else
+        @tagName(run.role);
     return .{
         .text = try arena.print(
-            "Started {s} ({t}) {s}. You get a message when it ends; keep working meanwhile.{s}{s}",
-            .{ id, run.agent, tree, note, rename },
+            "Started {s} ({s}) {s}. You get a message when it ends; keep working meanwhile.{s}{s}",
+            .{ id, role_tag, tree, note, rename },
         ),
-        .details_json = try arena.print("{{\"run\":\"{s}\"}}", .{id}),
+        .details_json = try arena.print("{{\"run\":\"{s}\",\"role\":\"{t}\"}}", .{ id, run.role }),
     };
 }
 
@@ -2450,7 +2552,7 @@ fn start_steps(
                 struct { run: []const u8 },
                 arena,
                 result.details_json,
-                .{},
+                .{ .ignore_unknown_fields = true },
             );
             items[len] = .{ .step = n, .run = started.run };
         }
@@ -2637,8 +2739,6 @@ pub const MsgArgs = struct {
     /// A send or call: a repeat with the same request id sends nothing and returns the
     /// mail of the first (docs/workers.md, decision 11); "": none.
     request_id: []const u8 = "",
-    /// The place of a net run that takes the text as a token; `to` is "net_<run>". "": none.
-    place: []const u8 = "",
 };
 
 /// The fields of a direct msg call as it reads them: an unknown field is ignored; a value of
@@ -3104,433 +3204,6 @@ fn outgoing_priority(urgent: bool, kind: db_module.MailKind) db_module.MailPrior
     };
 }
 
-/// The address of a net run: "net_" and the run id.
-pub const NET_PREFIX = "net_";
-/// The start of a net run's address that routes a msg to the net with no place given.
-const NET_RUN_PREFIX = NET_PREFIX ++ "nr_";
-
-/// msg{to="net_<run>", place, text}: the text, as a Lua string, becomes a token on an inbox
-/// place of the run (docs/workers.md, "Inbox"). The host's driver sees it on the next poke.
-fn msg_net(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Result {
-    if (!std.mem.startsWith(u8, args.to, NET_PREFIX)) return coordinator.refuse(
-        arena,
-        "msg: place= needs a net address: to=\"net_<run>\"",
-        .{},
-    );
-    const id = args.to[NET_PREFIX.len..];
-    if (args.place.len == 0) return coordinator.refuse(
-        arena,
-        "msg to a net needs place=: msg{{to=\"{s}\", place=\"P\", text=\"...\"}}",
-        .{args.to},
-    );
-    const found = resolve_net_run(coordinator.db, arena, args.to) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return coordinator.refuse(arena, "msg failed: {t}", .{err}),
-    } orelse return coordinator.refuse(arena, "msg: no net run {s}", .{id});
-    if (try coordinator.admit_peer_run(arena, args.to)) |denied| return denied;
-    const put = coordinator.put_net_token(arena, found.id, args.place, args.text) catch |err|
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return coordinator.refuse(arena, "msg failed: {t}", .{err}),
-        };
-    return switch (put) {
-        .put => .{
-            .text = try arena.print(
-                "Put a token on place \"{s}\" of net run {s}.",
-                .{ args.place, id },
-            ),
-            .details_json = try std.json.Stringify.valueAlloc(
-                arena,
-                .{ .run = id, .place = args.place },
-                .{},
-            ),
-        },
-        .unknown => coordinator.refuse(arena, "msg: no net run {s}", .{id}),
-        .not_live => |state| coordinator.refuse(
-            arena,
-            "msg: the net run {s} is {t}; it takes no message",
-            .{ id, state },
-        ),
-        .no_inbox => |places| coordinator.refuse(
-            arena,
-            "msg: the net run {s} has no inbox place \"{s}\"; its inbox places: {s}",
-            .{ id, args.place, places },
-        ),
-        .refused => |why| coordinator.refuse(
-            arena,
-            "msg: the net run {s} refused the token: {s}",
-            .{ id, why },
-        ),
-    };
-}
-
-/// The start tokens that the `tokens` field of a net start gives at most, over all places.
-const NET_START_TOKENS_MAX = 256;
-const NET_TOKENS_SHAPE = "start: tokens is a table of place names, each a list of " ++
-    "strings, numbers or booleans: tokens={job={\"first\"}}";
-
-/// start{net=<markdown>, tokens?}: a net run, an actor under the caller. Its address is
-/// "net_<run>": worker{id} shows it, worker{id, cancel=true} stops it, msg{to, place, text}
-/// puts a token, and its end comes to the caller as mail (docs/workers.md, "Nets").
-pub fn net_start(
-    coordinator: *Coordinator,
-    arena: Allocator,
-    text: []const u8,
-    tokens: std.json.Value,
-) Allocator.Error!Result {
-    const start_tokens = net_start_tokens(arena, tokens) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.BadTokens => return .{ .text = NET_TOKENS_SHAPE, .failed = true },
-        error.TooManyTokens => return .{
-            .text = try arena.print("start: tokens gives at most {d} tokens", .{
-                NET_START_TOKENS_MAX,
-            }),
-            .failed = true,
-        },
-    };
-    var id_buffer: [19]u8 = undefined;
-    const id = coordinator.new_net_id(&id_buffer);
-    const started = nets.engine.start(
-        arena,
-        arena,
-        coordinator.db,
-        id,
-        text,
-        start_tokens,
-        coordinator.caller.id,
-        coordinator.clock.wall_ms(),
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .{
-            .text = try arena.print("start net failed: {t}", .{err}),
-            .failed = true,
-        },
-    };
-    var run = switch (started) {
-        .run => |run| run,
-        .refused => |refusals| return .{
-            .text = try arena.print("start net refused:\n{s}", .{
-                try net_helper.format_refusals(arena, text, refusals),
-            }),
-            .failed = true,
-        },
-        .failed => |why| return .{
-            .text = try arena.print("start net failed: {s}", .{why}),
-            .failed = true,
-        },
-    };
-    defer run.deinit(arena);
-    const address = try arena.print(NET_PREFIX ++ "{s}", .{run.id});
-    var receipt: std.Io.Writer.Allocating = .init(arena);
-    try net_helper.format_run_receipt(&receipt.writer, &run, null, null);
-    const out = try arena.print(
-        "Started {s}; its end comes as mail. worker{{id=\"{s}\"}}: status; " ++
-            "cancel=true: stop.\n{s}",
-        .{ address, address, receipt.written() },
-    );
-    return .{
-        .text = out,
-        .details_json = try std.json.Stringify.valueAlloc(arena, .{ .run = address }, .{}),
-    };
-}
-
-/// The project folder of net strategies under the caller's working folder: `NAME.md` is the
-/// strategy NAME (docs/workers.md, "Strategies").
-pub const NET_STRATEGY_FOLDER = ".ymir/nets";
-/// The folder entries that the list of known strategies reads at most.
-const NET_STRATEGY_ENTRIES_MAX = 1024;
-/// The names that the refusal of an unknown strategy lists at most.
-const NET_STRATEGIES_LISTED_MAX = 32;
-const NET_STRATEGIES_NONE = "none; a project strategy is " ++ NET_STRATEGY_FOLDER ++ "/NAME.md";
-const NET_STRATEGY_NAME = "start: net_strategy is a name of a-z, 0-9, _ and -, at most 64 " ++
-    "bytes: start{net_strategy=\"lane\"}";
-
-/// start{net_strategy=NAME, tokens?}: the net text of strategy NAME, started as start{net}.
-/// A name resolves in the project folder (NET_STRATEGY_FOLDER); no session, plugin or baked
-/// strategy exists yet.
-pub fn net_strategy_start(
-    coordinator: *Coordinator,
-    arena: Allocator,
-    name: std.json.Value,
-    tokens: std.json.Value,
-) Allocator.Error!Result {
-    const given = switch (name) {
-        .string => |text| text,
-        else => return .{ .text = NET_STRATEGY_NAME, .failed = true },
-    };
-    if (!nets.markdown.net_name_ok(given)) return .{ .text = NET_STRATEGY_NAME, .failed = true };
-    // Without the file system no project folder reads: no name is known.
-    const io = coordinator.io orelse return .{
-        .text = try arena.print("start: no net strategy \"{s}\"; known: {s}", .{
-            given,
-            NET_STRATEGIES_NONE,
-        }),
-        .failed = true,
-    };
-    const file = try std.fs.path.join(arena, &.{
-        coordinator.caller.cwd,
-        NET_STRATEGY_FOLDER,
-        try arena.print("{s}.md", .{given}),
-    });
-    const text = std.Io.Dir.cwd().readFileAlloc(
-        io,
-        file,
-        arena,
-        .limited(nets.markdown.FILE_BYTES_MAX),
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.FileNotFound => return .{
-            .text = try arena.print("start: no net strategy \"{s}\"; known: {s}", .{
-                given,
-                try coordinator.net_strategy_names(arena, io),
-            }),
-            .failed = true,
-        },
-        else => return .{
-            .text = try arena.print("start: the net strategy \"{s}\" does not read: {t}", .{
-                given,
-                err,
-            }),
-            .failed = true,
-        },
-    };
-    return coordinator.net_start(arena, text, tokens);
-}
-
-/// The known strategy names, sorted and joined; a note on the folder when there is none.
-fn net_strategy_names(
-    coordinator: *Coordinator,
-    arena: Allocator,
-    io: std.Io,
-) Allocator.Error![]const u8 {
-    const none = NET_STRATEGIES_NONE;
-    const folder = try std.fs.path.join(arena, &.{ coordinator.caller.cwd, NET_STRATEGY_FOLDER });
-    var dir = std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch return none;
-    defer dir.close(io);
-    var names: std.ArrayList([]const u8) = .empty;
-    var iterator = dir.iterate();
-    for (0..NET_STRATEGY_ENTRIES_MAX) |_| {
-        const entry = (iterator.next(io) catch break) orelse break;
-        switch (entry.kind) {
-            .file, .sym_link => {},
-            else => continue,
-        }
-        if (!std.mem.endsWith(u8, entry.name, ".md")) continue;
-        const stem = entry.name[0 .. entry.name.len - ".md".len];
-        if (!nets.markdown.net_name_ok(stem)) continue;
-        try names.append(arena, try arena.dupe(u8, stem));
-    }
-    if (names.items.len == 0) return none;
-    std.mem.sort([]const u8, names.items, {}, name_less);
-    var out: std.Io.Writer.Allocating = .init(arena);
-    const listed = @min(names.items.len, NET_STRATEGIES_LISTED_MAX);
-    for (names.items[0..listed], 0..) |stem, index| {
-        if (index > 0) out.writer.writeAll(", ") catch return error.OutOfMemory;
-        out.writer.writeAll(stem) catch return error.OutOfMemory;
-    }
-    if (names.items.len > listed) out.writer.print(", and {d} more", .{
-        names.items.len - listed,
-    }) catch return error.OutOfMemory;
-    return out.written();
-}
-
-fn name_less(_: void, left: []const u8, right: []const u8) bool {
-    return std.mem.order(u8, left, right) == .lt;
-}
-
-/// A net run id: "nr_" and the 16 hex digits of a new worker id, so that its address
-/// "net_nr_..." routes a msg to the net (NET_RUN_PREFIX).
-fn new_net_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
-    var worker_buffer: [19]u8 = undefined;
-    const worker_id = coordinator.new_id(&worker_buffer);
-    assert(worker_id.len == buffer.len);
-    buffer.* = worker_buffer;
-    @memcpy(buffer[0..3], "nr_");
-    return buffer;
-}
-
-/// The start tokens of a `tokens` field: each token is the canonical Lua literal of a JSON
-/// string, integer or boolean.
-fn net_start_tokens(
-    arena: Allocator,
-    tokens: std.json.Value,
-) error{ OutOfMemory, BadTokens, TooManyTokens }![]const nets.engine.StartToken {
-    const places = switch (tokens) {
-        .null => return &.{},
-        .object => |object| object,
-        else => return error.BadTokens,
-    };
-    var list: std.ArrayList(nets.engine.StartToken) = .empty;
-    for (places.keys(), places.values()) |place, items| {
-        if (items != .array) return error.BadTokens;
-        for (items.array.items) |item| {
-            if (list.items.len == NET_START_TOKENS_MAX) return error.TooManyTokens;
-            var literal: std.Io.Writer.Allocating = .init(arena);
-            const written = switch (item) {
-                .string => |string| nets.blocks.write_string(&literal.writer, string),
-                .integer => |integer| literal.writer.print("{d}", .{integer}),
-                .bool => |flag| literal.writer.writeAll(if (flag) "true" else "false"),
-                else => return error.BadTokens,
-            };
-            written catch return error.OutOfMemory;
-            try list.append(arena, .{ .place = place, .token = literal.written() });
-        }
-    }
-    return list.items;
-}
-
-const ResolvedNetRun = struct { id: []const u8, summary: nets.store.RunSummary };
-/// Resolves a net address ("net_nr_..." or a net_helper id "net_<hex>") to its stored row.
-fn resolve_net_run(
-    db: db_module.Db,
-    arena: Allocator,
-    address: []const u8,
-) nets.store.Error!?ResolvedNetRun {
-    assert(std.mem.startsWith(u8, address, NET_PREFIX));
-    const stripped = address[NET_PREFIX.len..];
-    if (try nets.store.get_run(db, arena, stripped)) |summary| {
-        return .{ .id = stripped, .summary = summary };
-    }
-    if (try nets.store.get_run(db, arena, address)) |summary| {
-        return .{ .id = address, .summary = summary };
-    }
-    return null;
-}
-
-/// The state of net run `address` ("net_<run>"); null: no such run. wait{} reads it each slice.
-pub fn net_state(
-    coordinator: *Coordinator,
-    arena: Allocator,
-    address: []const u8,
-) nets.store.Error!?nets.store.RunState {
-    assert(std.mem.startsWith(u8, address, NET_PREFIX));
-    const found = try resolve_net_run(coordinator.db, arena, address) orelse return null;
-    return found.summary.state;
-}
-
-/// worker{id="net_<run>", cancel?}: the status of a net run (places, open ops, last error),
-/// or with cancel its stop. Only the caller that started the run cancels it.
-pub fn net_worker(
-    coordinator: *Coordinator,
-    arena: Allocator,
-    address: []const u8,
-    cancel: bool,
-) Allocator.Error!Result {
-    assert(std.mem.startsWith(u8, address, NET_PREFIX));
-    return coordinator.net_worker_run(arena, address, cancel) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => .{ .text = try arena.print("worker failed: {t}", .{err}), .failed = true },
-    };
-}
-
-fn net_worker_run(
-    coordinator: *Coordinator,
-    arena: Allocator,
-    address: []const u8,
-    cancel: bool,
-) nets.engine.Error!Result {
-    const found = try resolve_net_run(coordinator.db, arena, address) orelse return .{
-        .text = try arena.print("worker: no net run {s}", .{address[NET_PREFIX.len..]}),
-        .failed = true,
-    };
-    const id = found.id;
-    const summary = found.summary;
-    if (cancel) {
-        if (!std.mem.eql(u8, summary.owner, coordinator.caller.id)) return .{
-            .text = try arena.print("worker cancel: {s} is not a run you started", .{address}),
-            .failed = true,
-        };
-        const author = coordinator.caller.id;
-        const now = coordinator.clock.wall_ms();
-        var claim = try nets.store.claim_run(coordinator.db, id, now) orelse return .{
-            .text = try arena.print(
-                "worker cancel: the net run {s} is busy; try again",
-                .{id},
-            ),
-            .failed = true,
-        };
-        defer claim.release();
-        var initial = try nets.engine.recover(arena, coordinator.db, id);
-        defer initial.deinit(arena);
-        try nets.handlers.cancel_open_workers(arena, coordinator, &initial);
-        var run = try nets.engine.recover(arena, coordinator.db, id);
-        defer run.deinit(arena);
-        const stopped = try nets.engine.control(
-            &run,
-            arena,
-            coordinator.db,
-            .stop,
-            author,
-            coordinator.clock.wall_ms(),
-        );
-        if (!stopped) return .{
-            .text = try arena.print(
-                "worker cancel: the net run {s} is {t}; nothing to cancel",
-                .{ id, run.state },
-            ),
-            .failed = true,
-        };
-        return .{ .text = try arena.print("Done: cancel {s}.", .{address}) };
-    }
-    if (try coordinator.admit_peer_run(arena, address)) |denied| return denied;
-    var run = try nets.engine.recover(arena, coordinator.db, id);
-    defer run.deinit(arena);
-    var receipt: std.Io.Writer.Allocating = .init(arena);
-    try net_helper.format_run_receipt(&receipt.writer, &run, null, null);
-    return .{ .text = receipt.written() };
-}
-
-const NetPut = union(enum) {
-    put,
-    unknown,
-    /// The state of the run.
-    not_live: nets.store.RunState,
-    /// The inbox places of the run, joined by ", "; "-" when it has none.
-    no_inbox: []const u8,
-    refused: []const u8,
-};
-
-fn put_net_token(
-    coordinator: *Coordinator,
-    arena: Allocator,
-    id: []const u8,
-    place: []const u8,
-    text: []const u8,
-) nets.engine.Error!NetPut {
-    if (try nets.store.get_run(coordinator.db, arena, id) == null) return .unknown;
-    var run = try nets.engine.recover(arena, coordinator.db, id);
-    defer run.deinit(arena);
-    var token: std.Io.Writer.Allocating = .init(arena);
-    nets.blocks.write_string(&token.writer, text) catch return error.OutOfMemory;
-    const now = coordinator.clock.wall_ms();
-    const author = coordinator.caller.id;
-    return switch (try nets.engine.put_message(
-        &run,
-        arena,
-        arena,
-        coordinator.db,
-        place,
-        token.written(),
-        author,
-        now,
-    )) {
-        .put => .put,
-        .not_live => .{ .not_live = run.state },
-        .refused => |why| .{ .refused = why },
-        .no_inbox => {
-            var names: std.Io.Writer.Allocating = .init(arena);
-            for (run.net.places) |item| {
-                if (item.inbox == null) continue;
-                if (names.written().len > 0) names.writer.writeAll(", ") catch
-                    return error.OutOfMemory;
-                names.writer.writeAll(item.name) catch return error.OutOfMemory;
-            }
-            const list = if (names.written().len > 0) names.written() else "-";
-            return .{ .no_inbox = list };
-        },
-    };
-}
-
 fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Result {
     var to = args.to;
     var asked: ?Call = null;
@@ -3551,9 +3224,6 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
         to = asked.?.sender;
     }
     if (to.len == 0) return coordinator.refuse(arena, "msg needs to= or reply=", .{});
-    if (args.place.len > 0 or std.mem.startsWith(u8, to, NET_RUN_PREFIX)) {
-        return coordinator.msg_net(arena, args);
-    }
     if (args.request_id.len > 0 and !db_module.request_id_valid(args.request_id))
         return coordinator.refuse(arena, "msg: bad request id", .{});
     // Symbolic recipients: supervisor/parent (caller's parent), main (session root).
@@ -4245,6 +3915,15 @@ pub const CoordCatalog = struct {
         const wait_index = @backingInt(Name.wait);
         comptime std.debug.assert(std.mem.eql(u8, TOOLS[wait_index].name, @tagName(Name.wait)));
         coordination_tools[wait_index].listed = coordinator.worker_caller();
+        const form = subagent.tool_form_for_provider("");
+        const subagent_index = @backingInt(Name.subagent);
+        const sub_worker_index = @backingInt(Name.subagent_worker);
+        const sub_reviewer_index = @backingInt(Name.subagent_reviewer);
+        const sub_specialist_index = @backingInt(Name.subagent_specialist);
+        coordination_tools[subagent_index].listed = form == .single;
+        coordination_tools[sub_worker_index].listed = form == .per_role;
+        coordination_tools[sub_reviewer_index].listed = form == .per_role;
+        coordination_tools[sub_specialist_index].listed = form == .per_role;
         var out: CoordCatalog = .{
             .gpa = gpa,
             .inner = inner,
