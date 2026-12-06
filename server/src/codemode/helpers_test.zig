@@ -2976,6 +2976,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "backlog",
         "branch",
         "request",
+        "workflow",
     };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -2999,9 +3000,11 @@ test "codemode helpers: the coordination helpers bind through the interface pass
             .decision => "{what='x',why='x',evidence='x'}",
             .step_done => "{step=1}",
             .done, .report => "{status='pass'}",
+            .workflow => "{code='return 1'}",
             else => "{}",
         };
-        const source = try arena.print("return select(2, pcall({s}, {s}))", .{ name, args });
+        const target = if (helper == .workflow) "workflow.run" else name;
+        const source = try arena.print("return select(2, pcall({s}, {s}))", .{ target, args });
         const result = try codemode.run(
             testing.allocator,
             arena,
