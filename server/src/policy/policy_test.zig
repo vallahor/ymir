@@ -491,6 +491,86 @@ test "worker confinement: shared workspace reserves the scratch parent" {
     try testing.expectEqual(.allow, decide(&policy, .file_write, "/project/file").decision);
 }
 
+test "worker confinement: own run folder is writable; other runs and main checkout are refused" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const project = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(project);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const own_run = try std.fs.path.join(arena, &.{ project, ".ymir/local/runs/yw_own" });
+    const other_run = try std.fs.path.join(arena, &.{ project, ".ymir/local/runs/yw_other" });
+    const prefix_run = try std.fs.path.join(arena, &.{ project, ".ymir/local/runs/yw_own_2" });
+    const worktree = try std.fs.path.join(arena, &.{ project, ".ymir/local/worktrees/yw_own" });
+    const scratch = try std.fs.path.join(arena, &.{ project, ".ymir/local/tmp/yw_own" });
+    const expected_why =
+        "a worker writes only in its worktree, its temp folder and its own run folder";
+
+    var policy = try Policy.load(testing.allocator, &.{}, .{
+        .home = "/h",
+        .project = project,
+        .workspace = worktree,
+        .scratch = scratch,
+        .run_dir = own_run,
+    });
+    defer policy.deinit();
+    policy.role = .worker;
+
+    const own_file = try std.fs.path.join(arena, &.{ own_run, "x.md" });
+    try testing.expectEqual(
+        policy_module.Decision.allow,
+        decide(&policy, .file_write, own_file).decision,
+    );
+
+    const other_file = try std.fs.path.join(arena, &.{ other_run, "x.md" });
+    const other_v = decide(&policy, .file_write, other_file);
+    try testing.expectEqual(policy_module.Decision.deny, other_v.decision);
+    try testing.expectEqual(policy_module.Layer.role, other_v.layer);
+    try testing.expectEqualStrings(expected_why, other_v.why);
+
+    const prefix_file = try std.fs.path.join(arena, &.{ prefix_run, "x.md" });
+    const prefix_v = decide(&policy, .file_write, prefix_file);
+    try testing.expectEqual(policy_module.Decision.deny, prefix_v.decision);
+    try testing.expectEqualStrings(expected_why, prefix_v.why);
+
+    const main_file = try std.fs.path.join(arena, &.{ project, "src/main.zig" });
+    const main_v = decide(&policy, .file_write, main_file);
+    try testing.expectEqual(policy_module.Decision.deny, main_v.decision);
+    try testing.expectEqual(policy_module.Layer.role, main_v.layer);
+    try testing.expectEqualStrings(expected_why, main_v.why);
+
+    // Host-owned files inside own run folder stay locked by floor.
+    const own_settings = try std.fs.path.join(arena, &.{ own_run, "settings.json" });
+    const settings_v = decide(&policy, .file_write, own_settings);
+    try testing.expectEqual(policy_module.Decision.deny, settings_v.decision);
+    try testing.expectEqual(policy_module.Layer.floor, settings_v.layer);
+
+    const own_db = try std.fs.path.join(arena, &.{ own_run, "session.db" });
+    const db_v = decide(&policy, .file_write, own_db);
+    try testing.expectEqual(policy_module.Decision.deny, db_v.decision);
+    try testing.expectEqual(policy_module.Layer.floor, db_v.layer);
+
+    // Shared workspace (no worktree) still refuses another run's folder.
+    var shared = try Policy.load(testing.allocator, &.{}, .{
+        .home = "/h",
+        .project = project,
+        .workspace = project,
+        .scratch = scratch,
+        .run_dir = own_run,
+    });
+    defer shared.deinit();
+    shared.role = .worker;
+    try testing.expectEqual(
+        policy_module.Decision.allow,
+        decide(&shared, .file_write, own_file).decision,
+    );
+    const shared_other = decide(&shared, .file_write, other_file);
+    try testing.expectEqual(policy_module.Decision.deny, shared_other.decision);
+    try testing.expectEqualStrings(expected_why, shared_other.why);
+}
+
 test "deny paths and floor paths" {
     var policy = try load(&.{ null, null, "{\"rules\":[{\"deny\":\"file.write docs/**\"}]}" });
     defer policy.deinit();

@@ -154,6 +154,8 @@ pub const Refused = union(enum) {
     path_exists,
     /// Git still lists the tree after it removed it.
     still_listed,
+    /// Moving `.ymir/local/runs/<id>/` to the project runs folder failed.
+    evidence_move: []const u8,
 
     /// The text of the refusal; `buffer` holds a git line.
     pub fn text(refused: Refused, buffer: []u8) []const u8 {
@@ -165,6 +167,11 @@ pub const Refused = union(enum) {
             ) catch "git worktree remove",
             .path_exists => "the worktree path still exists",
             .still_listed => "git still lists the worktree",
+            .evidence_move => |reason| std.mem.print(
+                buffer,
+                "evidence move failed: {s}",
+                .{reason[0..@min(reason.len, ERROR_MAX / 2)]},
+            ) catch "evidence move failed",
         };
     }
 };
@@ -196,7 +203,7 @@ pub fn facts_of(
     const merged = try merged_of(io, memory, root, branch, base);
     var worktrees_buffer: [prep_module.PATH_MAX + 32]u8 = undefined;
     const worktrees = worktrees_of(&worktrees_buffer, root) orelse return error.PathTooLong;
-    return facts_read(io, memory, worktrees, path, merged, held_buffer, ended);
+    return facts_read(io, memory, worktrees, path, "", merged, held_buffer, ended);
 }
 
 /// The folder of the run trees of the repository at `root`. Null: the path does not fit.
@@ -227,12 +234,13 @@ fn facts_read(
     memory: []u8,
     worktrees: []const u8,
     path: []const u8,
+    run_id: []const u8,
     merged: bool,
     held_buffer: *[artifacts.HELD_BYTES_MAX]u8,
     ended: bool,
 ) !Facts {
     if (ended and merged) _ = try artifacts.delete_regenerable(io, memory, worktrees, path);
-    const held = (try artifacts.tree_work(io, memory, path, held_buffer)) orelse
+    const held = (try artifacts.tree_work_for_run(io, memory, path, run_id, held_buffer)) orelse
         return error.GitFailed;
     return .{ .merged = merged, .dirty = held.len != 0, .held = held };
 }
@@ -247,6 +255,22 @@ pub fn remove(
     branch: []const u8,
     force: bool,
 ) !Outcome {
+    return remove_for_run(io, memory, root, path, branch, "", force);
+}
+
+fn remove_for_run(
+    io: Io,
+    memory: []u8,
+    root: []const u8,
+    path: []const u8,
+    branch: []const u8,
+    run_id: []const u8,
+    force: bool,
+) !Outcome {
+    move_run_evidence(io, root, path, run_id) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return .{ .refused = .{ .evidence_move = @errorName(err) } },
+    };
     const removed = if (force)
         try git(io, memory, root, &.{ "worktree", "remove", "--force", path })
     else
@@ -804,12 +828,13 @@ fn run_job(context: *anyopaque) void {
     }
     job.cleanup = job.from;
     if (job.force) {
-        const outcome = remove(
+        const outcome = remove_for_run(
             job.io,
             job.memory,
             job.root,
             job.path,
             job.branch,
+            job.before.id,
             true,
         ) catch |err| switch (err) {
             error.Canceled => {
@@ -900,6 +925,7 @@ fn check_facts(job: *Job) !Facts {
         job.memory,
         worktrees,
         job.path,
+        job.before.id,
         stamp.merged,
         &job.held_buffer,
         job.state.terminal(),
@@ -931,7 +957,7 @@ fn trim_tree(job: *Job) void {
 
 fn remove_retained(job: *Job) void {
     const saved = job.source.fields(job.branch);
-    const refused = retained.ready_to_remove(job.io, job.memory, &saved) catch {
+    const refused = retained.ready_to_remove(job.io, job.memory, &saved, job.before.id) catch {
         job.canceled = true;
         return;
     };
@@ -939,6 +965,18 @@ fn remove_retained(job: *Job) void {
         job.why = why.cleanup_text();
         return;
     }
+    move_run_evidence(job.io, job.root, saved.wt_saved_path, job.before.id) catch |err| {
+        if (err == error.Canceled) {
+            job.canceled = true;
+            return;
+        }
+        job.why = std.mem.print(
+            &job.why_buffer,
+            Why.NEEDS_YOU ++ "evidence move failed: {t}",
+            .{err},
+        ) catch Why.NEEDS_YOU ++ "evidence move failed";
+        return;
+    };
     const outcome = git(job.io, job.memory, saved.wt_repo, &.{
         "worktree", "remove", "--", saved.wt_saved_path,
     }) catch |err| switch (err) {
@@ -973,6 +1011,171 @@ fn remove_retained(job: *Job) void {
         std.mem.print(&job.why_buffer, "removed: {s} and the branch {s}", .{ job.path, job.branch }) catch "removed"
     else
         std.mem.print(&job.why_buffer, "removed: {s}; the branch {s} stays", .{ job.path, job.branch }) catch "removed";
+}
+
+const EVIDENCE_DEPTH_MAX: u32 = 32;
+const EVIDENCE_ENTRIES_MAX: u32 = 4096;
+
+/// Moves `<worktree>/.ymir/local/runs/<run_id>/` into `<project_root>/.ymir/local/runs/<run_id>/`
+/// before the worktree is removed. Never follows symlinks and never overwrites an existing file.
+const EvidenceMoveError = error{
+    BadName,
+    NameTooLong,
+    NotDir,
+    TooDeep,
+    TooManyEntries,
+    NotSupported,
+    PathAlreadyExists,
+    Canceled,
+} || Io.Dir.StatFileError || Io.Dir.OpenError || Io.Dir.CreateDirPathError ||
+    Io.Dir.CreateDirError || Io.Dir.DeleteDirError || Io.Dir.DeleteFileError ||
+    Io.Dir.Iterator.Error || Io.Dir.RenameError || Io.File.OpenError ||
+    Io.File.Reader.Error || Io.File.Writer.Error || Io.Reader.Error || Io.Writer.Error;
+
+fn move_run_evidence(
+    io: Io,
+    project_root: []const u8,
+    worktree_path: []const u8,
+    run_id: []const u8,
+) EvidenceMoveError!void {
+    if (run_id.len == 0 or project_root.len == 0 or worktree_path.len == 0) return;
+    if (std.mem.eql(u8, run_id, ".") or std.mem.eql(u8, run_id, "..")) return error.BadName;
+    for (run_id) |c| {
+        if (std.fs.path.isSep(c) or c == '\\' or c == 0) return error.BadName;
+    }
+    if (std.mem.eql(u8, project_root, worktree_path)) return;
+    var src_buf: [prep_module.PATH_MAX + 128]u8 = undefined;
+    var dst_buf: [prep_module.PATH_MAX + 128]u8 = undefined;
+    const src = std.mem.print(&src_buf, "{s}/.ymir/local/runs/{s}", .{
+        worktree_path, run_id,
+    }) catch return error.NameTooLong;
+    const dst = std.mem.print(&dst_buf, "{s}/.ymir/local/runs/{s}", .{
+        project_root, run_id,
+    }) catch return error.NameTooLong;
+    const no_follow: Io.Dir.StatFileOptions = .{ .follow_symlinks = false };
+    const stat = Io.Dir.cwd().statFile(io, src, no_follow) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    if (stat.kind != .directory) return error.NotDir;
+    var src_dir = try Io.Dir.cwd().openDir(io, src, .{ .iterate = true, .follow_symlinks = false });
+    defer src_dir.close(io);
+    try Io.Dir.cwd().createDirPath(io, dst);
+    const dst_stat = try Io.Dir.cwd().statFile(io, dst, .{ .follow_symlinks = false });
+    if (dst_stat.kind != .directory) return error.NotDir;
+    const dst_open: Io.Dir.OpenOptions = .{ .iterate = false, .follow_symlinks = false };
+    var dst_dir = try Io.Dir.cwd().openDir(io, dst, dst_open);
+    defer dst_dir.close(io);
+    try move_dir_entries(io, src_dir, dst_dir, 0);
+    // Remove the now-empty source folder and empty `.ymir/local/runs`, `.ymir/local`, `.ymir`.
+    Io.Dir.cwd().deleteDir(io, src) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    for ([_][]const u8{ ".ymir/local/runs", ".ymir/local", ".ymir" }) |rel| {
+        var dir_buf: [prep_module.PATH_MAX + 32]u8 = undefined;
+        const dir_path = std.mem.print(&dir_buf, "{s}/{s}", .{ worktree_path, rel }) catch break;
+        Io.Dir.cwd().deleteDir(io, dir_path) catch |err| switch (err) {
+            error.DirNotEmpty, error.FileNotFound => break,
+            else => return err,
+        };
+    }
+}
+
+fn move_dir_entries(
+    io: Io,
+    src_dir: Io.Dir,
+    dst_dir: Io.Dir,
+    depth: u32,
+) EvidenceMoveError!void {
+    if (depth >= EVIDENCE_DEPTH_MAX) return error.TooDeep;
+    var moved: u32 = 0;
+    while (moved < EVIDENCE_ENTRIES_MAX) {
+        var it = src_dir.iterate();
+        const entry = (try it.next(io)) orelse return;
+        moved += 1;
+        var name_buf: [std.fs.max_name_bytes]u8 = undefined;
+        if (entry.name.len > name_buf.len) return error.NameTooLong;
+        @memcpy(name_buf[0..entry.name.len], entry.name);
+        const name = name_buf[0..entry.name.len];
+        const st = try src_dir.statFile(io, name, .{ .follow_symlinks = false });
+        switch (st.kind) {
+            .directory => {
+                dst_dir.createDir(io, name, .default_dir) catch |err| switch (err) {
+                    error.PathAlreadyExists => {},
+                    else => return err,
+                };
+                const dst_st = try dst_dir.statFile(io, name, .{ .follow_symlinks = false });
+                if (dst_st.kind != .directory) return error.NotDir;
+                var child_src = try src_dir.openDir(io, name, .{
+                    .iterate = true,
+                    .follow_symlinks = false,
+                });
+                defer child_src.close(io);
+                var child_dst = try dst_dir.openDir(io, name, .{
+                    .iterate = false,
+                    .follow_symlinks = false,
+                });
+                defer child_dst.close(io);
+                try move_dir_entries(io, child_src, child_dst, depth + 1);
+                try src_dir.deleteDir(io, name);
+            },
+            .file => {
+                if (dst_dir.statFile(io, name, .{ .follow_symlinks = false })) |_| {
+                    return error.PathAlreadyExists;
+                } else |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => return err,
+                }
+                Io.Dir.rename(src_dir, name, dst_dir, name, io) catch |err| switch (err) {
+                    error.CrossDevice => {
+                        try copy_file_exclusive(io, src_dir, dst_dir, name);
+                        try src_dir.deleteFile(io, name);
+                    },
+                    else => return err,
+                };
+            },
+            else => return error.NotSupported,
+        }
+    }
+    return error.TooManyEntries;
+}
+
+fn copy_file_exclusive(
+    io: Io,
+    src_dir: Io.Dir,
+    dst_dir: Io.Dir,
+    name: []const u8,
+) EvidenceMoveError!void {
+    var src_file = try src_dir.openFile(io, name, .{
+        .mode = .read_only,
+        .follow_symlinks = false,
+    });
+    defer src_file.close(io);
+    var dst_file = try dst_dir.createFile(io, name, .{ .exclusive = true });
+    errdefer dst_dir.deleteFile(io, name) catch |del_err| {
+        std.log.warn(
+            "cleanup: failed to remove partial evidence copy {s}: {t}",
+            .{ name, del_err },
+        );
+    };
+    defer dst_file.close(io);
+    var buf: [8192]u8 = undefined;
+    var reader = src_file.reader(io, &buf);
+    var write_buf: [8192]u8 = undefined;
+    var writer = dst_file.writer(io, &write_buf);
+    while (true) {
+        const chunk = reader.interface.take(buf.len) catch |err| switch (err) {
+            error.EndOfStream => {
+                const rem = reader.interface.buffered();
+                if (rem.len > 0) try writer.interface.writeAll(rem);
+                break;
+            },
+            else => return err,
+        };
+        try writer.interface.writeAll(chunk);
+    }
+    try writer.interface.flush();
 }
 
 const testing = std.testing;
@@ -2174,4 +2377,116 @@ test "workers cleanup: the regenerable folders of a merged tree go with a marker
         },
     };
     for (cases) |case| try data_case(io, memory, case);
+}
+
+test "workers cleanup: moving run evidence preserves runs/<id>/red.log after worktree removal" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const memory = try testing.allocator.alloc(u8, JOB_MEMORY);
+    defer testing.allocator.free(memory);
+    _ = try git(io, memory, root, &.{ "init", "-q" });
+    try testing.expect((try git(io, memory, root, &.{
+        "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init",
+    })) == .succeeded);
+
+    var path_buffer: [prep_module.PATH_MAX]u8 = undefined;
+    const wt_path = try std.mem.print(&path_buffer, "{s}/.ymir/local/worktrees/yw_ev1", .{root});
+    try tmp.dir.createDirPath(io, ".ymir/local/worktrees");
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "worktree", "add", "-q", "-b", "ymir/yw_ev1", wt_path, "HEAD" },
+    )) == .succeeded);
+    try tmp.dir.createDirPath(io, ".ymir/local/worktrees/yw_ev1/.ymir/local/runs/yw_ev1");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/local/worktrees/yw_ev1/.ymir/local/runs/yw_ev1/red.log",
+        .data = "red-before-fix\n",
+    });
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var clock: clock_module.FakeClock = .{};
+    var scheduler = test_scheduler(testing.allocator, &t, &clock);
+    defer scheduler.deinit();
+    var exec: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(testing.allocator, io, exec.executor(), root, 100);
+    defer cleaner.deinit();
+    const run = try test_ended_run(&scheduler, "yw_ev1", wt_path);
+    cleaner.sweep(&scheduler, 1000);
+    try testing.expectEqual(@as(usize, 1), exec.count);
+    try cleaner.finish(&scheduler, exec.tokens[0]);
+    if (exec.count > 1) try cleaner.finish(&scheduler, exec.tokens[1]);
+    try testing.expectEqual(Cleanup.done, scheduler.actor.get(run).cleanup);
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, wt_path, .{}));
+    const moved = try tmp.dir.readFileAlloc(
+        io,
+        ".ymir/local/runs/yw_ev1/red.log",
+        testing.allocator,
+        .limited(1024),
+    );
+    defer testing.allocator.free(moved);
+    try testing.expectEqualStrings("red-before-fix\n", moved);
+}
+
+test "workers cleanup: evidence move failure keeps the worktree and reports it" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const memory = try testing.allocator.alloc(u8, JOB_MEMORY);
+    defer testing.allocator.free(memory);
+    _ = try git(io, memory, root, &.{ "init", "-q" });
+    try testing.expect((try git(io, memory, root, &.{
+        "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init",
+    })) == .succeeded);
+
+    var path_buffer: [prep_module.PATH_MAX]u8 = undefined;
+    const wt_path = try std.mem.print(&path_buffer, "{s}/.ymir/local/worktrees/yw_ev2", .{root});
+    try tmp.dir.createDirPath(io, ".ymir/local/worktrees");
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "worktree", "add", "-q", "-b", "ymir/yw_ev2", wt_path, "HEAD" },
+    )) == .succeeded);
+    try tmp.dir.createDirPath(io, ".ymir/local/worktrees/yw_ev2/.ymir/local/runs/yw_ev2");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/local/worktrees/yw_ev2/.ymir/local/runs/yw_ev2/red.log",
+        .data = "must-not-be-lost\n",
+    });
+    // Block the project run folder path with a regular file so the move fails.
+    try tmp.dir.createDirPath(io, ".ymir/local/runs");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/local/runs/yw_ev2", .data = "blocker" });
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var clock: clock_module.FakeClock = .{};
+    var scheduler = test_scheduler(testing.allocator, &t, &clock);
+    defer scheduler.deinit();
+    var exec: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(testing.allocator, io, exec.executor(), root, 100);
+    defer cleaner.deinit();
+    const run = try test_ended_run(&scheduler, "yw_ev2", wt_path);
+    cleaner.sweep(&scheduler, 1000);
+    try testing.expectEqual(@as(usize, 1), exec.count);
+    try cleaner.finish(&scheduler, exec.tokens[0]);
+    if (exec.count > 1) try cleaner.finish(&scheduler, exec.tokens[1]);
+    try testing.expect(scheduler.actor.get(run).cleanup != .done);
+    const why = scheduler.actor.get(run).cleanup_why;
+    try testing.expect(std.mem.find(u8, why, "evidence move failed") != null);
+    // Worktree and evidence file are preserved.
+    _ = try Io.Dir.cwd().statFile(io, wt_path, .{});
+    const kept = try tmp.dir.readFileAlloc(
+        io,
+        ".ymir/local/worktrees/yw_ev2/.ymir/local/runs/yw_ev2/red.log",
+        testing.allocator,
+        .limited(1024),
+    );
+    defer testing.allocator.free(kept);
+    try testing.expectEqualStrings("must-not-be-lost\n", kept);
 }

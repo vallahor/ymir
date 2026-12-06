@@ -255,7 +255,14 @@ pub fn purge(db: Db, arena: Allocator, actor: *Actor, options: Options) Error!Ou
             // The server files go before the rows: a crash between them leaves rows that the
             // next purge takes again, never a session that no row names.
             const batch = if (tier == .whole and options.folders != null)
-                try folders_cleared(options.folders.?, arena, listed, options.dry, &outcome.folders)
+                try folders_cleared(
+                    db,
+                    options.folders.?,
+                    arena,
+                    listed,
+                    options.dry,
+                    &outcome.folders,
+                )
             else
                 listed;
             if (batch.len == 0) continue;
@@ -519,14 +526,19 @@ comptime {
 /// The ids of `listed` whose run folder holds no server file now (`dry`: would hold none).
 /// A run whose server files stay keeps its rows: the next purge tries again.
 fn folders_cleared(
+    db: Db,
     folders: Folders,
     arena: Allocator,
     listed: []const []const u8,
     dry: bool,
     count: *FolderCount,
-) Allocator.Error![]const []const u8 {
+) Error![]const []const u8 {
     var ids: std.ArrayList([]const u8) = try .initCapacity(arena, listed.len);
     for (listed) |id| {
+        if (try run_branch_open(db, folders.io, arena, folders.root, id)) {
+            ids.appendAssumeCapacity(id);
+            continue;
+        }
         const cleared = clear_folder(folders.io, arena, folders.root, id, dry) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -544,6 +556,32 @@ fn folders_cleared(
         ids.appendAssumeCapacity(id);
     }
     return ids.items;
+}
+
+/// True when the run names a branch whose ref still exists in `root`.
+fn run_branch_open(
+    db: Db,
+    io: Io,
+    arena: Allocator,
+    root: []const u8,
+    id: []const u8,
+) Error!bool {
+    var statement = try db.prepare(
+        "SELECT coalesce(json_extract(data, '$.wt_branch'), '') FROM run WHERE id = ?1",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    if (!try statement.step()) return false;
+    const branch = statement.column_text(0);
+    if (branch.len == 0 or std.mem.eql(u8, branch, "HEAD")) return false;
+    const ref = try arena.print("refs/heads/{s}", .{branch});
+    const result = std.process.run(arena, io, .{
+        .argv = &.{ "git", "-C", root, "rev-parse", "--verify", "--quiet", ref },
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return result.term.success();
 }
 
 /// What a purge removed (or would remove) in one run folder.
@@ -1399,4 +1437,48 @@ test "workers lifetime: a running worker is never removed" {
         try testing.expect(try has_folder(io, tmp.dir, id));
     }
     try testing.expect(actor.find("yw_s") != null);
+}
+
+test "workers lifetime: purge keeps the run folder while the branch ref exists" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const []const u8{
+        &.{ "git", "-C", root, "init", "-q" },
+        &.{
+            "git",    "-C", root,            "-c", "user.email=t@t", "-c", "user.name=t",
+            "commit", "-q", "--allow-empty", "-m", "init",
+        },
+        &.{ "git", "-C", root, "branch", "ymir/yw_open" },
+    }) |argv| {
+        const res = try std.process.run(arena, io, .{ .argv = argv });
+        try testing.expect(res.term.success());
+    }
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+    var open_run = ended_run("yw_open");
+    open_run.cleanup = .done;
+    open_run.wt_branch = "ymir/yw_open";
+    try put_run(t.db, open_run);
+    try put_rows(t.db, "yw_open");
+    try put_notice(t.db, "yw_open", "sup:s1", ENDED_AT + 1);
+    try put_folder(io, tmp.dir, "yw_open");
+    try tmp.dir.writeFile(io, .{ .sub_path = RUNS ++ "yw_open/red.log", .data = "keep-me\n" });
+
+    const folders: Folders = .{ .io = io, .root = root };
+    const outcome = try live_folders(t.db, arena, &actor, folders);
+    try testing.expectEqual(1, outcome.whole);
+    // Run folder and its files stay while refs/heads/ymir/yw_open exists.
+    try testing.expect(try has_folder(io, tmp.dir, "yw_open"));
+    try testing.expectEqual(0, outcome.folders.folders);
+    try testing.expectEqual(0, outcome.folders.files);
+    _ = try tmp.dir.statFile(io, RUNS ++ "yw_open/session.db", .{});
+    _ = try tmp.dir.statFile(io, RUNS ++ "yw_open/red.log", .{});
 }

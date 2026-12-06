@@ -322,7 +322,12 @@ pub fn retain(io: Io, memory: []u8, root: []const u8, run: *const Run, source: *
 /// Never let Git implicitly discard work or a live artifact transaction: Git removes ignored
 /// files without asking, and a live process can still write them. Build outputs may go
 /// (`cleanup_artifacts.tree_work`); other ignored files hold.
-pub fn ready_to_remove(io: Io, memory: []u8, saved: *const Run) Error!?Refusal {
+pub fn ready_to_remove(
+    io: Io,
+    memory: []u8,
+    saved: *const Run,
+    run_id: []const u8,
+) Error!?Refusal {
     if (try validate(io, memory, saved, .{})) |why| return why;
     var ids: Identities = .{};
     if (!try identity(io, memory, saved.wt_saved_path, saved.wt_repo, &ids)) return .source_changed;
@@ -349,7 +354,13 @@ pub fn ready_to_remove(io: Io, memory: []u8, saved: *const Run) Error!?Refusal {
     const expected = if (saved.wt_branch.len == 0) "HEAD" else saved.wt_branch;
     if (!eql(u8, line(branch), expected)) return .source_changed;
     var held_buffer: [artifacts.HELD_BYTES_MAX]u8 = undefined;
-    const work = artifacts.tree_work(io, memory, path, &held_buffer) catch |err| switch (err) {
+    const work = artifacts.tree_work_for_run(
+        io,
+        memory,
+        path,
+        run_id,
+        &held_buffer,
+    ) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         error.NotWorktree => return .source_changed,
     };

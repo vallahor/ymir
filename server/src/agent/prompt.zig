@@ -223,6 +223,8 @@ pub const Instruction = struct {
 pub const Parts = struct {
     cwd: []const u8,
     project_root: []const u8 = "",
+    /// Worker's own writable run folder in the project runs directory; "": none.
+    run_dir: []const u8 = "",
     /// YYYY-MM-DD.
     date: []const u8,
     instructions: []const Instruction = &.{},
@@ -248,6 +250,9 @@ pub fn write_tail(w: *Writer, parts: Parts) Writer.Error!void {
         try w.print("\nProject root: {s} (relative paths start at the working directory)", .{
             parts.project_root,
         });
+    }
+    if (parts.run_dir.len > 0) {
+        try w.print("\nRun folder: {s}", .{parts.run_dir});
     }
     try w.print("\nDate: {s}\n", .{parts.date});
     for (parts.instructions, 0..) |instruction, index| {
@@ -921,4 +926,29 @@ test "agent prompt: the guide line only under its piece; without it the same pro
     defer testing.allocator.free(rest);
     // The piece off: the same prompt without its line.
     try testing.expectEqualStrings(off, rest);
+}
+
+test "agent prompt: tail includes Run folder only when set" {
+    var out_with: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out_with.deinit();
+    try write_tail(&out_with.writer, .{
+        .cwd = "/p/.ymir/local/worktrees/yw_1",
+        .project_root = "/p",
+        .run_dir = "/p/.ymir/local/runs/yw_1",
+        .date = "2026-12-06",
+    });
+    try testing.expectEqualStrings(
+        "\n\nWorking directory: /p/.ymir/local/worktrees/yw_1" ++
+            "\nProject root: /p (relative paths start at the working directory)" ++
+            "\nRun folder: /p/.ymir/local/runs/yw_1" ++
+            "\nDate: 2026-12-06\n",
+        out_with.written(),
+    );
+    var out_without: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out_without.deinit();
+    try write_tail(&out_without.writer, .{
+        .cwd = "/p",
+        .date = "2026-12-06",
+    });
+    try testing.expect(std.mem.find(u8, out_without.written(), "Run folder:") == null);
 }

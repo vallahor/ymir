@@ -647,6 +647,7 @@ pub fn session_trees(
     io: std.Io,
     cwd: []const u8,
     scratch: []const u8,
+    run_dir: []const u8,
 ) BuildError!Trees {
     const top = try git_top(arena, io, cwd);
     const main = if (top.common.len > 0 and
@@ -673,6 +674,22 @@ pub fn session_trees(
     if (scratch.len > 0) {
         try write.append(arena, scratch);
         try rules.append(arena, .{ .path = scratch, .write = true });
+    }
+    if (run_dir.len > 0) {
+        try write.append(arena, run_dir);
+        try rules.append(arena, .{ .path = run_dir, .write = true });
+        for ([_][]const u8{
+            "settings.json",
+            "session.db",
+            "session.db-wal",
+            "session.db-shm",
+            "session.db.writer-lock",
+        }) |name| {
+            try rules.append(arena, .{
+                .path = try std.fs.path.join(arena, &.{ run_dir, name }),
+                .write = false,
+            });
+        }
     }
     // `build` adds the rules of `<write root>/.git`; a worktree's common dir is elsewhere.
     if (git_open) {
@@ -1369,7 +1386,7 @@ test "sandbox profile: session trees make a missing git hooks folder and keep it
     // A project and a worker: the folder is made and its read-only rule names it.
     for ([_][]const u8{ main, worktree }) |root| {
         try tmp.dir.deleteTree(io, "main/.git/hooks");
-        const trees = try session_trees(arena, io, root, "");
+        const trees = try session_trees(arena, io, root, "", "");
         try testing.expect(is_folder(io, hooks));
         try testing.expect(contains(trees.write, git));
         const profile = try build(arena, io, .{ .write = trees.write, .rules = trees.rules });
@@ -1391,7 +1408,7 @@ test "sandbox profile: session trees make a missing git hooks folder and keep it
         return error.SkipZigTest; // a superuser writes anyway
     } else |_| {}
     for ([_][]const u8{ main, worktree }) |root| {
-        const trees = try session_trees(arena, io, root, "");
+        const trees = try session_trees(arena, io, root, "", "");
         try testing.expect(!is_folder(io, hooks));
         try testing.expect(!contains(trees.write, git));
         const last = trees.rules[trees.rules.len - 1];
@@ -1484,7 +1501,7 @@ test "sandbox profile: the session profile of each level writes only where the l
     var probe: @import("bwrap.zig").SystemProbe = .{ .io = io };
     for (rows) |row| {
         for ([_][]const u8{ main, w1 }, [_]Want{ row.project, row.worker }) |root, want| {
-            const trees = try session_trees(arena, io, root, scratch);
+            const trees = try session_trees(arena, io, root, scratch, "");
             var inputs = try level_inputs(arena, row.level, trees, scratch);
             inputs.temp = temp;
             const profile = try build(arena, io, inputs);
@@ -1638,4 +1655,37 @@ test "sandbox profile: build resolves roots, adds git rules, lowers denials and 
         contains(profile.guarded, try std.fs.path.join(arena, &.{ real_root, ".git" })),
     );
     try testing.expect(contains(profile.guarded, real_root));
+}
+
+test "sandbox profile: worker own run folder is writable; other runs and db stay read-only" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const main = try std.fs.path.join(arena, &.{ base, "main" });
+    const wt = try std.fs.path.join(arena, &.{ main, ".ymir/local/worktrees/yw_own" });
+    const scratch = try std.fs.path.join(arena, &.{ main, ".ymir/local/tmp/yw_own" });
+    const own_run = try std.fs.path.join(arena, &.{ main, ".ymir/local/runs/yw_own" });
+    const other_run = try std.fs.path.join(arena, &.{ main, ".ymir/local/runs/yw_other" });
+    try tmp.dir.createDirPath(io, "main/.git/worktrees/yw_own");
+    try tmp.dir.createDirPath(io, "main/.ymir/local/worktrees/yw_own");
+    try tmp.dir.createDirPath(io, "main/.ymir/local/tmp/yw_own");
+    try tmp.dir.createDirPath(io, "main/.ymir/local/runs/yw_own");
+    try tmp.dir.createDirPath(io, "main/.ymir/local/runs/yw_other");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main/.ymir/local/worktrees/yw_own/.git",
+        .data = try arena.print("gitdir: {s}/.git/worktrees/yw_own\n", .{main}),
+    });
+    const trees = try session_trees(arena, io, wt, scratch, own_run);
+    const profile = try build(arena, io, .{ .write = trees.write, .rules = trees.rules });
+    try testing.expect(profile.writable(try std.fs.path.join(arena, &.{ own_run, "x.md" })));
+    try testing.expect(!profile.writable(try std.fs.path.join(arena, &.{ other_run, "x.md" })));
+    try testing.expect(!profile.writable(try std.fs.path.join(arena, &.{ main, "README.md" })));
+    const own_settings = try std.fs.path.join(arena, &.{ own_run, "settings.json" });
+    const own_db = try std.fs.path.join(arena, &.{ own_run, "session.db" });
+    try testing.expect(!profile.writable(own_settings));
+    try testing.expect(!profile.writable(own_db));
 }

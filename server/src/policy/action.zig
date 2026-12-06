@@ -163,6 +163,8 @@ pub const Roots = struct {
     tmp: []const u8 = "",
     /// The per-run folder exported as YMIR_SCRATCH, not the system @tmp root.
     scratch: []const u8 = "",
+    /// The worker's own run folder (`<project>/.ymir/local/runs/<own-id>`).
+    run_dir: []const u8 = "",
 };
 
 test "kind words parse back" {

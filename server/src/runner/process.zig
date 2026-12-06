@@ -813,6 +813,10 @@ pub fn run(
     // redirect the permission. File actions already carry the resolved target.
     const scratch_project = if (worker_run != null) try paths.real_path(arena, io, root) else root;
     const run_scratch = try paths.run_file(arena, os, scratch_project, .scratch, session_id);
+    const run_folder = if (worker_run != null)
+        try paths.run_file(arena, os, scratch_project, .run, session_id)
+    else
+        "";
     const account_home = paths.account_home(arena) catch return fail.send(
         out,
         session_id,
@@ -826,6 +830,7 @@ pub fn run(
         .workspace = if (worker_run != null) launch else root,
         .tmp = tmp,
         .scratch = run_scratch,
+        .run_dir = run_folder,
     };
     const security_word = init.environ_map.get("YMIR_SECURITY") orelse "";
     var mode_override: ?policy_layers.Mode = null;
@@ -932,6 +937,7 @@ pub fn run(
         .tree_trusted = workspace_trust.trusted,
         .walk_home = true,
         .scratch = run_scratch,
+        .run_dir = run_folder,
         .build_slots_dir = try std.fs.path.join(arena, &.{ layout.root, "build-slots" }),
     }) catch return fail.send(
         out,
@@ -1318,6 +1324,7 @@ pub fn run(
         .parts = .{
             .cwd = launch,
             .project_root = launch_root,
+            .run_dir = run_folder,
             .skills = try skill_catalog.prompt(arena, installed_skills),
             .date = (try arena.dupe(u8, session.rfc3339_ms(
                 &date_buffer,
@@ -4755,6 +4762,8 @@ const SessionTools = struct {
         /// The session's scratch folder (`.ymir/local/tmp/<id>`); empty: none. `start` makes
         /// it, and the shells may write in it.
         scratch: []const u8 = "",
+        /// The worker's own run folder (`.ymir/local/runs/<id>`); empty: none.
+        run_dir: []const u8 = "",
         /// The host's build slots folder, shared by its runners; empty: no build slots.
         build_slots_dir: []const u8 = "",
     };
@@ -4831,7 +4840,16 @@ const SessionTools = struct {
         if (inputs.scratch.len > 0) std.Io.Dir.cwd().createDirPath(io, inputs.scratch) catch |err| {
             std.log.warn("sandbox: the scratch folder was not made: {t}", .{err});
         };
-        const trees = try Profile.session_trees(arena, io, inputs.root, inputs.scratch);
+        if (inputs.run_dir.len > 0) std.Io.Dir.cwd().createDirPath(io, inputs.run_dir) catch |err| {
+            std.log.warn("sandbox: the run folder was not made: {t}", .{err});
+        };
+        const trees = try Profile.session_trees(
+            arena,
+            io,
+            inputs.root,
+            inputs.scratch,
+            inputs.run_dir,
+        );
         const written = try Profile.level_inputs(arena, level, trees, inputs.scratch);
         const profile = try Profile.build(arena, io, .{
             .write = written.write,
