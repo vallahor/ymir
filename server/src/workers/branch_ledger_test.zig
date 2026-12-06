@@ -402,3 +402,80 @@ test "branch ledger: query{from=branches} and model disposition rules" {
     try testing.expect(std.mem.find(u8, result.text, "yw_q1") != null);
     try testing.expect(std.mem.find(u8, result.text, "held_for_user") != null);
 }
+
+test "KEEP-S6: review run end files branch verdict from done status and summary" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    // Target lane has a branch row.
+    try branch_ledger.record_run_end(
+        db,
+        "yw_lane1",
+        "ymir/yw_lane1",
+        "dddddddddddddddddddddddddddddddddddddddd",
+        2,
+        1_700_000_000_000,
+    );
+
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_700_000_010_000 };
+    var runners: NullRunners = .{};
+    var preparer: NullPreparer = .{};
+    var scheduler = Scheduler.init(gpa, db, fake_clock.clock(), .{
+        .runners = runners.runners(),
+        .preparer = preparer.preparer(),
+    });
+    defer scheduler.deinit();
+
+    // 1. Review run (kind=review, of=yw_lane1) ends with done{status="issues", summary=S},
+    // with no review{} call: host files verdict=changes and verdict_text=S.
+    var rev1: run_module.Run = .{ .kind = .review, .agent = .reviewer };
+    try rev1.set(gpa, "id", "yw_rev1");
+    try rev1.set(gpa, "parent", "sup:s1");
+    try rev1.set(gpa, "of", "yw_lane1");
+    const idx1 = try scheduler.start(rev1);
+    try db_module.result_put(
+        db,
+        "yw_rev1",
+        1_700_000_011_000,
+        "{\"status\":\"issues\",\"summary\":\"missing null check\"}",
+    );
+    try scheduler.send(.{ .report = .{ .run = idx1, .status = .issues } });
+    try scheduler.send(.{ .turn_ended = .{ .run = idx1, .end = .{ .done = "finished" } } });
+
+    const row1 = (try branch_ledger.get(db, arena, "yw_lane1")) orelse return error.MissingRow;
+    try testing.expectEqual(@as(?branch_ledger.Verdict, .changes), row1.verdict);
+    try testing.expectEqualStrings("missing null check", row1.verdict_text);
+    try testing.expectEqualStrings("yw_rev1", row1.verdict_run);
+
+    // 2. Second review run ends with done{status="pass", summary=S2}, no review{} call:
+    // host files verdict=approve.
+    var rev2: run_module.Run = .{ .kind = .review, .agent = .reviewer };
+    try rev2.set(gpa, "id", "yw_rev2");
+    try rev2.set(gpa, "parent", "sup:s1");
+    try rev2.set(gpa, "of", "yw_lane1");
+    const idx2 = try scheduler.start(rev2);
+    try db_module.result_put(
+        db,
+        "yw_rev2",
+        1_700_000_012_000,
+        "{\"status\":\"pass\",\"summary\":\"all checks green\"}",
+    );
+    try scheduler.send(.{ .report = .{ .run = idx2, .status = .pass } });
+    try scheduler.send(.{ .turn_ended = .{ .run = idx2, .end = .{ .done = "finished" } } });
+
+    const row2 = (try branch_ledger.get(db, arena, "yw_lane1")) orelse return error.MissingRow;
+    try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row2.verdict);
+    try testing.expectEqualStrings("all checks green", row2.verdict_text);
+    try testing.expectEqualStrings("yw_rev2", row2.verdict_run);
+}

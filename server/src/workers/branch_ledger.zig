@@ -19,6 +19,8 @@ pub const BUNDLE_PATH_MAX: usize = prep_module.PATH_MAX + 64;
 const REF_BYTES_MAX: usize = 320;
 /// Maximum bytes of a reason text.
 pub const REASON_BYTES_MAX: usize = 1024;
+/// Maximum bytes of a review verdict text stored on a branch row.
+pub const VERDICT_TEXT_BYTES_MAX: usize = 64 * 1024;
 /// Output cap for git subprocesses.
 const GIT_OUTPUT_MAX: usize = 16 * 1024;
 
@@ -29,6 +31,7 @@ pub const Error = sqlite.Error || store.OpenError || error{
     DispositionNotAllowed,
     ReasonRequired,
     ReasonTooLong,
+    SelfVerdict,
     InvalidRow,
 };
 
@@ -188,6 +191,36 @@ pub fn set_disposition(
     try stmt.bind_int(3, now_ms);
     try stmt.bind_text(4, trimmed);
     try stmt.bind_text(5, run_id);
+    _ = try stmt.step();
+    return db.changes() > 0;
+}
+
+/// Records a review verdict on the branch row for `run_id`.
+/// Refuses when a run tries to file a verdict on itself; returns false when no row exists.
+pub fn set_verdict(
+    db: Db,
+    run_id: []const u8,
+    verdict: Verdict,
+    verdict_run: []const u8,
+    verdict_text: []const u8,
+) Error!bool {
+    if (run_id.len == 0) return false;
+    if (std.mem.eql(u8, run_id, verdict_run)) return error.SelfVerdict;
+    try ensure(db);
+    const trimmed = std.mem.trim(u8, verdict_text, " \t\r\n");
+    const clipped = if (trimmed.len > VERDICT_TEXT_BYTES_MAX)
+        trimmed[0..VERDICT_TEXT_BYTES_MAX]
+    else
+        trimmed;
+    var stmt = try db.prepare(
+        \\UPDATE branch SET verdict = ?1, verdict_run = ?2, verdict_text = ?3
+        \\ WHERE run = ?4
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, @tagName(verdict));
+    try stmt.bind_text(2, verdict_run);
+    try stmt.bind_text(3, clipped);
+    try stmt.bind_text(4, run_id);
     _ = try stmt.step();
     return db.changes() > 0;
 }

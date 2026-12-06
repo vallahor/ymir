@@ -251,6 +251,44 @@ fn record_branch_end(scheduler: *Scheduler, index: u32) void {
     };
 }
 
+/// Files a branch verdict when a review run (`kind == .review` or `agent == .reviewer` with
+/// `of=ID`) ends via `done{status="pass"|"issues", summary=S}` without calling `review{}`.
+fn record_review_verdict(scheduler: *Scheduler, index: u32) void {
+    const run = scheduler.actor.get(index);
+    if (run.of.len == 0) return;
+    if (run.kind != .review and run.agent != .reviewer) return;
+    if (run.state != .done) return;
+    const verdict: branch_ledger.Verdict = switch (run.report) {
+        .pass => .approve,
+        .issues => .changes,
+        .none, .blocked => return,
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    if (branch_ledger.get(scheduler.db, arena, run.of) catch null) |existing| {
+        if (existing.verdict != null and std.mem.eql(u8, existing.verdict_run, run.id)) return;
+    } else return;
+    const summary = review_summary(scheduler.db, arena, run);
+    _ = branch_ledger.set_verdict(scheduler.db, run.of, verdict, run.id, summary) catch |err| {
+        std.log.warn("workers: branch verdict for {s} by {s} failed: {t}", .{
+            run.of, run.id, err,
+        });
+    };
+}
+
+fn review_summary(db: db_module.Db, arena: std.mem.Allocator, run: *const Run) []const u8 {
+    if (db_module.result_get(db, arena, run) catch null) |raw| {
+        const Fields = struct { summary: []const u8 = "" };
+        if (std.json.parseFromSliceLeaky(Fields, arena, raw, .{
+            .ignore_unknown_fields = true,
+        })) |parsed| {
+            if (std.mem.trim(u8, parsed.summary, " \t\r\n").len > 0) return parsed.summary;
+        } else |_| {}
+    }
+    return run.result;
+}
+
 fn child_end_event(arena: std.mem.Allocator, run: *const Run) db_module.ChildEnd {
     const status: db_module.EndStatus = switch (run.state) {
         .done => switch (run.report) {
@@ -1105,6 +1143,7 @@ fn run_effect(scheduler: *Scheduler, effect: Effect, save_now: ?u32) Error!void 
         .end_notice => |index| {
             scheduler.end_event(index);
             scheduler.record_branch_end(index);
+            scheduler.record_review_verdict(index);
             // First: every end lets its claims go, so the next in line gets them.
             try scheduler.release_claims(index);
             const decision: NoticeHook.Decision = if (scheduler.options.notice) |hook| hook.decide(
@@ -1393,6 +1432,19 @@ fn plan_facts(scheduler: *Scheduler, arena: std.mem.Allocator, run: *const Run) 
                 .changes => .changes,
                 .none => null,
             };
+        }
+        if (facts.verdict == null and run.of.len > 0) {
+            if (branch_ledger.get(scheduler.db, arena, run.of) catch null) |row| {
+                if (row.verdict) |branch_verdict| {
+                    if (std.mem.eql(u8, row.verdict_run, run.id)) {
+                        facts.unjudged = false;
+                        facts.verdict = switch (branch_verdict) {
+                            .approve => .approve,
+                            .changes => .changes,
+                        };
+                    }
+                }
+            }
         }
     }
     return facts;
