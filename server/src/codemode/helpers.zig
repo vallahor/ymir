@@ -451,7 +451,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "{task, kind?, agent?, step?, of?, scout or scout_skip, name?, model?, " ++
             "effort?, worktree?, policy?, lessons?}",
         .returns = "{run, text}",
-        .hidden = &.{ "goal", "accept", "checks" },
+        .hidden = &.{ "goal", "accept", "checks", "since", "scope", "audience" },
     },
     .plan = .{
         .fields = &.{
@@ -563,7 +563,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "not_checked",      "red_green", "red_green_verify", "text_changes", "cause",
             "answer",           "findings",  "open_questions",   "doc_path",     "slices",
             "decisions_needed", "verdict",   "blockers",         "notes",        "criteria",
-            "rework",
+            "rework",           "doing",     "done_since",       "next",         "cursor",
         },
         .usage = "done{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
@@ -577,7 +577,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "not_checked",      "red_green", "red_green_verify", "text_changes", "cause",
             "answer",           "findings",  "open_questions",   "doc_path",     "slices",
             "decisions_needed", "verdict",   "blockers",         "notes",        "criteria",
-            "rework",
+            "rework",           "doing",     "done_since",       "next",         "cursor",
         },
         .usage = "report{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
@@ -715,7 +715,7 @@ const HEADLESS_TIMEOUT_S: i64 = 900;
 const EXCERPT_BYTES_MAX: usize = 1200;
 
 /// The most named fields of one helper.
-const FIELDS_MAX = 24;
+const FIELDS_MAX = 32;
 
 comptime {
     for (std.enums.values(Helper)) |helper| {

@@ -17,8 +17,10 @@ const Caller = @import("tools.zig").Caller;
 
 /// Maximum items returned by one changes{} call; limit= clamps to this ceiling.
 pub const ITEMS_MAX: u32 = 50;
-/// Maximum commits scanned per checkout branch.
+/// Maximum unseen commits emitted per checkout branch in one call.
 const COMMITS_PER_BRANCH_MAX: u32 = 64;
+/// Bounded window of commits scanned oldest-first per branch (`git log --reverse`).
+const COMMITS_SCAN_MAX: u32 = 512;
 const SCHEDULER_ENDPOINT = "scheduler";
 
 pub const Kind = enum {
@@ -46,6 +48,22 @@ pub const Result = struct {
     failed: bool = false,
 };
 
+pub const Scope = union(enum) {
+    caller,
+    run_subtree: []const u8,
+    session,
+    project,
+};
+
+pub const Collected = struct {
+    items: []const Item = &.{},
+    cursor: []const u8 = "",
+    cut: bool = false,
+    text: []const u8 = "",
+    details_json: []const u8 = "",
+    failed: bool = false,
+};
+
 const Cursor = union(enum) {
     none,
     time: i64,
@@ -56,26 +74,26 @@ const Cursor = union(enum) {
     },
 };
 
-const CommitEvidence = struct {
+pub const CommitEvidence = struct {
     sha: []const u8,
     branch: []const u8,
     run: []const u8,
 };
 
-const RunEvidence = struct {
+pub const RunEvidence = struct {
     run: []const u8,
     state: []const u8,
     cause: []const u8,
     result: ?result_module.Result = null,
 };
 
-const MailEvidence = struct {
+pub const MailEvidence = struct {
     id: i64,
     from: []const u8,
     kind: []const u8,
 };
 
-const CheckEvidence = struct {
+pub const CheckEvidence = struct {
     run: []const u8,
     kind: []const u8,
     cmd: []const u8,
@@ -84,7 +102,7 @@ const CheckEvidence = struct {
     log: []const u8,
 };
 
-const Evidence = union(Kind) {
+pub const Evidence = union(Kind) {
     commit: CommitEvidence,
     run: RunEvidence,
     mail: MailEvidence,
@@ -100,7 +118,7 @@ const Evidence = union(Kind) {
     }
 };
 
-const Item = struct {
+pub const Item = struct {
     kind: Kind,
     id: []const u8,
     at: i64,
@@ -117,6 +135,48 @@ const Payload = struct {
 pub fn reader_id(caller: Caller) []const u8 {
     if (caller.role == .main and caller.session.len > 0) return caller.session;
     return if (caller.id.len > 0) caller.id else caller.session;
+}
+
+/// Scoped reader key for summarize{} so scoped summaries never overwrite the caller's
+/// changes{} cursor or sibling summaries.
+pub fn summarize_reader_id(
+    arena: Allocator,
+    caller: Caller,
+    scope: Scope,
+) Allocator.Error![]const u8 {
+    const base = reader_id(caller);
+    return switch (scope) {
+        .caller => arena.print("summarize:{s}:caller", .{base}),
+        .run_subtree => |of| arena.print("summarize:{s}:run:{s}", .{ base, of }),
+        .session => arena.print("summarize:{s}:session", .{base}),
+        .project => arena.print("summarize:{s}:project", .{base}),
+    };
+}
+
+/// True when `next_cursor` is strictly after `current_cursor` in changes{} item order.
+pub fn cursor_is_after(next_cursor: []const u8, current_cursor: []const u8) bool {
+    const next = parse_cursor_str(next_cursor) catch return false;
+    if (next == .none) return false;
+    const cur = parse_cursor_str(current_cursor) catch Cursor.none;
+    return switch (cur) {
+        .none => true,
+        .time => |ct| switch (next) {
+            .none => false,
+            .time => |nt| nt > ct,
+            .item => |ni| ni.at > ct,
+        },
+        .item => |ci| switch (next) {
+            .none => false,
+            .time => |nt| nt > ci.at,
+            .item => |ni| blk: {
+                if (ni.at != ci.at) break :blk ni.at > ci.at;
+                const nk = @backingInt(ni.kind);
+                const ck = @backingInt(ci.kind);
+                if (nk != ck) break :blk nk > ck;
+                break :blk compare_ids(ni.kind, ni.id, ci.id) == .gt;
+            },
+        },
+    };
 }
 
 const SourceBound = struct {
@@ -139,19 +199,32 @@ const CursorBound = struct {
 };
 
 pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
+    const is_peek = if (args.since) |v| v != .null else false;
+    const out = try collect(place, arena, args, .caller, null, !is_peek);
+    return .{ .text = out.text, .details_json = out.details_json, .failed = out.failed };
+}
+
+pub fn collect(
+    place: Place,
+    arena: Allocator,
+    args: Args,
+    scope: Scope,
+    reader_override: ?[]const u8,
+    mutate: bool,
+) Allocator.Error!Collected {
     const limit = parse_limit(args.limit) catch |err| switch (err) {
-        error.BadLimit => return fail_text(try arena.print(
+        error.BadLimit => return fail_collected(try arena.print(
             "changes{{}}: limit must be a positive integer (max {d})",
             .{ITEMS_MAX},
         )),
     };
-    const reader = reader_id(place.caller);
+    const reader = reader_override orelse reader_id(place.caller);
     const is_peek = if (args.since) |v| v != .null else false;
     var effective_cursor_text: []const u8 = "";
     const cursor = if (args.since) |since_val| blk: {
         const parsed = parse_since(arena, since_val) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.BadCursor => return fail_text(
+            error.BadCursor => return fail_collected(
                 "changes{}: since must be \"<at>:<kind>:<id>\" or a non-negative ms integer",
             ),
         };
@@ -161,7 +234,7 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
         const stored = db_module.changes_cursor_get(place.project, arena, reader) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return fail_text(try arena.print(
+                else => return fail_collected(try arena.print(
                     "changes{{}}: failed to read cursor: {t}",
                     .{err},
                 )),
@@ -176,33 +249,48 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
         break :blk Cursor.none;
     };
 
+    // Capture commit stamp before the DB reads of this call so a commit page
+    // cannot move the cursor past DB items written during or after the reads.
+    const db_read_ms = place.now_ms;
     var all: std.ArrayList(Item) = .empty;
-    const commit_bound = collect_commits(place, arena, reader, cursor, is_peek, &all) catch |err|
+    const run_bound = collect_runs(place, arena, scope, cursor, limit, &all) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return fail_text(try arena.print(
-                "changes{{}}: failed to read commits: {t}",
+            else => return fail_collected(try arena.print(
+                "changes{{}}: failed to read runs: {t}",
                 .{err},
             )),
         };
-    const run_bound = collect_runs(place, arena, cursor, limit, &all) catch |err| switch (err) {
+    const mail_bound = collect_mail(place, arena, scope, cursor, limit, &all) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return fail_collected(try arena.print(
+                "changes{{}}: failed to read mail: {t}",
+                .{err},
+            )),
+        };
+    const check_bound = collect_checks(place, arena, scope, cursor, limit, &all) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return fail_collected(try arena.print(
+                "changes{{}}: failed to read checks: {t}",
+                .{err},
+            )),
+        };
+    var unseen_commits: std.ArrayList(Item) = .empty;
+    const commit_bound = collect_commits(
+        place,
+        arena,
+        scope,
+        reader,
+        db_read_ms,
+        is_peek,
+        &all,
+        &unseen_commits,
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return fail_text(try arena.print(
-            "changes{{}}: failed to read runs: {t}",
-            .{err},
-        )),
-    };
-    const mail_bound = collect_mail(place, arena, cursor, limit, &all) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return fail_text(try arena.print(
-            "changes{{}}: failed to read mail: {t}",
-            .{err},
-        )),
-    };
-    const check_bound = collect_checks(place, arena, cursor, limit, &all) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return fail_text(try arena.print(
-            "changes{{}}: failed to read checks: {t}",
+        else => return fail_collected(try arena.print(
+            "changes{{}}: failed to read commits: {t}",
             .{err},
         )),
     };
@@ -212,6 +300,12 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
         if (after_cursor(item, cursor)) {
             try filtered.append(arena, item);
         }
+    }
+    // Unseen commits are gated by changes_seen (not cursor) so stamping them with
+    // db_read_ms never drops them and never forces cursor past unread same-ms DB items.
+    for (unseen_commits.items) |item| {
+        if (is_peek and !after_cursor(item, cursor)) continue;
+        try filtered.append(arena, item);
     }
     std.mem.sort(Item, filtered.items, {}, item_less_than);
 
@@ -243,6 +337,9 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
 
     const out_cursor = if (page.len > 0) blk: {
         const last = page[page.len - 1];
+        if (!is_peek and !after_cursor(last, cursor)) {
+            break :blk effective_cursor_text;
+        }
         break :blk try arena.print("{d}:{t}:{s}", .{ last.at, last.kind, last.id });
     } else effective_cursor_text;
 
@@ -254,7 +351,7 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
     const details_json = try std.json.Stringify.valueAlloc(arena, payload, .{});
     const text = try format_text(arena, page, out_cursor, cut);
 
-    if (!is_peek) {
+    if (mutate and !is_peek) {
         for (page) |item| {
             if (item.kind != .commit) continue;
             db_module.changes_seen_put(
@@ -264,7 +361,7 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
                 item.at,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return fail_text(try arena.print(
+                else => return fail_collected(try arena.print(
                     "changes{{}}: failed to save seen commit: {t}",
                     .{err},
                 )),
@@ -278,17 +375,23 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
                 place.now_ms,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return fail_text(try arena.print(
+                else => return fail_collected(try arena.print(
                     "changes{{}}: failed to save cursor: {t}",
                     .{err},
                 )),
             };
         }
     }
-    return .{ .text = text, .details_json = details_json };
+    return .{
+        .items = page,
+        .cursor = out_cursor,
+        .cut = cut,
+        .text = text,
+        .details_json = details_json,
+    };
 }
 
-fn fail_text(text: []const u8) Result {
+fn fail_collected(text: []const u8) Collected {
     return .{ .text = text, .failed = true };
 }
 
@@ -426,10 +529,12 @@ fn main_sup_id(place: Place, arena: Allocator) Allocator.Error![]const u8 {
 fn collect_commits(
     place: Place,
     arena: Allocator,
+    scope: Scope,
     reader: []const u8,
-    cursor: Cursor,
+    unseen_at: i64,
     is_peek: bool,
-    out: *std.ArrayList(Item),
+    seen_out: *std.ArrayList(Item),
+    unseen_out: *std.ArrayList(Item),
 ) (db_module.Error || store.OpenError)!SourceBound {
     const io = place.io orelse return .{};
     var refusal: store.Refusal = .{};
@@ -440,22 +545,11 @@ fn collect_commits(
     );
     defer seen_stmt.finalize();
 
-    const unseen_at: i64 = if (is_peek)
-        place.now_ms
-    else blk: {
-        const min_at: i64 = switch (cursor) {
-            .none => place.now_ms,
-            .time => |t| t + 1,
-            .item => |c| c.at + 1,
-        };
-        break :blk @max(place.now_ms, min_at);
-    };
-
     var seen_sha: std.StringHashMapUnmanaged(void) = .empty;
     var seen_cwd: std.StringHashMapUnmanaged(void) = .empty;
     var bound: SourceBound = .{};
 
-    if (place.caller.cwd.len > 0) {
+    if (scope != .run_subtree and place.caller.cwd.len > 0) {
         try seen_cwd.put(arena, place.caller.cwd, {});
         var own_base: []const u8 = "";
         if (place.caller.role != .main and place.caller.id.len > 0) {
@@ -463,14 +557,14 @@ fn collect_commits(
                 own_base = own_run.wt_base;
             }
         }
-        const commits = try git_facts.commits_on(
+        const commits = try git_facts.commits_oldest(
             arena,
             io,
             place.caller.cwd,
             own_base,
-            COMMITS_PER_BRANCH_MAX,
+            COMMITS_SCAN_MAX,
         );
-        const unseen = try append_commits(
+        const more = try append_commits(
             arena,
             &seen_stmt,
             reader,
@@ -479,48 +573,74 @@ fn collect_commits(
             unseen_at,
             is_peek,
             &seen_sha,
-            out,
+            seen_out,
+            unseen_out,
         );
-        if (commits.len == COMMITS_PER_BRANCH_MAX and unseen == COMMITS_PER_BRANCH_MAX) {
+        if (more) {
             bound = .{ .cut = true, .last_at = unseen_at };
         }
     }
 
-    var stmt = if (place.caller.role == .main)
-        try place.project.prepare(
-            \\WITH RECURSIVE sub(id) AS (
-            \\  SELECT id FROM run
-            \\  WHERE supervisor = ?1 OR session = ?1 OR parent = ?1 OR parent = ?2
-            \\  UNION
-            \\  SELECT r.id FROM run r JOIN sub s ON r.parent = s.id
-            \\)
-            \\SELECT r.data FROM run r JOIN sub s ON r.id = s.id
-            \\WHERE r.id <> ?3
+    const use_session = scope == .session or (scope == .caller and place.caller.role == .main);
+    var stmt = switch (scope) {
+        .project => try place.project.prepare(
+            \\SELECT r.data FROM run r
             \\ORDER BY (r.ended = 0) DESC, r.ended DESC, r.created DESC
-            \\LIMIT ?4
-        )
-    else
-        try place.project.prepare(
+            \\LIMIT ?1
+        ),
+        .run_subtree => try place.project.prepare(
             \\WITH RECURSIVE sub(id) AS (
             \\  SELECT ?1 WHERE ?1 <> ''
             \\  UNION
             \\  SELECT r.id FROM run r JOIN sub s ON r.parent = s.id
             \\)
             \\SELECT r.data FROM run r JOIN sub s ON r.id = s.id
-            \\WHERE r.id <> ?1
             \\ORDER BY (r.ended = 0) DESC, r.ended DESC, r.created DESC
             \\LIMIT ?2
-        );
+        ),
+        .session, .caller => if (use_session)
+            try place.project.prepare(
+                \\WITH RECURSIVE sub(id) AS (
+                \\  SELECT id FROM run
+                \\  WHERE supervisor = ?1 OR session = ?1 OR parent = ?1 OR parent = ?2
+                \\  UNION
+                \\  SELECT r.id FROM run r JOIN sub s ON r.parent = s.id
+                \\)
+                \\SELECT r.data FROM run r JOIN sub s ON r.id = s.id
+                \\WHERE r.id <> ?3
+                \\ORDER BY (r.ended = 0) DESC, r.ended DESC, r.created DESC
+                \\LIMIT ?4
+            )
+        else
+            try place.project.prepare(
+                \\WITH RECURSIVE sub(id) AS (
+                \\  SELECT ?1 WHERE ?1 <> ''
+                \\  UNION
+                \\  SELECT r.id FROM run r JOIN sub s ON r.parent = s.id
+                \\)
+                \\SELECT r.data FROM run r JOIN sub s ON r.id = s.id
+                \\WHERE r.id <> ?1
+                \\ORDER BY (r.ended = 0) DESC, r.ended DESC, r.created DESC
+                \\LIMIT ?2
+            ),
+    };
     defer stmt.finalize();
 
-    if (place.caller.role == .main) {
-        try stmt.bind_text(1, place.caller.session);
-        try stmt.bind_text(2, try main_sup_id(place, arena));
-        try stmt.bind_text(3, place.caller.id);
-        try stmt.bind_int(4, db_module.ROWS_MAX);
-    } else {
-        try stmt.bind_text(1, place.caller.id);
-        try stmt.bind_int(2, db_module.ROWS_MAX);
+    switch (scope) {
+        .project => try stmt.bind_int(1, db_module.ROWS_MAX),
+        .run_subtree => |root_id| {
+            try stmt.bind_text(1, root_id);
+            try stmt.bind_int(2, db_module.ROWS_MAX);
+        },
+        .session, .caller => if (use_session) {
+            try stmt.bind_text(1, place.caller.session);
+            try stmt.bind_text(2, try main_sup_id(place, arena));
+            try stmt.bind_text(3, place.caller.id);
+            try stmt.bind_int(4, db_module.ROWS_MAX);
+        } else {
+            try stmt.bind_text(1, place.caller.id);
+            try stmt.bind_int(2, db_module.ROWS_MAX);
+        },
     }
 
     while (try stmt.step()) {
@@ -531,14 +651,14 @@ fn collect_commits(
         const path = if (r.wt_path.len > 0) r.wt_path else r.cwd;
         if (path.len == 0 or seen_cwd.contains(path)) continue;
         try seen_cwd.put(arena, path, {});
-        const commits = try git_facts.commits_on(
+        const commits = try git_facts.commits_oldest(
             arena,
             io,
             path,
             r.wt_base,
-            COMMITS_PER_BRANCH_MAX,
+            COMMITS_SCAN_MAX,
         );
-        const unseen = try append_commits(
+        const more = try append_commits(
             arena,
             &seen_stmt,
             reader,
@@ -547,9 +667,10 @@ fn collect_commits(
             unseen_at,
             is_peek,
             &seen_sha,
-            out,
+            seen_out,
+            unseen_out,
         );
-        if (commits.len == COMMITS_PER_BRANCH_MAX and unseen == COMMITS_PER_BRANCH_MAX) {
+        if (more) {
             if (!bound.cut or unseen_at < bound.last_at) {
                 bound = .{ .cut = true, .last_at = unseen_at };
             }
@@ -567,9 +688,10 @@ fn append_commits(
     unseen_at: i64,
     is_peek: bool,
     seen_sha: *std.StringHashMapUnmanaged(void),
-    out: *std.ArrayList(Item),
-) db_module.Error!usize {
-    var unseen_count: usize = 0;
+    seen_out: *std.ArrayList(Item),
+    unseen_out: *std.ArrayList(Item),
+) db_module.Error!bool {
+    var unseen_count: u32 = 0;
     for (commits) |c| {
         if (seen_sha.contains(c.sha)) continue;
         try seen_sha.put(arena, c.sha, {});
@@ -579,18 +701,27 @@ fn append_commits(
         try seen_stmt.bind_text(2, c.sha);
         const first_seen: ?i64 = if (try seen_stmt.step()) seen_stmt.column_int(0) else null;
 
-        const at_ms: i64 = if (first_seen) |ts| blk: {
+        if (first_seen) |ts| {
             if (!is_peek) continue;
-            break :blk ts;
-        } else blk: {
-            unseen_count += 1;
-            break :blk unseen_at;
-        };
-
-        try out.append(arena, .{
+            try seen_out.append(arena, .{
+                .kind = .commit,
+                .id = c.sha,
+                .at = ts,
+                .text = c.subject,
+                .evidence = .{ .commit = .{
+                    .sha = c.sha,
+                    .branch = c.branch,
+                    .run = owner,
+                } },
+            });
+            continue;
+        }
+        if (unseen_count >= COMMITS_PER_BRANCH_MAX) return true;
+        unseen_count += 1;
+        try unseen_out.append(arena, .{
             .kind = .commit,
             .id = c.sha,
-            .at = at_ms,
+            .at = unseen_at,
             .text = c.subject,
             .evidence = .{ .commit = .{
                 .sha = c.sha,
@@ -599,50 +730,43 @@ fn append_commits(
             } },
         });
     }
-    return unseen_count;
+    return false;
 }
 
 fn collect_runs(
     place: Place,
     arena: Allocator,
+    scope: Scope,
     cursor: Cursor,
     limit: u32,
     out: *std.ArrayList(Item),
 ) (db_module.Error || store.OpenError)!SourceBound {
     const b = bound_for(cursor, .run);
     const fetch_limit: i64 = @as(i64, limit) + 1;
+    const use_session = scope == .session or (scope == .caller and place.caller.role == .main);
 
-    var stmt = if (place.caller.role == .main)
-        try place.project.prepare(
-            \\WITH RECURSIVE sub(id) AS (
-            \\  SELECT id FROM run
-            \\  WHERE supervisor = ?1 OR session = ?1 OR parent = ?1 OR parent = ?2
-            \\  UNION
-            \\  SELECT r.id FROM run r JOIN sub s ON r.parent = s.id
-            \\)
-            \\SELECT r.data FROM run r JOIN sub s ON r.id = s.id
-            \\WHERE r.id <> ?3
-            \\  AND r.ended > 0
+    var stmt = switch (scope) {
+        .project => try place.project.prepare(
+            \\SELECT r.data FROM run r
+            \\WHERE r.ended > 0
             \\  AND r.state IN ('done', 'failed', 'cancelled', 'died')
             \\  AND (
-            \\    ?4 = 0
-            \\    OR (?4 = 1 AND r.ended > ?5)
-            \\    OR (?4 = 2 AND r.ended >= ?5)
-            \\    OR (?4 = 3 AND (r.ended > ?5 OR (r.ended = ?5 AND r.id > ?6)))
+            \\    ?1 = 0
+            \\    OR (?1 = 1 AND r.ended > ?2)
+            \\    OR (?1 = 2 AND r.ended >= ?2)
+            \\    OR (?1 = 3 AND (r.ended > ?2 OR (r.ended = ?2 AND r.id > ?3)))
             \\  )
             \\ORDER BY r.ended ASC, r.id ASC
-            \\LIMIT ?7
-        )
-    else
-        try place.project.prepare(
+            \\LIMIT ?4
+        ),
+        .run_subtree => try place.project.prepare(
             \\WITH RECURSIVE sub(id) AS (
             \\  SELECT ?1 WHERE ?1 <> ''
             \\  UNION
             \\  SELECT r.id FROM run r JOIN sub s ON r.parent = s.id
             \\)
             \\SELECT r.data FROM run r JOIN sub s ON r.id = s.id
-            \\WHERE r.id <> ?1
-            \\  AND r.ended > 0
+            \\WHERE r.ended > 0
             \\  AND r.state IN ('done', 'failed', 'cancelled', 'died')
             \\  AND (
             \\    ?2 = 0
@@ -652,23 +776,80 @@ fn collect_runs(
             \\  )
             \\ORDER BY r.ended ASC, r.id ASC
             \\LIMIT ?5
-        );
+        ),
+        .session, .caller => if (use_session)
+            try place.project.prepare(
+                \\WITH RECURSIVE sub(id) AS (
+                \\  SELECT id FROM run
+                \\  WHERE supervisor = ?1 OR session = ?1 OR parent = ?1 OR parent = ?2
+                \\  UNION
+                \\  SELECT r.id FROM run r JOIN sub s ON r.parent = s.id
+                \\)
+                \\SELECT r.data FROM run r JOIN sub s ON r.id = s.id
+                \\WHERE r.id <> ?3
+                \\  AND r.ended > 0
+                \\  AND r.state IN ('done', 'failed', 'cancelled', 'died')
+                \\  AND (
+                \\    ?4 = 0
+                \\    OR (?4 = 1 AND r.ended > ?5)
+                \\    OR (?4 = 2 AND r.ended >= ?5)
+                \\    OR (?4 = 3 AND (r.ended > ?5 OR (r.ended = ?5 AND r.id > ?6)))
+                \\  )
+                \\ORDER BY r.ended ASC, r.id ASC
+                \\LIMIT ?7
+            )
+        else
+            try place.project.prepare(
+                \\WITH RECURSIVE sub(id) AS (
+                \\  SELECT ?1 WHERE ?1 <> ''
+                \\  UNION
+                \\  SELECT r.id FROM run r JOIN sub s ON r.parent = s.id
+                \\)
+                \\SELECT r.data FROM run r JOIN sub s ON r.id = s.id
+                \\WHERE r.id <> ?1
+                \\  AND r.ended > 0
+                \\  AND r.state IN ('done', 'failed', 'cancelled', 'died')
+                \\  AND (
+                \\    ?2 = 0
+                \\    OR (?2 = 1 AND r.ended > ?3)
+                \\    OR (?2 = 2 AND r.ended >= ?3)
+                \\    OR (?2 = 3 AND (r.ended > ?3 OR (r.ended = ?3 AND r.id > ?4)))
+                \\  )
+                \\ORDER BY r.ended ASC, r.id ASC
+                \\LIMIT ?5
+            ),
+    };
     defer stmt.finalize();
 
-    if (place.caller.role == .main) {
-        try stmt.bind_text(1, place.caller.session);
-        try stmt.bind_text(2, try main_sup_id(place, arena));
-        try stmt.bind_text(3, place.caller.id);
-        try stmt.bind_int(4, @backingInt(b.mode));
-        try stmt.bind_int(5, b.at);
-        try stmt.bind_text(6, b.id_text);
-        try stmt.bind_int(7, fetch_limit);
-    } else {
-        try stmt.bind_text(1, place.caller.id);
-        try stmt.bind_int(2, @backingInt(b.mode));
-        try stmt.bind_int(3, b.at);
-        try stmt.bind_text(4, b.id_text);
-        try stmt.bind_int(5, fetch_limit);
+    switch (scope) {
+        .project => {
+            try stmt.bind_int(1, @backingInt(b.mode));
+            try stmt.bind_int(2, b.at);
+            try stmt.bind_text(3, b.id_text);
+            try stmt.bind_int(4, fetch_limit);
+        },
+        .run_subtree => |root_id| {
+            try stmt.bind_text(1, root_id);
+            try stmt.bind_int(2, @backingInt(b.mode));
+            try stmt.bind_int(3, b.at);
+            try stmt.bind_text(4, b.id_text);
+            try stmt.bind_int(5, fetch_limit);
+        },
+        .session, .caller => if (use_session) {
+            try stmt.bind_text(1, place.caller.session);
+            try stmt.bind_text(2, try main_sup_id(place, arena));
+            try stmt.bind_text(3, place.caller.id);
+            try stmt.bind_int(4, @backingInt(b.mode));
+            try stmt.bind_int(5, b.at);
+            try stmt.bind_text(6, b.id_text);
+            try stmt.bind_int(7, fetch_limit);
+        } else {
+            try stmt.bind_text(1, place.caller.id);
+            try stmt.bind_int(2, @backingInt(b.mode));
+            try stmt.bind_int(3, b.at);
+            try stmt.bind_text(4, b.id_text);
+            try stmt.bind_int(5, fetch_limit);
+        },
     }
 
     var rows: i64 = 0;
@@ -776,39 +957,92 @@ fn extract_run_result(
 fn collect_mail(
     place: Place,
     arena: Allocator,
+    scope: Scope,
     cursor: Cursor,
     limit: u32,
     out: *std.ArrayList(Item),
 ) db_module.Error!SourceBound {
-    const r1 = place.caller.id;
-    const r2 = if (place.caller.role == .main) place.caller.session else "";
-    if (r1.len == 0 and r2.len == 0) return .{};
-
     const b = bound_for(cursor, .mail);
     const fetch_limit: i64 = @as(i64, limit) + 1;
+    const r1 = place.caller.id;
+    const r2 = if (scope == .session or place.caller.role == .main) place.caller.session else "";
+    if (scope == .caller and r1.len == 0 and r2.len == 0) return .{};
 
-    var stmt = try place.project.prepare(
-        \\SELECT id, at, sender, text, coalesce(kind, '')
-        \\FROM mail
-        \\WHERE (recipient = ?1 OR (?2 <> '' AND recipient = ?2))
-        \\  AND sender <> ?3 AND recipient <> ?3
-        \\  AND (
-        \\    ?4 = 0
-        \\    OR (?4 = 1 AND at > ?5)
-        \\    OR (?4 = 2 AND at >= ?5)
-        \\    OR (?4 = 3 AND (at > ?5 OR (at = ?5 AND id > ?6)))
-        \\  )
-        \\ORDER BY at ASC, id ASC
-        \\LIMIT ?7
-    );
+    var stmt = switch (scope) {
+        .project => try place.project.prepare(
+            \\SELECT id, at, sender, text, coalesce(kind, '')
+            \\FROM mail
+            \\WHERE sender <> ?1 AND recipient <> ?1
+            \\  AND (
+            \\    ?2 = 0
+            \\    OR (?2 = 1 AND at > ?3)
+            \\    OR (?2 = 2 AND at >= ?3)
+            \\    OR (?2 = 3 AND (at > ?3 OR (at = ?3 AND id > ?4)))
+            \\  )
+            \\ORDER BY at ASC, id ASC
+            \\LIMIT ?5
+        ),
+        .run_subtree => try place.project.prepare(
+            \\WITH RECURSIVE sub(id) AS (
+            \\  SELECT ?1 WHERE ?1 <> ''
+            \\  UNION
+            \\  SELECT r.id FROM run r JOIN sub s ON r.parent = s.id
+            \\)
+            \\SELECT id, at, sender, text, coalesce(kind, '')
+            \\FROM mail
+            \\WHERE (recipient IN (SELECT id FROM sub) OR sender IN (SELECT id FROM sub))
+            \\  AND sender <> ?2 AND recipient <> ?2
+            \\  AND (
+            \\    ?3 = 0
+            \\    OR (?3 = 1 AND at > ?4)
+            \\    OR (?3 = 2 AND at >= ?4)
+            \\    OR (?3 = 3 AND (at > ?4 OR (at = ?4 AND id > ?5)))
+            \\  )
+            \\ORDER BY at ASC, id ASC
+            \\LIMIT ?6
+        ),
+        .session, .caller => try place.project.prepare(
+            \\SELECT id, at, sender, text, coalesce(kind, '')
+            \\FROM mail
+            \\WHERE (recipient = ?1 OR (?2 <> '' AND recipient = ?2))
+            \\  AND sender <> ?3 AND recipient <> ?3
+            \\  AND (
+            \\    ?4 = 0
+            \\    OR (?4 = 1 AND at > ?5)
+            \\    OR (?4 = 2 AND at >= ?5)
+            \\    OR (?4 = 3 AND (at > ?5 OR (at = ?5 AND id > ?6)))
+            \\  )
+            \\ORDER BY at ASC, id ASC
+            \\LIMIT ?7
+        ),
+    };
     defer stmt.finalize();
-    try stmt.bind_text(1, r1);
-    try stmt.bind_text(2, r2);
-    try stmt.bind_text(3, SCHEDULER_ENDPOINT);
-    try stmt.bind_int(4, @backingInt(b.mode));
-    try stmt.bind_int(5, b.at);
-    try stmt.bind_int(6, b.id_int);
-    try stmt.bind_int(7, fetch_limit);
+    switch (scope) {
+        .project => {
+            try stmt.bind_text(1, SCHEDULER_ENDPOINT);
+            try stmt.bind_int(2, @backingInt(b.mode));
+            try stmt.bind_int(3, b.at);
+            try stmt.bind_int(4, b.id_int);
+            try stmt.bind_int(5, fetch_limit);
+        },
+        .run_subtree => |root_id| {
+            try stmt.bind_text(1, root_id);
+            try stmt.bind_text(2, SCHEDULER_ENDPOINT);
+            try stmt.bind_int(3, @backingInt(b.mode));
+            try stmt.bind_int(4, b.at);
+            try stmt.bind_int(5, b.id_int);
+            try stmt.bind_int(6, fetch_limit);
+        },
+        .session, .caller => {
+            try stmt.bind_text(1, r1);
+            try stmt.bind_text(2, r2);
+            try stmt.bind_text(3, SCHEDULER_ENDPOINT);
+            try stmt.bind_int(4, @backingInt(b.mode));
+            try stmt.bind_int(5, b.at);
+            try stmt.bind_int(6, b.id_int);
+            try stmt.bind_int(7, fetch_limit);
+        },
+    }
 
     var rows: i64 = 0;
     var last_at: i64 = 0;
@@ -843,44 +1077,35 @@ fn collect_mail(
 fn collect_checks(
     place: Place,
     arena: Allocator,
+    scope: Scope,
     cursor: Cursor,
     limit: u32,
     out: *std.ArrayList(Item),
 ) (db_module.Error || store.OpenError)!SourceBound {
-    if (place.caller.id.len == 0 and place.caller.session.len == 0) return .{};
+    if (scope == .caller and place.caller.id.len == 0 and place.caller.session.len == 0) return .{};
     var refusal: store.Refusal = .{};
     try store.ensure(place.project, store.schema.in_place.run_test, &refusal);
     try store.ensure(place.project, store.schema.in_place.run_test_run, &refusal);
 
     const b = bound_for(cursor, .check);
     const fetch_limit: i64 = db_module.ROWS_MAX;
+    const use_session = scope == .session or (scope == .caller and place.caller.role == .main);
 
-    var stmt = if (place.caller.role == .main)
-        try place.project.prepare(
-            \\WITH RECURSIVE sub(id) AS (
-            \\  SELECT ?1 WHERE ?1 <> ''
-            \\  UNION
-            \\  SELECT ?2 WHERE ?2 <> ''
-            \\  UNION
-            \\  SELECT id FROM run
-            \\  WHERE supervisor = ?1 OR session = ?1 OR parent = ?1 OR parent = ?2
-            \\  UNION
-            \\  SELECT r.id FROM run r JOIN sub s ON r.parent = s.id
-            \\)
+    var stmt = switch (scope) {
+        .project => try place.project.prepare(
             \\SELECT rt.rowid, rt.run, rt.at, rt.data
-            \\FROM run_test rt JOIN sub s ON rt.run = s.id
+            \\FROM run_test rt
             \\WHERE coalesce(json_extract(rt.data, '$.ran'), 1) != 0
             \\  AND (
-            \\    ?3 = 0
-            \\    OR (?3 = 1 AND rt.at > ?4)
-            \\    OR (?3 = 2 AND rt.at >= ?4)
-            \\    OR (?3 = 3 AND (rt.at > ?4 OR (rt.at = ?4 AND rt.rowid > ?5)))
+            \\    ?1 = 0
+            \\    OR (?1 = 1 AND rt.at > ?2)
+            \\    OR (?1 = 2 AND rt.at >= ?2)
+            \\    OR (?1 = 3 AND (rt.at > ?2 OR (rt.at = ?2 AND rt.rowid > ?3)))
             \\  )
             \\ORDER BY rt.at ASC, rt.rowid ASC
-            \\LIMIT ?6
-        )
-    else
-        try place.project.prepare(
+            \\LIMIT ?4
+        ),
+        .run_subtree => try place.project.prepare(
             \\WITH RECURSIVE sub(id) AS (
             \\  SELECT ?1 WHERE ?1 <> ''
             \\  UNION
@@ -897,22 +1122,81 @@ fn collect_checks(
             \\  )
             \\ORDER BY rt.at ASC, rt.rowid ASC
             \\LIMIT ?5
-        );
+        ),
+        .session, .caller => if (use_session)
+            try place.project.prepare(
+                \\WITH RECURSIVE sub(id) AS (
+                \\  SELECT ?1 WHERE ?1 <> ''
+                \\  UNION
+                \\  SELECT ?2 WHERE ?2 <> ''
+                \\  UNION
+                \\  SELECT id FROM run
+                \\  WHERE supervisor = ?1 OR session = ?1 OR parent = ?1 OR parent = ?2
+                \\  UNION
+                \\  SELECT r.id FROM run r JOIN sub s ON r.parent = s.id
+                \\)
+                \\SELECT rt.rowid, rt.run, rt.at, rt.data
+                \\FROM run_test rt JOIN sub s ON rt.run = s.id
+                \\WHERE coalesce(json_extract(rt.data, '$.ran'), 1) != 0
+                \\  AND (
+                \\    ?3 = 0
+                \\    OR (?3 = 1 AND rt.at > ?4)
+                \\    OR (?3 = 2 AND rt.at >= ?4)
+                \\    OR (?3 = 3 AND (rt.at > ?4 OR (rt.at = ?4 AND rt.rowid > ?5)))
+                \\  )
+                \\ORDER BY rt.at ASC, rt.rowid ASC
+                \\LIMIT ?6
+            )
+        else
+            try place.project.prepare(
+                \\WITH RECURSIVE sub(id) AS (
+                \\  SELECT ?1 WHERE ?1 <> ''
+                \\  UNION
+                \\  SELECT r.id FROM run r JOIN sub s ON r.parent = s.id
+                \\)
+                \\SELECT rt.rowid, rt.run, rt.at, rt.data
+                \\FROM run_test rt JOIN sub s ON rt.run = s.id
+                \\WHERE coalesce(json_extract(rt.data, '$.ran'), 1) != 0
+                \\  AND (
+                \\    ?2 = 0
+                \\    OR (?2 = 1 AND rt.at > ?3)
+                \\    OR (?2 = 2 AND rt.at >= ?3)
+                \\    OR (?2 = 3 AND (rt.at > ?3 OR (rt.at = ?3 AND rt.rowid > ?4)))
+                \\  )
+                \\ORDER BY rt.at ASC, rt.rowid ASC
+                \\LIMIT ?5
+            ),
+    };
     defer stmt.finalize();
 
-    if (place.caller.role == .main) {
-        try stmt.bind_text(1, place.caller.session);
-        try stmt.bind_text(2, try main_sup_id(place, arena));
-        try stmt.bind_int(3, @backingInt(b.mode));
-        try stmt.bind_int(4, b.at);
-        try stmt.bind_int(5, b.id_int);
-        try stmt.bind_int(6, fetch_limit);
-    } else {
-        try stmt.bind_text(1, place.caller.id);
-        try stmt.bind_int(2, @backingInt(b.mode));
-        try stmt.bind_int(3, b.at);
-        try stmt.bind_int(4, b.id_int);
-        try stmt.bind_int(5, fetch_limit);
+    switch (scope) {
+        .project => {
+            try stmt.bind_int(1, @backingInt(b.mode));
+            try stmt.bind_int(2, b.at);
+            try stmt.bind_int(3, b.id_int);
+            try stmt.bind_int(4, fetch_limit);
+        },
+        .run_subtree => |root_id| {
+            try stmt.bind_text(1, root_id);
+            try stmt.bind_int(2, @backingInt(b.mode));
+            try stmt.bind_int(3, b.at);
+            try stmt.bind_int(4, b.id_int);
+            try stmt.bind_int(5, fetch_limit);
+        },
+        .session, .caller => if (use_session) {
+            try stmt.bind_text(1, place.caller.session);
+            try stmt.bind_text(2, try main_sup_id(place, arena));
+            try stmt.bind_int(3, @backingInt(b.mode));
+            try stmt.bind_int(4, b.at);
+            try stmt.bind_int(5, b.id_int);
+            try stmt.bind_int(6, fetch_limit);
+        } else {
+            try stmt.bind_text(1, place.caller.id);
+            try stmt.bind_int(2, @backingInt(b.mode));
+            try stmt.bind_int(3, b.at);
+            try stmt.bind_int(4, b.id_int);
+            try stmt.bind_int(5, fetch_limit);
+        },
     }
 
     var rows: i64 = 0;
@@ -1632,4 +1916,118 @@ test "workers changes: mail and check ids sort numerically on same-ms ties" {
     const c2 = try run(place, arena, .{ .limit = .{ .integer = 9 } });
     try testing.expect(!c2.failed);
     try testing.expectEqualStrings("check cmd10 exit 0\ncursor 2000:check:yw_orch:10", c2.text);
+}
+
+test "workers changes: n1 pages past 64 unseen commits without losing older ones" {
+    var tdb: db_module.TestDb = try .init();
+    defer tdb.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo");
+    const root = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    try git_cmd(io, root, &.{ "init", "-q", "-b", "main" });
+    try git_cmd(io, root, &.{ "config", "user.email", "test@example.com" });
+    try git_cmd(io, root, &.{ "config", "user.name", "Test" });
+    var i: usize = 1;
+    while (i <= 70) : (i += 1) {
+        const msg = try arena.print("commit {d:0>2}", .{i});
+        try git_cmd(io, root, &.{ "commit", "--allow-empty", "-q", "-m", msg });
+    }
+
+    const place: Place = .{
+        .project = tdb.db,
+        .caller = .{ .id = "yw_orch", .session = "s1", .cwd = root, .role = .orchestrator },
+        .io = io,
+        .now_ms = 10000,
+    };
+
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var saw_oldest = false;
+    var pages: usize = 0;
+    while (pages < 5) : (pages += 1) {
+        var next_place = place;
+        next_place.now_ms = 10000 + @as(i64, @intCast(pages * 100));
+        const res = try run(next_place, arena, .{});
+        try testing.expect(!res.failed);
+        const parsed = try std.json.parseFromSliceLeaky(Value, arena, res.details_json, .{});
+        const items = parsed.object.get("items").?.array.items;
+        for (items) |it| {
+            const id = it.object.get("id").?.string;
+            const txt = it.object.get("text").?.string;
+            try testing.expect(!seen.contains(id));
+            try seen.put(arena, id, {});
+            if (std.mem.eql(u8, txt, "commit 01")) saw_oldest = true;
+        }
+        if (!parsed.object.get("cut").?.bool) break;
+    }
+    try testing.expectEqual(@as(usize, 70), seen.count());
+    try testing.expect(saw_oldest);
+}
+
+test "workers changes: n3 commit page does not move cursor past unread db items" {
+    var tdb: db_module.TestDb = try .init();
+    defer tdb.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo");
+    const root = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    try git_cmd(io, root, &.{ "init", "-q", "-b", "main" });
+    try git_cmd(io, root, &.{ "config", "user.email", "test@example.com" });
+    try git_cmd(io, root, &.{ "config", "user.name", "Test" });
+    try git_cmd(io, root, &.{ "commit", "--allow-empty", "-q", "-m", "c1" });
+
+    // Advance cursor to 5000:mail:1.
+    const m1 = try db_module.mail_send(tdb.db, .{
+        .event_kind = .message,
+        .sender = "yw_a",
+        .recipient = "yw_orch",
+        .text = "m1",
+    }, 5000);
+    const place_no_git: Place = .{
+        .project = tdb.db,
+        .caller = .{ .id = "yw_orch", .session = "s1", .cwd = "", .role = .orchestrator },
+        .io = io,
+        .now_ms = 5000,
+    };
+    const r0 = try run(place_no_git, arena, .{});
+    try testing.expect(!r0.failed);
+    const cur0 = try arena.print("5000:mail:{d}", .{m1});
+    try testing.expectEqualStrings(cur0, (try db_module.changes_cursor_get(
+        tdb.db,
+        arena,
+        "yw_orch",
+    )).?);
+
+    // Call 1 at now_ms=5000 sees the unseen commit; cursor must stay <= 5000:mail:1,
+    // not jump to 5001:commit:<sha> past a check arriving at 5000.
+    const place_git: Place = .{
+        .project = tdb.db,
+        .caller = .{ .id = "yw_orch", .session = "s1", .cwd = root, .role = .orchestrator },
+        .io = io,
+        .now_ms = 5000,
+    };
+    const r1 = try run(place_git, arena, .{});
+    try testing.expect(!r1.failed);
+    try testing.expect(std.mem.find(u8, r1.text, "c1") != null);
+
+    // Now a check at 5000 (not yet read during Call 1) exists in the DB.
+    try red_green.save(tdb.db, arena, "yw_orch", 5000, .{
+        .kind = .check,
+        .cmd = "zig build check",
+        .ok = true,
+        .exit = 0,
+    });
+    const r2 = try run(place_git, arena, .{});
+    try testing.expect(!r2.failed);
+    try testing.expect(std.mem.find(u8, r2.text, "check zig build check exit 0") != null);
 }

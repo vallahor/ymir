@@ -76,10 +76,14 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "start (kind=\"review\" -> reviewer, agent=\"supervisor\" -> orchestrator); " ++
         "a refusal raises." },
     .{ "subagent", "subagent.code{} | .fix{} | .investigate{} | .design{} | .docs{} | " ++
-        ".review{of=} | .eval{of=} | .specialist{name=} | .worker{kind=} | .reviewer{of=} -> " ++
-        "{run:string, role:string, text}: starts a subagent with role derived from the verb " ++
+        ".review{of=} | .eval{of=} | .summarize{of=, since?} | .specialist{name=} | " ++
+        ".worker{kind=} | .reviewer{of=} -> {run:string, role:string, text}: starts a " ++
+        "subagent with role derived from the verb " ++
         "(inline=true returns the stage checklist and pass schema without starting). " ++
         "Management: subagent.list{}, .status{id}, .msg{}, .cancel{id}, .wait{}." },
+    .{ "agent", "agent.summarize{of:\"session\"|\"project\", since?:cursor|ms, " ++
+        "audience?:\"user\"|\"agent\"} -> {run:string, role:string, text}: starts a " ++
+        "read-only summarize subagent on a cheap model." },
     .{ "done", "done{status:\"pass\"|\"issues\"|\"blocked\", summary:string, checks?:({cmd, exit}|{n, " ++
         "pass, note?})[], issues?, not_checked?, red_green?} -> {..., line}: your own work " ++
         "ends (report{}); it never closes a step." },
@@ -596,7 +600,11 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "done", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "status", "summary", "text", "checks", "issues", "not_checked", "red_green", "red_green_verify" },
+            .fields = &.{
+                "status", "summary",     "text",      "checks",
+                "issues", "not_checked", "red_green", "red_green_verify",
+                "doing",  "done_since",  "next",      "cursor",
+            },
             .required = &.{"status"},
         },
     } } },

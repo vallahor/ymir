@@ -834,6 +834,20 @@ pub fn auto_download(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Alloca
 /// `review_timeout` in minutes.
 pub const RiskReview = struct { on: bool, model: []const u8, timeout_minutes: u32 };
 
+/// The `summarize_model` setting (`"provider/id"`), defaulting to `table.SUMMARIZE_MODEL_DEFAULT`.
+pub fn summarize_model(
+    gpa: std.mem.Allocator,
+    stack: *const Stack,
+) std.mem.Allocator.Error![]const u8 {
+    const val = try merge(gpa, stack, "summarize_model");
+    if (val.value) |raw| {
+        if (plain_string(raw)) |s| {
+            if (is_model(s)) return s;
+        }
+    }
+    return table.SUMMARIZE_MODEL_DEFAULT;
+}
+
 /// The `review_risky`, `review_model` and `review_timeout` settings. The strings are views
 /// into `stack`.
 pub fn risk_review(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!RiskReview {
@@ -1343,6 +1357,7 @@ fn narrowable(key: table.Key) ?Narrowable {
         .share_policy,
         .review_risky,
         .review_model,
+        .summarize_model,
         => null,
         .review_timeout, .languages, .test_parsers, .auto_download, .search, .theme => null,
         .idle_alarm_min, .keep_awake, .test_reuse, .prompt_variant => null,
@@ -2501,4 +2516,22 @@ test "settings layers: context.notice parses and merges across layers" {
         .main,
     );
     try testing.expectEqual(@as(u64, 25_000), role.notice);
+}
+
+test "settings layers: summarize_model key defaults to catalog cheap model and merges" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const entry = table.find("summarize_model") orelse return error.MissingKey;
+    try testing.expectEqual(table.Kind.model, entry.kind);
+    try testing.expectEqualStrings("\"anthropic/claude-haiku-5-5\"", entry.default);
+    var stack = empty_stack();
+    const def = try merge(arena, &stack, "summarize_model");
+    try testing.expectEqualStrings("\"anthropic/claude-haiku-5-5\"", def.value.?);
+    stack.set(.global, .{ .members = &.{.{
+        .key = "summarize_model",
+        .value = "\"anthropic/claude-haiku-4-5\"",
+    }} });
+    const over = try merge(arena, &stack, "summarize_model");
+    try testing.expectEqualStrings("\"anthropic/claude-haiku-4-5\"", over.value.?);
 }
