@@ -107,6 +107,7 @@ pub const Name = enum {
     worker_look,
     coord,
     read_link,
+    workflow,
 };
 
 /// The tools that give a helper's data as JSON text (db{} and query{}, search{}, lessons{}
@@ -133,7 +134,7 @@ const START_FIELDS = [_][]const u8{
 
 const WORKER_SCHEMA =
     "{\"properties\":{\"action\":{\"enum\":[\"start\",\"status\"," ++
-    "\"list\",\"wait\",\"steer\",\"cancel\",\"resume\",\"give\",\"link\",\"monitor\"," ++
+    "\"wait\",\"steer\",\"cancel\",\"resume\",\"give\"," ++
     "\"cleanup\",\"limit\",\"model\",\"activity\",\"brief\",\"find\"," ++
     "\"delete\",\"orphans\",\"purge\"],\"type\":\"string\"},\"agent\":{\"description\":" ++
     "\"start: agent role (worker or supervisor; default worker)\"," ++
@@ -194,8 +195,8 @@ const WORKER_SCHEMA =
     "ext; cancel: why\"," ++
     "\"type\":\"string\"},\"timeout\":{\"description\":\"wait: seconds, default 30, max 86400\"," ++
     "\"type\":\"number\"},\"mail\":{\"description\":\"wait: wake on any unread mail and " ++
-    "return it\",\"type\":\"boolean\"},\"tree\":{\"description\":\"list: these runs only; " ++
-    "find, delet" ++
+    "return it\",\"type\":\"boolean\"},\"tree\":{\"description\":" ++
+    "\"find, delet" ++
     "e: me (the runs you command, default) or all (your session's tree)\"," ++
     "\"enum\":[\"me\",\"parent\",\"children\",\"siblings\",\"all\"]," ++
     "\"type\":\"string\"},\"ids\":{\"description\":\"find, delete: run ids or names (orp" ++
@@ -295,7 +296,7 @@ const WORKER_DESCRIPTION =
     "ter integration instead of manual worktree lifecycle management. Only the parent or supe" ++
     "rvisor acts on a run. wait: until its end or mail worth a turn " ++
     "(default 30 s, max 86400 s); status: stat" ++
-    "e, cleanup, worktree, merge, last events; link: couple failures; cleanup: after the merg" ++
+    "e, cleanup, worktree, merge, last events; cleanup: after the merg" ++
     "e; model: switch model; activity: progress (no id: all yours), brief: task, steers, mail" ++
     ", report.";
 
@@ -464,6 +465,17 @@ pub const TOOLS = [_]Tool{
             "strategy",     "task",       "text",    "timeout",             "tree",
             "worktree",
         },
+        .strict = true,
+    },
+    .{
+        .name = "workflow",
+        .description = "Start or resume a durable workflow run (action: run or resume).",
+        .schema_json = "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{" ++
+            "\"action\":{\"type\":\"string\",\"enum\":[\"run\",\"resume\"]}," ++
+            "\"code\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}," ++
+            "\"args\":{},\"ref\":{\"type\":\"string\"}}}",
+        .effect = .agents,
+        .fields = &.{ "action", "code", "name", "args", "ref" },
         .strict = true,
     },
     .{
@@ -696,6 +708,12 @@ pub const Control = struct {
         args_json: []const u8,
     ) Allocator.Error!Result = null,
 
+    workflow_fn: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        args_json: []const u8,
+    ) Allocator.Error!Result = null,
+
     decisions_fn: ?*const fn (
         context: *anyopaque,
         arena: Allocator,
@@ -793,6 +811,8 @@ pub const Caller = struct {
     cwd: []const u8,
     /// The caller's own worker chain (JSON policy text); empty: none.
     policy: []const u8 = "",
+    /// Inherited skill names when `Coordinator.skills` is null (host-side workflow child starts).
+    skills: []const u8 = "",
     role: Role = .main,
     /// The plan the caller owns or works on; 0: none.
     plan: i64 = 0,
@@ -832,6 +852,7 @@ pub fn call(
         .worker_look,
         .coord,
         .read_link,
+        .workflow,
         => null,
     };
     if (form) |start_form| {
@@ -953,6 +974,13 @@ fn dispatch(
             try coordinator.runs_dir(arena),
             args_json,
         ),
+        .workflow => blk: {
+            try coordinator.may_start(arena);
+            break :blk if (coordinator.control.workflow_fn) |wf|
+                wf(coordinator.control.context, arena, args_json)
+            else
+                .{ .text = "workflow: not available in this server yet", .failed = true };
+        },
     };
 }
 
@@ -966,7 +994,7 @@ fn runs_dir(coordinator: Coordinator, arena: Allocator) Allocator.Error![]const 
 const NO_STOP: std.atomic.Value(bool) = .init(false);
 
 /// Refuses a start of workers by a caller that may not start them.
-fn may_start(coordinator: *Coordinator, arena: Allocator) error{ Refused, OutOfMemory }!void {
+pub fn may_start(coordinator: *Coordinator, arena: Allocator) error{ Refused, OutOfMemory }!void {
     switch (coordinator.caller.role) {
         .consultant => return coordinator.refuse(
             arena,
@@ -979,7 +1007,7 @@ fn may_start(coordinator: *Coordinator, arena: Allocator) error{ Refused, OutOfM
                 "workers",
             .{},
         ),
-        .main, .orchestrator, .worker, .reviewer, .specialist => {},
+        .main, .orchestrator, .worker, .reviewer, .specialist, .workflow => {},
     }
 }
 
@@ -1048,7 +1076,7 @@ fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallE
             "consult: a consultant asks no consultant (no recursion)",
             .{},
         ),
-        .main, .orchestrator, .worker, .reviewer, .specialist => {},
+        .main, .orchestrator, .worker, .reviewer, .specialist, .workflow => {},
     }
     const question = std.mem.trim(u8, args.question, " \t\r\n");
     if (question.len == 0) return coordinator.refuse(arena, "consult: the question is empty", .{});
@@ -1267,7 +1295,7 @@ fn start_metadata(arena: Allocator, given: ?std.json.Value) Allocator.Error!?Dec
                 const parsed = run_module.Role.parse_alias(field.string) catch return null;
                 switch (parsed) {
                     .worker, .orchestrator => declared.role = parsed,
-                    .main, .oracle, .consultant, .reviewer, .specialist => return null,
+                    .main, .oracle, .consultant, .reviewer, .specialist, .workflow => return null,
                 }
             },
             .specialty => {
@@ -1294,6 +1322,43 @@ pub const WorkerStartOptions = struct {
     subagent_specialist: []const u8 = "",
 };
 
+/// Shared start route for workflow child starts: extracts `skills`, forwards `StartArgs`
+/// fields, and runs the same `worker_start` / `start_with_options` checks as the start route.
+pub fn start_child_json(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    args_json: []const u8,
+    request_id: []const u8,
+) Allocator.Error!Result {
+    const parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        if (args_json.len == 0) "{}" else args_json,
+        .{},
+    ) catch return .{ .text = "worker: the arguments are not JSON", .failed = true };
+    if (parsed != .object) return .{ .text = "worker: the arguments are not JSON", .failed = true };
+    const object = parsed.object;
+    const options: WorkerStartOptions = .{
+        .skills = object.get("skills") orelse .null,
+        .request_id = request_id,
+    };
+    var forwarded: std.json.ObjectMap = .empty;
+    for ([_][]const u8{
+        "task",     "kind",  "name",  "step",       "of",       "model",  "effort",
+        "worktree", "group", "scout", "scout_skip", "metadata", "policy", "agent",
+        "lessons",
+    }) |key| {
+        if (object.get(key)) |field| try forwarded.put(arena, key, field);
+    }
+    if (!forwarded.contains("task")) try forwarded.put(arena, "task", .{ .string = "" });
+    const payload = try std.json.Stringify.valueAlloc(
+        arena,
+        std.json.Value{ .object = forwarded },
+        .{},
+    );
+    return coordinator.worker_start(arena, payload, options);
+}
+
 /// Worker starts through codemode can leave the run unnamed outside a plan.
 pub fn worker_start(
     coordinator: *Coordinator,
@@ -1312,7 +1377,7 @@ pub fn worker_start(
     };
 }
 
-fn new_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
+pub fn new_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
     coordinator.counter += 1;
     var hasher: std.hash.Wyhash = .init(coordinator.seed);
     hasher.update(std.mem.asBytes(&coordinator.counter));
@@ -1685,7 +1750,10 @@ fn start_with_options(
         .high
     else
         .medium;
-    const inherited = if (coordinator.skills) |skills| try skills.inherited(arena) else "";
+    const inherited = if (coordinator.skills) |skills|
+        try skills.inherited(arena)
+    else
+        coordinator.caller.skills;
     const step_plan = if (args.step != 0) coordinator.caller.plan else 0;
     const task = if (is_eval)
         try coordinator.eval_task(arena, target.?, run_cwd, args, eval_accept, eval_checks)
@@ -4119,7 +4187,7 @@ fn parse_lenient(comptime T: type, arena: Allocator, args_json: []const u8) Args
 
 /// The worker chain of a start (`layers.worker_chain`): by the caller's policy in force,
 /// else by the caller's own chain alone.
-fn worker_chain(
+pub fn worker_chain(
     coordinator: *Coordinator,
     arena: Allocator,
     own: []const u8,

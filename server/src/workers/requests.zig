@@ -340,10 +340,17 @@ fn handle(
         },
         .cancel, .pause, .@"resume" => {
             // A live row that no entry holds is adopted first, not refused.
-            const found = if (request.kind == .@"resume")
-                try scheduler.find_for_resume(request.id)
-            else
-                try scheduler.find_or_adopt(request.id);
+            // A plain run id resumes from any session: a later session revives lost or held work.
+            // Only a workflow run, found by id or by name, needs a sender that commands it.
+            const person = std.mem.eql(u8, sender, cleanup.PERSON);
+            const found = if (request.kind == .@"resume") blk: {
+                if (try scheduler.find_for_resume(request.id)) |idx| {
+                    if (scheduler.actor.get(idx).role != .workflow) break :blk idx;
+                    if (person or try scheduler.commands(arena, sender, request.id)) break :blk idx;
+                    break :blk null;
+                }
+                break :blk try scheduler.find_workflow_ref(arena, sender, request.id);
+            } else try scheduler.find_or_adopt(request.id);
             const index = found orelse return .{ .ok = false, .@"error" = "no such run" };
             switch (request.kind) {
                 .cancel => {
@@ -385,7 +392,8 @@ fn handle(
                 },
                 else => unreachable,
             }
-            return .{ .ok = true, .id = request.id };
+            const resolved_id = try arena.dupe(u8, scheduler.actor.get(index).id);
+            return .{ .ok = true, .id = resolved_id };
         },
         .model => {
             if (request.model.len > 0) {
@@ -587,6 +595,43 @@ test "workers requests: a cancel or a resume of a live row that no entry holds a
     defer reply.deinit(gpa);
     try testing.expectEqualStrings("{\"ok\":true,\"id\":\"yw_s\",\"error\":\"\"}", reply.text);
     try testing.expectEqual(run_module.State.running, s.actor.get(s.actor.find("yw_s").?).state);
+}
+
+test "workers requests: a later session resumes an ended plain run of an earlier session" {
+    const gpa = testing.allocator;
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var context: u8 = 0;
+    var s: Scheduler = .init(gpa, t.db, fake.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
+        .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
+    });
+    defer s.deinit();
+    const ended: Run = .{
+        .id = "yw_old",
+        .parent = "sup:s_old",
+        .state = .failed,
+        .@"error" = "network error",
+        .ended_ms = 3,
+        .task = "do",
+    };
+    try db_module.run_put(t.db, gpa, &ended, "s_old", null);
+    const resumed = try send(
+        t.db,
+        gpa,
+        "sup:s_new",
+        .{ .kind = .@"resume", .id = "yw_old", .text = "go on" },
+        1,
+    );
+    try testing.expectEqual(@as(u32, 1), try serve(&s));
+    var reply = (try db_module.reply_take(t.db, gpa, resumed)).?;
+    defer reply.deinit(gpa);
+    try testing.expectEqualStrings("{\"ok\":true,\"id\":\"yw_old\",\"error\":\"\"}", reply.text);
+    try testing.expectEqual(run_module.State.running, s.actor.get(s.actor.find("yw_old").?).state);
 }
 
 // reference: src/worker_host/set_model_test.odin:90
@@ -806,7 +851,7 @@ test "workers requests: purge counts by default, removes with dry=false and refu
     const gpa = testing.allocator;
     var t = try db_module.TestDb.init();
     defer t.deinit();
-    var fake: clock_module.FakeClock = .{ .wall = 10 * lifetime.GRACE_MS };
+    var fake: clock_module.FakeClock = .{ .wall = 31 * std.time.ms_per_day };
     var context: u8 = 0;
     var s: Scheduler = .init(gpa, t.db, fake.clock(), .{
         .runners = .{ .context = &context, .vtable = &.{

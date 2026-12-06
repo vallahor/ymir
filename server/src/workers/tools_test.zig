@@ -20,6 +20,7 @@ const Run = run_module.Run;
 /// The host-process control: a request goes straight to the scheduler.
 const DirectControl = struct {
     scheduler: *Scheduler,
+    caller: ?*const []const u8 = null,
     /// How a running consultant ends when the caller waits. Null keeps it running.
     end: ?@import("actor.zig").TurnEnd = .{ .done = "" },
     advance_clock: ?*clock_module.FakeClock = null,
@@ -76,7 +77,8 @@ const DirectControl = struct {
         req: requests.Request,
     ) Coordinator.RequestError!requests.Reply {
         const direct: *DirectControl = @ptrCast(@alignCast(context));
-        const call = try requests.send(direct.scheduler.db, arena, "test", req, 1);
+        const sender = if (direct.caller) |p| p.* else "test";
+        const call = try requests.send(direct.scheduler.db, arena, sender, req, 1);
         _ = try requests.serve(direct.scheduler);
         var reply = (try db_module.reply_take(
             direct.scheduler.db,
@@ -157,7 +159,7 @@ const Rig = struct {
             } },
             .preparer = .{ .context = &rig.context, .begin_fn = NoRunners.begin },
         });
-        rig.direct = .{ .scheduler = &rig.scheduler };
+        rig.direct = .{ .scheduler = &rig.scheduler, .caller = &rig.coordinator.caller.id };
         rig.coordinator = .{
             .db = rig.db,
             .planner_db = rig.planner_db,
