@@ -2156,9 +2156,32 @@ fn write_body_line(w: *Writer, raw: []const u8, line: u32) Writer.Error!void {
 }
 
 fn write_body_cut(w: *Writer, first: u32, last: u32, end: u32) Writer.Error!void {
+    try write_body_cut_cap(w, files.READ_TEXT_MAX, first, last, end);
+}
+
+fn write_body_cut_cap(
+    w: *Writer,
+    cap_bytes: usize,
+    first: u32,
+    last: u32,
+    end: u32,
+) Writer.Error!void {
     try w.print("[cut at the {d} KB read cap: lines {d}-{d} shown, {d} of {d} left out; " ++
         "read on with offset={d}]\n", .{
-        files.READ_TEXT_MAX / 1024, first, last, end - last, end - first + 1, last + 1,
+        cap_bytes / 1024, first, last, end - last, end - first + 1, last + 1,
+    });
+}
+
+fn write_body_line_cut(
+    w: *Writer,
+    cap_lines: u32,
+    first: u32,
+    last: u32,
+    end: u32,
+) Writer.Error!void {
+    try w.print("[cut at {d} lines: lines {d}-{d} shown, {d} of {d} left out; " ++
+        "read on with offset={d}]\n", .{
+        cap_lines, first, last, end - last, end - first + 1, last + 1,
     });
 }
 
@@ -2553,12 +2576,18 @@ pub fn keep_grep_body(arena: Allocator, picks: *std.ArrayList(Entry), entry: Ent
     try picks.append(arena, entry);
 }
 
+/// Per-definition line cap and total byte budget for automatic grep bodies.
+pub const AUTO_BODY_LINES_MAX: u32 = 60;
+pub const AUTO_BODY_BYTES_MAX: usize = 16 * 1024;
+
 /// Render each file's selected definitions before its source arena is freed.
 pub const GrepBodies = struct {
     report: Io.Writer.Allocating,
     items: std.ArrayList(BodyItem) = .empty,
     more: std.ArrayList(BodyItem) = .empty,
     remaining: usize = files.READ_TEXT_MAX,
+    cap_bytes: usize = files.READ_TEXT_MAX,
+    line_cap: u32 = 0,
     shown: u32 = 0,
 
     const BodyItem = struct {
@@ -2601,7 +2630,16 @@ pub const GrepBodies = struct {
             var one: Io.Writer.Allocating = .init(scratch);
             defer one.deinit();
             if (bodies.more.items.len == 0) {
-                render(&one, lines, entry, first, bodies.remaining, structured) catch
+                render(
+                    &one,
+                    lines,
+                    entry,
+                    first,
+                    bodies.remaining,
+                    bodies.cap_bytes,
+                    bodies.line_cap,
+                    structured,
+                ) catch
                     return error.OutOfMemory;
                 if (bodies.shown == 0 or one.written().len <= bodies.remaining) {
                     if (structured) {
@@ -2629,6 +2667,8 @@ pub const GrepBodies = struct {
         entry: Entry,
         first: u32,
         budget: usize,
+        cap_bytes: usize,
+        line_cap: u32,
         structured: bool,
     ) Writer.Error!void {
         const w = &out.writer;
@@ -2637,8 +2677,9 @@ pub const GrepBodies = struct {
             try w.writeByte('\n');
         }
         const end: u32 = @intCast(@min(entry.last, lines.len));
+        const limit: u32 = if (line_cap > 0) @min(end, first -| 1 +| line_cap) else end;
         var last = first - 1;
-        while (last < end and out.written().len <= budget) {
+        while (last < limit and out.written().len <= budget) {
             last += 1;
             const raw = lines[last - 1];
             if (structured) {
@@ -2646,14 +2687,23 @@ pub const GrepBodies = struct {
                 try w.writeAll(std.mem.trimEnd(u8, raw, "\r"));
             } else try write_body_line(w, raw, last);
         }
-        if (!structured and last < end) try write_body_cut(w, first, last, end);
+        if (!structured and last < end) {
+            if (line_cap > 0 and last == limit and out.written().len <= budget) {
+                try write_body_line_cut(w, line_cap, first, last, end);
+            } else {
+                try write_body_cut_cap(w, cap_bytes, first, last, end);
+            }
+        }
     }
 
     pub fn write(bodies: *const GrepBodies, w: *Writer) Writer.Error!void {
         try w.writeAll(bodies.report.writer.buffered());
         if (bodies.more.items.len == 0) return;
-        try w.print("\n[{d} more definitions over the {d} KB read cap: read them with " ++
-            "symbols=[...] or offset/limit]\n", .{ bodies.more.items.len, files.READ_TEXT_MAX / 1024 });
+        try w.print(
+            "\n[{d} more definitions over the {d} KB read cap: read them with " ++
+                "symbols=[...] or offset/limit]\n",
+            .{ bodies.more.items.len, bodies.cap_bytes / 1024 },
+        );
         for (bodies.more.items) |item| {
             try write_entry(w, .{
                 .path = item.path,
