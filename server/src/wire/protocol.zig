@@ -122,6 +122,15 @@ pub const Author = struct {
     name: []const u8,
     /// "local", "link:<id>", "session:<id>" or "agent".
     via: []const u8,
+
+    /// True when `via` identifies an agent-authored prompt (a worker task or another session).
+    pub fn is_agent_via(via: []const u8) bool {
+        return std.mem.eql(u8, via, "agent") or std.mem.startsWith(u8, via, "session:");
+    }
+
+    pub fn is_agent(author: Author) bool {
+        return is_agent_via(author.via);
+    }
 };
 
 pub const ParentRef = struct {

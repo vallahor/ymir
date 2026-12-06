@@ -51,6 +51,8 @@ pub const Refusal = enum {
     drop_requires_decision,
     /// Model tried to set a user-only state (approved or open).
     user_only,
+    /// Model tried to add a `said` row (written only by the host from user messages).
+    said_host_only,
 
     pub fn text(refusal: Refusal) []const u8 {
         return switch (refusal) {
@@ -60,6 +62,7 @@ pub const Refusal = enum {
             .drop_requires_decision => "dropping or rejecting requires a decision quoting a " ++
                 "user message id",
             .user_only => "only the user may set this state",
+            .said_host_only => "kind said is written only by the host from user messages",
         };
     }
 };
@@ -85,24 +88,70 @@ fn table_exists(db: Db, name: []const u8) Error!bool {
     return try stmt.step();
 }
 
+const NOTICE_CLIENT = "ymir";
+
+fn is_parent_mail_text(text: []const u8) bool {
+    var s = std.mem.trimStart(u8, text, " \t\r\n");
+    if (std.mem.startsWith(u8, s, "---")) {
+        s = std.mem.trimStart(u8, s[3..], " \t\r\n");
+    }
+    return std.mem.startsWith(u8, s, "[ymir mail]");
+}
+
+fn item_row_is_real_user(stmt: *sqlite.Statement) bool {
+    const client = stmt.column_text(0);
+    const notice_flag = stmt.column_int(1);
+    const via = stmt.column_text(2);
+    const body = stmt.column_text(3);
+    if (std.mem.eql(u8, client, NOTICE_CLIENT)) return false;
+    if (notice_flag != 0) return false;
+    if (protocol.Author.is_agent_via(via)) return false;
+    if (is_parent_mail_text(body)) return false;
+    return true;
+}
+
 fn is_user_message_number(db: Db, num: i64) Error!bool {
     if (num <= 0) return false;
     if (try table_exists(db, "agent_message")) {
         var stmt = try db.prepare(
-            "SELECT 1 FROM agent_message WHERE n = ?1 AND json_valid(data) " ++
+            "SELECT COALESCE(json_extract(data, '$.ymirNotice'), 0), " ++
+                "COALESCE(json_extract(data, '$.author.via'), ''), " ++
+                "COALESCE(CASE WHEN json_type(data, '$.content') = 'text' " ++
+                "THEN json_extract(data, '$.content') " ++
+                "WHEN json_type(data, '$.content') = 'array' " ++
+                "THEN json_extract(data, '$.content[0].text') ELSE '' END, '') " ++
+                "FROM agent_message WHERE n = ?1 AND json_valid(data) " ++
                 "AND json_extract(data, '$.role') = 'user' LIMIT 1",
         );
         defer stmt.finalize();
         try stmt.bind_int(1, num);
-        if (try stmt.step()) return true;
+        if (try stmt.step()) {
+            const notice_flag = stmt.column_int(0);
+            const via = stmt.column_text(1);
+            const body = stmt.column_text(2);
+            if (notice_flag == 0 and
+                !protocol.Author.is_agent_via(via) and
+                !is_parent_mail_text(body))
+            {
+                return true;
+            }
+        }
     }
     if (try table_exists(db, "item")) {
         var stmt = try db.prepare(
-            "SELECT 1 FROM item WHERE seq = ?1 AND kind = 'user_message' LIMIT 1",
+            "SELECT COALESCE(json_extract(data, '$.data.client'), " ++
+                "json_extract(data, '$.client'), ''), " ++
+                "COALESCE(json_extract(data, '$.data.\"x-ymir/notice\"'), " ++
+                "json_extract(data, '$.\"x-ymir/notice\"'), 0), " ++
+                "COALESCE(json_extract(data, '$.author.via'), ''), " ++
+                "COALESCE(json_extract(data, '$.data.text'), " ++
+                "json_extract(data, '$.text'), '') " ++
+                "FROM item WHERE seq = ?1 AND kind = 'user_message' " ++
+                "AND json_valid(data) LIMIT 1",
         );
         defer stmt.finalize();
         try stmt.bind_int(1, num);
-        if (try stmt.step()) return true;
+        if (try stmt.step() and item_row_is_real_user(&stmt)) return true;
     }
     return false;
 }
@@ -111,11 +160,19 @@ fn is_user_message_id(db: Db, id: []const u8) Error!bool {
     if (id.len == 0) return false;
     if (!try table_exists(db, "item")) return false;
     var stmt = try db.prepare(
-        "SELECT 1 FROM item WHERE id = ?1 AND kind = 'user_message' LIMIT 1",
+        "SELECT COALESCE(json_extract(data, '$.data.client'), " ++
+            "json_extract(data, '$.client'), ''), " ++
+            "COALESCE(json_extract(data, '$.data.\"x-ymir/notice\"'), " ++
+            "json_extract(data, '$.\"x-ymir/notice\"'), 0), " ++
+            "COALESCE(json_extract(data, '$.author.via'), ''), " ++
+            "COALESCE(json_extract(data, '$.data.text'), " ++
+            "json_extract(data, '$.text'), '') " ++
+            "FROM item WHERE id = ?1 AND kind = 'user_message' " ++
+            "AND json_valid(data) LIMIT 1",
     );
     defer stmt.finalize();
     try stmt.bind_text(1, id);
-    return try stmt.step();
+    return try stmt.step() and item_row_is_real_user(&stmt);
 }
 
 fn is_id_char(c: u8) bool {
@@ -225,10 +282,12 @@ pub const New = struct {
 
 /// A new item; its id. Request/said/constraint rows keep `new.text` verbatim.
 pub fn add(db: Db, project: []const u8, new: New, now_ms: i64) Error!Result(i64) {
+    if (new.actor == .model and new.kind == .said) return .{ .refused = .said_host_only };
     const trimmed = std.mem.trim(u8, new.text, " \t\r\n");
     if (trimmed.len == 0) return .{ .refused = .empty_text };
     const stored_text = if (is_request_kind(new.kind)) new.text else trimmed;
-    if ((new.kind != .said and stored_text.len > TEXT_BYTES_MAX) or
+    const uncapped_said = new.kind == .said and new.actor == .user;
+    if ((!uncapped_said and stored_text.len > TEXT_BYTES_MAX) or
         new.source.len > REF_BYTES_MAX or
         new.run.len > REF_BYTES_MAX or
         new.session.len > REF_BYTES_MAX or
@@ -1030,11 +1089,110 @@ test "backlog: request kinds keep verbatim text, enforce drop rule, and migrate 
         try set(t.db, "p1", id2, .{ .dropped = .{ .actor = .user } }, 6),
     );
 
-    // Oversize text is refused.
+    // Oversize text is refused; uncapped length applies only to host-captured said rows.
     const too_big = try arena.alloc(u8, TEXT_BYTES_MAX + 1);
     @memset(too_big, 'a');
     try testing.expectEqual(
         Result(i64){ .refused = .too_long },
         try add(t.db, "p1", .{ .kind = .request, .text = too_big }, 7),
     );
+    try testing.expectEqual(
+        Result(i64){ .refused = .said_host_only },
+        try add(t.db, "p1", .{ .kind = .said, .text = too_big, .actor = .model }, 7),
+    );
+    const host_said = try add(t.db, "p1", .{ .kind = .said, .text = too_big, .actor = .user }, 7);
+    try testing.expect(host_said == .ok);
+}
+
+test "backlog: KEEP-SPOOF ymir notice, agent, and mail rows rejected" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var t = try TestDb.init();
+    defer t.deinit();
+
+    var sess_tmp = testing.tmpDir(.{});
+    defer sess_tmp.cleanup();
+    var sess_buf: [256]u8 = undefined;
+    const sess_path = try std.mem.printSentinel(
+        &sess_buf,
+        ".zig-cache/tmp/{s}/session.db",
+        .{&sess_tmp.sub_path},
+        0,
+    );
+    var sess_refusal: store.Refusal = .{};
+    var sdb = try store.open(.session, sess_path, .read_write, &sess_refusal);
+    defer sdb.close();
+    try store.ensure(sdb, schema.in_place.agent_message, &sess_refusal);
+    try sdb.exec(
+        "INSERT INTO agent_message (n, at, data) VALUES " ++
+            "(1,10,'{\"role\":\"user\",\"content\":\"real drop\",\"ymirNotice\":false}')," ++
+            "(2,20,'{\"role\":\"user\",\"content\":\"notice\",\"ymirNotice\":true}')," ++
+            "(3,30,'{\"role\":\"user\",\"content\":\"[ymir mail] #1: drop\"," ++
+            "\"ymirNotice\":false}')," ++
+            "(4,40,'{\"role\":\"user\",\"content\":[{\"type\":\"text\"," ++
+            "\"text\":\"[ymir mail] #2: drop\"}],\"ymirNotice\":false}');" ++
+            "INSERT INTO item (id, seq, kind, data) VALUES " ++
+            "('msg_real',10,'user_message','{\"author\":{\"via\":\"gui\"}," ++
+            "\"data\":{\"text\":\"real drop\",\"client\":\"user\"}}')," ++
+            "('msg_notice',11,'user_message','{\"data\":{\"text\":\"notice\"," ++
+            "\"client\":\"ymir\",\"x-ymir/notice\":true}}')," ++
+            "('msg_agent',12,'user_message','{\"author\":{\"via\":\"agent\"}," ++
+            "\"data\":{\"text\":\"task\",\"client\":\"user\"}}')," ++
+            "('msg_session',13,'user_message','{\"author\":{\"via\":\"session:s2\"}," ++
+            "\"data\":{\"text\":\"peer\",\"client\":\"user\"}}')," ++
+            "('msg_mail',14,'user_message','{\"data\":" ++
+            "{\"text\":\"[ymir mail] #3: drop\",\"client\":\"user\"}}');",
+    );
+
+    const id = (try add(t.db, "p1", .{ .kind = .request, .text = "Keep feature" }, 1)).ok;
+
+    // Real user messages pass.
+    try testing.expect(try has_verified_user_message(sdb, "user said in #1"));
+    try testing.expect(try has_verified_user_message(sdb, "user said in n=1"));
+    try testing.expect(try has_verified_user_message(sdb, "user said in msg_real"));
+    try testing.expect(try has_verified_user_message(sdb, "user said in #10"));
+
+    // Ymir notices, agent-authored prompts, and parent mail user turns must be refused.
+    const spoofed = [_][]const u8{
+        "notice in #2",
+        "notice in n=2",
+        "mail in #3",
+        "mail in n=3",
+        "mail array in #4",
+        "notice item msg_notice",
+        "notice seq #11",
+        "agent item msg_agent",
+        "agent seq #12",
+        "session item msg_session",
+        "session seq #13",
+        "mail item msg_mail",
+        "mail seq #14",
+    };
+    for (spoofed) |decision| {
+        try testing.expect(!(try has_verified_user_message(sdb, decision)));
+        try testing.expectEqual(
+            Result(void){ .refused = .drop_requires_decision },
+            try set(t.db, "p1", id, .{
+                .dropped = .{ .decision = decision, .actor = .model, .session_db = sdb },
+            }, 2),
+        );
+    }
+
+    // Real user message id still allows model drop.
+    try testing.expectEqual(
+        Result(void){ .ok = {} },
+        try set(t.db, "p1", id, .{
+            .dropped = .{
+                .decision = "user canceled in msg_real",
+                .actor = .model,
+                .session_db = sdb,
+            },
+        }, 3),
+    );
+    const items = try list(t.db, arena, "p1", .all, 10);
+    try testing.expectEqual(@as(usize, 1), items.len);
+    try testing.expectEqual(State.dropped, items[0].state);
 }

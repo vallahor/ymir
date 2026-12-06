@@ -489,8 +489,7 @@ fn command_rest(text: []const u8, command: []const u8) ?[]const u8 {
 
 /// An agent wrote the text: a worker's task, or a message of another session.
 fn agent_author(author: protocol.Author) bool {
-    return std.mem.eql(u8, author.via, AGENT_VIA) or
-        std.mem.startsWith(u8, author.via, SESSION_VIA_PREFIX);
+    return author.is_agent();
 }
 
 pub const OpenError = error{
@@ -3905,7 +3904,12 @@ fn backlog_refused(
                 "rejected, done, blocked, queued, in_lane, dropped or all)",
             .{item},
         )),
-        .empty_text, .too_long, .drop_requires_decision, .user_only => runner.reply_kind(
+        .empty_text,
+        .too_long,
+        .drop_requires_decision,
+        .user_only,
+        .said_host_only,
+        => runner.reply_kind(
             id,
             .invalid_params,
             refusal.text(),
