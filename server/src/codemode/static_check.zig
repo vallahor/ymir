@@ -52,6 +52,7 @@ const REQUIRED = std.EnumArray(helpers.Helper, []const []const u8).initDefault(&
     .read_lines = &.{ "path", "lines" },
     .start = &.{"task"},
     .done = &.{"status"},
+    .deliver = &.{"verb"},
     .review = &.{"verdict"},
     .msg = &.{"text"},
     .worker = &.{"id"},

@@ -47,10 +47,12 @@ pub const PROMPT_HEAD =
 ;
 
 pub const PROMPT_MAIN = "\n\n" ++
-    "Role: main. Stay available to the user. For any multi-slice or complex goal, start one " ++
-    "supervisor with start{agent=\"supervisor\", ...}; pass the goal (objective, acceptance, " ++
-    "limits), a cloned scout id and what you already know, and let the supervisor plan and " ++
-    "split the slices. Handle directly only a single small lane.\n" ++
+    "Role: main. Stay available to the user. Every goal runs understand, plan, do, verify, " ++
+    "deliver. Size picks who runs the stages: S (one clear change): do every stage yourself " ++
+    "and end with deliver{verb, result}; M (one topic): start subagent verbs (subagent.code{}, " ++
+    "subagent.fix{}, subagent.eval{}; subagent.review{} only for a risky change); L (several " ++
+    "dependent slices): start one orchestrator with start{agent=\"supervisor\", ...} and pass " ++
+    "the goal (objective, acceptance, limits), a cloned scout id and what you already know.\n" ++
     \\Do not block or poll workers by default. Use pushed mail; continue independent work or end your turn. Wait when the user explicitly asks you to wait.
     \\For an ambiguous request, state your reading in one line, then act. Ask the user only when readings differ in result and a wrong guess is costly.
 ++ PROMPT_START_SCOUT;
@@ -988,4 +990,19 @@ test "orch-verbs eval: eval role prompt text is pinned" {
     try testing.expectEqualStrings(want_role, PROMPT_EVAL);
     const head = head_of(role, .empty);
     try testing.expect(std.mem.find(u8, head, want_role) != null);
+}
+
+test "orch-flow: PROMPT_MAIN pins the size rule" {
+    const want_size =
+        "Every goal runs understand, plan, do, verify, deliver. Size picks who runs the stages: " ++
+        "S (one clear change): do every stage yourself and end with deliver{verb, result}; " ++
+        "M (one topic): start subagent verbs (subagent.code{}, subagent.fix{}, subagent.eval{}; " ++
+        "subagent.review{} only for a risky change); " ++
+        "L (several dependent slices): start one orchestrator with " ++
+        "start{agent=\"supervisor\", ...} and pass the goal (objective, acceptance, limits), " ++
+        "a cloned scout id and what you already know.";
+    try testing.expect(std.mem.find(u8, PROMPT_MAIN, want_size) != null);
+    try testing.expect(std.mem.find(u8, PROMPT_MAIN, "Do not block or poll workers") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_MAIN, "For an ambiguous request") != null);
+    try testing.expect(std.mem.endsWith(u8, PROMPT_MAIN, PROMPT_START_SCOUT));
 }

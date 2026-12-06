@@ -100,6 +100,7 @@ pub const Helper = enum {
     wait_workers,
     done,
     report,
+    deliver,
     decide,
     decisions,
     ask_user,
@@ -138,6 +139,7 @@ pub const COORDINATION = [_]Helper{
     .wait_workers,
     .done,
     .report,
+    .deliver,
     .decide,
     .backlog,
     .branch,
@@ -582,6 +584,19 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
             "dirty, no_changes, at, line, red_green, kind, result}",
     },
+    .deliver = .{
+        .fields = &.{
+            "verb",         "result",   "status",           "summary",   "text",
+            "checks",       "issues",   "not_checked",      "red_green", "red_green_verify",
+            "text_changes", "cause",    "answer",           "findings",  "open_questions",
+            "doc_path",     "slices",   "decisions_needed", "verdict",   "blockers",
+            "notes",        "criteria", "rework",
+        },
+        .usage = "deliver{verb, status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, " ++
+            "result?}",
+        .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
+            "dirty, no_changes, at, line, red_green, kind, result}",
+    },
     .decide = .{
         .fields = &.{ "what", "why", "evidence", "result", "step", "plan", "id" },
         .usage = "decide{what, why, evidence, result?, step?} or decide{id, result}",
@@ -668,6 +683,12 @@ pub const Coordination = struct {
     claims: ?*const fn (*anyopaque, Allocator) Allocator.Error!?[]const []const u8 = null,
     /// The worker run's merge base (wt_base); empty when unknown.
     base: ?*const fn (*anyopaque, Allocator) Allocator.Error![]const u8 = null,
+    /// Open an inline stage for a main/oracle caller on subagent.<verb>{inline=true}.
+    inline_stage_open: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        kind: @import("../workers/run.zig").TaskKind,
+    ) Allocator.Error!?[]const u8 = null,
 };
 
 // ---- the native helpers
@@ -919,6 +940,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .wait_workers = null,
     .done = null,
     .report = null,
+    .deliver = null,
     .decide = null,
     .decisions = null,
     .ask_user = null,
@@ -1375,6 +1397,7 @@ fn required_of(ev: *Eval, helper: Helper, t: TableId) []const Required {
         .msg => &.{.{ .field = "text" }},
         .query => &.{.{ .field = "from" }},
         .done, .report => &.{.{ .field = "status" }},
+        .deliver => &.{.{ .field = "verb" }},
         // schema=true lists the tables and needs no query.
         .db => if (value.truthy(get(ev, t, "schema")))
             &.{}
@@ -1418,6 +1441,7 @@ fn fail_at(
     const form: ?[]const u8 = switch (helper) {
         .done => DONE_FORM,
         .report => REPORT_FORM,
+        .deliver => DELIVER_FORM,
         else => null,
     };
     const msg = if (form) |whole|
@@ -1434,6 +1458,10 @@ const REPORT_FORM = "report{status=\"pass\"|\"issues\"|\"blocked\", summary=\"..
 const DONE_FORM = "done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
     "checks={{cmd=\"./test.sh\", exit=0}} or {{n=1, pass=true}}, issues={\"...\"}, " ++
     "not_checked={\"...\"}}";
+
+const DELIVER_FORM = "deliver{verb=\"code\"|\"fix\"|\"investigate\"|\"design\"|\"docs\"|" ++
+    "\"review\"|\"eval\", status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
+    "checks={{cmd=\"./test.sh\", exit=0}}, result={...}}";
 
 /// The compatibility calls have their own required fields and positional forms.
 fn reference_coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!Value {

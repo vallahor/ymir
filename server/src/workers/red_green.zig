@@ -229,12 +229,24 @@ pub fn save(db: store.Db, arena: Allocator, run: []const u8, at: i64, record: Re
 }
 
 pub fn read(db: store.Db, arena: Allocator, run: []const u8) ![]const Record {
+    return read_since(db, arena, run, 0, 0);
+}
+
+pub fn read_since(
+    db: store.Db,
+    arena: Allocator,
+    run: []const u8,
+    after_rowid: i64,
+    since_ms: i64,
+) ![]const Record {
     try ensure(db);
     var query = try db.prepare("SELECT data FROM (SELECT rowid, data FROM run_test " ++
-        "WHERE run = ?1 ORDER BY rowid DESC LIMIT ?2) ORDER BY rowid");
+        "WHERE run = ?1 AND rowid > ?2 AND at >= ?3 ORDER BY rowid DESC LIMIT ?4) ORDER BY rowid");
     defer query.finalize();
     try query.bind_text(1, run);
-    try query.bind_int(2, RECORDS_MAX);
+    try query.bind_int(2, after_rowid);
+    try query.bind_int(3, since_ms);
+    try query.bind_int(4, RECORDS_MAX);
     var records: std.ArrayList(Record) = .empty;
     while (try query.step()) {
         const record = std.json.parseFromSliceLeaky(Record, arena, query.column_text(0), .{
@@ -250,6 +262,7 @@ pub fn read(db: store.Db, arena: Allocator, run: []const u8) ![]const Record {
 }
 
 pub fn tree_state(arena: Allocator, io: std.Io, cwd: []const u8) Allocator.Error![]const u8 {
+    if (cwd.len == 0) return "";
     const head = (try git(arena, io, cwd, &.{ "rev-parse", "HEAD" })) orelse return "";
     const sha = std.mem.trim(u8, head, SPACE);
     const diff = (try git(arena, io, cwd, &.{ "diff", "HEAD" })) orelse "";
@@ -346,6 +359,26 @@ pub fn history(
         return .{ .stale = try arena.print("{s}; the code changed since", .{detail}) };
     }
     return .{ .missing = if (last_red == null) "no red run recorded" else "a red run recorded, no green run after an edit" };
+}
+
+/// Non-git stage fallback for inline `deliver{}`: accepts a recorded red run followed by a
+/// recorded green run within the open stage when no git checkout exists.
+pub fn stage_history_nongit(records: []const Record, test_name: Named) History {
+    var saw_red = false;
+    var verified_green = false;
+    for (records) |record| {
+        if (red(record, test_name)) {
+            saw_red = true;
+            verified_green = false;
+            continue;
+        }
+        if (saw_red and green(record, test_name)) {
+            verified_green = true;
+        }
+    }
+    if (verified_green) return .{ .verified = "red then green in stage (no git checkout)" };
+    if (saw_red) return .{ .missing = "a red run recorded, no green run after it in stage" };
+    return .{ .missing = "no red run recorded" };
 }
 
 pub fn write_result_line(w: *std.Io.Writer, evidence: []const Evidence) std.Io.Writer.Error!void {
