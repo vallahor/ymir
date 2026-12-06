@@ -2727,7 +2727,19 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             if (req.kind != .start) return .{ .ok = false, .@"error" = "unsupported request" };
             const run = req.run orelse return .{ .ok = false, .@"error" = "start needs a run" };
             if (run.id.len == 0) return .{ .ok = false, .@"error" = "start needs a run id" };
-            if (self.scheduler.actor.find(run.id) != null) {
+            if (self.scheduler.actor.find(run.id)) |ci| {
+                const existing = self.scheduler.actor.get(ci);
+                if (!std.mem.eql(u8, existing.parent, self.owner)) {
+                    return .{ .ok = false, .@"error" = "run id belongs to another parent" };
+                }
+                return .{ .ok = true, .id = run.id };
+            }
+            if (try db_module.run_get(self.scheduler.db, self.scheduler.gpa, run.id)) |found| {
+                var r = found;
+                defer r.deinit(self.scheduler.gpa);
+                if (!std.mem.eql(u8, r.parent, self.owner)) {
+                    return .{ .ok = false, .@"error" = "run id belongs to another parent" };
+                }
                 return .{ .ok = true, .id = run.id };
             }
             const owned = try run.clone(self.scheduler.gpa);
@@ -2756,7 +2768,24 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         ) workflow_runtime.CallbackError!workflow_runtime.StartResult {
             const self: *@This() = @ptrCast(@alignCast(raw));
             // Idempotent: if the deterministic request_run_id already exists, return it.
-            if (self.scheduler.actor.find(spec.id) != null) {
+            if (self.scheduler.actor.find(spec.id)) |ci| {
+                const existing = self.scheduler.actor.get(ci);
+                if (!std.mem.eql(u8, existing.parent, self.owner)) {
+                    return .{ .refused = "run id belongs to another parent" };
+                }
+                return .{ .ok = try arena.dupe(u8, spec.id) };
+            }
+            const persisted = db_module.run_get(
+                self.scheduler.db,
+                self.scheduler.gpa,
+                spec.id,
+            ) catch |e| return map_err(e);
+            if (persisted) |found| {
+                var r = found;
+                defer r.deinit(self.scheduler.gpa);
+                if (!std.mem.eql(u8, r.parent, self.owner)) {
+                    return .{ .refused = "run id belongs to another parent" };
+                }
                 return .{ .ok = try arena.dupe(u8, spec.id) };
             }
             var coord: Coordinator = .{
@@ -2862,6 +2891,19 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             for (self.scheduler.actor.entries.items) |entry| {
                 if (!std.mem.eql(u8, entry.run.parent, self.owner)) continue;
                 try list.append(arena, try self.build_child_status(arena, &entry.run));
+            }
+            const persisted = db_module.run_load_children(
+                self.scheduler.db,
+                self.scheduler.gpa,
+                self.owner,
+            ) catch |e| return map_err(e);
+            defer {
+                for (persisted) |*r| r.deinit(self.scheduler.gpa);
+                self.scheduler.gpa.free(persisted);
+            }
+            for (persisted) |*r| {
+                if (self.scheduler.actor.find(r.id) != null) continue;
+                try list.append(arena, try self.build_child_status(arena, r));
             }
             return list.items;
         }
