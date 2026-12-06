@@ -936,9 +936,14 @@ failed, is not recorded.
 | `bundle` | Git bundle written before branch deletion (`ROOT/.ymir/local/runs/<id>/branch.bundle`). |
 
 **Path form.** Filesystem kinds (`worktree`, `run_folder`, `run_out`, `scratch`, `bundle`) store an absolute
-path without resolving symlinks on the leaf component (`run_out` and `scratch` use the runner's resolved
-project root). The `branch` kind stores the git branch name without the `refs/heads/` prefix (for example
-`ymir/<id>`).
+path rooted at the project root as opened (`ROOT`), without resolving symlinks on `ROOT` or on any child
+component. All filesystem kinds share the same `ROOT` prefix (runner sites that resolve `ROOT` for sandbox
+grants rebase the recorded path back to `ROOT`), so cleanup can relate `run_folder`, `run_out`, `scratch`,
+`worktree`, and `bundle` even when `ROOT` is a symlink. The `branch` kind stores the git branch name without
+the `refs/heads/` prefix (for example `ymir/<id>`).
+
+**Scratch removal.** The engine has no scratch-removal site yet: `scratch` folders stay on disk and their
+rows remain open (`removed_at IS NULL`) until the cleanup lane consumes `created_path` and removes them.
 
 **Read routes.** Supervisors and tools read the table through `query{from="created"}`
 (`server/src/workers/query.zig`), scoped to the caller's session tree like `runs`, with filters on `run`,

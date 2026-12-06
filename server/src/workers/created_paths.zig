@@ -114,27 +114,13 @@ pub fn mark_removed(
 
 /// Lists all open (`removed_at IS NULL`) created paths of `run_id` in creation order.
 pub fn list_open(db: Db, arena: Allocator, run_id: []const u8) Error![]Row {
-    return list_rows(db, arena, run_id, true);
-}
-
-/// Lists all created paths (open and removed) of `run_id` in creation order.
-pub fn list_all(db: Db, arena: Allocator, run_id: []const u8) Error![]Row {
-    return list_rows(db, arena, run_id, false);
-}
-
-fn list_rows(db: Db, arena: Allocator, run_id: []const u8, open_only: bool) Error![]Row {
     if (run_id.len == 0) return &.{};
     if (!try table_exists(db)) return &.{};
-    const sql: [:0]const u8 = if (open_only)
+    var stmt = try db.prepare(
         \\SELECT run, kind, path, created_at, removed_at FROM created_path
         \\ WHERE run = ?1 AND removed_at IS NULL
         \\ ORDER BY created_at, kind, path LIMIT ?2
-    else
-        \\SELECT run, kind, path, created_at, removed_at FROM created_path
-        \\ WHERE run = ?1
-        \\ ORDER BY created_at, kind, path LIMIT ?2
-    ;
-    var stmt = try db.prepare(sql);
+    );
     defer stmt.finalize();
     try stmt.bind_text(1, run_id);
     try stmt.bind_int(2, ROWS_MAX);
@@ -155,6 +141,23 @@ fn list_rows(db: Db, arena: Allocator, run_id: []const u8, open_only: bool) Erro
     return rows.toOwnedSlice(arena);
 }
 
+/// Rewrites a leading `real_path(project_root)` prefix back to `project_root` so runner sites that
+/// resolve the project root for sandbox grants record the same unresolved root form as host sites.
+fn rebase_to_project_root(
+    alloc: Allocator,
+    io: Io,
+    project_root: []const u8,
+    path: []const u8,
+) []const u8 {
+    const real_root = paths.real_path(alloc, io, project_root) catch return path;
+    if (std.mem.eql(u8, real_root, project_root)) return path;
+    if (!std.mem.startsWith(u8, path, real_root)) return path;
+    const rest = path[real_root.len..];
+    if (rest.len == 0) return project_root;
+    if (rest[0] != '/' and rest[0] != '\\') return path;
+    return std.mem.concat(alloc, u8, &.{ project_root, rest }) catch path;
+}
+
 /// Opens `<project_root>/.ymir/local/project.db` when it exists and records one created path.
 /// Intended for runner sites that do not hold a long-lived `project.db` handle.
 pub fn record_in_project(
@@ -166,7 +169,7 @@ pub fn record_in_project(
     now_ms: i64,
 ) void {
     if (project_root.len == 0 or run_id.len == 0 or path.len == 0) return;
-    var buf: [paths.PATH_BYTES_MAX + 64]u8 = undefined;
+    var buf: [paths.PATH_BYTES_MAX * 4 + 128]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buf);
     const alloc = fixed.allocator();
     const db_path = paths.project_file(
@@ -178,13 +181,17 @@ pub fn record_in_project(
     // Only write into an existing project.db so standalone tests stay clean.
     Io.Dir.cwd().access(io, db_path, .{}) catch return;
     const db_path_z = alloc.dupeSentinel(u8, db_path, 0) catch return;
+    const record_path = if (kind == .branch)
+        path
+    else
+        rebase_to_project_root(alloc, io, project_root, path);
     var refusal: store.Refusal = .{};
     var db = store.open(.project, db_path_z, .read_write, &refusal) catch |err| {
         std.log.warn("workers: created_paths open for {s} failed: {t}", .{ run_id, err });
         return;
     };
     defer db.close();
-    record(db, run_id, kind, path, now_ms) catch |err| {
+    record(db, run_id, kind, record_path, now_ms) catch |err| {
         std.log.warn("workers: created_paths record {t} for {s}: {t}", .{ kind, run_id, err });
     };
 }

@@ -17443,7 +17443,7 @@ test "runner process: ensure_run_out_dir records run_out and scratch" {
     try std.Io.Dir.cwd().createDirPath(io, scratch_pre);
     create_scratch_dir_recorded(io, root, "yw_pre", scratch_pre, 2001);
 
-    const pre_rows = try created_paths.list_all(db, arena, "yw_pre");
+    const pre_rows = try created_paths.list_open(db, arena, "yw_pre");
     try testing.expectEqual(@as(usize, 0), pre_rows.len);
 
     // 3. Failed run_out (symlink) records nothing.
@@ -17453,8 +17453,56 @@ test "runner process: ensure_run_out_dir records run_out and scratch" {
     const out_bad = try std.fs.path.join(arena, &.{ root, ".ymir/local/runs/yw_bad/out" });
     const bad = prepare_run_out_dir_recorded(io, root, "yw_bad", out_bad, 3000);
     try testing.expectEqualStrings("", bad);
-    const bad_rows = try created_paths.list_all(db, arena, "yw_bad");
+    const bad_rows = try created_paths.list_open(db, arena, "yw_bad");
     try testing.expectEqual(@as(usize, 0), bad_rows.len);
+}
+
+test "runner process: ensure_run_out_dir and scratch share unresolved root on symlinked project" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const real_root = try std.fs.path.join(arena, &.{ base, "real_proj" });
+    const link_root = try std.fs.path.join(arena, &.{ base, "link_proj" });
+    const local_dir = try std.fs.path.join(arena, &.{ real_root, ".ymir/local" });
+    try std.Io.Dir.cwd().createDirPath(io, local_dir);
+    try std.Io.Dir.cwd().symLink(io, real_root, link_root, .{ .is_directory = true });
+
+    const db_path = try std.fs.path.joinZ(arena, &.{ real_root, ".ymir/local/project.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    // Runner resolves link_root -> real_root for sandbox grants, while recording under link_root.
+    const scratch_project = try paths.real_path(arena, io, link_root);
+    const out_real = try std.fs.path.join(arena, &.{
+        try paths.run_file(arena, .native, scratch_project, .run, "yw_sym"),
+        "out",
+    });
+    const scratch_real = try paths.run_file(arena, .native, scratch_project, .scratch, "yw_sym");
+    const run_folder_link = try paths.run_file(arena, .native, link_root, .run, "yw_sym");
+
+    created_paths.record_in_project(io, link_root, "yw_sym", .run_folder, run_folder_link, 999);
+    const got_out = prepare_run_out_dir_recorded(io, link_root, "yw_sym", out_real, 1000);
+    try testing.expectEqualStrings(out_real, got_out);
+    create_scratch_dir_recorded(io, link_root, "yw_sym", scratch_real, 1001);
+
+    const rows = try created_paths.list_open(db, arena, "yw_sym");
+    try testing.expectEqual(@as(usize, 3), rows.len);
+    const expected_out = try std.fs.path.join(arena, &.{ run_folder_link, "out" });
+    const expected_scratch = try paths.run_file(arena, .native, link_root, .scratch, "yw_sym");
+    try testing.expectEqual(created_paths.Kind.run_folder, rows[0].kind);
+    try testing.expectEqualStrings(run_folder_link, rows[0].path);
+    try testing.expectEqual(created_paths.Kind.run_out, rows[1].kind);
+    try testing.expectEqualStrings(expected_out, rows[1].path);
+    try testing.expectEqual(created_paths.Kind.scratch, rows[2].kind);
+    try testing.expectEqualStrings(expected_scratch, rows[2].path);
 }
 
 fn attach_backlog_project(

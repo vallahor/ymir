@@ -74,6 +74,32 @@ fn init_git_repo(io: Io, gpa: std.mem.Allocator, root: []const u8) !void {
     try git_run(io, gpa, root, &.{ "commit", "-q", "-m", "init" });
 }
 
+fn list_all_for_test(
+    db: created_paths.Db,
+    arena: std.mem.Allocator,
+    run_id: []const u8,
+) ![]created_paths.Row {
+    var stmt = try db.prepare(
+        \\SELECT run, kind, path, created_at, removed_at FROM created_path
+        \\ WHERE run = ?1 ORDER BY created_at, kind, path
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, run_id);
+    var rows: std.ArrayList(created_paths.Row) = .empty;
+    while (try stmt.step()) {
+        const kind = try created_paths.Kind.parse(stmt.column_text(1));
+        const removed_at: ?i64 = if (stmt.column_type(4) == .null) null else stmt.column_int(4);
+        try rows.append(arena, .{
+            .run = try arena.dupe(u8, stmt.column_text(0)),
+            .kind = kind,
+            .path = try arena.dupe(u8, stmt.column_text(2)),
+            .created_at = stmt.column_int(3),
+            .removed_at = removed_at,
+        });
+    }
+    return rows.toOwnedSlice(arena);
+}
+
 test "created paths: C1 table schema, uniqueness on (run, kind, path), and C6 enum parse" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -172,7 +198,7 @@ test "created paths: C2 prep records new tree/branch, skips existing/fail" {
     try testing.expectEqual(@as(usize, 2), exec.count);
     try prep.finish(&scheduler, exec.tokens[1]);
 
-    const exist_rows = try created_paths.list_all(db, arena, "yw_exist");
+    const exist_rows = try list_all_for_test(db, arena, "yw_exist");
     try testing.expectEqual(@as(usize, 0), exist_rows.len);
 
     // 3. Failed prep (non-worktree plain folder blocks worktree add): records nothing.
@@ -189,7 +215,7 @@ test "created paths: C2 prep records new tree/branch, skips existing/fail" {
     try testing.expectEqual(@as(usize, 3), exec.count);
     try prep.finish(&scheduler, exec.tokens[2]);
 
-    const fail_rows = try created_paths.list_all(db, arena, "yw_fail");
+    const fail_rows = try list_all_for_test(db, arena, "yw_fail");
     try testing.expectEqual(@as(usize, 0), fail_rows.len);
 }
 
@@ -263,7 +289,7 @@ test "created paths: C3 removals set removed_at for tree, branch, bundle, folder
     try cleaner.finish(&scheduler, clean_exec.tokens[0]);
 
     // Worktree, branch, and worktree run_folder should be marked removed; bundle should be open!
-    const after_clean = try created_paths.list_all(db, arena, "yw_c3");
+    const after_clean = try list_all_for_test(db, arena, "yw_c3");
     var saw_wt_removed = false;
     var saw_branch_removed = false;
     var saw_wt_run_removed = false;
@@ -290,7 +316,7 @@ test "created paths: C3 removals set removed_at for tree, branch, bundle, folder
     // Mark merged -> deletes bundle and sets removed_at on bundle.
     clock.wall += 5_000;
     try testing.expect(try branch_ledger.mark_merged(db, io, "yw_c3", clock.wall));
-    const after_merge = try created_paths.list_all(db, arena, "yw_c3");
+    const after_merge = try list_all_for_test(db, arena, "yw_c3");
     var saw_bundle_removed = false;
     for (after_merge) |row| {
         if (row.kind == .bundle and std.mem.eql(u8, row.path, bundle_path)) {
@@ -337,7 +363,7 @@ test "created paths: C3 removals set removed_at for tree, branch, bundle, folder
     try testing.expectEqual(@as(u32, 1), purged.folders.folders);
     const open_after_purge = try created_paths.list_open(db, arena, purge_id);
     try testing.expectEqual(@as(usize, 0), open_after_purge.len);
-    const all_after_purge = try created_paths.list_all(db, arena, purge_id);
+    const all_after_purge = try list_all_for_test(db, arena, purge_id);
     try testing.expectEqual(@as(usize, 1), all_after_purge.len);
     try testing.expectEqual(purge_now, all_after_purge[0].removed_at.?);
 }
