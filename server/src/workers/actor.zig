@@ -119,6 +119,8 @@ pub const Config = struct {
     slots_max: u32 = 8,
     /// Runs one session's tree runs at the same time.
     session_slots_max: u32 = 4,
+    /// Supervisors that hold a process at the same time, separate from worker slots.
+    supervisor_slots_max: u32 = 4,
     /// Automatic restarts of a transient run in `restart_window_ms`.
     restart_max: u32 = 2,
     restart_window_ms: i64 = 10 * 60 * 1000,
@@ -1435,7 +1437,8 @@ fn tree_max(actor: *const Actor, session: []const u8) ?u32 {
 fn running_in(actor: *Actor, session: []const u8) u32 {
     var count: u32 = 0;
     for (0..actor.entries.items.len) |i| {
-        if (actor.get(@intCast(i)).state != .running) continue;
+        const run = actor.get(@intCast(i));
+        if (run.state != .running or run.role == .supervisor) continue;
         if (std.mem.eql(u8, actor.session_of(@intCast(i)), session)) count += 1;
     }
     return count;
@@ -1448,9 +1451,15 @@ fn needs_retained_check(run: *const Run) bool {
 /// Queued runs take free slots in creation order. A run that needs a worktree is
 /// prepared first, off the request path; it holds no slot while git works.
 fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
-    var running: u32 = 0;
+    var running_workers: u32 = 0;
+    var running_supervisors: u32 = 0;
     for (actor.entries.items) |entry| {
-        if (entry.run.state == .running) running += 1;
+        if (entry.run.state != .running) continue;
+        if (entry.run.role == .supervisor) {
+            running_supervisors += 1;
+        } else {
+            running_workers += 1;
+        }
     }
     for (actor.entries.items, 0..) |*entry, i| {
         const index: u32 = @intCast(i);
@@ -1466,9 +1475,14 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         }
         const session = actor.session_of(index);
         // The limit that holds the run, and its value: the status text names both.
-        const hold: struct { run_module.Held, u32 } = if (actor.tree_max(session)) |max|
+        const hold: struct { run_module.Held, u32 } = if (run.role == .supervisor)
+            (if (running_supervisors >= actor.config.supervisor_slots_max)
+                .{ .supervisor, actor.config.supervisor_slots_max }
+            else
+                .{ .none, 0 })
+        else if (actor.tree_max(session)) |max|
             (if (actor.running_in(session) >= max) .{ .tree, max } else .{ .none, 0 })
-        else if (running >= actor.config.slots_max)
+        else if (running_workers >= actor.config.slots_max)
             .{ .global, actor.config.slots_max }
         else if (actor.running_in(session) >= actor.config.session_slots_max)
             .{ .session, actor.config.session_slots_max }
@@ -1511,7 +1525,11 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         entry.idle_notice_sent = false;
         entry.tick_ms = now_ms;
         run.attempts += 1;
-        running += 1;
+        if (run.role == .supervisor) {
+            running_supervisors += 1;
+        } else {
+            running_workers += 1;
+        }
         try out.add(.{ .persist = index });
         try out.add(.{ .spawn = index });
     }

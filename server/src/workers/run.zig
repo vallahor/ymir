@@ -348,6 +348,8 @@ pub const Usage = struct {
     cache_write: i64 = 0,
     /// Provider-reported USD; calls with no reported cost add nothing.
     cost: f64 = 0,
+    /// Estimated USD from tokens x model_price; null when unpriced.
+    cost_estimate: ?f64 = null,
     /// Model calls in the sum.
     calls: u32 = 0,
 
@@ -357,6 +359,9 @@ pub const Usage = struct {
         usage.cache_read += other.cache_read;
         usage.cache_write += other.cache_write;
         usage.cost += other.cost;
+        if (other.cost_estimate) |est| {
+            usage.cost_estimate = (usage.cost_estimate orelse 0) + est;
+        }
         usage.calls += other.calls;
     }
 };
@@ -387,6 +392,7 @@ pub const Held = enum {
     global,
     session,
     tree,
+    supervisor,
 
     pub const jsonParse = RowTagParser(Held, .none).parse;
 };
@@ -825,8 +831,12 @@ pub const Run = struct {
     output: i64 = 0,
     cache_read: i64 = 0,
     cache_write: i64 = 0,
-    /// Provider-reported USD: data only; only a limit plugin acts on it.
+    /// Provider-reported USD: kept readable for old rows; synced with `cost_reported`.
     cost: f64 = 0,
+    /// Provider-reported USD: data only; only a limit plugin acts on it.
+    cost_reported: f64 = 0,
+    /// Estimated USD from tokens x model_price; null when unpriced.
+    cost_estimate: ?f64 = null,
     /// Model calls of all its attempts.
     calls: u32 = 0,
     /// The tokens of its last single model call (input, cache read and write, output): the
@@ -901,7 +911,8 @@ pub const Run = struct {
             .output = run.output,
             .cache_read = run.cache_read,
             .cache_write = run.cache_write,
-            .cost = run.cost,
+            .cost = if (run.cost_reported > 0) run.cost_reported else run.cost,
+            .cost_estimate = run.cost_estimate,
             .calls = run.calls,
         };
     }
@@ -915,6 +926,8 @@ pub const Run = struct {
         run.cache_read = total.cache_read;
         run.cache_write = total.cache_write;
         run.cost = total.cost;
+        run.cost_reported = total.cost;
+        run.cost_estimate = total.cost_estimate;
         run.calls = total.calls;
     }
 
@@ -980,7 +993,7 @@ pub const Run = struct {
     pub fn decode(gpa: std.mem.Allocator, data: []const u8) error{ OutOfMemory, BadRow }!Run {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
-        const parsed = std.json.parseFromSliceLeaky(
+        var parsed = std.json.parseFromSliceLeaky(
             Run,
             arena.allocator(),
             data,
@@ -989,6 +1002,8 @@ pub const Run = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.BadRow,
         };
+        if (parsed.cost_reported == 0 and parsed.cost > 0) parsed.cost_reported = parsed.cost;
+        if (parsed.cost == 0 and parsed.cost_reported > 0) parsed.cost = parsed.cost_reported;
         return parsed.clone(gpa);
     }
 
@@ -1010,6 +1025,21 @@ pub const Run = struct {
         return "";
     }
 };
+
+pub const ModelParts = struct {
+    provider: []const u8,
+    model: []const u8,
+};
+
+/// Splits `"provider/model"` on its first `'/'`. Without a slash, `provider` is empty.
+pub fn split_model(spec: []const u8) ModelParts {
+    const slash = std.mem.findScalar(u8, spec, '/') orelse return .{
+        .provider = "",
+        .model = spec,
+    };
+    if (slash == 0 or slash + 1 >= spec.len) return .{ .provider = "", .model = spec };
+    return .{ .provider = spec[0..slash], .model = spec[slash + 1 ..] };
+}
 
 /// A run id: `yw_` and 16 hex digits.
 pub fn new_id(buffer: *[19]u8, random: u64) []const u8 {

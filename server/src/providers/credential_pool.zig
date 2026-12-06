@@ -66,6 +66,7 @@ pub const Error = sqlite.Error || Allocator.Error || error{
     TooManyTargets,
     KeyTooLong,
     CorruptEnum,
+    SlotConflict,
 };
 
 /// Backing authentication type of a credential slot.
@@ -648,7 +649,13 @@ pub const CredentialPool = struct {
         try pool.db.begin_immediate();
         errdefer pool.db.rollback();
 
-        if (!try slot_exists(pool.db, input.id)) {
+        if (try existing_slot_identity(pool.db, input.id)) |existing| {
+            if (!std.mem.eql(u8, existing.provider(), input.provider) or
+                existing.kind != input.kind)
+            {
+                return error.SlotConflict;
+            }
+        } else {
             const count = try count_slots(pool.db);
             if (count >= SLOTS_MAX) return error.TooManySlots;
         }
@@ -1761,29 +1768,88 @@ fn slice_contains_secret(items: []const []const u8, needle: []const u8) bool {
     return false;
 }
 
+const ExistingIdentity = struct {
+    provider_bytes: [PROVIDER_BYTES_MAX]u8 = undefined,
+    provider_len: u8 = 0,
+    kind: SlotKind,
+
+    fn provider(self: *const ExistingIdentity) []const u8 {
+        return self.provider_bytes[0..self.provider_len];
+    }
+};
+
+fn existing_slot_identity(db: sqlite.Db, id: []const u8) Error!?ExistingIdentity {
+    var stmt = try db.prepare("SELECT provider, kind FROM credential_slot WHERE id = ?1 LIMIT 1");
+    defer stmt.finalize();
+    try stmt.bind_text(1, id);
+    if (!try stmt.step()) return null;
+    const prov = stmt.column_text(0);
+    if (prov.len > PROVIDER_BYTES_MAX) return error.InvalidSlot;
+    const kind = SlotKind.parse(stmt.column_text(1)) orelse return error.CorruptEnum;
+    var out: ExistingIdentity = .{ .kind = kind };
+    @memcpy(out.provider_bytes[0..prov.len], prov);
+    out.provider_len = @intCast(prov.len);
+    return out;
+}
+
+/// Built-in provider routes not in `descriptor.BUILT_IN` (subscription plugins and CLI runners).
+pub const BuiltinRouteProvider = enum(u8) {
+    claude_subscription,
+    claude_code,
+    openai_chatgpt,
+    openai_codex,
+    antigravity,
+
+    const BY_ID: std.StaticStringMap(BuiltinRouteProvider) = .initComptime(.{
+        .{ "claude-subscription", .claude_subscription },
+        .{ "claude-code", .claude_code },
+        .{ "openai-chatgpt", .openai_chatgpt },
+        .{ "openai-codex", .openai_codex },
+        .{ "antigravity", .antigravity },
+    });
+
+    pub fn parse(id: []const u8) ?BuiltinRouteProvider {
+        return BY_ID.get(id);
+    }
+};
+
+/// True when `id` names a known built-in provider (descriptor or built-in route).
+pub fn is_known_provider(id: []const u8) bool {
+    return descriptor.find(id) != null or BuiltinRouteProvider.parse(id) != null;
+}
+
 /// Matches rows for `?1`: `claude-subscription` also reads `anthropic` `oauth_sub` slots
-/// (added via Settings with the default provider), while other providers match `provider = ?1`.
+/// (added via Settings with the default provider), while `anthropic` excludes `oauth_sub`
+/// so subscription tokens never go out as API keys. Other providers match `provider = ?1`.
 const PROVIDER_MATCH_SQL =
     "((?1 = 'claude-subscription' AND (provider = 'claude-subscription' " ++
     "OR (provider = 'anthropic' AND kind = 'oauth_sub'))) " ++
-    "OR (?1 != 'claude-subscription' AND provider = ?1))";
+    "OR (?1 = 'anthropic' AND provider = 'anthropic' AND kind != 'oauth_sub') " ++
+    "OR (?1 != 'claude-subscription' AND ?1 != 'anthropic' AND provider = ?1))";
 
 pub const SlotProviderHint = struct {
     provider: []const u8,
     kind: SlotKind,
 };
 
-/// Read-only lookup of a slot's `(provider, kind)` by label in `<state_root>/global.db`.
-/// Returns null if the database or slot does not exist; never creates the file or reads secrets.
-pub fn slot_provider_for_label(
+/// Opens `<state_root>/global.db` read-only without following a final symlink.
+/// Returns null when the file is missing or cannot be opened; never creates the file.
+pub fn open_read_only_pool(
     arena: Allocator,
     state_root: []const u8,
+) Allocator.Error!?sqlite.Db {
+    if (state_root.len == 0) return null;
+    const db_path = try pool_path(arena, state_root);
+    return sqlite.Db.open_read_only_no_follow(db_path) catch null;
+}
+
+/// Looks up a slot's `(provider, kind)` by label on an already-open read-only pool database.
+pub fn slot_provider_from_db(
+    arena: Allocator,
+    db: sqlite.Db,
     slot_id: []const u8,
 ) Allocator.Error!?SlotProviderHint {
-    if (state_root.len == 0 or slot_id.len == 0) return null;
-    const db_path = try pool_path(arena, state_root);
-    var db = sqlite.Db.open_read_only_no_follow(db_path) catch return null;
-    defer db.close();
+    if (slot_id.len == 0) return null;
     var stmt = db.prepare(
         "SELECT provider, kind FROM credential_slot WHERE id = ?1 LIMIT 1",
     ) catch return null;
@@ -1795,6 +1861,18 @@ pub fn slot_provider_for_label(
         .provider = try arena.dupe(u8, stmt.column_text(0)),
         .kind = kind,
     };
+}
+
+/// Read-only lookup of a slot's `(provider, kind)` by label in `<state_root>/global.db`.
+/// Returns null if the database or slot does not exist; never creates the file or reads secrets.
+pub fn slot_provider_for_label(
+    arena: Allocator,
+    state_root: []const u8,
+    slot_id: []const u8,
+) Allocator.Error!?SlotProviderHint {
+    var db = (try open_read_only_pool(arena, state_root)) orelse return null;
+    defer db.close();
+    return slot_provider_from_db(arena, db, slot_id);
 }
 
 fn find_healthy_pinned(
@@ -2622,4 +2700,99 @@ test "credential_pool: claude-subscription rotates oauth_sub accounts across 5h 
     defer fourth.deinit(gpa);
     try testing.expectEqualStrings("claude2", fourth.acquired.id);
     try pool.release("claude2");
+}
+
+test "credential_pool: anthropic API-key route excludes oauth_sub slots" {
+    const gpa = testing.allocator;
+    var pool: CredentialPool = try .open_memory();
+    defer pool.deinit();
+
+    try pool.upsert_slot(.{
+        .id = "claude1",
+        .provider = "anthropic",
+        .kind = .oauth_sub,
+        .secret_ref = "sk-ant-oat01-fake-1",
+        .priority = 0,
+    });
+    try pool.upsert_slot(.{
+        .id = "claude2",
+        .provider = "anthropic",
+        .kind = .oauth_sub,
+        .secret_ref = "sk-ant-oat01-fake-2",
+        .priority = 1,
+    });
+    try pool.upsert_slot(.{
+        .id = "api1",
+        .provider = "anthropic",
+        .kind = .api_key,
+        .secret_ref = "sk-ant-api03-fake-1",
+        .priority = 2,
+    });
+
+    const api_slots = try pool.list_slots(gpa, "anthropic");
+    defer free_slots(gpa, api_slots);
+    try testing.expectEqual(@as(usize, 1), api_slots.len);
+    try testing.expectEqualStrings("api1", api_slots[0].id);
+
+    const now: i64 = 1_700_000_000_000;
+    var first = try pool.acquire(gpa, "anthropic", null, now);
+    defer first.deinit(gpa);
+    try testing.expectEqualStrings("api1", first.acquired.id);
+    try pool.release("api1");
+
+    try pool.report_limit("api1", .window_5h, now + WINDOW_5H_MS, now, "rate limit");
+    var second = try pool.acquire(gpa, "anthropic", null, now + 1_000);
+    defer second.deinit(gpa);
+    try testing.expect(second == .all_exhausted);
+
+    // Subscription slots stay healthy and available on claude-subscription.
+    var sub = try pool.acquire(gpa, "claude-subscription", null, now + 1_000);
+    defer sub.deinit(gpa);
+    try testing.expectEqualStrings("claude1", sub.acquired.id);
+    try testing.expect(!sub.acquired.auth_failed);
+    try pool.release("claude1");
+}
+
+test "credential_pool: upsert_slot refuses id conflict with different provider or kind" {
+    const gpa = testing.allocator;
+    var pool: CredentialPool = try .open_memory();
+    defer pool.deinit();
+
+    try pool.upsert_slot(.{
+        .id = "shared-id",
+        .provider = "openai",
+        .kind = .api_key,
+        .secret_ref = "sk-fake-openai",
+    });
+
+    try testing.expectError(error.SlotConflict, pool.upsert_slot(.{
+        .id = "shared-id",
+        .provider = "claude-subscription",
+        .kind = .oauth_sub,
+        .secret_ref = "sk-fake-claude",
+    }));
+
+    try testing.expectError(error.SlotConflict, pool.upsert_slot(.{
+        .id = "shared-id",
+        .provider = "openai",
+        .kind = .oauth_sub,
+        .secret_ref = "sk-fake-oauth",
+    }));
+
+    var kept = (try pool.get_slot(gpa, "shared-id")).?;
+    defer kept.deinit(gpa);
+    try testing.expectEqualStrings("openai", kept.provider);
+    try testing.expectEqual(SlotKind.api_key, kept.kind);
+    try testing.expectEqualStrings("sk-fake-openai", kept.secret_ref);
+
+    // Updating the same id with matching provider and kind still succeeds.
+    try pool.upsert_slot(.{
+        .id = "shared-id",
+        .provider = "openai",
+        .kind = .api_key,
+        .secret_ref = "sk-fake-openai-rotated",
+    });
+    var updated = (try pool.get_slot(gpa, "shared-id")).?;
+    defer updated.deinit(gpa);
+    try testing.expectEqualStrings("sk-fake-openai-rotated", updated.secret_ref);
 }

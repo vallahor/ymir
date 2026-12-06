@@ -106,6 +106,7 @@ pub const Helper = enum {
     ask_user,
     consult,
     backlog,
+    branch,
 };
 
 /// The coordination helpers: each calls `Coordination.call`.
@@ -137,6 +138,7 @@ pub const COORDINATION = [_]Helper{
     .report,
     .decide,
     .backlog,
+    .branch,
 };
 
 pub fn is_coordination(helper: Helper) bool {
@@ -439,7 +441,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .start = .{
         .fields = &(@import("start_fields.zig").FIELDS ++ [_][]const u8{"policy"}),
         .usage = "start" ++
-            "{task, kind?, step?, of?, scout or scout_skip, name?, model?, " ++
+            "{task, kind?, agent?, step?, of?, scout or scout_skip, name?, model?, " ++
             "effort?, worktree?, policy?, lessons?} or start{net, tokens?} or " ++
             "start{net_strategy, tokens?} (a net run)",
         .returns = "{run, text}",
@@ -590,6 +592,12 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = "backlog{add=TEXT, kind?=\"task\"|\"question\"} or backlog{id=N, done=REF} or " ++
             "backlog{id=N, blocked=NEED}",
         .returns = "{id, state, text}",
+    },
+    .branch = .{
+        .fields = &.{ "run", "disposition", "reason" },
+        .usage = "branch{run=ID, disposition=\"held_for_user\"|\"rejected\"|\"superseded\", " ++
+            "reason=TEXT}",
+        .returns = "{run, disposition, text}",
     },
     .net = .{
         .fields = &.{
@@ -896,6 +904,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .ask_user = null,
     .consult = null,
     .backlog = null,
+    .branch = null,
 });
 
 /// Binds the native helpers as globals over `tools` (the script's tools table), then sets

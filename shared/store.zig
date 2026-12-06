@@ -119,7 +119,10 @@ pub fn open_with_timeout(
             if (now.objects == 0) {
                 try use_wal(db);
                 try create(db, s, refusal);
-                if (kind == .project) try extend_project_mail(db, refusal);
+                if (kind == .project) {
+                    try extend_project_mail(db, refusal);
+                    try extend_project_run(db, refusal);
+                }
                 return db;
             }
             found = now.version;
@@ -131,6 +134,7 @@ pub fn open_with_timeout(
             try use_wal(db);
             try migrate_project(db, s, refusal);
             try extend_project_mail(db, refusal);
+            try extend_project_run(db, refusal);
             return db;
         } else if (kind == .session and found >= 1 and found < s.version) {
             try use_wal(db);
@@ -140,7 +144,10 @@ pub fn open_with_timeout(
             try check_version(s, found);
         }
         try use_wal(db);
-        if (kind == .project and found == s.version) try extend_project_mail(db, refusal);
+        if (kind == .project and found == s.version) {
+            try extend_project_mail(db, refusal);
+            try extend_project_run(db, refusal);
+        }
         if (kind == .planner and found == s.version) try extend_planner_step(db, refusal);
         return db;
     }
@@ -200,6 +207,58 @@ fn extend_project_mail(db: Db, refusal: *Refusal) OpenError!void {
             const sql_type = if (column == .exit) "INTEGER" else "TEXT";
             try db.exec("ALTER TABLE mail ADD COLUMN " ++ @tagName(column) ++ " " ++ sql_type);
         }
+    }
+    try db.commit();
+}
+
+const RunCostColumn = enum { cost_reported, cost_estimate };
+const RunCostColumns = std.EnumSet(RunCostColumn);
+const RUN_COST_COLUMNS = std.enums.values(RunCostColumn);
+
+fn run_cost_columns(db: Db) OpenError!RunCostColumns {
+    var statement = try db.prepare("SELECT name FROM pragma_table_info('run') WHERE " ++
+        "name IN ('cost_reported','cost_estimate')");
+    defer statement.finalize();
+    var found: RunCostColumns = .empty;
+    for (RUN_COST_COLUMNS) |_| {
+        if (!try statement.step()) break;
+        const column = std.meta.stringToEnum(RunCostColumn, statement.column_text(0)) orelse
+            return error.Mismatch;
+        found.insert(column);
+    }
+    return found;
+}
+
+fn extend_project_run(db: Db, refusal: *Refusal) OpenError!void {
+    if (!try table_exists(db, "run")) return;
+    if ((try run_cost_columns(db)).count() == RUN_COST_COLUMNS.len) return;
+    try db.begin_immediate();
+    errdefer db.rollback();
+    const version = try db.user_version();
+    refusal.found = version;
+    try check_version(schema.of(.project), version);
+    const found = try run_cost_columns(db);
+    var added_reported = false;
+    inline for (RUN_COST_COLUMNS) |column| {
+        if (!found.contains(column)) {
+            switch (column) {
+                .cost_reported => {
+                    try db.exec(
+                        "ALTER TABLE run ADD COLUMN cost_reported REAL NOT NULL DEFAULT 0",
+                    );
+                    added_reported = true;
+                },
+                .cost_estimate => {
+                    try db.exec("ALTER TABLE run ADD COLUMN cost_estimate REAL");
+                },
+            }
+        }
+    }
+    if (added_reported) {
+        try db.exec(
+            "UPDATE run SET cost_reported = coalesce(json_extract(data, '$.cost'), 0) " ++
+                "WHERE cost_reported = 0 AND coalesce(json_extract(data, '$.cost'), 0) > 0",
+        );
     }
     try db.commit();
 }

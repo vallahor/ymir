@@ -30,6 +30,7 @@ const retained = @import("retained_tree.zig");
 const paths = @import("../platform/paths.zig");
 const artifacts = @import("cleanup_artifacts.zig");
 const build_gate = @import("../harness/build_gate.zig");
+const branch_ledger = @import("branch_ledger.zig");
 
 const Run = run_module.Run;
 const Cleanup = run_module.Cleanup;
@@ -154,6 +155,8 @@ pub const Refused = union(enum) {
     path_exists,
     /// Git still lists the tree after it removed it.
     still_listed,
+    /// No verified git bundle was written before deleting the branch.
+    no_bundle,
 
     /// The text of the refusal; `buffer` holds a git line.
     pub fn text(refused: Refused, buffer: []u8) []const u8 {
@@ -165,6 +168,7 @@ pub const Refused = union(enum) {
             ) catch "git worktree remove",
             .path_exists => "the worktree path still exists",
             .still_listed => "git still lists the worktree",
+            .no_bundle => "branch delete refused: no git bundle was written",
         };
     }
 };
@@ -245,8 +249,10 @@ pub fn remove(
     root: []const u8,
     path: []const u8,
     branch: []const u8,
+    bundle_path: []const u8,
     force: bool,
 ) !Outcome {
+    if (branch.len != 0 and bundle_path.len == 0) return .{ .refused = .no_bundle };
     const removed = if (force)
         try git(io, memory, root, &.{ "worktree", "remove", "--force", path })
     else
@@ -258,10 +264,22 @@ pub fn remove(
             '\n',
         ) } },
     }
-    const branch_deleted = branch.len != 0 and (try git(io, memory, root, &.{ "branch", if (force)
-        "-D"
-    else
-        "-d", branch })) == .succeeded;
+    var branch_deleted = false;
+    if (branch.len != 0) {
+        branch_deleted = true;
+        branch_ledger.delete_branch_with_bundle(
+            io,
+            memory,
+            root,
+            branch,
+            bundle_path,
+            force,
+        ) catch |err| switch (err) {
+            error.BranchDeleteFailed => branch_deleted = false,
+            error.Canceled => return error.Canceled,
+            else => return .{ .refused = .no_bundle },
+        };
+    }
     // Verified, not assumed: no file at the path and no registry entry.
     if (Io.Dir.cwd().statFile(io, path, .{})) |_| {
         return .{ .refused = .path_exists };
@@ -299,6 +317,9 @@ const Job = struct {
     retained: bool = false,
     worktree_removed: bool = false,
     branch_removed: bool = false,
+    merged: bool = false,
+    bundle_path_buffer: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined,
+    bundle_path: []const u8 = "",
     /// The run as the check began.
     from: Cleanup = .none,
     state: run_module.State = .done,
@@ -650,6 +671,26 @@ pub const Cleaner = struct {
                 return;
             }
         }
+        if (job.merged or job.branch_removed) {
+            _ = branch_ledger.mark_merged(
+                scheduler.db,
+                run.id,
+                scheduler.clock.wall_ms(),
+            ) catch |err| {
+                std.log.warn("workers: branch ledger merged update for {s} failed: {t}", .{
+                    run.id,
+                    err,
+                });
+            };
+        }
+        if (job.bundle_path.len != 0) {
+            _ = branch_ledger.set_bundle(scheduler.db, run.id, job.bundle_path) catch |err| {
+                std.log.warn("workers: branch ledger bundle update for {s} failed: {t}", .{
+                    run.id,
+                    err,
+                });
+            };
+        }
         if (job.worktree_removed) {
             try run.set(scheduler.actor.gpa, "wt_path", "");
             if (job.branch_removed) try run.set(scheduler.actor.gpa, "wt_branch", "");
@@ -804,12 +845,18 @@ fn run_job(context: *anyopaque) void {
     }
     job.cleanup = job.from;
     if (job.force) {
+        const bpath = branch_ledger.bundle_path_for(
+            &job.bundle_path_buffer,
+            job.root,
+            job.before.id,
+        ) orelse "";
         const outcome = remove(
             job.io,
             job.memory,
             job.root,
             job.path,
             job.branch,
+            bpath,
             true,
         ) catch |err| switch (err) {
             error.Canceled => {
@@ -826,7 +873,8 @@ fn run_job(context: *anyopaque) void {
             },
         };
         switch (outcome) {
-            .removed => {
+            .removed => |branch_deleted| {
+                if (branch_deleted) job.bundle_path = bpath;
                 job.cleanup = .done;
                 job.why = Why.DISCARDED;
             },
@@ -866,6 +914,7 @@ fn run_job(context: *anyopaque) void {
         .cleanup = job.from,
         .cleanup_asks = job.asks,
     };
+    job.merged = facts.merged;
     const step = next(&run, facts, &job.why_buffer);
     job.cleanup = step.cleanup;
     job.why = step.why;
@@ -967,7 +1016,20 @@ fn remove_retained(job: *Job) void {
         return;
     }
     job.worktree_removed = true;
-    job.branch_removed = retained.remove_merged_branch(job.io, job.memory, &saved, job.before.id, job.base) catch false;
+    const bpath = branch_ledger.bundle_path_for(
+        &job.bundle_path_buffer,
+        job.root,
+        job.before.id,
+    ) orelse "";
+    job.branch_removed = retained.remove_merged_branch(
+        job.io,
+        job.memory,
+        &saved,
+        job.before.id,
+        job.base,
+        bpath,
+    ) catch false;
+    if (job.branch_removed) job.bundle_path = bpath;
     job.cleanup = .done;
     job.why = if (job.branch_removed)
         std.mem.print(&job.why_buffer, "removed: {s} and the branch {s}", .{ job.path, job.branch }) catch "removed"
@@ -1480,9 +1542,11 @@ test "workers cleanup: a merged clean tree is removed and verified; a dirty one 
     var held_buffer: [artifacts.HELD_BYTES_MAX]u8 = undefined;
     const facts = try facts_of(io, memory, root, merged_path, "ymir/a", "", &held_buffer, true);
     try testing.expect(facts.merged and !facts.dirty);
+    var bundle_a: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const bundle_a_path = branch_ledger.bundle_path_for(&bundle_a, root, "yw_a").?;
     try testing.expectEqual(
         Outcome{ .removed = true },
-        try remove(io, memory, root, merged_path, "ymir/a", false),
+        try remove(io, memory, root, merged_path, "ymir/a", bundle_a_path, false),
     );
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, merged_path, .{}));
 
@@ -1508,7 +1572,9 @@ test "workers cleanup: a merged clean tree is removed and verified; a dirty one 
         next(&run, dirty_facts, &why_buffer).why,
     );
     // Without --force git keeps the dirty tree.
-    const outcome = try remove(io, memory, root, dirty_path, "ymir/b", false);
+    var bundle_b: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const bundle_b_path = branch_ledger.bundle_path_for(&bundle_b, root, "yw_b").?;
+    const outcome = try remove(io, memory, root, dirty_path, "ymir/b", bundle_b_path, false);
     try testing.expect(outcome == .refused);
     try testing.expect(std.mem.startsWith(
         u8,
@@ -1598,9 +1664,11 @@ fn data_case(io: Io, memory: []u8, case: DataCase) !void {
     errdefer std.debug.print("{s}: {t} {s}\n", .{ case.name, step.cleanup, step.why });
     if (case.held.len == 0) {
         try testing.expectEqual(Cleanup.approved, step.cleanup);
+        var bundle_w: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+        const bundle_w_path = branch_ledger.bundle_path_for(&bundle_w, repo, "yw_worker").?;
         try testing.expectEqual(
             Outcome{ .removed = true },
-            try remove(io, memory, repo, tree, "worker", false),
+            try remove(io, memory, repo, tree, "worker", bundle_w_path, false),
         );
         try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, tree, .{}));
     } else {

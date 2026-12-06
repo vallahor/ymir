@@ -172,7 +172,7 @@ const project = [_]Object{
     \\CREATE TABLE run (id TEXT PRIMARY KEY, parent TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
     \\ created INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '',
     \\ metadata TEXT, session TEXT NOT NULL DEFAULT '', supervisor TEXT NOT NULL DEFAULT '', plan TEXT NOT NULL DEFAULT '',
-    \\ step INTEGER NOT NULL DEFAULT 0)
+    \\ step INTEGER NOT NULL DEFAULT 0, cost_reported REAL NOT NULL DEFAULT 0, cost_estimate REAL)
     },
     .{ .name = "run_parent", .sql =
     \\CREATE INDEX run_parent ON run (parent)
@@ -500,6 +500,15 @@ pub const in_place = struct {
         \\CREATE TABLE plan_profile (plan TEXT PRIMARY KEY, ended INTEGER NOT NULL,
         \\ schema INTEGER NOT NULL, data TEXT NOT NULL)
     };
+    /// project.db: daily spend rollup per model and provider; preserved across run purges.
+    pub const spend_daily: Object = .{ .name = "spend_daily", .sql =
+        \\CREATE TABLE spend_daily (day TEXT NOT NULL, provider TEXT NOT NULL,
+        \\ model TEXT NOT NULL, runs INTEGER NOT NULL DEFAULT 0,
+        \\ input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0,
+        \\ cache_read INTEGER NOT NULL DEFAULT 0, cache_write INTEGER NOT NULL DEFAULT 0,
+        \\ cost_reported REAL NOT NULL DEFAULT 0, cost_estimate REAL,
+        \\ PRIMARY KEY (day, provider, model))
+    };
     /// project.db: the lesson index.
     pub const lesson: Object = .{ .name = "lesson", .sql =
         \\CREATE TABLE lesson (id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT NOT NULL, slug TEXT NOT NULL,
@@ -543,6 +552,21 @@ pub const in_place = struct {
     pub const run_live: Object = .{
         .name = "run_live",
         .sql = "CREATE INDEX run_live ON run (supervisor, created, id) WHERE " ++ RUN_LIVE_WHERE,
+    };
+    /// project.db: the branch ledger (workers/branch_ledger.zig).
+    pub const branch: Object = .{ .name = "branch", .sql =
+        \\CREATE TABLE branch (run TEXT PRIMARY KEY, branch TEXT NOT NULL,
+        \\ tip TEXT NOT NULL DEFAULT '', ahead INTEGER NOT NULL DEFAULT 0,
+        \\ disposition TEXT NOT NULL CHECK(disposition IN
+        \\ ('merge_pending','merged','held_for_user','rejected','superseded')),
+        \\ by TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL,
+        \\ bundle TEXT NOT NULL DEFAULT '',
+        \\ verdict TEXT CHECK(verdict IS NULL OR verdict IN ('approve','changes')),
+        \\ verdict_run TEXT NOT NULL DEFAULT '', verdict_text TEXT NOT NULL DEFAULT '',
+        \\ reason TEXT NOT NULL DEFAULT '')
+    };
+    pub const branch_disposition: Object = .{ .name = "branch_disposition", .sql =
+        \\CREATE INDEX branch_disposition ON branch (disposition, at)
     };
     /// project.db: the search index; only when SQLite has FTS5.
     pub const search_fts: Object = .{ .name = "search_fts", .sql =

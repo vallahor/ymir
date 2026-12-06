@@ -8,10 +8,12 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const db_module = @import("db.zig");
+const branch_ledger = @import("branch_ledger.zig");
 const Actor = @import("actor.zig");
 const paths = @import("../platform/paths.zig");
 const run_module = @import("run.zig");
 const search = @import("../search/search.zig");
+const store = @import("../store/store.zig");
 
 const Db = db_module.Db;
 
@@ -255,7 +257,14 @@ pub fn purge(db: Db, arena: Allocator, actor: *Actor, options: Options) Error!Ou
             // The server files go before the rows: a crash between them leaves rows that the
             // next purge takes again, never a session that no row names.
             const batch = if (tier == .whole and options.folders != null)
-                try folders_cleared(options.folders.?, arena, listed, options.dry, &outcome.folders)
+                try folders_cleared(
+                    db,
+                    options.folders.?,
+                    arena,
+                    listed,
+                    options.dry,
+                    &outcome.folders,
+                )
             else
                 listed;
             if (batch.len == 0) continue;
@@ -266,8 +275,11 @@ pub fn purge(db: Db, arena: Allocator, actor: *Actor, options: Options) Error!Ou
             }
             try count_batch(db, json, tier, &outcome.counts);
             if (options.dry) continue;
-            if (tier == .whole) try reports_of(db, arena, json, &gone);
-            try delete_batch(db, json, tier, fts);
+            if (tier == .whole) {
+                try reports_of(db, arena, json, &gone);
+                try ensure_spend_daily(db);
+            }
+            try delete_batch(db, json, tier, fts, options.now_ms);
             if (tier == .whole) {
                 for (batch) |id| actor.forget(id);
             }
@@ -471,10 +483,86 @@ fn reports_of(db: Db, arena: Allocator, json: []const u8, gone: *std.ArrayList(G
     }
 }
 
+fn ensure_spend_daily(db: Db) Error!void {
+    var refusal: store.Refusal = .{};
+    store.ensure(db, store.schema.in_place.spend_daily, &refusal) catch |err| switch (err) {
+        error.VersionNewer, error.VersionOlder, error.ObjectMismatch => return error.BadRow,
+        else => |sql_err| return sql_err,
+    };
+}
+
+/// Formats epoch milliseconds as UTC `YYYY-MM-DD`.
+fn utc_day(buf: *[10]u8, ms: i64) []const u8 {
+    const secs: u64 = if (ms > 0) @intCast(@divFloor(ms, std.time.ms_per_s)) else 0;
+    const epoch_day = std.time.epoch.EpochSeconds.getEpochDay(.{ .secs = secs });
+    const year_day = epoch_day.calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    return std.mem.print(buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{
+        year_day.year,
+        month_day.month.numeric(),
+        month_day.day_index + 1,
+    }) catch unreachable;
+}
+
+const ROLLUP_SELECT_SQL = "SELECT ended, created, coalesce(json_extract(data, '$.model'), ''), " ++
+    "coalesce(json_extract(data, '$.input'), 0), coalesce(json_extract(data, '$.output'), 0), " ++
+    "coalesce(json_extract(data, '$.cache_read'), 0), " ++
+    "coalesce(json_extract(data, '$.cache_write'), 0), " ++
+    "coalesce(cost_reported, coalesce(json_extract(data, '$.cost'), 0)), cost_estimate " ++
+    "FROM run WHERE id IN " ++ IDS;
+
+const ROLLUP_UPSERT_SQL = "INSERT INTO spend_daily (day, provider, model, runs, input, output, " ++
+    "cache_read, cache_write, cost_reported, cost_estimate) " ++
+    "VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9) " ++
+    "ON CONFLICT(day, provider, model) DO UPDATE SET " ++
+    "runs = spend_daily.runs + 1, " ++
+    "input = spend_daily.input + excluded.input, " ++
+    "output = spend_daily.output + excluded.output, " ++
+    "cache_read = spend_daily.cache_read + excluded.cache_read, " ++
+    "cache_write = spend_daily.cache_write + excluded.cache_write, " ++
+    "cost_reported = spend_daily.cost_reported + excluded.cost_reported, " ++
+    "cost_estimate = CASE WHEN excluded.cost_estimate IS NULL THEN spend_daily.cost_estimate " ++
+    "ELSE coalesce(spend_daily.cost_estimate, 0) + excluded.cost_estimate END";
+
+/// Folds each run in `json` into `spend_daily` before its row is deleted.
+fn rollup_batch(db: Db, json: []const u8, now_ms: i64) Error!void {
+    var sel = try db.prepare(ROLLUP_SELECT_SQL);
+    defer sel.finalize();
+    try sel.bind_text(1, json);
+    var ins = try db.prepare(ROLLUP_UPSERT_SQL);
+    defer ins.finalize();
+    var rows: u32 = 0;
+    while (try sel.step()) : (rows += 1) {
+        if (rows >= BATCH_MAX) return error.BadRow;
+        const ended = sel.column_int(0);
+        const created = sel.column_int(1);
+        const ts = if (ended > 0) ended else if (created > 0) created else now_ms;
+        var day_buf: [10]u8 = undefined;
+        const day = utc_day(&day_buf, ts);
+        const parts = run_module.split_model(sel.column_text(2));
+        ins.reset();
+        try ins.bind_text(1, day);
+        try ins.bind_text(2, parts.provider);
+        try ins.bind_text(3, parts.model);
+        try ins.bind_int(4, sel.column_int(3));
+        try ins.bind_int(5, sel.column_int(4));
+        try ins.bind_int(6, sel.column_int(5));
+        try ins.bind_int(7, sel.column_int(6));
+        try ins.bind_float(8, sel.column_float(7));
+        if (sel.column_type(8) == .null) {
+            try ins.bind_null(9);
+        } else {
+            try ins.bind_float(9, sel.column_float(8));
+        }
+        _ = try ins.step();
+    }
+}
+
 /// The DELETE statements of one batch, in one transaction.
-fn delete_batch(db: Db, json: []const u8, tier: Tier, fts: bool) Error!void {
+fn delete_batch(db: Db, json: []const u8, tier: Tier, fts: bool, now_ms: i64) Error!void {
     try db.begin_immediate();
     errdefer db.rollback();
+    if (tier == .whole) try rollup_batch(db, json, now_ms);
     if (fts) try delete_one(db, FTS_DELETE, json);
     inline for (TARGETS) |target| {
         if (tier == .whole or target.partial) {
@@ -519,6 +607,7 @@ comptime {
 /// The ids of `listed` whose run folder holds no server file now (`dry`: would hold none).
 /// A run whose server files stay keeps its rows: the next purge tries again.
 fn folders_cleared(
+    db: Db,
     folders: Folders,
     arena: Allocator,
     listed: []const []const u8,
@@ -527,6 +616,16 @@ fn folders_cleared(
 ) Allocator.Error![]const []const u8 {
     var ids: std.ArrayList([]const u8) = try .initCapacity(arena, listed.len);
     for (listed) |id| {
+        const open_branch = branch_ledger.has_open_branch(db, id) catch |err| blk: {
+            std.log.warn("workers: branch ledger check for {s} failed: {t}", .{ id, err });
+            break :blk true;
+        };
+        if (open_branch) {
+            // Keep the run folder while the branch row has a non-final disposition;
+            // the run row itself still goes.
+            ids.appendAssumeCapacity(id);
+            continue;
+        }
         const cleared = clear_folder(folders.io, arena, folders.root, id, dry) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -1399,4 +1498,101 @@ test "workers lifetime: a running worker is never removed" {
         try testing.expect(try has_folder(io, tmp.dir, id));
     }
     try testing.expect(actor.find("yw_s") != null);
+}
+
+test "workers lifetime: purge folds run costs into spend_daily and keeps rollup" {
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var actor = Actor.init(testing.allocator, .{});
+    defer actor.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var r1 = ended_run("yw_c1");
+    r1.model = "claude-subscription/claude-sonnet-4-6";
+    r1.input = 100_000;
+    r1.output = 10_000;
+    r1.cost_reported = 0;
+    r1.cost_estimate = 0.45;
+    try put_run(t.db, r1);
+    try put_notice(t.db, "yw_c1", "sup:s1", ENDED_AT + 1);
+
+    var r2 = ended_run("yw_c2");
+    r2.model = "claude-subscription/claude-sonnet-4-6";
+    r2.input = 50_000;
+    r2.output = 5_000;
+    r2.cost = 0.10;
+    r2.cost_reported = 0.10;
+    r2.cost_estimate = 0.30;
+    try put_run(t.db, r2);
+    try put_notice(t.db, "yw_c2", "sup:s1", ENDED_AT + 1);
+
+    var r3 = ended_run("yw_c3");
+    r3.model = "unknown-provider/mystery";
+    r3.input = 20_000;
+    r3.output = 2_000;
+    r3.cost_reported = 0;
+    r3.cost_estimate = null;
+    try put_run(t.db, r3);
+    try put_notice(t.db, "yw_c3", "sup:s1", ENDED_AT + 1);
+
+    const first = try purge(t.db, arena, &actor, .{
+        .scope = .live,
+        .dry = false,
+        .now_ms = NOW,
+    });
+    try testing.expectEqual(@as(u32, 3), first.whole);
+
+    // Run rows are gone.
+    {
+        var cnt = try t.db.prepare("SELECT count(*) FROM run");
+        defer cnt.finalize();
+        try testing.expect(try cnt.step());
+        try testing.expectEqual(@as(i64, 0), cnt.column_int(0));
+    }
+
+    // Daily rollup holds the summed subscription runs and the null-estimate unpriced run.
+    var day_buf: [10]u8 = undefined;
+    const expected_day = utc_day(&day_buf, ENDED_AT);
+    {
+        var stmt = try t.db.prepare(
+            "SELECT day, runs, input, output, cost_reported, cost_estimate FROM spend_daily " ++
+                "WHERE provider = 'claude-subscription' AND model = 'claude-sonnet-4-6'",
+        );
+        defer stmt.finalize();
+        try testing.expect(try stmt.step());
+        try testing.expectEqualStrings(expected_day, stmt.column_text(0));
+        try testing.expectEqual(@as(i64, 2), stmt.column_int(1));
+        try testing.expectEqual(@as(i64, 150_000), stmt.column_int(2));
+        try testing.expectEqual(@as(i64, 15_000), stmt.column_int(3));
+        try testing.expectApproxEqAbs(@as(f64, 0.10), stmt.column_float(4), 1e-9);
+        try testing.expect(stmt.column_type(5) != .null);
+        try testing.expectApproxEqAbs(@as(f64, 0.75), stmt.column_float(5), 1e-9);
+    }
+    {
+        var stmt = try t.db.prepare(
+            "SELECT runs, input, output, cost_reported, cost_estimate FROM spend_daily " ++
+                "WHERE provider = 'unknown-provider' AND model = 'mystery'",
+        );
+        defer stmt.finalize();
+        try testing.expect(try stmt.step());
+        try testing.expectEqual(@as(i64, 1), stmt.column_int(0));
+        try testing.expectEqual(@as(i64, 20_000), stmt.column_int(1));
+        try testing.expectEqual(@as(i64, 2_000), stmt.column_int(2));
+        try testing.expectEqual(@as(f64, 0), stmt.column_float(3));
+        try testing.expect(stmt.column_type(4) == .null);
+    }
+
+    // A second purge does not delete or alter spend_daily.
+    const second = try purge(t.db, arena, &actor, .{
+        .scope = .live,
+        .dry = false,
+        .now_ms = NOW + GRACE_MS,
+    });
+    try testing.expectEqual(@as(u32, 0), second.whole);
+    var total_rows = try t.db.prepare("SELECT count(*) FROM spend_daily");
+    defer total_rows.finalize();
+    try testing.expect(try total_rows.step());
+    try testing.expectEqual(@as(i64, 2), total_rows.column_int(0));
 }

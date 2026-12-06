@@ -35,6 +35,7 @@ const ask_card_module = @import("ask_card.zig");
 const backlog = @import("../workers/backlog.zig");
 const risk_review = @import("../workers/risk_review.zig");
 const git_facts = @import("../workers/git_facts.zig");
+const branch_ledger = @import("../workers/branch_ledger.zig");
 const red_green = @import("../workers/red_green.zig");
 const Status = @import("../workers/status.zig");
 const limits_module = @import("../workers/limits.zig");
@@ -409,6 +410,7 @@ fn owner_helper_call(
         .ask_user => coordination.ask_user(arena, args_json, stop),
         .consult => coordination.consult(arena, args_json, stop),
         .backlog => coordination.backlog_call(arena, args_json),
+        .branch => coordination.branch_call(arena, args_json),
         .search, .lessons, .lesson => coordination.lessons_call(arena, helper, args_json),
         else => .{ .text = try arena.print(
             "{t}: not available in this server yet",
@@ -1082,6 +1084,7 @@ const ForwardArgs = union(enum) {
     start: struct {
         task: []const u8,
         kind: ?[]const u8 = null,
+        agent: ?[]const u8 = null,
         step: u32,
         of: []const u8,
         scout: ?std.json.Value,
@@ -1408,6 +1411,7 @@ const REVIEWER_STARTS = "start refused: a reviewer starts no workers; it reviews
 const StartArgs = struct {
     task: ?[]const u8 = null,
     kind: ?[]const u8 = null,
+    agent: []const u8 = "",
     step: u32 = 0,
     plan: i64 = 0,
     of: []const u8 = "",
@@ -1534,6 +1538,7 @@ fn start(
     const result = try coordination.forward(arena, .{ .start = .{
         .task = task,
         .kind = args.kind,
+        .agent = if (args.agent.len > 0) args.agent else null,
         .step = args.step,
         .of = args.of,
         .scout = args.scout,
@@ -5482,7 +5487,8 @@ test "runner coordination: reference plan_create takes a string step" {
 test "runner coordination: reference start with no name checks the task type" {
     try expect_coordination_refusal(.main,
         \\return select(2, pcall(start, {task = {}}))
-    , "start refused: bad arguments (UnexpectedToken); start{task, kind?, step?, of?, scout or " ++
+    , "start refused: bad arguments (UnexpectedToken); start{task, kind?, agent?, step?, " ++
+        "of?, scout or " ++
         "scout_skip, name?, model?, effort?, worktree?, policy?, lessons?} or start{net, " ++
         "tokens?} or start{net_strategy, tokens?} (a net run)");
 }
@@ -6224,7 +6230,7 @@ test "runner coordination: a db miss names the tables or columns, in db{} and to
         "search_unit, session, setting, share, step, summary, task_context_bundle, " ++
         "task_context_record, task_context_task";
     const run_columns = "columns of run: id, parent, name, state, created, ended, data, " ++
-        "answer, metadata, session, supervisor, plan, step";
+        "answer, metadata, session, supervisor, plan, step, cost_reported, cost_estimate";
     const mail_columns = "columns of mail: id, at, sender, recipient, text, urgent, call, " ++
         "reply_to, read, hops, chain, delivered, failed";
     const cases = [_]struct { args: []const u8, text: []const u8 }{
@@ -6297,6 +6303,87 @@ const BacklogArgs = struct {
 const BACKLOG_USER_ONLY = "backlog refused: only the user answers, approves, rejects, opens or " ++
     "removes an item; the agent adds items and marks them done or blocked. Ask with ask_user{} " ++
     "instead.";
+
+const BranchArgs = struct {
+    run: ?[]const u8 = null,
+    disposition: ?[]const u8 = null,
+    reason: ?[]const u8 = null,
+};
+
+/// branch{run=ID, disposition="held_for_user"|"rejected"|"superseded", reason=TEXT}: sets a
+/// branch ledger disposition with a reason.
+fn branch_call(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    const usage = comptime helpers_module.SPECS.get(.branch).usage;
+    const args = parse_args(BranchArgs, arena, args_json) catch |err|
+        return bad_args(arena, .branch, err);
+    const run_id = args.run orelse return .{
+        .text = "branch: run is required; " ++ usage,
+        .failed = true,
+    };
+    const disp_text = args.disposition orelse return .{
+        .text = "branch: disposition is required; " ++ usage,
+        .failed = true,
+    };
+    const reason = args.reason orelse return .{
+        .text = "branch: reason is required; " ++ usage,
+        .failed = true,
+    };
+    const disp = branch_ledger.Disposition.parse(disp_text) catch return .{
+        .text = try arena.print(
+            "branch: unknown disposition '{s}'; use held_for_user, rejected or superseded",
+            .{disp_text},
+        ),
+        .failed = true,
+    };
+    if (!disp.model_allowed()) return .{
+        .text = try arena.print(
+            "branch: disposition '{t}' is host-only; use held_for_user, rejected or superseded",
+            .{disp},
+        ),
+        .failed = true,
+    };
+    const now = coordination.clock.wall_ms();
+    const updated = branch_ledger.set_disposition(
+        coordination.db,
+        run_id,
+        disp,
+        coordination.coordinator.caller.id,
+        reason,
+        now,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ReasonRequired => return .{
+            .text = "branch: reason must not be empty; " ++ usage,
+            .failed = true,
+        },
+        error.ReasonTooLong => return .{
+            .text = try arena.print(
+                "branch: reason exceeds {d} bytes",
+                .{branch_ledger.REASON_BYTES_MAX},
+            ),
+            .failed = true,
+        },
+        else => return .{
+            .text = try arena.print("branch: database error ({t})", .{err}),
+            .failed = true,
+        },
+    };
+    if (!updated) return .{
+        .text = try arena.print("branch: no branch row for run {s}", .{run_id}),
+        .failed = true,
+    };
+    const summary = try arena.print("branch {s}: {t}", .{ run_id, disp });
+    const details = try std.json.Stringify.valueAlloc(arena, .{
+        .run = run_id,
+        .disposition = @tagName(disp),
+        .text = summary,
+    }, .{});
+    return .{ .text = summary, .details_json = details };
+}
 
 /// backlog{add=TEXT, kind?}, backlog{id=N, done=REF}, backlog{id=N, blocked=NEED}: the agent's
 /// part of the project's backlog (workers/backlog.zig).
@@ -7191,13 +7278,14 @@ test "runner coordination: a run line quotes its result with escapes" {
 /// The tree a run's usage counts: its children, their children, ... at most this deep.
 const TREE_DEPTH_MAX = 64;
 
-/// The tokens (in `input`) and the reported cost of run `id` and every run under it.
+/// The tokens (in `input`) and the costs of run `id` and every run under it.
 fn tree_usage(db: db_module.Db, id: []const u8) db_module.Error!run_module.Usage {
     var statement = try db.prepare("WITH RECURSIVE tree(id, depth) AS (SELECT ?1, 0 UNION " ++
         "SELECT run.id, tree.depth + 1 FROM run JOIN tree ON run.parent = tree.id WHERE " ++
         "tree.depth < ?2) SELECT coalesce(sum(coalesce(json_extract(data, '$.input'), 0) + " ++
         "coalesce(json_extract(data, '$.output'), 0)), 0), printf('%.17g', coalesce(sum(" ++
-        "json_extract(data, '$.cost')), 0)) FROM run WHERE id IN (SELECT id FROM tree)");
+        "coalesce(cost_reported, coalesce(json_extract(data, '$.cost'), 0))), 0)), " ++
+        "sum(cost_estimate) FROM run WHERE id IN (SELECT id FROM tree)");
     defer statement.finalize();
     try statement.bind_text(1, id);
     try statement.bind_int(2, TREE_DEPTH_MAX);
@@ -7205,6 +7293,10 @@ fn tree_usage(db: db_module.Db, id: []const u8) db_module.Error!run_module.Usage
     return .{
         .input = statement.column_int(0),
         .cost = std.fmt.parseFloat(f64, statement.column_text(1)) catch 0,
+        .cost_estimate = if (statement.column_type(2) == .null)
+            null
+        else
+            statement.column_float(2),
     };
 }
 
@@ -7223,9 +7315,10 @@ fn run_line_write(
     try w.print(" · {t} · {t} · ", .{ run.agent, run.state });
     try Status.write_text(w, run, status);
     try w.writeAll(" · answer cost own: ");
-    try Scheduler.cost_text(w, run.cost);
+    const reported = if (run.cost_reported > 0) run.cost_reported else run.cost;
+    try Scheduler.cost_text(w, reported, run.cost_estimate);
     try w.writeAll("; subtree: ");
-    try Scheduler.cost_text(w, tree.cost);
+    try Scheduler.cost_text(w, tree.cost, tree.cost_estimate);
     try w.writeAll(" (excludes summaries and keepwarm)");
     try w.print(" · usage own: {d} turns, {d} tokens, {d} s active; subtree: {d} tokens", .{
         run.calls, run.input + run.output, @divTrunc(run.active_ms, 1000), tree.input,

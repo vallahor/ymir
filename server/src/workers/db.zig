@@ -47,10 +47,12 @@ pub fn run_put(
         break :blk owned.?;
     };
     var statement = try db.prepare(
-        \\INSERT INTO run (id, parent, name, state, created, ended, data, answer, session, supervisor, plan, step)
-        \\ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, coalesce(?8, ''), ?9, ?10, ?11, ?12)
+        \\INSERT INTO run (id, parent, name, state, created, ended, data, answer, session,
+        \\ supervisor, plan, step, cost_reported, cost_estimate)
+        \\ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, coalesce(?8, ''), ?9, ?10, ?11, ?12, ?13, ?14)
         \\ ON CONFLICT(id) DO UPDATE SET parent=?2, name=?3, state=?4, ended=?6, data=?7,
-        \\ answer=coalesce(?8, answer), session=?9, supervisor=?10, plan=?11, step=?12
+        \\ answer=coalesce(?8, answer), session=?9, supervisor=?10, plan=?11, step=?12,
+        \\ cost_reported=?13, cost_estimate=?14
     );
     defer statement.finalize();
     try statement.bind_text(1, run.id);
@@ -70,6 +72,17 @@ pub fn run_put(
         std.mem.print(&plan_buffer, "{d}", .{run.plan}) catch unreachable;
     try statement.bind_text(11, plan);
     try statement.bind_int(12, run.step);
+    const reported = if (run.cost_reported > 0) run.cost_reported else run.cost;
+    try statement.bind_float(13, if (std.math.isFinite(reported)) reported else 0);
+    if (run.cost_estimate) |est| {
+        if (std.math.isFinite(est)) {
+            try statement.bind_float(14, est);
+        } else {
+            try statement.bind_null(14);
+        }
+    } else {
+        try statement.bind_null(14);
+    }
     _ = try statement.step();
 }
 
