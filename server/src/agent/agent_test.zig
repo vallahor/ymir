@@ -4369,10 +4369,10 @@ const LoginHook = struct {
                     .ignore_unknown_fields = true,
                 }) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => return error.ProviderHookRefused,
+                    else => return error.HookMismatch,
                 };
                 if (!std.mem.eql(u8, built.credential, "test-key"))
-                    return error.ProviderHookRefused;
+                    return error.HookMismatch;
                 return std.json.Stringify.valueAlloc(arena, .{
                     .url = built.url,
                     .headers = .{
@@ -4386,7 +4386,7 @@ const LoginHook = struct {
                 hook.responses += 1;
                 return "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\"}]}";
             },
-            .models_request, .models_response => return error.ProviderHookRefused,
+            .models_request, .models_response => return error.HookWrongHook,
         }
     }
 };
@@ -4487,9 +4487,9 @@ const BodyHook = struct {
                     .ignore_unknown_fields = true,
                 }) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => return error.ProviderHookRefused,
+                    else => return error.HookMismatch,
                 };
-                if (built.body.len == 0 or built.body[0] != '{') return error.ProviderHookRefused;
+                if (built.body.len == 0 or built.body[0] != '{') return error.HookMismatch;
                 const rest = built.body[1..];
                 testing.allocator.free(hook.returned);
                 hook.returned = &.{};
@@ -4507,7 +4507,7 @@ const BodyHook = struct {
                 }, .{});
             },
             .response => return "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\"}]}",
-            .models_request, .models_response => return error.ProviderHookRefused,
+            .models_request, .models_response => return error.HookWrongHook,
         }
     }
 };
@@ -5557,7 +5557,7 @@ const AliasProof = struct {
                 const Built = struct { url: []const u8, body: []const u8 };
                 const built = std.json.parseFromSliceLeaky(Built, arena, input, .{
                     .ignore_unknown_fields = true,
-                }) catch return error.ProviderHookRefused;
+                }) catch return error.HookMismatch;
                 const body = try std.mem.replaceOwned(u8, arena, built.body, "\"name\":\"codemode\"", "\"name\":\"mcp__ymir__codemode\"");
                 break :request try std.json.Stringify.valueAlloc(arena, .{
                     .url = built.url,
@@ -5568,8 +5568,8 @@ const AliasProof = struct {
             .response => if (std.mem.find(u8, input, "\"name\":\"mcp__ymir__codemode\"") != null)
                 "{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"call_proof\",\"name\":\"codemode\"}]}"
             else
-                error.ProviderHookRefused,
-            .models_request, .models_response => error.ProviderHookRefused,
+                error.HookMismatch,
+            .models_request, .models_response => error.HookWrongHook,
         };
     }
 };
@@ -10379,10 +10379,12 @@ fn image_read_frames(wire: @import("../providers/descriptor.zig").Wire) [2]fake.
     };
 }
 
-/// A provider hook that sends the request and the answer on as they are.
+/// A provider hook that sends the request and the answer on as they are. A set `refuse` is
+/// the answer hook's result instead.
 const PassHook = struct {
     requests: u32 = 0,
     responses: u32 = 0,
+    refuse: ?provider_hook.Refused = null,
 
     fn link(hook: *PassHook) provider_hook.Link {
         return .{
@@ -10403,7 +10405,7 @@ const PassHook = struct {
         const value = std.json.parseFromSliceLeaky(std.json.Value, arena, input, .{}) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return error.ProviderHookRefused,
+                else => return error.HookMismatch,
             };
         const object = value.object;
         switch (phase) {
@@ -10417,9 +10419,10 @@ const PassHook = struct {
             },
             .response => {
                 hook.responses += 1;
+                if (hook.refuse) |refused| return refused;
                 return std.json.Stringify.valueAlloc(arena, object.get("message").?, .{});
             },
-            .models_request, .models_response => return error.ProviderHookRefused,
+            .models_request, .models_response => return error.HookWrongHook,
         }
     }
 };
@@ -10540,6 +10543,39 @@ test "agent core: a hooked Anthropic route sends the image block of a read" {
     try expect_anthropic_image(arena, read);
     try testing.expectEqual(2, hook.requests);
     try testing.expectEqual(2, hook.responses);
+}
+
+test "agent provider hook: the failure text names the reason of a refused answer hook" {
+    const cases = [_]struct { refused: provider_hook.Refused, text: []const u8 }{
+        .{ .refused = error.HookBusy, .text = "busy" },
+        .{ .refused = error.HookMismatch, .text = "mismatch" },
+        .{ .refused = error.HookRevoked, .text = "revoked" },
+    };
+    for (cases) |case| {
+        const replies = [_]fake.Reply{.{
+            .recorded = @embedFile("../providers/testdata/anthropic_text.sse"),
+        }};
+        var hook: PassHook = .{ .refuse = case.refused };
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        h.descriptor = @import("../providers/descriptor.zig").find("anthropic").?.*;
+        h.descriptor.base_url = h.server.url(&h.url_buffer);
+        h.descriptor.flags.keepwarm = false;
+        h.native.config.transport.provider = hook.link();
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "Answer." });
+        try pull(&h.native, &out, null);
+        var buffer: [128]u8 = undefined;
+        const failure = try std.mem.print(
+            &buffer,
+            "failure the provider response hook refused: {s}\n",
+            .{case.text},
+        );
+        try testing.expectEqualStrings(failure, out.written()[out.written().len - failure.len ..]);
+        try testing.expectEqual(1, hook.responses);
+    }
 }
 
 test "agent core: a read of an image reaches a Responses model as an input_image" {

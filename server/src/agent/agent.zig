@@ -2697,7 +2697,10 @@ fn request_answer(
                     }
                 } else |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.ProviderHookRefused => failure = "the provider response hook refused",
+                    else => |refused| failure = try arena.print(
+                        "the provider response hook refused: {t}",
+                        .{provider_hook.refusal(refused)},
+                    ),
                 }
             }
         };
