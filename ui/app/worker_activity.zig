@@ -340,6 +340,27 @@ pub fn worker_activity_text(snapshot: Snapshot, buffer: *[STATUS_BYTES_MAX]u8) [
     };
 }
 
+/// The state of a workflow step row on `WorkerInfo.workflow`.
+pub const WorkflowState = enum {
+    pending,
+    running,
+    done,
+    failed,
+
+    pub fn parse(raw: []const u8) ?WorkflowState {
+        return std.meta.stringToEnum(WorkflowState, raw);
+    }
+};
+
+/// The workflow progress of a workflow run, as its row, tab, and TUI line name it.
+pub const WorkflowFacts = struct {
+    name: []const u8 = "",
+    step: u32 = 0,
+    verb: []const u8 = "",
+    state: ?WorkflowState = null,
+    reason: []const u8 = "",
+};
+
 /// What a worker does now: the facts of its "now" line and its detail line.
 pub const NowFacts = struct {
     snapshot: Snapshot,
@@ -352,17 +373,20 @@ pub const NowFacts = struct {
     blocked_reason: []const u8 = "",
     step: u32 = 0,
     step_title: []const u8 = "",
+    workflow: ?WorkflowFacts = null,
 };
 
 pub const NOW_BYTES_MAX = 320;
 
 /// The "now" line (activity or state, with what holds or blocks the worker) and the detail
-/// line (the plan step).
+/// line (the plan step and the workflow progress).
 pub const Now = struct {
     line: []const u8 = "",
     detail: []const u8 = "",
     /// The line names a running tool or what holds/blocks the worker, not only its state.
     live: bool = false,
+    /// True when the worker's last workflow step is in `failed` state.
+    workflow_failed: bool = false,
 };
 
 pub const NowBuffers = struct {
@@ -372,11 +396,32 @@ pub const NowBuffers = struct {
     detail: [NOW_BYTES_MAX]u8 = undefined,
 };
 
-/// Say what a worker does now. A failure, a cleanup, a pause or a reason comes first; then the
-/// running tool with its seconds; then what holds a queued or waiting worker; then the activity.
+/// Formats `Workflow NAME step N VERB · STATE: REASON`, dropping empty parts.
+pub fn write_workflow_line(w: *std.Io.Writer, wf: WorkflowFacts) std.Io.Writer.Error!void {
+    try w.writeAll("Workflow");
+    if (wf.name.len > 0) try w.print(" {s}", .{wf.name});
+    if (wf.step > 0) try w.print(" step {d}", .{wf.step});
+    if (wf.verb.len > 0) try w.print(" {s}", .{wf.verb});
+    if (wf.state) |state| {
+        try w.print(" · {t}", .{state});
+        if (wf.reason.len > 0) try w.print(": {s}", .{wf.reason});
+    } else if (wf.reason.len > 0) {
+        try w.print(" · {s}", .{wf.reason});
+    }
+}
+
+/// Formats `Workflow NAME step N VERB · STATE: REASON` into `buffer`.
+pub fn workflow_line(wf: WorkflowFacts, buffer: *[NOW_BYTES_MAX]u8) []const u8 {
+    var w: std.Io.Writer = .fixed(buffer);
+    write_workflow_line(&w, wf) catch return w.buffered();
+    return w.buffered();
+}
+
+/// Formats the "now" and detail lines of a worker.
 pub fn worker_now(facts: NowFacts, buffers: *NowBuffers) Now {
     var now: Now = .{
         .detail = now_detail(facts, &buffers.detail),
+        .workflow_failed = if (facts.workflow) |wf| wf.state == .failed else false,
     };
     const snapshot = facts.snapshot;
     if (snapshot.needs_you or snapshot.is_cleaning() or snapshot.paused) {
@@ -494,6 +539,9 @@ fn now_detail(facts: NowFacts, buffer: *[NOW_BYTES_MAX]u8) []const u8 {
     } else if (facts.step_title.len > 0) {
         w.writeAll(facts.step_title) catch return w.buffered();
     }
+    const wf = facts.workflow orelse return w.buffered();
+    if (w.buffered().len > 0) w.writeAll(" · ") catch return w.buffered();
+    write_workflow_line(&w, wf) catch return w.buffered();
     return w.buffered();
 }
 

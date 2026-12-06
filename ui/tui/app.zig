@@ -2,6 +2,7 @@
 const std = @import("std");
 const client_file = @import("ymir_client");
 const status_file = @import("ymir_app").status;
+const worker_activity = @import("ymir_app").worker_activity;
 const ProviderUsage = @import("ymir_app").ProviderUsage;
 const event = @import("ymui").event;
 const wire = client_file.wire;
@@ -92,6 +93,10 @@ title_bytes: [NOTICE_BYTES_MAX]u8 = undefined,
 title_len: u16 = 0,
 notice_bytes: [NOTICE_BYTES_MAX]u8 = undefined,
 notice_len: u16 = 0,
+workflow_bytes: [worker_activity.NOW_BYTES_MAX]u8 = undefined,
+workflow_len: u16 = 0,
+workflow_session_bytes: [SESSION_BYTES_MAX]u8 = undefined,
+workflow_session_len: u8 = 0,
 status: status_file.Status = .{},
 busy: bool = false,
 editor: Editor = .{},
@@ -128,6 +133,33 @@ pub fn title(app: *const App) []const u8 {
 
 pub fn notice(app: *const App) []const u8 {
     return app.notice_bytes[0..app.notice_len];
+}
+
+pub fn workflow_text(app: *const App) []const u8 {
+    return app.workflow_bytes[0..app.workflow_len];
+}
+
+pub fn update_worker(app: *App, info: wire.WorkerInfo) void {
+    if (info.workflow) |wf| {
+        const line = worker_activity.workflow_line(.{
+            .name = wf.name,
+            .step = wf.step,
+            .verb = wf.verb,
+            .state = worker_activity.WorkflowState.parse(wf.state),
+            .reason = wf.reason,
+        }, &app.workflow_bytes);
+        app.workflow_len = @intCast(line.len);
+        app.workflow_session_len = @intCast(@min(info.session.len, app.workflow_session_bytes.len));
+        @memcpy(
+            app.workflow_session_bytes[0..app.workflow_session_len],
+            info.session[0..app.workflow_session_len],
+        );
+    } else if (app.workflow_session_len > 0 and
+        std.mem.eql(u8, app.workflow_session_bytes[0..app.workflow_session_len], info.session))
+    {
+        app.workflow_len = 0;
+        app.workflow_session_len = 0;
+    }
 }
 
 fn set_title(app: *App, value: []const u8) void {
@@ -173,9 +205,12 @@ fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void
     if (!same) {
         app.session_serial +%= 1;
         app.set_notice("");
+        app.workflow_len = 0;
+        app.workflow_session_len = 0;
         app.status.usage.select(.quota);
         app.status.clear();
     }
+    for (snapshot.workers) |worker| app.update_worker(worker);
     app.status.usage.enabled = client.serves(client_file.provider_usage.METHOD);
     app.status.usage.source_changed();
     if (client.serves(.@"session/read")) {
@@ -279,6 +314,15 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
                 .value = data.value,
                 .scope = data.scope.layer(),
             });
+        },
+        .@"worker.updated" => {
+            const data = std.json.parseFromValueLeaky(
+                wire.WorkerUpdatedData,
+                arena,
+                update.data,
+                options,
+            ) catch return error.BadMessage;
+            app.update_worker(data);
         },
         else => {},
     }
@@ -528,4 +572,50 @@ fn settings_input(
         },
         else => {},
     }
+}
+
+test "tui: workflow line formats from worker info and drops empty parts" {
+    var app = App.init(std.testing.allocator, .{ .root = "/tmp" }, "/tmp");
+    defer app.deinit();
+
+    app.update_worker(.{
+        .session = "yw_wf",
+        .state = "running",
+        .agent = "workflow",
+        .role = "workflow",
+        .workflow = .{
+            .name = "deploy",
+            .step = 4,
+            .verb = "check",
+            .state = "failed",
+            .reason = "the check failed",
+        },
+    });
+    try std.testing.expectEqualStrings(
+        "Workflow deploy step 4 check · failed: the check failed",
+        app.workflow_text(),
+    );
+
+    app.update_worker(.{
+        .session = "yw_wf",
+        .state = "running",
+        .agent = "workflow",
+        .role = "workflow",
+        .workflow = .{
+            .name = "deploy",
+            .step = 2,
+            .verb = "code",
+            .state = "running",
+        },
+    });
+    try std.testing.expectEqualStrings(
+        "Workflow deploy step 2 code · running",
+        app.workflow_text(),
+    );
+
+    app.update_worker(.{
+        .session = "yw_wf",
+        .state = "done",
+    });
+    try std.testing.expectEqualStrings("", app.workflow_text());
 }
