@@ -24,6 +24,7 @@ pub const Verb = enum {
     docs,
     review,
     eval,
+    summarize,
     specialist,
     worker,
     reviewer,
@@ -37,7 +38,7 @@ pub const Verb = enum {
     pub fn start_role(verb: Verb) ?SubagentRole {
         return switch (verb) {
             .code, .fix, .investigate, .design, .docs, .worker => .worker,
-            .review, .eval, .reviewer => .reviewer,
+            .review, .eval, .summarize, .reviewer => .reviewer,
             .specialist => .specialist,
             .list, .status, .msg, .cancel, .wait => null,
         };
@@ -53,6 +54,7 @@ pub const Verb = enum {
             .docs => .docs,
             .review, .reviewer => .review,
             .eval => .eval,
+            .summarize => .summarize,
             .worker, .specialist, .list, .status, .msg, .cancel, .wait => null,
         };
     }
@@ -223,8 +225,35 @@ pub const KIND_REVIEW_ERROR =
     "subagent: use role reviewer (or subagent.review{of=...}) for reviews";
 pub const KIND_EVAL_ERROR =
     "subagent: use role reviewer (or subagent.eval{of=...}) for eval";
+pub const KIND_SUMMARIZE_ERROR =
+    "subagent: use role reviewer (or subagent.summarize{of=...}) for summarize";
 pub const REVIEWER_OF_REQUIRED_ERROR = "subagent: reviewer requires of=<run id>";
 pub const EVAL_OF_REQUIRED_ERROR = "subagent: eval requires of=<run id>";
+pub const SUMMARIZE_OF_REQUIRED_ERROR = "subagent: summarize requires of=<run id>";
+pub const AGENT_SUMMARIZE_OF_ERROR =
+    "agent.summarize: of must be \"session\" or \"project\"";
+pub const AGENT_SUMMARIZE_AUDIENCE_ERROR =
+    "agent.summarize: audience must be \"user\" or \"agent\"";
+
+/// Closed set of scopes accepted by `agent.summarize{of=...}`.
+pub const SummarizeScope = enum {
+    session,
+    project,
+
+    pub fn parse(text: []const u8) error{UnknownScope}!SummarizeScope {
+        return std.meta.stringToEnum(SummarizeScope, text) orelse error.UnknownScope;
+    }
+};
+
+/// Closed set of audiences accepted by `agent.summarize{audience=...}`.
+pub const SummarizeAudience = enum {
+    user,
+    agent,
+
+    pub fn parse(text: []const u8) error{UnknownAudience}!SummarizeAudience {
+        return std.meta.stringToEnum(SummarizeAudience, text) orelse error.UnknownAudience;
+    }
+};
 pub const INLINE_BOOL_ERROR = "subagent: inline must be a boolean";
 pub const INLINE_SPECIALIST_ERROR = "subagent: inline=true is not supported for specialist";
 
@@ -264,6 +293,10 @@ pub fn stage_checklist(kind: TaskKind) []const []const u8 {
         .integrate => &.{
             "Run fast checks, zig fmt, and diff_lint on merged files",
             "Clean up scratch and build artifacts",
+        },
+        .summarize => &.{
+            "Condense the provided facts into doing, done_since, blockers, decisions_needed, next",
+            "Cite an exact item id from the facts for every done_since item; no new claims",
         },
     };
 }
@@ -379,6 +412,7 @@ pub fn decode_start(
             ) };
             if (k == .review) return .{ .refused = KIND_REVIEW_ERROR };
             if (k == .eval) return .{ .refused = KIND_EVAL_ERROR };
+            if (k == .summarize) return .{ .refused = KIND_SUMMARIZE_ERROR };
             resolved_kind = k;
         }
     }
@@ -391,6 +425,8 @@ pub fn decode_start(
     if (sub_role == .reviewer) {
         const of_err = if (fixed_kind == .eval)
             EVAL_OF_REQUIRED_ERROR
+        else if (fixed_kind == .summarize)
+            SUMMARIZE_OF_REQUIRED_ERROR
         else
             REVIEWER_OF_REQUIRED_ERROR;
         if (of_text.len == 0) return .{ .refused = of_err };
@@ -441,6 +477,51 @@ pub fn decode_start(
     return .{ .ok = .{
         .role = sub_role,
         .specialist = specialist_name,
+        .payload_json = payload_json,
+    } };
+}
+
+/// Shared decode for `agent.summarize{of="session"|"project", since?, audience="user"|"agent"}`.
+pub fn decode_agent_summarize(
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!Decoded {
+    var parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .refused = "agent.summarize: the arguments are not JSON" },
+        };
+    if (parsed != .object) {
+        return .{ .refused = "agent.summarize: arguments must be a table or object" };
+    }
+    const obj = &parsed.object;
+
+    const of_val = obj.get("of") orelse return .{ .refused = AGENT_SUMMARIZE_OF_ERROR };
+    if (of_val != .string) return .{ .refused = AGENT_SUMMARIZE_OF_ERROR };
+    const scope = SummarizeScope.parse(std.mem.trim(u8, of_val.string, " \t\r\n")) catch
+        return .{ .refused = AGENT_SUMMARIZE_OF_ERROR };
+
+    var audience: SummarizeAudience = .agent;
+    if (obj.get("audience")) |aud_val| {
+        if (aud_val != .null) {
+            if (aud_val != .string) return .{ .refused = AGENT_SUMMARIZE_AUDIENCE_ERROR };
+            audience = SummarizeAudience.parse(std.mem.trim(u8, aud_val.string, " \t\r\n")) catch
+                return .{ .refused = AGENT_SUMMARIZE_AUDIENCE_ERROR };
+        }
+    }
+
+    _ = obj.swapRemove("of");
+    _ = obj.swapRemove("role");
+    _ = obj.swapRemove("specialist");
+    try obj.put(arena, "kind", .{ .string = "summarize" });
+    try obj.put(arena, "scope", .{ .string = @tagName(scope) });
+    try obj.put(arena, "audience", .{ .string = @tagName(audience) });
+    if (!obj.contains("task")) try obj.put(arena, "task", .{ .string = "" });
+
+    const payload_json = try std.json.Stringify.valueAlloc(arena, parsed, .{});
+    return .{ .ok = .{
+        .role = .reviewer,
+        .specialist = "",
         .payload_json = payload_json,
     } };
 }
@@ -705,6 +786,56 @@ test "orch-flow: inline=true returns checklist and pass schema for all 7 verbs a
         .ok => |dec| {
             try testing.expect(std.mem.find(u8, dec.payload_json, "\"inline\"") == null);
             try testing.expect(std.mem.find(u8, dec.payload_json, "\"kind\":\"code\"") != null);
+        },
+        .refused, .inline_stage => return error.TestExpectedEqual,
+    }
+}
+
+test "orch-verbs summarize: verb summarize, task kind summarize, and decode helpers" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqual(SubagentRole.reviewer, Verb.summarize.start_role().?);
+    try testing.expectEqual(TaskKind.summarize, Verb.summarize.default_kind().?);
+    try testing.expectEqual(TaskKind.summarize, try TaskKind.parse("summarize"));
+
+    // Missing of= is refused.
+    switch (try decode_start(arena, .reviewer, .summarize, "{}")) {
+        .refused => |msg| try testing.expectEqualStrings(SUMMARIZE_OF_REQUIRED_ERROR, msg),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+    // Worker role with kind=summarize is refused.
+    switch (try decode_start(arena, .worker, null, "{\"kind\":\"summarize\",\"task\":\"x\"}")) {
+        .refused => |msg| try testing.expectEqualStrings(KIND_SUMMARIZE_ERROR, msg),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+    // Valid subagent.summarize passes kind=summarize and since.
+    switch (try decode_start(arena, .reviewer, .summarize, "{\"of\":\"yw_9\",\"since\":100}")) {
+        .ok => |dec| {
+            try testing.expectEqual(SubagentRole.reviewer, dec.role);
+            try testing.expect(
+                std.mem.find(u8, dec.payload_json, "\"kind\":\"summarize\"") != null,
+            );
+            try testing.expect(std.mem.find(u8, dec.payload_json, "\"of\":\"yw_9\"") != null);
+            try testing.expect(std.mem.find(u8, dec.payload_json, "\"since\":100") != null);
+        },
+        .refused, .inline_stage => return error.TestExpectedEqual,
+    }
+    // agent.summarize validates of and audience closed sets.
+    switch (try decode_agent_summarize(arena, "{\"of\":\"bad\"}")) {
+        .refused => |msg| try testing.expectEqualStrings(AGENT_SUMMARIZE_OF_ERROR, msg),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+    switch (try decode_agent_summarize(arena, "{\"of\":\"session\",\"audience\":\"bad\"}")) {
+        .refused => |msg| try testing.expectEqualStrings(AGENT_SUMMARIZE_AUDIENCE_ERROR, msg),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+    switch (try decode_agent_summarize(arena, "{\"of\":\"project\",\"audience\":\"user\"}")) {
+        .ok => |dec| {
+            try testing.expectEqual(SubagentRole.reviewer, dec.role);
+            try testing.expect(std.mem.find(u8, dec.payload_json, "\"scope\":\"project\"") != null);
+            try testing.expect(std.mem.find(u8, dec.payload_json, "\"audience\":\"user\"") != null);
         },
         .refused, .inline_stage => return error.TestExpectedEqual,
     }

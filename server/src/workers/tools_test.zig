@@ -1131,7 +1131,8 @@ test "workers tools: plan native signature gives the verbs and argument types" {
         "e it is active), state?:\"todo\" | \"active\" | \"done\" | \"skipped\" | \"bloc" ++
         "ked\", step?:integer (1-based; append: default the next), steps?:(strin" ++
         "g | {accept?:(string)[], design?:boolean, kind?:\"code\" | \"fix\" | \"revi" ++
-        "ew\" | \"investigate\" | \"design\" | \"docs\" | \"integrate\" | \"eval\", " ++
+        "ew\" | \"investigate\" | \"design\" | \"docs\" | \"integrate\" | \"eval\" | " ++
+        "\"summarize\", " ++
         "needs?:(intege" ++
         "r)[], skills?:(string)[], summary?:string, title:string, uses?:(intege" ++
         "r)[], who?:str" ++
@@ -1219,7 +1220,7 @@ test "workers tools: claim, decisions and plan carry the reference schema bytes"
     }
 }
 
-const REFERENCE_PLAN_LEN: usize = 2167;
+const REFERENCE_PLAN_LEN: usize = 2179;
 const REFERENCE_PLAN_END = "scription\":\"show step=N: entries after this id (next: N)\"}}}";
 
 test "workers tools: plan with a create action shows the outline" {
@@ -2868,7 +2869,7 @@ test "task kind: bogus kind at start is refused with the seven names" {
     try rig.init();
     defer rig.deinit();
     const expected = "worker: kind must be one of: " ++
-        "code, fix, review, investigate, design, docs, integrate, eval";
+        "code, fix, review, investigate, design, docs, integrate, eval, summarize";
     const got = try rig.go(
         "local ok, why = pcall(start, {task='fix it', kind='bogus', " ++
             "scout_skip='no files'}); assert(not ok); return why",
@@ -3855,4 +3856,58 @@ test "orch-verbs eval: eval_task refuses more than LIST_MAX accept lines and rec
     try testing.expect(!res_ok.failed);
     const eval_run = rig.scheduler.actor.get(0);
     try testing.expectEqualStrings("deadbeef42", eval_run.of_tip);
+}
+
+test "orch-verbs summarize: subagent and agent summarize collect facts on cheap model" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+
+    // Missing of= is refused for subagent.summarize.
+    const missing = try rig.go("return subagent.summarize{}");
+    try testing.expect(missing.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        missing.text,
+        "subagent: summarize requires of=<run id>",
+    ) != null);
+
+    // Seed a child run and a check in its subtree.
+    var w: run_module.Run = .{ .kind = .code, .role = .worker };
+    defer w.deinit(testing.allocator);
+    try w.set(testing.allocator, "id", "yw_sum_target");
+    try w.set(testing.allocator, "parent", rig.coordinator.caller.id);
+    try w.set(testing.allocator, "task", "Implement feature X");
+    w.state = .done;
+    w.ended_ms = 2000;
+    try db_module.run_put(rig.db, arena, &w, "s_1", null);
+
+    // subagent.summarize{of=...} starts a read-only summarize run on the cheap default model
+    // without advancing the reader's changes cursor yet.
+    const res = try rig.go("return subagent.summarize{of='yw_sum_target'}");
+    try testing.expect(!res.failed);
+    const sum_run = rig.scheduler.actor.get(0);
+    try testing.expectEqual(run_module.Role.reviewer, sum_run.role);
+    try testing.expectEqualStrings("anthropic/claude-haiku-5-5", sum_run.model);
+    try testing.expectEqualStrings("yw_sum_target", sum_run.of);
+    try testing.expect(!sum_run.worktree);
+    try testing.expect(std.mem.find(u8, sum_run.task, "yw_sum_target") != null);
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try db_module.changes_cursor_get(rig.db, arena, rig.coordinator.caller.id),
+    );
+
+    // agent.summarize{of="session", audience="user"} starts a read-only summarize run.
+    const bad_of = try rig.go("return agent.summarize{of='other'}");
+    try testing.expect(bad_of.failed);
+    const bad_aud = try rig.go("return agent.summarize{of='session', audience='boss'}");
+    try testing.expect(bad_aud.failed);
+
+    const agent_res = try rig.go("return agent.summarize{of='session', audience='user'}");
+    try testing.expect(!agent_res.failed);
+    const agent_run = rig.scheduler.actor.get(1);
+    try testing.expectEqual(run_module.Role.reviewer, agent_run.role);
+    try testing.expectEqualStrings("anthropic/claude-haiku-5-5", agent_run.model);
+    try testing.expect(std.mem.find(u8, agent_run.task, "Audience: user") != null);
 }

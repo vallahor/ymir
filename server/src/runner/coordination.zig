@@ -4434,6 +4434,10 @@ const DoneArgs = struct {
     notes: ?std.json.Value = null,
     criteria: ?std.json.Value = null,
     rework: ?std.json.Value = null,
+    doing: []const u8 = "",
+    done_since: ?std.json.Value = null,
+    next: ?std.json.Value = null,
+    cursor: []const u8 = "",
 };
 const ResultCheck = result_module.Check;
 
@@ -4566,6 +4570,7 @@ fn validate_and_build_report(
     task_kind: run_module.TaskKind,
     args: DoneArgs,
     review_of: []const u8,
+    summarize_facts_json: []const u8,
     stage: ?db_module.InlineStageRow,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!ValidatedReport {
@@ -4740,7 +4745,8 @@ fn validate_and_build_report(
         try coordination.git_read(arena);
     const no_changes = if (git) |facts| facts.no_changes() else false;
     if (status == .pass) {
-        if (checks.items.len == 0 and !no_changes and task_kind != .eval) return .{
+        if (checks.items.len == 0 and !no_changes and
+            task_kind != .eval and task_kind != .summarize) return .{
             .refused = try refused(
                 arena,
                 "{s}: this run changed files, so a pass needs its checks: " ++
@@ -4778,6 +4784,7 @@ fn validate_and_build_report(
         lists[1],
         evidence,
         review_of,
+        summarize_facts_json,
         recorded,
     )) {
         .ok => |value| value,
@@ -4858,12 +4865,14 @@ fn done(
     };
     const task_kind: run_module.TaskKind = if (caller_run) |row| row.kind else .code;
     const review_of: []const u8 = if (caller_run) |row| row.of else "";
+    const summarize_facts_json: []const u8 = if (caller_run) |row| row.summarize_facts else "";
     const built = switch (try coordination.validate_and_build_report(
         arena,
         .report,
         task_kind,
         args,
         review_of,
+        summarize_facts_json,
         null,
         stop,
     )) {
@@ -4896,6 +4905,14 @@ fn done(
     const me = coordination.coordinator.caller.id;
     if (db_module.result_put(coordination.db, me, built.at_ms, built.data)) |_| {
         coordination.report_end.store(.filed, .release);
+        if (task_kind == .summarize and built.status == .pass and summarize_facts_json.len > 0) {
+            advance_summarize_cursor(
+                coordination.db,
+                arena,
+                summarize_facts_json,
+                built.at_ms,
+            );
+        }
     } else |err| std.log.warn("workers: the result of {s} was not saved: {t}", .{ me, err });
     const reply_text = if (built.note.len > 0)
         try std.mem.concat(arena, u8, &.{ built.line, built.note })
@@ -4963,6 +4980,7 @@ fn deliver(
         .deliver,
         task_kind,
         merged,
+        "",
         "",
         stage,
         stop,
@@ -5462,6 +5480,7 @@ fn build_typed_result(
     not_checked: []const []const u8,
     evidence: []const red_green.Evidence,
     review_of: []const u8,
+    summarize_facts_json: []const u8,
     recorded_checks: red_green.RecordedChecks,
 ) Allocator.Error!BuiltResult {
     const pfx = verb.prefix();
@@ -5631,8 +5650,60 @@ fn build_typed_result(
                 .rework = rework_items,
             } };
         },
+        .summarize => blk: {
+            const done_since_items = switch (try result_summarize_done_since(
+                arena,
+                pfx,
+                args.done_since,
+            )) {
+                .ok => |items| items,
+                .why => |why| return .{ .why = why },
+            };
+            const blockers = switch (try result_texts(arena, args.blockers, "blockers")) {
+                .items => |items| items,
+                .why => |why| return .{ .why = why },
+            };
+            const decisions_needed = switch (try result_texts(
+                arena,
+                args.decisions_needed,
+                "decisions_needed",
+            )) {
+                .items => |items| items,
+                .why => |why| return .{ .why = why },
+            };
+            const next_items = switch (try result_texts(arena, args.next, "next")) {
+                .items => |items| items,
+                .why => |why| return .{ .why = why },
+            };
+            const sum_facts = parse_summarize_facts(arena, summarize_facts_json);
+            const given_cursor = std.mem.trim(u8, args.cursor, " \t\r\n");
+            const cursor = if (given_cursor.len > 0)
+                given_cursor
+            else if (sum_facts) |f|
+                f.cursor
+            else
+                "";
+            break :blk .{ .summarize = .{
+                .doing = try clip(arena, std.mem.trim(u8, args.doing, " \t\r\n")),
+                .done_since = done_since_items,
+                .blockers = blockers,
+                .decisions_needed = decisions_needed,
+                .next = next_items,
+                .cursor = cursor,
+            } };
+        },
     };
     if (status == .pass) {
+        if (typed == .summarize) {
+            if (try validate_summarize_pass(
+                arena,
+                pfx,
+                typed.summarize,
+                summarize_facts_json,
+            )) |why| {
+                return .{ .why = why };
+            }
+        }
         const design_status: result_module.DesignDocStatus = switch (typed) {
             .design => |v| if (v.doc_path.len == 0)
                 .missing
@@ -5648,6 +5719,130 @@ fn build_typed_result(
         }
     }
     return .{ .ok = .{ .result = typed, .note = note } };
+}
+
+fn parse_summarize_facts(
+    arena: Allocator,
+    facts_json: []const u8,
+) ?run_module.SummarizeFacts {
+    if (facts_json.len == 0) return null;
+    return std.json.parseFromSliceLeaky(
+        run_module.SummarizeFacts,
+        arena,
+        facts_json,
+        .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
+    ) catch null;
+}
+
+fn result_summarize_done_since(
+    arena: Allocator,
+    pfx: []const u8,
+    input: ?std.json.Value,
+) Allocator.Error!ListOrWhy(result_module.DoneSince) {
+    const val = input orelse return .{ .ok = &.{} };
+    if (val == .null) return .{ .ok = &.{} };
+    if (val != .array) return .{ .why = try arena.print(
+        "{s}: done_since must be a list of {{item, evidence}}.",
+        .{pfx},
+    ) };
+    if (val.array.items.len > RESULT_LIST_MAX) return .{ .why = try arena.print(
+        "{s}: done_since has {d} items; at most {d}.",
+        .{ pfx, val.array.items.len, RESULT_LIST_MAX },
+    ) };
+    var out: std.ArrayList(result_module.DoneSince) = .empty;
+    for (val.array.items, 1..) |entry, idx| {
+        if (entry != .object) return .{ .why = try arena.print(
+            "{s}: done_since item {d} must be an object {{item, evidence}}.",
+            .{ pfx, idx },
+        ) };
+        const obj = entry.object;
+        const item_v = obj.get("item") orelse return .{ .why = try arena.print(
+            "{s}: done_since item {d} needs item=\"...\".",
+            .{ pfx, idx },
+        ) };
+        const ev_v = obj.get("evidence") orelse return .{ .why = try arena.print(
+            "{s}: done_since item {d} needs evidence=\"<item id>\".",
+            .{ pfx, idx },
+        ) };
+        if (item_v != .string or ev_v != .string) return .{ .why = try arena.print(
+            "{s}: done_since item {d} item and evidence must be strings.",
+            .{ pfx, idx },
+        ) };
+        const item_s = std.mem.trim(u8, item_v.string, " \t\r\n");
+        const ev_s = std.mem.trim(u8, ev_v.string, " \t\r\n");
+        if (item_s.len == 0 or ev_s.len == 0) return .{ .why = try arena.print(
+            "{s}: done_since item {d} needs non-empty item and evidence.",
+            .{ pfx, idx },
+        ) };
+        try out.append(arena, .{
+            .item = try clip(arena, item_s),
+            .evidence = ev_s,
+        });
+    }
+    return .{ .ok = out.items };
+}
+
+fn validate_summarize_pass(
+    arena: Allocator,
+    pfx: []const u8,
+    summary: result_module.Summarize,
+    facts_json: []const u8,
+) Allocator.Error!?[]const u8 {
+    const facts = parse_summarize_facts(arena, facts_json) orelse {
+        if (summary.done_since.len > 0) return try arena.print(
+            "{s}: summarize done_since item 1 cites unknown evidence {s}; " ++
+                "cite an item id from the provided facts.",
+            .{ pfx, try link_module.quote_alloc(arena, summary.done_since[0].evidence) },
+        );
+        return null;
+    };
+    for (summary.done_since, 1..) |entry, idx| {
+        var found = false;
+        for (facts.item_ids) |id| {
+            if (std.mem.eql(u8, id, entry.evidence)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return try arena.print(
+            "{s}: summarize done_since item {d} cites unknown evidence {s}; " ++
+                "cite an item id from the provided facts.",
+            .{ pfx, idx, try link_module.quote_alloc(arena, entry.evidence) },
+        );
+    }
+    if (facts.cursor.len > 0 and summary.cursor.len > 0 and
+        !std.mem.eql(u8, summary.cursor, facts.cursor))
+    {
+        return try arena.print(
+            "{s}: summarize cursor {s} does not match the facts cursor {s}.",
+            .{
+                pfx,
+                try link_module.quote_alloc(arena, summary.cursor),
+                try link_module.quote_alloc(arena, facts.cursor),
+            },
+        );
+    }
+    return null;
+}
+
+fn advance_summarize_cursor(
+    db: sqlite.Db,
+    arena: Allocator,
+    facts_json: []const u8,
+    at_ms: i64,
+) void {
+    const facts = parse_summarize_facts(arena, facts_json) orelse return;
+    if (facts.reader.len == 0) return;
+    for (facts.commits) |c| {
+        db_module.changes_seen_put(db, facts.reader, c.sha, c.at) catch |err| {
+            std.log.warn("workers: summarize seen commit save failed: {t}", .{err});
+        };
+    }
+    if (facts.cursor.len > 0) {
+        db_module.changes_cursor_set(db, facts.reader, facts.cursor, at_ms) catch |err| {
+            std.log.warn("workers: summarize cursor save failed: {t}", .{err});
+        };
+    }
 }
 
 fn result_eval_criteria(
@@ -21419,4 +21614,139 @@ test "orch-flow rework: B2d investigate deliver with no file change and no check
     );
     try testing.expect(!res.failed);
     try testing.expect(std.mem.find(u8, res.text, "investigate: confirmed") != null);
+}
+
+test "orch-verbs summarize: done validates evidence, enforces LIST_MAX, and moves cursor on pass" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_db = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+
+    var system_clock: clock_module.SystemClock = .init(io);
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "yw_sum_1", .session = "s_sum", .cwd = root, .role = .reviewer },
+    });
+    defer coord.deinit();
+
+    const facts_json = try std.json.Stringify.valueAlloc(arena, run_module.SummarizeFacts{
+        .reader = "yw_orch_reader",
+        .cursor = "4000:run:yw_child",
+        .item_ids = &.{ "yw_child", "abc12345" },
+        .commits = &.{.{ .sha = "abc12345", .at = 3500 }},
+    }, .{});
+    {
+        var sum_row: run_module.Run = .{
+            .kind = .summarize,
+            .role = .reviewer,
+            .created_ms = 10,
+        };
+        errdefer sum_row.deinit(gpa);
+        try sum_row.set(gpa, "id", "yw_sum_1");
+        try sum_row.set(gpa, "parent", "yw_orch_reader");
+        try sum_row.set(gpa, "summarize_facts", facts_json);
+        _ = try host.scheduler.start(sum_row);
+    }
+
+    const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        thread.join();
+    }
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. Invented evidence id at status=pass is refused and cursor does not move.
+    const bad_ev = try Coordination.helper_call(
+        &coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"summary\":\"ok\",\"doing\":\"x\"," ++
+            "\"done_since\":[{\"item\":\"did thing\",\"evidence\":\"invented_99\"}]}",
+        &stop,
+    );
+    try testing.expect(bad_ev.failed);
+    try testing.expect(std.mem.find(u8, bad_ev.text, "cites unknown evidence") != null);
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try db_module.changes_cursor_get(coord.db, arena, "yw_orch_reader"),
+    );
+
+    // 2. Over LIST_MAX items in done_since is refused.
+    var over_buf: std.Io.Writer.Allocating = .init(arena);
+    try over_buf.writer.writeAll("{\"status\":\"pass\",\"summary\":\"ok\",\"done_since\":[");
+    for (0..result_module.LIST_MAX + 1) |i| {
+        if (i > 0) try over_buf.writer.writeAll(",");
+        try over_buf.writer.writeAll("{\"item\":\"x\",\"evidence\":\"yw_child\"}");
+    }
+    try over_buf.writer.writeAll("]}");
+    const over_res = try Coordination.helper_call(&coord, arena, .done, over_buf.written(), &stop);
+    try testing.expect(over_res.failed);
+    try testing.expect(std.mem.find(u8, over_res.text, "at most 64") != null);
+
+    // 3. status=issues does NOT advance the reader's changes cursor.
+    const issues_res = try Coordination.helper_call(
+        &coord,
+        arena,
+        .done,
+        "{\"status\":\"issues\",\"summary\":\"partial\",\"doing\":\"still reading\"}",
+        &stop,
+    );
+    try testing.expect(!issues_res.failed);
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try db_module.changes_cursor_get(coord.db, arena, "yw_orch_reader"),
+    );
+
+    // 4. Valid status=pass cites host fact id, formats pinned segment, and advances cursor.
+    const pass_res = try Coordination.helper_call(
+        &coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"summary\":\"condensed\",\"doing\":\"feature work\"," ++
+            "\"done_since\":[{\"item\":\"finished child\",\"evidence\":\"yw_child\"}]," ++
+            "\"blockers\":[\"waiting on review\"]}",
+        &stop,
+    );
+    try testing.expect(!pass_res.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        pass_res.text,
+        " · summarize: 1 done, 1 blockers",
+    ) != null);
+    try testing.expectEqualStrings(
+        "4000:run:yw_child",
+        (try db_module.changes_cursor_get(coord.db, arena, "yw_orch_reader")).?,
+    );
+    try testing.expectEqual(
+        @as(?i64, 3500),
+        try db_module.changes_seen_get(coord.db, "yw_orch_reader", "abc12345"),
+    );
 }

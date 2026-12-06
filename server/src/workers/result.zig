@@ -196,6 +196,20 @@ pub const Eval = struct {
     rework: []const EvalRework = &.{},
 };
 
+pub const DoneSince = struct {
+    item: []const u8 = "",
+    evidence: []const u8 = "",
+};
+
+pub const Summarize = struct {
+    doing: []const u8 = "",
+    done_since: []const DoneSince = &.{},
+    blockers: []const []const u8 = &.{},
+    decisions_needed: []const []const u8 = &.{},
+    next: []const []const u8 = &.{},
+    cursor: []const u8 = "",
+};
+
 pub const Result = union(TaskKind) {
     code: Code,
     fix: Fix,
@@ -205,6 +219,7 @@ pub const Result = union(TaskKind) {
     docs: Docs,
     integrate: Integrate,
     eval: Eval,
+    summarize: Summarize,
 
     pub fn jsonStringify(self: Result, jw: *std.json.Stringify) Io.Writer.Error!void {
         switch (self) {
@@ -234,6 +249,7 @@ pub fn decode(arena: Allocator, kind: TaskKind, json: []const u8) DecodeError!Re
         .docs => .{ .docs = try parse_member(Docs, arena, json, opts) },
         .integrate => .{ .integrate = try parse_member(Integrate, arena, json, opts) },
         .eval => .{ .eval = try parse_member(Eval, arena, json, opts) },
+        .summarize => .{ .summarize = try parse_member(Summarize, arena, json, opts) },
     };
     try check_bounds(parsed);
     return parsed;
@@ -285,6 +301,13 @@ fn check_bounds(value: Result) DecodeError!void {
         },
         .eval => |v| {
             if (v.criteria.len > LIST_MAX or v.rework.len > LIST_MAX) {
+                return error.LimitExceeded;
+            }
+        },
+        .summarize => |v| {
+            if (v.done_since.len > LIST_MAX or v.blockers.len > LIST_MAX or
+                v.decisions_needed.len > LIST_MAX or v.next.len > LIST_MAX)
+            {
                 return error.LimitExceeded;
             }
         },
@@ -367,6 +390,12 @@ pub fn write_line_segment(w: *Io.Writer, value: Result) Io.Writer.Error!void {
                 try w.print(": {t}, {d}/{d} criteria", .{ verdict, passed, v.criteria.len });
             }
         },
+        .summarize => |v| {
+            try w.print(" · summarize: {d} done, {d} blockers", .{
+                v.done_since.len,
+                v.blockers.len,
+            });
+        },
     }
 }
 
@@ -393,6 +422,8 @@ pub fn step_done_hint(kind: TaskKind) []const u8 {
         .investigate => "done{status, summary, answer}",
         .design => "done{status, summary, doc_path, slices}",
         .eval => "done{status, summary, verdict, criteria}",
+        .summarize => "done{status, summary, doing, done_since, blockers, " ++
+            "decisions_needed, next, cursor}",
     };
 }
 
@@ -409,6 +440,9 @@ pub fn close_done_hint(kind: TaskKind) []const u8 {
             "slices={{title=\"...\", accept=\"...\"}}}",
         .eval => "done{status=\"pass\", summary=\"...\", verdict=\"pass\"|\"fail\", " ++
             "criteria={{text=\"...\", verdict=\"pass\", evidence={cmd=\"...\"}}}}",
+        .summarize => "done{status=\"pass\", summary=\"...\", doing=\"...\", " ++
+            "done_since={{item=\"...\", evidence=\"...\"}}, blockers={}, " ++
+            "decisions_needed={}, next={}, cursor=\"...\"}",
     };
 }
 
@@ -473,6 +507,13 @@ pub fn pass_schema(kind: TaskKind) PassSchema {
             .required_at_pass = &.{ "verdict", "criteria" },
             .optional = &.{ "summary", "rework", "checks" },
         },
+        .summarize => .{
+            .required_at_pass = &.{},
+            .optional = &.{
+                "summary",          "doing", "done_since", "blockers",
+                "decisions_needed", "next",  "cursor",
+            },
+        },
     };
 }
 
@@ -498,6 +539,9 @@ pub fn deliver_hint(kind: TaskKind) []const u8 {
         .eval => "deliver{verb=\"eval\", status=\"pass\", summary=\"...\", " ++
             "result={verdict=\"pass\"|\"fail\", criteria={{text=\"...\", verdict=\"pass\", " ++
             "evidence={cmd=\"...\"}}}}}",
+        .summarize => "deliver{verb=\"summarize\", status=\"pass\", summary=\"...\", " ++
+            "result={doing=\"...\", done_since={{item=\"...\", evidence=\"...\"}}, " ++
+            "blockers={}, decisions_needed={}, next={}, cursor=\"...\"}}",
     };
 }
 
@@ -511,7 +555,7 @@ pub fn validate_pass(
     const pfx = verb.prefix();
     const call = verb.call_name();
     return switch (typed) {
-        .code, .integrate, .docs => null,
+        .code, .integrate, .docs, .summarize => null,
         .fix => |v| blk: {
             if (v.cause.len == 0) break :blk try arena.print(
                 "{s}: a fix pass needs cause=\"...\" explaining the root cause. " ++
@@ -903,4 +947,56 @@ test "orch-flow: pass_schema and validate_pass share rules for report and delive
         (try validate_pass(arena, .deliver, des_out, .outside)).?,
         "deliver{}: design doc_path must be a relative path",
     ));
+}
+
+test "orch-verbs summarize: result summarize round-trip, bounds, line segment, and done hints" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const value: Result = .{ .summarize = .{
+        .doing = "implementing summarize verb",
+        .done_since = &.{
+            .{ .item = "merged flow", .evidence = "yw_1" },
+            .{ .item = "ran check", .evidence = "yw_1:2" },
+        },
+        .blockers = &.{"disk space low"},
+        .decisions_needed = &.{"pick default model"},
+        .next = &.{"run tests"},
+        .cursor = "2000:check:yw_1:2",
+    } };
+    const encoded = try encode(arena, value);
+    const decoded = try decode(arena, .summarize, encoded);
+    try testing.expectEqual(TaskKind.summarize, std.meta.activeTag(decoded));
+    try testing.expectEqualStrings("implementing summarize verb", decoded.summarize.doing);
+    try testing.expectEqual(@as(usize, 2), decoded.summarize.done_since.len);
+    try testing.expectEqualStrings("yw_1", decoded.summarize.done_since[0].evidence);
+    try testing.expectEqual(@as(usize, 1), decoded.summarize.blockers.len);
+    try testing.expectEqualStrings("2000:check:yw_1:2", decoded.summarize.cursor);
+
+    var line_buf: Io.Writer.Allocating = .init(arena);
+    try write_line_segment(&line_buf.writer, decoded);
+    try testing.expectEqualStrings(" · summarize: 2 done, 1 blockers", line_buf.written());
+
+    var zero_buf: Io.Writer.Allocating = .init(arena);
+    try write_line_segment(&zero_buf.writer, .{ .summarize = .{} });
+    try testing.expectEqualStrings(" · summarize: 0 done, 0 blockers", zero_buf.written());
+
+    // LIST_MAX + 1 items fail decode with LimitExceeded.
+    var over: [LIST_MAX + 1][]const u8 = undefined;
+    for (&over) |*slot| slot.* = "x";
+    const over_json = try encode(arena, .{ .summarize = .{ .blockers = &over } });
+    try testing.expectError(error.LimitExceeded, decode(arena, .summarize, over_json));
+
+    // Pinned step_done_hint and close_done_hint.
+    try testing.expectEqualStrings(
+        "done{status, summary, doing, done_since, blockers, decisions_needed, next, cursor}",
+        step_done_hint(.summarize),
+    );
+    try testing.expectEqualStrings(
+        "done{status=\"pass\", summary=\"...\", doing=\"...\", " ++
+            "done_since={{item=\"...\", evidence=\"...\"}}, blockers={}, " ++
+            "decisions_needed={}, next={}, cursor=\"...\"}",
+        close_done_hint(.summarize),
+    );
 }

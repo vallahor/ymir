@@ -604,7 +604,7 @@ fn spawn_role_of(
     if (given(string_in(document, object, "of")) != null) return .reviewer;
     if (given(string_in(document, object, "kind"))) |kind_word| {
         const parsed = run_module.TaskKind.parse(kind_word) catch null;
-        if (parsed == .review or parsed == .eval) return .reviewer;
+        if (parsed == .review or parsed == .eval or parsed == .summarize) return .reviewer;
     }
     if (document.find(object, "metadata")) |meta| {
         if (document.tag(meta) == .object) {
