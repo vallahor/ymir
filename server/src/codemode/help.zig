@@ -82,8 +82,10 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "ended:boolean, next_step:integer, next_owner:string, text}: the owner closes a " ++
         "step. Refused: no step=, a worker's own step (done{} ends its work), a {cmd, exit} " ++
         "for a step with more open criteria (the refusal names them)." },
-    .{ "review", "review{verdict:\"approve\"|\"changes\", text:string, step?:integer, plan?} -> {verdict, " ++
-        "text}: the verdict entry; approve never closes the step." },
+    .{ "review", "review{verdict:\"approve\"|\"changes\", text?:string (optional only with " ++
+        "run= and no plan), step?:integer, plan?, run?:string} -> {verdict, text}: the " ++
+        "verdict entry; approve never closes the step. review{verdict, text, step?, " ++
+        "run=ID} works without a plan." },
     .{ "msg", "msg{to?:string (default: your parent), text:string, call?:boolean, reply?:integer, " ++
         "urgent?:boolean} -> {resumed?:string, text}: to an ended child of yours resumes it " ++
         "with the text (resumed is its id)." },
@@ -662,7 +664,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "review", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "verdict", "text", "step", "plan" },
+            .fields = &.{ "verdict", "text", "step", "plan", "run" },
             .required = &.{"verdict"},
         },
     } } },
