@@ -15,6 +15,7 @@ const catalog_module = @import("../codemode/catalog.zig");
 const clock_module = @import("../clock.zig");
 const run_module = @import("run.zig");
 const subagent = @import("subagent.zig");
+const route_module = @import("route.zig");
 const db_module = @import("db.zig");
 const planner = @import("planner.zig");
 const plan_payload = @import("plan_payload.zig");
@@ -936,6 +937,7 @@ fn dispatch(
     name: Name,
     args_json: []const u8,
 ) CallError!Result {
+    if (route_call(name)) |call_kind| try coordinator.may_call(arena, call_kind);
     return switch (name) {
         .start, .worker_start => coordinator.start(arena, try parse(StartArgs, arena, args_json)),
         .subagent => coordinator.subagent_start(arena, null, args_json),
@@ -1029,13 +1031,47 @@ fn dispatch(
             try coordinator.runs_dir(arena),
             args_json,
         ),
-        .workflow => blk: {
-            try coordinator.may_start(arena);
-            break :blk if (coordinator.control.workflow_fn) |wf|
-                wf(coordinator.control.context, arena, args_json)
-            else
-                .{ .text = "workflow: not available in this server yet", .failed = true };
-        },
+        .workflow => if (coordinator.control.workflow_fn) |wf|
+            wf(coordinator.control.context, arena, args_json)
+        else
+            .{ .text = "workflow: not available in this server yet", .failed = true },
+    };
+}
+
+/// The route call of a tool whose name alone gives it. A start tool gives null: its handler
+/// knows the call only after it reads the arguments (an inline stage starts nothing), and
+/// admits the start with `may_call`, as `plan` and `msg` do for their start parts.
+fn route_call(name: Name) ?route_module.CoordCall {
+    return switch (name) {
+        .workflow => .workflow,
+        .plan => .plan,
+        .close => .close,
+        .review => .review,
+        .msg => .msg,
+        .wait => .wait,
+        .consult => .consult,
+        .handoff => .handoff,
+        .approval => .approval,
+        .decisions => .decision,
+        .worker => .worker,
+        .start,
+        .worker_start,
+        .subagent,
+        .subagent_worker,
+        .subagent_reviewer,
+        .subagent_specialist,
+        .query,
+        .changes,
+        .claim,
+        .ask_user,
+        .db_query,
+        .search_index,
+        .lesson_store,
+        .proc_stack,
+        .worker_look,
+        .coord,
+        .read_link,
+        => null,
     };
 }
 
@@ -1048,22 +1084,17 @@ fn runs_dir(coordinator: Coordinator, arena: Allocator) Allocator.Error![]const 
 /// The stop flag of a call that has none: it never stops.
 const NO_STOP: std.atomic.Value(bool) = .init(false);
 
-/// Refuses a start of workers by a caller that may not start them.
-pub fn may_start(coordinator: *Coordinator, arena: Allocator) error{ Refused, OutOfMemory }!void {
-    switch (coordinator.caller.role) {
-        .consultant => return coordinator.refuse(
-            arena,
-            "start refused: a consultant starts no workers",
-            .{},
-        ),
-        .oracle => return coordinator.refuse(
-            arena,
-            "start refused: an oracle only answers the workers' calls; the main session starts " ++
-                "workers",
-            .{},
-        ),
-        .main, .orchestrator, .worker, .reviewer, .specialist, .workflow => {},
-    }
+/// Refuses a coordination call that the caller's role may not make (the route table).
+pub fn may_call(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    call_kind: route_module.CoordCall,
+) error{ Refused, OutOfMemory }!void {
+    const role = coordinator.caller.role;
+    const refusal = route_module.check(role, call_kind) orelse return;
+    const context: route_module.Context = .{ .role = role, .call = call_kind };
+    coordinator.last_refusal = try route_module.text(arena, refusal, context);
+    return error.Refused;
 }
 
 pub const ClaimArgs = struct {
@@ -1696,7 +1727,7 @@ fn start_with_options(
             return started_result(arena, &first, false, args);
         }
     }
-    try coordinator.may_start(arena);
+    try coordinator.may_call(arena, .start);
     if (explicit_kind != .eval and explicit_kind != .summarize and blank_task(args.task))
         return coordinator.refuse(arena, "worker start: the task is empty", .{});
     if (options != null) if (args.scout) |given| {
@@ -2683,7 +2714,7 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
     }
     const now = coordinator.clock.wall_ms();
     if (args.steps.len != 0) {
-        try coordinator.may_start(arena);
+        try coordinator.may_call(arena, .plan_start);
         const steps = try arena.alloc(planner.StepIn, args.steps.len);
         const inputs = try arena.alloc(StepArg, args.steps.len);
         for (args.steps, inputs, steps, 1..) |input, *in, *out, step_n| {
@@ -3863,7 +3894,7 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
         to,
         coordinator.caller.id,
     )) {
-        try coordinator.may_start(arena);
+        try coordinator.may_call(arena, .child_resume);
         const reply = try coordinator.control.request(arena, .{
             .kind = .@"resume",
             .id = to,

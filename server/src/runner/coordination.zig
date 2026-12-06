@@ -23,6 +23,7 @@ const requests = @import("../workers/requests.zig");
 const Coordinator = @import("../workers/tools.zig");
 const db_read = @import("db_read.zig");
 const run_module = @import("../workers/run.zig");
+const route = @import("../workers/route.zig");
 const retained_tree = @import("../workers/retained_tree.zig");
 const planner = @import("../workers/planner.zig");
 const ymir_db_module = @import("../store/ymir_db.zig");
@@ -1451,8 +1452,22 @@ test "runner coordination: consult requires a question before it checks the call
     );
 }
 
-/// A reviewer's run reviews: it starts no workers (the policy's spawn rule of a reviewer).
-const REVIEWER_STARTS = "start refused: a reviewer starts no workers; it reviews and reports";
+/// C6: a worker, a reviewer or a specialist starts nothing; the route gives the text. A
+/// consultant and an oracle keep the start refusals of their own paths.
+fn subagent_start_refusal(
+    coordination: *Coordination,
+    arena: Allocator,
+    call: route.CoordCall,
+) Allocator.Error!?catalog_module.Result {
+    const role = coordination.coordinator.caller.role;
+    const refusal = route.check(role, call) orelse return null;
+    switch (refusal) {
+        .subagent_starts_nothing => {},
+        .not_in_role, .consultant_starts_nothing, .oracle_starts_nothing => return null,
+    }
+    const words = try route.text(arena, refusal, .{ .role = role, .call = call });
+    return .{ .text = words, .failed = true };
+}
 
 const StartArgs = struct {
     task: ?[]const u8 = null,
@@ -1566,8 +1581,7 @@ fn start(
         .text = "worker start: a consultant starts and commands no workers",
         .failed = true,
     };
-    if (coordination.coordinator.caller.role == .reviewer)
-        return .{ .text = REVIEWER_STARTS, .failed = true };
+    if (try coordination.subagent_start_refusal(arena, .start)) |denied| return denied;
     const task_required: catalog_module.Result = .{
         .text = "start: task is required: start{task=\"...\", step=N, scout_skip=\"...\"}",
         .failed = true,
@@ -1707,9 +1721,7 @@ fn worker_start(
             .transient,
         .priority = std.math.lossyCast(i32, priority),
     };
-    if (coordination.coordinator.caller.role == .reviewer) {
-        return .{ .text = REVIEWER_STARTS, .failed = true };
-    }
+    if (try coordination.subagent_start_refusal(arena, .start)) |denied| return denied;
     if (plan_id != 0 or object.contains("step")) {
         coordination.use_plan(plan_id) catch |err| return failed(arena, "worker", err);
     }
@@ -1950,9 +1962,8 @@ fn plan(
                 "merge steps. No plan was made and none was replaced.",
             .{ step_count, planner.PLAN_STEPS_MAX, planner.PLAN_STEPS_MAX },
         ), .failed = true };
-        if (coordination.coordinator.caller.role == .reviewer) {
-            return .{ .text = REVIEWER_STARTS, .failed = true };
-        }
+        if (try coordination.subagent_start_refusal(arena, .plan_start)) |denied|
+            return denied;
         const steps = try arena.alloc(StepOut, step_list.len);
         for (step_list, steps, 1..) |input, *out, number| {
             const in = (parse_plan_step(arena, input) catch |err|
@@ -9949,13 +9960,10 @@ pub fn workflow_call(
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
-    coordination.coordinator.may_start(arena) catch |err| switch (err) {
+    coordination.coordinator.may_call(arena, .workflow) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Refused => return .{ .text = coordination.coordinator.last_refusal, .failed = true },
     };
-    if (coordination.coordinator.caller.role == .reviewer) {
-        return .{ .text = REVIEWER_STARTS, .failed = true };
-    }
     const parsed = std.json.parseFromSliceLeaky(
         std.json.Value,
         arena,
@@ -18574,7 +18582,10 @@ test "runner coordination: workflow_call copies policy chain and enforces role g
             "start refused: an oracle only answers the workers' calls; " ++
                 "the main session starts workers",
         },
-        .{ run_module.Role.reviewer, REVIEWER_STARTS },
+        .{
+            run_module.Role.reviewer,
+            "a subagent starts nothing. Ask your parent: msg{call=true, text=...}.",
+        },
     }) |case| {
         var blocked: Coordination = undefined;
         try blocked.open(gpa, io, clock.clock(), .{

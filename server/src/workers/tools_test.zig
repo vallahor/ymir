@@ -3982,3 +3982,30 @@ test "orch-verbs summarize: rework scoped reader keys and peek advance flag" {
     try testing.expectEqualStrings(want_run_reader, peek_facts.object.get("reader").?.string);
     try testing.expectEqual(false, peek_facts.object.get("advance").?.bool);
 }
+
+test "route: a worker's subagent.code is refused with subagent_starts_nothing" {
+    const want = "a subagent starts nothing. Ask your parent: msg{call=true, text=...}.";
+    const SUBAGENTS = .{
+        run_module.Role.worker,
+        run_module.Role.reviewer,
+        run_module.Role.specialist,
+    };
+    inline for (SUBAGENTS) |role| {
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        rig.coordinator.caller.role = role;
+        const scripted = try rig.go(
+            "return subagent.code({task='x', scout_skip='no files'}, {expect='fail'})",
+        );
+        try testing.expect(std.mem.find(u8, scripted.text, want) != null);
+        const native = try rig.coordinator.call(
+            rig.arena.allocator(),
+            .subagent,
+            "{\"role\":\"worker\",\"kind\":\"code\",\"task\":\"x\",\"scout_skip\":\"no files\"}",
+        );
+        try testing.expect(native.failed);
+        try testing.expectEqualStrings(want, native.text);
+        try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
+    }
+}
