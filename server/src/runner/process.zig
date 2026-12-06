@@ -10788,29 +10788,23 @@ test "runner process: native worker and msg report intent and field errors" {
         \\run(tools.msg, {acton='send', to='s', text='x'})
         \\return table.concat(out, '\n')
     );
+    const fields =
+        "action, agent, discard, display_description, display_title, dry, effort, expect, " ++
+        "force, group, has_branch, has_worktree, id, ids, kind, leftovers, lessons, mail, " ++
+        "match, max, merged, metadata, minutes, model, name, of, older_than, orphans, plan, " ++
+        "policy, priority, reason, restart, scout, scout_skip, skills, state, step, strategy, " ++
+        "task, text, timeout, to, tree, worktree";
     const expected =
-        "false worker: unknown field taks (did you mean task? it is given too); fields" ++
-        ": action, agent, discard, display_description, display_title, dry, effort, ex" ++
-        "pect, group, has_branch, has_worktree, id, ids, kind, leftovers, lessons, match, ma" ++
-        "x, merged, metadata, minutes, model, name, of, older_than, orphans, plan, pol" ++
-        "icy, priority, restart, scout, scout_skip, skills, state, step, strategy, tas" ++
-        "k, text, timeout, tree, worktree | {\"action\":\"start\",\"taks\":\"y\",\"tas" ++
+        "false worker: unknown field taks (did you mean task? it is given too); fields: " ++
+        fields ++ " | {\"action\":\"start\",\"taks\":\"y\",\"tas" ++
         "k\":\"x\"}\nfalse worker: start requires receiver-local scout recipes or a no" ++
         "nempty scout_skip reason\n(took taks as task) | {\"action\":\"start\",\"task" ++
         "\":\"y\"}\nfalse worker: start requires receiver-local scout recipes or a non" ++
-        "empty scout_skip reason\n(ignored unknown field zzz; fields: action, agent, d" ++
-        "iscard, display_description, display_title, dry, effort, expect, group, has_b" ++
-        "ranch, has_worktree, id, ids, kind, leftovers, lessons, match, max, merged, metadat" ++
-        "a, minutes, model, name, of, older_than, orphans, plan, policy, priority, res" ++
-        "tart, scout, scout_skip, skills, state, step, strategy, task, text, timeout, " ++
-        "tree, worktree) | {\"action\":\"start\",\"task\":\"x\",\"zzz\":1}\nfalse no w" ++
+        "empty scout_skip reason\n(ignored unknown field zzz; fields: " ++ fields ++
+        ") | {\"action\":\"start\",\"task\":\"x\",\"zzz\":1}\nfalse no w" ++
         "orker \"w1\" | {\"action\":\"steer\",\"id\":\"w1\",\"text\":\"go\"}\nfalse wo" ++
         "rker: resume needs text: tools.worker{action=\"resume\", id=w2, text=\"what t" ++
-        "o do now\"}; fields: action, agent, discard, display_description, display_tit" ++
-        "le, dry, effort, expect, group, has_branch, has_worktree, id, ids, kind, leftovers," ++
-        " lessons, match, max, merged, metadata, minutes, model, name, of, older_than," ++
-        " orphans, plan, policy, priority, restart, scout, scout_skip, skills, state, " ++
-        "step, strategy, task, text, timeout, tree, worktree | {\"action\":\"resume\"," ++
+        "o do now\"}; fields: " ++ fields ++ " | {\"action\":\"resume\"," ++
         "\"id\":\"w2\"}\nfalse msg: action is required (progress, send, call, reply, r" ++
         "ead, forward, sent); fields: action, id, text, timeout, to, urgent | {\"to\":" ++
         "\"x\"}\nfalse msg: progress goes to your supervisor: tools.msg{action=\"progr" ++
@@ -11584,7 +11578,8 @@ test "runner process: coordination refuses invalid close, worker and wait fields
         \\refused(worker, {id={}}, 'worker: id is required: worker{id="yw_...", cancel=true}')
         \\refused(worker, {id='w0', zz=1}, 'worker: unknown field zz; fields: id, cancel, model, '
         \\  .. 'effort, brief, name')
-        \\refused(wait, {ids={'w0'}, zz=1}, 'wait_workers: unknown field zz; fields: ids, seconds')
+        \\refused(wait, {ids={'w0'}, zz=1}, 'wait_workers: unknown field zz; fields: ids, mail, '
+        \\  .. 'seconds')
         \\refused(wait, {ids='x'}, 'wait_workers{ids={"w1"}, seconds=30}: fields ids, seconds')
         \\refused(wait, {mail=true, zz=1}, 'wait: unknown field zz; fields: ids, mail, seconds, call, timeout')
     );

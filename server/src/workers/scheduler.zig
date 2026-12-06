@@ -208,8 +208,18 @@ pub const Options = struct {
     /// Optional automatic failover on `.login` / `.quota` via `CredentialPool`.
     /// Null: no automatic failover; failed turns go directly to the actor.
     failover: ?Failover = null,
+    /// Optional I/O backend for git checks (cancel guard); null uses global single-threaded I/O.
+    io: ?std.Io = null,
     /// Prices tokens on every usage event without a precomputed estimate.
     pricer: prices.Pricer = .none,
+};
+
+pub const CancelMode = enum { guarded, forced, internal };
+
+pub const CancelGuard = struct {
+    refusal: []const u8 = "",
+    reason: []const u8 = "",
+    tip: []const u8 = "",
 };
 
 /// A running run's row is written at most this often (ms) while its state stays running:
@@ -1886,6 +1896,200 @@ pub fn rename(
         try db_module.run_put(scheduler.db, arena, &next, session, null);
     }
     return "";
+}
+
+/// Transfers ownership of run `id` from its current parent `sender` to live run `to` in the
+/// same session tree. "" when done, else why not.
+pub fn give(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    sender: []const u8,
+    id: []const u8,
+    to: []const u8,
+) Error![]const u8 {
+    if (id.len == 0) return "give needs id";
+    if (to.len == 0) return "give needs to";
+    if (std.mem.eql(u8, id, to)) return arena.print("cannot give {s} to itself", .{id});
+
+    var x_parent: []const u8 = "";
+    var x_session: []const u8 = "";
+    var x_data: []const u8 = "";
+    var x_state: run_module.State = .queued;
+    {
+        var row = try scheduler.db.prepare(
+            "SELECT parent, state, session, data FROM run WHERE id = ?1",
+        );
+        defer row.finalize();
+        try row.bind_text(1, id);
+        if (!try row.step()) return arena.print("no such run {s}", .{id});
+        x_parent = try arena.dupe(u8, row.column_text(0));
+        x_state = std.meta.stringToEnum(run_module.State, row.column_text(1)) orelse
+            return error.BadRow;
+        x_session = try arena.dupe(u8, row.column_text(2));
+        x_data = try arena.dupe(u8, row.column_text(3));
+    }
+    if (!std.mem.eql(u8, x_parent, sender)) {
+        return arena.print("only the current parent of {s} can give it away", .{id});
+    }
+
+    var o_state: run_module.State = .queued;
+    var o_session: []const u8 = "";
+    {
+        var row = try scheduler.db.prepare("SELECT state, session FROM run WHERE id = ?1");
+        defer row.finalize();
+        try row.bind_text(1, to);
+        if (!try row.step()) return arena.print("no such target run {s}", .{to});
+        o_state = std.meta.stringToEnum(run_module.State, row.column_text(0)) orelse
+            return error.BadRow;
+        o_session = try arena.dupe(u8, row.column_text(1));
+    }
+    if (!o_state.live()) {
+        return arena.print("target {s} is not live ({t})", .{ to, o_state });
+    }
+    if (x_session.len == 0) x_session = try scheduler.session_of_db(arena, id);
+    if (o_session.len == 0) o_session = try scheduler.session_of_db(arena, to);
+    if (x_session.len == 0 or o_session.len == 0 or !std.mem.eql(u8, x_session, o_session)) {
+        return arena.print("{s} is not in the same session tree as {s}", .{ to, id });
+    }
+
+    // Walk `to`'s ancestors to prevent a cycle (`to` must not be a descendant of `id`).
+    var cur: []const u8 = to;
+    for (0..actor_module.DEPTH_MAX) |_| {
+        if (std.mem.eql(u8, cur, id)) {
+            return arena.print("cannot give {s} to its own descendant {s}", .{ id, to });
+        }
+        var row = try scheduler.db.prepare("SELECT parent FROM run WHERE id = ?1");
+        defer row.finalize();
+        try row.bind_text(1, cur);
+        if (!try row.step()) break;
+        const parent = row.column_text(0);
+        if (parent.len == 0 or std.mem.startsWith(u8, parent, actor_module.SESSION_PREFIX)) break;
+        cur = try arena.dupe(u8, parent);
+    }
+
+    // Ensure `to` is in memory if live so `actor.session_of(index)` resolves through `to`.
+    _ = try scheduler.find_or_adopt(to);
+    if (scheduler.actor.find(id)) |index| {
+        const run = scheduler.actor.get(index);
+        const next_parent = try scheduler.gpa.dupe(u8, to);
+        const old_parent = run.parent;
+        run.parent = next_parent;
+        scheduler.persist(index) catch |err| {
+            run.parent = old_parent;
+            scheduler.gpa.free(next_parent);
+            return err;
+        };
+        scheduler.gpa.free(old_parent);
+        if (scheduler.options.updated) |sink|
+            sink.publish(run, scheduler.actor.session_of(index));
+    } else {
+        var next = try Run.decode(arena, x_data);
+        next.parent = to;
+        try db_module.run_put(scheduler.db, arena, &next, x_session, null);
+    }
+
+    const notice = try arena.print(
+        "{s} gave you ownership of {s} ({t}). You are now its parent: you can resume, " ++
+            "steer, cancel, wait on, or message it.",
+        .{ sender, id, x_state },
+    );
+    _ = try db_module.mail_send(scheduler.db, .{
+        .event_kind = .notice,
+        .sender = db_module.SENDER_YMIR,
+        .recipient = to,
+        .text = notice,
+    }, scheduler.clock.wall_ms());
+    if (scheduler.options.ring) |r| r.ring(to);
+    return "";
+}
+
+fn session_of_db(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    id: []const u8,
+) Error![]const u8 {
+    var cur = id;
+    for (0..actor_module.DEPTH_MAX) |_| {
+        var row = try scheduler.db.prepare("SELECT parent FROM run WHERE id = ?1");
+        defer row.finalize();
+        try row.bind_text(1, cur);
+        if (!try row.step()) return "";
+        const parent = row.column_text(0);
+        if (std.mem.startsWith(u8, parent, actor_module.SESSION_PREFIX)) {
+            return arena.dupe(u8, parent[actor_module.SESSION_PREFIX.len..]);
+        }
+        if (parent.len == 0) return "";
+        cur = try arena.dupe(u8, parent);
+    }
+    return "";
+}
+
+/// Checks whether cancelling run `index` requires `force=true` and a non-empty `reason`.
+/// Runs with 0 turns and 0 commits ahead of base cancel freely; internal cancels bypass the guard.
+pub fn check_cancel_guard(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    index: u32,
+    mode: CancelMode,
+    reason: []const u8,
+) Error!CancelGuard {
+    if (mode == .internal) return .{};
+    const run = scheduler.actor.get(index);
+    const io = scheduler.options.io orelse std.Io.Threaded.global_single_threaded.io();
+    const work = try cancel_git_work(arena, io, run);
+    if (run.turns == 0 and work.commits == 0) return .{};
+
+    const trimmed = std.mem.trim(u8, reason, " \t\r\n");
+    if (mode != .forced or trimmed.len == 0) {
+        return .{
+            .refusal = try arena.print(
+                "{s} has {d} turns and {d} commits ahead of base; pass force=true and a " ++
+                    "non-empty reason=\"...\" to cancel " ++
+                    "(worker{{action=\"cancel\", id=\"{s}\", force=true, reason=\"...\"}})",
+                .{ run.id, run.turns, work.commits, run.id },
+            ),
+        };
+    }
+    const recorded = if (work.tip.len > 0 and run.wt_branch.len > 0)
+        try arena.print("{s} (branch {s}, tip {s})", .{ trimmed, run.wt_branch, work.tip })
+    else if (work.tip.len > 0)
+        try arena.print("{s} (tip {s})", .{ trimmed, work.tip })
+    else
+        trimmed;
+    return .{ .reason = recorded, .tip = work.tip };
+}
+
+const GitWork = struct { commits: u32 = 0, tip: []const u8 = "" };
+
+fn cancel_git_work(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    run: *const Run,
+) error{OutOfMemory}!GitWork {
+    if (run.wt_path.len == 0 and run.wt_branch.len == 0) return .{};
+    const dir = if (run.wt_path.len > 0) run.wt_path else run.cwd;
+    if (dir.len == 0) return .{};
+    const target = if (run.wt_path.len > 0) "HEAD" else run.wt_branch;
+    const rev_arg = try arena.print("{s}^{{commit}}", .{target});
+    const tip_raw = try risk_review.git(arena, io, dir, &.{ "rev-parse", "--verify", rev_arg });
+    const tip = if (tip_raw) |raw| std.mem.trim(u8, raw, " \t\r\n") else "";
+    if (run.wt_base.len > 0) {
+        const range = try arena.print("{s}..{s}", .{ run.wt_base, target });
+        if (try risk_review.git(arena, io, dir, &.{ "rev-list", "--count", range })) |raw| {
+            const count = std.fmt.parseInt(u32, std.mem.trim(u8, raw, " \t\r\n"), 10) catch 0;
+            return .{ .commits = count, .tip = tip };
+        }
+        return .{ .commits = 0, .tip = tip };
+    }
+    if (run.wt_path.len > 0) {
+        if (try git_facts.read(arena, io, run.wt_path)) |facts| {
+            return .{
+                .commits = facts.ahead orelse 0,
+                .tip = if (tip.len > 0) tip else facts.head,
+            };
+        }
+    }
+    return .{ .commits = 0, .tip = tip };
 }
 
 const SlotProviderAlias = enum(u8) {

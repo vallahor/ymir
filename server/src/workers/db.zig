@@ -540,6 +540,8 @@ pub const WaitInbox = struct {
     terminal_id: []const u8 = "",
     expired: bool = false,
     saved: bool = false,
+    /// True when the caller waits on both run ids and any unread mail.
+    any_mail: bool = false,
 };
 
 pub const WaitMail = struct { row: Mail, matched: bool };
@@ -566,13 +568,14 @@ pub fn wait_interrupt(
             " NOT IN ('approval','copy') " ++
             "AND id != coalesce(json_extract(?3, '$.handled_id'), 0) " ++
             "AND (" ++ MAIL_KIND_SQL ++ " != 'call' OR (" ++ CALL_UNROUTED_OPEN ++ ")) " ++
-            "AND (" ++ MAIL_CLASS ++ ") = 0 AND " ++
+            "AND (?4 != 0 OR (" ++ MAIL_CLASS ++ ") = 0) AND " ++
             "(?2 = '' OR (kind = 'child_end' AND run = ?2))" ++
             " ORDER BY urgent DESC, id LIMIT 1");
         defer statement.finalize();
         try statement.bind_text(1, inbox.recipient);
         try statement.bind_text(3, inbox.targets_json);
         try statement.bind_text(2, inbox.terminal_id);
+        try statement.bind_int(4, @intFromBool(inbox.any_mail));
         if (try statement.step()) {
             const row = try mail_row(&statement, arena);
             return .{

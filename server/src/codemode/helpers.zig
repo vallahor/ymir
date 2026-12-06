@@ -217,7 +217,10 @@ pub const PICK_USAGE = "pick(r, {\"path\",\"line\"}, max?): r is a structured re
     "item tables or one record";
 
 const DECISION_FIELDS = [_][]const u8{ "what", "why", "evidence", "result", "step", "plan" };
-const WORKER_FIELDS = [_][]const u8{ "id", "cancel", "model", "effort", "brief", "name" };
+const WORKER_FIELDS = [_][]const u8{
+    "id",    "cancel", "force", "reason",
+    "model", "effort", "brief", "name",
+};
 const WAIT_WORKERS_USAGE = "wait_workers{ids={\"w1\"}, seconds=30}: fields ids, seconds";
 
 pub const SPECS = std.EnumArray(Helper, Spec).init(.{
@@ -526,7 +529,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{ended, next_step, next_owner, plan}, text",
     },
     .wait_workers = .{
-        .fields = &.{ "ids", "seconds" },
+        .fields = &.{ "ids", "mail", "seconds" },
         .usage = WAIT_WORKERS_USAGE,
         .returns = "the worker status for each id, and an optional notice field",
     },
@@ -1457,6 +1460,8 @@ pub fn wait_workers_fields(ev: *Eval, given: Value, seconds: Value) LuaFailure!V
         const named = try check_named(ev, .wait_workers, input, false);
         const time = get(ev, named, "seconds");
         if (value.truthy(time)) try put(ev, fields, "seconds", time);
+        const mail = get(ev, named, "mail");
+        if (value.truthy(mail)) try put(ev, fields, "mail", mail);
     } else if (value.to_number(&ev.o, seconds)) |time| {
         try put(ev, fields, "seconds", time);
     }
