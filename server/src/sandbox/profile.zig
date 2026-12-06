@@ -132,9 +132,6 @@ pub const Rule = struct {
     retry_name: ?[]const u8 = null,
     path: []const u8,
     write: bool,
-    /// Under bwrap, bind `/dev/null` read-only when the file is missing so a writable parent
-    /// cannot create it.
-    lock_missing: bool = false,
 };
 
 /// A tree that a `deny file.write` (`read` false) or `deny file.read` (`read` true: no read and
@@ -183,7 +180,7 @@ pub fn key(profile: *const Profile) u64 {
     hash_list(&hasher, profile.write_roots);
     for (profile.write_rules) |rule| {
         hash_text(&hasher, rule.path);
-        hasher.update(&.{ @intFromBool(rule.write), @intFromBool(rule.lock_missing) });
+        hasher.update(&.{@intFromBool(rule.write)});
     }
     hasher.update("|");
     for (profile.hide) |hide| {
@@ -444,7 +441,6 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
             .path = entry.path,
             .retry_name = entry.retry_name,
             .write = rule.write,
-            .lock_missing = rule.lock_missing,
         });
     }
 
@@ -682,13 +678,6 @@ pub fn session_trees(
     if (run_dir.len > 0) {
         try write.append(arena, run_dir);
         try rules.append(arena, .{ .path = run_dir, .write = true });
-        for (RUN_LOCKED_FILES) |name| {
-            try rules.append(arena, .{
-                .path = try std.fs.path.join(arena, &.{ run_dir, name }),
-                .write = false,
-                .lock_missing = true,
-            });
-        }
     }
     // `build` adds the rules of `<write root>/.git`; a worktree's common dir is elsewhere.
     if (git_open) {
@@ -705,17 +694,6 @@ pub fn session_trees(
         .others = if (project) worktrees else "",
     };
 }
-
-/// Host-owned files inside a worker's run folder that stay read-only in the sandbox.
-pub const RUN_LOCKED_FILES = [_][]const u8{
-    "settings.json",
-    "claude-settings.json",
-    "session.db",
-    "session.db-wal",
-    "session.db-shm",
-    "session.db-journal",
-    "session.db.writer-lock",
-};
 
 /// Makes `<git>/hooks` when it is missing. False: the folder is not there.
 fn make_hooks(arena: std.mem.Allocator, io: std.Io, git: []const u8) error{OutOfMemory}!bool {
@@ -1667,7 +1645,7 @@ test "sandbox profile: build resolves roots, adds git rules, lowers denials and 
     try testing.expect(contains(profile.guarded, real_root));
 }
 
-test "sandbox profile: worker own run folder is writable; other runs and db stay read-only" {
+test "sandbox profile: worker runs/<id>/out is writable; parent and other runs read-only" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1679,52 +1657,28 @@ test "sandbox profile: worker own run folder is writable; other runs and db stay
     const wt = try std.fs.path.join(arena, &.{ main, ".ymir/local/worktrees/yw_own" });
     const scratch = try std.fs.path.join(arena, &.{ main, ".ymir/local/tmp/yw_own" });
     const own_run = try std.fs.path.join(arena, &.{ main, ".ymir/local/runs/yw_own" });
+    const own_out = try std.fs.path.join(arena, &.{ own_run, "out" });
     const other_run = try std.fs.path.join(arena, &.{ main, ".ymir/local/runs/yw_other" });
     try tmp.dir.createDirPath(io, "main/.git/worktrees/yw_own");
     try tmp.dir.createDirPath(io, "main/.ymir/local/worktrees/yw_own");
     try tmp.dir.createDirPath(io, "main/.ymir/local/tmp/yw_own");
-    try tmp.dir.createDirPath(io, "main/.ymir/local/runs/yw_own");
+    try tmp.dir.createDirPath(io, "main/.ymir/local/runs/yw_own/out");
     try tmp.dir.createDirPath(io, "main/.ymir/local/runs/yw_other");
     try tmp.dir.writeFile(io, .{
         .sub_path = "main/.ymir/local/worktrees/yw_own/.git",
         .data = try arena.print("gitdir: {s}/.git/worktrees/yw_own\n", .{main}),
     });
-    const trees = try session_trees(arena, io, wt, scratch, own_run);
+    const trees = try session_trees(arena, io, wt, scratch, own_out);
     const profile = try build(arena, io, .{ .write = trees.write, .rules = trees.rules });
-    try testing.expect(profile.writable(try std.fs.path.join(arena, &.{ own_run, "x.md" })));
+    try testing.expect(profile.writable(try std.fs.path.join(arena, &.{ own_out, "x.md" })));
+    try testing.expect(!profile.writable(try std.fs.path.join(arena, &.{ own_run, "x.md" })));
     try testing.expect(!profile.writable(try std.fs.path.join(arena, &.{ other_run, "x.md" })));
     try testing.expect(!profile.writable(try std.fs.path.join(arena, &.{ main, "README.md" })));
-    const own_settings = try std.fs.path.join(arena, &.{ own_run, "settings.json" });
-    const own_db = try std.fs.path.join(arena, &.{ own_run, "session.db" });
-    try testing.expect(!profile.writable(own_settings));
-    try testing.expect(!profile.writable(own_db));
-}
-
-test "sandbox profile: worker run folder locks claude-settings and db sidecars" {
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const main = try std.fs.path.join(arena, &.{ base, "main" });
-    const wt = try std.fs.path.join(arena, &.{ main, ".ymir/local/worktrees/yw_own" });
-    const scratch = try std.fs.path.join(arena, &.{ main, ".ymir/local/tmp/yw_own" });
-    const own_run = try std.fs.path.join(arena, &.{ main, ".ymir/local/runs/yw_own" });
-    try tmp.dir.createDirPath(io, "main/.git/worktrees/yw_own");
-    try tmp.dir.createDirPath(io, "main/.ymir/local/worktrees/yw_own");
-    try tmp.dir.createDirPath(io, "main/.ymir/local/tmp/yw_own");
-    try tmp.dir.createDirPath(io, "main/.ymir/local/runs/yw_own");
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "main/.ymir/local/worktrees/yw_own/.git",
-        .data = try arena.print("gitdir: {s}/.git/worktrees/yw_own\n", .{main}),
-    });
-    const trees = try session_trees(arena, io, wt, scratch, own_run);
-    const profile = try build(arena, io, .{ .write = trees.write, .rules = trees.rules });
     for ([_][]const u8{
         "settings.json",
+        "Settings.json",
         "claude-settings.json",
+        "CLAUDE-SETTINGS.JSON",
         "session.db",
         "session.db-wal",
         "session.db-shm",

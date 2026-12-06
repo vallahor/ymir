@@ -223,7 +223,7 @@ pub const Instruction = struct {
 pub const Parts = struct {
     cwd: []const u8,
     project_root: []const u8 = "",
-    /// Worker's own writable run folder in the project runs directory; "": none.
+    /// Worker's own writable run output folder (`<project>/.ymir/local/runs/<id>/out`); "": none.
     run_dir: []const u8 = "",
     /// YYYY-MM-DD.
     date: []const u8,
@@ -252,7 +252,7 @@ pub fn write_tail(w: *Writer, parts: Parts) Writer.Error!void {
         });
     }
     if (parts.run_dir.len > 0) {
-        try w.print("\nRun folder: {s}", .{parts.run_dir});
+        try w.print("\nRun output folder: {s}", .{parts.run_dir});
     }
     try w.print("\nDate: {s}\n", .{parts.date});
     for (parts.instructions, 0..) |instruction, index| {
@@ -928,19 +928,19 @@ test "agent prompt: the guide line only under its piece; without it the same pro
     try testing.expectEqualStrings(off, rest);
 }
 
-test "agent prompt: tail includes Run folder only when set" {
+test "agent prompt: tail includes Run output folder only when set" {
     var out_with: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out_with.deinit();
     try write_tail(&out_with.writer, .{
         .cwd = "/p/.ymir/local/worktrees/yw_1",
         .project_root = "/p",
-        .run_dir = "/p/.ymir/local/runs/yw_1",
+        .run_dir = "/p/.ymir/local/runs/yw_1/out",
         .date = "2026-12-06",
     });
     try testing.expectEqualStrings(
         "\n\nWorking directory: /p/.ymir/local/worktrees/yw_1" ++
             "\nProject root: /p (relative paths start at the working directory)" ++
-            "\nRun folder: /p/.ymir/local/runs/yw_1" ++
+            "\nRun output folder: /p/.ymir/local/runs/yw_1/out" ++
             "\nDate: 2026-12-06\n",
         out_with.written(),
     );
@@ -950,5 +950,5 @@ test "agent prompt: tail includes Run folder only when set" {
         .cwd = "/p",
         .date = "2026-12-06",
     });
-    try testing.expect(std.mem.find(u8, out_without.written(), "Run folder:") == null);
+    try testing.expect(std.mem.find(u8, out_without.written(), "Run output folder:") == null);
 }

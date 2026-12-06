@@ -65,7 +65,7 @@ pub const Mode = enum {
 };
 
 /// The role adds a narrow layer: a worker writes only in its worktree, its temp folder and
-/// its own run folder,
+/// its own runs/<id>/out folder,
 /// and asks before a push, a branch delete or a worktree remove; a reviewer or a consultant
 /// does not write, runs only read-only programs and starts nobody.
 pub const Role = enum { main, worker, reviewer, consultant };
@@ -386,10 +386,11 @@ pub const Policy = struct {
             if (paths.is_inside(.native, parent, workspace) and
                 paths.is_inside(.native, path, parent)) return false;
         }
-        if (std.fs.path.dirname(run_dir)) |parent| {
+        if (std.fs.path.dirname(run_dir)) |own_run| {
             // In a shared checkout the workspace includes the run folder of every run.
-            if (paths.is_inside(.native, parent, workspace) and
-                paths.is_inside(.native, path, parent)) return false;
+            const runs_parent = std.fs.path.dirname(own_run) orelse own_run;
+            if (paths.is_inside(.native, runs_parent, workspace) and
+                paths.is_inside(.native, path, runs_parent)) return false;
         }
         return descendant(path, workspace);
     }
@@ -405,7 +406,7 @@ pub const Policy = struct {
                         .layer = .role,
                         .rule = "role worker",
                         .why = "a worker writes only in its worktree, its temp folder and " ++
-                            "its own run folder",
+                            "its own runs/<id>/out folder",
                     };
                 }
                 if (subject.kind == .git and rules.words_match(

@@ -501,28 +501,36 @@ test "worker confinement: own run folder is writable; other runs and main checko
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const own_run = try std.fs.path.join(arena, &.{ project, ".ymir/local/runs/yw_own" });
+    const own_out = try std.fs.path.join(arena, &.{ own_run, "out" });
     const other_run = try std.fs.path.join(arena, &.{ project, ".ymir/local/runs/yw_other" });
     const prefix_run = try std.fs.path.join(arena, &.{ project, ".ymir/local/runs/yw_own_2" });
     const worktree = try std.fs.path.join(arena, &.{ project, ".ymir/local/worktrees/yw_own" });
     const scratch = try std.fs.path.join(arena, &.{ project, ".ymir/local/tmp/yw_own" });
     const expected_why =
-        "a worker writes only in its worktree, its temp folder and its own run folder";
+        "a worker writes only in its worktree, its temp folder and its own runs/<id>/out folder";
 
     var policy = try Policy.load(testing.allocator, &.{}, .{
         .home = "/h",
         .project = project,
         .workspace = worktree,
         .scratch = scratch,
-        .run_dir = own_run,
+        .run_dir = own_out,
     });
     defer policy.deinit();
     policy.role = .worker;
 
-    const own_file = try std.fs.path.join(arena, &.{ own_run, "x.md" });
+    const own_out_file = try std.fs.path.join(arena, &.{ own_out, "x.md" });
     try testing.expectEqual(
         policy_module.Decision.allow,
-        decide(&policy, .file_write, own_file).decision,
+        decide(&policy, .file_write, own_out_file).decision,
     );
+
+    // A write directly inside runs/<own>/ (outside out/) is refused.
+    const own_parent_file = try std.fs.path.join(arena, &.{ own_run, "x.md" });
+    const parent_v = decide(&policy, .file_write, own_parent_file);
+    try testing.expectEqual(policy_module.Decision.deny, parent_v.decision);
+    try testing.expectEqual(policy_module.Layer.role, parent_v.layer);
+    try testing.expectEqualStrings(expected_why, parent_v.why);
 
     const other_file = try std.fs.path.join(arena, &.{ other_run, "x.md" });
     const other_v = decide(&policy, .file_write, other_file);
@@ -547,28 +555,130 @@ test "worker confinement: own run folder is writable; other runs and main checko
     try testing.expectEqual(policy_module.Decision.deny, settings_v.decision);
     try testing.expectEqual(policy_module.Layer.floor, settings_v.layer);
 
+    const own_mixed_settings = try std.fs.path.join(arena, &.{ own_run, "Settings.json" });
+    const mixed_v = decide(&policy, .file_write, own_mixed_settings);
+    try testing.expectEqual(policy_module.Decision.deny, mixed_v.decision);
+    try testing.expectEqual(policy_module.Layer.floor, mixed_v.layer);
+
     const own_db = try std.fs.path.join(arena, &.{ own_run, "session.db" });
     const db_v = decide(&policy, .file_write, own_db);
     try testing.expectEqual(policy_module.Decision.deny, db_v.decision);
     try testing.expectEqual(policy_module.Layer.floor, db_v.layer);
 
-    // Shared workspace (no worktree) still refuses another run's folder.
+    // Shared workspace (no worktree) still refuses runs/<own> outside out and another run's folder.
     var shared = try Policy.load(testing.allocator, &.{}, .{
         .home = "/h",
         .project = project,
         .workspace = project,
         .scratch = scratch,
-        .run_dir = own_run,
+        .run_dir = own_out,
     });
     defer shared.deinit();
     shared.role = .worker;
     try testing.expectEqual(
         policy_module.Decision.allow,
-        decide(&shared, .file_write, own_file).decision,
+        decide(&shared, .file_write, own_out_file).decision,
     );
+    const shared_parent = decide(&shared, .file_write, own_parent_file);
+    try testing.expectEqual(policy_module.Decision.deny, shared_parent.decision);
+    try testing.expectEqualStrings(expected_why, shared_parent.why);
     const shared_other = decide(&shared, .file_write, other_file);
     try testing.expectEqual(policy_module.Decision.deny, shared_other.decision);
     try testing.expectEqualStrings(expected_why, shared_other.why);
+}
+
+test "worker bash and write agree on runs/<other> and runs/<own>/out" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const project = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(project);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, ".ymir/local/worktrees/yw_own");
+    try tmp.dir.createDirPath(io, ".ymir/local/tmp/yw_own");
+    try tmp.dir.createDirPath(io, ".ymir/local/runs/yw_own/out");
+    try tmp.dir.createDirPath(io, ".ymir/local/runs/yw_other");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/local/worktrees/yw_own/src.txt",
+        .data = "hi",
+    });
+
+    const worktree = try std.fs.path.join(arena, &.{ project, ".ymir/local/worktrees/yw_own" });
+    const scratch = try std.fs.path.join(arena, &.{ project, ".ymir/local/tmp/yw_own" });
+    const own_run = try std.fs.path.join(arena, &.{ project, ".ymir/local/runs/yw_own" });
+    const own_out = try std.fs.path.join(arena, &.{ own_run, "out" });
+    const other_run = try std.fs.path.join(arena, &.{ project, ".ymir/local/runs/yw_other" });
+
+    var policy = try Policy.load(testing.allocator, &.{}, .{
+        .home = "/h",
+        .project = project,
+        .workspace = worktree,
+        .scratch = scratch,
+        .run_dir = own_out,
+    });
+    defer policy.deinit();
+    policy.role = .worker;
+
+    const resolver: policy_module.check.Resolver = .{ .io = io };
+    const own_out_f = try std.fs.path.join(arena, &.{ own_out, "f" });
+    const other_f = try std.fs.path.join(arena, &.{ other_run, "f" });
+    const own_parent_x = try std.fs.path.join(arena, &.{ own_run, "x" });
+
+    const cases = [_]struct { path: []const u8, expect: policy_module.Decision }{
+        .{ .path = own_out_f, .expect = .allow },
+        .{ .path = other_f, .expect = .deny },
+        .{ .path = own_parent_x, .expect = .deny },
+    };
+    for (cases) |c| {
+        const write_args = try arena.print("{{\"path\":\"{s}\",\"content\":\"x\"}}", .{c.path});
+        const write_out = try policy_module.check.check_call(
+            arena,
+            io,
+            &policy,
+            .{ .tool = "write", .args = write_args },
+            .worker,
+            resolver,
+            .{},
+        );
+        const cp_args = try arena.print("{{\"command\":\"cp src.txt {s}\"}}", .{c.path});
+        const cp_out = try policy_module.check.check_call(
+            arena,
+            io,
+            &policy,
+            .{ .tool = "bash", .args = cp_args },
+            .worker,
+            resolver,
+            .{},
+        );
+        const redir_args = try arena.print("{{\"command\":\"echo x > {s}\"}}", .{c.path});
+        const redir_out = try policy_module.check.check_call(
+            arena,
+            io,
+            &policy,
+            .{ .tool = "bash", .args = redir_args },
+            .worker,
+            resolver,
+            .{},
+        );
+        try testing.expectEqual(c.expect, write_out.decision);
+        try testing.expectEqual(write_out.decision, cp_out.decision);
+        try testing.expectEqual(write_out.decision, redir_out.decision);
+    }
+
+    // `cp -t <dir> src` must also deny writing into another run folder.
+    const cp_t_args = try arena.print("{{\"command\":\"cp -t {s} src.txt\"}}", .{other_run});
+    const cp_t_out = try policy_module.check.check_call(
+        arena,
+        io,
+        &policy,
+        .{ .tool = "bash", .args = cp_t_args },
+        .worker,
+        resolver,
+        .{},
+    );
+    try testing.expectEqual(policy_module.Decision.deny, cp_t_out.decision);
 }
 
 test "worker run_dir locks claude-settings, db sidecars and mixed-case names" {
@@ -581,6 +691,7 @@ test "worker run_dir locks claude-settings, db sidecars and mixed-case names" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const own_run = try std.fs.path.join(arena, &.{ project, ".ymir/local/runs/yw_own" });
+    const own_out = try std.fs.path.join(arena, &.{ own_run, "out" });
     const worktree = try std.fs.path.join(arena, &.{ project, ".ymir/local/worktrees/yw_own" });
     const scratch = try std.fs.path.join(arena, &.{ project, ".ymir/local/tmp/yw_own" });
 
@@ -589,7 +700,7 @@ test "worker run_dir locks claude-settings, db sidecars and mixed-case names" {
         .project = project,
         .workspace = worktree,
         .scratch = scratch,
-        .run_dir = own_run,
+        .run_dir = own_out,
     });
     defer policy.deinit();
     policy.role = .worker;

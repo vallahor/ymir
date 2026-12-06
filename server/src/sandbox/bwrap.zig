@@ -88,17 +88,8 @@ pub fn wrap(
     for (profile.own) |tree| try bind(arena, &out, probe, "--bind", tree);
     for (profile.mount_guards) |rule|
         try bind(arena, &out, probe, if (rule.write) "--bind" else "--ro-bind", rule.path);
-    for (profile.write_rules) |rule| {
-        if (!rule.write and rule.lock_missing and probe.kind(rule.path) == .missing) {
-            if (std.fs.path.dirname(rule.path)) |parent| {
-                if (probe.kind(parent) == .folder) {
-                    try out.appendSlice(arena, &.{ "--ro-bind", "/dev/null", rule.path });
-                }
-            }
-            continue;
-        }
+    for (profile.write_rules) |rule|
         try bind(arena, &out, probe, if (rule.write) "--bind" else "--ro-bind", rule.path);
-    }
     for (profile.deny) |deny| {
         if (!deny.read) {
             try bind(arena, &out, probe, "--ro-bind", deny.path);
@@ -521,7 +512,7 @@ test "sandbox bwrap: an allowlist binds the proxy socket and runs the shell unde
     try testing.expect(!relay_ready(list.probe(), &gone, "/srv/ymir-server"));
 }
 
-test "sandbox bwrap: missing locked run files get read-only /dev/null binds" {
+test "sandbox bwrap: worker run grant binds only runs/<id>/out with no /dev/null placeholders" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -533,38 +524,39 @@ test "sandbox bwrap: missing locked run files get read-only /dev/null binds" {
     const wt = try std.fs.path.join(arena, &.{ main, ".ymir/local/worktrees/yw_own" });
     const scratch = try std.fs.path.join(arena, &.{ main, ".ymir/local/tmp/yw_own" });
     const own_run = try std.fs.path.join(arena, &.{ main, ".ymir/local/runs/yw_own" });
+    const own_out = try std.fs.path.join(arena, &.{ own_run, "out" });
     try tmp.dir.createDirPath(io, "main/.git/worktrees/yw_own");
     try tmp.dir.createDirPath(io, "main/.ymir/local/worktrees/yw_own");
     try tmp.dir.createDirPath(io, "main/.ymir/local/tmp/yw_own");
-    try tmp.dir.createDirPath(io, "main/.ymir/local/runs/yw_own");
+    try tmp.dir.createDirPath(io, "main/.ymir/local/runs/yw_own/out");
     try tmp.dir.writeFile(io, .{
         .sub_path = "main/.ymir/local/worktrees/yw_own/.git",
         .data = try arena.print("gitdir: {s}/.git/worktrees/yw_own\n", .{main}),
     });
-    const trees = try Profile.session_trees(arena, io, wt, scratch, own_run);
+    const trees = try Profile.session_trees(arena, io, wt, scratch, own_out);
     const profile = try Profile.build(arena, io, .{ .write = trees.write, .rules = trees.rules });
 
     const own_run_dir = try std.mem.concat(arena, u8, &.{ own_run, "/" });
-    const existing_db = try std.fs.path.join(arena, &.{ own_run, "session.db" });
-    var list: ListProbe = .{ .entries = &.{ own_run_dir, existing_db } };
+    const own_out_dir = try std.mem.concat(arena, u8, &.{ own_out, "/" });
+    const state_dir = try std.fs.path.join(arena, &.{ main, ".ymir/local/" });
+    var list: ListProbe = .{ .entries = &.{ state_dir, own_run_dir, own_out_dir } };
     const argv = try wrap(arena, list.probe(), &profile, &.{"/bin/true"}, "");
     const joined = try std.mem.join(arena, " ", argv);
 
+    const bind_out = try arena.print("--bind {s} {s}", .{ own_out, own_out });
+    try testing.expect(std.mem.find(u8, joined, bind_out) != null);
     const bind_run = try arena.print("--bind {s} {s}", .{ own_run, own_run });
-    try testing.expect(std.mem.find(u8, joined, bind_run) != null);
-    const ro_db = try arena.print("--ro-bind {s} {s}", .{ existing_db, existing_db });
-    try testing.expect(std.mem.find(u8, joined, ro_db) != null);
+    try testing.expect(std.mem.find(u8, joined, bind_run) == null);
+    try testing.expect(std.mem.find(u8, joined, "--ro-bind /dev/null") == null);
 
-    for ([_][]const u8{
-        "settings.json",
-        "claude-settings.json",
-        "session.db-wal",
-        "session.db-shm",
-        "session.db-journal",
-        "session.db.writer-lock",
-    }) |name| {
-        const locked = try std.fs.path.join(arena, &.{ own_run, name });
-        const expected = try arena.print("--ro-bind /dev/null {s}", .{locked});
-        try testing.expect(std.mem.find(u8, joined, expected) != null);
+    // Wrapping must not create any file in runs/<id>.
+    var run_dir = try tmp.dir.openDir(io, "main/.ymir/local/runs/yw_own", .{ .iterate = true });
+    defer run_dir.close(io);
+    var it = run_dir.iterate();
+    var count: usize = 0;
+    while (try it.next(io)) |entry| {
+        try testing.expectEqualStrings("out", entry.name);
+        count += 1;
     }
+    try testing.expectEqual(@as(usize, 1), count);
 }

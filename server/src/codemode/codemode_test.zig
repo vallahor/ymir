@@ -5688,7 +5688,8 @@ test "remove: a denied rm is a denied remove with the bash text" {
         try testing.expect(std.mem.find(
             u8,
             r_worker.text,
-            "a worker writes only in its worktree, its temp folder and its own run folder",
+            "a worker writes only in its worktree, its temp folder and " ++
+                "its own runs/<id>/out folder",
         ) != null);
         try tmp.dir.access(io, "wt/.zig-cache/c.bin", .{});
     }
