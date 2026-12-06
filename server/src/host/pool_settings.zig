@@ -373,6 +373,10 @@ fn map_pool_err(err: credential_pool.Error, err_out: *[]const u8) ExecuteError {
             err_out.* = "key or identifier exceeds limit";
             return error.InvalidParams;
         },
+        error.SlotConflict => {
+            err_out.* = "slot id already exists with a different provider or kind";
+            return error.InvalidParams;
+        },
         else => {
             err_out.* = "credential pool storage error";
             return error.PoolUnavailable;
@@ -537,4 +541,24 @@ test "pool_settings: CRUD, safety cap, env import, and secret masking" {
         .action = .add_slot,
         .id = "bad",
     }, &err_msg));
+
+    // Reusing an existing slot id with a different provider or kind is refused.
+    _ = try execute(arena, io, state_root, &.{}, .{
+        .action = .add_slot,
+        .id = "conflict-slot",
+        .provider = "openai",
+        .kind = .api_key,
+        .secret = "sk-fake-openai-1",
+    }, &err_msg);
+    try testing.expectError(error.InvalidParams, execute(arena, io, state_root, &.{}, .{
+        .action = .add_slot,
+        .id = "conflict-slot",
+        .provider = "claude-subscription",
+        .kind = .oauth_token,
+        .secret = "sk-fake-claude-1",
+    }, &err_msg));
+    try testing.expectEqualStrings(
+        "slot id already exists with a different provider or kind",
+        err_msg,
+    );
 }

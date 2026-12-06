@@ -65,6 +65,7 @@ return {text = "CI run " .. tok.polled.run .. ": not completed after 120 polls"}
 
 ## Notes
 
-Start: `net{start = "wait-ci-then-report", tokens = {watch = {{run = 123456, polls = 0}}}}`.
+Start: `start{net = TEXT, tokens = {watch = {{run = 123456, polls = 0}}}}`
+(or `start{net_strategy = "wait-ci-then-report", tokens = ...}`).
 
 A poll that fails (no network, a denied command) gives the status "unknown" and counts as a poll.

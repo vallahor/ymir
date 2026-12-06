@@ -610,7 +610,7 @@ test "inbox lane handoff checks the send and link at the returned clean tip" {
     const io = testing.io;
     const gpa = testing.allocator;
     const limit = std.Io.Limit.limited(@import("markdown.zig").FILE_BYTES_MAX);
-    const path = "docs/nets/examples/inbox-lane.md";
+    const path = "docs/orchestration/examples/inbox-lane.md";
     const source = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, limit);
     const note = try std.Io.Dir.cwd().readFileAlloc(io, "docs/workers.md", arena, limit);
     try fixture.tmp.dir.createDirPath(io, "repo/wt/docs");
@@ -717,7 +717,7 @@ test "pinned verifier checks NW1 at two commits without a worker" {
     const io = testing.io;
     const gpa = testing.allocator;
     const limit = std.Io.Limit.limited(@import("markdown.zig").FILE_BYTES_MAX);
-    const path = "docs/nets/examples/pinned-verifier.md";
+    const path = "docs/orchestration/examples/pinned-verifier.md";
     const source = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, limit);
     const good = try std.Io.Dir.cwd().readFileAlloc(io, "docs/workers.md", arena, limit);
     const wrong = try std.mem.replaceOwned(u8, arena, good, "tools_test.zig#L523", "wrong.zig#L1");

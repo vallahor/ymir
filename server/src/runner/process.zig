@@ -1460,6 +1460,10 @@ pub fn run(
 
     const catalogs_dir = try catalogs_dir_of(arena, init.environ_map, layout.root);
     models.catalogs_dir = catalogs_dir;
+    const backend_ledger: ?@import("../backend/fold.zig").LedgerSource = if (coordinated)
+        note_sources.ledger_source()
+    else
+        null;
     var claude_driver = BackendDriver.init(gpa, io, system_clock.clock(), .{
         .product = .@"claude-code",
         .cwd = launch,
@@ -1477,6 +1481,7 @@ pub fn run(
         .sandbox_enabled = session_tools.harness.admission.setting.?.procs_switch().on(),
         .fold_at_tokens = context.at,
         .fold_keep_tokens = context.keep,
+        .ledger = backend_ledger,
         .default_model = claude_default_model,
         .catalogs_dir = catalogs_dir,
         .thinking_level = thinking_name,
@@ -1501,6 +1506,7 @@ pub fn run(
         .sandbox_enabled = session_tools.harness.admission.setting.?.procs_switch().on(),
         .fold_at_tokens = context.at,
         .fold_keep_tokens = context.keep,
+        .ledger = backend_ledger,
         .default_model = antigravity_default_model,
         .thinking_level = thinking_name,
         .start_refusal = claude_refusal,
@@ -1524,6 +1530,7 @@ pub fn run(
         .sandbox_enabled = session_tools.harness.admission.setting.?.procs_switch().on(),
         .fold_at_tokens = context.at,
         .fold_keep_tokens = context.keep,
+        .ledger = backend_ledger,
         .default_model = codex_default_model,
         .thinking_level = thinking_name,
         .start_refusal = claude_refusal,
@@ -1699,7 +1706,13 @@ pub fn run(
     }
     // The backlog's project key: the runner's, so the wire methods and the agent see one list.
     if (coordinated) {
-        coordination.backlog_project = try arena.dupe(u8, runner.backlog_project());
+        try attach_backlog_project(
+            arena,
+            &coordination,
+            &note_sources,
+            &.{ &claude_driver, &antigravity_driver, &codex_driver },
+            runner.backlog_project(),
+        );
         runner.net_runtime = &session_catalog.codemode.net;
     }
     gate.db = runner.writer.db;
@@ -1810,8 +1823,14 @@ pub fn run(
             antigravity_driver.close();
             codex_driver.close();
         }
+        const ledger = if (run_row.resume_text.len > 0)
+            try runner.ledger_block(arena)
+        else
+            "";
         const note = if (run_row.resume_text.len > 0 and run_row.note.len > 0)
-            try resume_note.text(arena, io, &run_row, log)
+            try resume_note.text(arena, io, &run_row, log, ledger)
+        else if (run_row.resume_text.len > 0)
+            ledger
         else
             "";
         if (coordinated) try coordination.restore_saved_wait(&run_row);
@@ -2215,6 +2234,7 @@ fn send_calls(runner: *const Runner, sent: *u32, out: *std.Io.Writer) !void {
         .cache_read = call.cache_read,
         .cache_write = call.cache_write,
         .cost = call.cost orelse 0,
+        .cost_estimate = runner.last_call_estimate,
         .calls = @intCast(std.math.clamp(call.calls, 0, std.math.maxInt(u32))),
     });
     try out.flush();
@@ -9084,7 +9104,7 @@ fn expect_worker_resume_request(kind: enum { crash, report }, expected: []const 
         .report => .{ .turn_ended = .{ .run = 0, .end = .{ .done = "Done." } } },
     }, 1_001, &effects);
     const row = actor.get(0);
-    const note = if (row.note.len > 0) try resume_note.text(arena, io, row, .none) else "";
+    const note = if (row.note.len > 0) try resume_note.text(arena, io, row, .none, "") else "";
     const resume_prompt = try worker_prompt(arena, root, row.*, note);
 
     const replies = [_]fake.Reply{.{ .script = .{ .text = "resumed" } }};
@@ -10791,29 +10811,23 @@ test "runner process: native worker and msg report intent and field errors" {
         \\run(tools.msg, {acton='send', to='s', text='x'})
         \\return table.concat(out, '\n')
     );
+    const fields =
+        "action, agent, discard, display_description, display_title, dry, effort, expect, " ++
+        "force, group, has_branch, has_worktree, id, ids, kind, leftovers, lessons, mail, " ++
+        "match, max, merged, metadata, minutes, model, name, of, older_than, orphans, plan, " ++
+        "policy, priority, reason, restart, scout, scout_skip, skills, state, step, strategy, " ++
+        "task, text, timeout, to, tree, worktree";
     const expected =
-        "false worker: unknown field taks (did you mean task? it is given too); fields" ++
-        ": action, agent, discard, display_description, display_title, dry, effort, ex" ++
-        "pect, group, has_branch, has_worktree, id, ids, kind, leftovers, lessons, match, ma" ++
-        "x, merged, metadata, minutes, model, name, of, older_than, orphans, plan, pol" ++
-        "icy, priority, restart, scout, scout_skip, skills, state, step, strategy, tas" ++
-        "k, text, timeout, tree, worktree | {\"action\":\"start\",\"taks\":\"y\",\"tas" ++
+        "false worker: unknown field taks (did you mean task? it is given too); fields: " ++
+        fields ++ " | {\"action\":\"start\",\"taks\":\"y\",\"tas" ++
         "k\":\"x\"}\nfalse worker: start requires receiver-local scout recipes or a no" ++
         "nempty scout_skip reason\n(took taks as task) | {\"action\":\"start\",\"task" ++
         "\":\"y\"}\nfalse worker: start requires receiver-local scout recipes or a non" ++
-        "empty scout_skip reason\n(ignored unknown field zzz; fields: action, agent, d" ++
-        "iscard, display_description, display_title, dry, effort, expect, group, has_b" ++
-        "ranch, has_worktree, id, ids, kind, leftovers, lessons, match, max, merged, metadat" ++
-        "a, minutes, model, name, of, older_than, orphans, plan, policy, priority, res" ++
-        "tart, scout, scout_skip, skills, state, step, strategy, task, text, timeout, " ++
-        "tree, worktree) | {\"action\":\"start\",\"task\":\"x\",\"zzz\":1}\nfalse no w" ++
+        "empty scout_skip reason\n(ignored unknown field zzz; fields: " ++ fields ++
+        ") | {\"action\":\"start\",\"task\":\"x\",\"zzz\":1}\nfalse no w" ++
         "orker \"w1\" | {\"action\":\"steer\",\"id\":\"w1\",\"text\":\"go\"}\nfalse wo" ++
         "rker: resume needs text: tools.worker{action=\"resume\", id=w2, text=\"what t" ++
-        "o do now\"}; fields: action, agent, discard, display_description, display_tit" ++
-        "le, dry, effort, expect, group, has_branch, has_worktree, id, ids, kind, leftovers," ++
-        " lessons, match, max, merged, metadata, minutes, model, name, of, older_than," ++
-        " orphans, plan, policy, priority, restart, scout, scout_skip, skills, state, " ++
-        "step, strategy, task, text, timeout, tree, worktree | {\"action\":\"resume\"," ++
+        "o do now\"}; fields: " ++ fields ++ " | {\"action\":\"resume\"," ++
         "\"id\":\"w2\"}\nfalse msg: action is required (progress, send, call, reply, r" ++
         "ead, forward, sent); fields: action, id, text, timeout, to, urgent | {\"to\":" ++
         "\"x\"}\nfalse msg: progress goes to your supervisor: tools.msg{action=\"progr" ++
@@ -11587,7 +11601,8 @@ test "runner process: coordination refuses invalid close, worker and wait fields
         \\refused(worker, {id={}}, 'worker: id is required: worker{id="yw_...", cancel=true}')
         \\refused(worker, {id='w0', zz=1}, 'worker: unknown field zz; fields: id, cancel, model, '
         \\  .. 'effort, brief, name')
-        \\refused(wait, {ids={'w0'}, zz=1}, 'wait_workers: unknown field zz; fields: ids, seconds')
+        \\refused(wait, {ids={'w0'}, zz=1}, 'wait_workers: unknown field zz; fields: ids, mail, '
+        \\  .. 'seconds')
         \\refused(wait, {ids='x'}, 'wait_workers{ids={"w1"}, seconds=30}: fields ids, seconds')
         \\refused(wait, {mail=true, zz=1}, 'wait: unknown field zz; fields: ids, mail, seconds, call, timeout')
     );
@@ -17298,5 +17313,402 @@ test "runner process: ensure_run_out_dir creates out and refuses a symlink" {
     try testing.expectError(
         error.FileNotFound,
         std.Io.Dir.cwd().statFile(io, target, .{ .follow_symlinks = false }),
+    );
+}
+
+fn attach_backlog_project(
+    arena: std.mem.Allocator,
+    coordination: *Coordination,
+    note_sources: *NoteSources,
+    drivers: []const *BackendDriver,
+    project: []const u8,
+) std.mem.Allocator.Error!void {
+    const duped = try arena.dupe(u8, project);
+    coordination.backlog_project = duped;
+    if (note_sources.workers) |*workers| {
+        workers.backlog_project = duped;
+    }
+    const ledger = note_sources.ledger_source();
+    for (drivers) |driver| {
+        driver.config.ledger = ledger;
+    }
+}
+
+test "runner process: backlog project wired after runner open reaches native fold ledger" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const backlog = @import("../workers/backlog.zig");
+    const session_module = @import("../backend/root.zig").session;
+    var clock_state: @import("../clock.zig").FakeClock = .{};
+    const clock = clock_state.clock();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try arena.print("{s}/project.db", .{root});
+    const planner_db = try arena.print("{s}/planner.db", .{root});
+
+    // Real setup order: 1. Open coordination (backlog_project is still "").
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock, .{
+        .project_db = try arena.dupeSentinel(u8, project_db, 0),
+        .planner_db = try arena.dupeSentinel(u8, planner_db, 0),
+        .caller = .{ .id = "s_wiring", .session = "s_wiring", .cwd = root, .role = .main },
+    });
+    defer coord.deinit();
+
+    // 2. Initialize NoteSources before Runner opens (mirrors lines 1214-1224).
+    var note_sources: NoteSources = .{
+        .project_hints = .{ .io = io, .root = root },
+        .lesson_hints = .init(gpa, io, clock, null, root),
+        .workers = .init(gpa, io, clock, coord.db, coord.planner_db, "s_wiring"),
+    };
+    defer note_sources.deinit();
+    note_sources.workers.?.backlog_project = coord.backlog_project;
+
+    // 3. Initialize BackendDriver before Runner opens (mirrors lines 1454-1523).
+    const CaptureChild = struct {
+        gpa: std.mem.Allocator,
+        sent: std.ArrayList(u8) = .empty,
+        fn start_fn(
+            _: *anyopaque,
+            _: session_module.ChildStartOptions,
+        ) session_module.ChildStartResult {
+            return .ok;
+        }
+        fn write_fn(ctx: *anyopaque, line: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sent.appendSlice(self.gpa, line) catch return false;
+            self.sent.append(self.gpa, '\n') catch return false;
+            return true;
+        }
+        fn stop_fn(_: *anyopaque) void {}
+    };
+    var child: CaptureChild = .{ .gpa = gpa };
+    defer child.sent.deinit(gpa);
+    var agy_driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .antigravity,
+        .cwd = root,
+        .session_id = "s_wiring",
+        .notes = note_sources.sources(),
+        .test_child_ops = .{
+            .ctx = &child,
+            .start_fn = CaptureChild.start_fn,
+            .write_line_fn = CaptureChild.write_fn,
+            .stop_fn = CaptureChild.stop_fn,
+        },
+    });
+    defer agy_driver.deinit();
+
+    // 4. Open Runner so runner.backlog_project() is known, then wire backlog project.
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var runner = try Runner.open(gpa, io, &discard.writer, .{
+        .root = root,
+        .session = "s_wiring",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = agy_driver.agent(),
+        .clock = clock,
+        .lock_wait_ms = 0,
+        .backend = .antigravity,
+    });
+    defer runner.close();
+
+    try attach_backlog_project(
+        arena,
+        &coord,
+        &note_sources,
+        &.{&agy_driver},
+        runner.backlog_project(),
+    );
+
+    // 5. Add an open user request under the runner's real backlog project key.
+    _ = try backlog.add(coord.planner_db, runner.backlog_project(), .{
+        .kind = .request,
+        .text = "Ship the red-green ledger fix verbatim",
+        .actor = .model,
+    }, 100);
+
+    // 6. Native fold ledger must carry the verbatim request.
+    const sources = note_sources.sources();
+    const native_ledger = try sources.vtable.fold_ledger(sources.context, arena);
+    try std.testing.expect(std.mem.find(
+        u8,
+        native_ledger,
+        "Open user requests (verbatim, from the project db):\n" ++
+            "#1 [open]: Ship the red-green ledger fix verbatim",
+    ) != null);
+}
+
+test "runner process: backend driver wired with ledger carries open requests in handoff and fold" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const backlog = @import("../workers/backlog.zig");
+    const session_module = @import("../backend/root.zig").session;
+    var clock_state: @import("../clock.zig").FakeClock = .{};
+    const clock = clock_state.clock();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try arena.print("{s}/project.db", .{root});
+    const planner_db = try arena.print("{s}/planner.db", .{root});
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock, .{
+        .project_db = try arena.dupeSentinel(u8, project_db, 0),
+        .planner_db = try arena.dupeSentinel(u8, planner_db, 0),
+        .caller = .{ .id = "s_drv", .session = "s_drv", .cwd = root, .role = .main },
+    });
+    defer coord.deinit();
+
+    var note_sources: NoteSources = .{
+        .project_hints = .{ .io = io, .root = root },
+        .lesson_hints = .init(gpa, io, clock, null, root),
+        .workers = .init(gpa, io, clock, coord.db, coord.planner_db, "s_drv"),
+    };
+    defer note_sources.deinit();
+
+    const CaptureChild = struct {
+        gpa: std.mem.Allocator,
+        sent: std.ArrayList(u8) = .empty,
+        fn start_fn(
+            _: *anyopaque,
+            _: session_module.ChildStartOptions,
+        ) session_module.ChildStartResult {
+            return .ok;
+        }
+        fn write_fn(ctx: *anyopaque, line: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sent.appendSlice(self.gpa, line) catch return false;
+            self.sent.append(self.gpa, '\n') catch return false;
+            return true;
+        }
+        fn stop_fn(_: *anyopaque) void {}
+    };
+    var child: CaptureChild = .{ .gpa = gpa };
+    defer child.sent.deinit(gpa);
+    var agy_driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .antigravity,
+        .cwd = root,
+        .session_id = "s_drv",
+        .notes = note_sources.sources(),
+        .test_child_ops = .{
+            .ctx = &child,
+            .start_fn = CaptureChild.start_fn,
+            .write_line_fn = CaptureChild.write_fn,
+            .stop_fn = CaptureChild.stop_fn,
+        },
+    });
+    defer agy_driver.deinit();
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var runner = try Runner.open(gpa, io, &discard.writer, .{
+        .root = root,
+        .session = "s_drv",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = agy_driver.agent(),
+        .clock = clock,
+        .lock_wait_ms = 0,
+        .backend = .antigravity,
+    });
+    defer runner.close();
+
+    try attach_backlog_project(
+        arena,
+        &coord,
+        &note_sources,
+        &.{&agy_driver},
+        runner.backlog_project(),
+    );
+
+    _ = try backlog.add(coord.planner_db, runner.backlog_project(), .{
+        .kind = .request,
+        .text = "Carry this request through backend driver",
+        .actor = .model,
+    }, 100);
+
+    var log_refusal: store.Refusal = .{};
+    try store.ensure(
+        runner.writer.db,
+        @import("../store/schema.zig").in_place.agent_message,
+        &log_refusal,
+    );
+    try runner.writer.db.exec(
+        "INSERT INTO agent_message (at, data) VALUES " ++
+            "(1, '{\"role\":\"user\",\"content\":\"prior turn\"}')",
+    );
+    var message_log: MessageLog = .{ .db = runner.writer.db };
+    agy_driver.set_log(message_log.log());
+    try agy_driver.open();
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}
+    );
+    try agy_driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"agy-w\"," ++
+            "\"models\":{\"currentModelId\":\"gemini-4-neon\"}}}",
+    );
+
+    try std.testing.expect(agy_driver.fold_ctrl.config.ledger != null);
+
+    try agy_driver.agent().prompt(.{ .text = "continue work" });
+    try std.testing.expect(std.mem.find(
+        u8,
+        child.sent.items,
+        "Open user requests (verbatim, from the project db):",
+    ) != null);
+    try std.testing.expect(std.mem.find(
+        u8,
+        child.sent.items,
+        "Carry this request through backend driver",
+    ) != null);
+}
+
+test "user request S2 A4: user message with no helper call appears in next fold note ledger" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const backlog = @import("../workers/backlog.zig");
+    const agent_fold = @import("../agent/fold.zig");
+    const backend_fold = @import("../backend/fold.zig");
+    var clock_state: @import("../clock.zig").FakeClock = .{};
+    const clock = clock_state.clock();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try arena.print("{s}/project.db", .{root});
+    const planner_db = try arena.print("{s}/planner.db", .{root});
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock, .{
+        .project_db = try arena.dupeSentinel(u8, project_db, 0),
+        .planner_db = try arena.dupeSentinel(u8, planner_db, 0),
+        .caller = .{ .id = "s_fold_s2", .session = "s_fold_s2", .cwd = root, .role = .main },
+    });
+    defer coord.deinit();
+
+    var note_sources: NoteSources = .{
+        .project_hints = .{ .io = io, .root = root },
+        .lesson_hints = .init(gpa, io, clock, null, root),
+        .workers = .init(gpa, io, clock, coord.db, coord.planner_db, "s_fold_s2"),
+    };
+    defer note_sources.deinit();
+
+    var fake: @import("agent.zig").FakeAgent = .init(gpa);
+    defer fake.deinit();
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var runner = try Runner.open(gpa, io, &discard.writer, .{
+        .root = root,
+        .session = "s_fold_s2",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = fake.agent(),
+        .clock = clock,
+        .lock_wait_ms = 0,
+        .state_root = root,
+    });
+    defer runner.close();
+
+    try attach_backlog_project(arena, &coord, &note_sources, &.{}, runner.backlog_project());
+
+    // User sends a message with NO helper call.
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":" ++
+            "{\"session\":\"s_fold_s2\",\"input\":{\"text\":\"Fold must keep this verbatim\"}}}",
+    );
+
+    const sources = note_sources.sources();
+    const ledger = try sources.vtable.fold_ledger(sources.context, arena);
+    const native_note = try agent_fold.note_text(arena, .{
+        .body = "## Goal\nContinue work.",
+        .ledger = ledger,
+    });
+    try std.testing.expect(std.mem.find(u8, native_note, backlog.BLOCK_HEAD) != null);
+    try std.testing.expect(
+        std.mem.find(u8, native_note, "Fold must keep this verbatim") != null,
+    );
+
+    const backend_note = try backend_fold.build_handoff(
+        arena,
+        "## Goal\nContinue work.",
+        &.{},
+        backend_fold.DEFAULT_KEEP_TOKENS,
+        ledger,
+    );
+    try std.testing.expect(std.mem.find(u8, backend_note, backlog.BLOCK_HEAD) != null);
+    try std.testing.expect(
+        std.mem.find(u8, backend_note, "Fold must keep this verbatim") != null,
+    );
+}
+
+test "user request S2 A5: worker resume note and restart prompt hold ledger block after kill" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Actor = @import("../workers/actor.zig");
+    const backlog = @import("../workers/backlog.zig");
+    var clock_state: @import("../clock.zig").FakeClock = .{};
+    const clock = clock_state.clock();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var fake: @import("agent.zig").FakeAgent = .init(gpa);
+    defer fake.deinit();
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var runner = try Runner.open(gpa, io, &discard.writer, .{
+        .root = root,
+        .session = "yw_crash_1",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = fake.agent(),
+        .clock = clock,
+        .lock_wait_ms = 0,
+        .worker = true,
+        .state_root = root,
+    });
+    defer runner.close();
+
+    // User sends a message before worker runner kill (no helper call).
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":" ++
+            "{\"session\":\"yw_crash_1\",\"input\":{\"text\":\"Keep worker request on resume\"}}}",
+    );
+
+    // Actor records crash exit and prepares resume_text + note head.
+    var actor: Actor = .init(arena, .{});
+    defer actor.deinit();
+    var effects: Actor.Effects = .{};
+    var run_row: WorkerRun = .{};
+    try run_row.set(arena, "id", "yw_crash_1");
+    try run_row.set(arena, "task", "original worker task");
+    try actor.receive(.{ .admit = run_row }, 1_000, &effects);
+    effects = .{};
+    try actor.receive(.{ .exited = .{ .run = 0, .code = 9 } }, 1_001, &effects);
+    const row = actor.get(0);
+
+    const ledger = try runner.ledger_block(arena);
+    const note = try resume_note.text(arena, io, row, .none, ledger);
+    const prompt_text = try worker_prompt(arena, root, row.*, note);
+    try std.testing.expect(std.mem.find(u8, note, backlog.BLOCK_HEAD) != null);
+    try std.testing.expect(
+        std.mem.find(u8, note, "Keep worker request on resume") != null,
+    );
+    try std.testing.expect(std.mem.find(u8, prompt_text, backlog.BLOCK_HEAD) != null);
+    try std.testing.expect(
+        std.mem.find(u8, prompt_text, "Keep worker request on resume") != null,
     );
 }

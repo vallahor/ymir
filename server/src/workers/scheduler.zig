@@ -24,7 +24,9 @@ const protocol = @import("../wire/protocol.zig");
 const sources = @import("../search/sources.zig");
 const risk_review = @import("risk_review.zig");
 const git_facts = @import("git_facts.zig");
+const branch_ledger = @import("branch_ledger.zig");
 const progress = @import("progress.zig");
+const sqlite = @import("sqlite");
 const store = @import("../store/store.zig");
 const red_green = @import("red_green.zig");
 const Status = @import("status.zig");
@@ -32,6 +34,7 @@ const typed_wait = @import("typed_wait.zig");
 const planner = @import("planner.zig");
 const credential_pool = @import("../providers/credential_pool.zig");
 const thinking_module = @import("../agent/thinking.zig");
+const prices = @import("../spend/prices.zig");
 
 const Actor = actor_module;
 const Msg = actor_module.Msg;
@@ -62,6 +65,10 @@ usage_arena_busy: bool = false,
 adopt_at_ms: i64 = 0,
 /// The user's limits were read from project.db once (`limits_step`).
 limits_loaded: bool = false,
+/// Cached read-only handle to `<state_root>/global.db` for slot-label lookups.
+slot_lookup_db: ?sqlite.Db = null,
+/// Count of `slot_lookup_db` opens across the scheduler's lifetime.
+slot_lookup_opens: u32 = 0,
 /// The arena backing `actor.config.trees` from `limits_step`.
 trees_arena: std.heap.ArenaAllocator,
 /// Wall time of the last planner.db check for tree limits (`PLAN_CHECK_MS`).
@@ -201,6 +208,18 @@ pub const Options = struct {
     /// Optional automatic failover on `.login` / `.quota` via `CredentialPool`.
     /// Null: no automatic failover; failed turns go directly to the actor.
     failover: ?Failover = null,
+    /// Optional I/O backend for git checks (cancel guard); null uses global single-threaded I/O.
+    io: ?std.Io = null,
+    /// Prices tokens on every usage event without a precomputed estimate.
+    pricer: prices.Pricer = .none,
+};
+
+pub const CancelMode = enum { guarded, forced, internal };
+
+pub const CancelGuard = struct {
+    refusal: []const u8 = "",
+    reason: []const u8 = "",
+    tip: []const u8 = "",
 };
 
 /// A running run's row is written at most this often (ms) while its state stays running:
@@ -223,6 +242,73 @@ pub const NO_VERDICT_TEXT = "No verdict recorded: this review run ended without 
     "verdict: tools.worker{{action=\"resume\", id=\"{s}\", text=\"record your verdict\"}}. " ++
     "A verdict you record yourself must come from your own review of the diff; it shows as " ++
     "recorded by you.";
+
+/// Records `merge_pending` in the branch ledger when an ended run is ahead of its base.
+fn record_branch_end(scheduler: *Scheduler, index: u32) void {
+    const run = scheduler.actor.get(index);
+    if (run.report_git.len == 0) return;
+    var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer arena_state.deinit();
+    const facts = std.json.parseFromSliceLeaky(
+        git_facts.GitFacts,
+        arena_state.allocator(),
+        run.report_git,
+        .{ .ignore_unknown_fields = true },
+    ) catch return;
+    const ahead = facts.ahead orelse return;
+    if (ahead == 0) return;
+    const branch_name = if (facts.branch.len != 0) facts.branch else run.wt_branch;
+    const tip = if (facts.head.len != 0) facts.head else run.wt_tip;
+    if (branch_name.len == 0) return;
+    const now = if (run.ended_ms != 0) run.ended_ms else scheduler.clock.wall_ms();
+    branch_ledger.record_run_end(scheduler.db, run.id, branch_name, tip, ahead, now) catch |err| {
+        std.log.warn("workers: branch ledger record for {s} failed: {t}", .{ run.id, err });
+    };
+}
+
+/// Files a branch verdict when a review run (`kind == .review` with `of=ID`) ends via
+/// `done{status="pass"|"issues", summary=S}` without calling `review{}`.
+fn record_review_verdict(scheduler: *Scheduler, index: u32) void {
+    const run = scheduler.actor.get(index);
+    if (run.of.len == 0) return;
+    if (run.kind != .review) return;
+    if (run.state != .done) return;
+    const verdict: branch_ledger.Verdict = switch (run.report) {
+        .pass => .approve,
+        .issues => .changes,
+        .none, .blocked => return,
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const existing = (branch_ledger.get(scheduler.db, arena, run.of) catch |err| {
+        std.log.warn("workers: branch row for {s} was not read: {t}", .{ run.of, err });
+        return;
+    }) orelse return;
+    if (existing.verdict != null and std.mem.eql(u8, existing.verdict_run, run.id)) return;
+    const summary = review_summary(scheduler.db, arena, run);
+    _ = branch_ledger.set_verdict(scheduler.db, run.of, verdict, run.id, summary) catch |err| {
+        std.log.warn("workers: branch verdict for {s} by {s} failed: {t}", .{
+            run.of, run.id, err,
+        });
+    };
+}
+
+fn review_summary(db: db_module.Db, arena: std.mem.Allocator, run: *const Run) []const u8 {
+    const raw_opt = db_module.result_get(db, arena, run) catch |err| {
+        std.log.warn("workers: result of {s} was not read: {t}", .{ run.id, err });
+        return run.result;
+    };
+    if (raw_opt) |raw| {
+        const Fields = struct { summary: []const u8 = "" };
+        if (std.json.parseFromSliceLeaky(Fields, arena, raw, .{
+            .ignore_unknown_fields = true,
+        })) |parsed| {
+            if (std.mem.trim(u8, parsed.summary, " \t\r\n").len > 0) return parsed.summary;
+        } else |_| {}
+    }
+    return run.result;
+}
 
 fn child_end_event(arena: std.mem.Allocator, run: *const Run) db_module.ChildEnd {
     const status: db_module.EndStatus = switch (run.state) {
@@ -360,9 +446,10 @@ fn end_text_write(
         "\nUsage: {d} turns, {d} tokens, {d} s active; answer cost own: ",
         .{ run.calls, subtree.input + subtree.output, @divTrunc(run.active_ms, 1000) },
     );
-    try cost_text(w, run.cost);
+    const reported = if (run.cost_reported > 0) run.cost_reported else run.cost;
+    try cost_text(w, reported, run.cost_estimate);
     try w.writeAll("; subtree: ");
-    try cost_text(w, subtree.cost);
+    try cost_text(w, subtree.cost, subtree.cost_estimate);
     try w.writeAll(" (excludes summaries and keepwarm)");
     // The lines before the answer: unless the run simply ended well, its status and what the
     // parent can do; then report{}'s result and its risk review.
@@ -388,6 +475,23 @@ fn end_text_write(
     if (lines or answer.len != 0) try w.print("\n\n{s}", .{answer});
 }
 
+/// Estimates `call.cost_estimate` from `options.pricer` when absent and tokens were used.
+/// Leaves `cost_estimate` null when the model is unpriced or has no rate for a used class.
+fn price_usage(scheduler: *Scheduler, index: u32, call: *run_module.Usage) void {
+    if (call.cost_estimate != null) return;
+    if (call.input <= 0 and call.output <= 0 and call.cache_read <= 0 and call.cache_write <= 0) {
+        return;
+    }
+    const parts = run_module.split_model(scheduler.actor.get(index).model);
+    if (parts.provider.len == 0 or parts.model.len == 0) return;
+    call.cost_estimate = scheduler.options.pricer.cost(parts.provider, parts.model, .{
+        .input = @intCast(@max(0, call.input)),
+        .output = @intCast(@max(0, call.output)),
+        .cache_read = @intCast(@max(0, call.cache_read)),
+        .cache_write = @intCast(@max(0, call.cache_write)),
+    });
+}
+
 /// The parent must act on this end: the run did not end well, ended without its report, is
 /// blocked, or its branch moved after its risk review.
 fn end_urgent(gpa: std.mem.Allocator, run: *const Run) error{OutOfMemory}!bool {
@@ -398,10 +502,22 @@ fn end_urgent(gpa: std.mem.Allocator, run: *const Run) error{OutOfMemory}!bool {
     return risk_review.moved_of(arena.allocator(), run);
 }
 
-pub fn cost_text(w: *std.Io.Writer, cost: f64) std.Io.Writer.Error!void {
-    if (cost <= 0) return w.writeAll("cost unknown");
-    if (cost < 0.005) return w.writeAll("reported <$0.01");
-    try w.print("reported ${d:.2}", .{cost});
+pub fn cost_text(
+    w: *std.Io.Writer,
+    reported: f64,
+    estimate: ?f64,
+) std.Io.Writer.Error!void {
+    if (reported > 0) {
+        if (reported < 0.005) return w.writeAll("reported <$0.01");
+        return w.print("reported ${d:.2}", .{reported});
+    }
+    if (estimate) |est| {
+        if (est > 0) {
+            if (est < 0.005) return w.writeAll("estimated <$0.01");
+            return w.print("estimated ${d:.2}", .{est});
+        }
+    }
+    return w.writeAll("cost unknown");
 }
 
 /// The parent's notice of a nudge (04 §2.4): the end notice's header form, the status, what
@@ -518,6 +634,7 @@ pub fn deinit(scheduler: *Scheduler) void {
     scheduler.resumes_held.deinit(scheduler.gpa);
     scheduler.usage_arena.deinit();
     scheduler.trees_arena.deinit();
+    if (scheduler.slot_lookup_db) |*pool_db| pool_db.close();
     scheduler.actor.deinit();
     scheduler.held.deinit(scheduler.gpa);
     scheduler.* = undefined;
@@ -618,6 +735,11 @@ pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
                 } };
             },
         }
+    }
+    switch (effective_msg) {
+        .usage => |*u| scheduler.price_usage(u.run, &u.call),
+        .turn_ended => |*t| if (t.usage.calls > 0) scheduler.price_usage(t.run, &t.usage),
+        else => {},
     }
     try scheduler.actor.receive(effective_msg, now_ms, &effects);
     // A tick counted the active time itself.
@@ -1042,6 +1164,8 @@ fn run_effect(scheduler: *Scheduler, effect: Effect, save_now: ?u32) Error!void 
         .kill => |index| scheduler.options.runners.kill(scheduler.actor.get(index)),
         .end_notice => |index| {
             scheduler.end_event(index);
+            scheduler.record_branch_end(index);
+            scheduler.record_review_verdict(index);
             // First: every end lets its claims go, so the next in line gets them.
             try scheduler.release_claims(index);
             const decision: NoticeHook.Decision = if (scheduler.options.notice) |hook| hook.decide(
@@ -1330,6 +1454,23 @@ fn plan_facts(scheduler: *Scheduler, arena: std.mem.Allocator, run: *const Run) 
                 .changes => .changes,
                 .none => null,
             };
+        }
+        if (facts.verdict == null and run.of.len > 0) {
+            const row = branch_ledger.get(scheduler.db, arena, run.of) catch |err| row: {
+                std.log.warn("workers: branch verdict for {s} was not read: {t}", .{ run.of, err });
+                break :row null;
+            };
+            if (row) |found| {
+                if (found.verdict) |branch_verdict| {
+                    if (std.mem.eql(u8, found.verdict_run, run.id)) {
+                        facts.unjudged = false;
+                        facts.verdict = switch (branch_verdict) {
+                            .approve => .approve,
+                            .changes => .changes,
+                        };
+                    }
+                }
+            }
         }
     }
     return facts;
@@ -1757,8 +1898,210 @@ pub fn rename(
     return "";
 }
 
+/// Transfers ownership of run `id` from its current parent `sender` to live run `to` in the
+/// same session tree. "" when done, else why not.
+pub fn give(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    sender: []const u8,
+    id: []const u8,
+    to: []const u8,
+) Error![]const u8 {
+    if (id.len == 0) return "give needs id";
+    if (to.len == 0) return "give needs to";
+    if (std.mem.eql(u8, id, to)) return arena.print("cannot give {s} to itself", .{id});
+
+    var x_parent: []const u8 = "";
+    var x_session: []const u8 = "";
+    var x_data: []const u8 = "";
+    var x_state: run_module.State = .queued;
+    {
+        var row = try scheduler.db.prepare(
+            "SELECT parent, state, session, data FROM run WHERE id = ?1",
+        );
+        defer row.finalize();
+        try row.bind_text(1, id);
+        if (!try row.step()) return arena.print("no such run {s}", .{id});
+        x_parent = try arena.dupe(u8, row.column_text(0));
+        x_state = std.meta.stringToEnum(run_module.State, row.column_text(1)) orelse
+            return error.BadRow;
+        x_session = try arena.dupe(u8, row.column_text(2));
+        x_data = try arena.dupe(u8, row.column_text(3));
+    }
+    if (!std.mem.eql(u8, x_parent, sender)) {
+        return arena.print("only the current parent of {s} can give it away", .{id});
+    }
+
+    var o_state: run_module.State = .queued;
+    var o_session: []const u8 = "";
+    {
+        var row = try scheduler.db.prepare("SELECT state, session FROM run WHERE id = ?1");
+        defer row.finalize();
+        try row.bind_text(1, to);
+        if (!try row.step()) return arena.print("no such target run {s}", .{to});
+        o_state = std.meta.stringToEnum(run_module.State, row.column_text(0)) orelse
+            return error.BadRow;
+        o_session = try arena.dupe(u8, row.column_text(1));
+    }
+    if (!o_state.live()) {
+        return arena.print("target {s} is not live ({t})", .{ to, o_state });
+    }
+    if (x_session.len == 0) x_session = try scheduler.session_of_db(arena, id);
+    if (o_session.len == 0) o_session = try scheduler.session_of_db(arena, to);
+    if (x_session.len == 0 or o_session.len == 0 or !std.mem.eql(u8, x_session, o_session)) {
+        return arena.print("{s} is not in the same session tree as {s}", .{ to, id });
+    }
+
+    // Walk `to`'s ancestors to prevent a cycle (`to` must not be a descendant of `id`).
+    var cur: []const u8 = to;
+    for (0..actor_module.DEPTH_MAX) |_| {
+        if (std.mem.eql(u8, cur, id)) {
+            return arena.print("cannot give {s} to its own descendant {s}", .{ id, to });
+        }
+        var row = try scheduler.db.prepare("SELECT parent FROM run WHERE id = ?1");
+        defer row.finalize();
+        try row.bind_text(1, cur);
+        if (!try row.step()) break;
+        const parent = row.column_text(0);
+        if (parent.len == 0 or std.mem.startsWith(u8, parent, actor_module.SESSION_PREFIX)) break;
+        cur = try arena.dupe(u8, parent);
+    }
+
+    // Ensure `to` is in memory if live so `actor.session_of(index)` resolves through `to`.
+    _ = try scheduler.find_or_adopt(to);
+    if (scheduler.actor.find(id)) |index| {
+        const run = scheduler.actor.get(index);
+        const next_parent = try scheduler.gpa.dupe(u8, to);
+        const old_parent = run.parent;
+        run.parent = next_parent;
+        scheduler.persist(index) catch |err| {
+            run.parent = old_parent;
+            scheduler.gpa.free(next_parent);
+            return err;
+        };
+        scheduler.gpa.free(old_parent);
+        if (scheduler.options.updated) |sink|
+            sink.publish(run, scheduler.actor.session_of(index));
+    } else {
+        var next = try Run.decode(arena, x_data);
+        next.parent = to;
+        try db_module.run_put(scheduler.db, arena, &next, x_session, null);
+    }
+
+    const notice = try arena.print(
+        "{s} gave you ownership of {s} ({t}). You are now its parent: you can resume, " ++
+            "steer, cancel, wait on, or message it.",
+        .{ sender, id, x_state },
+    );
+    _ = try db_module.mail_send(scheduler.db, .{
+        .event_kind = .notice,
+        .sender = db_module.SENDER_YMIR,
+        .recipient = to,
+        .text = notice,
+    }, scheduler.clock.wall_ms());
+    if (scheduler.options.ring) |r| r.ring(to);
+    return "";
+}
+
+fn session_of_db(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    id: []const u8,
+) Error![]const u8 {
+    var cur = id;
+    for (0..actor_module.DEPTH_MAX) |_| {
+        var row = try scheduler.db.prepare("SELECT parent FROM run WHERE id = ?1");
+        defer row.finalize();
+        try row.bind_text(1, cur);
+        if (!try row.step()) return "";
+        const parent = row.column_text(0);
+        if (std.mem.startsWith(u8, parent, actor_module.SESSION_PREFIX)) {
+            return arena.dupe(u8, parent[actor_module.SESSION_PREFIX.len..]);
+        }
+        if (parent.len == 0) return "";
+        cur = try arena.dupe(u8, parent);
+    }
+    return "";
+}
+
+/// Checks whether cancelling run `index` requires `force=true` and a non-empty `reason`.
+/// Runs with 0 turns and 0 commits ahead of base cancel freely; internal cancels bypass the guard.
+pub fn check_cancel_guard(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    index: u32,
+    mode: CancelMode,
+    reason: []const u8,
+) Error!CancelGuard {
+    if (mode == .internal) return .{};
+    const run = scheduler.actor.get(index);
+    const io = scheduler.options.io orelse std.Io.Threaded.global_single_threaded.io();
+    const work = try cancel_git_work(arena, io, run);
+    if (run.turns == 0 and work.commits == 0) return .{};
+
+    const trimmed = std.mem.trim(u8, reason, " \t\r\n");
+    if (mode != .forced or trimmed.len == 0) {
+        return .{
+            .refusal = try arena.print(
+                "{s} has {d} turns and {d} commits ahead of base; pass force=true and a " ++
+                    "non-empty reason=\"...\" to cancel " ++
+                    "(worker{{action=\"cancel\", id=\"{s}\", force=true, reason=\"...\"}})",
+                .{ run.id, run.turns, work.commits, run.id },
+            ),
+        };
+    }
+    const recorded = if (work.tip.len > 0 and run.wt_branch.len > 0)
+        try arena.print("{s} (branch {s}, tip {s})", .{ trimmed, run.wt_branch, work.tip })
+    else if (work.tip.len > 0)
+        try arena.print("{s} (tip {s})", .{ trimmed, work.tip })
+    else
+        trimmed;
+    return .{ .reason = recorded, .tip = work.tip };
+}
+
+const GitWork = struct { commits: u32 = 0, tip: []const u8 = "" };
+
+fn cancel_git_work(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    run: *const Run,
+) error{OutOfMemory}!GitWork {
+    if (run.wt_path.len == 0 and run.wt_branch.len == 0) return .{};
+    const dir = if (run.wt_path.len > 0) run.wt_path else run.cwd;
+    if (dir.len == 0) return .{};
+    const target = if (run.wt_path.len > 0) "HEAD" else run.wt_branch;
+    const rev_arg = try arena.print("{s}^{{commit}}", .{target});
+    const tip_raw = try risk_review.git(arena, io, dir, &.{ "rev-parse", "--verify", rev_arg });
+    const tip = if (tip_raw) |raw| std.mem.trim(u8, raw, " \t\r\n") else "";
+    if (run.wt_base.len > 0) {
+        const range = try arena.print("{s}..{s}", .{ run.wt_base, target });
+        if (try risk_review.git(arena, io, dir, &.{ "rev-list", "--count", range })) |raw| {
+            const count = std.fmt.parseInt(u32, std.mem.trim(u8, raw, " \t\r\n"), 10) catch 0;
+            return .{ .commits = count, .tip = tip };
+        }
+        return .{ .commits = 0, .tip = tip };
+    }
+    if (run.wt_path.len > 0) {
+        if (try git_facts.read(arena, io, run.wt_path)) |facts| {
+            return .{
+                .commits = facts.ahead orelse 0,
+                .tip = if (tip.len > 0) tip else facts.head,
+            };
+        }
+    }
+    return .{ .commits = 0, .tip = tip };
+}
+
+const SlotProviderAlias = enum(u8) {
+    anthropic,
+
+    const BY_ID: std.StaticStringMap(SlotProviderAlias) = .initComptime(.{
+        .{ "anthropic", .anthropic },
+    });
+};
+
 fn slot_label_model_refusal(
-    scheduler: *const Scheduler,
+    scheduler: *Scheduler,
     arena: std.mem.Allocator,
     model: []const u8,
 ) error{OutOfMemory}!?[]const u8 {
@@ -1767,6 +2110,7 @@ fn slot_label_model_refusal(
     const provider = model[0..slash];
     const model_id = model[slash + 1 ..];
     if (provider.len == 0 or model_id.len == 0) return null;
+    if (credential_pool.is_known_provider(provider)) return null;
 
     var hint: ?credential_pool.SlotProviderHint = null;
     if (scheduler.options.failover) |fo| {
@@ -1774,14 +2118,22 @@ fn slot_label_model_refusal(
             hint = .{ .provider = slot.provider, .kind = slot.kind };
         }
     } else if (scheduler.options.state_root.len > 0) {
-        hint = try credential_pool.slot_provider_for_label(
-            arena,
-            scheduler.options.state_root,
-            provider,
-        );
+        if (scheduler.slot_lookup_db == null) {
+            if (try credential_pool.open_read_only_pool(
+                arena,
+                scheduler.options.state_root,
+            )) |pool_db| {
+                scheduler.slot_lookup_db = pool_db;
+                scheduler.slot_lookup_opens += 1;
+            }
+        }
+        if (scheduler.slot_lookup_db) |pool_db| {
+            hint = try credential_pool.slot_provider_from_db(arena, pool_db, provider);
+        }
     }
     const found = hint orelse return null;
-    const suggested = if (std.mem.eql(u8, found.provider, "anthropic") and found.kind == .oauth_sub)
+    const suggested = if (SlotProviderAlias.BY_ID.get(found.provider) == .anthropic and
+        found.kind == .oauth_sub)
         "claude-subscription"
     else
         found.provider;
@@ -2571,6 +2923,36 @@ test "workers scheduler limits: the global limit counts every tree; a change hol
     try s.send(.tick);
     try testing.expectEqual(run_module.State.running, s.actor.get(b1).state);
     try testing.expectEqual(@as(u32, 0), s.actor.get(b1).held_max);
+}
+
+test "workers scheduler limits: supervisors use own budget and never wait on worker slots" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    try limits_module.write(rig.t.db, .{ .global = 2, .session = 2 });
+    const w1 = try s.start(try new_run("yw_w1", "sup:a", false));
+    const w2 = try s.start(try new_run("yw_w2", "sup:a", false));
+    var sup1_run = try new_run("yw_s1", "sup:a", false);
+    sup1_run.role = .supervisor;
+    const s1 = try s.start(sup1_run);
+    const w3 = try s.start(try new_run("yw_w3", "sup:a", false));
+    try s.send(.tick);
+    try testing.expectEqual(run_module.State.running, s.actor.get(w1).state);
+    try testing.expectEqual(run_module.State.running, s.actor.get(w2).state);
+    try testing.expectEqual(run_module.State.running, s.actor.get(s1).state);
+    try testing.expectEqual(run_module.State.queued, s.actor.get(w3).state);
+    try testing.expectEqual(run_module.Held.global, s.actor.get(w3).held);
+
+    // Supervisors have their own cap separate from worker slots.
+    s.actor.config.supervisor_slots_max = 1;
+    var sup2_run = try new_run("yw_s2", "sup:b", false);
+    sup2_run.role = .supervisor;
+    const s2 = try s.start(sup2_run);
+    try s.send(.tick);
+    try testing.expectEqual(run_module.State.queued, s.actor.get(s2).state);
+    try testing.expectEqual(run_module.Held.supervisor, s.actor.get(s2).held);
+    try testing.expectEqual(@as(u32, 1), s.actor.get(s2).held_max);
 }
 
 // reference: src/worker_host/limits_test.odin:62 (test_limits_session)
@@ -4199,4 +4581,205 @@ test "workers scheduler: failover rotates on 5h quota and fails clearly when all
         .{1_700_000_000_000 + credential_pool.WINDOW_5H_MS},
     );
     try testing.expect(std.mem.find(u8, after_second.@"error", expected_next) != null);
+}
+
+test "workers scheduler: subscription cost estimate lands on run row and end notice" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ymir_path_buf: [256]u8 = undefined;
+    const ymir_path = std.mem.printSentinel(
+        &ymir_path_buf,
+        ".zig-cache/tmp/{s}/ymir.db",
+        .{&tmp.sub_path},
+        0,
+    ) catch unreachable;
+    var refusal: store.Refusal = .{};
+    var ymir_db = try store.open(.ymir, ymir_path, .read_write, &refusal);
+    defer ymir_db.close();
+    try prices.put_manual(ymir_db, testing.allocator, .{
+        .provider = "anthropic",
+        .model = "claude-sonnet-4-6",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":3.0,\"output\":15.0," ++
+            "\"cache_read\":0.3,\"cache_write\":3.75}}",
+    });
+    var db_pricer: prices.DbPricer = .{ .db = ymir_db, .gpa = testing.allocator };
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    s.options.pricer = db_pricer.pricer();
+
+    // 1. Subscription route (fallback claude-subscription -> anthropic), no reported cost.
+    var sub_run = try new_run("yw_sub_cost", "sup:s1", false);
+    try sub_run.set(testing.allocator, "model", "claude-subscription/claude-sonnet-4-6");
+    const w_sub = try s.start(sub_run);
+    try s.send(.{ .usage = .{
+        .run = w_sub,
+        .call = .{ .input = 100_000, .output = 10_000, .cost = 0, .calls = 1 },
+    } });
+    try s.send(.{ .turn_ended = .{ .run = w_sub, .end = .{ .done = "sub ok" } } });
+
+    // 2. Provider-reported cost lands in cost_reported alongside cost_estimate.
+    var rep_run = try new_run("yw_rep_cost", "sup:s2", false);
+    try rep_run.set(testing.allocator, "model", "anthropic/claude-sonnet-4-6");
+    const w_rep = try s.start(rep_run);
+    try s.send(.{ .usage = .{
+        .run = w_rep,
+        .call = .{ .input = 100_000, .output = 10_000, .cost = 0.52, .calls = 1 },
+    } });
+    try s.send(.{ .turn_ended = .{ .run = w_rep, .end = .{ .done = "rep ok" } } });
+
+    // 3. Unpriced model keeps cost_estimate null and notice says cost unknown.
+    var unk_run = try new_run("yw_unk_cost", "sup:s3", false);
+    try unk_run.set(testing.allocator, "model", "unknown-provider/no-price-model");
+    const w_unk = try s.start(unk_run);
+    try s.send(.{ .usage = .{
+        .run = w_unk,
+        .call = .{ .input = 100_000, .output = 10_000, .cost = 0, .calls = 1 },
+    } });
+    try s.send(.{ .turn_ended = .{ .run = w_unk, .end = .{ .done = "unk ok" } } });
+
+    // Verify SQLite columns directly.
+    {
+        var stmt = try rig.t.db.prepare(
+            "SELECT cost_reported, cost_estimate FROM run WHERE id = 'yw_sub_cost'",
+        );
+        defer stmt.finalize();
+        try testing.expect(try stmt.step());
+        try testing.expectEqual(@as(f64, 0), stmt.column_float(0));
+        try testing.expect(stmt.column_type(1) != .null);
+        try testing.expectApproxEqAbs(@as(f64, 0.45), stmt.column_float(1), 1e-9);
+    }
+    {
+        var stmt = try rig.t.db.prepare(
+            "SELECT cost_reported, cost_estimate FROM run WHERE id = 'yw_rep_cost'",
+        );
+        defer stmt.finalize();
+        try testing.expect(try stmt.step());
+        try testing.expectApproxEqAbs(@as(f64, 0.52), stmt.column_float(0), 1e-9);
+        try testing.expect(stmt.column_type(1) != .null);
+        try testing.expectApproxEqAbs(@as(f64, 0.45), stmt.column_float(1), 1e-9);
+    }
+    {
+        var stmt = try rig.t.db.prepare(
+            "SELECT cost_reported, cost_estimate FROM run WHERE id = 'yw_unk_cost'",
+        );
+        defer stmt.finalize();
+        try testing.expect(try stmt.step());
+        try testing.expectEqual(@as(f64, 0), stmt.column_float(0));
+        try testing.expect(stmt.column_type(1) == .null);
+    }
+
+    // Verify end notices for all three runs.
+    {
+        const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+        defer db_module.Mail.free_all(testing.allocator, mails);
+        try testing.expectEqual(@as(usize, 1), mails.len);
+        try testing.expect(std.mem.find(
+            u8,
+            mails[0].text,
+            "answer cost own: estimated $0.45; subtree: estimated $0.45",
+        ) != null);
+    }
+    {
+        const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s2", 10);
+        defer db_module.Mail.free_all(testing.allocator, mails);
+        try testing.expectEqual(@as(usize, 1), mails.len);
+        try testing.expect(std.mem.find(
+            u8,
+            mails[0].text,
+            "answer cost own: reported $0.52; subtree: reported $0.52",
+        ) != null);
+    }
+    {
+        const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s3", 10);
+        defer db_module.Mail.free_all(testing.allocator, mails);
+        try testing.expectEqual(@as(usize, 1), mails.len);
+        try testing.expect(std.mem.find(
+            u8,
+            mails[0].text,
+            "answer cost own: cost unknown; subtree: cost unknown",
+        ) != null);
+    }
+}
+
+test "workers scheduler: cost_text formats small estimates and unknown" {
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try cost_text(&w, 0, 0.001);
+    try testing.expectEqualStrings("estimated <$0.01", w.buffered());
+    w = .fixed(&buf);
+    try cost_text(&w, 0, null);
+    try testing.expectEqualStrings("cost unknown", w.buffered());
+    w = .fixed(&buf);
+    try cost_text(&w, 0.002, 0.50);
+    try testing.expectEqualStrings("reported <$0.01", w.buffered());
+}
+
+test "worker model change: known provider id is not refused when a slot shares its label" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [256]u8 = undefined;
+    const root = try std.mem.print(&root_buf, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const db_path = try credential_pool.pool_path(testing.allocator, root);
+    defer testing.allocator.free(db_path);
+    {
+        var pool = try credential_pool.CredentialPool.open(db_path);
+        defer pool.deinit();
+        try pool.upsert_slot(.{
+            .id = "openai",
+            .provider = "anthropic",
+            .kind = .api_key,
+            .secret_ref = "sk-fake-1",
+        });
+        try pool.upsert_slot(.{
+            .id = "claude2",
+            .provider = "anthropic",
+            .kind = .oauth_sub,
+            .secret_ref = "sk-fake-2",
+        });
+    }
+
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    s.options.state_root = root;
+    const w = try s.start(try new_run("yw_m1", "sup:s1", false));
+    _ = w;
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Known provider id "openai" must not be refused and must not open global.db.
+    const ok_why = try s.change_model(arena, "sup:s1", "yw_m1", .{
+        .model = "openai/gpt-5",
+        .thinking = null,
+    });
+    try testing.expectEqualStrings("", ok_why);
+    try testing.expectEqual(@as(u32, 0), s.slot_lookup_opens);
+
+    // Unknown provider id "claude2" that matches an oauth_sub slot is still refused.
+    const bad_why = try s.change_model(arena, "sup:s1", "yw_m1", .{
+        .model = "claude2/claude-opus-5-5",
+        .thinking = null,
+    });
+    try testing.expectEqualStrings(
+        "\"claude2\" is a credential slot label, not a provider; " ++
+            "use claude-subscription/claude-opus-5-5",
+        bad_why,
+    );
+    try testing.expectEqual(@as(u32, 1), s.slot_lookup_opens);
+
+    // A second unknown provider lookup reuses the cached handle instead of reopening global.db.
+    const other_why = try s.change_model(arena, "sup:s1", "yw_m1", .{
+        .model = "custom-provider/model-x",
+        .thinking = null,
+    });
+    try testing.expectEqualStrings("", other_why);
+    try testing.expectEqual(@as(u32, 1), s.slot_lookup_opens);
 }

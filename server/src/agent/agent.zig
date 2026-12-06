@@ -2188,6 +2188,16 @@ fn call_with_login(
     if (native.config.credential_rotator.active()) {
         return native.call_with_rotation(sent, collect, mode, abort);
     }
+    return native.call_via_login(sent, collect, mode, abort);
+}
+
+fn call_via_login(
+    native: *Native,
+    sent: *const types.Request,
+    collect: *Collect,
+    mode: transport.Mode,
+    abort: *transport.Abort,
+) transport.Error!transport.Outcome {
     var call_options = native.options(mode);
     const login = native.login_now() orelse
         return native.call_once(sent, collect, native.config.credential, call_options, abort);
@@ -2207,21 +2217,46 @@ fn call_with_login(
         collect.failure = try collect.arena.dupe(u8, text);
         return .{ .failed = true, .end = .{ .class = .permanent } };
     }
+    return native.send_with_login_renew(
+        sent,
+        collect,
+        &call_options,
+        login,
+        link,
+        note,
+        prepared,
+        &buffers[1],
+        abort,
+    );
+}
+
+fn send_with_login_renew(
+    native: *Native,
+    sent: *const types.Request,
+    collect: *Collect,
+    call_options: *transport.Options,
+    login: Login,
+    link: transport.Link,
+    note: Login.Note,
+    prepared: Login.Prepared,
+    renew_buf: []u8,
+    abort: *transport.Abort,
+) transport.Error!transport.Outcome {
     var credential = prepared.credential;
     call_options.renewal = if (prepared.renewed) .spent else .ready;
-    const first = try native.call_once(sent, collect, credential, call_options, abort);
+    const first = try native.call_once(sent, collect, credential, call_options.*, abort);
     if (call_options.renewal == .spent) return first;
     const end = first.end orelse return first;
     if (end.class != .auth or first.first_frame_ns != 0 or native.stopped()) return first;
     if (!collect.retryable()) return first;
-    if (login.renew(link, credential, &buffers[1], note)) |fresh| credential = fresh;
+    if (login.renew(link, credential, renew_buf, note)) |fresh| credential = fresh;
     // A refusal comes before any frame: the next attempt starts clean.
     collect.end_attempt() catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.QueueFull => collect.queue_full = true,
     };
     call_options.renewal = .spent;
-    var again = try native.call_once(sent, collect, credential, call_options, abort);
+    var again = try native.call_once(sent, collect, credential, call_options.*, abort);
     again.attempts += first.attempts;
     return again;
 }
@@ -2239,16 +2274,26 @@ fn call_with_rotation(
     var secret_bufs: [2][adapter.CREDENTIAL_BYTES_MAX]u8 = undefined;
     var buf_idx: u1 = 0;
 
-    var current_slot: []const u8 = "";
-    var current_cred = native.config.credential;
-    if (rotator.acquire(
+    const initial = rotator.acquire(
         native.config.descriptor.id,
         &slot_bufs[0],
         &secret_bufs[0],
-    )) |lease| {
-        current_slot = lease.slot_id;
-        current_cred = lease.credential;
-    }
+    ) orelse {
+        // Every pool slot is in its window or unusable: fall back through login prepare/renew,
+        // never sending an empty or stale credential.
+        if (native.login_now() == null and native.config.descriptor.auth != .none and
+            native.config.credential.secret.len == 0)
+        {
+            collect.failure = try collect.arena.dupe(
+                u8,
+                "all credential pool slots are unavailable and no fallback credential is set",
+            );
+            return .{ .failed = true, .end = .{ .class = .quota } };
+        }
+        return native.call_via_login(sent, collect, mode, abort);
+    };
+    var current_slot: []const u8 = initial.slot_id;
+    var current_cred = initial.credential;
     defer rotator.release(current_slot);
 
     var total_attempts: u32 = 0;
@@ -2303,6 +2348,46 @@ fn call_with_rotation(
                     error.QueueFull => collect.queue_full = true,
                 };
                 continue;
+            }
+            // The last pool slot is now exhausted: release it and retry on the shared login
+            // when a usable login credential exists.
+            rotator.release(current_slot);
+            current_slot = "";
+            if (native.login_now()) |login| {
+                var login_options = native.options(mode);
+                var retained: transport.HookRequest = .{ .arena = collect.arena };
+                if (login_options.provider != null) login_options.hook_request = &retained;
+                const link: transport.Link = .{
+                    .client = &native.client,
+                    .detached = &native.detached,
+                    .lookups = &native.lookups,
+                };
+                const note = native.login_note(mode);
+                var buffers: [2][adapter.CREDENTIAL_BYTES_MAX]u8 = undefined;
+                const prepared = login.prepare(link, native.config.credential, &buffers[0], note);
+                if (prepared.failure == null) {
+                    collect.suppress_retry = false;
+                    collect.suppress_retry_events = false;
+                    collect.failure = null;
+                    collect.deferred_retry_end = null;
+                    collect.end_attempt() catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.QueueFull => collect.queue_full = true,
+                    };
+                    var login_out = try native.send_with_login_renew(
+                        sent,
+                        collect,
+                        &login_options,
+                        login,
+                        link,
+                        note,
+                        prepared,
+                        &buffers[1],
+                        abort,
+                    );
+                    login_out.attempts += total_attempts;
+                    return login_out;
+                }
             }
         }
         collect.suppress_retry = false;
@@ -2803,7 +2888,7 @@ fn count_usage(native: *Native, usage: ?types.Usage, kind: UsageKind) ?telemetry
     const got = usage orelse return null;
     // Outside the lock: the pricer reads ymir.db. The request keeps its model until it ends.
     // A summary is not priced: it counts its tokens and reported cost only.
-    const estimate: ?f64 = if (got.cost == null and kind == .conversation)
+    const estimate: ?f64 = if (kind == .conversation)
         native.config.pricer.cost(native.config.descriptor.id, native.config.model, .{
             .input = got.input,
             .output = got.output,
@@ -2831,6 +2916,10 @@ fn count_usage(native: *Native, usage: ?types.Usage, kind: UsageKind) ?telemetry
     if (kind == .summary) {
         if (got.cost) |cost| t.cost += cost;
         return null;
+    }
+    if (estimate) |est| {
+        t.cost_estimate += est;
+        t.cost_estimates += 1;
     }
     if (got.cost) |cost| {
         t.cost += cost;
@@ -3054,10 +3143,13 @@ fn fold_run(
     const no_regions = try fold_regions.regions_cut(arena, try fold.skill_lines_cut(arena, body));
     const no_recovery = try fold_scout.cut(arena, no_regions);
     const kept = (try fold_outline.outline_cut(arena, no_recovery)).rest;
+    const no_ledger = try fold.ledger_cut(arena, (try fold.codemode_cut(arena, kept)).rest);
     const sources = native.notes;
+    const ledger = try sources.vtable.fold_ledger(sources.context, arena);
     const anchored = try fold.note_text(arena, .{
-        .body = (try fold.codemode_cut(arena, kept)).rest,
+        .body = no_ledger,
         .anchor = sources.vtable.fold_anchor(sources.context),
+        .ledger = ledger,
         .scout = scout,
         .outline = (try secret_mask.replace(arena, outline, native.config.secrets)).text,
         .digest = digest,

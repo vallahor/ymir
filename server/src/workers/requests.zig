@@ -14,6 +14,7 @@ const git_facts = @import("git_facts.zig");
 const red_green = @import("red_green.zig");
 const actor_module = @import("actor.zig");
 const limits_module = @import("limits.zig");
+const peer = @import("../policy/peer.zig");
 
 const Run = run_module.Run;
 const Db = db_module.Db;
@@ -37,7 +38,11 @@ pub const Kind = enum {
     housekeep,
     limit,
     rename,
+    give,
     purge,
+    peer_resolve,
+    peer_projects,
+    peer_sessions,
 };
 
 pub const Limit = struct {
@@ -68,12 +73,18 @@ const RESOLVE_HOWS = std.StaticStringMap(run_module.CleanupHow).initComptime(.{
     .{ "retry", .retry },
 });
 
+pub const CancelMode = Scheduler.CancelMode;
+
 pub const Request = struct {
     kind: Kind,
     /// start: the run to admit (its id is set).
     run: ?Run = null,
-    /// cancel, resume: the run id.
+    /// cancel, resume, give: the run id.
     id: []const u8 = "",
+    /// give: the new parent run id.
+    to: []const u8 = "",
+    /// cancel: guarded (default), forced (requires non-empty reason), or internal (bypasses guard).
+    cancel_mode: CancelMode = .guarded,
     /// resume: the text; cancel: the reason (empty: "cancelled by" the sender).
     text: []const u8 = "",
     /// cleanup: the decision on run `id`.
@@ -95,6 +106,8 @@ pub const Request = struct {
     limit: ?Limit = null,
     /// purge: count only, change nothing.
     dry: bool = true,
+    /// peer_resolve / peer_sessions: optional project id or root path.
+    project: []const u8 = "",
 };
 
 pub const Reply = struct {
@@ -102,6 +115,9 @@ pub const Reply = struct {
     id: []const u8 = "",
     @"error": []const u8 = "",
     housekeep: ?HousekeepReply = null,
+    peer_resolve: ?peer.ResolveResult = null,
+    peer_projects: ?[]const peer.ProjectRow = null,
+    peer_sessions: ?peer.SessionsResult = null,
 };
 
 pub const HousekeepReply = struct { text: []const u8, details_json: []const u8 = "" };
@@ -112,6 +128,8 @@ pub const Housekeeper = struct {
     begin: *const fn (*anyopaque, Allocator, db_module.Mail, housekeeping.Delete) Scheduler.Error!?Reply,
     /// The project whose run folders a purge removes with the rows; null: the folders stay.
     folders: ?lifetime.Folders = null,
+    /// Host-level peer resolution and discovery (`peer_resolve`, `peer_projects`, `peer_sessions`).
+    peer: ?*const fn (*anyopaque, Allocator, db_module.Mail, Request) Scheduler.Error!Reply = null,
 };
 
 /// The reply of a reply row's text. A stored row follows the rule of a stored file: an unknown
@@ -195,6 +213,20 @@ fn dispatch(
         const folders = if (housekeeper) |current| current.folders else null;
         return try purge(scheduler, arena, mail.sender, parsed.dry, folders);
     }
+    if (parsed.kind == .peer_resolve or
+        parsed.kind == .peer_projects or
+        parsed.kind == .peer_sessions)
+    {
+        const current = housekeeper orelse return .{
+            .ok = false,
+            .@"error" = "peer discovery requires the host",
+        };
+        const handler = current.peer orelse return .{
+            .ok = false,
+            .@"error" = "peer discovery requires the host",
+        };
+        return try handler(current.context, arena, mail, parsed);
+    }
     if (parsed.kind != .housekeep) return try handle(scheduler, arena, mail.sender, parsed);
     const current = housekeeper orelse return .{ .ok = false, .@"error" = "the delete could not look at the runs (the workers' database does not open)" };
     const args = parsed.housekeep orelse return .{ .ok = false, .@"error" = "bad request" };
@@ -235,8 +267,12 @@ pub fn answer(
     call: i64,
     reply: Reply,
 ) Scheduler.Error!void {
-    const text = if (reply.housekeep != null)
-        try std.json.Stringify.valueAlloc(arena, reply, .{})
+    const has_extra = reply.housekeep != null or
+        reply.peer_resolve != null or
+        reply.peer_projects != null or
+        reply.peer_sessions != null;
+    const text = if (has_extra)
+        try std.json.Stringify.valueAlloc(arena, reply, .{ .emit_null_optional_fields = false })
     else
         try std.json.Stringify.valueAlloc(arena, .{
             .ok = reply.ok,
@@ -286,7 +322,7 @@ fn handle(
     request: Request,
 ) Scheduler.Error!Reply {
     switch (request.kind) {
-        .housekeep, .purge => unreachable,
+        .housekeep, .purge, .peer_resolve, .peer_projects, .peer_sessions => unreachable,
         .start => {
             const run = request.run orelse return .{ .ok = false, .@"error" = "start needs a run" };
             if (run.id.len == 0) return .{ .ok = false, .@"error" = "start needs a run id" };
@@ -311,9 +347,23 @@ fn handle(
             const index = found orelse return .{ .ok = false, .@"error" = "no such run" };
             switch (request.kind) {
                 .cancel => {
+                    const guard = try scheduler.check_cancel_guard(
+                        arena,
+                        index,
+                        request.cancel_mode,
+                        request.text,
+                    );
+                    if (guard.refusal.len > 0) {
+                        return .{ .ok = false, .@"error" = guard.refusal };
+                    }
+                    if (guard.tip.len > 0) {
+                        try scheduler.actor.get(index).set(scheduler.gpa, "wt_tip", guard.tip);
+                    }
                     // A done run's held end notice goes at once: its waiters are released.
                     _ = try risk_review.cancel(scheduler, arena, index);
-                    const reason = if (request.text.len != 0)
+                    const reason = if (guard.reason.len != 0)
+                        guard.reason
+                    else if (request.text.len != 0)
                         request.text
                     else
                         try arena.print("cancelled by {s}", .{sender});
@@ -354,6 +404,11 @@ fn handle(
         .rename => {
             if (request.name.len == 0) return .{ .ok = false, .@"error" = "rename needs a name" };
             const why = try scheduler.rename(arena, sender, request.id, request.name);
+            if (why.len > 0) return .{ .ok = false, .@"error" = why };
+            return .{ .ok = true, .id = request.id };
+        },
+        .give => {
+            const why = try scheduler.give(arena, sender, request.id, request.to);
             if (why.len > 0) return .{ .ok = false, .@"error" = why };
             return .{ .ok = true, .id = request.id };
         },

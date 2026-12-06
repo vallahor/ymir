@@ -1,0 +1,481 @@
+const std = @import("std");
+const testing = std.testing;
+const Io = std.Io;
+const store = @import("../store/store.zig");
+const clock_module = @import("../clock.zig");
+const run_module = @import("run.zig");
+const db_module = @import("db.zig");
+const Scheduler = @import("scheduler.zig");
+const git_facts = @import("git_facts.zig");
+const branch_ledger = @import("branch_ledger.zig");
+const cleanup = @import("cleanup.zig");
+const lifetime = @import("lifetime.zig");
+const query = @import("query.zig");
+const Pool = @import("../loop/pool.zig");
+const prep_module = @import("prep.zig");
+const Token = @import("../loop/loop.zig").Token;
+
+const NullRunners = struct {
+    fn spawn(_: *anyopaque, _: *const run_module.Run) void {}
+    fn kill(_: *anyopaque, _: *const run_module.Run) void {}
+    fn runners(self: *NullRunners) Scheduler.Runners {
+        return .{ .context = self, .vtable = &.{ .spawn = spawn, .kill = kill } };
+    }
+};
+
+const InlineExecutor = struct {
+    tokens: [16]Token = undefined,
+    count: usize = 0,
+
+    fn executor(self: *InlineExecutor) prep_module.Executor {
+        return .{ .context = self, .submit_fn = submit };
+    }
+
+    fn submit(context: *anyopaque, job: Pool.Job) error{ QueueFull, Stopping }!void {
+        const self: *InlineExecutor = @ptrCast(@alignCast(context));
+        job.run(job.context);
+        self.tokens[self.count] = job.token;
+        self.count += 1;
+    }
+};
+
+const NullPreparer = struct {
+    fn begin(_: *anyopaque, _: u32, _: *const run_module.Run) void {}
+    fn preparer(self: *NullPreparer) Scheduler.Preparer {
+        return .{ .context = self, .begin_fn = begin };
+    }
+};
+
+fn git_run(io: Io, gpa: std.mem.Allocator, cwd: []const u8, args: []const []const u8) !void {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    try argv.append(gpa, "git");
+    try argv.appendSlice(gpa, args);
+    const out = try std.process.run(gpa, io, .{
+        .argv = argv.items,
+        .cwd = .{ .path = cwd },
+    });
+    defer gpa.free(out.stdout);
+    defer gpa.free(out.stderr);
+    if (out.term != .exited or out.term.exited != 0) return error.GitFailed;
+}
+
+fn git_branch_exists(
+    io: Io,
+    gpa: std.mem.Allocator,
+    cwd: []const u8,
+    branch_name: []const u8,
+) !bool {
+    var ref_buf: [256]u8 = undefined;
+    const ref = try std.mem.print(&ref_buf, "refs/heads/{s}", .{branch_name});
+    const out = try std.process.run(gpa, io, .{
+        .argv = &.{ "git", "show-ref", "--verify", "--quiet", ref },
+        .cwd = .{ .path = cwd },
+    });
+    defer gpa.free(out.stdout);
+    defer gpa.free(out.stderr);
+    return out.term == .exited and out.term.exited == 0;
+}
+
+test "branch ledger: run ending 2 commits ahead records merge_pending in project.db" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Fresh temp git repo with a branch 2 commits ahead of main (from git_facts.test_repo).
+    const repo = try git_facts.test_repo(arena, io, &tmp);
+    const facts = (try git_facts.read(arena, io, repo)) orelse return error.NoFacts;
+    try testing.expectEqual(@as(?u32, 2), facts.ahead);
+    const report_git = try std.json.Stringify.valueAlloc(arena, facts, .{});
+
+    // Fresh temp project.db.
+    const db_path = try std.fs.path.joinZ(arena, &.{ repo, "project.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var runners: NullRunners = .{};
+    var preparer: NullPreparer = .{};
+    var scheduler = Scheduler.init(gpa, db, fake_clock.clock(), .{
+        .runners = runners.runners(),
+        .preparer = preparer.preparer(),
+    });
+    defer scheduler.deinit();
+
+    var run: run_module.Run = .{};
+    try run.set(gpa, "id", "yw_ahead2");
+    try run.set(gpa, "parent", "sup:s1");
+    try run.set(gpa, "wt_branch", facts.branch);
+    try run.set(gpa, "wt_tip", facts.head);
+    try run.set(gpa, "report_git", report_git);
+    const idx = try scheduler.start(run);
+    try scheduler.send(.{ .turn_ended = .{ .run = idx, .end = .{ .done = "finished" } } });
+
+    const row = (try branch_ledger.get(db, arena, "yw_ahead2")) orelse return error.MissingRow;
+    try testing.expectEqualStrings(facts.branch, row.branch);
+    try testing.expectEqualStrings(facts.head, row.tip);
+    try testing.expectEqual(@as(u32, 2), row.ahead);
+    try testing.expectEqual(branch_ledger.Disposition.merge_pending, row.disposition);
+    try testing.expectEqualStrings(db_module.SENDER_YMIR, row.by);
+    try testing.expectEqual(@as(?branch_ledger.Verdict, null), row.verdict);
+}
+
+test "branch ledger: merge sets merged through cleanup and writes bundle on branch delete" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Fresh temp git repo with main branch and a worker worktree 2 commits ahead.
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try git_run(io, gpa, root, &.{ "init", "-q", "-b", "main" });
+    try git_run(io, gpa, root, &.{ "config", "user.email", "test@ymir.local" });
+    try git_run(io, gpa, root, &.{ "config", "user.name", "Test" });
+    const base_file = try std.fs.path.join(arena, &.{ root, "base.txt" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = base_file, .data = "base\n" });
+    try git_run(io, gpa, root, &.{ "add", "base.txt" });
+    try git_run(io, gpa, root, &.{ "commit", "-q", "-m", "base" });
+
+    const wt_dir = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "worktrees", "yw_m1" });
+    try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(wt_dir).?);
+    try git_run(io, gpa, root, &.{ "worktree", "add", "-q", "-b", "ymir/yw_m1", wt_dir, "main" });
+    const f1 = try std.fs.path.join(arena, &.{ wt_dir, "a.txt" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = f1, .data = "a\n" });
+    try git_run(io, gpa, wt_dir, &.{ "add", "a.txt" });
+    try git_run(io, gpa, wt_dir, &.{ "commit", "-q", "-m", "c1" });
+    const f2 = try std.fs.path.join(arena, &.{ wt_dir, "b.txt" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = f2, .data = "b\n" });
+    try git_run(io, gpa, wt_dir, &.{ "add", "b.txt" });
+    try git_run(io, gpa, wt_dir, &.{ "commit", "-q", "-m", "c2" });
+
+    const facts = (try git_facts.read(arena, io, wt_dir)) orelse return error.NoFacts;
+    try testing.expectEqual(@as(?u32, 2), facts.ahead);
+    const report_git = try std.json.Stringify.valueAlloc(arena, facts, .{});
+
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var runners: NullRunners = .{};
+    var preparer: NullPreparer = .{};
+    var scheduler = Scheduler.init(gpa, db, fake_clock.clock(), .{
+        .runners = runners.runners(),
+        .preparer = preparer.preparer(),
+    });
+    defer scheduler.deinit();
+
+    var run: run_module.Run = .{};
+    try run.set(gpa, "id", "yw_m1");
+    try run.set(gpa, "parent", "sup:s1");
+    try run.set(gpa, "wt_path", wt_dir);
+    try run.set(gpa, "wt_branch", "ymir/yw_m1");
+    try run.set(gpa, "wt_base", "main");
+    try run.set(gpa, "wt_tip", facts.head);
+    try run.set(gpa, "report_git", report_git);
+    const idx = try scheduler.start(run);
+    try scheduler.send(.{ .turn_ended = .{ .run = idx, .end = .{ .done = "done" } } });
+
+    const before = (try branch_ledger.get(db, arena, "yw_m1")) orelse return error.MissingRow;
+    try testing.expectEqual(branch_ledger.Disposition.merge_pending, before.disposition);
+
+    // Merge ymir/yw_m1 into main.
+    try git_run(io, gpa, root, &.{ "merge", "-q", "--ff-only", "ymir/yw_m1" });
+
+    // Run cleanup sweep via Cleaner (which checks merged and removes worktree + branch).
+    var exec: InlineExecutor = .{};
+    var cleaner = try cleanup.Cleaner.init(gpa, io, exec.executor(), root, 100);
+    defer cleaner.deinit();
+
+    cleaner.sweep(&scheduler, fake_clock.clock().wall_ms());
+    var done_tokens: usize = 0;
+    var steps: u32 = 0;
+    while (steps < 20 and done_tokens < exec.count) : (steps += 1) {
+        const tok = exec.tokens[done_tokens];
+        done_tokens += 1;
+        try cleaner.finish(&scheduler, tok);
+    }
+
+    const after = (try branch_ledger.get(db, arena, "yw_m1")) orelse return error.MissingRow;
+    try testing.expectEqual(branch_ledger.Disposition.merged, after.disposition);
+    try testing.expect(after.bundle.len > 0);
+    const stat = try Io.Dir.cwd().statFile(io, after.bundle, .{});
+    try testing.expect(stat.size > 0);
+}
+
+test "branch ledger: purge removes run row, keeps branch row and run folder until final" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var runners: NullRunners = .{};
+    var preparer: NullPreparer = .{};
+    var scheduler = Scheduler.init(gpa, db, fake_clock.clock(), .{
+        .runners = runners.runners(),
+        .preparer = preparer.preparer(),
+    });
+    defer scheduler.deinit();
+
+    // Create run folder with a server file (session.db).
+    const run_dir = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "runs", "yw_p1" });
+    try Io.Dir.cwd().createDirPath(io, run_dir);
+    const sess_file = try std.fs.path.join(arena, &.{ run_dir, "session.db" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = sess_file, .data = "session" });
+
+    var run: run_module.Run = .{};
+    try run.set(gpa, "id", "yw_p1");
+    try run.set(gpa, "parent", "sup:s1");
+    try run.set(gpa, "wt_branch", "ymir/yw_p1");
+    try run.set(gpa, "wt_tip", "1111111111111111111111111111111111111111");
+    try run.set(
+        gpa,
+        "report_git",
+        "{\"head\":\"1111111111111111111111111111111111111111\"," ++
+            "\"branch\":\"ymir/yw_p1\",\"ahead\":2}",
+    );
+    const idx = try scheduler.start(run);
+    try scheduler.send(.{ .turn_ended = .{ .run = idx, .end = .{ .done = "done" } } });
+
+    // Mark the end notice mail as read so the run is eligible for purge after grace.
+    try db.exec("UPDATE mail SET read = 1, delivered = at WHERE run = 'yw_p1'");
+
+    // Advance past purge grace period and run purge.
+    const purge_now = 1_700_000_000_000 + lifetime.GRACE_MS + 1000;
+    const outcome = try lifetime.purge(db, arena, &scheduler.actor, .{
+        .scope = .live,
+        .dry = false,
+        .now_ms = purge_now,
+        .folders = .{ .io = io, .root = root },
+    });
+    try testing.expectEqual(@as(u32, 1), outcome.whole);
+
+    // Run row must be gone.
+    try testing.expect((try db_module.run_load(db, gpa, false)).len == 0);
+
+    // Branch row must still exist with merge_pending!
+    const kept = (try branch_ledger.get(db, arena, "yw_p1")) orelse return error.MissingRow;
+    try testing.expectEqual(branch_ledger.Disposition.merge_pending, kept.disposition);
+
+    // Run folder (and its session.db) must still exist because disposition is non-final.
+    _ = try Io.Dir.cwd().statFile(io, sess_file, .{});
+}
+
+test "branch ledger: branch delete with no bundle is refused; with bundle writes file and deletes" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try git_run(io, gpa, root, &.{ "init", "-q", "-b", "main" });
+    try git_run(io, gpa, root, &.{ "config", "user.email", "test@ymir.local" });
+    try git_run(io, gpa, root, &.{ "config", "user.name", "Test" });
+    const base_file = try std.fs.path.join(arena, &.{ root, "base.txt" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = base_file, .data = "base\n" });
+    try git_run(io, gpa, root, &.{ "add", "base.txt" });
+    try git_run(io, gpa, root, &.{ "commit", "-q", "-m", "base" });
+
+    const wt_dir = try std.fs.path.join(arena, &.{ root, "wt_del" });
+    try git_run(io, gpa, root, &.{ "worktree", "add", "-q", "-b", "ymir/yw_del", wt_dir, "main" });
+
+    const memory = try arena.alloc(u8, 128 * 1024);
+
+    // 1. Direct branch delete without bundle path is refused; branch stays.
+    try testing.expectError(
+        error.NoBundlePath,
+        branch_ledger.delete_branch_with_bundle(io, memory, root, "ymir/yw_del", "", true),
+    );
+    try testing.expect(try git_branch_exists(io, gpa, root, "ymir/yw_del"));
+
+    // 2. cleanup.remove without bundle path is refused; branch stays.
+    const refused = try cleanup.remove(io, memory, root, wt_dir, "ymir/yw_del", "", false);
+    try testing.expectEqual(cleanup.Outcome{ .refused = .no_bundle }, refused);
+    try testing.expect(try git_branch_exists(io, gpa, root, "ymir/yw_del"));
+
+    // 3. cleanup.remove WITH a bundle path writes the bundle and deletes the branch.
+    var bundle_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const bundle_path = branch_ledger.bundle_path_for(&bundle_buf, root, "yw_del").?;
+    const ok = try cleanup.remove(io, memory, root, wt_dir, "ymir/yw_del", bundle_path, false);
+    try testing.expectEqual(cleanup.Outcome{ .removed = true }, ok);
+    try testing.expect(!(try git_branch_exists(io, gpa, root, "ymir/yw_del")));
+    const stat = try Io.Dir.cwd().statFile(io, bundle_path, .{});
+    try testing.expect(stat.size > 0);
+}
+
+test "branch ledger: query{from=branches} and model disposition rules" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+    var planner_db = try store.open(.planner, planner_path, .read_write, &refusal);
+    defer planner_db.close();
+
+    try branch_ledger.record_run_end(
+        db,
+        "yw_q1",
+        "ymir/yw_q1",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        3,
+        1_700_000_000_000,
+    );
+
+    // Closed-set enum validation: unknown string rejected at the edge.
+    try testing.expectError(error.InvalidDisposition, branch_ledger.Disposition.parse("bogus"));
+    try testing.expectError(error.InvalidVerdict, branch_ledger.Verdict.parse("lgtm"));
+
+    // Model cannot set host-only dispositions or empty reason.
+    try testing.expectError(
+        error.DispositionNotAllowed,
+        branch_ledger.set_disposition(db, "yw_q1", .merged, "sup:s1", "nope", 1_700_000_001_000),
+    );
+    try testing.expectError(
+        error.ReasonRequired,
+        branch_ledger.set_disposition(db, "yw_q1", .rejected, "sup:s1", "   ", 1_700_000_001_000),
+    );
+
+    // Model sets held_for_user with a reason.
+    try testing.expect(try branch_ledger.set_disposition(
+        db,
+        "yw_q1",
+        .held_for_user,
+        "sup:s1",
+        "waiting for user review",
+        1_700_000_002_000,
+    ));
+    const updated = (try branch_ledger.get(db, arena, "yw_q1")) orelse return error.MissingRow;
+    try testing.expectEqual(branch_ledger.Disposition.held_for_user, updated.disposition);
+    try testing.expectEqualStrings("waiting for user review", updated.reason);
+
+    // query{from="branches"} reads the row.
+    const parsed_args = try std.json.parseFromSliceLeaky(
+        query.Args,
+        arena,
+        "{\"from\":\"branches\",\"where\":{\"disposition\":\"held_for_user\"}}",
+        .{},
+    );
+    const result = try query.run(
+        .{
+            .project = db,
+            .planner = planner_db,
+            .session = "",
+            .caller = .{ .id = "sup:s1", .session = "s1", .cwd = root },
+            .io = io,
+            .root = root,
+        },
+        arena,
+        parsed_args,
+    );
+    try testing.expect(!result.failed);
+    try testing.expect(std.mem.find(u8, result.text, "yw_q1") != null);
+    try testing.expect(std.mem.find(u8, result.text, "held_for_user") != null);
+}
+
+test "KEEP-S6: review run end files branch verdict from done status and summary" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    // Target lane has a branch row.
+    try branch_ledger.record_run_end(
+        db,
+        "yw_lane1",
+        "ymir/yw_lane1",
+        "dddddddddddddddddddddddddddddddddddddddd",
+        2,
+        1_700_000_000_000,
+    );
+
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_700_000_010_000 };
+    var runners: NullRunners = .{};
+    var preparer: NullPreparer = .{};
+    var scheduler = Scheduler.init(gpa, db, fake_clock.clock(), .{
+        .runners = runners.runners(),
+        .preparer = preparer.preparer(),
+    });
+    defer scheduler.deinit();
+
+    // 1. Review run (kind=review, of=yw_lane1) ends with done{status="issues", summary=S},
+    // with no review{} call: host files verdict=changes and verdict_text=S.
+    var rev1: run_module.Run = .{ .kind = .review, .agent = .reviewer };
+    try rev1.set(gpa, "id", "yw_rev1");
+    try rev1.set(gpa, "parent", "sup:s1");
+    try rev1.set(gpa, "of", "yw_lane1");
+    const idx1 = try scheduler.start(rev1);
+    try db_module.result_put(
+        db,
+        "yw_rev1",
+        1_700_000_011_000,
+        "{\"status\":\"issues\",\"summary\":\"missing null check\"}",
+    );
+    try scheduler.send(.{ .report = .{ .run = idx1, .status = .issues } });
+    try scheduler.send(.{ .turn_ended = .{ .run = idx1, .end = .{ .done = "finished" } } });
+
+    const row1 = (try branch_ledger.get(db, arena, "yw_lane1")) orelse return error.MissingRow;
+    try testing.expectEqual(@as(?branch_ledger.Verdict, .changes), row1.verdict);
+    try testing.expectEqualStrings("missing null check", row1.verdict_text);
+    try testing.expectEqualStrings("yw_rev1", row1.verdict_run);
+
+    // 2. Second review run ends with done{status="pass", summary=S2}, no review{} call:
+    // host files verdict=approve.
+    var rev2: run_module.Run = .{ .kind = .review, .agent = .reviewer };
+    try rev2.set(gpa, "id", "yw_rev2");
+    try rev2.set(gpa, "parent", "sup:s1");
+    try rev2.set(gpa, "of", "yw_lane1");
+    const idx2 = try scheduler.start(rev2);
+    try db_module.result_put(
+        db,
+        "yw_rev2",
+        1_700_000_012_000,
+        "{\"status\":\"pass\",\"summary\":\"all checks green\"}",
+    );
+    try scheduler.send(.{ .report = .{ .run = idx2, .status = .pass } });
+    try scheduler.send(.{ .turn_ended = .{ .run = idx2, .end = .{ .done = "finished" } } });
+
+    const row2 = (try branch_ledger.get(db, arena, "yw_lane1")) orelse return error.MissingRow;
+    try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row2.verdict);
+    try testing.expectEqualStrings("all checks green", row2.verdict_text);
+    try testing.expectEqualStrings("yw_rev2", row2.verdict_run);
+}

@@ -311,7 +311,7 @@ test "workers tools: a start with a request id starts once and returns the first
 
 // no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits: no nets in the reference)
 // spec: docs/workers.md:541 (a `worker` handler takes `task` and the optional `model` only)
-// spec: docs/nets/examples/lane-gate-merge.md:32 (`work.run` returns `{task = ...}`)
+// spec: docs/orchestration/examples/lane-gate-merge.md:32 (`work.run` returns `{task = ...}`)
 test "workers tools: a net worker handler starts a run with only task and model" {
     var rig: Rig = undefined;
     try rig.init();
@@ -951,7 +951,8 @@ test "workers tools: start refuses unknown fields without starting a child" {
     try rig.init();
     defer rig.deinit();
     const arena = rig.arena.allocator();
-    const fields = "task, kind, step, plan, of, scout, scout_skip, name, model, effort, " ++
+    const fields = "task, kind, agent, step, plan, of, scout, scout_skip, name, model, " ++
+        "effort, " ++
         "worktree, lessons";
     const budget = try rig.go(
         "local ok, why = pcall(start, {task='x', name='builder', " ++
@@ -3374,4 +3375,39 @@ test "start default effort: medium for workers, high for reviews, explicit and r
     const routed_run = rig.scheduler.actor.get(4);
     try testing.expectEqual(run_module.Thinking.xhigh, routed_run.thinking);
     try testing.expectEqual(run_module.ThinkingSource.workers, routed_run.thinking_from);
+}
+
+test "start agent: closed role enum accepts worker and supervisor and refuses unknown" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+
+    const sup = try rig.go(
+        "return start{task='lead slices', agent='supervisor', scout_skip='no files'}.run",
+    );
+    try testing.expect(!sup.failed);
+    try testing.expectEqual(run_module.Role.supervisor, rig.scheduler.actor.get(0).role);
+
+    const wrk = try rig.go(
+        "return start{task='do slice', agent='worker', scout_skip='no files'}.run",
+    );
+    try testing.expect(!wrk.failed);
+    try testing.expectEqual(run_module.Role.worker, rig.scheduler.actor.get(1).role);
+
+    const bad = try rig.go(
+        "return start{task='bad role', agent='bogus', scout_skip='no files'}.run",
+    );
+    try testing.expect(bad.failed);
+    try testing.expect(std.mem.find(u8, bad.text, "worker or supervisor") != null);
+
+    var saw_enum = false;
+    for (Coordinator.TOOLS) |tool| {
+        if (!std.mem.eql(u8, tool.name, "worker")) continue;
+        saw_enum = std.mem.find(
+            u8,
+            tool.schema_json,
+            "\"enum\":[\"worker\",\"supervisor\"]",
+        ) != null;
+    }
+    try testing.expect(saw_enum);
 }

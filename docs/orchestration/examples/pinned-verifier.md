@@ -45,7 +45,7 @@ return {[place] = {{requested = tip, outcome = res.outcome, exit = res.exit, tip
 
 ## Notes
 
-Start the checked net text with `tokens = {candidate = {{tip = SHA, cwd = DIR}}}`. Use a checkout
+Start: `start{net = TEXT, tokens = {candidate = {{tip = SHA, cwd = DIR}}}}`. Use a checkout
 at SHA inside the session workspace (omit DIR for the workspace itself). Supply only `candidate`.
 The verifier does not switch branches or need a clean tree: `git grep` reads the named commit.
 The handler separately reports the checkout tip. A missing receipt, an unfinished run, or anything

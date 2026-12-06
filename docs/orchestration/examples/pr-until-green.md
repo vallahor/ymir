@@ -60,6 +60,7 @@ return tok.ci.exit ~= 0 and (tok.ci.outcome ~= "failed" or tok.ci.fixes >= 3)
 
 ## Notes
 
-Start: `net{start = "pr-until-green", tokens = {todo = {{pr = 42, fixes = 0}}}}`.
+Start: `start{net = TEXT, tokens = {todo = {{pr = 42, fixes = 0}}}}`
+(or `start{net_strategy = "pr-until-green", tokens = ...}`).
 
 The guards of pass, fix and give_up do not overlap, so exactly one of them takes each result.

@@ -402,9 +402,11 @@ test "store: tables made on first use keep the version and their text" {
     var db = try open(.project, dir.path("project.db"), .read_write, &refusal);
     defer db.close();
     const objects = [_]schema.Object{
-        schema.in_place.approval,     schema.in_place.run_result,   schema.in_place.run_test,
-        schema.in_place.run_test_run, schema.in_place.plan_profile, schema.in_place.lesson,
-        schema.in_place.run_live,
+        schema.in_place.approval,           schema.in_place.run_result,
+        schema.in_place.run_test,           schema.in_place.run_test_run,
+        schema.in_place.plan_profile,       schema.in_place.lesson,
+        schema.in_place.run_live,           schema.in_place.branch,
+        schema.in_place.branch_disposition,
     };
     for (objects) |object| {
         try ensure(db, object, &refusal);
@@ -846,4 +848,42 @@ test "store: a read held under the connection lock sees one generation while ano
     b.join();
     try testing.expectEqual(@as(u32, 0), race.fails.load(.monotonic));
     try testing.expectEqual(@as(u32, 0), race.torn.load(.monotonic));
+}
+
+test "store: project.db run cost columns migrate old cost to cost_reported" {
+    var dir: TestDir = .init();
+    defer dir.deinit();
+    const path = dir.path("project-old-cost.db");
+    {
+        var db = try Db.open(path, .read_write_create);
+        defer db.close();
+        try db.exec(
+            \\CREATE TABLE run (id TEXT PRIMARY KEY, parent TEXT NOT NULL,
+            \\ name TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
+            \\ created INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0,
+            \\ data TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '',
+            \\ metadata TEXT, session TEXT NOT NULL DEFAULT '',
+            \\ supervisor TEXT NOT NULL DEFAULT '', plan TEXT NOT NULL DEFAULT '',
+            \\ step INTEGER NOT NULL DEFAULT 0);
+            \\CREATE TABLE mail (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
+            \\ sender TEXT NOT NULL, recipient TEXT NOT NULL, text TEXT NOT NULL,
+            \\ kind TEXT, priority TEXT, run TEXT, status TEXT, exit INTEGER,
+            \\ tip TEXT, verdict TEXT);
+            \\INSERT INTO run (id, parent, state, created, data)
+            \\ VALUES ('yw_old', 'sup:s1', 'done', 1, '{"id":"yw_old","cost":1.25}');
+            \\PRAGMA user_version = 6;
+        );
+    }
+    var refusal: Refusal = .{};
+    var db = try open(.project, path, .read_write, &refusal);
+    defer db.close();
+    var stmt = try db.prepare(
+        "SELECT cost_reported, cost_estimate, json_extract(data, '$.cost') " ++
+            "FROM run WHERE id = 'yw_old'",
+    );
+    defer stmt.finalize();
+    try testing.expect(try stmt.step());
+    try testing.expectApproxEqAbs(@as(f64, 1.25), stmt.column_float(0), 1e-9);
+    try testing.expect(stmt.column_type(1) == .null);
+    try testing.expectApproxEqAbs(@as(f64, 1.25), stmt.column_float(2), 1e-9);
 }

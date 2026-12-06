@@ -179,12 +179,15 @@ const DOCS = [_]Doc{
             "Policy",            "Examples",
         },
     },
-    .{ .path = "docs/nets/examples/pr-until-green.md", .headings = EXAMPLE_HEADINGS },
-    .{ .path = "docs/nets/examples/lane-gate-merge.md", .headings = EXAMPLE_HEADINGS },
-    .{ .path = "docs/nets/examples/bench-chain.md", .headings = EXAMPLE_HEADINGS },
-    .{ .path = "docs/nets/examples/wait-ci-then-report.md", .headings = EXAMPLE_HEADINGS },
-    .{ .path = "docs/nets/examples/review-fan-out-fan-in.md", .headings = EXAMPLE_HEADINGS },
-    .{ .path = "docs/nets/examples/retry-with-backoff.md", .headings = EXAMPLE_HEADINGS },
+    .{ .path = "docs/orchestration/examples/pr-until-green.md", .headings = EXAMPLE_HEADINGS },
+    .{ .path = "docs/orchestration/examples/lane-gate-merge.md", .headings = EXAMPLE_HEADINGS },
+    .{ .path = "docs/orchestration/examples/bench-chain.md", .headings = EXAMPLE_HEADINGS },
+    .{ .path = "docs/orchestration/examples/wait-ci-then-report.md", .headings = EXAMPLE_HEADINGS },
+    .{
+        .path = "docs/orchestration/examples/review-fan-out-fan-in.md",
+        .headings = EXAMPLE_HEADINGS,
+    },
+    .{ .path = "docs/orchestration/examples/retry-with-backoff.md", .headings = EXAMPLE_HEADINGS },
     .{
         .path = "docs/backlog.md",
         .headings = &.{

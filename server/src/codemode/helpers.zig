@@ -106,6 +106,8 @@ pub const Helper = enum {
     ask_user,
     consult,
     backlog,
+    branch,
+    request,
 };
 
 /// The coordination helpers: each calls `Coordination.call`.
@@ -137,6 +139,8 @@ pub const COORDINATION = [_]Helper{
     .report,
     .decide,
     .backlog,
+    .branch,
+    .request,
 };
 
 pub fn is_coordination(helper: Helper) bool {
@@ -213,7 +217,10 @@ pub const PICK_USAGE = "pick(r, {\"path\",\"line\"}, max?): r is a structured re
     "item tables or one record";
 
 const DECISION_FIELDS = [_][]const u8{ "what", "why", "evidence", "result", "step", "plan" };
-const WORKER_FIELDS = [_][]const u8{ "id", "cancel", "model", "effort", "brief", "name" };
+const WORKER_FIELDS = [_][]const u8{
+    "id",    "cancel", "force", "reason",
+    "model", "effort", "brief", "name",
+};
 const WAIT_WORKERS_USAGE = "wait_workers{ids={\"w1\"}, seconds=30}: fields ids, seconds";
 
 pub const SPECS = std.EnumArray(Helper, Spec).init(.{
@@ -436,7 +443,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .start = .{
         .fields = &(@import("start_fields.zig").FIELDS ++ [_][]const u8{"policy"}),
         .usage = "start" ++
-            "{task, kind?, step?, of?, scout or scout_skip, name?, model?, " ++
+            "{task, kind?, agent?, step?, of?, scout or scout_skip, name?, model?, " ++
             "effort?, worktree?, policy?, lessons?} or start{net, tokens?} or " ++
             "start{net_strategy, tokens?} (a net run)",
         .returns = "{run, text}",
@@ -455,8 +462,8 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{text}",
     },
     .review = .{
-        .fields = &.{ "verdict", "text", "step", "plan" },
-        .usage = "review{verdict, text, step?}",
+        .fields = &.{ "verdict", "text", "step", "plan", "run" },
+        .usage = "review{verdict, text, step?, run=ID} works without a plan.",
         .returns = "{text}",
     },
     .msg = .{
@@ -466,7 +473,9 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .hidden = &.{"place"},
     },
     .query = .{
-        .fields = &.{ "from", "where", "select", "order", "limit", "count", "group", "of" },
+        .fields = &.{
+            "from", "where", "select", "order", "limit", "count", "group", "of", "project",
+        },
         .usage = "query{from, where?, select?, limit?}",
         .returns = "{rows, count, more, text}",
     },
@@ -475,12 +484,12 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .children = .{ .fields = &.{}, .usage = "children()", .returns = "the child runs" },
     .siblings = .{ .fields = &.{}, .usage = "siblings()", .returns = "the sibling runs" },
     .db = .{
-        .fields = &.{ "name", "sql", "args", "limit", "schema" },
+        .fields = &.{ "name", "sql", "args", "limit", "schema", "project" },
         .usage = "db{name?, sql}",
         .returns = "{rows, columns, text}",
     },
     .transcript = .{
-        .fields = &.{ "id", "role", "tool", "grep", "from", "last", "limit" },
+        .fields = &.{ "id", "role", "tool", "grep", "from", "last", "limit", "project" },
         .usage = "transcript{id}",
         .returns = "{messages, text}",
     },
@@ -520,7 +529,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{ended, next_step, next_owner, plan}, text",
     },
     .wait_workers = .{
-        .fields = &.{ "ids", "seconds" },
+        .fields = &.{ "ids", "mail", "seconds" },
         .usage = WAIT_WORKERS_USAGE,
         .returns = "the worker status for each id, and an optional notice field",
     },
@@ -585,6 +594,20 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = "backlog{add=TEXT, kind?=\"task\"|\"question\"} or backlog{id=N, done=REF} or " ++
             "backlog{id=N, blocked=NEED}",
         .returns = "{id, state, text}",
+    },
+    .branch = .{
+        .fields = &.{ "run", "disposition", "reason" },
+        .usage = "branch{run=ID, disposition=\"held_for_user\"|\"rejected\"|\"superseded\", " ++
+            "reason=TEXT}",
+        .returns = "{run, disposition, text}",
+    },
+    .request = .{
+        .fields = &.{
+            "text", "kind", "id", "state", "run", "rank", "done", "blocked", "decision",
+        },
+        .usage = "request{text=TEXT, kind?, state?, run?, rank?, decision?} or " ++
+            "request{id=N, state=STATE, run?, rank?, done?, blocked?, decision?}",
+        .returns = "{id, kind, state, text, run, rank, session, decision}",
     },
     .net = .{
         .fields = &.{
@@ -891,6 +914,8 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .ask_user = null,
     .consult = null,
     .backlog = null,
+    .branch = null,
+    .request = null,
 });
 
 /// Binds the native helpers as globals over `tools` (the script's tools table), then sets
@@ -1435,6 +1460,8 @@ pub fn wait_workers_fields(ev: *Eval, given: Value, seconds: Value) LuaFailure!V
         const named = try check_named(ev, .wait_workers, input, false);
         const time = get(ev, named, "seconds");
         if (value.truthy(time)) try put(ev, fields, "seconds", time);
+        const mail = get(ev, named, "mail");
+        if (value.truthy(mail)) try put(ev, fields, "mail", mail);
     } else if (value.to_number(&ev.o, seconds)) |time| {
         try put(ev, fields, "seconds", time);
     }

@@ -498,6 +498,7 @@ pub const Palette = struct {
 
     pub fn close(palette: *Palette) void {
         palette.shown = false;
+        palette.providers.clear_secrets();
         palette.top();
     }
 

@@ -629,6 +629,15 @@ pub fn build(b: *std.Build) void {
     }
     b.step("verify_table", "Print the check, test steps and filters by area (-Dbase=BASE)")
         .dependOn(&verify_table.step);
+
+    // `zig build branch_ledger -- [--repo PATH | --db PATH] [--now-ms MS] [--max-age-hours H]`:
+    // prints the branch ledger rows of a project and fails when any merge_pending row is >= 24h.
+    const branch_ledger_run = b.addRunArtifact(tool_exe(b, "branch_ledger"));
+    branch_ledger_run.setCwd(b.path("."));
+    branch_ledger_run.addPassthruArgs();
+    branch_ledger_run.has_side_effects = true;
+    b.step("branch_ledger", "Print branch ledger rows and fail on overdue merge_pending")
+        .dependOn(&branch_ledger_run.step);
     b.step("test_times", "Time each test of the test step alone, the slowest first")
         .dependOn(&test_times.step);
     // Cross-compile check for Windows (server, GUI and their tests). Kept separate from `check`
@@ -1824,6 +1833,7 @@ const TOOL_ROOTS = [_][]const u8{
     "lucide_glyphs",
     "diff_lint",
     "verify_table",
+    "branch_ledger",
 };
 
 /// The tools that start a host: they check their private root with shared/safe_root.zig.
@@ -1864,7 +1874,7 @@ fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
     // The net measure reads stored sessions and the host link probe reads project.db with the
     // server's SQLite module.
     if (std.mem.eql(u8, name, "net_measure") or std.mem.eql(u8, name, "hostlink_probe") or
-        std.mem.eql(u8, name, "net_ab_bench"))
+        std.mem.eql(u8, name, "net_ab_bench") or std.mem.eql(u8, name, "branch_ledger"))
     {
         const sqlite = b.createModule(.{
             .root_source_file = b.path("shared/sqlite.zig"),

@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
 const host = @import("host.zig");
+const host_peer = @import("peer.zig");
 const Host = host.Host;
 const store = @import("../store/store.zig");
 const db_module = @import("../workers/db.zig");
@@ -38,6 +39,8 @@ const plugin_host = @import("../plugin/host.zig");
 const plugin_consent = @import("../plugin/consent.zig");
 const providers_descriptor = @import("../providers/descriptor.zig");
 const worker_info = @import("../workers/info.zig");
+const prices = @import("../spend/prices.zig");
+const ymir_db_module = @import("../store/ymir_db.zig");
 const Run = run_module.Run;
 
 /// Bell ports one ring reaches at most.
@@ -121,6 +124,9 @@ pub const Project = struct {
     plugins: plugin_host = undefined,
     plugins_open: bool = false,
     limit_route: limit_module.PluginsRoute = undefined,
+    /// Global ymir.db opened read-only for `db_pricer`; null when absent.
+    ymir_db: ?db_module.Db = null,
+    db_pricer: prices.DbPricer = undefined,
 
     /// The binary a worker runner of this project starts from.
     fn runner_exe(project: *const Project) []const u8 {
@@ -234,6 +240,7 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         break :failed null;
     };
     open_plugins(h, project, root);
+    open_pricer(h, project);
     if (h.worker_limits) |sent| limits_put(db, sent.limits, !sent.forced);
     project.scheduler = .init(h.gpa, db, h.config.clock, .{
         .config = .{ .idle_alarm_min = @import("project_settings.zig").idle_alarm_min(h, root) },
@@ -246,6 +253,8 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         .cleaner = &project.cleaner,
         .state_root = h.config.state_root,
         .probe = .{ .context = project, .cpu_fn = tool_cpu },
+        .io = h.io,
+        .pricer = if (project.ymir_db != null) project.db_pricer.pricer() else .none,
     });
     // Without its bell row the runners are not rung: the slice still reads their rows.
     if (h.bell) |*bell| db_module.bell_put(
@@ -298,6 +307,22 @@ pub fn open_project_db(
         std.log.warn("workers: project.db did not open: {t}", .{err});
         return null;
     };
+}
+
+fn open_pricer(h: *Host, project: *Project) void {
+    if (h.config.state_root.len == 0) return;
+    const path = paths.join(
+        h.gpa,
+        .native,
+        &.{ h.config.state_root, ymir_db_module.FILE_NAME },
+    ) catch return;
+    defer h.gpa.free(path);
+    const path_z = h.gpa.dupeSentinel(u8, path, 0) catch return;
+    defer h.gpa.free(path_z);
+    var refusal: store.Refusal = .{};
+    const ydb = store.open(.ymir, path_z, .read_only, &refusal) catch return;
+    project.ymir_db = ydb;
+    project.db_pricer = .{ .db = ydb, .gpa = h.gpa };
 }
 
 fn open_db(
@@ -399,6 +424,7 @@ fn close(h: *Host, project: *Project) void {
     if (project.source) |source| source.close(h.io);
     if (project.delete_job) |*job| job.memory.deinit();
     project.scheduler.deinit();
+    if (project.ymir_db) |*ydb| ydb.close();
     if (project.plugins_open) project.plugins.deinit();
     project.prep.deinit();
     project.cleaner.deinit();
@@ -418,6 +444,7 @@ fn serve(project: *Project) void {
         .context = project,
         .begin = begin_delete,
         .folders = folders_of(project),
+        .peer = host_peer.handle_request,
     }) catch |err| none: {
         std.log.warn("workers: the requests were not served: {t}", .{err});
         break :none 0;

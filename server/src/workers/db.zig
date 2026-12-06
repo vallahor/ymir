@@ -47,10 +47,12 @@ pub fn run_put(
         break :blk owned.?;
     };
     var statement = try db.prepare(
-        \\INSERT INTO run (id, parent, name, state, created, ended, data, answer, session, supervisor, plan, step)
-        \\ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, coalesce(?8, ''), ?9, ?10, ?11, ?12)
+        \\INSERT INTO run (id, parent, name, state, created, ended, data, answer, session,
+        \\ supervisor, plan, step, cost_reported, cost_estimate)
+        \\ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, coalesce(?8, ''), ?9, ?10, ?11, ?12, ?13, ?14)
         \\ ON CONFLICT(id) DO UPDATE SET parent=?2, name=?3, state=?4, ended=?6, data=?7,
-        \\ answer=coalesce(?8, answer), session=?9, supervisor=?10, plan=?11, step=?12
+        \\ answer=coalesce(?8, answer), session=?9, supervisor=?10, plan=?11, step=?12,
+        \\ cost_reported=?13, cost_estimate=?14
     );
     defer statement.finalize();
     try statement.bind_text(1, run.id);
@@ -70,6 +72,17 @@ pub fn run_put(
         std.mem.print(&plan_buffer, "{d}", .{run.plan}) catch unreachable;
     try statement.bind_text(11, plan);
     try statement.bind_int(12, run.step);
+    const reported = if (run.cost_reported > 0) run.cost_reported else run.cost;
+    try statement.bind_float(13, if (std.math.isFinite(reported)) reported else 0);
+    if (run.cost_estimate) |est| {
+        if (std.math.isFinite(est)) {
+            try statement.bind_float(14, est);
+        } else {
+            try statement.bind_null(14);
+        }
+    } else {
+        try statement.bind_null(14);
+    }
     _ = try statement.step();
 }
 
@@ -527,6 +540,8 @@ pub const WaitInbox = struct {
     terminal_id: []const u8 = "",
     expired: bool = false,
     saved: bool = false,
+    /// True when the caller waits on both run ids and any unread mail.
+    any_mail: bool = false,
 };
 
 pub const WaitMail = struct { row: Mail, matched: bool };
@@ -553,13 +568,14 @@ pub fn wait_interrupt(
             " NOT IN ('approval','copy') " ++
             "AND id != coalesce(json_extract(?3, '$.handled_id'), 0) " ++
             "AND (" ++ MAIL_KIND_SQL ++ " != 'call' OR (" ++ CALL_UNROUTED_OPEN ++ ")) " ++
-            "AND (" ++ MAIL_CLASS ++ ") = 0 AND " ++
+            "AND (?4 != 0 OR (" ++ MAIL_CLASS ++ ") = 0) AND " ++
             "(?2 = '' OR (kind = 'child_end' AND run = ?2))" ++
             " ORDER BY urgent DESC, id LIMIT 1");
         defer statement.finalize();
         try statement.bind_text(1, inbox.recipient);
         try statement.bind_text(3, inbox.targets_json);
         try statement.bind_text(2, inbox.terminal_id);
+        try statement.bind_int(4, @intFromBool(inbox.any_mail));
         if (try statement.step()) {
             const row = try mail_row(&statement, arena);
             return .{

@@ -25,6 +25,7 @@ const start_scout = @import("start_scout.zig");
 const worker_name = @import("worker_name.zig");
 const git = @import("risk_review.zig").git;
 const query_module = @import("query.zig");
+const peer = @import("../policy/peer.zig");
 const approval_module = @import("../policy/approval.zig");
 const age_text = @import("../agent/focus.zig").age_text;
 const clip_utf8 = @import("status_push.zig").clip_utf8;
@@ -50,6 +51,8 @@ root: []const u8 = "",
 global_settings: ?[]const u8 = null,
 tree: settings_layers.Tree = .{ .trusted = null },
 io: ?std.Io = null,
+peer_resolver: ?peer.Resolver = null,
+project_id: []const u8 = "",
 scout: ?start_scout.Context = null,
 control: Control,
 clock: clock_module.Clock,
@@ -60,6 +63,8 @@ counter: u64 = 0,
 ring: ?*const fn (who: []const u8) void = null,
 /// The text of the last refusal, in the arena of that call.
 last_refusal: []const u8 = "",
+/// Project key for planner.db backlog/request rows; empty falls back to root/cwd.
+backlog_project: []const u8 = "",
 skills: ?*@import("../runner/skill_session.zig") = null,
 workers_thinking: std.atomic.Value(RouteThinking) = .init(.unset),
 /// The model of the Workers' reviewer route (`YMIR_WORKERS`); empty: none.
@@ -122,10 +127,11 @@ const START_FIELDS = [_][]const u8{
 
 const WORKER_SCHEMA =
     "{\"properties\":{\"action\":{\"enum\":[\"start\",\"status\"," ++
-    "\"list\",\"wait\",\"steer\",\"cancel\",\"resume\",\"link\",\"monitor\"," ++
+    "\"list\",\"wait\",\"steer\",\"cancel\",\"resume\",\"give\",\"link\",\"monitor\"," ++
     "\"cleanup\",\"limit\",\"model\",\"activity\",\"brief\",\"find\"," ++
     "\"delete\",\"orphans\",\"purge\"],\"type\":\"string\"},\"agent\":{\"description\":" ++
-    "\"start: agent kind (default worker)\"," ++
+    "\"start: agent role (worker or supervisor; default worker)\"," ++
+    "\"enum\":[\"worker\",\"supervisor\"]," ++
     "\"type\":\"string\"},\"display_description\":{\"description\":\"UI objective, ≤320 bytes\"," ++
     "\"type\":\"string\"},\"policy\":{\"description\":\"start only: the worker's own pol" ++
     "icy {\\\"rules\\\":[...]}; its deny and ask rules narrow your policy, allows are dr" ++
@@ -157,7 +163,7 @@ const WORKER_SCHEMA =
     "\"type\":\"boolean\"},\"watch\":{\"type\":\"boolean\"},\"text\":{" ++
     "\"type\":\"string\"}}}},\"effort\":{\"description\":\"start, model: thinking level;" ++
     " wins over a :thinking suffix\"," ++
-    "\"enum\":[\"off\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"]," ++
+    "\"enum\":[\"adaptive\",\"off\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"]," ++
     "\"type\":\"string\"},\"group\":{\"type\":\"string\"},\"id\":{\"description\":\"worker id or name\"," ++
     "\"type\":\"string\"},\"kind\":{\"description\":\"start: task kind\"," ++
     "\"enum\":[\"code\",\"fix\",\"review\",\"investigate\",\"design\",\"docs\",\"integrate\"]," ++
@@ -179,8 +185,10 @@ const WORKER_SCHEMA =
     " 0\\\", not \\\"exit0\\\")\"," ++
     "\"type\":\"string\"},\"text\":{\"description\":\"steer: the message; resume: what n" ++
     "ext; cancel: why\"," ++
-    "\"type\":\"string\"},\"timeout\":{\"description\":\"wait: seconds, default 30, max 120\"," ++
-    "\"type\":\"number\"},\"tree\":{\"description\":\"list: these runs only; find, delet" ++
+    "\"type\":\"string\"},\"timeout\":{\"description\":\"wait: seconds, default 30, max 86400\"," ++
+    "\"type\":\"number\"},\"mail\":{\"description\":\"wait: wake on any unread mail and " ++
+    "return it\",\"type\":\"boolean\"},\"tree\":{\"description\":\"list: these runs only; " ++
+    "find, delet" ++
     "e: me (the runs you command, default) or all (your session's tree)\"," ++
     "\"enum\":[\"me\",\"parent\",\"children\",\"siblings\",\"all\"]," ++
     "\"type\":\"string\"},\"ids\":{\"description\":\"find, delete: run ids or names (orp" ++
@@ -204,7 +212,12 @@ const WORKER_SCHEMA =
     "and source changes; the answer gives the head commit to recover them\"," ++
     "\"type\":\"boolean\"},\"expect\":{\"description\":\"delete: the count that must go," ++
     " else nothing goes\"," ++
-    "\"type\":\"integer\"},\"worktree\":{\"description\":\"start: own git worktree (ymir" ++
+    "\"type\":\"integer\"},\"to\":{\"description\":\"give: live run id or name in your " ++
+    "session tree that takes ownership\",\"type\":\"string\"},\"force\":{\"description\":" ++
+    "\"cancel: required with reason when the run has turns or commits ahead of base\"," ++
+    "\"type\":\"boolean\"},\"reason\":{\"description\":\"cancel: required with force=true " ++
+    "when the run has turns or commits ahead of base\",\"type\":\"string\"},\"worktree\":{" ++
+    "\"description\":\"start: own git worktree (ymir" ++
     "/<id>); default true in a git checkout with a commit, false with of; false: your fo" ++
     "lder\"," ++
     "\"type\":\"boolean\"}},\"required\":[\"action\"],\"type\":\"object\"}";
@@ -272,7 +285,8 @@ const WORKER_DESCRIPTION =
     "-include paths. With of, the default is the caller's tree; worktree=false also uses the " ++
     "caller's tree. The scheduler owns placement, status and cleanup tracking; use cleanup af" ++
     "ter integration instead of manual worktree lifecycle management. Only the parent or supe" ++
-    "rvisor acts on a run. wait: until its end or mail worth a turn (≤10 min); status: stat" ++
+    "rvisor acts on a run. wait: until its end or mail worth a turn " ++
+    "(default 30 s, max 86400 s); status: stat" ++
     "e, cleanup, worktree, merge, last events; link: couple failures; cleanup: after the merg" ++
     "e; model: switch model; activity: progress (no id: all yours), brief: task, steers, mail" ++
     ", report.";
@@ -373,7 +387,9 @@ pub const TOOLS = [_]Tool{
         .description = "Read Ymir's data by entity and field, with no SQL.",
         .schema_json = schema_of(query_module.Args),
         .effect = .read,
-        .fields = &.{ "from", "where", "select", "order", "limit", "count", "group", "of" },
+        .fields = &.{
+            "from", "where", "select", "order", "limit", "count", "group", "of", "project",
+        },
         .strict = true,
     },
     .{
@@ -723,8 +739,15 @@ fn approval_like(text: []const u8) bool {
     return std.ascii.startsWithIgnoreCase(head, "[ymir approval");
 }
 
+/// Closed set of symbolic msg recipients.
+pub const RecipientAlias = enum {
+    supervisor,
+    parent,
+    main,
+};
+
 /// The msg recipient that names the caller's parent.
-const SUPERVISOR = "supervisor";
+const SUPERVISOR = @tagName(RecipientAlias.supervisor);
 
 /// Who calls the tools.
 pub const Caller = struct {
@@ -1140,7 +1163,11 @@ fn sleep_mail_waits(coordinator: *Coordinator) bool {
 /// Ends child run `id` through the scheduler: a caller stop and a wait limit end a consultant,
 /// and a net stop ends the worker of an open operation.
 pub fn cancel_run(coordinator: *Coordinator, arena: Allocator, id: []const u8) void {
-    const reply = coordinator.control.request(arena, .{ .kind = .cancel, .id = id }) catch |err| {
+    const reply = coordinator.control.request(arena, .{
+        .kind = .cancel,
+        .id = id,
+        .cancel_mode = .internal,
+    }) catch |err| {
         std.log.warn("coordination: the cancel of run {s} failed: {t}", .{ id, err });
         return;
     };
@@ -1249,6 +1276,7 @@ fn new_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
 
 pub const EFFORT_ERROR = "worker: effort must be adaptive, off, low, medium, high or xhigh";
 pub const KIND_ERROR = "worker: kind must be one of: " ++ run_module.TaskKind.NAMES;
+pub const AGENT_ERROR = "worker: agent must be worker or supervisor";
 const Thinking = @import("../agent/thinking.zig").Level;
 const RouteThinking = enum(u8) { unset = 255, _ };
 
@@ -1290,6 +1318,15 @@ fn start_effort(value: std.json.Value) error{BadEffort}!?Thinking {
 fn start_kind(value: ?[]const u8) error{BadKind}!?run_module.TaskKind {
     const raw = value orelse return null;
     return run_module.TaskKind.parse(raw) catch return error.BadKind;
+}
+
+fn start_agent(value: []const u8) error{BadAgent}!?run_module.Role {
+    if (value.len == 0) return null;
+    const role = std.meta.stringToEnum(run_module.Role, value) orelse return error.BadAgent;
+    return switch (role) {
+        .worker, .supervisor => role,
+        .unknown, .oracle => error.BadAgent,
+    };
 }
 
 fn resolve_task_kind(
@@ -1361,6 +1398,10 @@ fn start_with_options(
         .text = KIND_ERROR,
         .failed = true,
     };
+    const explicit_agent = start_agent(args.agent) catch return .{
+        .text = AGENT_ERROR,
+        .failed = true,
+    };
     var declared = try start_metadata(arena, args.metadata) orelse return .{
         .text = "worker: bad worker metadata or JSON",
         .failed = true,
@@ -1368,9 +1409,7 @@ fn start_with_options(
     // A named supervisor agent keeps its role with no metadata object
     // (src/worker_host/start_metadata.odin:68).
     if (args.metadata == null) {
-        if (std.meta.stringToEnum(run_module.Role, args.agent) == .supervisor) {
-            declared.role = .supervisor;
-        }
+        if (explicit_agent) |role| declared.role = role;
     }
     if (coordinator.caller.role == .consultant) return coordinator.refuse(
         arena,
@@ -2691,9 +2730,8 @@ fn resolve_to(
     me: []const u8,
     to: []const u8,
 ) CallError!?[]const u8 {
-    if (std.mem.eql(u8, to, SUPERVISOR)) {
-        if (std.mem.startsWith(u8, me, SESSION_PREFIX)) return null;
-        return parent_of(db, arena, me);
+    if (std.meta.stringToEnum(RecipientAlias, to)) |alias| {
+        return resolve_alias(db, arena, me, alias);
     }
     if (std.mem.eql(u8, to, EVERYONE)) return to;
     if (std.mem.startsWith(u8, to, SESSION_PREFIX)) return to;
@@ -2982,13 +3020,12 @@ fn msg_net(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError
         "msg to a net needs place=: msg{{to=\"{s}\", place=\"P\", text=\"...\"}}",
         .{args.to},
     );
-    const summary = nets.store.get_run(coordinator.db, arena, id) catch |err| switch (err) {
+    const found = resolve_net_run(coordinator.db, arena, args.to) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return coordinator.refuse(arena, "msg failed: {t}", .{err}),
-    };
-    if (summary == null) return coordinator.refuse(arena, "msg: no net run {s}", .{id});
+    } orelse return coordinator.refuse(arena, "msg: no net run {s}", .{id});
     if (try coordinator.admit_peer_run(arena, args.to)) |denied| return denied;
-    const put = coordinator.put_net_token(arena, id, args.place, args.text) catch |err|
+    const put = coordinator.put_net_token(arena, found.id, args.place, args.text) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return coordinator.refuse(arena, "msg failed: {t}", .{err}),
@@ -3239,6 +3276,24 @@ fn net_start_tokens(
     return list.items;
 }
 
+const ResolvedNetRun = struct { id: []const u8, summary: nets.store.RunSummary };
+/// Resolves a net address ("net_nr_..." or a net_helper id "net_<hex>") to its stored row.
+fn resolve_net_run(
+    db: db_module.Db,
+    arena: Allocator,
+    address: []const u8,
+) nets.store.Error!?ResolvedNetRun {
+    assert(std.mem.startsWith(u8, address, NET_PREFIX));
+    const stripped = address[NET_PREFIX.len..];
+    if (try nets.store.get_run(db, arena, stripped)) |summary| {
+        return .{ .id = stripped, .summary = summary };
+    }
+    if (try nets.store.get_run(db, arena, address)) |summary| {
+        return .{ .id = address, .summary = summary };
+    }
+    return null;
+}
+
 /// The state of net run `address` ("net_<run>"); null: no such run. wait{} reads it each slice.
 pub fn net_state(
     coordinator: *Coordinator,
@@ -3246,9 +3301,8 @@ pub fn net_state(
     address: []const u8,
 ) nets.store.Error!?nets.store.RunState {
     assert(std.mem.startsWith(u8, address, NET_PREFIX));
-    const summary = try nets.store.get_run(coordinator.db, arena, address[NET_PREFIX.len..]) orelse
-        return null;
-    return summary.state;
+    const found = try resolve_net_run(coordinator.db, arena, address) orelse return null;
+    return found.summary.state;
 }
 
 /// worker{id="net_<run>", cancel?}: the status of a net run (places, open ops, last error),
@@ -3260,8 +3314,7 @@ pub fn net_worker(
     cancel: bool,
 ) Allocator.Error!Result {
     assert(std.mem.startsWith(u8, address, NET_PREFIX));
-    const id = address[NET_PREFIX.len..];
-    return coordinator.net_worker_run(arena, address, id, cancel) catch |err| switch (err) {
+    return coordinator.net_worker_run(arena, address, cancel) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => .{ .text = try arena.print("worker failed: {t}", .{err}), .failed = true },
     };
@@ -3271,24 +3324,43 @@ fn net_worker_run(
     coordinator: *Coordinator,
     arena: Allocator,
     address: []const u8,
-    id: []const u8,
     cancel: bool,
 ) nets.engine.Error!Result {
-    const summary = try nets.store.get_run(coordinator.db, arena, id) orelse return .{
-        .text = try arena.print("worker: no net run {s}", .{id}),
+    const found = try resolve_net_run(coordinator.db, arena, address) orelse return .{
+        .text = try arena.print("worker: no net run {s}", .{address[NET_PREFIX.len..]}),
         .failed = true,
     };
+    const id = found.id;
+    const summary = found.summary;
     if (cancel) {
         if (!std.mem.eql(u8, summary.owner, coordinator.caller.id)) return .{
             .text = try arena.print("worker cancel: {s} is not a run you started", .{address}),
             .failed = true,
         };
-        var run = try nets.engine.recover(arena, coordinator.db, id);
-        defer run.deinit(arena);
-        try nets.handlers.cancel_open_workers(arena, coordinator, &run);
         const author = coordinator.caller.id;
         const now = coordinator.clock.wall_ms();
-        if (!try nets.engine.control(&run, arena, coordinator.db, .stop, author, now)) return .{
+        var claim = try nets.store.claim_run(coordinator.db, id, now) orelse return .{
+            .text = try arena.print(
+                "worker cancel: the net run {s} is busy; try again",
+                .{id},
+            ),
+            .failed = true,
+        };
+        defer claim.release();
+        var initial = try nets.engine.recover(arena, coordinator.db, id);
+        defer initial.deinit(arena);
+        try nets.handlers.cancel_open_workers(arena, coordinator, &initial);
+        var run = try nets.engine.recover(arena, coordinator.db, id);
+        defer run.deinit(arena);
+        const stopped = try nets.engine.control(
+            &run,
+            arena,
+            coordinator.db,
+            .stop,
+            author,
+            coordinator.clock.wall_ms(),
+        );
+        if (!stopped) return .{
             .text = try arena.print(
                 "worker cancel: the net run {s} is {t}; nothing to cancel",
                 .{ id, run.state },
@@ -3381,16 +3453,17 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
     }
     if (args.request_id.len > 0 and !db_module.request_id_valid(args.request_id))
         return coordinator.refuse(arena, "msg: bad request id", .{});
-    // "supervisor" is the caller's parent; a session has none (04: msg recipients).
-    if (std.mem.eql(u8, to, SUPERVISOR)) {
-        to = (try parent_of(
+    // Symbolic recipients: supervisor/parent (caller's parent), main (session root).
+    if (std.meta.stringToEnum(RecipientAlias, to)) |alias| {
+        to = (try resolve_alias(
             coordinator.db,
             arena,
             coordinator.caller.id,
+            alias,
         )) orelse return coordinator.refuse(
             arena,
-            "msg: {s} has no supervisor",
-            .{coordinator.caller.id},
+            "msg: {s} has no {t}",
+            .{ coordinator.caller.id, alias },
         );
     }
     // A send to an ended child of the caller resumes it with the text (04: msg).
@@ -3602,7 +3675,10 @@ pub const EVERYONE = "*";
 /// Who a msg goes to, read: "supervisor" for a session's address.
 fn who_name(to: []const u8) []const u8 {
     if (std.mem.eql(u8, to, EVERYONE)) return "everyone";
-    if (std.mem.eql(u8, to, SUPERVISOR)) return "supervisor";
+    if (std.meta.stringToEnum(RecipientAlias, to)) |alias| return switch (alias) {
+        .supervisor, .parent => "supervisor",
+        .main => "main",
+    };
     return if (std.mem.startsWith(u8, to, SESSION_PREFIX)) "supervisor" else to;
 }
 
@@ -3834,6 +3910,9 @@ pub fn query_place(coordinator: Coordinator) query_module.Place {
         .root = coordinator.root,
         .global_settings = coordinator.global_settings,
         .tree = coordinator.tree,
+        .peer_resolver = coordinator.peer_resolver,
+        .project_id = coordinator.project_id,
+        .backlog_project = coordinator.backlog_project,
     };
 }
 
@@ -3898,6 +3977,22 @@ pub fn call_of(
     };
 }
 
+const PARENT_CHAIN_MAX: usize = 64;
+
+/// Resolves a symbolic recipient alias ("supervisor", "parent", "main") for `me`.
+pub fn resolve_alias(
+    db: db_module.Db,
+    arena: Allocator,
+    me: []const u8,
+    alias: RecipientAlias,
+) db_module.Error!?[]const u8 {
+    if (std.mem.startsWith(u8, me, SESSION_PREFIX)) return null;
+    return switch (alias) {
+        .supervisor, .parent => parent_of(db, arena, me),
+        .main => main_of(db, arena, me),
+    };
+}
+
 /// The parent of run `id`; null for a session or an unknown run.
 fn parent_of(db: db_module.Db, arena: Allocator, id: []const u8) db_module.Error!?[]const u8 {
     var statement = try db.prepare("SELECT parent FROM run WHERE id = ?1 AND parent <> ''");
@@ -3905,6 +4000,17 @@ fn parent_of(db: db_module.Db, arena: Allocator, id: []const u8) db_module.Error
     try statement.bind_text(1, id);
     if (!try statement.step()) return null;
     return try arena.dupe(u8, statement.column_text(0));
+}
+
+/// The session root of run `id`, following parent links until a session address.
+fn main_of(db: db_module.Db, arena: Allocator, id: []const u8) db_module.Error!?[]const u8 {
+    var cur = id;
+    for (0..PARENT_CHAIN_MAX) |_| {
+        const next = try parent_of(db, arena, cur) orelse return null;
+        if (std.mem.startsWith(u8, next, SESSION_PREFIX)) return next;
+        cur = next;
+    }
+    return null;
 }
 
 /// Run `id` is a child of `parent` that ended: a send to it resumes it.
@@ -3945,7 +4051,8 @@ fn consult_end(
             run.output,
         },
     );
-    try Scheduler.cost_text(&footer.writer, run.cost);
+    const reported = if (run.cost_reported > 0) run.cost_reported else run.cost;
+    try Scheduler.cost_text(&footer.writer, reported, run.cost_estimate);
     try footer.writer.writeByte(']');
     const answer = std.mem.trim(u8, statement.column_text(1), " \t\r\n");
     if (run.state == .done and answer.len != 0)
