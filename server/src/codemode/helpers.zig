@@ -549,24 +549,28 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .done = .{
         .fields = &.{
-            "status",           "summary", "text", "checks", "issues", "not_checked", "red_green",
-            "red_green_verify",
+            "status",           "summary",   "text",             "checks",       "issues",
+            "not_checked",      "red_green", "red_green_verify", "text_changes", "cause",
+            "answer",           "findings",  "open_questions",   "doc_path",     "slices",
+            "decisions_needed", "verdict",   "blockers",         "notes",
         },
         .usage = "done{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
         .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
-            "dirty, no_changes, at, line, red_green}",
+            "dirty, no_changes, at, line, red_green, kind, result}",
     },
     // A worker's result: the same call as done{}, under the name the report nudge gives.
     .report = .{
         .fields = &.{
-            "status",           "summary", "text", "checks", "issues", "not_checked", "red_green",
-            "red_green_verify",
+            "status",           "summary",   "text",             "checks",       "issues",
+            "not_checked",      "red_green", "red_green_verify", "text_changes", "cause",
+            "answer",           "findings",  "open_questions",   "doc_path",     "slices",
+            "decisions_needed", "verdict",   "blockers",         "notes",
         },
         .usage = "report{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
         .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
-            "dirty, no_changes, at, line, red_green}",
+            "dirty, no_changes, at, line, red_green, kind, result}",
     },
     .decide = .{
         .fields = &.{ "what", "why", "evidence", "result", "step", "plan", "id" },

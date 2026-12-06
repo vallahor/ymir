@@ -3300,7 +3300,9 @@ test "codemode helpers: done{} checks its fields and status before the coordinat
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
     const fields = "fields: status, summary, text, checks, issues, not_checked, red_green, " ++
-        "red_green_verify\nform: done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
+        "red_green_verify, text_changes, cause, answer, findings, open_questions, doc_path, " ++
+        "slices, decisions_needed, verdict, blockers, notes\nform: " ++
+        "done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
         "checks={{cmd=\"./test.sh\", exit=0}} or {{n=1, pass=true}}, issues={\"...\"}, " ++
         "not_checked={\"...\"}}";
     const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
@@ -3342,7 +3344,9 @@ test "codemode helpers: report, worker and db take the reference forms and refus
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
     const report_fields = "fields: status, summary, text, checks, issues, not_checked, " ++
-        "red_green, red_green_verify\nform: report{status=\"pass\"|\"issues\"|\"blocked\", " ++
+        "red_green, red_green_verify, text_changes, cause, answer, findings, open_questions, " ++
+        "doc_path, slices, decisions_needed, verdict, blockers, notes\nform: " ++
+        "report{status=\"pass\"|\"issues\"|\"blocked\", " ++
         "summary=\"...\", checks={{cmd=\"./test.sh\", exit=0}, ...} or " ++
         "{\"./test.sh exit 0\", ...}, issues={\"...\"}, not_checked={\"...\"}}";
     const db_needs_sql = "db: sql is required (one SELECT, or schema=true); fields: name, sql, " ++
