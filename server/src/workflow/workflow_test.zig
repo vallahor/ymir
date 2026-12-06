@@ -328,11 +328,12 @@ test "workflow W1.4: wake on child end replays workflow and returns child result
     try testing.expectEqualStrings("done:all green", s.actor.get(wf_idx).result);
 }
 
-test "workflow W1.5: replay divergence ends run failed with exact divergence text" {
+test "workflow W1.5: replay divergence wakes owner with decide call and cancel fails" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
     defer s.deinit();
+    const gpa = testing.allocator;
 
     const owner = "yw_0000000000000005";
     const s1 = try journal.journal_begin(rig.t.db, owner, .sleep, "{\"ms\":100}", 10_000);
@@ -346,6 +347,20 @@ test "workflow W1.5: replay divergence ends run failed with exact divergence tex
         "local a = subagent.start{task=\"other\"}\nreturn a.run",
     );
     const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(run_module.WaitKind.reply, s.actor.get(wf_idx).wait_kind);
+
+    var call = (try latest_call_from(rig.t.db, gpa, owner)).?;
+    defer call.deinit(gpa);
+    _ = try workers_db.mail_send(rig.t.db, .{
+        .event_kind = .reply,
+        .sender = "session:s1",
+        .recipient = owner,
+        .text = "cancel",
+        .reply_to = call.id,
+    }, 10_200);
+    try s.check_mail();
+
     try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
     try testing.expectEqualStrings(
         "workflow: the replay diverged at step 1: " ++
@@ -778,6 +793,497 @@ test "workflow W1.16: workflow globals exclude store, string.dump, and coroutine
     const wf_idx = try s.start(wf);
     try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
     try testing.expectEqualStrings("closed", s.actor.get(wf_idx).result);
+}
+fn count_calls_from(db: workers_db.Db, sender: []const u8) !i64 {
+    var stmt = try db.prepare("SELECT COUNT(*) FROM mail WHERE sender = ?1 AND call = 1");
+    defer stmt.finalize();
+    try stmt.bind_text(1, sender);
+    _ = try stmt.step();
+    return stmt.column_int(0);
+}
+
+fn latest_call_from(
+    db: workers_db.Db,
+    gpa: std.mem.Allocator,
+    sender: []const u8,
+) !?workers_db.Mail {
+    var stmt = try db.prepare(
+        "SELECT id FROM mail WHERE sender = ?1 AND call = 1 ORDER BY id DESC LIMIT 1",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, sender);
+    if (!try stmt.step()) return null;
+    const id = stmt.column_int(0);
+    return try workers_db.mail_get(db, gpa, id);
+}
+
+fn send_patch_request(
+    s: *Scheduler,
+    db: workers_db.Db,
+    arena: std.mem.Allocator,
+    sender: []const u8,
+    ref: []const u8,
+    code: []const u8,
+    now_ms: i64,
+) !requests.Reply {
+    const gpa = testing.allocator;
+    const seq = try requests.send(
+        db,
+        gpa,
+        sender,
+        .{ .kind = .workflow_patch, .id = ref, .text = code },
+        now_ms,
+    );
+    const key = try workers_db.control_key(gpa, seq);
+    defer gpa.free(key);
+    _ = try requests.serve(s);
+    const reply_raw = (try workers_db.reply_row_take(db, arena, key)).?;
+    return try requests.parse_reply(arena, reply_raw);
+}
+
+test "workflow W3.1: decide sends one call and suspends with no slot" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(1);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000031";
+    const wf = try make_workflow(
+        owner,
+        "sup:s1",
+        "decide-suspend",
+        \\local ans = decide{question="Ship release?", options={"yes", "no"}}
+        \\return "answer:" .. ans
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(run_module.WaitKind.reply, s.actor.get(wf_idx).wait_kind);
+    // Workflow holds no runner process or slot; a sibling can take the 1 slot.
+    try testing.expectEqual(@as(usize, 0), rig.runners.spawned.items.len);
+    var sibling: Run = .{ .role = .worker, .kind = .code };
+    try sibling.set(gpa, "id", "yw_0000000000000031s");
+    try sibling.set(gpa, "parent", "sup:s1");
+    try sibling.set(gpa, "task", "sibling");
+    const sib_idx = try s.start(sibling);
+    try testing.expectEqual(run_module.State.running, s.actor.get(sib_idx).state);
+
+    // Exactly one call mail sent to the workflow's owner with question and options.
+    try testing.expectEqual(@as(i64, 1), try count_calls_from(rig.t.db, owner));
+    var call = (try latest_call_from(rig.t.db, gpa, owner)).?;
+    defer call.deinit(gpa);
+    try testing.expectEqualStrings("sup:s1", call.recipient);
+    try testing.expectEqualStrings("Ship release?\nOptions: yes / no", call.text);
+    const expected_arg = try std.fmt.allocPrint(gpa, "{d}", .{call.id});
+    defer gpa.free(expected_arg);
+    try testing.expectEqualStrings(expected_arg, s.actor.get(wf_idx).wait_arg);
+}
+
+test "workflow W3.2: reply to decide call wakes workflow and returns answer" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000032";
+    const wf = try make_workflow(
+        owner,
+        "sup:s1",
+        "decide-reply",
+        \\local ans = decide{question="Pick mode", options={"fast", "safe"}}
+        \\return "picked:" .. ans
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(run_module.WaitKind.reply, s.actor.get(wf_idx).wait_kind);
+
+    var call = (try latest_call_from(rig.t.db, gpa, owner)).?;
+    defer call.deinit(gpa);
+
+    _ = try workers_db.mail_send(rig.t.db, .{
+        .event_kind = .reply,
+        .sender = "sup:s1",
+        .recipient = owner,
+        .text = "safe",
+        .reply_to = call.id,
+    }, 10_500);
+    try s.check_mail();
+
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("picked:safe", s.actor.get(wf_idx).result);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const steps = try journal.journal_load(rig.t.db, arena.allocator(), owner);
+    try testing.expectEqual(@as(usize, 1), steps.len);
+    try testing.expectEqual(journal.Verb.decide, steps[0].verb);
+    try testing.expectEqual(journal.State.done, steps[0].state);
+    try testing.expectEqualStrings("\"safe\"", steps[0].result.?);
+}
+
+test "workflow W3.3: replay after decide answer returns journaled answer without second mail" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000033";
+    const wf = try make_workflow(
+        owner,
+        "sup:s1",
+        "decide-replay",
+        \\local ans = decide{question="Continue?"}
+        \\sleep{ms=100}
+        \\return "done:" .. ans
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(run_module.WaitKind.reply, s.actor.get(wf_idx).wait_kind);
+
+    var call = (try latest_call_from(rig.t.db, gpa, owner)).?;
+    defer call.deinit(gpa);
+    _ = try workers_db.mail_send(rig.t.db, .{
+        .event_kind = .reply,
+        .sender = "sup:s1",
+        .recipient = owner,
+        .text = "yes",
+        .reply_to = call.id,
+    }, 10_200);
+    try s.check_mail();
+
+    // Now suspended on sleep (step 2); advance clock to trigger a second replay.
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(run_module.WaitKind.timer, s.actor.get(wf_idx).wait_kind);
+    rig.fake_clock.wall += 200;
+    try s.send(.tick);
+
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("done:yes", s.actor.get(wf_idx).result);
+    // Still only 1 call mail sent across both replays.
+    try testing.expectEqual(@as(i64, 1), try count_calls_from(rig.t.db, owner));
+}
+
+test "workflow W3.4: divergence sends a decide call to owner instead of failing" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000034";
+    const s1 = try journal.journal_begin(rig.t.db, owner, .sleep, "{\"ms\":100}", 10_000);
+    try journal.journal_end(rig.t.db, s1, .{ .done = "{\"ok\":true}" }, 10_100);
+
+    const wf = try make_workflow(
+        owner,
+        "sup:s1",
+        "diverge-decide",
+        "local a = subagent.start{task=\"other\"}\nreturn a.run",
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(run_module.WaitKind.reply, s.actor.get(wf_idx).wait_kind);
+    try testing.expectEqual(@as(i64, 1), try count_calls_from(rig.t.db, owner));
+
+    var call = (try latest_call_from(rig.t.db, gpa, owner)).?;
+    defer call.deinit(gpa);
+    try testing.expectEqualStrings("sup:s1", call.recipient);
+    try testing.expectEqualStrings(
+        "workflow: the replay diverged at step 1: " ++
+            "the journal has sleep and the program called start\n" ++
+            "Options: patch / cancel",
+        call.text,
+    );
+}
+
+test "workflow W3.5: cancel answer to divergence call ends run failed with divergence text" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000035";
+    const s1 = try journal.journal_begin(rig.t.db, owner, .sleep, "{\"ms\":100}", 10_000);
+    try journal.journal_end(rig.t.db, s1, .{ .done = "{\"ok\":true}" }, 10_100);
+
+    const wf = try make_workflow(
+        owner,
+        "sup:s1",
+        "diverge-cancel",
+        "local a = subagent.start{task=\"other\"}\nreturn a.run",
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+
+    var call = (try latest_call_from(rig.t.db, gpa, owner)).?;
+    defer call.deinit(gpa);
+
+    _ = try workers_db.mail_send(rig.t.db, .{
+        .event_kind = .reply,
+        .sender = "sup:s1",
+        .recipient = owner,
+        .text = "cancel",
+        .reply_to = call.id,
+    }, 10_500);
+    try s.check_mail();
+
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings(
+        "workflow: the replay diverged at step 1: " ++
+            "the journal has sleep and the program called start",
+        s.actor.get(wf_idx).@"error",
+    );
+    // No second call mail was sent on the cancel replay.
+    try testing.expectEqual(@as(i64, 1), try count_calls_from(rig.t.db, owner));
+}
+
+test "workflow W3.6: patch with matching prefix resumes and runs the new tail" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000036";
+    const s1 = try journal.journal_begin(rig.t.db, owner, .sleep, "{\"ms\":100}", 10_000);
+    try journal.journal_end(rig.t.db, s1, .{ .done = "{\"ok\":true}" }, 10_100);
+
+    // Starts with diverged code -> suspends waiting for decide/patch.
+    const wf = try make_workflow(
+        owner,
+        "sup:s1",
+        "patch-ok",
+        "local a = subagent.start{task=\"wrong\"}\nreturn a.run",
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const reply = try send_patch_request(
+        &s,
+        rig.t.db,
+        arena.allocator(),
+        "sup:s1",
+        "patch-ok",
+        "sleep{ms=100}\nreturn \"new-tail\"",
+        10_500,
+    );
+    try testing.expect(reply.ok);
+    try testing.expectEqualStrings(owner, reply.id);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("new-tail", s.actor.get(wf_idx).result);
+}
+
+test "workflow W3.7: patch with different prefix refuses naming the first different step" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000037";
+    const s1 = try journal.journal_begin(rig.t.db, owner, .sleep, "{\"ms\":100}", 10_000);
+    try journal.journal_end(rig.t.db, s1, .{ .done = "{\"ok\":true}" }, 10_100);
+
+    const wf = try make_workflow(
+        owner,
+        "sup:s1",
+        "patch-bad",
+        "sleep{ms=100}\nerror(\"boom\")",
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const reply = try send_patch_request(
+        &s,
+        rig.t.db,
+        arena.allocator(),
+        "sup:s1",
+        owner,
+        "local a = subagent.start{task=\"mismatch\"}\nreturn a.run",
+        10_500,
+    );
+    try testing.expect(!reply.ok);
+    try testing.expectEqualStrings(
+        "workflow: the replay diverged at step 1: " ++
+            "the journal has sleep and the program called start",
+        reply.@"error",
+    );
+    // Code was not replaced and run stayed failed.
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings(
+        "sleep{ms=100}\nerror(\"boom\")",
+        s.actor.get(wf_idx).workflow_code,
+    );
+}
+
+test "workflow W3.8: patch by a sender that does not command the run refuses" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000038";
+    const wf = try make_workflow(
+        owner,
+        "sup:s1",
+        "patch-auth",
+        "error(\"stopped\")",
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+
+    for ([_][]const u8{ "patch-auth", owner }) |ref| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const reply = try send_patch_request(
+            &s,
+            rig.t.db,
+            arena.allocator(),
+            "sup:s2",
+            ref,
+            "return \"hijacked\"",
+            10_500,
+        );
+        try testing.expect(!reply.ok);
+        try testing.expectEqualStrings("no such run", reply.@"error");
+        try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+    }
+}
+test "workflow W3.9: golden texts for workflow tool, codemode helper, decide, and patch" {
+    // 1. Native workflow tool description and schema.
+    var found_tool = false;
+    for (Coordinator.TOOLS) |tool| {
+        if (std.mem.eql(u8, tool.name, "workflow")) {
+            found_tool = true;
+            try testing.expectEqualStrings(
+                "Start, resume, or patch a durable workflow run (action: run, resume, or patch).",
+                tool.description,
+            );
+            try testing.expectEqualStrings(
+                "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{" ++
+                    "\"action\":{\"type\":\"string\",\"enum\":[\"run\",\"resume\",\"patch\"]}," ++
+                    "\"code\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}," ++
+                    "\"name\":{\"type\":\"string\"},\"args\":{},\"ref\":{\"type\":\"string\"}," ++
+                    "\"run\":{\"type\":\"string\"}}}",
+                tool.schema_json,
+            );
+        }
+    }
+    try testing.expect(found_tool);
+
+    // 2. Codemode workflow helper usage text.
+    const helpers = @import("../codemode/helpers.zig");
+    try testing.expectEqualStrings(
+        "workflow.run{code=LUA | path=PATH, name?, args?}, " ++
+            "workflow.resume{ref=ID_OR_NAME}, or workflow.patch{run=ID_OR_NAME, code=LUA}",
+        helpers.SPECS.get(.workflow).usage,
+    );
+
+    // 3. decide validation error text and dry_replay early-end divergence text.
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const wf_bad = try make_workflow(
+        "yw_0000000000000039",
+        "sup:s1",
+        "decide-no-q",
+        "return decide{}",
+    );
+    const bad_idx = try s.start(wf_bad);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(bad_idx).state);
+    try testing.expect(
+        std.mem.find(u8, s.actor.get(bad_idx).@"error", "decide: question is required") != null,
+    );
+
+    const owner2 = "yw_000000000000003a";
+    const s1 = try journal.journal_begin(rig.t.db, owner2, .sleep, "{\"ms\":10}", 10_000);
+    try journal.journal_end(rig.t.db, s1, .{ .done = "{\"ok\":true}" }, 10_010);
+    const wf_short = try make_workflow(owner2, "sup:s1", "patch-short", "sleep{ms=10}\nerror('x')");
+    _ = try s.start(wf_short);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const short_reply = try send_patch_request(
+        &s,
+        rig.t.db,
+        arena.allocator(),
+        "sup:s1",
+        owner2,
+        "return 'too-early'",
+        10_500,
+    );
+    try testing.expect(!short_reply.ok);
+    try testing.expectEqualStrings(
+        "workflow: the replay diverged at step 1: the journal has sleep and the program called end",
+        short_reply.@"error",
+    );
+}
+
+test "workflow W3.10: patch_workflow leaves workflow_code unchanged when resume is refused" {
+    const cleanup_module = @import("../workers/cleanup.zig");
+    const Pool = @import("../loop/pool.zig");
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_000000000000003b";
+    const old_code = "error(\"stopped\")";
+    const wf = try make_workflow(owner, "sup:s1", "patch-atomic", old_code);
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+
+    const NoopExec = struct {
+        fn submit(_: *anyopaque, _: Pool.Job) error{ QueueFull, Stopping }!void {}
+    };
+    var noop: NoopExec = .{};
+    var cleaner = try cleanup_module.Cleaner.init(
+        gpa,
+        testing.io,
+        .{ .context = &noop, .submit_fn = NoopExec.submit },
+        ".",
+        100,
+    );
+    defer cleaner.deinit();
+    cleaner.jobs[0] = .{ .used = true, .index = wf_idx, .phase = .check };
+    s.options.cleaner = &cleaner;
+
+    // First resume is held while the cleanup check runs; a second resume returns CleanupBusy.
+    try s.send(.{ .@"resume" = .{ .run = wf_idx, .text = "held" } });
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const reply = try send_patch_request(
+        &s,
+        rig.t.db,
+        arena.allocator(),
+        "sup:s1",
+        owner,
+        "return \"patched\"",
+        10_500,
+    );
+    try testing.expect(!reply.ok);
+    try testing.expectEqualStrings(Scheduler.CLEANUP_BUSY, reply.@"error");
+
+    // Neither memory nor persisted DB should retain the new code.
+    try testing.expectEqualStrings(old_code, s.actor.get(wf_idx).workflow_code);
+    const db_row = (try workers_db.run_get(rig.t.db, arena.allocator(), owner)).?;
+    try testing.expectEqualStrings(old_code, db_row.workflow_code);
 }
 
 test "workflow W2: simple.lua example reaches done in rig" {

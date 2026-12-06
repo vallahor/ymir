@@ -8978,7 +8978,7 @@ fn read_workflow_file(
 }
 
 /// Coordination route for `workflow.run{code=|path=, name=?, args=?}`, `workflow.resume{ref=}`,
-/// and native `workflow{action="run"|"resume", ...}`.
+/// `workflow.patch{run=, code=}`, and native `workflow{action="run"|"resume"|"patch", ...}`.
 pub fn workflow_call(
     coordination: *Coordination,
     arena: Allocator,
@@ -9003,7 +9003,7 @@ pub fn workflow_call(
     };
     const obj = parsed.object;
     const action_val = obj.get("action") orelse return .{
-        .text = "workflow: action is required (run or resume)",
+        .text = "workflow: action is required (run, resume, or patch)",
         .failed = true,
     };
     if (action_val != .string) return .{
@@ -9011,7 +9011,7 @@ pub fn workflow_call(
         .failed = true,
     };
     const action = std.meta.stringToEnum(WorkflowAction, action_val.string) orelse return .{
-        .text = "workflow: action must be run or resume",
+        .text = "workflow: action must be run, resume, or patch",
         .failed = true,
     };
 
@@ -9167,6 +9167,55 @@ pub fn workflow_call(
             }
             const run_id = if (reply.id.len > 0) reply.id else ref_val.string;
             const receipt = try arena.print("Resumed {s}.", .{run_id});
+            const details = try std.json.Stringify.valueAlloc(
+                arena,
+                .{ .run = run_id, .text = receipt },
+                .{},
+            );
+            return .{ .text = receipt, .details_json = details };
+        },
+        .patch => {
+            const run_val = obj.get("run") orelse return .{
+                .text = "workflow.patch: run is required",
+                .failed = true,
+            };
+            if (run_val != .string or run_val.string.len == 0) return .{
+                .text = "workflow.patch: run must be a non-empty string",
+                .failed = true,
+            };
+            const code_val = obj.get("code") orelse return .{
+                .text = "workflow.patch: code is required",
+                .failed = true,
+            };
+            if (code_val != .string or code_val.string.len == 0) return .{
+                .text = "workflow.patch: code must be a non-empty string",
+                .failed = true,
+            };
+            if (code_val.string.len > run_module.WORKFLOW_CODE_MAX) return .{
+                .text = "workflow.patch: code exceeds 64 KiB cap",
+                .failed = true,
+            };
+            const reply = request(coordination, arena, .{
+                .kind = .workflow_patch,
+                .id = run_val.string,
+                .text = code_val.string,
+            }) catch |err| {
+                return .{
+                    .text = try arena.print("workflow.patch failed: {t}", .{err}),
+                    .failed = true,
+                };
+            };
+            if (!reply.ok) {
+                return .{
+                    .text = if (reply.@"error".len > 0)
+                        reply.@"error"
+                    else
+                        "workflow.patch refused",
+                    .failed = true,
+                };
+            }
+            const run_id = if (reply.id.len > 0) reply.id else run_val.string;
+            const receipt = try arena.print("Patched and resumed {s}.", .{run_id});
             const details = try std.json.Stringify.valueAlloc(
                 arena,
                 .{ .run = run_id, .text = receipt },
@@ -17483,6 +17532,12 @@ test "runner coordination: workflow_call copies policy chain and enforces role g
         const r2 = try blocked.workflow_call(arena, "{\"action\":\"resume\",\"ref\":\"w\"}");
         try testing.expect(r2.failed);
         try testing.expectEqualStrings(case[1], r2.text);
+        const r3 = try blocked.workflow_call(
+            arena,
+            "{\"action\":\"patch\",\"run\":\"w\",\"code\":\"return 1\"}",
+        );
+        try testing.expect(r3.failed);
+        try testing.expectEqualStrings(case[1], r3.text);
     }
 
     // 2. Caller under a deny rule starts a workflow; both workflow and its child carry the rule.
@@ -17524,6 +17579,174 @@ test "runner coordination: workflow_call copies policy chain and enforces role g
     const child_id = wf_row.result;
     const child_row = (try db_module.run_get(host.db, arena, child_id)).?;
     try testing.expect(std.mem.find(u8, child_row.policy, "exec rm *") != null);
+}
+
+test "runner coordination: workflow_call patch route and action texts" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ root, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ root, "planner.db" });
+    defer gpa.free(planner_db);
+
+    var clock: clock_module.FakeClock = .{ .wall = 10_000 };
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{ .db = try store.open(
+        .project,
+        project_db,
+        .read_write,
+        &refusal,
+    ), .bell = try Bell.open(io) };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_patch", .session = "s_patch", .cwd = root, .role = .main },
+        .reply_timeout_ms = 2_000,
+    });
+    defer coordination.deinit();
+
+    // 1. Action validation texts (changed for patch).
+    const no_action = try coordination.workflow_call(arena, "{}");
+    try testing.expect(no_action.failed);
+    try testing.expectEqualStrings(
+        "workflow: action is required (run, resume, or patch)",
+        no_action.text,
+    );
+
+    const bad_action = try coordination.workflow_call(arena, "{\"action\":\"bogus\"}");
+    try testing.expect(bad_action.failed);
+    try testing.expectEqualStrings(
+        "workflow: action must be run, resume, or patch",
+        bad_action.text,
+    );
+
+    // 2. Patch argument validation texts.
+    const no_run = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"patch\",\"code\":\"return 1\"}",
+    );
+    try testing.expect(no_run.failed);
+    try testing.expectEqualStrings("workflow.patch: run is required", no_run.text);
+
+    const empty_run = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"patch\",\"run\":\"\",\"code\":\"return 1\"}",
+    );
+    try testing.expect(empty_run.failed);
+    try testing.expectEqualStrings(
+        "workflow.patch: run must be a non-empty string",
+        empty_run.text,
+    );
+
+    const bad_run = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"patch\",\"run\":7,\"code\":\"return 1\"}",
+    );
+    try testing.expect(bad_run.failed);
+    try testing.expectEqualStrings(
+        "workflow.patch: run must be a non-empty string",
+        bad_run.text,
+    );
+
+    const no_code = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"patch\",\"run\":\"wf-1\"}",
+    );
+    try testing.expect(no_code.failed);
+    try testing.expectEqualStrings("workflow.patch: code is required", no_code.text);
+
+    const empty_code = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"patch\",\"run\":\"wf-1\",\"code\":\"\"}",
+    );
+    try testing.expect(empty_code.failed);
+    try testing.expectEqualStrings(
+        "workflow.patch: code must be a non-empty string",
+        empty_code.text,
+    );
+
+    const bad_code = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"patch\",\"run\":\"wf-1\",\"code\":42}",
+    );
+    try testing.expect(bad_code.failed);
+    try testing.expectEqualStrings(
+        "workflow.patch: code must be a non-empty string",
+        bad_code.text,
+    );
+
+    const big_code = try arena.alloc(u8, run_module.WORKFLOW_CODE_MAX + 1);
+    @memset(big_code, 'a');
+    const big_json = try std.json.Stringify.valueAlloc(arena, .{
+        .action = "patch",
+        .run = "wf-1",
+        .code = big_code,
+    }, .{});
+    const over_cap = try coordination.workflow_call(arena, big_json);
+    try testing.expect(over_cap.failed);
+    try testing.expectEqualStrings("workflow.patch: code exceeds 64 KiB cap", over_cap.text);
+
+    // 3. Patch receipt via workflow_call and via native workflow{} tool.
+    const server = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        host.bell.ring(io, host.bell.port());
+        server.join();
+    }
+
+    const started = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"name\":\"patch-msg\",\"code\":\"error(\\\"boom\\\")\"}",
+    );
+    try testing.expect(!started.failed);
+    const start_obj = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        started.details_json,
+        .{},
+    );
+    const wf_id = start_obj.object.get("run").?.string;
+    const expected_receipt = try arena.print("Patched and resumed {s}.", .{wf_id});
+
+    const patch_args = try std.json.Stringify.valueAlloc(arena, .{
+        .action = "patch",
+        .run = wf_id,
+        .code = "return \"v2\"",
+    }, .{});
+    const patched = try coordination.workflow_call(arena, patch_args);
+    try testing.expect(!patched.failed);
+    try testing.expectEqualStrings(expected_receipt, patched.text);
+
+    const native_args = try std.json.Stringify.valueAlloc(arena, .{
+        .action = "patch",
+        .run = "patch-msg",
+        .code = "return \"v3\"",
+    }, .{});
+    const native_res = try coordination.coordinator.call(arena, .workflow, native_args);
+    try testing.expect(!native_res.failed);
+    try testing.expectEqualStrings(expected_receipt, native_res.text);
 }
 
 test "runner coordination: workflow.run W2 path= runs file and keeps code on edit" {
