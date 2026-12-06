@@ -7293,7 +7293,7 @@ fn api_layer(layer: table.Layer) protocol.SettingLayer {
 fn api_type(kind: table.Kind) protocol.SettingType {
     return switch (kind) {
         .choice, .model, .file => .string,
-        .object, .tools_models, .policy, .test_parsers, .any, .backends => .object,
+        .object, .tools_models, .policy, .test_parsers, .any, .backends, .verb_models => .object,
         .paths, .grants, .languages, .hosts => .array,
         .positive_integer, .unsigned_integer => .integer,
         .boolean => .boolean,
