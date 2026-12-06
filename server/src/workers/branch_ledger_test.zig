@@ -265,7 +265,8 @@ test "branch ledger: purge removes run row, keeps branch row and run folder unti
     try db.exec("UPDATE mail SET read = 1, delivered = at WHERE run = 'yw_p1'");
 
     // Advance past purge grace period and run purge.
-    const purge_now = 1_700_000_000_000 + lifetime.GRACE_MS + 1000;
+    const ret_ms = retention.max_age_ms_for(settings_table.RETENTION_DEFAULT_DAYS);
+    const purge_now = 1_700_000_000_000 + ret_ms + lifetime.GRACE_MS + 1000;
     const outcome = try lifetime.purge(db, arena, &scheduler.actor, .{
         .scope = .live,
         .dry = false,
@@ -936,7 +937,9 @@ test "branch ledger: KEEP-A2 supervisor reads every verdict in full after review
     const purged = try lifetime.purge(db, arena, &actor, .{
         .scope = .live,
         .dry = false,
-        .now_ms = base_ms + 1_001 + lifetime.GRACE_MS + 1_000,
+        .now_ms = base_ms + 1_001 +
+            retention.max_age_ms_for(settings_table.RETENTION_DEFAULT_DAYS) +
+            lifetime.GRACE_MS + 1_000,
         .folders = .{ .io = io, .root = root },
     });
     try testing.expectEqual(@as(u32, 2), purged.whole);

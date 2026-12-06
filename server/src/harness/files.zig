@@ -9601,10 +9601,16 @@ test "harness reference: search tools" {
     const bar_args = Args.parse(arena, "{\"pattern\":\"bar\"}");
     const bar = try grep(arena, &fixture.context, bar_args, false, search);
     errdefer std.debug.print("bar: {s}\n", .{bar.text});
-    try testing.expect(std.mem.find(u8, bar.text, "\"src/a.odin\"[1]{") != null);
-    try testing.expect(std.mem.find(u8, bar.text, "\n  2,") != null);
-    try testing.expect(std.mem.find(u8, bar.text, "\n  2,1,") == null);
-    try testing.expect(std.mem.find(u8, bar.text, ",bar :: foo\n") != null);
+    try testing.expectEqualStrings(
+        "bar · src/a.odin:2-2 · 1 line\n     2\tbar :: foo\n",
+        bar.text,
+    );
+    const bar_table = try grep(arena, &fixture.context, bar_args, true, search);
+    errdefer std.debug.print("bar_table: {s}\n", .{bar_table.text});
+    try testing.expect(std.mem.find(u8, bar_table.text, "\"src/a.odin\"[1]{") != null);
+    try testing.expect(std.mem.find(u8, bar_table.text, "\n  2,") != null);
+    try testing.expect(std.mem.find(u8, bar_table.text, "\n  2,1,") == null);
+    try testing.expect(std.mem.find(u8, bar_table.text, ",bar :: foo\n") != null);
     const absolute = try arena.print(
         "{{\"pattern\":\"foo\",\"path\":\"{s}/src/a.odin\",\"expand\":\"none\"}}",
         .{fixture.context.root},

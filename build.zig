@@ -620,6 +620,12 @@ pub fn build(b: *std.Build) void {
     }
     b.step("verify_table", "Print the check, test steps and filters by area (-Dbase=BASE)")
         .dependOn(&verify_table.step);
+    const merge_plan = b.addRunArtifact(tool_exe(b, "merge_plan"));
+    merge_plan.setCwd(b.path("."));
+    merge_plan.addPassthruArgs();
+    merge_plan.has_side_effects = true;
+    b.step("merge_plan", "Plan merge order, conflicts and test filters for branches")
+        .dependOn(&merge_plan.step);
 
     // `zig build branch_ledger -- [--repo PATH | --db PATH] [--now-ms MS] [--max-age-hours H]`:
     // prints the branch ledger rows of a project and fails when any merge_pending row is >= 24h.
@@ -1830,6 +1836,7 @@ const TOOL_ROOTS = [_][]const u8{
     "lucide_glyphs",
     "diff_lint",
     "verify_table",
+    "merge_plan",
     "branch_ledger",
 };
 

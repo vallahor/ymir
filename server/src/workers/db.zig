@@ -252,6 +252,77 @@ pub fn result_get(
     return try arena.dupe(u8, statement.column_text(0));
 }
 
+/// The stored changes{} cursor for `reader`, in `arena`; null when none is stored.
+pub fn changes_cursor_get(
+    db: Db,
+    arena: std.mem.Allocator,
+    reader: []const u8,
+) (Error || store.OpenError)!?[]const u8 {
+    var refusal: store.Refusal = .{};
+    try store.ensure(db, store.schema.in_place.changes_cursor, &refusal);
+    var statement = try db.prepare("SELECT cursor FROM changes_cursor WHERE reader = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, reader);
+    if (!try statement.step()) return null;
+    return try arena.dupe(u8, statement.column_text(0));
+}
+
+/// Stores the changes{} cursor for `reader` (created on first use).
+pub fn changes_cursor_set(
+    db: Db,
+    reader: []const u8,
+    cursor: []const u8,
+    at_ms: i64,
+) (Error || store.OpenError)!void {
+    var refusal: store.Refusal = .{};
+    try store.ensure(db, store.schema.in_place.changes_cursor, &refusal);
+    var statement = try db.prepare(
+        "INSERT OR REPLACE INTO changes_cursor (reader, cursor, at) VALUES (?1, ?2, ?3)",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, reader);
+    try statement.bind_text(2, cursor);
+    try statement.bind_int(3, at_ms);
+    _ = try statement.step();
+}
+
+/// First-seen timestamp (ms) for `(reader, sha)` in changes{}, or null when unseen.
+pub fn changes_seen_get(
+    db: Db,
+    reader: []const u8,
+    sha: []const u8,
+) (Error || store.OpenError)!?i64 {
+    var refusal: store.Refusal = .{};
+    try store.ensure(db, store.schema.in_place.changes_seen, &refusal);
+    var statement = try db.prepare(
+        "SELECT first_seen_ms FROM changes_seen WHERE reader = ?1 AND sha = ?2",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, reader);
+    try statement.bind_text(2, sha);
+    if (!try statement.step()) return null;
+    return statement.column_int(0);
+}
+
+/// Records that `reader` has seen commit `sha` at `first_seen_ms` (keeps first sight).
+pub fn changes_seen_put(
+    db: Db,
+    reader: []const u8,
+    sha: []const u8,
+    first_seen_ms: i64,
+) (Error || store.OpenError)!void {
+    var refusal: store.Refusal = .{};
+    try store.ensure(db, store.schema.in_place.changes_seen, &refusal);
+    var statement = try db.prepare(
+        "INSERT OR IGNORE INTO changes_seen (reader, sha, first_seen_ms) VALUES (?1, ?2, ?3)",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, reader);
+    try statement.bind_text(2, sha);
+    try statement.bind_int(3, first_seen_ms);
+    _ = try statement.step();
+}
+
 /// Keeps `answer` as the run's full last answer; the row must exist.
 pub fn run_answer_put(db: Db, id: []const u8, answer: []const u8) Error!void {
     var statement = try db.prepare("UPDATE run SET answer = ?2 WHERE id = ?1");
@@ -2605,4 +2676,26 @@ test "workers db: the newest oracle owns main's calls; an older oracle's reply i
     try testing.expectEqual(@as(usize, 1), second.len);
     try testing.expect(try oracle_reply(t.db, reply, "o_2", 30) != null);
     try testing.expectEqual(@as(u32, 1), try mail_unread(t.db, "yw_a"));
+}
+
+test "workers db: changes_cursor_get and changes_cursor_set persist per reader" {
+    var t: TestDb = try .init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqual(@as(?[]const u8, null), try changes_cursor_get(t.db, arena, "yw_1"));
+    try changes_cursor_set(t.db, "yw_1", "1000:mail:1", 1000);
+    try changes_cursor_set(t.db, "s_main", "2000:run:yw_1", 2000);
+    try testing.expectEqualStrings("1000:mail:1", (try changes_cursor_get(t.db, arena, "yw_1")).?);
+    try testing.expectEqualStrings(
+        "2000:run:yw_1",
+        (try changes_cursor_get(t.db, arena, "s_main")).?,
+    );
+    try changes_cursor_set(t.db, "yw_1", "3000:check:yw_1:2", 3000);
+    try testing.expectEqualStrings(
+        "3000:check:yw_1:2",
+        (try changes_cursor_get(t.db, arena, "yw_1")).?,
+    );
 }

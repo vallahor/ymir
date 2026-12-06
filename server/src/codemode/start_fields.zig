@@ -44,6 +44,9 @@ pub fn unknown(
             policy,
             group,
             agent,
+            goal,
+            accept,
+            checks,
         };
         if (std.meta.stringToEnum(Known, key)) |field| switch (field) {
             .plan => if (form == .coordination) continue,
@@ -61,6 +64,9 @@ pub fn unknown(
             .worktree,
             .lessons,
             .policy,
+            .goal,
+            .accept,
+            .checks,
             => continue,
         };
         try fields.append(arena, key);

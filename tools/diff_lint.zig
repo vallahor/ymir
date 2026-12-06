@@ -9,6 +9,7 @@
 //! no hit, because the scan reads tokens.
 //! Exit 0 with no `fail` hit (always in --all mode), 1 with one, 2 on a usage error.
 const std = @import("std");
+const text_detect = @import("text_detect.zig");
 const Tag = std.zig.Token.Tag;
 
 const Level = enum { fail, review };
@@ -257,6 +258,15 @@ fn run(init: std.process.Init) !u8 {
         const diff = try git_diff(init, args[1]);
         defer init.gpa.free(diff);
         try scan_diff(&report, out, diff);
+        const texts = try text_detect.detect_text_changes(
+            init.arena.allocator(),
+            init.gpa,
+            init.io,
+            null,
+            args[1],
+            diff,
+        );
+        try text_detect.write_texts_section(out, texts);
     } else {
         std.log.err("usage: diff_lint BASE | diff_lint --all DIR", .{});
         return 2;
@@ -393,4 +403,444 @@ test "diff lint: an added line with no hunk header is a bad diff" {
         \\
     ));
     try std.testing.expectError(error.BadDiff, hunk_start("@@ -1 @@"));
+}
+
+fn fixture_git(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    repo: []const u8,
+    argv: []const []const u8,
+) ![]u8 {
+    return text_detect.run_git_in(gpa, io, repo, argv, text_detect.DIFF_BYTES_MAX);
+}
+
+test "diff lint: texts section lists changed refusal literals with golden status" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "repo" });
+    const src_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "workers" });
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, src_dir);
+
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "init", "-b", "main" }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "config", "user.name", "Test" }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "config", "user.email", "t@e.com" }));
+
+    const tools_path = try std.fs.path.join(arena, &.{ src_dir, "tools.zig" });
+    const test_path = try std.fs.path.join(arena, &.{ src_dir, "tools_test.zig" });
+    try cwd.writeFile(io, .{
+        .sub_path = tools_path,
+        .data =
+        \\const std = @import("std");
+        \\pub const MSG_A = "worker requires a valid task";
+        \\pub const MSG_B = "worker cannot cancel finished run";
+        \\pub const MSG_C = "internal debug trace message";
+        \\pub const SHORT = "hi";
+        \\pub const FMT = "{s}: {d}\n";
+        \\test "inline test block" {
+        \\    const ignored = "test block literal should be skipped";
+        \\    _ = ignored;
+        \\}
+        \\
+        ,
+    });
+    try cwd.writeFile(io, .{
+        .sub_path = test_path,
+        .data =
+        \\const std = @import("std");
+        \\test "workers: refusals match golden" {
+        \\    const a = "worker requires a valid task";
+        \\    const b = "worker cannot cancel finished run";
+        \\    try std.testing.expect(a.len > 0 and b.len > 0);
+        \\}
+        \\
+        ,
+    });
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "add", "." }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "commit", "-m", "base" }));
+
+    // Branch commit: update MSG_A + its golden, update MSG_B without updating golden,
+    // update MSG_C (no golden), plus short/format/@import/test-block changes to skip.
+    try cwd.writeFile(io, .{
+        .sub_path = tools_path,
+        .data =
+        \\const std = @import("std");
+        \\const other = @import("../other/mod.zig");
+        \\pub const MSG_A = "worker requires a nonempty task";
+        \\pub const MSG_B = "worker cannot cancel an ended run";
+        \\pub const MSG_C = "internal debug log message";
+        \\pub const SHORT = "bye";
+        \\pub const FMT = "{d} -> {s}\n";
+        \\test "inline test block" {
+        \\    const ignored = "changed test block literal is skipped";
+        \\    _ = ignored;
+        \\}
+        \\
+        ,
+    });
+    try cwd.writeFile(io, .{
+        .sub_path = test_path,
+        .data =
+        \\const std = @import("std");
+        \\test "workers: refusals match golden" {
+        \\    const a = "worker requires a nonempty task";
+        \\    const b = "worker cannot cancel finished run";
+        \\    try std.testing.expect(a.len > 0 and b.len > 0);
+        \\}
+        \\
+        ,
+    });
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "add", "." }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "commit", "-m", "change refusals" }));
+
+    const diff = try fixture_git(gpa, io, repo, &.{
+        "git",             "diff",            "--no-renames", "--no-color",    "--no-ext-diff",
+        "--src-prefix=a/", "--dst-prefix=b/", "-U0",          "main~1...HEAD", "--",
+        "*.zig",
+    });
+    defer gpa.free(diff);
+
+    const report = try text_detect.detect_text_changes(arena, gpa, io, repo, "main~1", diff);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try text_detect.write_texts_section(&out.writer, report);
+
+    try std.testing.expectEqual(@as(usize, 3), report.items.len);
+    const Status = text_detect.GoldenStatus;
+    try std.testing.expectEqual(Status.golden_updated, report.items[0].status);
+    try std.testing.expectEqual(Status.golden_not_updated, report.items[1].status);
+    try std.testing.expectEqual(Status.no_golden, report.items[2].status);
+    try std.testing.expect(std.mem.find(u8, out.written(), "texts:\n") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "golden updated") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "golden not updated") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "no golden") != null);
+}
+
+test "diff lint: literal display cuts at LITERAL_BYTES_MAX and skips format-only" {
+    const alloc = std.testing.allocator;
+    const long_lit: [text_detect.LITERAL_BYTES_MAX + 25]u8 = @splat('a');
+    const shown = try text_detect.format_literal_display(alloc, &long_lit);
+    defer alloc.free(shown);
+    try std.testing.expectEqual(text_detect.LITERAL_BYTES_MAX, shown.len);
+    try std.testing.expect(std.mem.endsWith(u8, shown, text_detect.TRUNC_MARKER));
+
+    try std.testing.expect(text_detect.is_format_only("{s}"));
+    try std.testing.expect(text_detect.is_format_only("\n"));
+    try std.testing.expect(text_detect.is_format_only("{s}: {d} -> {s}\n"));
+    try std.testing.expect(!text_detect.is_format_only("error: {s}"));
+}
+
+test "diff lint: removed-only and added-only literals and missing new golden are reported" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "repo" });
+    const src_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "runner" });
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, src_dir);
+
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "init", "-b", "main" }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "config", "user.name", "Test" }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "config", "user.email", "t@e.com" }));
+
+    const mod_path = try std.fs.path.join(arena, &.{ src_dir, "mod.zig" });
+    const test_path = try std.fs.path.join(arena, &.{ src_dir, "mod_test.zig" });
+    try cwd.writeFile(io, .{
+        .sub_path = mod_path,
+        .data =
+        \\pub const ONLY_REMOVED = "old removed refusal text";
+        \\pub const CHANGED = "old refusal with removed golden";
+        \\
+        ,
+    });
+    try cwd.writeFile(io, .{
+        .sub_path = test_path,
+        .data =
+        \\test "runner: golden" {
+        \\    const a = "old refusal with removed golden";
+        \\    _ = a;
+        \\}
+        \\
+        ,
+    });
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "add", "." }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "commit", "-m", "base" }));
+
+    try cwd.writeFile(io, .{
+        .sub_path = mod_path,
+        .data =
+        \\pub const CHANGED = "new refusal missing from tests";
+        \\pub const ONLY_ADDED = "brand new added refusal text";
+        \\
+        ,
+    });
+    // Old golden removed, but new text is in NO test -> golden_not_updated.
+    try cwd.writeFile(io, .{
+        .sub_path = test_path,
+        .data =
+        \\test "runner: golden" {
+        \\    const a = "unrelated string value";
+        \\    _ = a;
+        \\}
+        \\
+        ,
+    });
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "add", "." }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "commit", "-m", "update" }));
+
+    const diff = try fixture_git(gpa, io, repo, &.{
+        "git",             "diff",            "--no-renames", "--no-color",    "--no-ext-diff",
+        "--src-prefix=a/", "--dst-prefix=b/", "-U0",          "main~1...HEAD", "--",
+        "*.zig",
+    });
+    defer gpa.free(diff);
+
+    const report = try text_detect.detect_text_changes(arena, gpa, io, repo, "main~1", diff);
+    try std.testing.expectEqual(@as(usize, 2), report.items.len);
+    // Hunk has 2 removed and 2 added -> paired by order:
+    // pair 0: ONLY_REMOVED -> CHANGED (no_golden)
+    // pair 1: CHANGED -> ONLY_ADDED (old golden gone, new missing -> golden_not_updated)
+    const Status = text_detect.GoldenStatus;
+    try std.testing.expectEqual(Status.no_golden, report.items[0].status);
+    try std.testing.expectEqual(Status.golden_not_updated, report.items[1].status);
+}
+
+test "diff lint: -U0 skips test block and test-only const literals" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "repo" });
+    const src_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "runner" });
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, src_dir);
+
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "init", "-b", "main" }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "config", "user.name", "Test" }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "config", "user.email", "t@e.com" }));
+
+    const file_path = try std.fs.path.join(arena, &.{ src_dir, "proc.zig" });
+    try cwd.writeFile(io, .{
+        .sub_path = file_path,
+        .data =
+        \\pub fn status_line() []const u8 {
+        \\    return "worker status line unchanged";
+        \\}
+        \\
+        \\test "runner proc: brace in string, char, and comment" {
+        \\    // } comment brace must not end the test block
+        \\    const s = "} string brace must not end the test block";
+        \\    const c: u8 = '}';
+        \\    _ = s;
+        \\    _ = c;
+        \\    const want = "old test block expectation text";
+        \\    _ = want;
+        \\}
+        \\
+        \\const TEST_ONLY_NEXT =
+        \\    "Next: fix the provider (login, quota, network), then worker resume\n\n";
+        \\
+        \\test "runner proc: uses test-only const" {
+        \\    const got = TEST_ONLY_NEXT;
+        \\    _ = got;
+        \\}
+        \\
+        ,
+    });
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "add", "." }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "commit", "-m", "base" }));
+
+    try cwd.writeFile(io, .{
+        .sub_path = file_path,
+        .data =
+        \\pub fn status_line() []const u8 {
+        \\    return "worker status line unchanged";
+        \\}
+        \\
+        \\test "runner proc: brace in string, char, and comment" {
+        \\    // } comment brace must not end the test block
+        \\    const s = "} string brace must not end the test block";
+        \\    const c: u8 = '}';
+        \\    _ = s;
+        \\    _ = c;
+        \\    const want = "new test block expectation text";
+        \\    _ = want;
+        \\}
+        \\
+        \\const TEST_ONLY_NEXT =
+        \\    "Next: resume it: worker{action=\"resume\", id=\"yw_provider\"}\n\n";
+        \\
+        \\test "runner proc: uses test-only const" {
+        \\    const got = TEST_ONLY_NEXT;
+        \\    _ = got;
+        \\}
+        \\
+        ,
+    });
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "add", "." }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "commit", "-m", "update test literals" }));
+
+    const diff = try fixture_git(gpa, io, repo, &.{
+        "git",             "diff",            "--no-renames", "--no-color",    "--no-ext-diff",
+        "--src-prefix=a/", "--dst-prefix=b/", "-U0",          "main~1...HEAD", "--",
+        "*.zig",
+    });
+    defer gpa.free(diff);
+
+    const report = try text_detect.detect_text_changes(arena, gpa, io, repo, "main~1", diff);
+    try std.testing.expectEqual(@as(usize, 0), report.items.len);
+}
+
+test "diff lint: golden inside test block of same file marks added literal updated" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "repo" });
+    const src_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "workers" });
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, src_dir);
+
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "init", "-b", "main" }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "config", "user.name", "Test" }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "config", "user.email", "t@e.com" }));
+
+    const file_path = try std.fs.path.join(arena, &.{ src_dir, "scheduler.zig" });
+    try cwd.writeFile(io, .{
+        .sub_path = file_path,
+        .data =
+        \\pub fn next_hint() []const u8 {
+        \\    return "default worker resume hint";
+        \\}
+        \\
+        ,
+    });
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "add", "." }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "commit", "-m", "base" }));
+
+    try cwd.writeFile(io, .{
+        .sub_path = file_path,
+        .data =
+        \\pub fn next_hint(quota: bool) []const u8 {
+        \\    if (quota) return "wait for the quota reset, then worker resume";
+        \\    return "untested new scheduler fallback text";
+        \\}
+        \\
+        \\test "workers scheduler: child end mail names deterministic next step" {
+        \\    const want = "wait for the quota reset, then worker resume";
+        \\    _ = want;
+        \\}
+        \\
+        ,
+    });
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "add", "." }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "commit", "-m", "add next hints" }));
+
+    const diff = try fixture_git(gpa, io, repo, &.{
+        "git",             "diff",            "--no-renames", "--no-color",    "--no-ext-diff",
+        "--src-prefix=a/", "--dst-prefix=b/", "-U0",          "main~1...HEAD", "--",
+        "*.zig",
+    });
+    defer gpa.free(diff);
+
+    const report = try text_detect.detect_text_changes(arena, gpa, io, repo, "main~1", diff);
+    const Status = text_detect.GoldenStatus;
+    try std.testing.expectEqual(@as(usize, 2), report.items.len);
+    var saw_quota = false;
+    var saw_untested = false;
+    for (report.items) |item| {
+        const raw = item.raw_new orelse continue;
+        if (std.mem.eql(u8, raw, "wait for the quota reset, then worker resume")) {
+            try std.testing.expectEqual(Status.golden_updated, item.status);
+            saw_quota = true;
+        } else if (std.mem.eql(u8, raw, "untested new scheduler fallback text")) {
+            try std.testing.expectEqual(Status.no_golden, item.status);
+            saw_untested = true;
+        }
+    }
+    try std.testing.expect(saw_quota and saw_untested);
+}
+
+test "diff lint: format literal golden matches fixed parts in order on one line" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "repo" });
+    const src_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "runner" });
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, src_dir);
+
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "init", "-b", "main" }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "config", "user.name", "Test" }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "config", "user.email", "t@e.com" }));
+
+    const file_path = try std.fs.path.join(arena, &.{ src_dir, "coord.zig" });
+    try cwd.writeFile(io, .{
+        .sub_path = file_path,
+        .data =
+        \\pub fn noop() void {}
+        \\
+        ,
+    });
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "add", "." }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "commit", "-m", "base" }));
+
+    try cwd.writeFile(io, .{
+        .sub_path = file_path,
+        .data =
+        \\pub const CAUSE_FMT = " · cause {t}";
+        \\pub const RESUME_FMT = "\nNext: resume it: worker{{action=\"resume\", id=\"{s}\"}}";
+        \\pub const ORDER_OK = "worker {s} stopped after {d} retries";
+        \\pub const ORDER_BAD = "worker {s} halted before {d} timeouts";
+        \\
+        \\test "runner coord: format goldens" {
+        \\    const a = " · cause overload";
+        \\    const b = "Next: resume it: worker{action=\"resume\", id=\"yw_r\"}\n\n";
+        \\    const c = "worker yw_1 stopped after 3 retries";
+        \\    const d = " timeouts halted before ";
+        \\    _ = .{ a, b, c, d };
+        \\}
+        \\
+        ,
+    });
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "add", "." }));
+    gpa.free(try fixture_git(gpa, io, repo, &.{ "git", "commit", "-m", "add format literals" }));
+
+    const diff = try fixture_git(gpa, io, repo, &.{
+        "git",             "diff",            "--no-renames", "--no-color",    "--no-ext-diff",
+        "--src-prefix=a/", "--dst-prefix=b/", "-U0",          "main~1...HEAD", "--",
+        "*.zig",
+    });
+    defer gpa.free(diff);
+
+    const report = try text_detect.detect_text_changes(arena, gpa, io, repo, "main~1", diff);
+    const Status = text_detect.GoldenStatus;
+    try std.testing.expectEqual(@as(usize, 4), report.items.len);
+    try std.testing.expectEqual(Status.golden_updated, report.items[0].status);
+    try std.testing.expectEqual(Status.golden_updated, report.items[1].status);
+    try std.testing.expectEqual(Status.golden_updated, report.items[2].status);
+    try std.testing.expectEqual(Status.no_golden, report.items[3].status);
 }

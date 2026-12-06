@@ -81,6 +81,7 @@ pub const Helper = enum {
     review,
     msg,
     query,
+    changes,
     me,
     parent,
     children,
@@ -106,6 +107,7 @@ pub const Helper = enum {
     backlog,
     branch,
     request,
+    workflow,
 };
 
 /// The coordination helpers: each calls `Coordination.call`.
@@ -117,6 +119,7 @@ pub const COORDINATION = [_]Helper{
     .review,
     .msg,
     .query,
+    .changes,
     .me,
     .parent,
     .children,
@@ -139,6 +142,7 @@ pub const COORDINATION = [_]Helper{
     .backlog,
     .branch,
     .request,
+    .workflow,
 };
 
 pub fn is_coordination(helper: Helper) bool {
@@ -445,6 +449,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "{task, kind?, agent?, step?, of?, scout or scout_skip, name?, model?, " ++
             "effort?, worktree?, policy?, lessons?}",
         .returns = "{run, text}",
+        .hidden = &.{ "goal", "accept", "checks" },
     },
     .plan = .{
         .fields = &.{
@@ -455,7 +460,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{plan, starts, text} on create; {text} on change or show",
     },
     .close = .{
-        .fields = &.{ "step", "checks", "brief", "plan" },
+        .fields = &.{ "step", "checks", "eval", "brief", "plan" },
         .usage = "close{step, checks}",
         .returns = "{text}",
     },
@@ -475,6 +480,11 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         },
         .usage = "query{from, where?, select?, limit?}",
         .returns = "{rows, count, more, text}",
+    },
+    .changes = .{
+        .fields = &.{ "since", "limit" },
+        .usage = "changes{since?, limit?}",
+        .returns = "{items, cursor, cut, text}",
     },
     .me = .{ .fields = &.{}, .usage = "me()", .returns = "this run" },
     .parent = .{ .fields = &.{}, .usage = "parent()", .returns = "the parent run" },
@@ -547,24 +557,30 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .done = .{
         .fields = &.{
-            "status",           "summary", "text", "checks", "issues", "not_checked", "red_green",
-            "red_green_verify",
+            "status",           "summary",   "text",             "checks",       "issues",
+            "not_checked",      "red_green", "red_green_verify", "text_changes", "cause",
+            "answer",           "findings",  "open_questions",   "doc_path",     "slices",
+            "decisions_needed", "verdict",   "blockers",         "notes",        "criteria",
+            "rework",
         },
         .usage = "done{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
         .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
-            "dirty, no_changes, at, line, red_green}",
+            "dirty, no_changes, at, line, red_green, kind, result}",
     },
     // A worker's result: the same call as done{}, under the name the report nudge gives.
     .report = .{
         .fields = &.{
-            "status",           "summary", "text", "checks", "issues", "not_checked", "red_green",
-            "red_green_verify",
+            "status",           "summary",   "text",             "checks",       "issues",
+            "not_checked",      "red_green", "red_green_verify", "text_changes", "cause",
+            "answer",           "findings",  "open_questions",   "doc_path",     "slices",
+            "decisions_needed", "verdict",   "blockers",         "notes",        "criteria",
+            "rework",
         },
         .usage = "report{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
         .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
-            "dirty, no_changes, at, line, red_green}",
+            "dirty, no_changes, at, line, red_green, kind, result}",
     },
     .decide = .{
         .fields = &.{ "what", "why", "evidence", "result", "step", "plan", "id" },
@@ -606,6 +622,12 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = "request{text=TEXT, kind?, state?, run?, rank?, decision?} or " ++
             "request{id=N, state=STATE, run?, rank?, done?, blocked?, decision?}",
         .returns = "{id, kind, state, text, run, rank, session, decision}",
+    },
+    .workflow = .{
+        .fields = &.{ "action", "code", "path", "name", "args", "ref", "run" },
+        .usage = "workflow.run{code=LUA | path=PATH, name?, args?}, " ++
+            "workflow.resume{ref=ID_OR_NAME}, or workflow.patch{run=ID_OR_NAME, code=LUA}",
+        .returns = "{run, text}",
     },
 });
 
@@ -878,6 +900,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .review = null,
     .msg = null,
     .query = null,
+    .changes = null,
     .me = null,
     .parent = null,
     .children = null,
@@ -903,6 +926,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .backlog = null,
     .branch = null,
     .request = null,
+    .workflow = null,
 });
 
 /// Binds the native helpers as globals over `tools` (the script's tools table), then sets
@@ -966,6 +990,20 @@ pub fn setup(
         ev.o.natives.items(.state)[ev.o.native_index(index)] = context;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
+    // Bind workflow namespace table (`workflow.run`, `workflow.resume`, `workflow.patch`).
+    {
+        const wf_tbl = try value.new_table(&ev.o, ev.arena, 0, .none);
+        const wf_run = try lib.builtin(ev, "workflow.run", lua_workflow_run);
+        ev.o.natives.items(.state)[ev.o.native_index(@backingInt(wf_run.u.func))] = context;
+        try value.raw_set_str(&ev.o, ev.arena, wf_tbl, "run", wf_run);
+        const wf_res = try lib.builtin(ev, "workflow.resume", lua_workflow_resume);
+        ev.o.natives.items(.state)[ev.o.native_index(@backingInt(wf_res.u.func))] = context;
+        try value.raw_set_str(&ev.o, ev.arena, wf_tbl, "resume", wf_res);
+        const wf_patch = try lib.builtin(ev, "workflow.patch", lua_workflow_patch);
+        ev.o.natives.items(.state)[ev.o.native_index(@backingInt(wf_patch.u.func))] = context;
+        try value.raw_set_str(&ev.o, ev.arena, wf_tbl, "patch", wf_patch);
+        try value.raw_set_str(&ev.o, ev.arena, ev.globals, "workflow", value.table_value(wf_tbl));
+    }
     for (TOOL_ALIASES) |name| {
         if (value.raw_get_str(&ev.o, tools, name).kind != .nil) continue;
         const global = value.raw_get_str(&ev.o, ev.globals, name);
@@ -1013,11 +1051,66 @@ pub fn rebind(
 }
 
 fn is_helper_native(builtin: value.Builtin) bool {
+    if (builtin == lua_workflow_run or builtin == lua_workflow_resume or
+        builtin == lua_workflow_patch) return true;
     for (std.enums.values(Helper)) |helper| {
         const native = NATIVES.get(helper) orelse continue;
         if (native == builtin) return true;
     }
     return false;
+}
+
+const WorkflowAction = @import("../workflow/root.zig").WorkflowAction;
+
+fn lua_workflow_run(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    return lua_workflow_action(ev, args, f, .run);
+}
+
+fn lua_workflow_resume(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    return lua_workflow_action(ev, args, f, .@"resume");
+}
+
+fn lua_workflow_patch(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    return lua_workflow_action(ev, args, f, .patch);
+}
+
+fn lua_workflow_action(
+    ev: *Eval,
+    args: []const Value,
+    f: FuncId,
+    action: WorkflowAction,
+) LuaFailure![]const Value {
+    const context: *Context = @ptrCast(@alignCast(
+        ev.o.natives.items(.state)[ev.o.native_index(@backingInt(f))].?,
+    ));
+    const link = context.coordination orelse return eval.throw(
+        ev,
+        "workflow: not available in this server yet",
+    );
+    const fn_name = switch (action) {
+        .run => "workflow.run",
+        .@"resume" => "workflow.resume",
+        .patch => "workflow.patch",
+    };
+    const tbl = try lib.check_table(ev, args, 0, fn_name);
+    const req_tbl = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const act_val = try value.str_copy(&ev.o, ev.arena, @tagName(action));
+    try value.raw_set_str(&ev.o, ev.arena, req_tbl, "action", act_val);
+    var it: json.Entries = .{};
+    while (it.next(&ev.o, tbl)) |entry| {
+        try value.raw_set(&ev.o, ev.arena, req_tbl, entry.k, entry.v);
+    }
+    const args_json = try ev.arena.dupe(
+        u8,
+        try json.encode(ev, &.{value.table_value(req_tbl)}),
+    );
+    const r = try link.call(link.context, ev.arena, .workflow, args_json, context.stop, null);
+    if (r.failed) return eval.throw(ev, r.text);
+    if (r.details_json.len == 0) {
+        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, r.text));
+    }
+    const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, r.details_json));
+    return lib.ret1(ev, decoded);
 }
 
 /// The helpers that `tools.NAME` also names when no tool has the name.
@@ -1027,9 +1120,9 @@ const TOOL_ALIASES = [_][]const u8{
     "claim",           "check",        "around",       "outline",   "region",      "refs",
     "where",           "read_all",     "read_json",    "jsonl",     "replace_all", "edit_files",
     "search",          "me",           "parent",       "children",  "siblings",    "workers",
-    "worker_activity", "brief_of",     "report",       "db",        "query",       "transcript",
-    "tests",           "headless",     "git",          "git_data",  "stacks",      "tail",
-    "wait_for",        "procs",        "store",        "load",
+    "worker_activity", "brief_of",     "report",       "db",        "query",       "changes",
+    "transcript",      "tests",        "headless",     "git",       "git_data",    "stacks",
+    "tail",            "wait_for",     "procs",        "store",     "load",
 };
 
 /// TOOL_CATALOG's strict: the coordination tools whose schema lists every field.
@@ -3062,6 +3155,12 @@ pub fn signature(
         try report.print(arena, help.DATA_POINTER, .{label});
     }
     if (std.mem.eql(u8, bare, "scout")) try report.appendSlice(arena, help.SCOUT_RECIPES);
+    const WORKFLOW_GUIDE_NAMES = std.StaticStringMap(void).initComptime(.{
+        .{ "workflow", {} },
+        .{ "workflow.run", {} },
+        .{ "workflow.resume", {} },
+    });
+    if (WORKFLOW_GUIDE_NAMES.has(bare)) try report.appendSlice(arena, help.WORKFLOW_GUIDE);
     try report.appendSlice(arena, @import("root_signature.zig").of(bare));
     return .{ .text = report.items };
 }

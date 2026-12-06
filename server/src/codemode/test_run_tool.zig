@@ -531,6 +531,7 @@ fn test_record(
         .exit = exit_code,
         .passed = report.passed,
         .failed = failed,
+        .log = args.log,
     });
 }
 

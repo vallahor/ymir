@@ -9,6 +9,7 @@ const run_module = @import("run.zig");
 const status_module = @import("status.zig");
 const git_facts = @import("git_facts.zig");
 const planner = @import("planner.zig");
+const journal = @import("../workflow/journal.zig");
 
 const Run = run_module.Run;
 
@@ -59,6 +60,7 @@ pub fn from_run(
     run: *const Run,
     depth: i64,
     plan_summary: ?protocol.WorkerPlanSummary,
+    workflow: ?protocol.WorkerWorkflow,
 ) protocol.WorkerInfo {
     const computed = status_module.status_of(run, .{});
     const phase = run.phase orelse computed.phase;
@@ -140,7 +142,144 @@ pub fn from_run(
             .call = if (run.tool_call.len > 0) run.tool_call else run.tool_name,
             .since_ms = run.tool_since_ms,
         } else null,
+        .workflow = if (run.role == .workflow) workflow else null,
     };
+}
+
+/// The last journaled step of one workflow run, from `workflow_step` in `project.db`.
+pub const WorkflowStep = struct {
+    run: []const u8,
+    step: u32,
+    verb: journal.Verb,
+    state: journal.State,
+    reason: []const u8,
+};
+
+fn failed_step_reason(
+    arena: std.mem.Allocator,
+    cause: journal.Cause,
+    result_text: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    if (result_text.len > 0) {
+        if (std.json.parseFromSliceLeaky(
+            struct { @"error": []const u8 = "" },
+            arena,
+            result_text,
+            .{ .ignore_unknown_fields = true },
+        )) |parsed| {
+            if (parsed.@"error".len > 0) return parsed.@"error";
+        } else |_| {}
+    }
+    const cause_name = cause.to_sql();
+    if (cause_name.len > 0) return try arena.dupe(u8, cause_name);
+    return "";
+}
+
+fn workflow_step_table_exists(db: store.Db) db_module.Error!bool {
+    var exists = try db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workflow_step'",
+    );
+    defer exists.finalize();
+    return try exists.step();
+}
+
+/// Loads the last `workflow_step` row per run in one query for an info batch.
+/// A `project.db` without `workflow_step` returns an empty slice.
+pub fn load_workflow_steps(
+    arena: std.mem.Allocator,
+    db: store.Db,
+) ReadError![]const WorkflowStep {
+    if (!try workflow_step_table_exists(db)) return &.{};
+    var statement = try db.prepare(
+        \\SELECT s.run, s.n, s.verb, s.state, s.cause, coalesce(s.result, '')
+        \\ FROM workflow_step s
+        \\ JOIN (SELECT run, max(n) AS max_n FROM workflow_step GROUP BY run) last
+        \\   ON s.run = last.run AND s.n = last.max_n
+        \\ LIMIT ?1
+    );
+    defer statement.finalize();
+    try statement.bind_int(1, LIVE_RUNS_MAX);
+    var steps: std.ArrayList(WorkflowStep) = .empty;
+    var rows: u32 = 0;
+    while (rows < LIVE_RUNS_MAX and try statement.step()) : (rows += 1) {
+        const verb = std.meta.stringToEnum(journal.Verb, statement.column_text(2)) orelse
+            continue;
+        const state = std.meta.stringToEnum(journal.State, statement.column_text(3)) orelse
+            continue;
+        const cause = journal.Cause.from_sql(statement.column_text(4)) catch .none;
+        const step_n_raw = statement.column_int(1);
+        const step_n: u32 = if (step_n_raw > 0) @intCast(step_n_raw) else 0;
+        const reason = if (state == .failed)
+            try failed_step_reason(arena, cause, statement.column_text(5))
+        else
+            "";
+        try steps.append(arena, .{
+            .run = try arena.dupe(u8, statement.column_text(0)),
+            .step = step_n,
+            .verb = verb,
+            .state = state,
+            .reason = reason,
+        });
+    }
+    return steps.items;
+}
+
+/// Loads the wire `WorkerWorkflow` for one workflow run from `project.db`.
+pub fn load_workflow_for_run(
+    arena: std.mem.Allocator,
+    db: store.Db,
+    run: *const Run,
+) ReadError!?protocol.WorkerWorkflow {
+    if (run.role != .workflow) return null;
+    if (!try workflow_step_table_exists(db)) {
+        return if (run.workflow_name.len > 0) .{ .name = run.workflow_name } else null;
+    }
+    var statement = try db.prepare(
+        \\SELECT n, verb, state, cause, coalesce(result, '')
+        \\ FROM workflow_step WHERE run = ?1 ORDER BY n DESC LIMIT 1
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, run.id);
+    if (!try statement.step()) {
+        return if (run.workflow_name.len > 0) .{ .name = run.workflow_name } else null;
+    }
+    const verb = std.meta.stringToEnum(journal.Verb, statement.column_text(1)) orelse {
+        return if (run.workflow_name.len > 0) .{ .name = run.workflow_name } else null;
+    };
+    const state = std.meta.stringToEnum(journal.State, statement.column_text(2)) orelse {
+        return if (run.workflow_name.len > 0) .{ .name = run.workflow_name } else null;
+    };
+    const cause = journal.Cause.from_sql(statement.column_text(3)) catch .none;
+    const step_n_raw = statement.column_int(0);
+    const step_n: u32 = if (step_n_raw > 0) @intCast(step_n_raw) else 0;
+    const reason = if (state == .failed)
+        try failed_step_reason(arena, cause, statement.column_text(4))
+    else
+        "";
+    return .{
+        .name = run.workflow_name,
+        .step = step_n,
+        .verb = @tagName(verb),
+        .state = @tagName(state),
+        .reason = reason,
+    };
+}
+
+/// Builds `WorkerWorkflow` for `run` from the batch's `steps`; null for non-workflow runs.
+pub fn workflow_of(steps: []const WorkflowStep, run: *const Run) ?protocol.WorkerWorkflow {
+    if (run.role != .workflow) return null;
+    for (steps) |*step| {
+        if (std.mem.eql(u8, step.run, run.id)) {
+            return .{
+                .name = run.workflow_name,
+                .step = step.step,
+                .verb = @tagName(step.verb),
+                .state = @tagName(step.state),
+                .reason = step.reason,
+            };
+        }
+    }
+    return if (run.workflow_name.len > 0) .{ .name = run.workflow_name } else null;
 }
 
 /// Loads one worker's plan summary from `planner_db` (best effort; null when unavailable).
@@ -240,11 +379,19 @@ pub fn read_workers_db(
     }
     if (decoded.items.len > LIVE_RUNS_MAX) return error.TooManyRuns;
 
+    var has_workflow = false;
+    for (decoded.items) |*run| {
+        if (run.role == .workflow) {
+            has_workflow = true;
+            break;
+        }
+    }
+    const wf_steps = if (has_workflow) try load_workflow_steps(arena, db) else &.{};
     const out = try arena.alloc(protocol.WorkerInfo, decoded.items.len);
     for (decoded.items, out) |*run, *slot| {
         const depth = depth_in_slice(decoded.items, run);
         const summary = load_plan_summary(arena, planner_db, run.plan, run.step);
-        slot.* = from_run(arena, run, depth, summary);
+        slot.* = from_run(arena, run, depth, summary, workflow_of(wf_steps, run));
     }
     return out;
 }
@@ -301,7 +448,7 @@ test "workers info: from_run maps role, phase, reason, needs_you, paused, held, 
         .steps_total = 4,
         .steps_done = 1,
     };
-    const info = from_run(arena, &child_run, depth, summary);
+    const info = from_run(arena, &child_run, depth, summary, null);
     try testing.expectEqualStrings("yw_child", info.session);
     try testing.expectEqualStrings("reviewer", info.role);
     try testing.expectEqualStrings("reviewer", info.agent);
@@ -441,7 +588,7 @@ test "workers info: from_run carries effort on the wire" {
         .model = "anthropic/claude-opus-5-5",
         .thinking = .medium,
     };
-    const info = from_run(arena, &with_effort, 0, null);
+    const info = from_run(arena, &with_effort, 0, null, null);
     try testing.expectEqual(protocol.WorkerEffort.medium, info.effort);
     var encoded_out: std.Io.Writer.Allocating = .init(arena);
     try codec.encode(&encoded_out.writer, info);
@@ -456,9 +603,121 @@ test "workers info: from_run carries effort on the wire" {
         .model = "anthropic/claude-opus-5-5",
         .thinking = .unset,
     };
-    const unset_info = from_run(arena, &without_effort, 0, null);
+    const unset_info = from_run(arena, &without_effort, 0, null, null);
     try testing.expectEqual(@as(?protocol.WorkerEffort, null), unset_info.effort);
     var unset_out: std.Io.Writer.Allocating = .init(arena);
     try codec.encode(&unset_out.writer, unset_info);
     try testing.expect(std.mem.find(u8, unset_out.written(), "\"effort\"") == null);
+}
+
+test "workers info: workflow run carries name, step, verb and state of its last row" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [256]u8 = undefined;
+    const path = try test_db_path(&buffer, &tmp);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, path, .read_write, &refusal);
+    defer db.close();
+
+    try put_test_run(db, "s_wf", .{
+        .id = "yw_wf1",
+        .parent = "sup:s_wf",
+        .state = .running,
+        .role = .workflow,
+        .workflow_name = "deploy",
+    }, 1);
+    const s1 = try journal.journal_begin(db, "yw_wf1", .code, "{}", 10);
+    try journal.journal_end(db, s1, .{ .done = "{\"ok\":true}" }, 20);
+    _ = try journal.journal_begin(db, "yw_wf1", .check, "{}", 30);
+
+    const workers = try read_workers_db(arena, path, null, "s_wf");
+    try testing.expectEqual(@as(usize, 1), workers.len);
+    const wf = workers[0].workflow orelse return error.MissingWorkflow;
+    try testing.expectEqualStrings("deploy", wf.name);
+    try testing.expectEqual(@as(u32, 2), wf.step);
+    try testing.expectEqualStrings("check", wf.verb);
+    try testing.expectEqualStrings("running", wf.state);
+    try testing.expectEqualStrings("", wf.reason);
+}
+
+test "workers info: failed workflow step carries its reason" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [256]u8 = undefined;
+    const path = try test_db_path(&buffer, &tmp);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, path, .read_write, &refusal);
+    defer db.close();
+
+    try put_test_run(db, "s_wf", .{
+        .id = "yw_wf_err",
+        .parent = "sup:s_wf",
+        .state = .running,
+        .role = .workflow,
+        .workflow_name = "review",
+    }, 1);
+    const s1 = try journal.journal_begin(db, "yw_wf_err", .check, "{}", 10);
+    const fail_json = "{\"ok\":false,\"error\":\"the check failed\"}";
+    try journal.journal_end(db, s1, .{
+        .failed = .{ .cause = .@"error", .result = fail_json },
+    }, 20);
+
+    try put_test_run(db, "s_wf", .{
+        .id = "yw_wf_cause",
+        .parent = "sup:s_wf",
+        .state = .running,
+        .role = .workflow,
+        .workflow_name = "gate",
+    }, 2);
+    const s2 = try journal.journal_begin(db, "yw_wf_cause", .gate, "{}", 20);
+    try journal.journal_end(db, s2, .{
+        .failed = .{ .cause = .host_restart, .result = "{}" },
+    }, 30);
+
+    const workers = try read_workers_db(arena, path, null, "s_wf");
+    try testing.expectEqual(@as(usize, 2), workers.len);
+    const wf_err = workers[0].workflow orelse return error.MissingWorkflow;
+    try testing.expectEqualStrings("review", wf_err.name);
+    try testing.expectEqual(@as(u32, 1), wf_err.step);
+    try testing.expectEqualStrings("check", wf_err.verb);
+    try testing.expectEqualStrings("failed", wf_err.state);
+    try testing.expectEqualStrings("the check failed", wf_err.reason);
+
+    const wf_cause = workers[1].workflow orelse return error.MissingWorkflow;
+    try testing.expectEqualStrings("gate", wf_cause.name);
+    try testing.expectEqual(@as(u32, 1), wf_cause.step);
+    try testing.expectEqualStrings("gate", wf_cause.verb);
+    try testing.expectEqualStrings("failed", wf_cause.state);
+    try testing.expectEqualStrings("host_restart", wf_cause.reason);
+}
+
+test "workers info: non-workflow run has no workflow field" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [256]u8 = undefined;
+    const path = try test_db_path(&buffer, &tmp);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, path, .read_write, &refusal);
+    defer db.close();
+
+    try put_test_run(db, "s_plain", .{
+        .id = "yw_plain",
+        .parent = "sup:s_plain",
+        .state = .running,
+        .role = .worker,
+    }, 1);
+    _ = try journal.journal_begin(db, "yw_plain", .check, "{}", 10);
+
+    const workers = try read_workers_db(arena, path, null, "s_plain");
+    try testing.expectEqual(@as(usize, 1), workers.len);
+    try testing.expectEqual(@as(?protocol.WorkerWorkflow, null), workers[0].workflow);
 }

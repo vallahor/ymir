@@ -2954,6 +2954,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "review",
         "msg",
         "query",
+        "changes",
         "me",
         "parent",
         "children",
@@ -2976,6 +2977,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "backlog",
         "branch",
         "request",
+        "workflow",
     };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -2999,9 +3001,11 @@ test "codemode helpers: the coordination helpers bind through the interface pass
             .decision => "{what='x',why='x',evidence='x'}",
             .step_done => "{step=1}",
             .done, .report => "{status='pass'}",
+            .workflow => "{code='return 1'}",
             else => "{}",
         };
-        const source = try arena.print("return select(2, pcall({s}, {s}))", .{ name, args });
+        const target = if (helper == .workflow) "workflow.run" else name;
+        const source = try arena.print("return select(2, pcall({s}, {s}))", .{ target, args });
         const result = try codemode.run(
             testing.allocator,
             arena,
@@ -3063,6 +3067,45 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "start " ++
             "{\"lessons\":\"off\",\"model\":\"m/x\",\"name\":\"builder\",\"task\":\"build " ++
             "it\",\"worktree\":false}",
+        desk.seen,
+    );
+    // workflow.run and workflow.resume route through coordination helper .workflow.
+    const wf_run = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "local r = workflow.run{code='return 1', name='deploy', args={env='prod'}} return r.id",
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(!wf_run.failed);
+    try testing.expectEqualStrings(
+        "workflow " ++
+            "{\"action\":\"run\",\"args\":{\"env\":\"prod\"}," ++
+            "\"code\":\"return 1\",\"name\":\"deploy\"}",
+        desk.seen,
+    );
+    const wf_res = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "local r = workflow.resume{ref='deploy'} return r.id",
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(!wf_res.failed);
+    try testing.expectEqualStrings(
+        "workflow {\"action\":\"resume\",\"ref\":\"deploy\"}",
+        desk.seen,
+    );
+    const wf_patch = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "local r = workflow.patch{run='deploy', code='return 2'} return r.id",
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(!wf_patch.failed);
+    try testing.expectEqualStrings(
+        "workflow {\"action\":\"patch\",\"code\":\"return 2\",\"run\":\"deploy\"}",
         desk.seen,
     );
 }
@@ -3270,7 +3313,9 @@ test "codemode helpers: done{} checks its fields and status before the coordinat
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
     const fields = "fields: status, summary, text, checks, issues, not_checked, red_green, " ++
-        "red_green_verify\nform: done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
+        "red_green_verify, text_changes, cause, answer, findings, open_questions, doc_path, " ++
+        "slices, decisions_needed, verdict, blockers, notes, criteria, rework\nform: " ++
+        "done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
         "checks={{cmd=\"./test.sh\", exit=0}} or {{n=1, pass=true}}, issues={\"...\"}, " ++
         "not_checked={\"...\"}}";
     const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
@@ -3312,7 +3357,10 @@ test "codemode helpers: report, worker and db take the reference forms and refus
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
     const report_fields = "fields: status, summary, text, checks, issues, not_checked, " ++
-        "red_green, red_green_verify\nform: report{status=\"pass\"|\"issues\"|\"blocked\", " ++
+        "red_green, red_green_verify, text_changes, cause, answer, findings, open_questions, " ++
+        "doc_path, slices, decisions_needed, verdict, blockers, notes, criteria, rework\n" ++
+        "form: " ++
+        "report{status=\"pass\"|\"issues\"|\"blocked\", " ++
         "summary=\"...\", checks={{cmd=\"./test.sh\", exit=0}, ...} or " ++
         "{\"./test.sh exit 0\", ...}, issues={\"...\"}, not_checked={\"...\"}}";
     const db_needs_sql = "db: sql is required (one SELECT, or schema=true); fields: name, sql, " ++
@@ -6926,4 +6974,98 @@ test "start contract: names agent with worker and supervisor" {
     );
     try testing.expect(!s.failed);
     try testing.expect(std.mem.find(u8, s.text, "agent?:\"worker\"|\"supervisor\"") != null);
+}
+
+test "workflow W2 help and contract: signature and contract golden" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cat: StepsPolicyCatalog = .{ .arena = arena };
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    const sig = try codemode.run(
+        testing.allocator,
+        arena,
+        cat.catalog(),
+        "return signature('workflow')",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!sig.failed);
+    const expected_sig =
+        "workflow.run{code:string | path:string, name?:string, args?:any} -> " ++
+        "{run:string, text:string}; workflow.resume{ref:string} -> {run:string, text:string}." ++
+        "\nAs data (fields, required ones, return modes): contract(\"workflow\")." ++
+        "\n\nBindings: args, subagent.start{task, kind?, name?, model?, worktree?, group?, " ++
+        "of?, scout?, scout_skip?}, wait{runs?}, sleep{ms}, state.mail{}." ++
+        "\nReplay rule: a program must call the same steps in the same order; " ++
+        "reads of state are not steps." ++
+        "\nExamples (also under examples/workflows/):\n" ++
+        \\-- simple (examples/workflows/simple.lua):
+        \\local c = subagent.start{
+        \\  task = args.task or "implement change", kind = "code", scout_skip = "example",
+        \\}
+        \\local w = wait{runs = {c.run}}
+        \\return w.runs[1].result
+        \\-- intermediate (examples/workflows/review_loop.lua):
+        \\local c = subagent.start{
+        \\  task = args.task or "implement", kind = "code", scout_skip = "example",
+        \\}
+        \\local w = wait{runs = {c.run}}
+        \\local r = subagent.start{
+        \\  task = "review " .. c.run, kind = "review", of = c.run, scout_skip = "example",
+        \\}
+        \\local rw = wait{runs = {r.run}}
+        \\if rw.runs[1].result:find("changes", 1, true) then
+        \\  local f = subagent.start{task = "rework", kind = "fix", scout_skip = "example"}
+        \\  return wait{runs = {f.run}}.runs[1].result
+        \\end
+        \\return w.runs[1].result
+        \\-- advanced (examples/workflows/parallel_lanes.lua):
+        \\local a = subagent.start{
+        \\  task = args.a or "lane A", kind = "code", scout_skip = "example",
+        \\}
+        \\local b = subagent.start{
+        \\  task = args.b or "lane B", kind = "code", scout_skip = "example",
+        \\}
+        \\local w = wait{runs = {a.run, b.run}}
+        \\return w.runs[1].result .. "; " .. w.runs[2].result
+        ;
+    try testing.expectEqualStrings(expected_sig, sig.text);
+
+    const sig_run = try codemode.run(
+        testing.allocator,
+        arena,
+        cat.catalog(),
+        "return signature('workflow.run')",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!sig_run.failed);
+    try testing.expect(std.mem.find(u8, sig_run.text, "examples/workflows/simple.lua") != null);
+    try testing.expect(
+        std.mem.find(u8, sig_run.text, "examples/workflows/review_loop.lua") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, sig_run.text, "examples/workflows/parallel_lanes.lua") != null,
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        sig_run.text,
+        "a program must call the same steps in the same order; reads of state are not steps",
+    ) != null);
+
+    const con = try codemode.run(
+        testing.allocator,
+        arena,
+        cat.catalog(),
+        "return contract('workflow.run')",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!con.failed);
+    try testing.expectEqualStrings(
+        \\workflow.run args 1 (helper check): {code, name?, args?}
+        \\workflow.run args 2 (helper check): {path, name?, args?}
+        \\workflow.run returns data (always): {run, text}
+    ,
+        con.text,
+    );
 }

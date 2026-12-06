@@ -488,6 +488,16 @@ pub const in_place = struct {
     pub const run_result: Object = .{ .name = "run_result", .sql =
         \\CREATE TABLE run_result (run TEXT PRIMARY KEY, at INTEGER NOT NULL, data TEXT NOT NULL)
     };
+    /// project.db: per-reader cursor for changes{}.
+    pub const changes_cursor: Object = .{ .name = "changes_cursor", .sql =
+        \\CREATE TABLE changes_cursor (reader TEXT PRIMARY KEY,
+        \\ cursor TEXT NOT NULL, at INTEGER NOT NULL)
+    };
+    /// project.db: per-reader seen commits for changes{}.
+    pub const changes_seen: Object = .{ .name = "changes_seen", .sql =
+        \\CREATE TABLE changes_seen (reader TEXT NOT NULL, sha TEXT NOT NULL,
+        \\ first_seen_ms INTEGER NOT NULL, PRIMARY KEY (reader, sha))
+    };
     /// project.db: a worker's test record; `run_test_run` goes with it.
     pub const run_test: Object = .{ .name = "run_test", .sql =
         \\CREATE TABLE run_test (run TEXT NOT NULL, at INTEGER NOT NULL, data TEXT NOT NULL)
@@ -593,6 +603,24 @@ pub const in_place = struct {
     };
     pub const created_path_run: Object = .{ .name = "created_path_run", .sql =
         \\CREATE INDEX created_path_run ON created_path (run, removed_at)
+    };
+    /// project.db: durable workflow step journal (server/src/workflow/journal.zig).
+    pub const workflow_step: Object = .{ .name = "workflow_step", .sql =
+        \\CREATE TABLE workflow_step (
+        \\ run TEXT NOT NULL,
+        \\ n INTEGER NOT NULL,
+        \\ verb TEXT NOT NULL,
+        \\ args_hash TEXT NOT NULL,
+        \\ input TEXT NOT NULL,
+        \\ state TEXT NOT NULL CHECK(state IN ('pending','running','done','failed')),
+        \\ child TEXT NOT NULL DEFAULT '',
+        \\ result TEXT,
+        \\ cause TEXT NOT NULL DEFAULT '',
+        \\ log TEXT NOT NULL DEFAULT '',
+        \\ attempt INTEGER NOT NULL DEFAULT 1,
+        \\ created INTEGER NOT NULL,
+        \\ ended INTEGER NOT NULL DEFAULT 0,
+        \\ PRIMARY KEY (run, n)) WITHOUT ROWID
     };
     /// project.db: the search index; only when SQLite has FTS5.
     pub const search_fts: Object = .{ .name = "search_fts", .sql =

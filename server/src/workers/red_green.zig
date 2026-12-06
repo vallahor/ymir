@@ -100,6 +100,8 @@ pub const Record = struct {
     ran: bool = true,
     /// True when recorded by `steps{}` so `done{}` verifies checks strictly.
     from_steps: bool = false,
+    /// Path to the captured check/test log file; empty when none.
+    log: []const u8 = "",
 };
 
 pub const RecordedCheck = struct {
@@ -159,7 +161,7 @@ fn remove_matching(
     }
 }
 
-fn record_cmd(arena: Allocator, record: Record) Allocator.Error![]const u8 {
+pub fn record_cmd(arena: Allocator, record: Record) Allocator.Error![]const u8 {
     const trimmed = std.mem.trim(u8, record.cmd, SPACE);
     if (trimmed.len > 0) return trimmed;
     if (record.kind != .tests and record.kind != .headless) return "";
