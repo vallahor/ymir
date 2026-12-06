@@ -408,6 +408,31 @@ fn end_text_event(
     return out.toOwnedSlice();
 }
 
+const CauseNext = union(enum) {
+    none,
+    text: []const u8,
+    resume_id,
+};
+
+const CAUSE_NEXT = std.EnumArray(run_module.EndCause, CauseNext).init(.{
+    .none = .none,
+    .done = .none,
+    .quota = .{ .text = "waits for the quota reset" },
+    .login = .{ .text = "needs a login" },
+    .overload = .resume_id,
+    .connection = .resume_id,
+    .provider = .resume_id,
+    .step_limit = .{ .text = "resume it to continue" },
+    .crash = .{ .text = "resume it" },
+    .host_restart = .{ .text = "resume it" },
+    .context_limit = .{ .text = "resume it with a handoff" },
+    .tool = .{ .text = "read its error" },
+    .other = .{ .text = "read its error" },
+    .start = .{ .text = "read its error" },
+    .cancelled = .none,
+    .limit = .none,
+});
+
 fn end_text_write(
     w: *std.Io.Writer,
     run: *const Run,
@@ -467,8 +492,19 @@ fn end_text_write(
     if (status.phase != .done) {
         try w.writeAll("\n\nStatus: ");
         try Status.write_text(w, run, status);
-        const next = Status.next(status.reason);
-        if (next.len != 0) try w.print("\nNext: {s}", .{next});
+        if (status.phase == .failed) {
+            switch (CAUSE_NEXT.get(run.cause)) {
+                .none => {},
+                .text => |next| try w.print("\nNext: {s}", .{next}),
+                .resume_id => try w.print(
+                    "\nNext: resume it: worker{{action=\"resume\", id=\"{s}\"}}",
+                    .{run.id},
+                ),
+            }
+        } else {
+            const next = Status.next(status.reason);
+            if (next.len != 0) try w.print("\nNext: {s}", .{next});
+        }
         lines = true;
     }
     if (evidence) |report| {
@@ -4085,8 +4121,7 @@ test "workers scheduler: a tick adopts the live rows that no entry holds; a runn
                 "its agent is gone) · cause crash\n\nIt was temporary: not restarted.\n" ++
                 "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
                 "subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
-                "Status: failed: crash\nNext: read its error; resume it once the cause is fixed, " ++
-                "or do the task another way\n\n",
+                "Status: failed: crash\nNext: resume it\n\n",
             mails[0].text,
         );
     }
@@ -4163,8 +4198,7 @@ test "workers scheduler: recovered host loss tells the parent why the process is
             "\n\nIt was temporary: not restarted.\n" ++
             "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
             "subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
-            "Status: failed: host_restart\nNext: read its error; resume it once the cause " ++
-            "is fixed, or do the task another way\n\n",
+            "Status: failed: host_restart\nNext: resume it\n\n",
         mails[0].text,
     );
 }
@@ -4193,8 +4227,7 @@ test "workers scheduler: the parent and monitor hear only the crash that stays d
             "once what kills it is fixed, or do its task another way.\n" ++
             "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
             "subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
-            "Status: failed: crash\nNext: read its error; resume it once the cause is fixed, " ++
-            "or do the task another way\n\n",
+            "Status: failed: crash\nNext: resume it\n\n",
         mails[0].text,
     );
     const down = try db_module.mail_take(rig.t.db, testing.allocator, "yw_monitor", 10);
@@ -4814,7 +4847,70 @@ test "workers scheduler: a step limit end notice names step_limit and not provid
     try testing.expect(std.mem.find(u8, notice, "· cause step_limit") != null);
     try testing.expect(std.mem.find(u8, notice, "Status: failed: step_limit") != null);
     try testing.expect(
-        std.mem.find(u8, notice, "Next: resume it to continue (worker resume)") != null,
+        std.mem.find(u8, notice, "Next: resume it to continue\n") != null,
     );
     try testing.expect(std.mem.find(u8, notice, "provider") == null);
+}
+
+test "workers scheduler: child end mail names cause and deterministic next step" {
+    const Case = struct {
+        cause: run_module.EndCause,
+        state: run_module.State = .failed,
+        next: ?[]const u8,
+    };
+    const cases = [_]Case{
+        .{ .cause = .quota, .next = "waits for the quota reset" },
+        .{ .cause = .login, .next = "needs a login" },
+        .{ .cause = .overload, .next = "resume it: worker{action=\"resume\", id=\"yw_c\"}" },
+        .{ .cause = .connection, .next = "resume it: worker{action=\"resume\", id=\"yw_c\"}" },
+        .{ .cause = .provider, .next = "resume it: worker{action=\"resume\", id=\"yw_c\"}" },
+        .{ .cause = .step_limit, .next = "resume it to continue" },
+        .{ .cause = .crash, .state = .died, .next = "resume it" },
+        .{ .cause = .host_restart, .state = .died, .next = "resume it" },
+        .{ .cause = .context_limit, .next = "resume it with a handoff" },
+        .{ .cause = .tool, .next = "read its error" },
+        .{ .cause = .other, .next = "read its error" },
+        .{ .cause = .start, .next = "read its error" },
+        .{ .cause = .cancelled, .state = .cancelled, .next = null },
+        .{ .cause = .limit, .state = .cancelled, .next = null },
+    };
+    for (cases) |case| {
+        var run: Run = .{
+            .id = "yw_c",
+            .state = case.state,
+            .cause = case.cause,
+            .@"error" = "boom",
+        };
+        if (case.cause == .overload) {
+            run.retries.counts[@backingInt(run_module.EndCause.overload)] = 2;
+        }
+        const event = child_end_event(testing.allocator, &run);
+        const notice = try end_text_event(
+            testing.allocator,
+            &run,
+            event,
+            .{},
+            "",
+            "",
+            false,
+            .{},
+        );
+        defer testing.allocator.free(notice);
+        if (case.cause != .cancelled) {
+            const want_cause = try std.fmt.allocPrint(
+                testing.allocator,
+                " · cause {t}",
+                .{case.cause},
+            );
+            defer testing.allocator.free(want_cause);
+            try testing.expect(std.mem.find(u8, notice, want_cause) != null);
+        }
+        if (case.next) |want| {
+            const line = try std.fmt.allocPrint(testing.allocator, "\nNext: {s}\n", .{want});
+            defer testing.allocator.free(line);
+            try testing.expect(std.mem.find(u8, notice, line) != null);
+        } else {
+            try testing.expect(std.mem.find(u8, notice, "\nNext: ") == null);
+        }
+    }
 }

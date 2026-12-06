@@ -3438,8 +3438,19 @@ fn look_activity(
         if (child.name.len == 0) child.id else child.name, child.state,
     });
     if (result) |filed| try writer.print(" · result {s}", .{filed.status});
+    if (show_end_cause(run)) try writer.print(" · cause {t}", .{run.cause});
     x.line = out.written();
     return x;
+}
+
+fn show_end_cause(run: *const run_module.Run) bool {
+    return switch (run.state) {
+        .failed, .died, .cancelled => switch (run.cause) {
+            .none, .done => false,
+            else => true,
+        },
+        .queued, .running, .sleeping, .done => false,
+    };
 }
 
 fn native_worker(
@@ -7756,6 +7767,7 @@ fn run_line_write(
     if (task_line.len > task_max) {
         try w.print(" · {s}…", .{task_line[0..task_max]});
     } else try w.print(" · {s}", .{task_line});
+    if (show_end_cause(run)) try w.print(" · cause {t}", .{run.cause});
 }
 
 /// What worker{} status adds to a run's line: its cleanup state and why, its worktree and
@@ -8807,6 +8819,96 @@ test "worker look: the activity line and the brief give the reference text" {
     const nobody = try native_worker(&coordination, arena, nobody_args);
     try testing.expect(nobody.failed);
     try testing.expect(std.mem.find(u8, nobody.text, "no worker nobody") != null);
+}
+
+test "worker look: failed, died and cancelled activity and status lines end with cause" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var clock: clock_module.FakeClock = .{ .wall = 61_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .root = "/p",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
+    });
+    defer coordination.deinit();
+    const runs = [_]run_module.Run{
+        .{
+            .id = "yw_ov",
+            .parent = "sup:s_1",
+            .state = .failed,
+            .cause = .overload,
+            .task = "work",
+            .created_ms = 1_000,
+            .ended_ms = 2_000,
+        },
+        .{
+            .id = "yw_died",
+            .parent = "sup:s_1",
+            .state = .died,
+            .cause = .crash,
+            .task = "work",
+            .created_ms = 1_000,
+            .ended_ms = 2_000,
+        },
+        .{
+            .id = "yw_can",
+            .parent = "sup:s_1",
+            .state = .cancelled,
+            .cause = .limit,
+            .task = "work",
+            .created_ms = 1_000,
+            .ended_ms = 2_000,
+        },
+        .{
+            .id = "yw_done",
+            .parent = "sup:s_1",
+            .state = .done,
+            .cause = .done,
+            .task = "work",
+            .created_ms = 1_000,
+            .ended_ms = 2_000,
+        },
+        .{
+            .id = "yw_none",
+            .parent = "sup:s_1",
+            .state = .failed,
+            .cause = .none,
+            .task = "work",
+            .created_ms = 1_000,
+            .ended_ms = 2_000,
+        },
+    };
+    for (runs) |item| try db_module.run_put(coordination.db, gpa, &item, "s_1", "");
+
+    const cases = [_]struct { id: []const u8, suffix: []const u8 }{
+        .{ .id = "yw_ov", .suffix = " · cause overload" },
+        .{ .id = "yw_died", .suffix = " · cause crash" },
+        .{ .id = "yw_can", .suffix = " · cause limit" },
+        .{ .id = "yw_done", .suffix = "" },
+        .{ .id = "yw_none", .suffix = "" },
+    };
+    for (cases) |case| {
+        const act_args = try arena.print("{{\"action\":\"activity\",\"id\":\"{s}\"}}", .{case.id});
+        const act = try native_worker(&coordination, arena, act_args);
+        try testing.expect(!act.failed);
+        const act_first = act.text[0 .. std.mem.findScalar(u8, act.text, '\n') orelse act.text.len];
+        const st_args = try arena.print("{{\"action\":\"status\",\"id\":\"{s}\"}}", .{case.id});
+        const st = try native_worker(&coordination, arena, st_args);
+        try testing.expect(!st.failed);
+        const st_first = st.text[0 .. std.mem.findScalar(u8, st.text, '\n') orelse st.text.len];
+        if (case.suffix.len > 0) {
+            try testing.expect(std.mem.endsWith(u8, act_first, case.suffix));
+            try testing.expect(std.mem.endsWith(u8, st_first, case.suffix));
+        } else {
+            try testing.expect(std.mem.find(u8, act_first, " · cause ") == null);
+            try testing.expect(std.mem.find(u8, st_first, " · cause ") == null);
+        }
+    }
 }
 
 test "runner coordination: plan create, the family and worker give the reference results" {

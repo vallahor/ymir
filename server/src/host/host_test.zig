@@ -3529,8 +3529,7 @@ fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
                 " · cause crash\n\nIt was temporary: not restarted.\n" ++
                 "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
                 "subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
-                "Status: failed: crash\nNext: read its error; resume it once the cause is fixed, " ++
-                "or do the task another way\n\n",
+                "Status: failed: crash\nNext: resume it\n\n",
             .{fixture.reason},
         );
         for (0..bell_waits_max) |_| {

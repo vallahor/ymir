@@ -6158,7 +6158,8 @@ test "runner process: a dead provider fails the worker at once with libcurl's te
 const PROVIDER_END_USAGE = "Usage: 0 turns, 0 tokens, ";
 const PROVIDER_END_COST = "; answer cost own: cost unknown; subtree: cost unknown " ++
     "(excludes summaries and keepwarm)";
-const PROVIDER_END_NEXT = "Next: fix the provider (login, quota, network), then worker resume\n\n";
+const PROVIDER_END_NEXT =
+    "Next: resume it: worker{action=\"resume\", id=\"yw_provider\"}\n\n";
 
 test "runner process: the receiver tells the parent of a quota end and does not resume it" {
     try test_worker_provider_end(.{
@@ -6173,7 +6174,8 @@ test "runner process: the receiver tells the parent of a quota end and does not 
             "HTTP 429: busy [quota: usage limit reached, resets 2027-01-15 08:00 UTC " ++
             "(in 16 min)]) " ++
             "· cause quota\n" ++ PROVIDER_END_USAGE ++ "0 s active" ++
-            PROVIDER_END_COST ++ "\n\nStatus: failed: provider (quota)\n" ++ PROVIDER_END_NEXT,
+            PROVIDER_END_COST ++ "\n\nStatus: failed: provider (quota)\n" ++
+            "Next: waits for the quota reset\n\n",
     });
 }
 
