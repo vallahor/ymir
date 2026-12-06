@@ -5950,6 +5950,10 @@ test "reviewer policy B1: declared check requires exact argv" {
         "printf PASS -f=a{b,c}",
         "printf PASS -f=~root",
         "printf CHECK -fplugin=x",
+        // A line continuation joins words in bash; the lexer must join them too.
+        "printf CHECK \"\"\\\n-fplugin=x",
+        "printf CHECK \"\\\n\"-fplugin=x",
+        "printf CHECK \"\"\\\n",
     };
     for (denied_cmds) |cmd| {
         const script = try arena.print(

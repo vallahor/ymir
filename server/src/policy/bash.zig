@@ -316,7 +316,8 @@ const Lexer = struct {
                     lexer.at += 1;
                     while (lexer.at < text.len and text[lexer.at] != '"') {
                         if (text[lexer.at] == '\\' and lexer.at + 1 < text.len) {
-                            try out.append(arena, text[lexer.at + 1]);
+                            // Bash removes `\` + newline in double quotes: a line join.
+                            if (text[lexer.at + 1] != '\n') try out.append(arena, text[lexer.at + 1]);
                             lexer.at += 2;
                             continue;
                         }
@@ -327,7 +328,10 @@ const Lexer = struct {
                     lexer.at = @min(lexer.at + 1, text.len);
                 },
                 '\\' => {
-                    if (lexer.at + 1 < text.len) try out.append(arena, text[lexer.at + 1]);
+                    // Bash removes an unquoted `\` + newline: the word goes on after it.
+                    if (lexer.at + 1 < text.len and text[lexer.at + 1] != '\n') {
+                        try out.append(arena, text[lexer.at + 1]);
+                    }
                     lexer.at += 2;
                 },
                 else => {
@@ -1580,6 +1584,16 @@ test "bash parse: simple commands, redirects and writers" {
     try expect_action(parsed, .file_write, "/p/b/c");
     try expect_action(parsed, .file_write, "/p/log");
     try testing.expect(parsed.hard_lock == null);
+}
+
+test "bash parse: a line continuation inside a word joins it as bash does" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const context: Context = .{ .cwd = "/p", .home = "/h" };
+    const unquoted = try parse(arena.allocator(), "cp a \"\"\\\n/abs/out", context);
+    try expect_action(unquoted, .file_write, "/abs/out");
+    const quoted = try parse(arena.allocator(), "cp a \"\\\n\"/abs/two", context);
+    try expect_action(quoted, .file_write, "/abs/two");
 }
 
 test "bash parse: nested texts and wrappers" {
