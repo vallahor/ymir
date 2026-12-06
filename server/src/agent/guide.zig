@@ -19,6 +19,7 @@ const phase_module = @import("guide_phase.zig");
 const composite_module = @import("guide_composite.zig");
 const types = @import("../providers/types.zig");
 const tree_print = @import("tree_print.zig");
+const git_run = @import("../git/run.zig");
 const helpers = @import("../codemode/helpers.zig");
 const effort_escalate = @import("effort_escalate.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
@@ -255,7 +256,11 @@ pub fn turn(
     // Off: the batch still gives its outcome to the effort escalation.
     if (!guide.pieces.contains(.guide)) return "";
     if (guide.print) |before| {
-        try guide.shell_change(&ops, arena, context, before);
+        if (try guide.shell_change(&ops, arena, context, before)) {
+            state.reset_baseline();
+            guide.mutated = false;
+            guide.failed = false;
+        }
         // The next batch's baseline, this batch's changes in it.
         guide.print = try guide.tree(context.io, context.cwd).take(guide.gpa, .{});
     }
@@ -340,10 +345,11 @@ pub fn hints(
 
 /// A file change no edit explains. In git it is a change a command made: after the last
 /// call that may make one. Outside git a build's outputs change the files too: before the
-/// first such call, so a run that passes still verifies.
+/// first such call, so a run that passes still verifies. Returns true when a git operation
+/// moved HEAD and the verification baseline should reset.
 fn shell_change(guide: *Guide, ops: *std.ArrayList(
     phase_module.Op,
-), arena: Allocator, context: Context, before: tree_print.Print) error{OutOfMemory}!void {
+), arena: Allocator, context: Context, before: tree_print.Print) error{OutOfMemory}!bool {
     var mutated = false;
     var first_shell: ?usize = null;
     var last_shell: ?usize = null;
@@ -353,8 +359,13 @@ fn shell_change(guide: *Guide, ops: *std.ArrayList(
         if (first_shell == null) first_shell = index;
         last_shell = index;
     }
-    const last = last_shell orelse return;
-    if (mutated or !try guide.tree(context.io, context.cwd).differs(guide.gpa, before)) return;
+    const last = last_shell orelse return false;
+    switch (try guide.tree(context.io, context.cwd).diff(guide.gpa, before)) {
+        .unchanged => return false,
+        .head_moved => return true,
+        .changed => {},
+    }
+    if (mutated) return false;
     const at = if (ops.items[last].gate and !ops.items[last].failed)
         last
     else if (before.git)
@@ -362,6 +373,7 @@ fn shell_change(guide: *Guide, ops: *std.ArrayList(
     else
         first_shell.?;
     try ops.insert(arena, at, .{ .kind = .mutation });
+    return false;
 }
 
 const Lines = struct { hint: []const u8, edits: []const u8 };
@@ -956,13 +968,21 @@ fn operation(
             break schema.guide_role;
     } else types.GuideRole.ordinary;
     switch (role) {
-        .ordinary => return phase_module.op_of(
-            arena,
-            context.cwd,
-            call.name,
-            call.args,
-            call.failed,
-        ),
+        .ordinary => {
+            const op = try phase_module.op_of(
+                arena,
+                context.cwd,
+                call.name,
+                call.args,
+                call.failed,
+            );
+            if (op.kind == .mutation and op.path.len > 0 and context.cwd.len > 0 and
+                try guide.is_git_ignored(arena, context.io, context.cwd, op.path))
+            {
+                return .{};
+            }
+            return op;
+        },
         .mcp_read => return .{},
         .plugin, .mcp_write, .mcp_idempotent => {
             const key = try arena.print("{s} {s}", .{ call.name, call.args });
@@ -980,9 +1000,50 @@ fn operation(
     }
 }
 
+fn is_git_ignored(
+    guide: *const Guide,
+    arena: Allocator,
+    io: std.Io,
+    cwd: []const u8,
+    path: []const u8,
+) error{OutOfMemory}!bool {
+    const res = try git_run.run(
+        arena,
+        io,
+        guide.git_env,
+        cwd,
+        &.{ "check-ignore", "-q", "--", path },
+        64,
+    );
+    if (!res.success) return false;
+    // If `cwd` itself is ignored by an enclosing repo (e.g. a temp folder under .zig-cache),
+    // paths inside it are not ignored by this checkout.
+    const top = try git_run.run(
+        arena,
+        io,
+        guide.git_env,
+        cwd,
+        &.{ "rev-parse", "--show-toplevel" },
+        4096,
+    );
+    if (!top.success) return false;
+    const root = std.mem.trim(u8, top.output, " \t\r\n");
+    const clean_cwd = std.mem.trimEnd(u8, cwd, "/");
+    if (eql(root, clean_cwd)) return true;
+    const cwd_ignored = try git_run.run(
+        arena,
+        io,
+        guide.git_env,
+        root,
+        &.{ "check-ignore", "-q", "--", clean_cwd },
+        64,
+    );
+    return !cwd_ignored.success;
+}
+
 /// The phase ops of a batch, in run order. A script is one op that changes nothing it names
-/// itself, then one op per nested call; a script that failed with no nested call before it is a
-/// failed verification.
+/// itself, then one op per nested call; a script that failed with no nested call before it is
+/// not a verification.
 fn ops_of(
     guide: *Guide,
     arena: Allocator,
@@ -1007,8 +1068,8 @@ fn ops_of(
             // gate{job=ID} in a later script looks at the job a gate{} started.
             var gate = std.mem.find(u8, code, "gate{") != null or
                 std.mem.find(u8, code, "gate(") != null;
-            // A script can change files through a call the guide does not see.
-            try ops.append(arena, .{ .shell = true });
+            // A script with no nested calls may still have run an unrecorded tool.
+            try ops.append(arena, .{ .shell = call.nested.len == 0 and !call.failed });
             // tests{} and headless{}: test_run's command action names the call, the bash call
             // after it is the run, and the parse action's report goes to that run.
             var prev: []const u8 = "";
@@ -1089,12 +1150,6 @@ fn ops_of(
                     }
                 }
                 try ops.append(arena, op);
-            }
-            if (call.failed and ops.items.len == 1) {
-                try ops.append(arena, .{ .kind = .verify, .failed = true, .key = try arena.print(
-                    "codemode {s}",
-                    .{code},
-                ), .text = code, .loc = loc });
             }
             continue;
         }
@@ -2657,7 +2712,7 @@ test "guide: a job lookup and plugin verify; remote annotations classify nested 
     try testing.expectEqual(kinds.len, ops.items.len);
     for (kinds, ops.items, 0..) |kind, op, i| {
         try testing.expectEqual(kind, op.kind);
-        try testing.expectEqual(i < 3, op.shell);
+        try testing.expectEqual(i < 2, op.shell);
         try testing.expectEqual(i == 7, op.failed);
     }
 }
@@ -3556,4 +3611,197 @@ test "guide single_read: off by default, fires once after two consecutive single
     try testing.expect(std.mem.find(u8, third, "The last 2 calls") == null);
     const fourth = try on.turn(arena, context, &.{script_of(&.{read_b})}, false);
     try testing.expect(std.mem.find(u8, fourth, "The last 2 calls") == null);
+}
+
+test "guide TR-7: read-only or outside-cwd bash after another writer gives no changed line" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one\n" });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    // skip: missing git binary on PATH.
+    test_git(io, cwd, &.{ "init", "-q" }) catch return error.SkipZigTest;
+    try test_git(io, cwd, &.{ "add", "-A" });
+    try test_git(io, cwd, &.{ "commit", "-q", "-m", "a" });
+
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    const context: Context = .{ .io = io, .cwd = cwd };
+    try guide.begin(io, cwd);
+
+    // Another writer changes a file; a read-only direct bash gets no changed line.
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "other writer\n" });
+    const ro_direct = [_]Call{.{ .name = "bash", .args = "{\"command\":\"ls -la\"}" }};
+    const line1 = try guide.turn(arena, context, &ro_direct, false);
+    try testing.expect(std.mem.find(u8, line1, "Changed since the last verification") == null);
+    try testing.expectEqual(phase_module.Phase.explore, guide.phase.phase);
+
+    // Another writer changes a file; a codemode script with only read-only bash gets none.
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "other writer 2\n" });
+    const ro_script = [_]Call{script_of(&.{
+        .{ .name = "bash", .args = "{\"command\":\"df -h\"}" },
+    })};
+    const line2 = try guide.turn(arena, context, &ro_script, false);
+    try testing.expect(std.mem.find(u8, line2, "Changed since the last verification") == null);
+    try testing.expectEqual(phase_module.Phase.explore, guide.phase.phase);
+
+    // A command targeting another directory outside cwd does not credit cwd changes to it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "d.txt", .data = "other writer 3\n" });
+    const other_cd = [_]Call{.{
+        .name = "bash",
+        .args = "{\"command\":\"cd /elsewhere && git merge side\"}",
+    }};
+    const line3 = try guide.turn(arena, context, &other_cd, false);
+    try testing.expect(std.mem.find(u8, line3, "Changed since the last verification") == null);
+    try testing.expectEqual(phase_module.Phase.explore, guide.phase.phase);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "e.txt", .data = "other writer 4\n" });
+    const other_git_c = [_]Call{.{
+        .name = "bash",
+        .args = "{\"command\":\"git -C /elsewhere merge side\"}",
+    }};
+    const line4 = try guide.turn(arena, context, &other_git_c, false);
+    try testing.expect(std.mem.find(u8, line4, "Changed since the last verification") == null);
+    try testing.expectEqual(phase_module.Phase.explore, guide.phase.phase);
+}
+
+test "guide TR-7: edit to a git-ignored path or outside worktree gives no changed line" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = ".ymir/local/\n" });
+    try tmp.dir.createDirPath(io, ".ymir/local/runs/r1");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/local/runs/r1/ledger.md", .data = "note\n" });
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.zig", .data = "const x = 1;\n" });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    // skip: missing git binary on PATH.
+    test_git(io, cwd, &.{ "init", "-q" }) catch return error.SkipZigTest;
+    try test_git(io, cwd, &.{ "add", ".gitignore", "src/a.zig" });
+    try test_git(io, cwd, &.{ "commit", "-q", "-m", "a" });
+
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    const context: Context = .{ .io = io, .cwd = cwd };
+    try guide.begin(io, cwd);
+
+    const ignored_edit = [_]Call{.{
+        .name = "edit",
+        .args = "{\"path\":\".ymir/local/runs/r1/ledger.md\"}",
+    }};
+    const line1 = try guide.turn(arena, context, &ignored_edit, false);
+    try testing.expect(std.mem.find(u8, line1, "Changed since the last verification") == null);
+    try testing.expectEqual(phase_module.Phase.explore, guide.phase.phase);
+
+    const outside_rel = [_]Call{.{ .name = "write", .args = "{\"path\":\"../outside.txt\"}" }};
+    const line2 = try guide.turn(arena, context, &outside_rel, false);
+    try testing.expect(std.mem.find(u8, line2, "Changed since the last verification") == null);
+    try testing.expectEqual(phase_module.Phase.explore, guide.phase.phase);
+
+    // True case: editing a tracked source file still produces the changed line.
+    const real_edit = [_]Call{.{ .name = "edit", .args = "{\"path\":\"src/a.zig\"}" }};
+    const line3 = try guide.turn(arena, context, &real_edit, false);
+    try testing.expect(
+        std.mem.find(u8, line3, "Changed since the last verification: src/a.zig") != null,
+    );
+}
+
+test "guide TR-7: HEAD move by git merge or checkout resets baseline with no changed line" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one\n" });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    // skip: missing git binary on PATH.
+    test_git(io, cwd, &.{ "init", "-q", "-b", "main" }) catch return error.SkipZigTest;
+    try test_git(io, cwd, &.{ "add", "-A" });
+    try test_git(io, cwd, &.{ "commit", "-q", "-m", "base" });
+    try test_git(io, cwd, &.{ "checkout", "-qb", "side" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "from side\n" });
+    try test_git(io, cwd, &.{ "add", "-A" });
+    try test_git(io, cwd, &.{ "commit", "-q", "-m", "side" });
+    try test_git(io, cwd, &.{ "checkout", "-q", "main" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "on main\n" });
+    try test_git(io, cwd, &.{ "add", "-A" });
+    try test_git(io, cwd, &.{ "commit", "-q", "-m", "main2" });
+
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    const context: Context = .{ .io = io, .cwd = cwd };
+    try guide.begin(io, cwd);
+
+    // Non-ancestor checkout moves HEAD: resets baseline, no changed line.
+    try test_git(io, cwd, &.{ "checkout", "-q", "side" });
+    const co = [_]Call{.{ .name = "bash", .args = "{\"command\":\"git checkout side\"}" }};
+    const line1 = try guide.turn(arena, context, &co, false);
+    try testing.expect(std.mem.find(u8, line1, "Changed since the last verification") == null);
+    try testing.expectEqual(phase_module.Phase.explore, guide.phase.phase);
+
+    // Earlier edit followed by clean merge moves HEAD: resets baseline, no changed line.
+    try test_git(io, cwd, &.{ "checkout", "-q", "main" });
+    guide.print = try tree_print.of(testing.allocator, io, cwd, .{});
+    const edit = [_]Call{.{ .name = "edit", .args = "{\"path\":\"c.txt\"}" }};
+    _ = try guide.turn(arena, context, &edit, false);
+    try testing.expectEqual(phase_module.Phase.changed, guide.phase.phase);
+    try test_git(io, cwd, &.{ "merge", "-q", "--no-edit", "side" });
+    const merge = [_]Call{.{ .name = "bash", .args = "{\"command\":\"git merge side\"}" }};
+    const line2 = try guide.turn(arena, context, &merge, false);
+    try testing.expect(std.mem.find(u8, line2, "Changed since the last verification") == null);
+    try testing.expectEqual(phase_module.Phase.explore, guide.phase.phase);
+}
+
+test "guide TR-7: argument check error or non-verify bash exit gives no verification failed line" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    const context: Context = .{ .io = testing.io, .cwd = "/p" };
+
+    // First make a real edit so we are in the changed phase.
+    const edit = [_]Call{.{ .name = "edit", .args = "{\"path\":\"src/a.zig\"}" }};
+    _ = try guide.turn(arena, context, &edit, false);
+    try testing.expectEqual(phase_module.Phase.changed, guide.phase.phase);
+
+    // Failed helper argument check (no nested call): no verification failed line.
+    const arg_err = [_]Call{.{
+        .name = "codemode",
+        .args = "{\"code\":\"query{limit=400}\"}",
+        .text = "query: limit must be 1..200",
+        .failed = true,
+    }};
+    const line1 = try guide.turn(arena, context, &arg_err, false);
+    try testing.expect(std.mem.find(u8, line1, "The verification failed") == null);
+    try testing.expectEqual(phase_module.Phase.changed, guide.phase.phase);
+
+    // Non-verify bash nonzero exit (git merge-base --is-ancestor): no verification failed line.
+    const git_check = [_]Call{.{
+        .name = "bash",
+        .args = "{\"command\":\"git merge-base --is-ancestor main HEAD\"}",
+        .text = "exit 1",
+        .failed = true,
+    }};
+    const line2 = try guide.turn(arena, context, &git_check, false);
+    try testing.expect(std.mem.find(u8, line2, "The verification failed") == null);
+    try testing.expectEqual(phase_module.Phase.changed, guide.phase.phase);
+
+    // True case: failed zig build still produces "The verification failed".
+    const build_fail = [_]Call{.{
+        .name = "bash",
+        .args = "{\"command\":\"zig build check\"}",
+        .text = "exit 1",
+        .failed = true,
+    }};
+    const line3 = try guide.turn(arena, context, &build_fail, false);
+    try testing.expect(std.mem.find(u8, line3, "The verification failed") != null);
+    try testing.expectEqual(phase_module.Phase.failed, guide.phase.phase);
 }

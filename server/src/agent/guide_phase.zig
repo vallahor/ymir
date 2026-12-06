@@ -11,6 +11,9 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Value = std.json.Value;
 const helpers = @import("../codemode/helpers.zig");
+const policy_bash = @import("../policy/bash.zig");
+const policy_layers = @import("../policy/layers.zig");
+const shell_tokens = @import("../policy/shell_tokens.zig");
 
 pub const Phase = enum {
     none,
@@ -178,6 +181,28 @@ pub const State = struct {
         const copy = try state.gpa.dupe(u8, text);
         state.gpa.free(slot.*);
         slot.* = copy;
+    }
+
+    /// Resets the verification baseline after a git operation moves HEAD.
+    pub fn reset_baseline(state: *State) void {
+        const gpa = state.gpa;
+        for (state.changed.items) |path| gpa.free(path);
+        state.changed.clearRetainingCapacity();
+        for ([_]*[]u8{
+            &state.fail_key,
+            &state.fail_loc,
+            &state.fail_locs,
+            &state.report,
+        }) |slot| {
+            gpa.free(slot.*);
+            slot.* = &.{};
+        }
+        state.unknown = false;
+        state.all_verified = false;
+        state.mutated = false;
+        state.fixed = false;
+        state.phase = .explore;
+        state.signal = .none;
     }
 
     /// Keeps the last "Done when: <call>" of the answer's texts.
@@ -404,6 +429,371 @@ pub const State = struct {
     }
 };
 
+/// Extra read-only git sub-commands beyond policy_layers.READ_ONLY_GIT.
+const ExtraReadOnlyGit = enum {
+    @"merge-base",
+    @"rev-list",
+    @"for-each-ref",
+    @"cat-file",
+    @"check-ignore",
+    @"worktree.list",
+    @"remote.show",
+};
+
+fn is_read_only_git_sub(sub: []const u8) bool {
+    for (policy_layers.READ_ONLY_GIT) |word| {
+        if (eql(word, sub)) return true;
+    }
+    return std.meta.stringToEnum(ExtraReadOnlyGit, sub) != null;
+}
+
+fn is_read_only_program(name: []const u8) bool {
+    for (policy_layers.READ_ONLY_PROGRAMS) |word| {
+        if (eql(word, name)) return true;
+    }
+    return false;
+}
+
+const GitValueFlag = enum { @"-C", @"-c", @"--git-dir", @"--work-tree" };
+
+/// First git sub-command in `args`, skipping leading options such as `-C dir` or `-c k=v`.
+fn git_subcommand(args: []const []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (arg.len == 0 or arg[0] != '-') return arg;
+        if (std.meta.stringToEnum(GitValueFlag, arg) != null and i + 1 < args.len) {
+            i += 1;
+        }
+    }
+    return null;
+}
+
+/// Target of `git -C <dir>` if present before the sub-command.
+fn git_chdir(args: []const []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (arg.len == 0 or arg[0] != '-') return null;
+        const flag = std.meta.stringToEnum(GitValueFlag, arg) orelse continue;
+        if (i + 1 >= args.len) return null;
+        if (flag == .@"-C") return args[i + 1];
+        i += 1;
+    }
+    return null;
+}
+
+/// True when an absolute `dir` is outside `cwd`.
+fn is_abs_outside(dir: []const u8, cwd: []const u8) bool {
+    if (cwd.len == 0 or !std.mem.startsWith(u8, dir, "/")) return false;
+    const clean_cwd = std.mem.trimEnd(u8, cwd, "/");
+    const clean_dir = std.mem.trimEnd(u8, dir, "/");
+    if (eql(clean_dir, clean_cwd)) return false;
+    if (std.mem.startsWith(u8, clean_dir, clean_cwd) and
+        clean_dir.len > clean_cwd.len and clean_dir[clean_cwd.len] == '/')
+    {
+        return false;
+    }
+    return true;
+}
+
+fn action_is_read_only(act: policy_layers.Action) bool {
+    if (policy_layers.read_only_denial(act) == null) return true;
+    switch (act.kind) {
+        .git => return is_read_only_git_sub(act.target),
+        .exec => {
+            var words = std.mem.tokenizeScalar(u8, act.target, ' ');
+            const prog = policy_bash.basename(words.next() orelse return true);
+            if (policy_bash.Program.of(prog) != .git) return false;
+            var args_buf: [32][]const u8 = undefined;
+            var n: usize = 0;
+            while (words.next()) |w| {
+                if (n < args_buf.len) {
+                    args_buf[n] = w;
+                    n += 1;
+                }
+            }
+            const sub = git_subcommand(args_buf[0..n]) orelse return true;
+            return is_read_only_git_sub(sub);
+        },
+        else => return false,
+    }
+}
+
+fn is_separator(op: shell_tokens.Op) bool {
+    return switch (op) {
+        .newline,
+        .semicolon,
+        .and_and,
+        .or_or,
+        .pipe,
+        .pipe_all,
+        .background,
+        .open,
+        .close,
+        .group_open,
+        .group_close,
+        => true,
+        else => false,
+    };
+}
+
+fn is_write_redirect(op: shell_tokens.Op) bool {
+    return switch (op) {
+        .write, .append, .clobber, .write_all, .append_all, .read_write => true,
+        else => false,
+    };
+}
+
+const Wrapper = enum {
+    time,
+    env,
+    command,
+    exec,
+    nice,
+    npx,
+    timeout,
+    gtimeout,
+    uv,
+    poetry,
+    pnpm,
+    yarn,
+};
+
+const RunnerVerb = enum { run, exec };
+
+fn strip_wrappers(words: []const []const u8) []const []const u8 {
+    var w = words;
+    while (w.len > 0) {
+        if (policy_bash.is_assignment(w[0])) {
+            w = w[1..];
+            continue;
+        }
+        const kind = std.meta.stringToEnum(Wrapper, policy_bash.basename(w[0])) orelse break;
+        switch (kind) {
+            .time, .env, .command, .exec, .nice, .npx => w = w[1..],
+            .timeout, .gtimeout => {
+                if (w.len <= 1) break;
+                w = w[@min(2, w.len)..];
+            },
+            .uv, .poetry, .pnpm, .yarn => {
+                if (w.len <= 1 or std.meta.stringToEnum(RunnerVerb, w[1]) == null) break;
+                w = w[2..];
+            },
+        }
+    }
+    return w;
+}
+
+/// False when `command` is classified read-only or only targets directories outside `cwd`.
+fn shell_may_mutate_cwd(
+    arena: Allocator,
+    command: []const u8,
+    cwd: []const u8,
+) error{OutOfMemory}!bool {
+    if (command.len == 0) return true;
+    const parsed = try policy_bash.parse(arena, command, .{ .cwd = cwd });
+    if (parsed.hard_lock == null and parsed.unseen == null and parsed.actions.len > 0) {
+        var all_ro = true;
+        for (parsed.actions) |act| {
+            if (!action_is_read_only(act)) {
+                all_ro = false;
+                break;
+            }
+        }
+        if (all_ro) return false;
+    }
+    if (cwd.len == 0) return true;
+    const tokens = shell_tokens.lex(arena, command) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FlowLimit => return true,
+    };
+    var in_other_dir = false;
+    var i: usize = 0;
+    while (i < tokens.len) {
+        var words: std.ArrayList([]const u8) = .empty;
+        while (i < tokens.len and !is_separator(tokens[i].op)) : (i += 1) {
+            const tok = tokens[i];
+            if (tok.substitution != .none) return true;
+            if (is_write_redirect(tok.op)) {
+                if (i + 1 < tokens.len and tokens[i + 1].op == .word) {
+                    const target = tokens[i + 1].word;
+                    if (!is_abs_outside(target, cwd) and (!in_other_dir or
+                        std.mem.startsWith(u8, target, "/")))
+                    {
+                        return true;
+                    }
+                    i += 1;
+                } else return true;
+                continue;
+            }
+            if (tok.op == .word) try words.append(arena, tok.word);
+        }
+        if (i < tokens.len) i += 1;
+        const w = strip_wrappers(words.items);
+        if (w.len == 0) continue;
+        const SpecialProg = enum { cd, git };
+        const prog = policy_bash.basename(w[0]);
+        if (std.meta.stringToEnum(SpecialProg, prog)) |special| switch (special) {
+            .cd => {
+                in_other_dir = w.len > 1 and is_abs_outside(w[1], cwd);
+                continue;
+            },
+            .git => {
+                if (git_chdir(w[1..])) |dir| {
+                    if (is_abs_outside(dir, cwd)) continue;
+                } else if (in_other_dir) {
+                    continue;
+                }
+                const sub = git_subcommand(w[1..]) orelse continue;
+                if (!is_read_only_git_sub(sub)) return true;
+                continue;
+            },
+        };
+        if (in_other_dir) continue;
+        if (!is_read_only_program(prog)) return true;
+    }
+    return false;
+}
+
+const SingleVerify = enum {
+    make,
+    gmake,
+    cmake,
+    ninja,
+    pytest,
+    @"py.test",
+    unittest,
+    mypy,
+    tsc,
+    eslint,
+    vitest,
+    jest,
+    mocha,
+    ctest,
+    phpunit,
+    rspec,
+    ruff,
+    flake8,
+    pylint,
+    shellcheck,
+    gradle,
+    gradlew,
+    mvn,
+    bazel,
+    buck2,
+    meson,
+};
+
+const TwoWordVerify = enum {
+    zig,
+    go,
+    cargo,
+    odin,
+    npm,
+    pnpm,
+    yarn,
+    bun,
+    swift,
+    dotnet,
+    mix,
+    stack,
+    cabal,
+    python,
+    python3,
+    bundle,
+};
+
+const ShellBin = enum { sh, bash };
+const VerifySub = enum {
+    build,
+    @"test",
+    fmt,
+    vet,
+    check,
+    clippy,
+    run,
+    lint,
+    typecheck,
+    compile,
+    format,
+    @"-m",
+    exec,
+};
+
+fn segment_is_verify(raw_words: []const []const u8) bool {
+    var w = strip_wrappers(raw_words);
+    if (w.len > 1 and std.meta.stringToEnum(ShellBin, policy_bash.basename(w[0])) != null and
+        w[1].len > 0 and w[1][0] != '-')
+    {
+        w = w[1..];
+    }
+    if (w.len == 0) return false;
+    const base = policy_bash.basename(w[0]);
+    if (std.meta.stringToEnum(SingleVerify, base) != null) return true;
+    if (std.mem.endsWith(u8, base, "test.sh") or std.mem.endsWith(u8, base, "build.sh") or
+        std.mem.endsWith(u8, base, "check.sh") or std.mem.endsWith(u8, base, "lint.sh") or
+        std.mem.startsWith(u8, base, "test_") or std.mem.startsWith(u8, base, "check_"))
+    {
+        return true;
+    }
+    const head = std.meta.stringToEnum(TwoWordVerify, base) orelse return false;
+    if (w.len < 2) return false;
+    const sub = std.meta.stringToEnum(VerifySub, w[1]) orelse return false;
+    return switch (head) {
+        .zig => switch (sub) {
+            .build, .@"test", .fmt => true,
+            else => false,
+        },
+        .go => switch (sub) {
+            .@"test", .vet, .build => true,
+            else => false,
+        },
+        .cargo => switch (sub) {
+            .@"test", .check, .build, .clippy, .fmt => true,
+            else => false,
+        },
+        .odin => switch (sub) {
+            .@"test", .check, .build => true,
+            else => false,
+        },
+        .npm, .pnpm, .yarn, .bun => switch (sub) {
+            .@"test", .run, .build, .check, .lint, .typecheck => true,
+            else => false,
+        },
+        .swift, .dotnet, .stack, .cabal => switch (sub) {
+            .build, .@"test" => true,
+            else => false,
+        },
+        .mix => switch (sub) {
+            .@"test", .compile, .format => true,
+            else => false,
+        },
+        .python, .python3 => sub == .@"-m" and w.len > 2 and
+            std.meta.stringToEnum(SingleVerify, w[2]) != null,
+        .bundle => sub == .exec and w.len > 2 and
+            std.meta.stringToEnum(SingleVerify, w[2]) != null,
+    };
+}
+
+/// True when `command` runs a known check, build, or test command.
+fn is_verify_command(arena: Allocator, command: []const u8) error{OutOfMemory}!bool {
+    const tokens = shell_tokens.lex(arena, command) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FlowLimit => return false,
+    };
+    var i: usize = 0;
+    while (i < tokens.len) {
+        var words: std.ArrayList([]const u8) = .empty;
+        while (i < tokens.len and !is_separator(tokens[i].op)) : (i += 1) {
+            if (tokens[i].op == .word) try words.append(arena, tokens[i].word);
+        }
+        if (i < tokens.len) i += 1;
+        if (segment_is_verify(words.items)) return true;
+    }
+    return false;
+}
+
 /// A scope word without "./" in front and "/..." or "/" at the end; a word of only those is ".".
 fn scope_word(raw: []const u8) []const u8 {
     var word = raw;
@@ -431,19 +821,27 @@ pub fn op_of(
             // A file outside the checkout: no check of this checkout covers it.
             if (std.mem.startsWith(u8, path, "/")) return .{};
             while (std.mem.startsWith(u8, path, "./")) path = path[2..];
+            if (std.mem.startsWith(u8, path, "..") and
+                (path.len == 2 or path[2] == '/')) return .{};
             return .{ .kind = .mutation, .path = path };
         },
         .bash => {
             const command = text_field(arena, args_json, "command");
+            const shell = try shell_may_mutate_cwd(arena, command, cwd);
             // gate{}'s background start verifies nothing; the gate call in the record does.
-            if (std.mem.find(u8, command, helpers.GATE_MARK) != null) return .{ .shell = true };
+            if (std.mem.find(u8, command, helpers.GATE_MARK) != null) return .{ .shell = shell };
             // A pipeline's exit is its last stage's: a pass there says nothing of the stage
             // that verifies.
-            if (!failed and pipe_hides(command)) return .{ .shell = true };
+            if (!failed and pipe_hides(command)) return .{ .shell = shell };
+            // A plain bash nonzero exit that is not a known check or test command is not a
+            // failed verification.
+            if (failed and command.len > 0 and !try is_verify_command(arena, command)) {
+                return .{ .shell = shell };
+            }
             return .{ .kind = .verify, .failed = failed, .key = try arena.print(
                 "bash {s}",
                 .{command},
-            ), .text = command, .scope = try without_cwd(arena, cwd, command), .shell = true };
+            ), .text = command, .scope = try without_cwd(arena, cwd, command), .shell = shell };
         },
         .check => return .{
             .kind = .verify,
