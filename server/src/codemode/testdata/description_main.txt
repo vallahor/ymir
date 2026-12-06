@@ -46,8 +46,8 @@ Evidence: <path:lines: what they show>
 First script: <next call>]=],name="<2-5 words>",scout={{clone="<scout id>"}}})
 No scout id: scout={{path="<file or folder>"}}, or name the files in the task: start runs their scout. scout_skip="<why>" only for a task with no checkout source.
 Use pushed mail; work or end turn. Wait only on explicit user wait or a blocking dependency with no useful work left; no polling. Verify acceptance, review and integration before closing a step.
-Coordination (implicit run, plan, step, parent; a refusal names the fix): plan{title,steps={{title,kind?,accept?,needs?,task?,scout_skip?}}} creates and starts the tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. subagent.code|fix|investigate|design|docs|review{of=}|specialist{name=} -> {run,role,text}; subagent.list|status|msg|cancel|wait. Alias: start{task,kind?,agent?,step?,of?,scout|scout_skip}.
-done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a step).
+Coordination (implicit run, plan, step, parent; a refusal names the fix): plan{title,steps={{title,kind?,accept?,needs?,task?,scout_skip?}}} creates and starts the tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> {run,role,text} (inline=true: stage checklist + schema, starts nothing); subagent.list|status|msg|cancel|wait. Alias: start{task,kind?,agent?,step?,of?,scout|scout_skip}.
+done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a step). deliver{verb,status,summary,checks?,result?}: main/oracle ends an inline stage.
 close{step,checks="claimed"|{{n=1,pass=true},...}}: the owner closes a step (a check per criterion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.
 msg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}.
 Reads: query{from="steps"|"runs"|"mail"|...}. Also consult{question,handoff}, decisions, ask_user; checkpoint and rewind act after the script.

@@ -411,6 +411,7 @@ fn owner_helper_call(
         .workers => coordination.worker_facts(arena, .workers, .find, args_json),
         .brief_of, .worker_activity => coordination.worker_look(arena, helper, args_json),
         .done, .report => coordination.done(arena, helper, args_json, stop),
+        .deliver => coordination.deliver(arena, args_json, stop),
         .decide => coordination.decide(arena, args_json),
         .ask_user => coordination.ask_user(arena, args_json, stop),
         .consult => coordination.consult(arena, args_json, stop),
@@ -4274,36 +4275,151 @@ const DoneArgs = struct {
 };
 const ResultCheck = result_module.Check;
 
-/// done{status, summary, checks?, issues?, not_checked?}: a worker run's result. The
-/// status goes to the host (the run's report); the result table comes back with its line.
-/// A pass needs checks, each with exit 0, unless the checkout has no commit since the
-/// base and no uncommitted file. The git facts of the checkout go with the result.
-fn done(
+const DELIVER_FORM = "deliver{verb=\"code\"|\"fix\"|\"investigate\"|\"design\"|\"docs\"|" ++
+    "\"review\"|\"eval\", status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
+    "checks={{cmd=\"./test.sh\", exit=0}}, result={...}}";
+
+const DeliverArgs = struct {
+    verb: []const u8 = "",
+    result: ?std.json.Value = null,
+    status: []const u8 = "",
+    summary: []const u8 = "",
+    text: []const u8 = "",
+    checks: ?std.json.Value = null,
+    issues: ?std.json.Value = null,
+    not_checked: ?std.json.Value = null,
+    red_green: ?std.json.Value = null,
+    red_green_verify: bool = false,
+    text_changes: ?std.json.Value = null,
+    cause: []const u8 = "",
+    answer: []const u8 = "",
+    findings: ?std.json.Value = null,
+    open_questions: ?std.json.Value = null,
+    doc_path: []const u8 = "",
+    slices: ?std.json.Value = null,
+    decisions_needed: ?std.json.Value = null,
+    verdict: []const u8 = "",
+    blockers: ?std.json.Value = null,
+    notes: ?std.json.Value = null,
+    criteria: ?std.json.Value = null,
+    rework: ?std.json.Value = null,
+};
+
+const MergedDeliverArgs = union(enum) {
+    ok: DoneArgs,
+    refused: []const u8,
+};
+
+fn merge_deliver_args(d: DeliverArgs) MergedDeliverArgs {
+    var out: DoneArgs = .{
+        .status = d.status,
+        .summary = d.summary,
+        .text = d.text,
+        .checks = d.checks,
+        .issues = d.issues,
+        .not_checked = d.not_checked,
+        .red_green = d.red_green,
+        .red_green_verify = d.red_green_verify,
+        .text_changes = d.text_changes,
+        .cause = d.cause,
+        .answer = d.answer,
+        .findings = d.findings,
+        .open_questions = d.open_questions,
+        .doc_path = d.doc_path,
+        .slices = d.slices,
+        .decisions_needed = d.decisions_needed,
+        .verdict = d.verdict,
+        .blockers = d.blockers,
+        .notes = d.notes,
+        .criteria = d.criteria,
+        .rework = d.rework,
+    };
+    if (d.result) |res| {
+        if (res != .null) {
+            if (res != .object) return .{ .refused = "deliver{}: result must be a table." };
+            const obj = res.object;
+            if (out.status.len == 0) if (obj.get("status")) |v| if (v == .string) {
+                out.status = v.string;
+            };
+            if (out.summary.len == 0) if (obj.get("summary")) |v| if (v == .string) {
+                out.summary = v.string;
+            };
+            if (out.text.len == 0) if (obj.get("text")) |v| if (v == .string) {
+                out.text = v.string;
+            };
+            if (out.checks == null) out.checks = obj.get("checks");
+            if (out.issues == null) out.issues = obj.get("issues");
+            if (out.not_checked == null) out.not_checked = obj.get("not_checked");
+            if (out.red_green == null) out.red_green = obj.get("red_green");
+            if (!out.red_green_verify) if (obj.get("red_green_verify")) |v| if (v == .bool) {
+                out.red_green_verify = v.bool;
+            };
+            if (out.text_changes == null) out.text_changes = obj.get("text_changes");
+            if (out.cause.len == 0) if (obj.get("cause")) |v| if (v == .string) {
+                out.cause = v.string;
+            };
+            if (out.answer.len == 0) if (obj.get("answer")) |v| if (v == .string) {
+                out.answer = v.string;
+            };
+            if (out.findings == null) out.findings = obj.get("findings");
+            if (out.open_questions == null) out.open_questions = obj.get("open_questions");
+            if (out.doc_path.len == 0) if (obj.get("doc_path")) |v| if (v == .string) {
+                out.doc_path = v.string;
+            };
+            if (out.slices == null) out.slices = obj.get("slices");
+            if (out.decisions_needed == null) out.decisions_needed = obj.get("decisions_needed");
+            if (out.verdict.len == 0) if (obj.get("verdict")) |v| if (v == .string) {
+                out.verdict = v.string;
+            };
+            if (out.blockers == null) out.blockers = obj.get("blockers");
+            if (out.notes == null) out.notes = obj.get("notes");
+            if (out.criteria == null) out.criteria = obj.get("criteria");
+            if (out.rework == null) out.rework = obj.get("rework");
+        }
+    }
+    return .{ .ok = out };
+}
+
+const ValidatedReport = union(enum) {
+    ok: struct {
+        status: run_module.Report,
+        summary: []const u8,
+        git: ?git_facts.GitFacts,
+        no_changes: bool,
+        evidence: []const red_green.Evidence,
+        line: []const u8,
+        note: []const u8,
+        at_ms: i64,
+        data: []const u8,
+    },
+    refused: catalog_module.Result,
+};
+
+/// Shared validator and payload builder for both subagent `done{}`/`report{}` and inline
+/// `deliver{}`. Refusals share the same text with `verb.prefix()` (`report{}` or `deliver{}`).
+fn validate_and_build_report(
     coordination: *Coordination,
     arena: Allocator,
-    helper: helpers_module.Helper,
-    args_json: []const u8,
+    verb: result_module.ReportVerb,
+    task_kind: run_module.TaskKind,
+    args: DoneArgs,
+    review_of: []const u8,
     stop: *const std.atomic.Value(bool),
-) Allocator.Error!catalog_module.Result {
-    switch (coordination.coordinator.caller.role) {
-        .main, .oracle => return .{
-            .text = "report{}: only a worker run reports a result; this session is not one.",
-            .failed = true,
-        },
-        .orchestrator, .worker, .reviewer, .specialist, .consultant, .workflow => {},
-    }
-    const args = parse_args(DoneArgs, arena, args_json) catch |err|
-        return bad_args(arena, helper, err);
+) Allocator.Error!ValidatedReport {
+    const pfx = verb.prefix();
+    const form = switch (verb) {
+        .report => REPORT_FORM,
+        .deliver => DELIVER_FORM,
+    };
     const word = std.mem.trim(u8, args.status, " \t\r\n");
     const status = STATUS_WORDS.get(std.ascii.lowerString(
         try arena.alloc(u8, word.len),
         word,
-    )) orelse
-        return refused(
-            arena,
-            "report{{}}: status {s} is not one of \"pass\", \"issues\" or \"blocked\". Form: {s}",
-            .{ try link_module.quote_alloc(arena, args.status), REPORT_FORM },
-        );
+    )) orelse return .{ .refused = try refused(
+        arena,
+        "{s}: status {s} is not one of \"pass\", \"issues\" or \"blocked\". Form: {s}",
+        .{ pfx, try link_module.quote_alloc(arena, args.status), form },
+    ) };
     var summary = std.mem.trim(u8, args.summary, " \t\r\n");
     if (summary.len == 0) summary = std.mem.trim(u8, args.text, " \t\r\n");
     const caller_id = coordination.coordinator.caller.id;
@@ -4326,11 +4442,12 @@ fn done(
         const steps_field = if (given == .object) given.object.get("steps") else null;
         if (keyword == .from_run) {
             checks_mode = .from_run;
-            if (recorded.ran.len == 0) return .{
-                .text = "report{}: checks=\"from_run\" has no recorded checks in this run; " ++
-                    "run steps{} or tests{} first.",
-                .failed = true,
-            };
+            if (recorded.ran.len == 0) return .{ .refused = try refused(
+                arena,
+                "{s}: checks=\"from_run\" has no recorded checks in this run; " ++
+                    "run steps{{}} or tests{{}} first.",
+                .{pfx},
+            ) };
             for (recorded.ran) |item| {
                 try checks.append(arena, .{ .cmd = try clip(arena, item.cmd), .exit = item.exit });
             }
@@ -4338,11 +4455,11 @@ fn done(
             checks_mode = .steps_table;
             result_checks(arena, steps_val, &checks, &notes, &problem) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => |refusal| return refused(
+                else => |refusal| return .{ .refused = try refused(
                     arena,
                     "{s} Form: {s}",
-                    .{ try problem.describe(arena, refusal), REPORT_FORM },
-                ),
+                    .{ try problem.describe(arena, refusal), form },
+                ) },
             };
             if (status == .pass) {
                 if (given.object.get("not_run")) |nr| if (nr == .array and nr.array.items.len > 0) {
@@ -4350,12 +4467,12 @@ fn done(
                         nr.array.items[0].string
                     else
                         "step";
-                    return refused(
+                    return .{ .refused = try refused(
                         arena,
-                        "report{{}}: step {s} did not run; " ++
+                        "{s}: step {s} did not run; " ++
                             "fix the earlier failure and run steps{{}} again.",
-                        .{try link_module.quote_alloc(arena, first)},
-                    );
+                        .{ pfx, try link_module.quote_alloc(arena, first) },
+                    ) };
                 };
             }
         } else {
@@ -4368,21 +4485,21 @@ fn done(
                 &problem,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => |refusal| return refused(
+                else => |refusal| return .{ .refused = try refused(
                     arena,
                     "{s} Form: {s}",
-                    .{ try problem.describe(arena, refusal), REPORT_FORM },
-                ),
+                    .{ try problem.describe(arena, refusal), form },
+                ) },
             };
         }
     }
     if (checks_mode == .from_run and status == .pass and recorded.not_run.len > 0) {
-        return refused(
+        return .{ .refused = try refused(
             arena,
-            "report{{}}: step {s} did not run; " ++
+            "{s}: step {s} did not run; " ++
                 "fix the earlier failure and run steps{{}} again.",
-            .{try link_module.quote_alloc(arena, recorded.not_run[0].cmd)},
-        );
+            .{ pfx, try link_module.quote_alloc(arena, recorded.not_run[0].cmd) },
+        ) };
     }
     const verify_recorded = checks_mode == .steps_table or
         (checks_mode == .manual and recorded.has_steps);
@@ -4390,20 +4507,25 @@ fn done(
         for (checks.items) |check| {
             if (recorded.matches_ran(check.cmd, check.exit)) continue;
             if (recorded.find_ran(check.cmd)) |actual| {
-                return refused(
+                return .{ .refused = try refused(
                     arena,
-                    "report{{}}: check {s} exited {d} in this run, not {d}; " ++
+                    "{s}: check {s} exited {d} in this run, not {d}; " ++
                         "pass checks=\"from_run\" or run it again.",
-                    .{ try link_module.quote_alloc(arena, check.cmd), actual.exit, check.exit },
-                );
+                    .{
+                        pfx,
+                        try link_module.quote_alloc(arena, check.cmd),
+                        actual.exit,
+                        check.exit,
+                    },
+                ) };
             }
-            return refused(
+            return .{ .refused = try refused(
                 arena,
-                "report{{}}: check {s} did not run in this run " ++
+                "{s}: check {s} did not run in this run " ++
                     "(no hand-typed exit for a step that never ran); " ++
                     "run steps{{}} or tests{{}} and pass checks=\"from_run\" or its result.",
-                .{try link_module.quote_alloc(arena, check.cmd)},
-            );
+                .{ pfx, try link_module.quote_alloc(arena, check.cmd) },
+            ) };
         }
     }
     if (notes.items.len > 0) summary = try arena.print(
@@ -4412,8 +4534,12 @@ fn done(
     );
     const summary_cut = summary.len > RESULT_TEXT_MAX;
     summary = try clip(arena, summary);
-    if (status == .blocked and summary.len == 0) return .{ .text = "report{}: status \"blocked\"" ++
-        " needs the reason in summary=\"...\": what stops you and what you need.", .failed = true };
+    if (status == .blocked and summary.len == 0) return .{ .refused = try refused(
+        arena,
+        "{s}: status \"blocked\" needs the reason in summary=\"...\": " ++
+            "what stops you and what you need.",
+        .{pfx},
+    ) };
     var lists: [2][]const []const u8 = undefined;
     for ([_]?std.json.Value{
         args.issues,
@@ -4421,45 +4547,43 @@ fn done(
     }, [_][]const u8{ "issues", "not_checked" }, 0..) |given, name, k| {
         switch (try result_texts(arena, given, name)) {
             .items => |items| lists[k] = items,
-            .why => |why| return refused(arena, "{s} Form: {s}", .{ why, REPORT_FORM }),
+            .why => |why| return .{ .refused = try refused(
+                arena,
+                "{s} Form: {s}",
+                .{ why, form },
+            ) },
         }
     }
     const named = switch (try red_green.names(arena, args.red_green, RESULT_LIST_MAX)) {
         .tests => |tests| tests,
-        .why => |why| return refused(arena, "{s} Form: {s}", .{ why, REPORT_FORM }),
+        .why => |why| return .{ .refused = try refused(arena, "{s} Form: {s}", .{ why, form }) },
     };
-    const caller_run = db_module.run_get(
-        coordination.db,
-        arena,
-        caller_id,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => null,
-    };
-    const task_kind: run_module.TaskKind = if (caller_run) |row| row.kind else .code;
     const git = try coordination.git_read(arena);
     const no_changes = if (git) |facts| facts.no_changes() else false;
     if (status == .pass) {
         if (checks.items.len == 0 and !no_changes and task_kind != .eval) return .{
-            .text = "report{}: this run changed files, so a pass needs its checks: " ++
-                "checks={{cmd=\"./test.sh\", exit=0}, ...}, one per command you ran, " ++
-                "with the exit you read (\"./test.sh exit 0\" works too). Without checks, " ++
-                "report " ++
-                "status=\"issues\" and list what you did not check in not_checked.",
-            .failed = true,
+            .refused = try refused(
+                arena,
+                "{s}: this run changed files, so a pass needs its checks: " ++
+                    "checks={{{{cmd=\"./test.sh\", exit=0}}, ...}}, one per command you ran, " ++
+                    "with the exit you read (\"./test.sh exit 0\" works too). Without checks, " ++
+                    "report status=\"issues\" and list what you did not check in not_checked.",
+                .{pfx},
+            ),
         };
         for (checks.items) |check| if (check.exit != 0)
-            return refused(arena, "report{{}}: check {s} exited {d}, so this is not a pass: fix " ++
-                "it and run it again, or report status=\"issues\" with the failure in issues.", .{
-                try link_module.quote_alloc(arena, check.cmd),
-                check.exit,
-            });
+            return .{ .refused = try refused(
+                arena,
+                "{s}: check {s} exited {d}, so this is not a pass: fix " ++
+                    "it and run it again, or report status=\"issues\" with the failure in issues.",
+                .{ pfx, try link_module.quote_alloc(arena, check.cmd), check.exit },
+            ) };
     }
     const evidence = try coordination.report_evidence(arena, named, args.red_green_verify, stop);
     const facts: git_facts.GitFacts = git orelse .{};
-    const review_of: []const u8 = if (caller_run) |row| row.of else "";
     const built = switch (try coordination.build_typed_result(
         arena,
+        verb,
         task_kind,
         status,
         args,
@@ -4471,7 +4595,7 @@ fn done(
         recorded,
     )) {
         .ok => |value| value,
-        .why => |why| return .{ .text = why, .failed = true },
+        .why => |why| return .{ .refused = .{ .text = why, .failed = true } },
     };
     const typed_result = built.result;
     const line = try result_line(
@@ -4484,27 +4608,6 @@ fn done(
         evidence,
         typed_result,
     );
-    const risk = if (no_changes) "" else try coordination.risk_classify(arena, line, summary);
-    const reply = request(coordination, arena, .{
-        .kind = .report,
-        .status = status,
-        .review = risk,
-        .git = git,
-        .red_green = .{ .line = line, .evidence = evidence },
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return refused(
-            arena,
-            "report{{}}: the host did not take the result ({t}); call done{{}} again.",
-            .{err},
-        ),
-    };
-    if (!reply.ok) return refused(
-        arena,
-        "report{{}}: the host did not take the result: {s}",
-        .{reply.@"error"},
-    );
-    // The result table that wait{} gives the parent once the run ended.
     const at_ms = coordination.clock.wall_ms();
     const data = try std.json.Stringify.valueAlloc(arena, .{
         .status = @tagName(status),
@@ -4525,16 +4628,149 @@ fn done(
         .kind = @tagName(task_kind),
         .result = typed_result,
     }, .{ .emit_null_optional_fields = false });
+    return .{ .ok = .{
+        .status = status,
+        .summary = summary,
+        .git = git,
+        .no_changes = no_changes,
+        .evidence = evidence,
+        .line = line,
+        .note = built.note,
+        .at_ms = at_ms,
+        .data = data,
+    } };
+}
+
+/// done{status, summary, checks?, issues?, not_checked?}: a worker run's result. The
+/// status goes to the host (the run's report); the result table comes back with its line.
+/// A pass needs checks, each with exit 0, unless the checkout has no commit since the
+/// base and no uncommitted file. The git facts of the checkout go with the result.
+fn done(
+    coordination: *Coordination,
+    arena: Allocator,
+    helper: helpers_module.Helper,
+    args_json: []const u8,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error!catalog_module.Result {
+    switch (coordination.coordinator.caller.role) {
+        .main, .oracle => return .{
+            .text = "report{}: only a worker run reports a result; this session is not one.",
+            .failed = true,
+        },
+        .orchestrator, .worker, .reviewer, .specialist, .consultant, .workflow => {},
+    }
+    const args = parse_args(DoneArgs, arena, args_json) catch |err|
+        return bad_args(arena, helper, err);
+    const caller_id = coordination.coordinator.caller.id;
+    const caller_run = db_module.run_get(
+        coordination.db,
+        arena,
+        caller_id,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    const task_kind: run_module.TaskKind = if (caller_run) |row| row.kind else .code;
+    const review_of: []const u8 = if (caller_run) |row| row.of else "";
+    const built = switch (try coordination.validate_and_build_report(
+        arena,
+        .report,
+        task_kind,
+        args,
+        review_of,
+        stop,
+    )) {
+        .ok => |v| v,
+        .refused => |r| return r,
+    };
+    const risk = if (built.no_changes)
+        ""
+    else
+        try coordination.risk_classify(arena, built.line, built.summary);
+    const reply = request(coordination, arena, .{
+        .kind = .report,
+        .status = built.status,
+        .review = risk,
+        .git = built.git,
+        .red_green = .{ .line = built.line, .evidence = built.evidence },
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return refused(
+            arena,
+            "report{{}}: the host did not take the result ({t}); call done{{}} again.",
+            .{err},
+        ),
+    };
+    if (!reply.ok) return refused(
+        arena,
+        "report{{}}: the host did not take the result: {s}",
+        .{reply.@"error"},
+    );
     const me = coordination.coordinator.caller.id;
-    if (db_module.result_put(coordination.db, me, at_ms, data)) |_| {
+    if (db_module.result_put(coordination.db, me, built.at_ms, built.data)) |_| {
         coordination.report_end.store(.filed, .release);
     } else |err| std.log.warn("workers: the result of {s} was not saved: {t}", .{ me, err });
-    // The model gets the saved result table, as the reference returns it.
     const reply_text = if (built.note.len > 0)
-        try std.mem.concat(arena, u8, &.{ line, built.note })
+        try std.mem.concat(arena, u8, &.{ built.line, built.note })
     else
-        line;
-    return .{ .text = reply_text, .details_json = data };
+        built.line;
+    return .{ .text = reply_text, .details_json = built.data };
+}
+
+/// deliver{verb, result?, status, summary?, checks?}: a main or oracle session ends an inline
+/// stage, validates with the shared done{} validator, and records the row in `run_result`.
+fn deliver(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error!catalog_module.Result {
+    switch (coordination.coordinator.caller.role) {
+        .main, .oracle => {},
+        .orchestrator, .worker, .reviewer, .specialist, .consultant, .workflow => return .{
+            .text = "deliver{}: only a main or oracle session delivers an inline stage; " ++
+                "a worker run ends with done{}.",
+            .failed = true,
+        },
+    }
+    const args = parse_args(DeliverArgs, arena, args_json) catch |err|
+        return bad_args(arena, .deliver, err);
+    const verb_word = std.mem.trim(u8, args.verb, " \t\r\n");
+    const task_kind = run_module.TaskKind.parse(verb_word) catch return refused(
+        arena,
+        "deliver{{}}: verb {s} is not one of {s}. Form: {s}",
+        .{ try link_module.quote_alloc(arena, args.verb), run_module.TaskKind.NAMES, DELIVER_FORM },
+    );
+    const merged = switch (merge_deliver_args(args)) {
+        .ok => |v| v,
+        .refused => |why| return .{ .text = why, .failed = true },
+    };
+    const built = switch (try coordination.validate_and_build_report(
+        arena,
+        .deliver,
+        task_kind,
+        merged,
+        "",
+        stop,
+    )) {
+        .ok => |v| v,
+        .refused => |r| return r,
+    };
+    const caller = coordination.coordinator.caller;
+    const owner_id = if (caller.id.len > 0)
+        caller.id
+    else if (caller.session.len > 0)
+        caller.session
+    else
+        "main";
+    db_module.result_put(coordination.db, owner_id, built.at_ms, built.data) catch |err| {
+        std.log.warn("workers: the inline result of {s} was not saved: {t}", .{ owner_id, err });
+    };
+    const reply_text = if (built.note.len > 0)
+        try std.mem.concat(arena, u8, &.{ built.line, built.note })
+    else
+        built.line;
+    return .{ .text = reply_text, .details_json = built.data };
 }
 
 /// Read the same attempt-scoped row that wait{} uses. These are the worker's claims,
@@ -4965,6 +5201,7 @@ fn caller_task_kind(
 fn build_typed_result(
     coordination: *Coordination,
     arena: Allocator,
+    verb: result_module.ReportVerb,
     kind: run_module.TaskKind,
     status: run_module.Report,
     args: DoneArgs,
@@ -5138,118 +5375,21 @@ fn build_typed_result(
         },
     };
     if (status == .pass) {
-        if (try coordination.validate_pass_result(arena, typed)) |why| {
+        const design_status: result_module.DesignDocStatus = switch (typed) {
+            .design => |v| if (v.doc_path.len == 0)
+                .missing
+            else switch (try coordination.design_doc_check(arena, v.doc_path)) {
+                .ok => .ok,
+                .outside => .outside,
+                .missing => .missing,
+            },
+            else => .ok,
+        };
+        if (try result_module.validate_pass(arena, verb, typed, design_status)) |why| {
             return .{ .why = why };
         }
     }
     return .{ .ok = .{ .result = typed, .note = note } };
-}
-
-fn validate_pass_result(
-    coordination: *Coordination,
-    arena: Allocator,
-    typed: result_module.Result,
-) Allocator.Error!?[]const u8 {
-    return switch (typed) {
-        .code, .integrate, .docs => null,
-        .fix => |v| blk: {
-            if (v.cause.len == 0) break :blk "report{}: a fix pass needs cause=\"...\" " ++
-                "explaining the root cause. Form: done{status=\"pass\", summary=\"...\", " ++
-                "cause=\"...\", red_green={\"pkg.test\"}, checks=...}";
-            var has_verified = false;
-            for (v.tests) |t| {
-                if (t.green) {
-                    has_verified = true;
-                    break;
-                }
-            }
-            if (!has_verified) break :blk "report{}: a fix pass needs at least one verified " ++
-                "red_green test (red before the fix, green at HEAD; run it red then green or " ++
-                "pass red_green_verify=true). Form: done{status=\"pass\", summary=\"...\", " ++
-                "cause=\"...\", red_green={\"pkg.test\"}, checks=...}";
-            break :blk null;
-        },
-        .investigate => |v| if (v.answer.len == 0)
-            "report{}: an investigate pass needs answer=\"...\". Form: done{status=\"pass\", " ++
-                "summary=\"...\", answer=\"...\", findings={{path=\"...\", line=1, " ++
-                "claim=\"...\", evidence=\"...\"}}, open_questions={\"...\"}}"
-        else
-            null,
-        .design => |v| blk: {
-            const form = "done{status=\"pass\", summary=\"...\", doc_path=\"docs/x.md\", " ++
-                "slices={{title=\"...\", accept=\"...\", files={\"...\"}}}}";
-            if (v.doc_path.len == 0) break :blk "report{}: a design pass needs " ++
-                "doc_path=\"...\" (a file that exists in the checkout). Form: " ++ form;
-            switch (try coordination.design_doc_check(arena, v.doc_path)) {
-                .ok => {},
-                .outside => break :blk "report{}: design doc_path must be a relative path " ++
-                    "inside the checkout. Form: " ++ form,
-                .missing => break :blk try arena.print(
-                    "report{{}}: design doc_path {s} does not exist in the checkout. Form: {s}",
-                    .{ try link_module.quote_alloc(arena, v.doc_path), form },
-                ),
-            }
-            if (v.slices.len == 0) break :blk "report{}: a design pass needs at least one " ++
-                "slice in slices={{title=\"...\", accept=\"...\", files={\"...\"}}}. Form: " ++
-                form;
-            break :blk null;
-        },
-        .review => |v| if (v.verdict == null)
-            "report{}: a review pass needs a verdict (\"approve\" or \"changes\") from " ++
-                "review{} or verdict=\"approve\"|\"changes\". Form: done{status=\"pass\", " ++
-                "summary=\"...\", verdict=\"approve\"|\"changes\", " ++
-                "blockers={{path=\"...\", line=1, why=\"...\"}}, " ++
-                "notes={{text=\"...\", owner=\"...\"}}}"
-        else
-            null,
-        .eval => |v| blk: {
-            const verdict = v.verdict orelse break :blk "report{}: an eval pass needs " ++
-                "verdict=\"pass\" or \"fail\". Form: done{status=\"pass\", summary=\"...\", " ++
-                "verdict=\"pass\"|\"fail\", criteria={{text=\"...\", verdict=\"pass\", " ++
-                "evidence={cmd=\"...\"}}}}";
-            for (v.criteria, 1..) |c, k| {
-                if (c.verdict == .pass and c.evidence == null) {
-                    break :blk try arena.print(
-                        "report{{}}: eval criterion {d} has verdict \"pass\" without evidence; " ++
-                            "give evidence={{cmd=\"...\"}} or {{path=\"...\", line=N}}.",
-                        .{k},
-                    );
-                }
-                if (verdict == .pass and c.verdict != .pass) {
-                    break :blk try arena.print(
-                        "report{{}}: eval verdict \"pass\" requires every criterion to pass " ++
-                            "(criterion {d} is \"{t}\").",
-                        .{ k, c.verdict },
-                    );
-                }
-                if (c.verdict == .fail and !has_rework_for(v.rework, k, c.text)) {
-                    break :blk try arena.print(
-                        "report{{}}: eval criterion {d} failed without a rework entry; " ++
-                            "add rework={{{{criterion=..., hint=\"...\"}}}}.",
-                        .{k},
-                    );
-                }
-            }
-            break :blk null;
-        },
-    };
-}
-
-fn has_rework_for(
-    rework: []const result_module.EvalRework,
-    index_1: usize,
-    criterion_text: []const u8,
-) bool {
-    var num_buf: [24]u8 = undefined;
-    const num_str = std.fmt.bufPrint(&num_buf, "{d}", .{index_1}) catch "";
-    for (rework) |entry| {
-        if (entry.hint.len == 0) continue;
-        if (criterion_text.len > 0 and std.mem.eql(u8, entry.criterion, criterion_text)) {
-            return true;
-        }
-        if (num_str.len > 0 and std.mem.eql(u8, entry.criterion, num_str)) return true;
-    }
-    return false;
 }
 
 fn result_eval_criteria(
@@ -19440,4 +19580,161 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     try testing.expectEqual(planner.StepState.done, after_plan.steps[0].state);
     try testing.expectEqual(@as(?bool, true), after_plan.steps[0].criteria[0].pass);
     try testing.expectEqual(@as(?bool, true), after_plan.steps[0].criteria[1].pass);
+}
+
+test "orch-flow: deliver validates inline stages, records in run_result, and refuses workers" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try std.fmt.allocPrintSentinel(arena, "{s}/project.db", .{tree}, 0);
+    const planner_db = try std.fmt.allocPrintSentinel(arena, "{s}/planner.db", .{tree}, 0);
+
+    // Init a git repo with one commit and one uncommitted change so no_changes is false.
+    _ = try evidence_git(arena, tree, &.{ "init", "-q", "-b", "main" });
+    _ = try evidence_git(arena, tree, &.{ "config", "user.email", "t@e.com" });
+    _ = try evidence_git(arena, tree, &.{ "config", "user.name", "Test" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "v1\n" });
+    _ = try evidence_git(arena, tree, &.{ "add", "a.txt" });
+    _ = try evidence_git(arena, tree, &.{ "commit", "-q", "-m", "init" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "v2\n" });
+
+    var clock: clock_module.FakeClock = .{ .wall = 5000 };
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. Worker calling deliver{} is refused and pointed to done{}.
+    var worker_coord: Coordination = undefined;
+    try worker_coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "yw_worker_1", .session = "s_flow", .cwd = tree, .role = .worker },
+    });
+    defer worker_coord.deinit();
+    const w_res = try Coordination.helper_call(
+        &worker_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"code\",\"status\":\"pass\",\"summary\":\"ok\"}",
+        &stop,
+    );
+    try testing.expect(w_res.failed);
+    try testing.expectEqualStrings(
+        "deliver{}: only a main or oracle session delivers an inline stage; " ++
+            "a worker run ends with done{}.",
+        w_res.text,
+    );
+
+    // 2. Main session calling deliver{}.
+    var main_coord: Coordination = undefined;
+    try main_coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_flow", .session = "s_flow", .cwd = tree, .role = .main },
+    });
+    defer main_coord.deinit();
+
+    // 2a. Invalid verb refused.
+    const bad_verb = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"bogus\",\"status\":\"pass\"}",
+        &stop,
+    );
+    try testing.expect(bad_verb.failed);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        bad_verb.text,
+        "deliver{}: verb \"bogus\" is not one of ",
+    ));
+
+    // 2b. Code change without checks refused with the exact shared validator text.
+    const no_checks = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"code\",\"status\":\"pass\",\"summary\":\"changed a.txt\"}",
+        &stop,
+    );
+    try testing.expect(no_checks.failed);
+    try testing.expectEqualStrings(
+        "deliver{}: this run changed files, so a pass needs its checks: " ++
+            "checks={{cmd=\"./test.sh\", exit=0}, ...}, one per command you ran, " ++
+            "with the exit you read (\"./test.sh exit 0\" works too). Without checks, " ++
+            "report status=\"issues\" and list what you did not check in not_checked.",
+        no_checks.text,
+    );
+
+    // 2c. Fix pass without verified red_green refused with the exact shared validator text.
+    const fix_no_red = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"fix\",\"status\":\"pass\",\"summary\":\"fixed\"," ++
+            "\"checks\":[\"make exit 0\"],\"result\":{\"cause\":\"off by one\"}}",
+        &stop,
+    );
+    try testing.expect(fix_no_red.failed);
+    try testing.expectEqualStrings(
+        "deliver{}: a fix pass needs at least one verified red_green test " ++
+            "(red before the fix, green at HEAD; run it red then green or pass " ++
+            "red_green_verify=true). Form: deliver{status=\"pass\", summary=\"...\", " ++
+            "cause=\"...\", red_green={\"pkg.test\"}, checks=...}",
+        fix_no_red.text,
+    );
+
+    // 2d. Valid code deliver with checks succeeds and writes to run_result under sup:s_flow.
+    const ok_code = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"code\",\"status\":\"pass\",\"summary\":\"updated a.txt\"," ++
+            "\"checks\":[\"make exit 0\"]}",
+        &stop,
+    );
+    try testing.expect(!ok_code.failed);
+    try testing.expect(std.mem.find(u8, ok_code.text, "1 check ok") != null);
+    try testing.expect(std.mem.find(u8, ok_code.details_json, "\"kind\":\"code\"") != null);
+
+    // Verify stored row in run_result and visible via query{from="reports"}.
+    var lookup_run: run_module.Run = .{};
+    defer lookup_run.deinit(gpa);
+    try lookup_run.set(gpa, "id", "sup:s_flow");
+    const saved = (try db_module.result_get(main_coord.db, arena, &lookup_run)).?;
+    try testing.expect(std.mem.find(u8, saved, "\"summary\":\"updated a.txt\"") != null);
+
+    const q = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .query,
+        "{\"from\":\"reports\"}",
+        &stop,
+    );
+    try testing.expect(!q.failed);
+    try testing.expect(std.mem.find(u8, q.text, "sup:s_flow") != null);
+    try testing.expect(std.mem.find(u8, q.text, "updated a.txt") != null);
+
+    // 3. Oracle session delivering an investigate stage succeeds and records under ora:s_flow.
+    var ora_coord: Coordination = undefined;
+    try ora_coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "ora:s_flow", .session = "s_flow", .cwd = tree, .role = .oracle },
+    });
+    defer ora_coord.deinit();
+    const ok_ora = try Coordination.helper_call(
+        &ora_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"investigate\",\"status\":\"pass\",\"summary\":\"checked\"," ++
+            "\"checks\":[\"rg exit 0\"],\"result\":{\"answer\":\"confirmed\"}}",
+        &stop,
+    );
+    try testing.expect(!ok_ora.failed);
+    try testing.expect(std.mem.find(u8, ok_ora.text, "investigate: confirmed") != null);
 }

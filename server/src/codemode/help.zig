@@ -77,11 +77,15 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "a refusal raises." },
     .{ "subagent", "subagent.code{} | .fix{} | .investigate{} | .design{} | .docs{} | " ++
         ".review{of=} | .eval{of=} | .specialist{name=} | .worker{kind=} | .reviewer{of=} -> " ++
-        "{run:string, role:string, text}: starts a subagent with role derived from the verb. " ++
+        "{run:string, role:string, text}: starts a subagent with role derived from the verb " ++
+        "(inline=true returns the stage checklist and pass schema without starting). " ++
         "Management: subagent.list{}, .status{id}, .msg{}, .cancel{id}, .wait{}." },
     .{ "done", "done{status:\"pass\"|\"issues\"|\"blocked\", summary:string, checks?:({cmd, exit}|{n, " ++
         "pass, note?})[], issues?, not_checked?, red_green?} -> {..., line}: your own work " ++
         "ends (report{}); it never closes a step." },
+    .{ "deliver", "deliver{verb:\"code\"|\"fix\"|\"investigate\"|\"design\"|\"docs\"|\"review\"" ++
+        "|\"eval\", status:\"pass\"|\"issues\"|\"blocked\", summary?:string, checks?, result?} " ++
+        "-> {..., line}: main or oracle ends an inline stage and records the validated result." },
     .{ "close", "close{step:integer (required), checks?:{n:integer, pass:boolean, note?}[] | " ++
         "\"claimed\" | {cmd, exit}[] (one open criterion), eval?:string, brief?, plan?} -> " ++
         "{plan, " ++
@@ -558,6 +562,15 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
         .{
             .fields = &.{ "dir", "floor" },
             .required = &.{},
+        },
+    } } },
+    .{ "deliver", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "verb",   "result", "status",      "summary",   "text",
+                "checks", "issues", "not_checked", "red_green", "red_green_verify",
+            },
+            .required = &.{"verb"},
         },
     } } },
     .{ "done", Arguments{ .variants = &.{

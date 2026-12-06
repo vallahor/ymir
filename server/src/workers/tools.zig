@@ -1511,6 +1511,7 @@ fn subagent_start(
 ) CallError!Result {
     return switch (try subagent.decode_start(arena, fixed_role, null, args_json)) {
         .refused => |why| .{ .text = why, .failed = true },
+        .inline_stage => |stage| .{ .text = stage.text, .details_json = stage.details_json },
         .ok => |dec| coordinator.start_with_options(
             arena,
             try parse(StartArgs, arena, dec.payload_json),
