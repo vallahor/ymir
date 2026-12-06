@@ -3028,7 +3028,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
             std.mem.find(u8, tools_fake.calls.items, "msg {\"text\":\"hi\",\"to\":\"w1\"}") != null,
         );
     }
-    // subagent.code{} routes through coordination helper .subagent with kind="code".
+    // subagent.code{} routes through coordination helper .subagent with kind="code" and role="worker".
     const named = try codemode.run(
         testing.allocator,
         arena,
@@ -3042,7 +3042,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
     try testing.expectEqualStrings(
         "subagent " ++
             "{\"lessons\":\"off\",\"model\":\"m/x\",\"name\":\"builder\"," ++
-            "\"task\":\"build it\",\"worktree\":false,\"kind\":\"code\"}",
+            "\"task\":\"build it\",\"worktree\":false,\"kind\":\"code\",\"role\":\"worker\"}",
         desk.seen,
     );
     // workflow.run and workflow.resume route through coordination helper .workflow.
