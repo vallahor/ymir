@@ -6514,6 +6514,7 @@ fn branch_call(
     const now = coordination.clock.wall_ms();
     const updated = branch_ledger.set_disposition(
         coordination.db,
+        coordination.io,
         run_id,
         disp,
         coordination.coordinator.caller.id,
@@ -6576,6 +6577,7 @@ fn backlog_call(
             .kind = args.kind orelse .task,
             .text = text,
             .source = coordination.coordinator.caller.id,
+            .actor = .model,
         };
         const added = backlog.add(db, project, new, now) catch |err|
             return backlog_failed(arena, err);
@@ -16496,4 +16498,86 @@ test "ORCH-S1(d): worker action=start accepts kind and effort like start" {
     try testing.expect(!ok_start.failed);
     try testing.expectEqual(@as(?run_module.TaskKind, .review), hook.kind);
     try testing.expectEqual(@as(?run_module.Thinking, .adaptive), hook.thinking);
+}
+
+test "runner coordination: KEEP-SPOOF model backlog/request kind=said refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &project_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &planner_buffer,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, fake_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .policy = "" },
+    });
+    defer coordination.deinit();
+    coordination.backlog_project = "p1";
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // Model backlog{add, kind="said"} is refused and writes no row.
+    const b_res = try Coordination.helper_call(
+        &coordination,
+        arena,
+        .backlog,
+        "{\"add\":\"spoofed user prompt\",\"kind\":\"said\"}",
+        &stop,
+    );
+    try testing.expect(b_res.failed);
+    try testing.expectEqualStrings(
+        "backlog: kind said is written only by the host from user messages",
+        b_res.text,
+    );
+
+    // Model request{text, kind="said"} is refused and writes no row.
+    const r_res = try Coordination.helper_call(
+        &coordination,
+        arena,
+        .request,
+        "{\"text\":\"spoofed user prompt\",\"kind\":\"said\"}",
+        &stop,
+    );
+    try testing.expect(r_res.failed);
+    try testing.expectEqualStrings(
+        "request: kind said is written only by the host from user messages",
+        r_res.text,
+    );
+
+    // No rows were written to planner.db.
+    const items = try backlog.list(coordination.planner_db, arena, "p1", .all, 10);
+    try testing.expectEqual(@as(usize, 0), items.len);
+
+    // Model can still triage an existing host-written said row.
+    const host_id = (try backlog.add(coordination.planner_db, "p1", .{
+        .kind = .said,
+        .text = "real user prompt",
+        .actor = .user,
+    }, 1001)).ok;
+    const triage = try Coordination.helper_call(
+        &coordination,
+        arena,
+        .request,
+        try arena.print("{{\"id\":{d},\"state\":\"queued\"}}", .{host_id}),
+        &stop,
+    );
+    try testing.expect(!triage.failed);
 }

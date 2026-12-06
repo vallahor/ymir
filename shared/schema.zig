@@ -549,6 +549,7 @@ pub const in_place = struct {
         \\ source TEXT NOT NULL DEFAULT '',
         \\ run TEXT NOT NULL DEFAULT '', rank INTEGER NOT NULL DEFAULT 0,
         \\ session TEXT NOT NULL DEFAULT '', decision TEXT NOT NULL DEFAULT '',
+        \\ triaged INTEGER NOT NULL DEFAULT 0, said_id INTEGER NOT NULL DEFAULT 0,
         \\ created INTEGER NOT NULL, updated INTEGER NOT NULL)
     };
     pub const backlog_project: Object = .{ .name = "backlog_project", .sql =

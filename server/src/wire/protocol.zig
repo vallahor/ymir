@@ -122,6 +122,21 @@ pub const Author = struct {
     name: []const u8,
     /// "local", "link:<id>", "session:<id>" or "agent".
     via: []const u8,
+
+    /// The author `via` of a prompt that an agent wrote (a worker's task).
+    pub const AGENT_VIA = "agent";
+    /// The author `via` prefix of a text that another session sent.
+    pub const SESSION_VIA_PREFIX = "session:";
+
+    /// True when `via` identifies an agent-authored prompt (a worker task or another session).
+    pub fn is_agent_via(via: []const u8) bool {
+        return std.mem.eql(u8, via, AGENT_VIA) or
+            std.mem.startsWith(u8, via, SESSION_VIA_PREFIX);
+    }
+
+    pub fn is_agent(author: Author) bool {
+        return is_agent_via(author.via);
+    }
 };
 
 pub const ParentRef = struct {
@@ -1297,11 +1312,16 @@ pub const BacklogItem = struct {
     session: []const u8 = "",
     /// The decision or user-message citation explaining a state change or drop.
     decision: []const u8 = "",
+    /// For `said`: whether keeper triage has already classified this row.
+    triaged: bool = false,
+    /// For triaged `request`/`constraint`: the id of the source `said` row; 0 if none.
+    said_id: i64 = 0,
     /// ms.
     created: i64,
     updated: i64,
     pub const omit_empty = .{
-        "answer", "answer_ref", "need", "done_ref", "source", "run", "session", "decision",
+        "answer", "answer_ref", "need",     "done_ref", "source",
+        "run",    "session",    "decision", "triaged",  "said_id",
     };
 };
 

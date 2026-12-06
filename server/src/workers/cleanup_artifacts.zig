@@ -37,6 +37,8 @@ const Scan = struct {
     tree: []const u8,
     /// The main checkout ("": none, so no copies).
     main: []const u8,
+    /// The run id whose `.ymir/local/runs/<id>/` folder cleanup moves before removal ("": none).
+    run_id: []const u8 = "",
     files: u32 = 0,
     bytes: u64 = 0,
     over: bool = false,
@@ -66,6 +68,16 @@ const Scan = struct {
 /// checkout's file at the same path. Null: git status failed. The text is in `out`;
 /// `memory` is git's scratch.
 pub fn tree_work(io: Io, memory: []u8, tree: []const u8, out: []u8) WorkError!?[]const u8 {
+    return tree_work_for_run(io, memory, tree, "", out);
+}
+
+pub fn tree_work_for_run(
+    io: Io,
+    memory: []u8,
+    tree: []const u8,
+    run_id: []const u8,
+    out: []u8,
+) WorkError!?[]const u8 {
     std.debug.assert(out.len >= HELD_BYTES_MAX);
     var git_buffer: [2 * PATH_BYTES_MAX]u8 = undefined;
     const dot_git = std.mem.print(&git_buffer, "{s}/.git", .{tree}) catch return null;
@@ -82,7 +94,12 @@ pub fn tree_work(io: Io, memory: []u8, tree: []const u8, out: []u8) WorkError!?[
         .succeeded => |bytes| bytes,
         .failed => return null,
     };
-    var scan: Scan = .{ .tree = tree, .main = main, .out = out[0..HELD_BYTES_MAX] };
+    var scan: Scan = .{
+        .tree = tree,
+        .main = main,
+        .run_id = run_id,
+        .out = out[0..HELD_BYTES_MAX],
+    };
     // The output is at most OUTPUT_BYTES_MAX bytes: the loop ends at its last record.
     var entries = std.mem.splitScalar(u8, status, 0);
     while (entries.next()) |entry| {
@@ -90,6 +107,10 @@ pub fn tree_work(io: Io, memory: []u8, tree: []const u8, out: []u8) WorkError!?[
         const rel = if (entry.len > 3 and entry[2] == ' ') entry[3..] else entry;
         if (std.mem.startsWith(u8, entry, "!! ")) {
             try scan_ignored(io, &scan, std.mem.trimEnd(u8, rel, "/"));
+        } else if (std.mem.startsWith(u8, entry, "?? ") and
+            is_own_run_evidence(std.mem.trimEnd(u8, rel, "/"), run_id))
+        {
+            continue;
         } else {
             scan.hold(rel);
         }
@@ -203,7 +224,7 @@ fn visit(io: Io, scan: *Scan, rel: []const u8) Error!?Io.Dir {
     };
     switch (stat.kind) {
         .directory => {
-            if (build_output_name(rel, true)) return null;
+            if (build_output_name(rel, true) or is_own_run_evidence(rel, scan.run_id)) return null;
             const options: Io.Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
             return Io.Dir.cwd().openDir(io, path, options) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
@@ -385,6 +406,17 @@ fn read_full_at(io: Io, file: Io.File, buffer: []u8, at: u64) Error!bool {
 
 /// Build outputs known by name, under an ignored path: a debug-symbol bundle (*.dSYM, the
 /// linker's) and test.sh's build/testkit-fake.key (the source key of the fake agent it built).
+/// True when `rel` is the run's own `.ymir/local/runs/<run_id>` folder or a path under it.
+fn is_own_run_evidence(rel: []const u8, run_id: []const u8) bool {
+    if (run_id.len == 0) return false;
+    const prefix = ".ymir/local/runs/";
+    if (!std.mem.startsWith(u8, rel, prefix)) return false;
+    const rest = rel[prefix.len..];
+    if (eql(u8, rest, run_id)) return true;
+    return rest.len > run_id.len and std.mem.startsWith(u8, rest, run_id) and
+        rest[run_id.len] == '/';
+}
+
 pub fn build_output_name(rel: []const u8, dir: bool) bool {
     const base = std.fs.path.basename(rel);
     if (dir) return std.mem.endsWith(u8, base, ".dSYM");

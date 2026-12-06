@@ -902,3 +902,53 @@ test "sandbox macos: hidden home keeps sibling folders denied while atomic renam
         try testing.expect(!fixture.exists("home/.claude/moved-bak"));
     }
 }
+
+test "sandbox macos: worker run output grant blocks case-variant writes in parent run folder" {
+    var fixture: Fixture = undefined;
+    // skip: macOS Seatbelt sandbox-exec unavailable in this environment.
+    if (!try fixture.init()) return error.SkipZigTest;
+    defer fixture.deinit();
+    const io = testing.io;
+    const arena = fixture.arena_state.allocator();
+    const main = try std.fs.path.join(arena, &.{ fixture.base, "proj" });
+    const wt = try std.fs.path.join(arena, &.{ main, ".ymir/local/worktrees/yw_own" });
+    const scratch = try std.fs.path.join(arena, &.{ main, ".ymir/local/tmp/yw_own" });
+    const own_run = try std.fs.path.join(arena, &.{ main, ".ymir/local/runs/yw_own" });
+    const own_out = try std.fs.path.join(arena, &.{ own_run, "out" });
+    try fixture.tmp.dir.createDirPath(io, "proj/.git/worktrees/yw_own");
+    try fixture.tmp.dir.createDirPath(io, "proj/.ymir/local/worktrees/yw_own");
+    try fixture.tmp.dir.createDirPath(io, "proj/.ymir/local/tmp/yw_own");
+    try fixture.tmp.dir.createDirPath(io, "proj/.ymir/local/runs/yw_own/out");
+    try fixture.tmp.dir.writeFile(io, .{
+        .sub_path = "proj/.ymir/local/worktrees/yw_own/.git",
+        .data = try arena.print("gitdir: {s}/.git/worktrees/yw_own\n", .{main}),
+    });
+    const trees = try Profile.session_trees(arena, io, wt, scratch, own_out);
+    const p = try Profile.build(arena, io, .{
+        .write = trees.write,
+        .rules = trees.rules,
+        .home = fixture.home,
+        .net = .{ .mode = .off },
+    });
+
+    const script = try arena.print(
+        "status='ok'\n" ++
+            "echo ok > '{s}/ok.txt' 2>/dev/null || status=\"$status,no-out\"\n" ++
+            "echo bad > '{s}/../Settings.json' 2>/dev/null && " ++
+            "status=\"$status,escape-settings\"\n" ++
+            "echo bad > '{s}/Settings.json' 2>/dev/null && status=\"$status,plain-settings\"\n" ++
+            "echo bad > '{s}/../CLAUDE-SETTINGS.JSON' 2>/dev/null && " ++
+            "status=\"$status,escape-claude\"\n" ++
+            "echo bad > '{s}/x.txt' 2>/dev/null && status=\"$status,parent-x\"\n" ++
+            "printf '%s' \"$status\"\n",
+        .{ own_out, own_out, own_run, own_out, own_run },
+    );
+    var out = try fixture.bash(&p, script);
+    defer out.deinit(testing.allocator);
+    try testing.expect(out.end.success());
+    try testing.expectEqualStrings("ok", out.stdout);
+    try testing.expect(fixture.exists("proj/.ymir/local/runs/yw_own/out/ok.txt"));
+    try testing.expect(!fixture.exists("proj/.ymir/local/runs/yw_own/Settings.json"));
+    try testing.expect(!fixture.exists("proj/.ymir/local/runs/yw_own/CLAUDE-SETTINGS.JSON"));
+    try testing.expect(!fixture.exists("proj/.ymir/local/runs/yw_own/x.txt"));
+}

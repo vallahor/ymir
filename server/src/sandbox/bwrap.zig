@@ -511,3 +511,52 @@ test "sandbox bwrap: an allowlist binds the proxy socket and runs the shell unde
     gone.net.socket = "/run/ymir/gone.sock";
     try testing.expect(!relay_ready(list.probe(), &gone, "/srv/ymir-server"));
 }
+
+test "sandbox bwrap: worker run grant binds only runs/<id>/out with no /dev/null placeholders" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const main = try std.fs.path.join(arena, &.{ base, "main" });
+    const wt = try std.fs.path.join(arena, &.{ main, ".ymir/local/worktrees/yw_own" });
+    const scratch = try std.fs.path.join(arena, &.{ main, ".ymir/local/tmp/yw_own" });
+    const own_run = try std.fs.path.join(arena, &.{ main, ".ymir/local/runs/yw_own" });
+    const own_out = try std.fs.path.join(arena, &.{ own_run, "out" });
+    try tmp.dir.createDirPath(io, "main/.git/worktrees/yw_own");
+    try tmp.dir.createDirPath(io, "main/.ymir/local/worktrees/yw_own");
+    try tmp.dir.createDirPath(io, "main/.ymir/local/tmp/yw_own");
+    try tmp.dir.createDirPath(io, "main/.ymir/local/runs/yw_own/out");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main/.ymir/local/worktrees/yw_own/.git",
+        .data = try arena.print("gitdir: {s}/.git/worktrees/yw_own\n", .{main}),
+    });
+    const trees = try Profile.session_trees(arena, io, wt, scratch, own_out);
+    const profile = try Profile.build(arena, io, .{ .write = trees.write, .rules = trees.rules });
+
+    const own_run_dir = try std.mem.concat(arena, u8, &.{ own_run, "/" });
+    const own_out_dir = try std.mem.concat(arena, u8, &.{ own_out, "/" });
+    const state_dir = try std.fs.path.join(arena, &.{ main, ".ymir/local/" });
+    var list: ListProbe = .{ .entries = &.{ state_dir, own_run_dir, own_out_dir } };
+    const argv = try wrap(arena, list.probe(), &profile, &.{"/bin/true"}, "");
+    const joined = try std.mem.join(arena, " ", argv);
+
+    const bind_out = try arena.print("--bind {s} {s}", .{ own_out, own_out });
+    try testing.expect(std.mem.find(u8, joined, bind_out) != null);
+    const bind_run = try arena.print("--bind {s} {s}", .{ own_run, own_run });
+    try testing.expect(std.mem.find(u8, joined, bind_run) == null);
+    try testing.expect(std.mem.find(u8, joined, "--ro-bind /dev/null") == null);
+
+    // Wrapping must not create any file in runs/<id>.
+    var run_dir = try tmp.dir.openDir(io, "main/.ymir/local/runs/yw_own", .{ .iterate = true });
+    defer run_dir.close(io);
+    var it = run_dir.iterate();
+    var count: usize = 0;
+    while (try it.next(io)) |entry| {
+        try testing.expectEqualStrings("out", entry.name);
+        count += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), count);
+}

@@ -48,6 +48,8 @@ const fixture_harness_tools = @import("../harness/agent_tools.zig");
 const FixtureSessionCatalog = @import("../runner/session_catalog.zig").SessionCatalog;
 const History = @import("history.zig");
 const fold = @import("fold.zig");
+const keeper = @import("keeper.zig");
+const backlog = @import("../workers/backlog.zig");
 const fold_file = @import("fold_file.zig");
 const fold_scout = @import("fold_scout.zig");
 const fold_outline = @import("fold_outline.zig");
@@ -173,6 +175,10 @@ fold_keep: std.atomic.Value(u64),
 fold_notice: std.atomic.Value(u64),
 fold_noticed: bool = false,
 compact_requested: std.atomic.Value(bool) = .init(false),
+/// Highest untriaged `said` id of the last failed threshold keeper pass (avoids retry spins).
+keeper_failed_max_id: i64 = 0,
+/// Outcome of the most recent keeper triage pass, if any ran.
+last_keeper_outcome: ?keeper.Outcome = null,
 /// The tools mode of the last request's tool set (task thread): its answer's direct calls
 /// are refused in `codemode`.
 sent_tools_mode: tools_module.Mode = .all,
@@ -1586,6 +1592,7 @@ fn turn(native: *Native) TurnError!TurnResult {
         _ = try native.take_supervisor_steers();
         _ = try native.take_mail();
         if (native.config.model_control) |control| try control.read(control.context, native);
+        try native.triage_if_due();
         try native.fold_if_due();
         // Steers admitted during the fold stay queued for the following step.
         if (native.stopped()) return .ended;
@@ -2945,6 +2952,139 @@ fn clear_context_tokens(native: *Native) void {
     native.totals.context_tokens = null;
 }
 
+// Keeper triage (W1)
+
+fn triage_if_due(native: *Native) Allocator.Error!void {
+    const target = native.notes.vtable.keeper_backlog(native.notes.context) orelse return;
+    const untriaged = backlog.untriaged_said_count(target.db, target.project) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                std.log.warn("keeper: untriaged count failed: {t}", .{err});
+                return;
+            },
+        };
+    if (untriaged < keeper.TRIAGE_THRESHOLD) return;
+    var memory: std.heap.ArenaAllocator = .init(native.gpa);
+    defer memory.deinit();
+    _ = try native.run_keeper(memory.allocator(), .threshold);
+}
+
+fn run_keeper(
+    native: *Native,
+    arena: Allocator,
+    trigger: keeper.Trigger,
+) Allocator.Error!keeper.Outcome {
+    if (native.abort.load(.acquire)) return .nothing_to_do;
+    const target = native.notes.vtable.keeper_backlog(native.notes.context) orelse
+        return .nothing_to_do;
+    const rows = backlog.untriaged_said(
+        target.db,
+        arena,
+        target.project,
+        keeper.BATCH_MAX,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            std.log.warn("keeper: reading untriaged said rows failed: {t}", .{err});
+            native.last_keeper_outcome = .store_error;
+            return .store_error;
+        },
+    };
+    if (rows.len == 0) return .nothing_to_do;
+    const max_id = rows[rows.len - 1].id;
+    if (trigger == .threshold) {
+        if (rows.len < keeper.TRIAGE_THRESHOLD) return .nothing_to_do;
+        if (max_id == native.keeper_failed_max_id) return .nothing_to_do;
+    }
+
+    const ask = try keeper.request_text(arena, rows);
+    const one = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .text = ask }} }};
+    const sent: types.Request = .{
+        .model = native.config.model,
+        .system = .{ .head = keeper.SYSTEM_PROMPT },
+        .messages = &one,
+        .thinking = .off,
+        .max_output = keeper.MAX_OUTPUT_TOKENS,
+    };
+    var collect: Collect = .{ .native = native, .arena = arena, .stream = false };
+    const outcome = native.call_with_login(&sent, &collect, .normal, &native.abort_call);
+    if (collect.oom) return error.OutOfMemory;
+    _ = native.count_usage(collect.usage, .summary);
+    if (collect.usage) |usage| {
+        native.run_stats.summary_input += usage.input + usage.cache_read + usage.cache_write;
+        native.run_stats.summary_output += usage.output;
+    }
+
+    const ok = if (outcome) |result| blk: {
+        if (result.cancelled) {
+            if (native.stopped()) return .nothing_to_do;
+            break :blk false;
+        }
+        break :blk !result.failed;
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => {
+            if (native.stopped()) return .nothing_to_do;
+            std.log.warn("keeper: triage call canceled", .{});
+            native.keeper_failed_max_id = max_id;
+            native.last_keeper_outcome = .provider_error;
+            return .provider_error;
+        },
+        else => {
+            std.log.warn("keeper: triage call error: {t}", .{err});
+            native.keeper_failed_max_id = max_id;
+            native.last_keeper_outcome = .provider_error;
+            return .provider_error;
+        },
+    };
+
+    if (!ok or collect.failure != null) {
+        const fail_kind: keeper.Outcome = if (keeper.is_timeout_failure(collect.failure))
+            .timeout
+        else
+            .provider_error;
+        std.log.warn(
+            "keeper: triage failed ({t}): {s}",
+            .{ fail_kind, collect.failure orelse "provider failed" },
+        );
+        native.keeper_failed_max_id = max_id;
+        native.last_keeper_outcome = fail_kind;
+        return fail_kind;
+    }
+
+    const response = std.mem.trim(u8, collect.text.items, " \t\r\n\x0b\x0c");
+    const parsed = try keeper.parse_and_validate(arena, response, rows);
+    const entries = switch (parsed) {
+        .ok => |items| items,
+        .failed => |fail_kind| {
+            std.log.warn("keeper: triage reply rejected ({t})", .{fail_kind});
+            native.keeper_failed_max_id = max_id;
+            native.last_keeper_outcome = fail_kind;
+            return fail_kind;
+        },
+    };
+
+    backlog.apply_triage(
+        target.db,
+        target.project,
+        rows,
+        entries,
+        native.clock.wall_ms(),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            std.log.warn("keeper: applying triage failed: {t}", .{err});
+            native.keeper_failed_max_id = max_id;
+            native.last_keeper_outcome = .store_error;
+            return .store_error;
+        },
+    };
+    native.keeper_failed_max_id = 0;
+    native.last_keeper_outcome = .ok;
+    return .ok;
+}
+
 // Folds
 
 fn fold_if_due(native: *Native) TurnError!void {
@@ -3056,6 +3196,7 @@ fn fold_run(
         failure.* = before.text;
         return null;
     }
+    _ = try native.run_keeper(arena, .before_fold);
     const clean_previous = try fold.skill_lines_cut(arena, previous);
     const scout = if (native.fold_scout_store) |store| try fold_scout.recovery(arena, store, .{
         .session = native.config.session,

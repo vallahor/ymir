@@ -80,7 +80,8 @@ pub const PROMPT_REVIEWER = "\n\n" ++ @embedFile("roles/reviewer.txt") ++ PROMPT
 
 /// Where a run's scratch files go: its folder, which its cleanup removes.
 pub const PROMPT_SCRATCH = "\nScratch files, tree copies and builds go to $YMIR_SCRATCH " ++
-    "(removed with the run), never /tmp; durable results go to .ymir/local/runs/<run-id>/.";
+    "(removed with the run), never /tmp; durable results go to .ymir/local/runs/<run-id>/out/ " ++
+    "(worktree .ymir/local/runs/<run-id>/ moves there at cleanup).";
 
 /// The guide's line after the role text (the outcome piece `guide`).
 pub const PROMPT_GUIDE = "\nBefore the first edit, write one line `Done when: <call>`: the " ++
@@ -225,6 +226,8 @@ pub const Instruction = struct {
 pub const Parts = struct {
     cwd: []const u8,
     project_root: []const u8 = "",
+    /// Worker's own writable run output folder (`<project>/.ymir/local/runs/<id>/out`); "": none.
+    run_dir: []const u8 = "",
     /// YYYY-MM-DD.
     date: []const u8,
     instructions: []const Instruction = &.{},
@@ -250,6 +253,9 @@ pub fn write_tail(w: *Writer, parts: Parts) Writer.Error!void {
         try w.print("\nProject root: {s} (relative paths start at the working directory)", .{
             parts.project_root,
         });
+    }
+    if (parts.run_dir.len > 0) {
+        try w.print("\nRun output folder: {s}", .{parts.run_dir});
     }
     try w.print("\nDate: {s}\n", .{parts.date});
     for (parts.instructions, 0..) |instruction, index| {
@@ -935,4 +941,29 @@ test "agent prompt: the guide line only under its piece; without it the same pro
     defer testing.allocator.free(rest);
     // The piece off: the same prompt without its line.
     try testing.expectEqualStrings(off, rest);
+}
+
+test "agent prompt: tail includes Run output folder only when set" {
+    var out_with: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out_with.deinit();
+    try write_tail(&out_with.writer, .{
+        .cwd = "/p/.ymir/local/worktrees/yw_1",
+        .project_root = "/p",
+        .run_dir = "/p/.ymir/local/runs/yw_1/out",
+        .date = "2026-12-06",
+    });
+    try testing.expectEqualStrings(
+        "\n\nWorking directory: /p/.ymir/local/worktrees/yw_1" ++
+            "\nProject root: /p (relative paths start at the working directory)" ++
+            "\nRun output folder: /p/.ymir/local/runs/yw_1/out" ++
+            "\nDate: 2026-12-06\n",
+        out_with.written(),
+    );
+    var out_without: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out_without.deinit();
+    try write_tail(&out_without.writer, .{
+        .cwd = "/p",
+        .date = "2026-12-06",
+    });
+    try testing.expect(std.mem.find(u8, out_without.written(), "Run output folder:") == null);
 }

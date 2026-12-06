@@ -696,6 +696,8 @@ const Option = enum {
     @"-O",
     @"--output",
     @"--output-document",
+    @"-t",
+    @"--target-directory",
     @"--recursive",
     @"--force",
     @"--staged",
@@ -1286,6 +1288,19 @@ fn file_actions(
         {
             if (i + 1 < args.len) try writes.append(parser.arena, args[i + 1]);
             skip_next = true;
+            continue;
+        }
+        if ((program == .cp or program == .mv or program == .install or program == .ln) and
+            (known == .@"-t" or known == .@"--target-directory"))
+        {
+            if (i + 1 < args.len) try writes.append(parser.arena, args[i + 1]);
+            skip_next = true;
+            continue;
+        }
+        if ((program == .cp or program == .mv or program == .install or program == .ln) and
+            std.mem.startsWith(u8, arg, "--target-directory="))
+        {
+            try writes.append(parser.arena, arg["--target-directory=".len..]);
             continue;
         }
         if (program == .dd and std.mem.startsWith(u8, arg, "of=")) {
