@@ -1014,9 +1014,10 @@ pub const WORKFLOW_GUIDE =
     "\nReplay rule: a program must call the same steps in the same order; " ++
     "reads of state are not steps." ++
     "\nTips: pass long briefs in args={...} (avoid nested brackets in code); set " ++
-    "worktree=false to edit the current checkout; pass scout={{clone=ID}} or " ++
-    "scout={{paths={...}}} when tasks name checkout source (scout_skip is refused for " ++
-    "source tasks); start and wait in one script with local w = workflow.run{...}; " ++
+    "worktree=false to edit the current checkout; pass scout={{paths={...}}} when " ++
+    "tasks name checkout source (caller scout ids do not cross into a workflow; " ++
+    "scout_skip is refused for source tasks); start and wait in one script with " ++
+    "local w = workflow.run{...}; " ++
     "text(wait{ids={w.run}})." ++
     "\nExamples (also under examples/workflows/):" ++
     "\n-- simple (examples/workflows/simple.lua):\n" ++
