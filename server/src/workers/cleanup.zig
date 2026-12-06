@@ -183,26 +183,40 @@ pub fn cleanup_refusal_text(
     };
 }
 
-/// Reports whether `run_id` has a recorded bundle path in `branch_ledger` that exists on disk
-/// as a non-empty regular file. Propagates database and unexpected stat errors.
+/// Reports whether `run_id` has a recorded bundle in `branch_ledger` at `bundle_path_for`
+/// that exists on disk as a non-empty regular file and passes `git bundle verify`.
+/// Propagates database, unexpected stat, and unexpected verify errors.
 pub fn has_verified_bundle_for_run(
     db: *sqlite.Db,
     gpa: std.mem.Allocator,
+    io: Io,
+    repo_root: []const u8,
     run_id: []const u8,
 ) !bool {
-    if (run_id.len == 0) return false;
+    if (run_id.len == 0 or repo_root.len == 0) return false;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const row = (try branch_ledger.get(db.*, arena.allocator(), run_id)) orelse return false;
     if (row.bundle.len == 0) return false;
-    const io = std.Io.Threaded.global_single_threaded.io();
+    var expected_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const expected_path = branch_ledger.bundle_path_for(&expected_buf, repo_root, run_id) orelse
+        return false;
+    if (!std.mem.eql(u8, row.bundle, expected_path)) return false;
     const stat = Io.Dir.cwd().statFile(io, row.bundle, .{ .follow_symlinks = false }) catch |err| {
         return switch (err) {
             error.FileNotFound, error.NotDir => false,
             else => err,
         };
     };
-    return stat.kind == .file and stat.size > 0;
+    if (stat.kind != .file or stat.size == 0) return false;
+    const memory = try arena.allocator().alloc(u8, 64 * 1024);
+    branch_ledger.verify_bundle(io, memory, repo_root, row.bundle) catch |err| {
+        return switch (err) {
+            error.BundleVerifyFailed, error.BundleFailed => false,
+            else => err,
+        };
+    };
+    return true;
 }
 
 /// Why a sender may not decide a cleanup.
@@ -3058,59 +3072,213 @@ test "workers cleanup: C25 cleanup_refusal_text formats every variant" {
     );
 }
 
-test "workers cleanup: C25 has_verified_bundle_for_run checks ledger and file" {
+test "workers cleanup: C25 has_verified_bundle_for_run verifies path, bundle, and tip" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
+
+    var path_buf: [512]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..root_len];
+
+    const memory = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(memory);
+
+    // Initialize a real git repo with a worker branch one commit ahead of base.
+    try testing.expect((try git(io, memory, root, &.{ "init", "-q" })) == .succeeded);
+    try testing.expect((try git(io, memory, root, &.{
+        "-c",        "user.email=t@t", "-c",            "user.name=t",
+        "commit",    "-q",             "--allow-empty", "-m",
+        "base init",
+    })) == .succeeded);
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "checkout", "-q", "-b", "ymir/yw_ok" },
+    )) == .succeeded);
+    try tmp.dir.writeFile(io, .{ .sub_path = "work.txt", .data = "bundle payload\n" });
+    try testing.expect((try git(io, memory, root, &.{ "add", "work.txt" })) == .succeeded);
+    try testing.expect((try git(io, memory, root, &.{
+        "-c",     "user.email=t@t", "-c", "user.name=t",
+        "commit", "-q",             "-m", "worker commit",
+    })) == .succeeded);
+    try testing.expect((try git(io, memory, root, &.{ "checkout", "-q", "-" })) == .succeeded);
 
     var db = try sqlite.Db.open(":memory:", .read_write_create);
     defer db.close();
 
     // Missing branch table -> false.
-    try testing.expect(!try has_verified_bundle_for_run(&db, testing.allocator, "yw_none"));
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_none",
+    ));
 
     try branch_ledger.ensure(db);
 
-    // Empty run_id and missing row -> false.
-    try testing.expect(!try has_verified_bundle_for_run(&db, testing.allocator, ""));
-    try testing.expect(!try has_verified_bundle_for_run(&db, testing.allocator, "yw_missing"));
+    // Empty run_id, empty repo_root, and missing row -> false.
+    try testing.expect(!try has_verified_bundle_for_run(&db, testing.allocator, io, root, ""));
+    try testing.expect(!try has_verified_bundle_for_run(&db, testing.allocator, io, "", "yw_ok"));
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_missing",
+    ));
 
     // Row without a bundle path -> false.
     try branch_ledger.record_run_end(db, "yw_nobundle", "ymir/yw_nobundle", "deadbeef", 1, 100);
-    try testing.expect(!try has_verified_bundle_for_run(&db, testing.allocator, "yw_nobundle"));
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_nobundle",
+    ));
 
-    // Row pointing to a missing file -> false.
-    var path_buf: [512]u8 = undefined;
-    const root_len = try tmp.dir.realPath(io, &path_buf);
-    const root = path_buf[0..root_len];
-
-    const missing_path = try std.fmt.allocPrint(testing.allocator, "{s}/missing.bundle", .{root});
-    defer testing.allocator.free(missing_path);
+    // Row pointing to a missing file at expected bundle_path_for -> false.
+    var bbuf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const missing_path = branch_ledger.bundle_path_for(&bbuf, root, "yw_gone").?;
     try branch_ledger.record_run_end(db, "yw_gone", "ymir/yw_gone", "deadbeef", 1, 100);
     try testing.expect(try branch_ledger.set_bundle(db, "yw_gone", missing_path));
-    try testing.expect(!try has_verified_bundle_for_run(&db, testing.allocator, "yw_gone"));
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_gone",
+    ));
 
-    // Row pointing to an empty (0-byte) file -> false.
-    try tmp.dir.writeFile(io, .{ .sub_path = "empty.bundle", .data = "" });
-    const empty_path = try std.fmt.allocPrint(testing.allocator, "{s}/empty.bundle", .{root});
-    defer testing.allocator.free(empty_path);
+    // Row pointing to an empty (0-byte) file at expected bundle_path_for -> false.
+    const empty_path = branch_ledger.bundle_path_for(&bbuf, root, "yw_empty").?;
+    try tmp.dir.createDirPath(io, ".ymir/local/runs/yw_empty");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/local/runs/yw_empty/branch.bundle",
+        .data = "",
+    });
     try branch_ledger.record_run_end(db, "yw_empty", "ymir/yw_empty", "deadbeef", 1, 100);
     try testing.expect(try branch_ledger.set_bundle(db, "yw_empty", empty_path));
-    try testing.expect(!try has_verified_bundle_for_run(&db, testing.allocator, "yw_empty"));
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_empty",
+    ));
 
-    // Row pointing to a directory -> false.
-    try tmp.dir.createDirPath(io, "dir.bundle");
-    const dir_path = try std.fmt.allocPrint(testing.allocator, "{s}/dir.bundle", .{root});
-    defer testing.allocator.free(dir_path);
+    // Row pointing to a directory at expected bundle_path_for -> false.
+    const dir_path = branch_ledger.bundle_path_for(&bbuf, root, "yw_dir").?;
+    try tmp.dir.createDirPath(io, ".ymir/local/runs/yw_dir/branch.bundle");
     try branch_ledger.record_run_end(db, "yw_dir", "ymir/yw_dir", "deadbeef", 1, 100);
     try testing.expect(try branch_ledger.set_bundle(db, "yw_dir", dir_path));
-    try testing.expect(!try has_verified_bundle_for_run(&db, testing.allocator, "yw_dir"));
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_dir",
+    ));
 
-    // Row pointing to a non-empty bundle file -> true.
-    try tmp.dir.writeFile(io, .{ .sub_path = "valid.bundle", .data = "# v2 git bundle\n" });
-    const valid_path = try std.fmt.allocPrint(testing.allocator, "{s}/valid.bundle", .{root});
-    defer testing.allocator.free(valid_path);
-    try branch_ledger.record_run_end(db, "yw_ok", "ymir/yw_ok", "deadbeef", 2, 100);
-    try testing.expect(try branch_ledger.set_bundle(db, "yw_ok", valid_path));
-    try testing.expect(try has_verified_bundle_for_run(&db, testing.allocator, "yw_ok"));
+    // Header-only fake bundle (0 refs) at expected bundle_path_for -> false.
+    const fake_path = branch_ledger.bundle_path_for(&bbuf, root, "yw_fake").?;
+    try tmp.dir.createDirPath(io, ".ymir/local/runs/yw_fake");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/local/runs/yw_fake/branch.bundle",
+        .data = "# v2 git bundle\n",
+    });
+    try branch_ledger.record_run_end(db, "yw_fake", "ymir/yw_fake", "deadbeef", 1, 100);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_fake", fake_path));
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_fake",
+    ));
+
+    // Corrupted non-bundle payload at expected bundle_path_for -> false.
+    const corrupt_path = branch_ledger.bundle_path_for(&bbuf, root, "yw_corrupt").?;
+    try tmp.dir.createDirPath(io, ".ymir/local/runs/yw_corrupt");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/local/runs/yw_corrupt/branch.bundle",
+        .data = "not a git bundle\n",
+    });
+    try branch_ledger.record_run_end(db, "yw_corrupt", "ymir/yw_corrupt", "deadbeef", 1, 100);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_corrupt", corrupt_path));
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_corrupt",
+    ));
+
+    // Real git bundle stored at a forged/outside path (not bundle_path_for) -> false.
+    const outside_path = try std.fmt.allocPrint(testing.allocator, "{s}/outside.bundle", .{root});
+    defer testing.allocator.free(outside_path);
+    try testing.expectEqual(
+        branch_ledger.BundleOutcome.written,
+        try branch_ledger.create_bundle(io, memory, root, "ymir/yw_ok", outside_path, .{}),
+    );
+    try branch_ledger.record_run_end(db, "yw_forged", "ymir/yw_ok", "deadbeef", 1, 100);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_forged", outside_path));
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_forged",
+    ));
+
+    // Real git bundle created via branch_ledger.create_bundle at bundle_path_for -> true.
+    const ok_path = branch_ledger.bundle_path_for(&bbuf, root, "yw_ok").?;
+    try testing.expectEqual(
+        branch_ledger.BundleOutcome.written,
+        try branch_ledger.create_bundle(io, memory, root, "ymir/yw_ok", ok_path, .{}),
+    );
+    try branch_ledger.record_run_end(db, "yw_ok", "ymir/yw_ok", "aaa111", 1, 100);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_ok", ok_path));
+    try testing.expect(try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_ok",
+    ));
+
+    // record_run_end with unchanged tip keeps the recorded bundle.
+    try branch_ledger.record_run_end(db, "yw_ok", "ymir/yw_ok", "aaa111", 1, 200);
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const row = (try branch_ledger.get(db, arena.allocator(), "yw_ok")).?;
+        try testing.expectEqualStrings(ok_path, row.bundle);
+    }
+    try testing.expect(try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_ok",
+    ));
+
+    // record_run_end with a new tip clears the stale bundle path.
+    try branch_ledger.record_run_end(db, "yw_ok", "ymir/yw_ok", "bbb222", 2, 300);
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const row = (try branch_ledger.get(db, arena.allocator(), "yw_ok")).?;
+        try testing.expectEqualStrings("", row.bundle);
+    }
+    try testing.expect(!try has_verified_bundle_for_run(
+        &db,
+        testing.allocator,
+        io,
+        root,
+        "yw_ok",
+    ));
 }

@@ -247,6 +247,10 @@ pub fn record_run_end(
         \\  branch = excluded.branch,
         \\  tip = excluded.tip,
         \\  ahead = excluded.ahead,
+        \\  bundle = CASE
+        \\   WHEN excluded.tip != branch.tip THEN ''
+        \\   ELSE branch.bundle
+        \\  END,
         \\  disposition = CASE
         \\   WHEN branch.disposition IN ('merged', 'rejected', 'superseded')
         \\   THEN branch.disposition
@@ -847,7 +851,8 @@ pub fn bundle_path_for(
     ) catch null;
 }
 
-/// Verifies `bundle_path` against `repo_root` via `git bundle verify`.
+/// Verifies `bundle_path` against `repo_root` via `git bundle verify` and requires at least
+/// one ref in `git bundle list-heads` (rejecting empty header-only bundles).
 pub fn verify_bundle(
     io: Io,
     memory: []u8,
@@ -857,6 +862,13 @@ pub fn verify_bundle(
     if (bundle_path.len == 0) return error.NoBundlePath;
     const ok = try run_git(io, memory, repo_root, &.{ "bundle", "verify", bundle_path });
     if (!ok) return error.BundleVerifyFailed;
+    const has_refs = try run_git_nonempty(
+        io,
+        memory,
+        repo_root,
+        &.{ "bundle", "list-heads", bundle_path },
+    );
+    if (!has_refs) return error.BundleVerifyFailed;
 }
 
 /// Writes a size-bounded, verified git bundle of `<merge-base>..refs/heads/<branch>` to
@@ -1037,6 +1049,33 @@ fn run_git(
         else => return false,
     };
     return result.term == .exited and result.term.exited == 0;
+}
+
+fn run_git_nonempty(
+    io: Io,
+    memory: []u8,
+    repo_root: []const u8,
+    args: []const []const u8,
+) BundleError!bool {
+    var fixed: std.heap.FixedBufferAllocator = .init(memory);
+    const alloc = fixed.allocator();
+    var argv: [12][]const u8 = undefined;
+    if (args.len + 3 > argv.len) return error.PathTooLong;
+    argv[0] = "git";
+    argv[1] = "-C";
+    argv[2] = repo_root;
+    for (args, 0..) |arg, i| argv[i + 3] = arg;
+    const result = std.process.run(alloc, io, .{
+        .argv = argv[0 .. args.len + 3],
+        .stdout_limit = .limited(GIT_OUTPUT_MAX),
+        .stderr_limit = .limited(GIT_OUTPUT_MAX),
+    }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    if (result.term != .exited or result.term.exited != 0) return false;
+    return std.mem.trim(u8, result.stdout, " \t\r\n").len > 0;
 }
 
 fn run_git_line(
