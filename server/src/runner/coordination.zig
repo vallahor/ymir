@@ -113,7 +113,7 @@ script_wait_request_bytes: std.ArrayList(u8) = .empty,
 script_wait_reply_bytes: std.ArrayList(u8) = .empty,
 saved_wait: ?SavedWait = null,
 mail_order_active: bool = false,
-/// Caller's policy gate for file reads (workflow.run path=); null: workspace containment check.
+/// Caller's policy gate for file reads (workflow.run path=), plus workspace confinement.
 policy_gate: ?*PolicyGate = null,
 
 /// The longest a request waits for the host's reply row.
@@ -9794,7 +9794,65 @@ fn native_workflow(
 
 const WorkflowAction = @import("../workflow/root.zig").WorkflowAction;
 
-const WorkflowFile = union(enum) { ok: []const u8, err: []const u8 };
+const PathResolveError = std.Io.Dir.RealPathFileAllocError || std.Io.Dir.StatFileError;
+
+const PathRefusal = union(enum) {
+    untrusted,
+    outside: []const u8,
+    unresolvable: struct {
+        path: []const u8,
+        err: PathResolveError,
+    },
+    policy_deny: []const u8,
+    policy_ask,
+    policy_mismatch: struct {
+        path: []const u8,
+        expected: []const u8,
+        resolved: []const u8,
+    },
+    too_large,
+    empty,
+    cannot_read: struct {
+        path: []const u8,
+        err: std.Io.Dir.ReadFileAllocError,
+    },
+
+    fn format(refusal: PathRefusal, arena: Allocator) Allocator.Error![]const u8 {
+        return switch (refusal) {
+            .untrusted => "workflow.run: untrusted working tree: cannot read program file",
+            .outside => |path| arena.print(
+                "workflow.run: path must be a readable file inside the workspace: {s}",
+                .{path},
+            ),
+            .unresolvable => |info| arena.print(
+                "workflow.run: path must be a readable file inside the workspace: {s}",
+                .{info.path},
+            ),
+            .policy_deny => |why| why,
+            .policy_ask => "workflow.run: read requires approval",
+            .policy_mismatch => |m| arena.print(
+                "workflow.run: read policy resolved a different path: {s}",
+                .{m.path},
+            ),
+            .too_large => "workflow.run: code exceeds 64 KiB cap",
+            .empty => "workflow.run: code must be a non-empty string",
+            .cannot_read => |info| arena.print(
+                "workflow.run: cannot read {s}: {t}",
+                .{ info.path, info.err },
+            ),
+        };
+    }
+};
+
+const WorkflowFile = union(enum) {
+    ok: []const u8,
+    err: PathRefusal,
+};
+
+fn path_inside_workspace(resolved_target: []const u8, resolved_workspace: []const u8) bool {
+    if (resolved_workspace.len == 0 or resolved_target.len == 0) return false;
+    return paths.is_inside(.native, resolved_target, resolved_workspace);
+}
 
 fn read_workflow_file(
     coordination: *Coordination,
@@ -9802,15 +9860,50 @@ fn read_workflow_file(
     path_str: []const u8,
 ) Allocator.Error!WorkflowFile {
     if (coordination.coordinator.tree == .untrusted) {
-        return .{ .err = "workflow.run: untrusted working tree: cannot read program file" };
+        return .{ .err = .untrusted };
     }
     const workspace = if (coordination.coordinator.caller.cwd.len > 0)
         coordination.coordinator.caller.cwd
     else
         coordination.root;
-    var target_path: []const u8 = "";
+    if (workspace.len == 0) {
+        return .{ .err = .{ .outside = path_str } };
+    }
+    const real_ws = std.Io.Dir.cwd().realPathFileAlloc(
+        coordination.io,
+        workspace,
+        arena,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .err = .{ .unresolvable = .{ .path = path_str, .err = err } } },
+    };
+    const joined = if (std.fs.path.isAbsolute(path_str))
+        path_str
+    else
+        try std.fs.path.join(arena, &.{ real_ws, path_str });
+    const real_target = std.Io.Dir.cwd().realPathFileAlloc(
+        coordination.io,
+        joined,
+        arena,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .err = .{ .unresolvable = .{ .path = path_str, .err = err } } },
+    };
+    if (!path_inside_workspace(real_target, real_ws)) {
+        return .{ .err = .{ .outside = path_str } };
+    }
+    // Verify the literal joined path through kernel lookup: Darwin libc realpath() pops
+    // "file/.." over an existing non-directory instead of failing with NotDir.
+    _ = std.Io.Dir.cwd().statFile(coordination.io, joined, .{}) catch |err| {
+        return .{ .err = .{ .unresolvable = .{ .path = path_str, .err = err } } };
+    };
+    var read_path: []const u8 = real_target;
     if (coordination.policy_gate) |gate| {
-        const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = path_str }, .{});
+        const read_args = try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .path = real_target },
+            .{},
+        );
         const bound = try gate.decide_bound(arena, .{
             .name = "read",
             .args = read_args,
@@ -9818,55 +9911,34 @@ fn read_workflow_file(
             .ask_denied = true,
         }, .model);
         switch (bound.result) {
-            .allow => {},
-            .deny => |why| return .{ .err = try arena.dupe(u8, why) },
-            .ask => return .{ .err = "workflow.run: read requires approval" },
-        }
-        if (bound.resolved_path.len > 0) target_path = bound.resolved_path;
-    }
-    if (target_path.len == 0) {
-        const joined = if (std.fs.path.isAbsolute(path_str))
-            path_str
-        else if (workspace.len > 0)
-            try std.fs.path.join(arena, &.{ workspace, path_str })
-        else
-            path_str;
-        if (coordination.policy_gate == null and workspace.len > 0) {
-            const real_ws = std.Io.Dir.cwd().realPathFileAlloc(
-                coordination.io,
-                workspace,
-                arena,
-            ) catch workspace;
-            const real_target = std.Io.Dir.cwd().realPathFileAlloc(
-                coordination.io,
-                joined,
-                arena,
-            ) catch |err| return .{
-                .err = try arena.print("workflow.run: cannot read {s}: {t}", .{ path_str, err }),
-            };
-            const inside = std.mem.eql(u8, real_target, real_ws) or
-                (std.mem.startsWith(u8, real_target, real_ws) and
-                    real_target.len > real_ws.len and
-                    real_target[real_ws.len] == std.fs.path.sep);
-            if (!inside) return .{ .err = "workflow.run: path is outside the workspace" };
-            target_path = real_target;
-        } else {
-            target_path = joined;
+            .allow => {
+                if (bound.resolved_path.len == 0 or
+                    !std.mem.eql(u8, bound.resolved_path, real_target) or
+                    !path_inside_workspace(bound.resolved_path, real_ws))
+                {
+                    return .{ .err = .{ .policy_mismatch = .{
+                        .path = path_str,
+                        .expected = real_target,
+                        .resolved = bound.resolved_path,
+                    } } };
+                }
+                read_path = bound.resolved_path;
+            },
+            .deny => |why| return .{ .err = .{ .policy_deny = try arena.dupe(u8, why) } },
+            .ask => return .{ .err = .policy_ask },
         }
     }
     const bytes = std.Io.Dir.cwd().readFileAlloc(
         coordination.io,
-        target_path,
+        read_path,
         arena,
         .limited(run_module.WORKFLOW_CODE_MAX),
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.StreamTooLong => return .{ .err = "workflow.run: code exceeds 64 KiB cap" },
-        else => return .{
-            .err = try arena.print("workflow.run: cannot read {s}: {t}", .{ path_str, err }),
-        },
+        error.StreamTooLong => return .{ .err = .too_large },
+        else => return .{ .err = .{ .cannot_read = .{ .path = path_str, .err = err } } },
     };
-    if (bytes.len == 0) return .{ .err = "workflow.run: code must be a non-empty string" };
+    if (bytes.len == 0) return .{ .err = .empty };
     return .{ .ok = bytes };
 }
 
@@ -9938,7 +10010,7 @@ pub fn workflow_call(
                         wf_code = bytes;
                         wf_path = path_val.string;
                     },
-                    .err => |why| return .{ .text = why, .failed = true },
+                    .err => |refusal| return .{ .text = try refusal.format(arena), .failed = true },
                 }
             }
             const name: []const u8 = if (obj.get("name")) |nv| blk: {
@@ -19048,6 +19120,626 @@ test "runner coordination: workflow.run W2 refuses invalid path, cap, policy, tr
     );
 
     // None of the refusals created a run row.
+    const runs = try db_module.run_load_all(coordination.db, arena);
+    try testing.expectEqual(@as(usize, 0), runs.len);
+}
+
+test "runner coordination: workflow.run confines path= to workspace" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+
+    try tmp.dir.createDirPath(io, "ws/sub");
+    try tmp.dir.createDirPath(io, "ws-other");
+    try tmp.dir.createDirPath(io, "outside");
+
+    const ws = try std.fs.path.join(gpa, &.{ base, "ws" });
+    defer gpa.free(ws);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ base, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ base, "planner.db" });
+    defer gpa.free(planner_db);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/in.lua", .data = "return 'inside-direct'" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "ws/sub/target.lua",
+        .data = "return 'inside-symlink'",
+    });
+    try tmp.dir.symLink(io, "sub/target.lua", "ws/in_link.lua", .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/x.lua", .data = "return 'outside-abs'" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "x.lua", .data = "return 'dotdot-escape'" });
+    try tmp.dir.symLink(io, "../outside/x.lua", "ws/out_link.lua", .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws-other/sib.lua", .data = "return 'sibling'" });
+
+    var clock: clock_module.FakeClock = .{ .wall = 40_000 };
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{ .db = try store.open(
+        .project,
+        project_db,
+        .read_write,
+        &refusal,
+    ), .bell = try Bell.open(io) };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    const policy = try policy_check.Policy.load(gpa, &.{}, .{
+        .home = base,
+        .project = ws,
+        .workspace = ws,
+    });
+    var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
+    defer gate.deinit();
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = ws,
+        .caller = .{ .id = "sup:s_conf", .session = "s_conf", .cwd = ws },
+        .reply_timeout_ms = 2_000,
+    });
+    defer coordination.deinit();
+    coordination.policy_gate = &gate;
+
+    const server = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        host.bell.ring(io, host.bell.port());
+        server.join();
+    }
+
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    // 1. Absolute path outside workspace.
+    const abs_outside = try std.fs.path.join(arena, &.{ base, "outside", "x.lua" });
+    const abs_args = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .action = "run", .path = abs_outside },
+        .{},
+    );
+    const r_abs = try coordination.workflow_call(arena, abs_args);
+    try testing.expect(r_abs.failed);
+    const exp_abs = try arena.print(
+        "workflow.run: path must be a readable file inside the workspace: {s}",
+        .{abs_outside},
+    );
+    try testing.expectEqualStrings(exp_abs, r_abs.text);
+
+    // 2. Symlink inside workspace that points outside.
+    const r_sym_out = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"out_link.lua\"}",
+    );
+    try testing.expect(r_sym_out.failed);
+    try testing.expectEqualStrings(
+        "workflow.run: path must be a readable file inside the workspace: out_link.lua",
+        r_sym_out.text,
+    );
+
+    // 3. ".." escape.
+    const r_dotdot = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"../x.lua\"}",
+    );
+    try testing.expect(r_dotdot.failed);
+    try testing.expectEqualStrings(
+        "workflow.run: path must be a readable file inside the workspace: ../x.lua",
+        r_dotdot.text,
+    );
+
+    // 4. Sibling prefix ("/ws" vs "/ws-other").
+    const abs_sib = try std.fs.path.join(arena, &.{ base, "ws-other", "sib.lua" });
+    const sib_args = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .action = "run", .path = abs_sib },
+        .{},
+    );
+    const r_sib = try coordination.workflow_call(arena, sib_args);
+    try testing.expect(r_sib.failed);
+    const exp_sib = try arena.print(
+        "workflow.run: path must be a readable file inside the workspace: {s}",
+        .{abs_sib},
+    );
+    try testing.expectEqualStrings(exp_sib, r_sib.text);
+
+    // 5. Missing file uses the unified refusal text (no OS error or existence leak).
+    const r_missing = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"missing.lua\"}",
+    );
+    try testing.expect(r_missing.failed);
+    try testing.expectEqualStrings(
+        "workflow.run: path must be a readable file inside the workspace: missing.lua",
+        r_missing.text,
+    );
+
+    // 6. Positive: direct file inside workspace runs.
+    const r_in = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"in.lua\",\"name\":\"in-direct\"}",
+    );
+    try testing.expect(!r_in.failed);
+    const p_in = try std.json.parseFromSliceLeaky(std.json.Value, arena, r_in.details_json, .{});
+    const in_row = (try db_module.run_get(host.db, arena, p_in.object.get("run").?.string)).?;
+    try testing.expectEqual(run_module.State.done, in_row.state);
+    try testing.expectEqualStrings("inside-direct", in_row.result);
+
+    // 7. Positive: symlink inside workspace that stays inside runs.
+    const r_sym_in = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"in_link.lua\",\"name\":\"in-link\"}",
+    );
+    try testing.expect(!r_sym_in.failed);
+    const p_sym = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        r_sym_in.details_json,
+        .{},
+    );
+    const sym_row = (try db_module.run_get(host.db, arena, p_sym.object.get("run").?.string)).?;
+    try testing.expectEqual(run_module.State.done, sym_row.state);
+    try testing.expectEqualStrings("inside-symlink", sym_row.result);
+
+    // Refusals created no run rows; only the 2 positive cases did.
+    const runs = try db_module.run_load_all(coordination.db, arena);
+    try testing.expectEqual(@as(usize, 2), runs.len);
+}
+
+test "runner coordination: workflow.run B1 policy gate sees resolved path" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+
+    try tmp.dir.createDirPath(io, "ws/~");
+    try tmp.dir.createDirPath(io, "home");
+
+    const ws = try std.fs.path.join(gpa, &.{ base, "ws" });
+    defer gpa.free(ws);
+    const home = try std.fs.path.join(gpa, &.{ base, "home" });
+    defer gpa.free(home);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ base, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ base, "planner.db" });
+    defer gpa.free(planner_db);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/secret.lua", .data = "return 'secret'" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/ok.lua", .data = "return 'ok'" });
+    try tmp.dir.symLink(io, "secret.lua", "ws/ok.lua ", .{});
+    try tmp.dir.symLink(io, "../secret.lua", "ws/~/link.lua", .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/~/direct.lua", .data = "return 'tilde-direct'" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/space.lua ", .data = "return 'trailing-space'" });
+
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    const direct_abs = try std.fs.path.join(arena, &.{ ws, "~", "direct.lua" });
+    const rule_json = try std.json.Stringify.valueAlloc(arena, .{
+        .rules = &[_]struct { deny: []const u8 }{
+            .{ .deny = "file.read secret.lua" },
+            .{ .deny = try arena.print("file.read {s}", .{direct_abs}) },
+        },
+    }, .{});
+
+    var clock: clock_module.FakeClock = .{ .wall = 41_000 };
+    const policy = try policy_check.Policy.load(gpa, &.{rule_json}, .{
+        .home = home,
+        .project = ws,
+        .workspace = ws,
+    });
+    var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
+    defer gate.deinit();
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = ws,
+        .caller = .{ .id = "sup:s_b1", .session = "s_b1", .cwd = ws },
+        .reply_timeout_ms = 500,
+    });
+    defer coordination.deinit();
+    coordination.policy_gate = &gate;
+
+    // 1. Trailing-space symlink "ok.lua " -> secret.lua must hit deny file.read secret.lua.
+    const r_space_link = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"ok.lua \"}",
+    );
+    try testing.expect(r_space_link.failed);
+    try testing.expectEqualStrings(
+        "Blocked by the global policy rule \"deny file.read secret.lua\".\n" ++
+            "[ymir guide] If the task needs this action: the rule refuses it in every form " ++
+            "(another tool, a script, a helper), so a retry fails too. Ask the user, or report " ++
+            "the block and go on with the rest.",
+        r_space_link.text,
+    );
+
+    // 2. Literal "<ws>/~/link.lua" -> ../secret.lua must not expand ~ to home; hits secret deny.
+    const r_tilde_link = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"~/link.lua\"}",
+    );
+    try testing.expect(r_tilde_link.failed);
+    try testing.expectEqualStrings(
+        "Blocked by the global policy rule \"deny file.read secret.lua\".",
+        r_tilde_link.text,
+    );
+
+    // 3. Literal "<ws>/~/direct.lua" must hit the workspace deny rule, not home.
+    const r_tilde_direct = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"~/direct.lua\"}",
+    );
+    try testing.expect(r_tilde_direct.failed);
+    const exp_direct = try arena.print(
+        "Blocked by the global policy rule \"deny file.read {s}\".\n" ++
+            "[ymir guide] If the task needs this action: the rule refuses it in every form " ++
+            "(another tool, a script, a helper), so a retry fails too. Ask the user, or report " ++
+            "the block and go on with the rest.",
+        .{direct_abs},
+    );
+    try testing.expectEqualStrings(exp_direct, r_tilde_direct.text);
+
+    // 4. Real file with trailing ASCII space fails closed when gate trims the path.
+    const r_space_file = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"space.lua \"}",
+    );
+    try testing.expect(r_space_file.failed);
+    try testing.expectEqualStrings(
+        "workflow.run: read policy resolved a different path: space.lua ",
+        r_space_file.text,
+    );
+
+    // 5. Structured PathRefusal union tags (no string compares on reasons).
+    const res_deny = try read_workflow_file(&coordination, arena, "ok.lua ");
+    try testing.expect(res_deny == .err and res_deny.err == .policy_deny);
+    const res_mismatch = try read_workflow_file(&coordination, arena, "space.lua ");
+    try testing.expect(res_mismatch == .err and res_mismatch.err == .policy_mismatch);
+    try testing.expectEqualStrings("space.lua ", res_mismatch.err.policy_mismatch.path);
+
+    const runs = try db_module.run_load_all(coordination.db, arena);
+    try testing.expectEqual(@as(usize, 0), runs.len);
+}
+
+test "runner coordination: workflow.run B2 outside missing hides metadata" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "outside");
+
+    const ws = try std.fs.path.join(gpa, &.{ base, "ws" });
+    defer gpa.free(ws);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ base, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ base, "planner.db" });
+    defer gpa.free(planner_db);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/exists.lua", .data = "return 'outside'" });
+    try tmp.dir.symLink(io, "../outside/missing.lua", "ws/dangling_out.lua", .{});
+    try tmp.dir.symLink(io, "missing_in.lua", "ws/dangling_in.lua", .{});
+
+    var clock: clock_module.FakeClock = .{ .wall = 42_000 };
+    const policy = try policy_check.Policy.load(gpa, &.{}, .{
+        .home = base,
+        .project = ws,
+        .workspace = ws,
+    });
+    var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
+    defer gate.deinit();
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = ws,
+        .caller = .{ .id = "sup:s_b2", .session = "s_b2", .cwd = ws },
+        .reply_timeout_ms = 500,
+    });
+    defer coordination.deinit();
+    coordination.policy_gate = &gate;
+
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    // 1. Outside existing path and outside missing path give the same confinement refusal.
+    const out_exists = try std.fs.path.join(arena, &.{ base, "outside", "exists.lua" });
+    const out_missing = try std.fs.path.join(arena, &.{ base, "outside", "missing.lua" });
+    const args_exists = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .action = "run", .path = out_exists },
+        .{},
+    );
+    const args_missing = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .action = "run", .path = out_missing },
+        .{},
+    );
+    const r_exists = try coordination.workflow_call(arena, args_exists);
+    const r_missing = try coordination.workflow_call(arena, args_missing);
+    try testing.expect(r_exists.failed);
+    try testing.expect(r_missing.failed);
+    try testing.expectEqualStrings(
+        try arena.print(
+            "workflow.run: path must be a readable file inside the workspace: {s}",
+            .{out_exists},
+        ),
+        r_exists.text,
+    );
+    try testing.expectEqualStrings(
+        try arena.print(
+            "workflow.run: path must be a readable file inside the workspace: {s}",
+            .{out_missing},
+        ),
+        r_missing.text,
+    );
+
+    // 2. Outside NotDir path gives the same confinement refusal (no NotDir leak).
+    const out_notdir = try std.fs.path.join(
+        arena,
+        &.{ base, "outside", "exists.lua", "child.lua" },
+    );
+    const args_notdir = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .action = "run", .path = out_notdir },
+        .{},
+    );
+    const r_notdir = try coordination.workflow_call(arena, args_notdir);
+    try testing.expect(r_notdir.failed);
+    try testing.expectEqualStrings(
+        try arena.print(
+            "workflow.run: path must be a readable file inside the workspace: {s}",
+            .{out_notdir},
+        ),
+        r_notdir.text,
+    );
+
+    // 3. Relative ".." escape to a missing file gives the unified refusal.
+    const r_rel_missing = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"../outside/missing.lua\"}",
+    );
+    try testing.expect(r_rel_missing.failed);
+    try testing.expectEqualStrings(
+        "workflow.run: path must be a readable file inside the workspace: ../outside/missing.lua",
+        r_rel_missing.text,
+    );
+
+    // 4. ".." escape through a nonexistent subdir gives the unified refusal.
+    const r_sub_escape = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"no_such_dir/../../outside/missing.lua\"}",
+    );
+    try testing.expect(r_sub_escape.failed);
+    try testing.expectEqualStrings(
+        "workflow.run: path must be a readable file inside the workspace: " ++
+            "no_such_dir/../../outside/missing.lua",
+        r_sub_escape.text,
+    );
+
+    // 5. Dangling symlink pointing outside gives the unified refusal.
+    const r_dangling_out = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"dangling_out.lua\"}",
+    );
+    try testing.expect(r_dangling_out.failed);
+    try testing.expectEqualStrings(
+        "workflow.run: path must be a readable file inside the workspace: dangling_out.lua",
+        r_dangling_out.text,
+    );
+
+    // 6. Missing path inside workspace gives the unified refusal.
+    const r_in_missing = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"missing_in.lua\"}",
+    );
+    try testing.expect(r_in_missing.failed);
+    try testing.expectEqualStrings(
+        "workflow.run: path must be a readable file inside the workspace: missing_in.lua",
+        r_in_missing.text,
+    );
+
+    // 7. Dangling symlink staying inside workspace gives the unified refusal.
+    const r_dangling_in = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"dangling_in.lua\"}",
+    );
+    try testing.expect(r_dangling_in.failed);
+    try testing.expectEqualStrings(
+        "workflow.run: path must be a readable file inside the workspace: dangling_in.lua",
+        r_dangling_in.text,
+    );
+
+    // 8. Structured PathRefusal union tags distinguish .outside vs .unresolvable.
+    const res_exists = try read_workflow_file(&coordination, arena, out_exists);
+    try testing.expect(res_exists == .err and res_exists.err == .outside);
+    try testing.expectEqualStrings(out_exists, res_exists.err.outside);
+    const res_out = try read_workflow_file(&coordination, arena, out_missing);
+    try testing.expect(res_out == .err and res_out.err == .unresolvable);
+    try testing.expectEqual(error.FileNotFound, res_out.err.unresolvable.err);
+    try testing.expectEqualStrings(out_missing, res_out.err.unresolvable.path);
+    const res_in = try read_workflow_file(&coordination, arena, "missing_in.lua");
+    try testing.expect(res_in == .err and res_in.err == .unresolvable);
+    try testing.expectEqual(error.FileNotFound, res_in.err.unresolvable.err);
+    try testing.expectEqualStrings("missing_in.lua", res_in.err.unresolvable.path);
+
+    // 9. N2: empty workspace never contains any path.
+    try testing.expect(!path_inside_workspace("/etc/passwd", ""));
+    try testing.expect(!path_inside_workspace("", ""));
+    try testing.expect(!path_inside_workspace("/ws-other/a.lua", "/ws"));
+    try testing.expect(path_inside_workspace("/ws/a.lua", "/ws"));
+}
+
+test "runner coordination: workflow.run B2 unresolvable hides metadata" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+
+    try tmp.dir.createDirPath(io, "ws/sub");
+    try tmp.dir.createDirPath(io, "outside/sub");
+
+    const ws = try std.fs.path.join(gpa, &.{ base, "ws" });
+    defer gpa.free(ws);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ base, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ base, "planner.db" });
+    defer gpa.free(planner_db);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/in.lua", .data = "return 'in'" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside_file", .data = "nope" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/exists.lua", .data = "return 'outside'" });
+
+    // (1) Symlink loop and hop-limit chain (> 8 hops) pointing outside.
+    try tmp.dir.symLink(io, "loop_b", "ws/loop_a", .{});
+    try tmp.dir.symLink(io, "loop_a", "ws/loop_b", .{});
+    try tmp.dir.symLink(io, "hop1", "ws/hop0", .{});
+    try tmp.dir.symLink(io, "hop2", "ws/hop1", .{});
+    try tmp.dir.symLink(io, "hop3", "ws/hop2", .{});
+    try tmp.dir.symLink(io, "hop4", "ws/hop3", .{});
+    try tmp.dir.symLink(io, "hop5", "ws/hop4", .{});
+    try tmp.dir.symLink(io, "hop6", "ws/hop5", .{});
+    try tmp.dir.symLink(io, "hop7", "ws/hop6", .{});
+    try tmp.dir.symLink(io, "hop8", "ws/hop7", .{});
+    try tmp.dir.symLink(io, "hop9", "ws/hop8", .{});
+    try tmp.dir.symLink(io, "../outside/missing.lua", "ws/hop9", .{});
+
+    // (2), (3), (4), (5) Outside links and symlinked folder.
+    try tmp.dir.symLink(io, "../outside/exists.lua", "ws/out_file_link", .{});
+    try tmp.dir.symLink(io, "../outside/missing.lua", "ws/dangling_out", .{});
+    try tmp.dir.symLink(io, "../outside/sub", "ws/out_dir", .{});
+    try tmp.dir.symLink(io, "out_dir/../missing.lua", "ws/sneaky", .{});
+
+    var clock: clock_module.FakeClock = .{ .wall = 43_000 };
+    const policy = try policy_check.Policy.load(gpa, &.{}, .{
+        .home = base,
+        .project = ws,
+        .workspace = ws,
+    });
+    var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
+    defer gate.deinit();
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = ws,
+        .caller = .{ .id = "sup:s_b2_r2", .session = "s_b2_r2", .cwd = ws },
+        .reply_timeout_ms = 500,
+    });
+    defer coordination.deinit();
+    coordination.policy_gate = &gate;
+
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    const abs_fold = try std.fs.path.join(
+        arena,
+        &.{ base, "outside", "exists.lua", "..", "..", "ws", "in.lua" },
+    );
+    const cases = [_][]const u8{
+        // (1) Symlink loop and hop chain > 8 hops.
+        "loop_a",
+        "hop0",
+        // (2) Lexical ".." folding back over an outside ancestor or file.
+        abs_fold,
+        "../outside_file/../ws/in.lua",
+        "out_file_link/../ws/in.lua",
+        // (3) ".." after a symlink inside a link target.
+        "sneaky",
+        // (4) Trailing slash on symlinks.
+        "dangling_out/",
+        "out_file_link/",
+        // (5) Missing file under a symlinked folder pointing outside.
+        "out_dir/missing.lua",
+        // (6) Missing file inside the workspace.
+        "missing_in.lua",
+    };
+
+    for (cases) |path| {
+        const args = try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .action = "run", .path = path },
+            .{},
+        );
+        const r = try coordination.workflow_call(arena, args);
+        try testing.expect(r.failed);
+        const expected = try arena.print(
+            "workflow.run: path must be a readable file inside the workspace: {s}",
+            .{path},
+        );
+        try testing.expectEqualStrings(expected, r.text);
+
+        const direct = try read_workflow_file(&coordination, arena, path);
+        try testing.expect(direct == .err);
+        switch (direct.err) {
+            .unresolvable => |info| try testing.expectEqualStrings(path, info.path),
+            .outside => |got| try testing.expectEqualStrings(path, got),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    // Typed union tags: loop, NotDir fold, missing, outside, and post-realpath .cannot_read.
+    const res_loop = try read_workflow_file(&coordination, arena, "loop_a");
+    try testing.expect(res_loop == .err and res_loop.err == .unresolvable);
+    try testing.expectEqual(error.SymLinkLoop, res_loop.err.unresolvable.err);
+
+    const res_fold = try read_workflow_file(&coordination, arena, abs_fold);
+    try testing.expect(res_fold == .err and res_fold.err == .unresolvable);
+    try testing.expectEqualStrings(abs_fold, res_fold.err.unresolvable.path);
+
+    const res_out_dir_missing = try read_workflow_file(&coordination, arena, "out_dir/missing.lua");
+    try testing.expect(res_out_dir_missing == .err and res_out_dir_missing.err == .unresolvable);
+    try testing.expectEqual(error.FileNotFound, res_out_dir_missing.err.unresolvable.err);
+
+    const res_missing = try read_workflow_file(&coordination, arena, "missing_in.lua");
+    try testing.expect(res_missing == .err and res_missing.err == .unresolvable);
+    try testing.expectEqual(error.FileNotFound, res_missing.err.unresolvable.err);
+
+    const res_outside = try read_workflow_file(&coordination, arena, "out_file_link");
+    try testing.expect(res_outside == .err and res_outside.err == .outside);
+    try testing.expectEqualStrings("out_file_link", res_outside.err.outside);
+
+    // Post-realpath read error on a resolved inside path stays .cannot_read.
+    const r_dir = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"path\":\"sub\"}",
+    );
+    try testing.expect(r_dir.failed);
+    try testing.expectEqualStrings("workflow.run: cannot read sub: IsDir", r_dir.text);
+    const res_dir = try read_workflow_file(&coordination, arena, "sub");
+    try testing.expect(res_dir == .err and res_dir.err == .cannot_read);
+    try testing.expectEqual(error.IsDir, res_dir.err.cannot_read.err);
+    try testing.expectEqualStrings("sub", res_dir.err.cannot_read.path);
+
     const runs = try db_module.run_load_all(coordination.db, arena);
     try testing.expectEqual(@as(usize, 0), runs.len);
 }

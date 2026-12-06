@@ -473,7 +473,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "workflow.patch{run:string, code:string} -> {run:string, text:string}." },
     .{ "workflow.run", "workflow.run{code:string | path:string, name?:string, args?:any} -> " ++
         "{run:string, text:string}: starts a durable workflow from inline Lua (code) or a " ++
-        "workspace file (path, read with the caller's read policy, 64 KiB cap)." },
+        "workspace file (path inside the workspace after symlink resolution, read with the " ++
+        "caller's read policy, 64 KiB cap)." },
     .{ "workflow.resume", "workflow.resume{ref:string} -> {run:string, text:string}: resumes " ++
         "a workflow run by id or name from its journal." },
     .{ "text", "text(v) -> nothing: adds v to the script's output (a string as it is; a table as " ++

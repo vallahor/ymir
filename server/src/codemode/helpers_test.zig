@@ -7110,6 +7110,14 @@ test "workflow W2 help and contract: signature and contract golden" {
         .{ .stop = &stop },
     );
     try testing.expect(!sig_run.failed);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        sig_run.text,
+        "workflow.run{code:string | path:string, name?:string, args?:any} -> " ++
+            "{run:string, text:string}: starts a durable workflow from inline Lua (code) or a " ++
+            "workspace file (path inside the workspace after symlink resolution, read with the " ++
+            "caller's read policy, 64 KiB cap).",
+    ));
     try testing.expect(std.mem.find(u8, sig_run.text, "examples/workflows/simple.lua") != null);
     try testing.expect(
         std.mem.find(u8, sig_run.text, "examples/workflows/review_loop.lua") != null,
