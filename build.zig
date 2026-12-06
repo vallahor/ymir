@@ -364,14 +364,6 @@ pub fn build(b: *std.Build) void {
     bench_arm.has_side_effects = true;
     b.step("bench_arm", "Make a bench arm dir (APP_TREE DIR, or --clean DIR, after --)")
         .dependOn(&bench_arm.step);
-    // `zig build net_measure -- SESSION_DB [MORE_DB...]`: the deterministic turns of stored
-    // sessions, which a durable net could run without the model.
-    const net_measure = b.addRunArtifact(tool_exe(b, "net_measure"));
-    net_measure.setCwd(b.path("."));
-    net_measure.addPassthruArgs();
-    net_measure.has_side_effects = true;
-    b.step("net_measure", "Measure the deterministic turns of session dbs (paths after --)")
-        .dependOn(&net_measure.step);
     // `zig build codemode_bench -Doptimize=ReleaseFast -- BASE_BIN [REPS]`: the codemode chunks
     // on this build's server and on the BASE_BIN evaluator, timed per process.
     const codemode_bench = b.addRunArtifact(tool_exe(b, "codemode_bench"));
@@ -389,15 +381,6 @@ pub fn build(b: *std.Build) void {
     hostlink_probe.has_side_effects = true;
     b.step("hostlink_probe", "Drive BIN's session host with a fake provider (BIN [CASE...])")
         .dependOn(&hostlink_probe.step);
-
-    // `zig build net_ab_bench -- BIN FAKE_PROVIDER OUT_DIR [SCENARIO...]`: the same tasks with
-    // and without the net helper on BIN, with token, turn and guard deltas.
-    const net_ab_bench = b.addRunArtifact(tool_exe(b, "net_ab_bench"));
-    net_ab_bench.setCwd(b.path("."));
-    net_ab_bench.addPassthruArgs();
-    net_ab_bench.has_side_effects = true;
-    b.step("net_ab_bench", "A/B bench of BIN with and without net (BIN FAKE_PROVIDER OUT_DIR)")
-        .dependOn(&net_ab_bench.step);
     // `zig build backend_conformance -- [--claude-only|--agy-only] [--keep-tmp]`: the opt-in
     // live probe of the installed Claude Code and agy backends (tool surface, overhead, times).
     const backend_conformance = b.addRunArtifact(tool_exe(b, "backend_conformance"));
@@ -1825,10 +1808,8 @@ const TOOL_ROOTS = [_][]const u8{
     "p0_driver",
     "gui_idle",
     "bench_arm",
-    "net_measure",
     "codemode_bench",
     "hostlink_probe",
-    "net_ab_bench",
     "backend_conformance",
     "lucide_glyphs",
     "diff_lint",
@@ -1842,7 +1823,6 @@ const SAFE_ROOT_TOOLS = [_][]const u8{
     "p0_driver",
     "gui_idle",
     "hostlink_probe",
-    "net_ab_bench",
 };
 
 fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
@@ -1871,11 +1851,8 @@ fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
         module.linkFramework("ApplicationServices", .{});
         module.linkFramework("CoreFoundation", .{});
     }
-    // The net measure reads stored sessions and the host link probe reads project.db with the
-    // server's SQLite module.
-    if (std.mem.eql(u8, name, "net_measure") or std.mem.eql(u8, name, "hostlink_probe") or
-        std.mem.eql(u8, name, "net_ab_bench") or std.mem.eql(u8, name, "branch_ledger"))
-    {
+    // The host link probe and branch ledger read project.db with the server's SQLite module.
+    if (std.mem.eql(u8, name, "hostlink_probe") or std.mem.eql(u8, name, "branch_ledger")) {
         const sqlite = b.createModule(.{
             .root_source_file = b.path("shared/sqlite.zig"),
             .target = b.graph.host,
