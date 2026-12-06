@@ -1013,12 +1013,12 @@ fn msg(
 
 /// Resolve a run by ID first, then by the name of a live run. Session addresses pass through.
 fn msg_recipient(coordination: *Coordination, arena: Allocator, to: []const u8) !?[]const u8 {
-    if (std.meta.stringToEnum(Coordinator.RecipientAlias, to) != null) {
+    if (std.meta.stringToEnum(Coordinator.RecipientAlias, to)) |alias| {
         return Coordinator.resolve_alias(
             coordination.db,
             arena,
             coordination.coordinator.caller.id,
-            to,
+            alias,
         );
     }
     if (std.mem.startsWith(u8, to, "sup:")) return to;
@@ -2629,6 +2629,7 @@ fn wait_helper(
         std.json.Stringify.value(notice, .{}, &out.writer) catch return error.OutOfMemory;
         text.writer.writeAll(notice) catch return error.OutOfMemory;
     }
+    var mail_taken = false;
     if (args.mail) {
         const woke_by: WaitWake = if (outcome.event != null and !outcome.matched)
             .mail
@@ -2650,6 +2651,7 @@ fn wait_helper(
             if (took) |reply| {
                 if (reply.failed) return reply.result();
                 if (reply.mail_taken) {
+                    mail_taken = true;
                     out.writer.writeAll(",\"mail\":") catch return error.OutOfMemory;
                     std.json.Stringify.value(reply.text, .{}, &out.writer) catch
                         return error.OutOfMemory;
@@ -2675,7 +2677,7 @@ fn wait_helper(
             typed[0 .. typed.len - 1], ",", details[1..],
         });
     }
-    return .{ .text = text.written(), .details_json = details };
+    return .{ .text = text.written(), .details_json = details, .mail_taken = mail_taken };
 }
 
 fn wait_workers(
@@ -3411,6 +3413,7 @@ fn native_worker(
         id: []const u8 = "",
         text: []const u8 = "",
         timeout: ?f64 = null,
+        mail: bool = false,
         max: i64 = 0,
         dry: bool = true,
     };
@@ -3460,7 +3463,7 @@ fn native_worker(
             }
             const payload = try std.json.Stringify.valueAlloc(arena, .{
                 .ids = &.{args.id},
-                .mail = true,
+                .mail = args.mail,
                 .seconds = args.timeout,
             }, .{ .emit_null_optional_fields = false });
             const stopped: std.atomic.Value(bool) = .init(false);
@@ -10646,11 +10649,175 @@ test "ORCH-S1(a): wait{ids, mail=true} and worker wait wake on run end or new ma
     const w_wait = try native_worker(
         @ptrCast(&coordination),
         alloc,
-        "{\"action\":\"wait\",\"id\":\"yw_child\",\"timeout\":0}",
+        "{\"action\":\"wait\",\"id\":\"yw_child\",\"timeout\":0,\"mail\":true}",
     );
     try testing.expect(!w_wait.failed);
     try testing.expect(std.mem.find(u8, w_wait.details_json, "\"woke_by\":\"mail\"") != null);
     try testing.expect(std.mem.find(u8, w_wait.text, "ping from main") != null);
+}
+
+test "ORCH-S1 rework B1: wait{ids, mail=true} through coordination catalog" {
+    const gpa = testing.allocator;
+    var clock: clock_module.SystemClock = .init(testing.io);
+    var coordination: Coordination = undefined;
+    try WaitReview.open(&coordination, clock.clock());
+    defer coordination.deinit();
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_child",
+        .parent = WaitReview.recipient,
+        .state = .running,
+    }, "s_1", null);
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_done",
+        .parent = WaitReview.recipient,
+        .state = .done,
+        .result = "all green",
+    }, "s_1", null);
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var none: u8 = 0;
+    const tools_catalog = try WaitReview.catalog(&coordination, &none);
+    const stop: std.atomic.Value(bool) = .init(false);
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .io = testing.io,
+        .coordination = coordination.helpers(),
+    };
+
+    // 1. wait{ids, mail=true} with an ended run goes to run wait, not msg read.
+    const on_run = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return json.encode(wait{ids={\"yw_done\"}, mail=true, seconds=0})",
+        options,
+    );
+    try testing.expect(!on_run.failed);
+    try testing.expect(std.mem.find(u8, on_run.text, "\"woke_by\":\"run\"") != null);
+    try testing.expect(std.mem.find(u8, on_run.text, "\"yw_done\"") != null);
+
+    // 2. wait{ids, mail=true} with a running child wakes on new mail and carries it.
+    _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .message,
+        .sender = "yw_other",
+        .recipient = WaitReview.recipient,
+        .text = "catalog mail wake",
+    }, 10);
+    const on_mail = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return json.encode(wait{ids={\"yw_child\"}, mail=true, seconds=0})",
+        options,
+    );
+    try testing.expect(!on_mail.failed);
+    try testing.expect(std.mem.find(u8, on_mail.text, "\"woke_by\":\"mail\"") != null);
+    try testing.expect(std.mem.find(u8, on_mail.text, "catalog mail wake") != null);
+
+    // The mail was taken, so a follow-up wait{mail=true} sees none.
+    const after = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return wait{mail=true, seconds=0}",
+        options,
+    );
+    try testing.expect(!after.failed);
+    try testing.expectEqualStrings("No unread messages.", after.text);
+
+    // 3. tools.wait{ids, mail=true} also runs the run+mail wait, not msg read.
+    const direct = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return json.encode(tools.wait{ids={\"yw_done\"}, mail=true, seconds=0})",
+        options,
+    );
+    try testing.expect(!direct.failed);
+    try testing.expect(std.mem.find(u8, direct.text, "\"woke_by\":\"run\"") != null);
+}
+
+test "ORCH-S1 rework B2: wait{ids} without mail=true preserves mail and ignores nudges" {
+    const gpa = testing.allocator;
+    var clock: clock_module.SystemClock = .init(testing.io);
+    var coordination: Coordination = undefined;
+    try WaitReview.open(&coordination, clock.clock());
+    defer coordination.deinit();
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_child",
+        .parent = WaitReview.recipient,
+        .state = .running,
+    }, "s_1", null);
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var none: u8 = 0;
+    const tools_catalog = try WaitReview.catalog(&coordination, &none);
+    const stop: std.atomic.Value(bool) = .init(false);
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .io = testing.io,
+        .coordination = coordination.helpers(),
+    };
+
+    // 1. Non-interrupt mail (plain message / nudge) does not end wait{ids} without mail=true.
+    _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .message,
+        .priority = .normal,
+        .sender = "yw_other",
+        .recipient = WaitReview.recipient,
+        .text = "routine nudge",
+    }, 10);
+    const nudge_wait = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return json.encode(wait{ids={\"yw_child\"}, seconds=0})",
+        options,
+    );
+    try testing.expect(!nudge_wait.failed);
+    try testing.expect(std.mem.find(u8, nudge_wait.text, "\"notice\"") == null);
+    try testing.expect(std.mem.find(u8, nudge_wait.text, "\"woke\":false") != null);
+    // And the mail is still unread for wait{mail=true}.
+    const read_nudge = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return wait{mail=true, seconds=0}",
+        options,
+    );
+    try testing.expect(!read_nudge.failed);
+    try testing.expect(std.mem.find(u8, read_nudge.text, "routine nudge") != null);
+
+    // 2. Interrupt mail wakes wait{ids} with notice, but is NOT marked read or lost.
+    _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .message,
+        .priority = .interrupt,
+        .urgent = true,
+        .sender = "yw_other",
+        .recipient = WaitReview.recipient,
+        .text = "urgent alert",
+    }, 20);
+    const alert_wait = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return json.encode(wait{ids={\"yw_child\"}, seconds=0})",
+        options,
+    );
+    try testing.expect(!alert_wait.failed);
+    try testing.expect(std.mem.find(u8, alert_wait.text, "\"notice\"") != null);
+    // Subsequent wait{mail=true} still receives the unread alert.
+    const read_alert = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return wait{mail=true, seconds=0}",
+        options,
+    );
+    try testing.expect(!read_alert.failed);
+    try testing.expect(std.mem.find(u8, read_alert.text, "urgent alert") != null);
 }
 
 // no reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'.

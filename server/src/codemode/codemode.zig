@@ -4738,7 +4738,9 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             0;
         runner.waited_ms += @max(took_ms, wall_took_ms);
     }
-    if (waits and !result.failed and try has_notice(ev.arena, result.details_json)) {
+    if (waits and !result.failed and !result.mail_taken and
+        try has_notice(ev.arena, result.details_json))
+    {
         runner.wait_interrupted = true;
     }
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
@@ -4909,11 +4911,18 @@ fn textual(helper: helpers.Helper) bool {
     };
 }
 
-/// An empty ids table requests no run; it does not take mail.
+/// Non-empty ids requests a run wait (with optional mail wake-up); empty ids without mail
+/// requests no run and does not take mail.
 fn wait_for_runs(ev: *Eval, fields: Value) bool {
     if (fields.kind != .table) return false;
-    if (value.truthy(value.raw_get_str(&ev.o, fields.u.t, "mail"))) return false;
-    return value.truthy(value.raw_get_str(&ev.o, fields.u.t, "ids"));
+    const ids = value.raw_get_str(&ev.o, fields.u.t, "ids");
+    if (!value.truthy(ids)) return false;
+    if (value.truthy(value.raw_get_str(&ev.o, fields.u.t, "mail"))) {
+        if (ids.kind == .table) {
+            return value.raw_get(&ev.o, ids.u.t, value.int_value(1)).kind != .nil;
+        }
+    }
+    return true;
 }
 
 const WAIT_INTERRUPTED = "a wait in this script already ended for mail: end the script to " ++
@@ -5013,7 +5022,13 @@ fn call_wait_tools(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return eval.throw(ev, form);
     };
-    const mails = args.mail or args.ids == null;
+    const ids: []const std.json.Value = if (args.ids) |given| switch (given) {
+        .array => |list| list.items,
+        .object => |map| if (map.count() == 0) &.{} else return eval.throw(ev, form),
+        else => return eval.throw(ev, form),
+    } else &.{};
+    // No ids (or empty ids with mail=true) reads mail; non-empty ids waits for runs (+ mail).
+    const mails = args.ids == null or (args.mail and ids.len == 0);
     const maximum_s: f64 = if (mails) 120 else 24 * 3600;
     const duration_ms: i64 = @intFromFloat(@max(0, @min(args.seconds, maximum_s)) * 1000);
     const active_ms = @min(duration_ms, wait_left_ms);
@@ -5044,12 +5059,6 @@ fn call_wait_tools(
         if (result.failed) return tool_error(ev, "msg", result.text);
         return result;
     }
-    // Given ids, even none (wait{ids={}}, wait_workers{}), wait for runs, not mail.
-    const ids = switch (args.ids.?) {
-        .array => |list| list.items,
-        .object => |map| if (map.count() == 0) &.{} else return eval.throw(ev, form),
-        else => return eval.throw(ev, form),
-    };
     if (ids.len > runner.options.calls_max) return eval.throw(ev, form);
     const targets = try arena.alloc([]const u8, ids.len);
     for (ids, targets) |item, *target| {
@@ -5073,6 +5082,7 @@ fn call_wait_tools(
     var rows: std.json.ObjectMap = .empty;
     var notice: ?std.json.Value = null;
     var typed: ?std.json.ObjectMap = null;
+    var mail_text: []const u8 = "";
     const Action = enum { wait, status };
     for (targets) |id| {
         const woke = if (typed) |fields| wait_woke(fields) else false;
@@ -5081,7 +5091,8 @@ fn call_wait_tools(
             .action = if (waiting) Action.wait else Action.status,
             .id = id,
             .timeout = if (waiting) seconds else 0,
-        }, .{});
+            .mail = if (waiting and args.mail) true else null,
+        }, .{ .emit_null_optional_fields = false });
         const result = try nested_with_wait(
             ev,
             runner,
@@ -5106,12 +5117,24 @@ fn call_wait_tools(
     }
     if (notice) |note| try rows.put(arena, "notice", note);
     if (typed) |fields| {
-        for ([_][]const u8{ "woke", "matched", "status", "events", "remaining_ms" }) |name| {
+        for ([_][]const u8{
+            "woke",
+            "matched",
+            "status",
+            "events",
+            "remaining_ms",
+            "woke_by",
+            "mail",
+        }) |name| {
             if (fields.get(name)) |field| try rows.put(arena, name, field);
+        }
+        if (fields.get("mail")) |field| {
+            if (field == .string) mail_text = field.string;
         }
     }
     return .{
-        .text = "",
+        .text = mail_text,
+        .mail_taken = mail_text.len > 0,
         .details_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = rows }, .{}),
     };
 }

@@ -183,7 +183,9 @@ const WORKER_SCHEMA =
     "\"type\":\"string\"},\"text\":{\"description\":\"steer: the message; resume: what n" ++
     "ext; cancel: why\"," ++
     "\"type\":\"string\"},\"timeout\":{\"description\":\"wait: seconds, default 30, max 86400\"," ++
-    "\"type\":\"number\"},\"tree\":{\"description\":\"list: these runs only; find, delet" ++
+    "\"type\":\"number\"},\"mail\":{\"description\":\"wait: wake on any unread mail and " ++
+    "return it\",\"type\":\"boolean\"},\"tree\":{\"description\":\"list: these runs only; " ++
+    "find, delet" ++
     "e: me (the runs you command, default) or all (your session's tree)\"," ++
     "\"enum\":[\"me\",\"parent\",\"children\",\"siblings\",\"all\"]," ++
     "\"type\":\"string\"},\"ids\":{\"description\":\"find, delete: run ids or names (orp" ++
@@ -275,7 +277,8 @@ const WORKER_DESCRIPTION =
     "-include paths. With of, the default is the caller's tree; worktree=false also uses the " ++
     "caller's tree. The scheduler owns placement, status and cleanup tracking; use cleanup af" ++
     "ter integration instead of manual worktree lifecycle management. Only the parent or supe" ++
-    "rvisor acts on a run. wait: until its end or mail worth a turn (≤10 min); status: stat" ++
+    "rvisor acts on a run. wait: until its end or mail worth a turn " ++
+    "(default 30 s, max 86400 s); status: stat" ++
     "e, cleanup, worktree, merge, last events; link: couple failures; cleanup: after the merg" ++
     "e; model: switch model; activity: progress (no id: all yours), brief: task, steers, mail" ++
     ", report.";
@@ -2703,8 +2706,8 @@ fn resolve_to(
     me: []const u8,
     to: []const u8,
 ) CallError!?[]const u8 {
-    if (std.meta.stringToEnum(RecipientAlias, to) != null) {
-        return resolve_alias(db, arena, me, to);
+    if (std.meta.stringToEnum(RecipientAlias, to)) |alias| {
+        return resolve_alias(db, arena, me, alias);
     }
     if (std.mem.eql(u8, to, EVERYONE)) return to;
     if (std.mem.startsWith(u8, to, SESSION_PREFIX)) return to;
@@ -3250,8 +3253,6 @@ fn net_start_tokens(
 }
 
 const ResolvedNetRun = struct { id: []const u8, summary: nets.store.RunSummary };
-const NET_CANCEL_RETRIES_MAX: usize = 4;
-
 /// Resolves a net address ("net_nr_..." or a net_helper id "net_<hex>") to its stored row.
 fn resolve_net_run(
     db: db_module.Db,
@@ -3314,38 +3315,35 @@ fn net_worker_run(
         };
         const author = coordinator.caller.id;
         const now = coordinator.clock.wall_ms();
-        var claim = nets.store.claim_run(coordinator.db, id, now) catch null;
-        defer if (claim) |*c| c.release();
+        var claim = try nets.store.claim_run(coordinator.db, id, now) orelse return .{
+            .text = try arena.print(
+                "worker cancel: the net run {s} is busy; try again",
+                .{id},
+            ),
+            .failed = true,
+        };
+        defer claim.release();
         var initial = try nets.engine.recover(arena, coordinator.db, id);
         defer initial.deinit(arena);
         try nets.handlers.cancel_open_workers(arena, coordinator, &initial);
-        for (0..NET_CANCEL_RETRIES_MAX) |attempt| {
-            var run = try nets.engine.recover(arena, coordinator.db, id);
-            defer run.deinit(arena);
-            const stopped = nets.engine.control(
-                &run,
-                arena,
-                coordinator.db,
-                .stop,
-                author,
-                coordinator.clock.wall_ms(),
-            ) catch |err| switch (err) {
-                error.Constraint => if (attempt + 1 < NET_CANCEL_RETRIES_MAX)
-                    continue
-                else
-                    return err,
-                else => return err,
-            };
-            if (!stopped) return .{
-                .text = try arena.print(
-                    "worker cancel: the net run {s} is {t}; nothing to cancel",
-                    .{ id, run.state },
-                ),
-                .failed = true,
-            };
-            return .{ .text = try arena.print("Done: cancel {s}.", .{address}) };
-        }
-        return error.Constraint;
+        var run = try nets.engine.recover(arena, coordinator.db, id);
+        defer run.deinit(arena);
+        const stopped = try nets.engine.control(
+            &run,
+            arena,
+            coordinator.db,
+            .stop,
+            author,
+            coordinator.clock.wall_ms(),
+        );
+        if (!stopped) return .{
+            .text = try arena.print(
+                "worker cancel: the net run {s} is {t}; nothing to cancel",
+                .{ id, run.state },
+            ),
+            .failed = true,
+        };
+        return .{ .text = try arena.print("Done: cancel {s}.", .{address}) };
     }
     if (try coordinator.admit_peer_run(arena, address)) |denied| return denied;
     var run = try nets.engine.recover(arena, coordinator.db, id);
@@ -3437,7 +3435,7 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
             coordinator.db,
             arena,
             coordinator.caller.id,
-            to,
+            alias,
         )) orelse return coordinator.refuse(
             arena,
             "msg: {s} has no {t}",
@@ -3961,9 +3959,8 @@ pub fn resolve_alias(
     db: db_module.Db,
     arena: Allocator,
     me: []const u8,
-    to: []const u8,
+    alias: RecipientAlias,
 ) db_module.Error!?[]const u8 {
-    const alias = std.meta.stringToEnum(RecipientAlias, to) orelse return null;
     if (std.mem.startsWith(u8, me, SESSION_PREFIX)) return null;
     return switch (alias) {
         .supervisor, .parent => parent_of(db, arena, me),
