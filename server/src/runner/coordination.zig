@@ -2393,7 +2393,16 @@ fn review(
     coordination.use_plan(args.plan) catch |err| return failed(arena, "review", err);
     const has_plan = coordination.coordinator.caller.plan != 0;
     const is_reviewer = coordination.coordinator.caller.role == .reviewer;
-    const write_plan = run_id.len == 0 or args.plan != 0 or has_plan or is_reviewer;
+    const effective_step: u32 = if (args.step > 0)
+        args.step
+    else if (has_plan and run_id.len > 0)
+        coordination.resolve_review_step(
+            coordination.coordinator.caller.plan,
+            run_id,
+        ) catch |err| return failed(arena, "review", err)
+    else
+        0;
+    const write_plan = run_id.len == 0 or effective_step > 0 or (!has_plan and is_reviewer);
     if (!write_plan) {
         const updated = branch_ledger.set_verdict(
             coordination.db,
@@ -2417,16 +2426,6 @@ fn review(
     if (std.mem.trim(u8, args.text, " \t\r\n").len == 0) {
         return .{ .text = "plan: entry text is empty", .failed = true };
     }
-    const effective_step: u32 = if (args.step > 0)
-        args.step
-    else if (has_plan and run_id.len > 0)
-        coordination.resolve_review_step(
-            arena,
-            coordination.coordinator.caller.plan,
-            run_id,
-        ) catch |err| return failed(arena, "review", err)
-    else
-        0;
     var result = try coordination.forward(arena, .{ .review = .{
         .verdict = verdict,
         .text = args.text,
@@ -2465,27 +2464,20 @@ fn review(
 }
 
 /// Resolves the plan step for `review{run=ID}` when a plan is open and `step=` was omitted:
-/// uses `run_id`'s own step on `plan_id`, else the open plan's active step.
+/// uses `run_id`'s own step on `plan_id`, else 0 (no plan entry).
 fn resolve_review_step(
     coordination: *Coordination,
-    arena: Allocator,
     plan_id: i64,
     run_id: []const u8,
 ) !u32 {
-    if (run_id.len > 0) {
-        var stmt = try coordination.db.prepare("SELECT plan, step FROM run WHERE id = ?1");
-        defer stmt.finalize();
-        try stmt.bind_text(1, run_id);
-        if (try stmt.step()) {
-            const run_plan = std.fmt.parseInt(i64, stmt.column_text(0), 10) catch 0;
-            const run_step = stmt.column_int(1);
-            if (run_plan == plan_id and run_step > 0) return @intCast(run_step);
-        }
-    }
-    if (try planner.load(coordination.planner_db, arena, plan_id)) |loaded| {
-        for (loaded.steps) |step| {
-            if (step.state == .active) return step.n;
-        }
+    if (run_id.len == 0 or plan_id == 0) return 0;
+    var stmt = try coordination.db.prepare("SELECT plan, step FROM run WHERE id = ?1");
+    defer stmt.finalize();
+    try stmt.bind_text(1, run_id);
+    if (try stmt.step()) {
+        const run_plan = std.fmt.parseInt(i64, stmt.column_text(0), 10) catch 0;
+        const run_step = stmt.column_int(1);
+        if (run_plan == plan_id and run_step > 0) return @intCast(run_step);
     }
     return 0;
 }
@@ -14811,6 +14803,13 @@ test "KEEP-S6: review{run=ID} with open plan and no step= writes plan entry and 
     const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"one\"]}");
     try testing.expect(!created.failed);
 
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_nostep",
+        .parent = "sup:s_s6_b1",
+        .plan = 1,
+        .step = 1,
+        .state = .done,
+    }, "s_s6_b1", null);
     try branch_ledger.record_run_end(
         coordination.db,
         "yw_nostep",
@@ -14827,7 +14826,7 @@ test "KEEP-S6: review{run=ID} with open plan and no step= writes plan entry and 
     try testing.expect(!res.failed);
     try testing.expect(std.mem.find(u8, res.text, "Approve records the verdict") != null);
 
-    // Plan entry on the active step (step 1) exists in planner.db.
+    // Plan entry on P1.1 exists in planner.db.
     var stmt = try coordination.planner_db.prepare(
         "SELECT verdict, body FROM entry WHERE plan = 1 AND n = 1 AND kind = 2 LIMIT 1",
     );
@@ -14842,6 +14841,183 @@ test "KEEP-S6: review{run=ID} with open plan and no step= writes plan entry and 
     try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row.verdict);
     try testing.expectEqualStrings("looks good", row.verdict_text);
     try testing.expectEqualStrings("sup:s_s6_b1", row.verdict_run);
+}
+
+test "KEEP-S6: review{run=ID} on another plan with open plan writes branch only" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_s6_n1", .session = "s_s6_n1", .cwd = root, .role = .main },
+    });
+    defer coordination.deinit();
+
+    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"one\"]}");
+    try testing.expect(!created.failed);
+
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_other_plan",
+        .parent = "sup:s_other",
+        .plan = 2,
+        .step = 1,
+        .state = .done,
+    }, "s_other", null);
+    try branch_ledger.record_run_end(
+        coordination.db,
+        "yw_other_plan",
+        "ymir/yw_other_plan",
+        "dddddddddddddddddddddddddddddddddddddddd",
+        1,
+        1_700_000_000_000,
+    );
+
+    const res = try coordination.review(
+        arena,
+        "{\"verdict\":\"approve\",\"text\":\"other plan ok\",\"run\":\"yw_other_plan\"}",
+    );
+    try testing.expect(!res.failed);
+
+    var stmt = try coordination.planner_db.prepare("SELECT COUNT(*) FROM entry WHERE kind = 2");
+    defer stmt.finalize();
+    try testing.expect(try stmt.step());
+    try testing.expectEqual(@as(i64, 0), stmt.column_int(0));
+
+    const row = (try branch_ledger.get(coordination.db, arena, "yw_other_plan")) orelse
+        return error.MissingRow;
+    try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row.verdict);
+    try testing.expectEqualStrings("other plan ok", row.verdict_text);
+    try testing.expectEqualStrings("sup:s_s6_n1", row.verdict_run);
+}
+
+test "KEEP-S6: review{run=ID} with empty plan and open plan writes branch only" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_s6_n2", .session = "s_s6_n2", .cwd = root, .role = .main },
+    });
+    defer coordination.deinit();
+
+    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"one\"]}");
+    try testing.expect(!created.failed);
+
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_empty_plan",
+        .parent = "sup:s_s6_n2",
+        .plan = 0,
+        .step = 0,
+        .state = .done,
+    }, "s_s6_n2", null);
+    try branch_ledger.record_run_end(
+        coordination.db,
+        "yw_empty_plan",
+        "ymir/yw_empty_plan",
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        1,
+        1_700_000_000_000,
+    );
+
+    const res = try coordination.review(
+        arena,
+        "{\"verdict\":\"changes\",\"text\":\"fix lint\",\"run\":\"yw_empty_plan\"}",
+    );
+    try testing.expect(!res.failed);
+
+    var stmt = try coordination.planner_db.prepare("SELECT COUNT(*) FROM entry WHERE kind = 2");
+    defer stmt.finalize();
+    try testing.expect(try stmt.step());
+    try testing.expectEqual(@as(i64, 0), stmt.column_int(0));
+
+    const row = (try branch_ledger.get(coordination.db, arena, "yw_empty_plan")) orelse
+        return error.MissingRow;
+    try testing.expectEqual(@as(?branch_ledger.Verdict, .changes), row.verdict);
+    try testing.expectEqualStrings("fix lint", row.verdict_text);
+    try testing.expectEqualStrings("sup:s_s6_n2", row.verdict_run);
+}
+
+test "KEEP-S6: review{run=ID} with no run row and open plan writes branch only or refuses" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_s6_n3", .session = "s_s6_n3", .cwd = root, .role = .main },
+    });
+    defer coordination.deinit();
+
+    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"one\"]}");
+    try testing.expect(!created.failed);
+
+    try branch_ledger.record_run_end(
+        coordination.db,
+        "yw_norow",
+        "ymir/yw_norow",
+        "ffffffffffffffffffffffffffffffffffffffff",
+        1,
+        1_700_000_000_000,
+    );
+
+    const res = try coordination.review(
+        arena,
+        "{\"verdict\":\"approve\",\"text\":\"branch only\",\"run\":\"yw_norow\"}",
+    );
+    try testing.expect(!res.failed);
+
+    const missing = try coordination.review(
+        arena,
+        "{\"verdict\":\"approve\",\"text\":\"missing\",\"run\":\"yw_missing\"}",
+    );
+    try testing.expect(missing.failed);
+    try testing.expect(std.mem.find(u8, missing.text, "no branch row") != null);
+
+    var stmt = try coordination.planner_db.prepare("SELECT COUNT(*) FROM entry WHERE kind = 2");
+    defer stmt.finalize();
+    try testing.expect(try stmt.step());
+    try testing.expectEqual(@as(i64, 0), stmt.column_int(0));
+
+    const row = (try branch_ledger.get(coordination.db, arena, "yw_norow")) orelse
+        return error.MissingRow;
+    try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row.verdict);
+    try testing.expectEqualStrings("branch only", row.verdict_text);
+    try testing.expectEqualStrings("sup:s_s6_n3", row.verdict_run);
 }
 
 test "KEEP-S6: review run calling review{run=ID} records verdict in wait and status" {
