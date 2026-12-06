@@ -69,6 +69,8 @@ pub const EndCause = enum {
     limit,
     /// The turn reached its step limit (`agent.STEPS_MAX`).
     step_limit,
+    /// The turn ended without `done{}` after one host nudge.
+    no_report,
 };
 
 pub const END_CAUSE_COUNT = @typeInfo(EndCause).@"enum".field_names.len;
@@ -487,6 +489,7 @@ pub fn retry_delay_ms(cause: EndCause, spent: u8) ?i64 {
         .limit,
         .quota,
         .step_limit,
+        .no_report,
         .other,
         => return null,
     };
@@ -512,6 +515,7 @@ test "workers run: only five end causes resume, with two delays for each cause" 
             .limit,
             .quota,
             .step_limit,
+            .no_report,
             .other,
             => .{ null, null },
         };
@@ -972,6 +976,8 @@ pub const Run = struct {
     lock_wait: bool = false,
     /// Its turn ended without a report and the host asked once for it.
     nudged: bool = false,
+    /// Its turn ended without `done{}` and the host sent one C11 nudge.
+    no_done_nudged: bool = false,
     stalled: bool = false,
     /// The tool call in flight as the runner's last snapshot names it: its name, the short
     /// form of its call, and when it began (ms; 0: none).
@@ -1379,6 +1385,30 @@ test "task kind: closed set parses at the edge and round-trips on Run" {
     defer old.deinit(gpa);
     try testing.expectEqual(TaskKind.code, old.kind);
     try testing.expectError(error.BadRow, Run.decode(gpa, "{\"kind\":\"bogus\"}"));
+}
+
+test "workers run: EndCause.no_report and no_done_nudged round-trip in JSON" {
+    const gpa = testing.allocator;
+    var run: Run = .{
+        .state = .failed,
+        .cause = .no_report,
+        .no_done_nudged = true,
+    };
+    const data = try run.encode(gpa);
+    defer gpa.free(data);
+    try testing.expect(std.mem.find(u8, data, "\"cause\":\"no_report\"") != null);
+    try testing.expect(std.mem.find(u8, data, "\"no_done_nudged\":true") != null);
+
+    var back = try Run.decode(gpa, data);
+    defer back.deinit(gpa);
+    try testing.expectEqual(EndCause.no_report, back.cause);
+    try testing.expect(back.no_done_nudged);
+
+    // Backward compatibility: older rows without `no_done_nudged` default to false.
+    var old = try Run.decode(gpa, "{}");
+    defer old.deinit(gpa);
+    try testing.expectEqual(EndCause.none, old.cause);
+    try testing.expect(!old.no_done_nudged);
 }
 
 test "workers run: Role views and legacy db row decode" {

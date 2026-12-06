@@ -496,6 +496,7 @@ const CAUSE_NEXT = std.EnumArray(run_module.EndCause, CauseNext).init(.{
     },
     .cancelled = .none,
     .limit = .{ .text = "read the historical error; resume it if the task still applies" },
+    .no_report = .{ .text = "resume it and ask it to end with done{}" },
 });
 
 fn end_text_write(
@@ -1017,8 +1018,9 @@ fn answer_put(scheduler: *Scheduler, index: u32, answer: []const u8) void {
 
 /// Whether the running turn of `run` is the one the report nudge started.
 fn nudged_turn(run: *const Run) bool {
-    if (run.state != .running or !run.nudged) return false;
-    return std.mem.eql(u8, run.resume_text, actor_module.NUDGE_TEXT);
+    if (run.state != .running or (!run.nudged and !run.no_done_nudged)) return false;
+    return std.mem.eql(u8, run.resume_text, actor_module.NUDGE_TEXT) or
+        std.mem.startsWith(u8, run.resume_text, actor_module.NO_DONE_NUDGE_PREFIX);
 }
 
 /// Writes the answer of a turn of `index`. The turn that the report nudge started adds its
@@ -2595,6 +2597,7 @@ fn try_failover(
             run.restarts += 1;
             run.ended_ms = 0;
             run.nudged = false;
+            run.no_done_nudged = false;
             run.resume_task = false;
             run.state = .queued;
             run.retry_at = 0;

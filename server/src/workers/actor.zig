@@ -18,6 +18,7 @@ const WaitKind = run_module.WaitKind;
 const Cleanup = run_module.Cleanup;
 const CleanupWhy = run_module.CleanupWhy;
 const report_expected = @import("status.zig").report_expected;
+const result_module = @import("result.zig");
 const resume_note = @import("resume_note.zig");
 const Tool = @import("wire.zig").Tool;
 
@@ -73,6 +74,13 @@ pub const NUDGE_TEXT = "[ymir report] Your turn ended without report{}. " ++
     "Call report{status, summary, checks} in codemode now (status \"pass\", \"issues\" or " ++
     "\"blocked\"; a pass needs its checks with their exits, unless the run changed no files). " ++
     "Do not redo the work. Then end your turn with a short final answer.";
+
+/// Prefix of the C11 host nudge when a turn ends without `done{}`.
+pub const NO_DONE_NUDGE_PREFIX =
+    "end with done{status=..., summary=..., result={...}}; the form: ";
+
+/// Error message when a run ends a second turn without `done{}` after one host nudge.
+pub const NO_REPORT_ERROR = "turn ended without done{} after host nudge";
 
 /// The head of a woken run's prompt; the reason follows.
 pub const WAKE_PREFIX = "[ymir wake] ";
@@ -130,6 +138,9 @@ pub const Config = struct {
     restart_window_ms: i64 = 10 * 60 * 1000,
     /// A turn that ends without `report{}` is sent back once.
     nudge_report: bool = true,
+    /// C11: runs that must end with `done{}` get one host nudge with `deliver_hint`, then fail
+    /// with `EndCause.no_report`.
+    enforce_done: bool = false,
     idle_alarm_min: u32 = @import("../settings/table.zig").IDLE_ALARM_DEFAULT_MIN,
     /// The tree limits that hold; the slice belongs to the caller and lives until the next
     /// change.
@@ -551,6 +562,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                         run.previous_ended_ms = @max(run.previous_ended_ms, run.ended_ms);
                         run.ended_ms = 0;
                         run.nudged = false;
+                        run.no_done_nudged = false;
                         try run.set(actor.gpa, "error", "");
                         switch (run.cleanup) {
                             .waiting, .asked, .approved => {
@@ -938,6 +950,25 @@ fn add_call(actor: *Actor, index: u32, call: run_module.Usage, out: *Effects) Er
     try out.add(.{ .usage = .{ .run = index, .point = .call } });
 }
 
+fn requires_done(role: run_module.Role) bool {
+    return switch (role) {
+        .worker, .reviewer, .specialist, .orchestrator => true,
+        .main, .oracle, .consultant, .workflow => false,
+    };
+}
+
+/// Formats the C11 host nudge prompt with the run's task-kind delivery form.
+pub fn format_no_done_nudge(
+    gpa: std.mem.Allocator,
+    kind: run_module.TaskKind,
+) error{OutOfMemory}![]u8 {
+    return std.fmt.allocPrint(
+        gpa,
+        "{s}{s}.",
+        .{ NO_DONE_NUDGE_PREFIX, result_module.deliver_hint(kind) },
+    );
+}
+
 fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effects) Error!void {
     const run = actor.get(index);
     if (run.state != .running) return;
@@ -959,6 +990,26 @@ fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effec
                 try run.set(actor.gpa, "wait_arg", "");
                 run.wait_until = 0;
                 try out.add(.{ .persist = index });
+                return;
+            }
+            // C11: runs that must end with done{} get one host nudge, then fail no_report.
+            if (actor.config.enforce_done and run.report == .none and
+                run.cleanup == .none and requires_done(run.role))
+            {
+                if (!run.no_done_nudged) {
+                    run.no_done_nudged = true;
+                    run.nudged = true;
+                    const nudge = try format_no_done_nudge(actor.gpa, run.kind);
+                    defer actor.gpa.free(nudge);
+                    try run.set(actor.gpa, "resume_text", nudge);
+                    try run.set(actor.gpa, "note", "");
+                    run.resume_task = false;
+                    actor.requeue(index);
+                    try out.add(.{ .persist = index });
+                    try out.add(.{ .nudge_notice = index });
+                    return;
+                }
+                try actor.end(index, .failed, .no_report, NO_REPORT_ERROR, now_ms, out);
                 return;
             }
             // Only a run that should end with report{} gets the nudge (04 §2.4).
@@ -1194,6 +1245,7 @@ fn fail(
             run.previous_ended_ms = @max(run.previous_ended_ms, run.ended_ms);
             run.ended_ms = 0;
             run.nudged = false;
+            run.no_done_nudged = false;
             actor.requeue(index);
             try out.add(.{ .persist = index });
             return;
@@ -1229,6 +1281,7 @@ fn retry_run(actor: *Actor, index: u32, cause: EndCause, out: *Effects) Error!vo
     run.previous_ended_ms = @max(run.previous_ended_ms, run.ended_ms);
     run.ended_ms = 0;
     run.nudged = false;
+    run.no_done_nudged = false;
     actor.requeue(index);
     try out.add(.{ .persist = index });
 }
@@ -2786,4 +2839,89 @@ test "workers actor: parent ending turn without report while children live auto-
     try f.send(.{ .turn_ended = .{ .run = subc, .end = .{ .done = "subc done" } } });
     try f.send(.{ .told = .{ .run = subc } });
     try testing.expectEqual(State.running, f.state(sub));
+}
+
+test "workers actor: C11 turn without done{} nudges once with deliver_hint then fails no_report" {
+    var f = Fixture.init(.{ .enforce_done = true });
+    defer f.deinit();
+
+    const roles = [_]struct { id: []const u8, role: run_module.Role, kind: run_module.TaskKind }{
+        .{ .id = "yw_w", .role = .worker, .kind = .fix },
+        .{ .id = "yw_r", .role = .reviewer, .kind = .review },
+        .{ .id = "yw_s", .role = .specialist, .kind = .design },
+        .{ .id = "yw_o", .role = .orchestrator, .kind = .code },
+    };
+    for (roles) |case| {
+        const idx = try f.admit(case.id, "sup:s1", .{});
+        f.actor.get(idx).role = case.role;
+        f.actor.get(idx).kind = case.kind;
+
+        // First turn without done{} and 0 live children: nudge once with deliver_hint(kind).
+        try f.send(.{ .turn_ended = .{ .run = idx, .end = .{ .done = "finished work" } } });
+        try testing.expectEqual(State.running, f.state(idx));
+        try testing.expect(f.actor.get(idx).no_done_nudged);
+        try testing.expect(f.has(.{ .spawn = idx }));
+        try testing.expect(f.has(.{ .nudge_notice = idx }));
+        try testing.expect(!f.has(.{ .end_notice = idx }));
+        try testing.expect(
+            std.mem.find(u8, f.actor.get(idx).resume_text, "end with done{") != null,
+        );
+        try testing.expect(std.mem.find(
+            u8,
+            f.actor.get(idx).resume_text,
+            result_module.deliver_hint(case.kind),
+        ) != null);
+
+        // Second turn without done{}: fails cleanly with EndCause.no_report.
+        try f.send(.{ .turn_ended = .{ .run = idx, .end = .{ .done = "still no done" } } });
+        try testing.expectEqual(State.failed, f.state(idx));
+        try testing.expectEqual(EndCause.no_report, f.actor.get(idx).cause);
+        try testing.expect(f.actor.get(idx).@"error".len > 0);
+        try testing.expect(f.has(.{ .end_notice = idx }));
+        try testing.expect(!f.has(.{ .nudge_notice = idx }));
+    }
+}
+
+test "workers actor: C11 done{}, live children auto-sleep, workflow and consultant exempt" {
+    var f = Fixture.init(.{ .enforce_done = true });
+    defer f.deinit();
+
+    // (a) Turn ending WITH done{} (report != .none) completes normally without nudge.
+    const ok_w = try f.admit("yw_ok", "sup:s1", .{});
+    f.actor.get(ok_w).role = .worker;
+    f.actor.get(ok_w).report = .pass;
+    try f.send(.{ .turn_ended = .{ .run = ok_w, .end = .{ .done = "done" } } });
+    try testing.expectEqual(State.done, f.state(ok_w));
+    try testing.expectEqual(EndCause.done, f.actor.get(ok_w).cause);
+    try testing.expect(!f.actor.get(ok_w).no_done_nudged);
+    try testing.expect(!f.has(.{ .nudge_notice = ok_w }));
+    try testing.expect(f.has(.{ .end_notice = ok_w }));
+
+    // (b) Parent ending without done{} while live_children > 0 enters .sleeping (Lesson 290).
+    const parent_run = try f.admit("yw_par", "sup:s1", .{});
+    f.actor.get(parent_run).role = .orchestrator;
+    _ = try f.admit("yw_ch", "yw_par", .{});
+    try f.send(.{ .turn_ended = .{ .run = parent_run, .end = .{ .done = "waiting" } } });
+    try testing.expectEqual(State.sleeping, f.state(parent_run));
+    try testing.expectEqual(WaitKind.children, f.actor.get(parent_run).wait_kind);
+    try testing.expect(!f.actor.get(parent_run).no_done_nudged);
+    try testing.expect(!f.has(.{ .nudge_notice = parent_run }));
+    try testing.expect(!f.has(.{ .end_notice = parent_run }));
+
+    // (c) .workflow and .consultant are not nudged or failed with no_report.
+    const wf = try f.admit("yw_wf2", "sup:s1", .{});
+    f.actor.get(wf).role = .workflow;
+    try f.send(.{ .turn_ended = .{ .run = wf, .end = .{ .done = "wf returned" } } });
+    try testing.expectEqual(State.done, f.state(wf));
+    try testing.expectEqual(EndCause.done, f.actor.get(wf).cause);
+    try testing.expect(!f.actor.get(wf).no_done_nudged);
+    try testing.expect(!f.has(.{ .nudge_notice = wf }));
+
+    const cons = try f.admit("yw_con", "sup:s1", .{});
+    f.actor.get(cons).role = .consultant;
+    try f.send(.{ .turn_ended = .{ .run = cons, .end = .{ .done = "my answer" } } });
+    try testing.expectEqual(State.done, f.state(cons));
+    try testing.expectEqual(EndCause.done, f.actor.get(cons).cause);
+    try testing.expect(!f.actor.get(cons).no_done_nudged);
+    try testing.expect(!f.has(.{ .nudge_notice = cons }));
 }
