@@ -663,8 +663,9 @@ test "workers info: failed workflow step carries its reason" {
         .workflow_name = "review",
     }, 1);
     const s1 = try journal.journal_begin(db, "yw_wf_err", .check, "{}", 10);
+    const fail_json = "{\"ok\":false,\"error\":\"the check failed\"}";
     try journal.journal_end(db, s1, .{
-        .failed = .{ .cause = .@"error", .result = "{\"ok\":false,\"error\":\"the check failed\"}" },
+        .failed = .{ .cause = .@"error", .result = fail_json },
     }, 20);
 
     try put_test_run(db, "s_wf", .{
