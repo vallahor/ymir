@@ -147,6 +147,7 @@ const VTABLE: notes.Sources.VTable = .{
     .take_mail = take_mail,
     .fold_anchor = fold_anchor,
     .fold_ledger = fold_ledger,
+    .keeper_backlog = keeper_backlog,
     .folded = folded,
     .sleep_wait = sleep_wait,
 };
@@ -384,6 +385,12 @@ fn fold_ledger(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8
             error.OutOfMemory => return error.OutOfMemory,
             else => "",
         };
+}
+
+fn keeper_backlog(context: *anyopaque) ?notes.KeeperBacklog {
+    const workers = if (from(context).workers) |*workers| workers else return null;
+    if (workers.backlog_project.len == 0) return null;
+    return .{ .db = workers.planner_db, .project = workers.backlog_project };
 }
 
 fn folded(context: *anyopaque) void {

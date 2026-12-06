@@ -179,17 +179,21 @@ pub fn ensure(db: Db) store.OpenError!void {
     try store.ensure(db, schema.in_place.backlog_project, &refusal);
 }
 
+const MigrationKind = enum { none, pre_request_ledger, pre_keeper_triage };
+
 fn migrate_if_old(db: Db) store.OpenError!void {
-    const needs_upgrade = blk: {
+    const kind: MigrationKind = blk: {
         var stmt = try db.prepare(
             "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'backlog'",
         );
         defer stmt.finalize();
-        if (!try stmt.step()) break :blk false;
+        if (!try stmt.step()) break :blk .none;
         const ddl = stmt.column_text(0);
-        break :blk std.mem.find(u8, ddl, "'in_lane'") == null;
+        if (std.mem.find(u8, ddl, "'in_lane'") == null) break :blk .pre_request_ledger;
+        if (std.mem.find(u8, ddl, "triaged") == null) break :blk .pre_keeper_triage;
+        break :blk .none;
     };
-    if (!needs_upgrade) return;
+    if (kind == .none) return;
     try db.exec("BEGIN IMMEDIATE");
     errdefer db.exec("ROLLBACK") catch |err| {
         std.log.warn("backlog: rollback failed during migration: {t}", .{err});
@@ -197,12 +201,23 @@ fn migrate_if_old(db: Db) store.OpenError!void {
     try db.exec("DROP INDEX IF EXISTS backlog_project");
     try db.exec("ALTER TABLE backlog RENAME TO backlog_old");
     try db.exec(schema.in_place.backlog.sql);
-    try db.exec(
+    const copy_sql = switch (kind) {
+        .pre_request_ledger =>
         \\INSERT INTO backlog (id, project, kind, text, state, answer, answer_ref, answer_by,
         \\ need, done_ref, source, created, updated)
         \\SELECT id, project, kind, text, state, answer, answer_ref, answer_by,
         \\ need, done_ref, source, created, updated FROM backlog_old
-    );
+        ,
+        .pre_keeper_triage =>
+        \\INSERT INTO backlog (id, project, kind, text, state, answer, answer_ref, answer_by,
+        \\ need, done_ref, source, run, rank, session, decision, created, updated)
+        \\SELECT id, project, kind, text, state, answer, answer_ref, answer_by,
+        \\ need, done_ref, source, run, rank, session, decision, created, updated
+        \\FROM backlog_old
+        ,
+        .none => unreachable,
+    };
+    try db.exec(copy_sql);
     try db.exec("DROP TABLE backlog_old");
     try db.exec(schema.in_place.backlog_project.sql);
     try db.exec("COMMIT");
@@ -218,6 +233,7 @@ pub const New = struct {
     rank: i64 = 0,
     session: []const u8 = "",
     decision: []const u8 = "",
+    said_id: i64 = 0,
     actor: Actor = .user,
     /// Caller's session.db used to verify quoted user message ids for model drops/rejects.
     session_db: ?Db = null,
@@ -242,7 +258,8 @@ pub fn add(db: Db, project: []const u8, new: New, now_ms: i64) Error!Result(i64)
     try ensure(db);
     var statement = try db.prepare(
         "INSERT INTO backlog (project, kind, text, state, source, run, rank, session, " ++
-            "decision, created, updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+            "decision, said_id, created, updated) VALUES " ++
+            "(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
     );
     defer statement.finalize();
     try statement.bind_text(1, project);
@@ -254,7 +271,8 @@ pub fn add(db: Db, project: []const u8, new: New, now_ms: i64) Error!Result(i64)
     try statement.bind_int(7, new.rank);
     try statement.bind_text(8, new.session);
     try statement.bind_text(9, new.decision);
-    try statement.bind_int(10, now_ms);
+    try statement.bind_int(10, new.said_id);
+    try statement.bind_int(11, now_ms);
     _ = try statement.step();
     return .{ .ok = db.last_insert_rowid() };
 }
@@ -437,7 +455,7 @@ pub fn clear(db: Db, project: []const u8, what: Clear) Error!i64 {
 }
 
 const COLUMNS = "id, kind, text, state, answer, answer_ref, answer_by, need, done_ref, " ++
-    "source, run, rank, session, decision, created, updated";
+    "source, run, rank, session, decision, triaged, said_id, created, updated";
 
 fn item_of(arena: Allocator, statement: sqlite.Statement) Error!Item {
     const by = statement.column_text(6);
@@ -462,9 +480,122 @@ fn item_of(arena: Allocator, statement: sqlite.Statement) Error!Item {
         .rank = statement.column_int(11),
         .session = try arena.dupe(u8, statement.column_text(12)),
         .decision = try arena.dupe(u8, statement.column_text(13)),
-        .created = statement.column_int(14),
-        .updated = statement.column_int(15),
+        .triaged = statement.column_int(14) != 0,
+        .said_id = statement.column_int(15),
+        .created = statement.column_int(16),
+        .updated = statement.column_int(17),
     };
+}
+
+/// Closed set of keeper triage classifications for an untriaged `said` row.
+pub const TriageClass = enum { request, constraint, ack };
+
+/// One validated keeper triage classification referencing an untriaged `said` row.
+pub const TriageEntry = struct {
+    said_id: i64,
+    class: TriageClass,
+    span: []const u8,
+};
+
+/// Untriaged open `said` rows for `project`, oldest first, capped at `limit`.
+pub fn untriaged_said(
+    db: Db,
+    arena: Allocator,
+    project: []const u8,
+    limit: u32,
+) Error![]Item {
+    assert(limit <= LIST_MAX);
+    try ensure(db);
+    var statement = try db.prepare(
+        "SELECT " ++ COLUMNS ++ " FROM backlog WHERE project = ?1 " ++
+            "AND kind = 'said' AND state = 'open' AND triaged = 0 ORDER BY id ASC LIMIT ?2",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, project);
+    try statement.bind_int(2, limit);
+    var items: std.ArrayList(Item) = .empty;
+    while (try statement.step()) try items.append(arena, try item_of(arena, statement));
+    return items.items;
+}
+
+/// Count of untriaged open `said` rows for `project`.
+pub fn untriaged_said_count(db: Db, project: []const u8) Error!u32 {
+    try ensure(db);
+    var statement = try db.prepare(
+        "SELECT count(*) FROM backlog WHERE project = ?1 " ++
+            "AND kind = 'said' AND state = 'open' AND triaged = 0",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, project);
+    _ = try statement.step();
+    return @intCast(@max(statement.column_int(0), 0));
+}
+
+/// Applies validated keeper triage classifications atomically: inserts new `request` or
+/// `constraint` rows linked via `said_id` with verbatim `span`, and marks the source `said` rows
+/// triaged without altering their kind, text, or state.
+pub fn apply_triage(
+    db: Db,
+    project: []const u8,
+    rows: []const Item,
+    entries: []const TriageEntry,
+    now_ms: i64,
+) Error!void {
+    if (entries.len == 0) return;
+    try ensure(db);
+    try db.exec("BEGIN IMMEDIATE");
+    errdefer db.exec("ROLLBACK") catch |err| {
+        std.log.warn("backlog: rollback failed during triage: {t}", .{err});
+    };
+    var insert_stmt = try db.prepare(
+        "INSERT INTO backlog (project, kind, text, state, source, run, rank, session, " ++
+            "decision, triaged, said_id, created, updated) VALUES " ++
+            "(?1, ?2, ?3, 'open', ?4, ?5, 0, ?6, '', 0, ?7, ?8, ?8)",
+    );
+    defer insert_stmt.finalize();
+    var mark_stmt = try db.prepare(
+        "UPDATE backlog SET triaged = 1, updated = ?1 " ++
+            "WHERE id = ?2 AND project = ?3 AND kind = 'said' AND triaged = 0",
+    );
+    defer mark_stmt.finalize();
+
+    for (entries) |entry| {
+        const source = find_row(rows, entry.said_id) orelse return error.Mismatch;
+        assert(std.mem.find(u8, source.text, entry.span) != null);
+        switch (entry.class) {
+            .request, .constraint => {
+                const new_kind: Kind = switch (entry.class) {
+                    .request => .request,
+                    .constraint => .constraint,
+                    .ack => unreachable,
+                };
+                insert_stmt.reset();
+                try insert_stmt.bind_text(1, project);
+                try insert_stmt.bind_text(2, @tagName(new_kind));
+                try insert_stmt.bind_text(3, entry.span);
+                try insert_stmt.bind_text(4, source.source);
+                try insert_stmt.bind_text(5, source.run);
+                try insert_stmt.bind_text(6, source.session);
+                try insert_stmt.bind_int(7, source.id);
+                try insert_stmt.bind_int(8, now_ms);
+                _ = try insert_stmt.step();
+            },
+            .ack => {},
+        }
+        mark_stmt.reset();
+        try mark_stmt.bind_int(1, now_ms);
+        try mark_stmt.bind_int(2, source.id);
+        try mark_stmt.bind_text(3, project);
+        _ = try mark_stmt.step();
+    }
+    try db.exec("COMMIT");
+}
+
+fn find_row(rows: []const Item, id: i64) ?Item {
+    for (rows) |row| {
+        if (row.id == id) return row;
+    }
+    return null;
 }
 
 /// One item in full; null: the project has no such item.
@@ -535,7 +666,8 @@ pub fn block_lines(db: Db, arena: Allocator, project: []const u8) Error![]const 
     const pending: i64 = pending: {
         var statement = try db.prepare(
             "SELECT count(*) FROM backlog WHERE project = ?1 " ++
-                "AND state IN ('open', 'queued', 'in_lane', 'approved')",
+                "AND state IN ('open', 'queued', 'in_lane', 'approved') " ++
+                "AND NOT (kind = 'said' AND triaged != 0)",
         );
         defer statement.finalize();
         try statement.bind_text(1, project);
@@ -545,10 +677,19 @@ pub fn block_lines(db: Db, arena: Allocator, project: []const u8) Error![]const 
     if (pending == 0) return "";
     var statement = try db.prepare(
         "SELECT " ++ COLUMNS ++ " FROM backlog WHERE project = ?1 " ++
+            "AND NOT (kind = 'said' AND triaged != 0) " ++
             "AND (state IN ('approved', 'queued', 'in_lane') " ++
             "OR (state = 'open' AND kind IN ('question', 'request', 'said', 'constraint'))) " ++
-            "ORDER BY CASE state WHEN 'open' THEN 0 WHEN 'queued' THEN 1 " ++
-            "WHEN 'in_lane' THEN 2 WHEN 'approved' THEN 3 ELSE 4 END, rank DESC, id ASC LIMIT ?2",
+            "ORDER BY CASE " ++
+            "WHEN kind = 'constraint' AND state = 'open' THEN 0 " ++
+            "WHEN kind = 'said' AND state = 'open' THEN 1 " ++
+            "WHEN kind = 'request' AND state = 'open' THEN 2 " ++
+            "WHEN kind = 'request' AND state = 'queued' THEN 3 " ++
+            "WHEN kind = 'request' AND state = 'in_lane' THEN 4 " ++
+            "WHEN kind = 'question' AND state = 'open' THEN 5 " ++
+            "WHEN state = 'queued' THEN 6 " ++
+            "WHEN state = 'in_lane' THEN 7 " ++
+            "WHEN state = 'approved' THEN 8 ELSE 9 END, rank DESC, id ASC LIMIT ?2",
     );
     defer statement.finalize();
     try statement.bind_text(1, project);
@@ -575,7 +716,15 @@ pub fn format_block(
         line.clearRetainingCapacity();
         try line.print(arena, "#{d} ", .{item.id});
         if (is_request_kind(item.kind)) {
-            try line.print(arena, "[{t}]", .{item.state});
+            switch (item.kind) {
+                .constraint => if (item.state == .open)
+                    try line.appendSlice(arena, "[constraint]")
+                else
+                    try line.print(arena, "[constraint/{t}]", .{item.state}),
+                .said => try line.appendSlice(arena, "[said]"),
+                .request => try line.print(arena, "[{t}]", .{item.state}),
+                .question, .task => unreachable,
+            }
             if (item.run.len > 0) try line.print(arena, " run={s}", .{item.run});
             try line.appendSlice(arena, ": ");
             try line.appendSlice(arena, item.text);
