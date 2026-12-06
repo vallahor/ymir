@@ -35,7 +35,9 @@ const planner = @import("planner.zig");
 const credential_pool = @import("../providers/credential_pool.zig");
 const thinking_module = @import("../agent/thinking.zig");
 const prices = @import("../spend/prices.zig");
+const workflow_journal = @import("../workflow/journal.zig");
 const workflow_runtime = @import("../workflow/runtime.zig");
+const workflow_cleanup = @import("../workflow/cleanup.zig");
 const Coordinator = @import("tools.zig");
 const requests_module = @import("requests.zig");
 
@@ -2810,6 +2812,21 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         }
     };
 
+    const verb_cleanup = struct {
+        fn call(
+            raw: ?*anyopaque,
+            arena: std.mem.Allocator,
+            input_json: []const u8,
+        ) workflow_runtime.CallbackError!workflow_journal.Outcome {
+            const self: *Ctx = @ptrCast(@alignCast(raw.?));
+            return workflow_cleanup.run_cleanup(.{
+                .scheduler = self.scheduler,
+                .owner = self.owner,
+                .project_root = self.cwd,
+            }, arena, input_json);
+        }
+    }.call;
+
     var ctx: Ctx = .{
         .scheduler = scheduler,
         .owner = owner,
@@ -2817,6 +2834,14 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         .policy = policy,
         .skills = skills,
         .model = model,
+    };
+    const verbs = [_]workflow_runtime.VerbHandler{
+        .{
+            .verb = .cleanup,
+            .name = "cleanup",
+            .call = verb_cleanup,
+            .ctx = &ctx,
+        },
     };
     var outcome = workflow_runtime.replay(gpa, .{
         .db = scheduler.db,
@@ -2831,6 +2856,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             .list_children = Ctx.list_children,
             .read_mail = Ctx.read_mail,
         },
+        .verbs = &verbs,
     }) catch |err| {
         var buf: [96]u8 = undefined;
         const msg = std.fmt.bufPrint(

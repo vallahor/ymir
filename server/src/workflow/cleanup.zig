@@ -1,0 +1,538 @@
+//! Workflow `cleanup{run=}` verb and bundle-based worktree rebuild (design section 6b).
+//!
+//! Removes only paths recorded in `created_path` for a terminal child run of the calling workflow
+//! whose branch is merged into its base/main or whose branch ledger disposition is auto-prunable.
+//! Evidence and any needed bounded git bundle are saved before the worktree and branch are removed.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const sqlite = @import("../store/sqlite.zig");
+const workers_db = @import("../workers/db.zig");
+const run_module = @import("../workers/run.zig");
+const Scheduler = @import("../workers/scheduler.zig");
+const cleanup_module = @import("../workers/cleanup.zig");
+const artifacts = @import("../workers/cleanup_artifacts.zig");
+const branch_ledger = @import("../workers/branch_ledger.zig");
+const created_paths = @import("../workers/created_paths.zig");
+const prep_module = @import("../workers/prep.zig");
+const journal = @import("journal.zig");
+const runtime = @import("runtime.zig");
+
+const Run = run_module.Run;
+const CallbackError = runtime.CallbackError;
+
+pub const REFUSE_MISSING_RUN = "cleanup refused: run id is required";
+pub const REFUSE_NOT_CHILD = "cleanup refused: run is not a child of this workflow";
+pub const REFUSE_LIVE = "cleanup refused: child run is still live";
+pub const REFUSE_HELD = "cleanup refused: child branch is held for user";
+pub const REFUSE_UNMERGED =
+    "cleanup refused: child branch is not merged and not auto-prunable";
+pub const REFUSE_BAD_BUNDLE_PATH = "cleanup refused: bundle path is too long";
+pub const REFUSE_GIT = "cleanup refused: git check failed";
+pub const REFUSE_NO_IO = "cleanup refused: io unavailable";
+
+pub const Context = struct {
+    scheduler: *Scheduler,
+    owner: []const u8,
+    project_root: []const u8,
+};
+
+const CleanupResponse = struct {
+    ok: bool,
+    removed: []const []const u8,
+    kept: []const []const u8,
+    reason: []const u8,
+};
+
+fn encode_response(
+    arena: Allocator,
+    ok: bool,
+    removed: []const []const u8,
+    kept: []const []const u8,
+    reason: []const u8,
+) Allocator.Error![]const u8 {
+    return std.json.Stringify.valueAlloc(arena, CleanupResponse{
+        .ok = ok,
+        .removed = removed,
+        .kept = kept,
+        .reason = reason,
+    }, .{});
+}
+
+fn refuse_outcome(arena: Allocator, reason: []const u8) Allocator.Error!journal.Outcome {
+    const json = try encode_response(arena, false, &.{}, &.{}, reason);
+    return .{ .failed = .{ .cause = .refused, .result = json } };
+}
+
+fn parse_run_arg(arena: Allocator, input_json: []const u8) Allocator.Error!?[]const u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, input_json, .{}) catch
+        return null;
+    if (parsed.value != .object) return null;
+    const val = parsed.value.object.get("run") orelse return null;
+    if (val != .string or val.string.len == 0) return null;
+    return val.string;
+}
+
+fn path_exists(io: Io, path: []const u8) bool {
+    if (path.len == 0) return false;
+    _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
+    return true;
+}
+
+fn list_has(items: []const []const u8, target: []const u8) bool {
+    for (items) |item| {
+        if (std.mem.eql(u8, item, target)) return true;
+    }
+    return false;
+}
+
+fn append_unique(
+    arena: Allocator,
+    list: *std.ArrayList([]const u8),
+    value: []const u8,
+) Allocator.Error!void {
+    if (value.len == 0 or list_has(list.items, value)) return;
+    try list.append(arena, try arena.dupe(u8, value));
+}
+
+fn load_target_run(
+    scheduler: *Scheduler,
+    gpa: Allocator,
+    run_id: []const u8,
+    owned_out: *?Run,
+) CallbackError!?*const Run {
+    if (scheduler.actor.find(run_id)) |idx| {
+        return scheduler.actor.get(idx);
+    }
+    const loaded = workers_db.run_get(scheduler.db, gpa, run_id) catch |err| {
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.Failed;
+    };
+    if (loaded) |r| {
+        owned_out.* = r;
+        return &owned_out.*.?;
+    }
+    return null;
+}
+
+fn update_cleaned_run(
+    scheduler: *Scheduler,
+    run_id: []const u8,
+    worktree_removed: bool,
+    branch_removed: bool,
+) void {
+    const gpa = scheduler.gpa;
+    if (scheduler.actor.find(run_id)) |idx| {
+        const run = scheduler.actor.get(idx);
+        if (worktree_removed) {
+            run.set(gpa, "wt_path", "") catch |err| {
+                std.log.warn("workflow cleanup: clear wt_path for {s} failed: {t}", .{
+                    run_id, err,
+                });
+            };
+            run.cleanup = .deleted;
+        }
+        if (branch_removed) {
+            run.set(gpa, "wt_branch", "") catch |err| {
+                std.log.warn("workflow cleanup: clear wt_branch for {s} failed: {t}", .{
+                    run_id, err,
+                });
+            };
+        }
+        scheduler.persist(idx) catch |err| {
+            std.log.warn("workflow cleanup: persist {s} failed: {t}", .{ run_id, err });
+        };
+        return;
+    }
+    var loaded = (workers_db.run_get(scheduler.db, gpa, run_id) catch return) orelse return;
+    defer loaded.deinit(gpa);
+    if (worktree_removed) {
+        loaded.set(gpa, "wt_path", "") catch |err| {
+            std.log.warn("workflow cleanup: clear db wt_path for {s} failed: {t}", .{
+                run_id, err,
+            });
+        };
+        loaded.cleanup = .deleted;
+    }
+    if (branch_removed) {
+        loaded.set(gpa, "wt_branch", "") catch |err| {
+            std.log.warn("workflow cleanup: clear db wt_branch for {s} failed: {t}", .{
+                run_id, err,
+            });
+        };
+    }
+    workers_db.run_put(scheduler.db, gpa, &loaded, "", null) catch |err| {
+        std.log.warn("workflow cleanup: run_put {s} failed: {t}", .{ run_id, err });
+    };
+}
+
+/// Executes the journaled `cleanup{run=}` verb for a workflow run.
+pub fn run_cleanup(
+    ctx: Context,
+    arena: Allocator,
+    input_json: []const u8,
+) CallbackError!journal.Outcome {
+    const run_id = (try parse_run_arg(arena, input_json)) orelse {
+        return refuse_outcome(arena, REFUSE_MISSING_RUN);
+    };
+
+    const scheduler = ctx.scheduler;
+    const db = scheduler.db;
+    const io = scheduler.options.io orelse return refuse_outcome(arena, REFUSE_NO_IO);
+    const now_ms = scheduler.clock.wall_ms();
+
+    var owned_run: ?Run = null;
+    defer if (owned_run) |*r| r.deinit(scheduler.gpa);
+
+    const target = (try load_target_run(scheduler, scheduler.gpa, run_id, &owned_run)) orelse {
+        return refuse_outcome(arena, REFUSE_NOT_CHILD);
+    };
+    if (!std.mem.eql(u8, target.parent, ctx.owner)) {
+        return refuse_outcome(arena, REFUSE_NOT_CHILD);
+    }
+    if (!target.state.terminal()) {
+        return refuse_outcome(arena, REFUSE_LIVE);
+    }
+
+    const project_root = if (ctx.project_root.len > 0) ctx.project_root else target.cwd;
+    const open = created_paths.list_open(db, arena, run_id) catch |err| {
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.Failed;
+    };
+
+    var wt_row: ?created_paths.Row = null;
+    var br_row: ?created_paths.Row = null;
+    for (open) |row| {
+        switch (row.kind) {
+            .worktree => if (wt_row == null) {
+                wt_row = row;
+            },
+            .branch => if (br_row == null) {
+                br_row = row;
+            },
+            else => {},
+        }
+    }
+
+    const ledger = branch_ledger.get(db, arena, run_id) catch |err| {
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.Failed;
+    };
+    const branch_for_check = if (br_row) |b| b.path else target.wt_branch;
+    const base_ref = if (target.worktree_base.len > 0) target.worktree_base else "HEAD";
+
+    const mem = try arena.alloc(u8, 64 * 1024);
+
+    // Eligibility: merged into main/base OR branch ledger disposition is auto-prunable/abandoned.
+    var force_remove = false;
+    var is_merged = false;
+    if (ledger) |row| {
+        if (row.disposition == .held_for_user) {
+            return refuse_outcome(arena, REFUSE_HELD);
+        } else if (row.disposition == .merged) {
+            is_merged = true;
+            force_remove = false;
+        } else if (row.disposition.auto_prunable()) {
+            is_merged = false;
+            force_remove = true;
+        } else if (branch_for_check.len > 0) {
+            const merged = cleanup_module.merged_of(
+                io,
+                mem,
+                project_root,
+                branch_for_check,
+                base_ref,
+            ) catch return refuse_outcome(arena, REFUSE_GIT);
+            if (!merged) return refuse_outcome(arena, REFUSE_UNMERGED);
+            is_merged = true;
+            force_remove = false;
+        }
+    } else if (branch_for_check.len > 0) {
+        const merged = cleanup_module.merged_of(
+            io,
+            mem,
+            project_root,
+            branch_for_check,
+            base_ref,
+        ) catch return refuse_outcome(arena, REFUSE_GIT);
+        if (!merged) return refuse_outcome(arena, REFUSE_UNMERGED);
+        is_merged = true;
+        force_remove = false;
+    }
+
+    var removed: std.ArrayList([]const u8) = .empty;
+    var kept: std.ArrayList([]const u8) = .empty;
+
+    var bundle_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const bundle_path = branch_ledger.bundle_path_for(&bundle_buf, project_root, run_id) orelse {
+        return refuse_outcome(arena, REFUSE_BAD_BUNDLE_PATH);
+    };
+    const bundle_opts: branch_ledger.BundleOptions = .{ .base = base_ref };
+
+    var worktree_src_run_dir: []const u8 = "";
+    var did_remove_wt = false;
+    var did_remove_br = false;
+
+    if (wt_row) |wt| {
+        // Delete regenerable build folders inside the recorded worktree before `git worktree remove`.
+        var wt_dir_buf: [prep_module.PATH_MAX + 32]u8 = undefined;
+        if (cleanup_module.worktrees_of(&wt_dir_buf, project_root)) |worktrees_dir| {
+            _ = artifacts.delete_regenerable(io, mem, worktrees_dir, wt.path) catch |err| {
+                std.log.warn("workflow cleanup: delete_regenerable for {s} failed: {t}", .{
+                    run_id, err,
+                });
+            };
+        }
+
+        const br_name = if (br_row) |b| b.path else "";
+        var ev_moved: cleanup_module.EvidenceMoved = .{};
+        const out = cleanup_module.remove_for_run(
+            io,
+            mem,
+            project_root,
+            wt.path,
+            br_name,
+            bundle_path,
+            bundle_opts,
+            run_id,
+            force_remove,
+            &ev_moved,
+        ) catch |err| {
+            const msg = try std.fmt.allocPrint(arena, "cleanup refused: {t}", .{err});
+            return refuse_outcome(arena, msg);
+        };
+        switch (out) {
+            .refused => |why| {
+                var why_buf: [cleanup_module.ERROR_MAX]u8 = undefined;
+                return refuse_outcome(arena, why.text(&why_buf));
+            },
+            .removed => |branch_deleted| {
+                did_remove_wt = true;
+                did_remove_br = branch_deleted and br_row != null;
+
+                if (ev_moved.created_run_folder) {
+                    const dst = try std.fmt.allocPrint(
+                        arena,
+                        "{s}/.ymir/local/runs/{s}",
+                        .{ project_root, run_id },
+                    );
+                    created_paths.record(db, run_id, .run_folder, dst, now_ms) catch |err| {
+                        std.log.warn("workflow cleanup: record run_folder failed: {t}", .{err});
+                    };
+                    try append_unique(arena, &kept, dst);
+                }
+                if (ev_moved.created_run_out) {
+                    const dst_out = try std.fmt.allocPrint(
+                        arena,
+                        "{s}/.ymir/local/runs/{s}/out",
+                        .{ project_root, run_id },
+                    );
+                    created_paths.record(db, run_id, .run_out, dst_out, now_ms) catch |err| {
+                        std.log.warn("workflow cleanup: record run_out failed: {t}", .{err});
+                    };
+                    try append_unique(arena, &kept, dst_out);
+                }
+                if (ev_moved.removed_src) {
+                    worktree_src_run_dir = try std.fmt.allocPrint(
+                        arena,
+                        "{s}/.ymir/local/runs/{s}",
+                        .{ wt.path, run_id },
+                    );
+                    _ = created_paths.mark_removed(
+                        db,
+                        run_id,
+                        .run_folder,
+                        worktree_src_run_dir,
+                        now_ms,
+                    ) catch |err| {
+                        std.log.warn("workflow cleanup: mark src run_folder failed: {t}", .{err});
+                    };
+                    try append_unique(arena, &removed, worktree_src_run_dir);
+                }
+                if (path_exists(io, bundle_path)) {
+                    _ = branch_ledger.set_bundle(db, run_id, bundle_path) catch |err| {
+                        std.log.warn("workflow cleanup: set_bundle failed: {t}", .{err});
+                    };
+                    created_paths.record(db, run_id, .bundle, bundle_path, now_ms) catch |err| {
+                        std.log.warn("workflow cleanup: record bundle failed: {t}", .{err});
+                    };
+                    try append_unique(arena, &kept, bundle_path);
+                }
+                _ = created_paths.mark_removed(db, run_id, .worktree, wt.path, now_ms) catch |err| {
+                    std.log.warn("workflow cleanup: mark worktree failed: {t}", .{err});
+                };
+                try append_unique(arena, &removed, wt.path);
+
+                if (did_remove_br) {
+                    _ = created_paths.mark_removed(
+                        db,
+                        run_id,
+                        .branch,
+                        br_name,
+                        now_ms,
+                    ) catch |err| {
+                        std.log.warn("workflow cleanup: mark branch failed: {t}", .{err});
+                    };
+                    try append_unique(arena, &removed, br_name);
+                } else if (br_row) |b| {
+                    try append_unique(arena, &kept, b.path);
+                }
+                if (is_merged) {
+                    _ = branch_ledger.mark_merged(db, io, run_id, now_ms) catch |err| {
+                        std.log.warn("workflow cleanup: mark_merged failed: {t}", .{err});
+                    };
+                }
+            },
+        }
+    } else if (br_row) |br| {
+        const bundle_out = branch_ledger.delete_branch_with_bundle(
+            io,
+            mem,
+            project_root,
+            br.path,
+            bundle_path,
+            bundle_opts,
+            force_remove,
+        ) catch |err| {
+            return refuse_outcome(arena, branch_ledger.bundle_refusal_text(err));
+        };
+        did_remove_br = true;
+        if (bundle_out == .written) {
+            _ = branch_ledger.set_bundle(db, run_id, bundle_path) catch |err| {
+                std.log.warn("workflow cleanup: set_bundle failed: {t}", .{err});
+            };
+            created_paths.record(db, run_id, .bundle, bundle_path, now_ms) catch |err| {
+                std.log.warn("workflow cleanup: record bundle failed: {t}", .{err});
+            };
+            try append_unique(arena, &kept, bundle_path);
+        }
+        _ = created_paths.mark_removed(db, run_id, .branch, br.path, now_ms) catch |err| {
+            std.log.warn("workflow cleanup: mark branch failed: {t}", .{err});
+        };
+        try append_unique(arena, &removed, br.path);
+    }
+
+    if (did_remove_wt or did_remove_br) {
+        update_cleaned_run(scheduler, run_id, did_remove_wt, did_remove_br);
+    }
+
+    // Handle remaining recorded open paths (never touch anything not in created_path).
+    for (open) |row| {
+        switch (row.kind) {
+            .worktree, .branch => {},
+            .bundle, .run_out => try append_unique(arena, &kept, row.path),
+            .run_folder => {
+                if (worktree_src_run_dir.len > 0 and
+                    std.mem.eql(u8, row.path, worktree_src_run_dir))
+                {
+                    continue;
+                }
+                try append_unique(arena, &kept, row.path);
+            },
+            .scratch => {
+                Io.Dir.cwd().deleteTree(io, row.path) catch |err| {
+                    std.log.warn("workflow cleanup: deleteTree scratch {s} failed: {t}", .{
+                        row.path, err,
+                    });
+                    try append_unique(arena, &kept, row.path);
+                    continue;
+                };
+                _ = created_paths.mark_removed(
+                    db,
+                    run_id,
+                    .scratch,
+                    row.path,
+                    now_ms,
+                ) catch |err| {
+                    std.log.warn("workflow cleanup: mark scratch failed: {t}", .{err});
+                };
+                try append_unique(arena, &removed, row.path);
+            },
+        }
+    }
+
+    const json = try encode_response(arena, true, removed.items, kept.items, "");
+    return .{ .done = json };
+}
+
+pub const RebuildError = error{
+    OutOfMemory,
+    NoSource,
+    GitFailed,
+    DirCreateFailed,
+};
+
+fn run_git_cmd(
+    io: Io,
+    gpa: Allocator,
+    cwd: []const u8,
+    args: []const []const u8,
+) RebuildError!bool {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    try argv.append(gpa, "git");
+    try argv.appendSlice(gpa, args);
+    const out = std.process.run(gpa, io, .{
+        .argv = argv.items,
+        .cwd = .{ .path = cwd },
+    }) catch return error.GitFailed;
+    defer gpa.free(out.stdout);
+    defer gpa.free(out.stderr);
+    return out.term == .exited and out.term.exited == 0;
+}
+
+/// Rebuilds a cleaned child run's worktree from its surviving git branch or stored git bundle,
+/// and records the recreated branch/worktree in `created_path`.
+pub fn rebuild_worktree(
+    db: sqlite.Db,
+    io: Io,
+    arena: Allocator,
+    project_root: []const u8,
+    run_id: []const u8,
+    target_path: []const u8,
+    now_ms: i64,
+) RebuildError!void {
+    const ledger = (branch_ledger.get(db, arena, run_id) catch return error.NoSource) orelse
+        return error.NoSource;
+    if (ledger.branch.len == 0) return error.NoSource;
+
+    const ref = try std.fmt.allocPrint(arena, "refs/heads/{s}", .{ledger.branch});
+    const has_branch = try run_git_cmd(
+        io,
+        arena,
+        project_root,
+        &.{ "rev-parse", "--verify", "--quiet", ref },
+    );
+    if (!has_branch) {
+        var bbuf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+        const bundle_path = if (ledger.bundle.len > 0)
+            ledger.bundle
+        else
+            branch_ledger.bundle_path_for(&bbuf, project_root, run_id) orelse
+                return error.NoSource;
+        if (!path_exists(io, bundle_path)) return error.NoSource;
+        const refspec = try std.fmt.allocPrint(arena, "{s}:{s}", .{ ref, ref });
+        const fetched = try run_git_cmd(
+            io,
+            arena,
+            project_root,
+            &.{ "fetch", bundle_path, refspec },
+        );
+        if (!fetched) return error.GitFailed;
+        created_paths.record(db, run_id, .branch, ledger.branch, now_ms) catch |err| {
+            std.log.warn("workflow rebuild: record branch failed: {t}", .{err});
+        };
+    }
+
+    if (std.fs.path.dirname(target_path)) |parent| {
+        Io.Dir.cwd().createDirPath(io, parent) catch return error.DirCreateFailed;
+    }
+    const added = try run_git_cmd(
+        io,
+        arena,
+        project_root,
+        &.{ "worktree", "add", target_path, ledger.branch },
+    );
+    if (!added) return error.GitFailed;
+    created_paths.record(db, run_id, .worktree, target_path, now_ms) catch |err| {
+        std.log.warn("workflow rebuild: record worktree failed: {t}", .{err});
+    };
+}

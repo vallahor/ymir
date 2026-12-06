@@ -180,6 +180,8 @@ pub const PruneOutcome = struct {
     remaining_bytes: u64 = 0,
     over_limit_non_prunable: bool = false,
     truncated: bool = false,
+    workflow_runs_pruned: u32 = 0,
+    workflow_steps_pruned: u32 = 0,
 };
 
 /// Closed set of branch review verdicts (written by S6).
