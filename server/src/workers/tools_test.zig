@@ -3413,7 +3413,7 @@ test "start agent: closed role enum accepts worker and supervisor and refuses un
         saw_enum = std.mem.find(
             u8,
             tool.schema_json,
-            "\"enum\":[\"worker\",\"reviewer\",\"specialist\",\"orchestrator\",\"supervisor\"]",
+            "\"enum\":[\"worker\",\"supervisor\"]",
         ) != null;
     }
     try testing.expect(saw_enum);
@@ -3851,13 +3851,23 @@ test "orch-role b1: of= refuses non-reviewer agent or metadata role" {
     ));
     try testing.expect(r1.failed);
 
-    const r2 = try rig.coordinator.call(arena, .worker, try std.fmt.allocPrint(
+    const r2 = try rig.coordinator.worker_start(arena, try std.fmt.allocPrint(
         arena,
-        "{{\"action\":\"start\",\"task\":\"rev\",\"of\":\"{s}\"," ++
-            "\"metadata\":{{\"role\":\"supervisor\"}},\"scout_skip\":\"no files\"}}",
+        "{{\"task\":\"rev\",\"of\":\"{s}\"," ++
+            "\"metadata\":{{\"version\":1,\"role\":\"supervisor\"}},\"scout_skip\":\"no files\"}}",
+        .{child_id},
+    ), .{});
+    try testing.expect(r2.failed);
+    try testing.expectEqualStrings("worker start: of= requires role reviewer", r2.text);
+
+    // As on main, of= with agent worker starts a review of that run.
+    const r3 = try rig.go(try std.fmt.allocPrint(
+        arena,
+        "return start{{task='rev', of='{s}', agent='worker', scout_skip='no files'}}",
         .{child_id},
     ));
-    try testing.expect(r2.failed);
+    try testing.expect(!r3.failed);
+    try testing.expectEqual(run_module.Role.reviewer, rig.scheduler.actor.get(1).role);
 }
 
 test "orch-role b4: start refuses specialist and extra role aliases" {

@@ -136,7 +136,7 @@ const WORKER_SCHEMA =
     "\"list\",\"wait\",\"steer\",\"cancel\",\"resume\",\"give\",\"link\",\"monitor\"," ++
     "\"cleanup\",\"limit\",\"model\",\"activity\",\"brief\",\"find\"," ++
     "\"delete\",\"orphans\",\"purge\"],\"type\":\"string\"},\"agent\":{\"description\":" ++
-    "\"start: agent role alias (worker or supervisor; default worker)\"," ++
+    "\"start: agent role (worker or supervisor; default worker)\"," ++
     "\"enum\":[\"worker\",\"supervisor\"]," ++
     "\"type\":\"string\"},\"display_description\":{\"description\":\"UI objective, ≤320 bytes\"," ++
     "\"type\":\"string\"},\"policy\":{\"description\":\"start only: the worker's own pol" ++
@@ -1389,8 +1389,9 @@ fn resolve_role(
         return r;
     }
     if (of.len != 0) {
-        if (explicit_agent) |r| if (r != .reviewer) return error.OfRequiresReviewer;
-        if (declared_role) |r| if (r != .reviewer) return error.OfRequiresReviewer;
+        // As on main, of= with agent or role worker is a review of that run.
+        if (explicit_agent) |r| if (r != .reviewer and r != .worker) return error.OfRequiresReviewer;
+        if (declared_role) |r| if (r != .reviewer and r != .worker) return error.OfRequiresReviewer;
         return .reviewer;
     }
     if (explicit_kind == .review or step_kind == .review) {
@@ -1416,7 +1417,7 @@ fn resolve_task_kind(
 ) run_module.TaskKind {
     if (explicit) |kind| return kind;
     if (step_kind) |kind| return kind;
-    if (role == .reviewer) return .review;
+    if (role == .reviewer or specialty == .review) return .review;
     if (worktree == false or specialty == .exploration) return .investigate;
     return .code;
 }

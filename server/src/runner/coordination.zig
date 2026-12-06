@@ -1724,9 +1724,8 @@ fn worker_start(
     }
     var forwarded: std.json.ObjectMap = .empty;
     for ([_][]const u8{
-        "task",     "kind",       "name",  "step",       "of",       "model",  "effort",
-        "worktree", "group",      "scout", "scout_skip", "metadata", "policy", "agent",
-        "role",     "specialist",
+        "task",     "kind",  "name",  "step",       "of",       "model",  "effort",
+        "worktree", "group", "scout", "scout_skip", "metadata", "policy", "agent",
     }) |key| {
         if (object.get(key)) |field| try forwarded.put(arena, key, field);
     }
