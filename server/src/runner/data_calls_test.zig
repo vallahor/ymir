@@ -199,6 +199,20 @@ test "quote refusal: worker refusals quote the action, id, plan and field" {
     });
 }
 
+test "worker cleanup: the native action refuses a missing id and an unknown run" {
+    try expect_calls(&.{
+        .{
+            .source = "return select(2, pcall(tools.worker, {action='cleanup'}))",
+            .text = "worker cleanup: id is required",
+        },
+        .{
+            .source = "return select(2, pcall(tools.worker, {action='cleanup', id=" ++
+                LUA_VALUE ++ "}))",
+            .text = "no worker \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\"",
+        },
+    });
+}
+
 /// The form that every report{} shape refusal ends with.
 const REPORT_FORM_TEXT = "Form: report{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
     "checks={{cmd=\"./test.sh\", exit=0}, ...} or {\"./test.sh exit 0\", ...}, " ++
