@@ -1015,7 +1015,14 @@ fn msg(
 
 /// Resolve a run by ID first, then by the name of a live run. Session addresses pass through.
 fn msg_recipient(coordination: *Coordination, arena: Allocator, to: []const u8) !?[]const u8 {
-    if (std.mem.eql(u8, to, "supervisor")) return coordination.parent_of(arena);
+    if (std.meta.stringToEnum(Coordinator.RecipientAlias, to)) |alias| {
+        return Coordinator.resolve_alias(
+            coordination.db,
+            arena,
+            coordination.coordinator.caller.id,
+            alias,
+        );
+    }
     if (std.mem.startsWith(u8, to, "sup:")) return to;
     if (std.mem.eql(u8, to, Coordinator.EVERYONE)) return to;
     var statement = try coordination.db.prepare(
@@ -2414,6 +2421,8 @@ const WAIT_DEFAULT_MS = helpers_module.WAIT_DEFAULT_MS;
 /// The longest one bell wait of wait{}: then the rows are read again.
 const WAIT_SLICE_MS: i64 = 500;
 
+const WaitWake = enum { run, mail, timeout };
+
 const WaitArgs = struct { ids: ?std.json.Value = null, mail: bool = false, seconds: ?f64 =
     null,
     timeout: ?f64 = null, call: i64 = 0 };
@@ -2452,8 +2461,8 @@ fn wait_helper(
             .failed = true,
         },
     } else &.{};
-    // Given ids, even none, wait for runs: wait{ids={}} gives an empty table.
-    if (args.mail or args.ids == null) return coordination.wait_mail(
+    // No ids (or empty ids with mail=true) waits for mail; wait{ids={}} gives an empty table.
+    if (args.ids == null or (args.mail and ids.len == 0)) return coordination.wait_mail(
         arena,
         args.call,
         wait_ms,
@@ -2469,6 +2478,7 @@ fn wait_helper(
     var notice: []const u8 = "";
     var outcome: WaitOutcome = .{};
     var fingerprint: ?MailFingerprint = null;
+    var any_ended = false;
     const scope = coordination.coordinator.wait_scope;
     for (ids) |item| {
         const id = switch (item) {
@@ -2542,6 +2552,7 @@ fn wait_helper(
             const receipt = try coordination.coordinator.net_worker(arena, id, false);
             if (receipt.failed) return receipt;
             const end = net_ended(state);
+            if (end) any_ended = true;
             const shown = if (end) receipt.text else try arena.print(
                 "{s}\n\nNo end after {d} s: you get a message when it ends.",
                 .{ receipt.text, @divTrunc(wait_ms, 1000) },
@@ -2568,6 +2579,7 @@ fn wait_helper(
                 .targets_json = targets_json,
                 .deadline_ms = deadline orelse admitted_ms +| wait_ms,
                 .active_until_ms = active_until orelse admitted_ms +| wait_ms,
+                .any_mail = args.mail,
             }, &fingerprint, &outcome, stop) catch |err| return failed(arena, "wait", err);
         if (view == .wait) notice = outcome.notice;
         if (ended.steered) return .{ .text = STEER_NOTE, .failed = true };
@@ -2583,6 +2595,7 @@ fn wait_helper(
             if (view == .wait) notice else "",
             outcome.saved,
         ) catch |err| return failed(arena, "wait", err);
+        if (shown.ended) any_ended = true;
         const report: ?[]const u8 = if (shown.ended) report: {
             const cut = std.mem.find(u8, shown.text, "\n\n") orelse break :report "";
             break :report shown.text[cut + 2 ..];
@@ -2621,6 +2634,40 @@ fn wait_helper(
         std.json.Stringify.value(notice, .{}, &out.writer) catch return error.OutOfMemory;
         text.writer.writeAll(notice) catch return error.OutOfMemory;
     }
+    var mail_taken = false;
+    if (args.mail) {
+        const woke_by: WaitWake = if (outcome.event != null and !outcome.matched)
+            .mail
+        else if (any_ended)
+            .run
+        else
+            .timeout;
+        out.writer.writeAll(",\"woke_by\":") catch return error.OutOfMemory;
+        std.json.Stringify.value(@tagName(woke_by), .{}, &out.writer) catch
+            return error.OutOfMemory;
+        if (woke_by == .mail) {
+            var mail_fp: ?MailFingerprint = null;
+            const took = coordination.poll_mail_wait(arena, .{
+                .call = args.call,
+                .explicit = true,
+                .duration_ms = 0,
+                .deadline_ms = 0,
+            }, &mail_fp, false) catch |err| return failed(arena, "wait", err);
+            if (took) |reply| {
+                if (reply.failed) return reply.result();
+                if (reply.mail_taken) {
+                    mail_taken = true;
+                    out.writer.writeAll(",\"mail\":") catch return error.OutOfMemory;
+                    std.json.Stringify.value(reply.text, .{}, &out.writer) catch
+                        return error.OutOfMemory;
+                    if (text.written().len > 0) {
+                        text.writer.writeByte('\n') catch return error.OutOfMemory;
+                    }
+                    text.writer.writeAll(reply.text) catch return error.OutOfMemory;
+                }
+            }
+        }
+    }
     out.writer.writeByte('}') catch return error.OutOfMemory;
     var details = out.written();
     if (ids.len > 0) {
@@ -2635,7 +2682,7 @@ fn wait_helper(
             typed[0 .. typed.len - 1], ",", details[1..],
         });
     }
-    return .{ .text = text.written(), .details_json = details };
+    return .{ .text = text.written(), .details_json = details, .mail_taken = mail_taken };
 }
 
 fn wait_workers(
@@ -3375,6 +3422,7 @@ fn native_worker(
         reason: []const u8 = "",
         force: bool = false,
         timeout: ?f64 = null,
+        mail: bool = false,
         max: i64 = 0,
         dry: bool = true,
     };
@@ -3424,6 +3472,7 @@ fn native_worker(
             }
             const payload = try std.json.Stringify.valueAlloc(arena, .{
                 .ids = &.{args.id},
+                .mail = args.mail,
                 .seconds = args.timeout,
             }, .{ .emit_null_optional_fields = false });
             const stopped: std.atomic.Value(bool) = .init(false);
@@ -6500,6 +6549,7 @@ const RunWait = struct {
     targets_json: []const u8,
     deadline_ms: i64,
     active_until_ms: ?i64 = null,
+    any_mail: bool = false,
 };
 
 const MailWait = struct {
@@ -7037,6 +7087,7 @@ fn poll_run_wait(
         .targets_json = waiting.targets_json,
         .terminal_id = if (terminal) found.id else "",
         .expired = expired,
+        .any_mail = waiting.any_mail,
     }, fingerprint)) |wake| {
         outcome.event_id = wake.row.id;
         outcome.event = WaitEvent.from_row(&wake.row);
@@ -10668,6 +10719,256 @@ test "runner coordination: mail that ends a wait names itself; plain sends do no
     try testing.expect(std.mem.find(u8, called.details_json, "Still going: you get a " ++
         "message when it ends. A call from yw_other came for you; It joins your " ++
         "conversation when this script ends;") != null);
+}
+
+test "ORCH-S1(a): wait{ids, mail=true} and worker wait wake on run end or new mail" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var time: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, time.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_sup", .session = "s_1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_child",
+        .parent = "yw_sup",
+        .state = .running,
+    }, "s_1", null);
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_done",
+        .parent = "yw_sup",
+        .state = .done,
+        .result = "all green",
+    }, "s_1", null);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. wait{ids, mail=true} with an already-ended run and no mail wakes on run end.
+    const on_run = try coordination.wait_helper(
+        alloc,
+        "{\"ids\":[\"yw_done\"],\"mail\":true,\"seconds\":0}",
+        &stop,
+    );
+    try testing.expect(!on_run.failed);
+    try testing.expect(std.mem.find(u8, on_run.details_json, "\"woke_by\":\"run\"") != null);
+    try testing.expect(std.mem.find(u8, on_run.details_json, "\"yw_done\"") != null);
+
+    // 2. wait{ids, mail=true} with a running child and no mail times out.
+    const on_timeout = try coordination.wait_helper(
+        alloc,
+        "{\"ids\":[\"yw_child\"],\"mail\":true,\"seconds\":0}",
+        &stop,
+    );
+    try testing.expect(!on_timeout.failed);
+    try testing.expect(
+        std.mem.find(u8, on_timeout.details_json, "\"woke_by\":\"timeout\"") != null,
+    );
+
+    // 3. wait{ids, mail=true} with a running child and a plain message wakes on mail and takes it.
+    _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .message,
+        .sender = "sup:s_1",
+        .recipient = "yw_sup",
+        .text = "change of plan",
+    }, 10);
+    const on_mail = try coordination.wait_helper(
+        alloc,
+        "{\"ids\":[\"yw_child\"],\"mail\":true,\"seconds\":0}",
+        &stop,
+    );
+    try testing.expect(!on_mail.failed);
+    try testing.expect(std.mem.find(u8, on_mail.details_json, "\"woke_by\":\"mail\"") != null);
+    try testing.expect(std.mem.find(u8, on_mail.details_json, "\"mail\":") != null);
+    try testing.expect(std.mem.find(u8, on_mail.text, "change of plan") != null);
+    // The mail was taken (read = 1), so a second wait_mail finds nothing.
+    const after = try coordination.wait_helper(alloc, "{\"mail\":true,\"seconds\":0}", &stop);
+    try testing.expect(!after.failed);
+    try testing.expectEqualStrings("No unread messages.", after.text);
+
+    // 4. worker{action="wait"} wakes on a plain message too and takes it.
+    _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .message,
+        .sender = "sup:s_1",
+        .recipient = "yw_sup",
+        .text = "ping from main",
+    }, 20);
+    const w_wait = try native_worker(
+        @ptrCast(&coordination),
+        alloc,
+        "{\"action\":\"wait\",\"id\":\"yw_child\",\"timeout\":0,\"mail\":true}",
+    );
+    try testing.expect(!w_wait.failed);
+    try testing.expect(std.mem.find(u8, w_wait.details_json, "\"woke_by\":\"mail\"") != null);
+    try testing.expect(std.mem.find(u8, w_wait.text, "ping from main") != null);
+}
+
+test "ORCH-S1 rework B1: wait{ids, mail=true} through coordination catalog" {
+    const gpa = testing.allocator;
+    var clock: clock_module.SystemClock = .init(testing.io);
+    var coordination: Coordination = undefined;
+    try WaitReview.open(&coordination, clock.clock());
+    defer coordination.deinit();
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_child",
+        .parent = WaitReview.recipient,
+        .state = .running,
+    }, "s_1", null);
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_done",
+        .parent = WaitReview.recipient,
+        .state = .done,
+        .result = "all green",
+    }, "s_1", null);
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var none: u8 = 0;
+    const tools_catalog = try WaitReview.catalog(&coordination, &none);
+    const stop: std.atomic.Value(bool) = .init(false);
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .io = testing.io,
+        .coordination = coordination.helpers(),
+    };
+
+    // 1. wait{ids, mail=true} with an ended run goes to run wait, not msg read.
+    const on_run = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return json.encode(wait{ids={\"yw_done\"}, mail=true, seconds=0})",
+        options,
+    );
+    try testing.expect(!on_run.failed);
+    try testing.expect(std.mem.find(u8, on_run.text, "\"woke_by\":\"run\"") != null);
+    try testing.expect(std.mem.find(u8, on_run.text, "\"yw_done\"") != null);
+
+    // 2. wait{ids, mail=true} with a running child wakes on new mail and carries it.
+    _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .message,
+        .sender = "yw_other",
+        .recipient = WaitReview.recipient,
+        .text = "catalog mail wake",
+    }, 10);
+    const on_mail = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return json.encode(wait{ids={\"yw_child\"}, mail=true, seconds=0})",
+        options,
+    );
+    try testing.expect(!on_mail.failed);
+    try testing.expect(std.mem.find(u8, on_mail.text, "\"woke_by\":\"mail\"") != null);
+    try testing.expect(std.mem.find(u8, on_mail.text, "catalog mail wake") != null);
+
+    // The mail was taken, so a follow-up wait{mail=true} sees none.
+    const after = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return wait{mail=true, seconds=0}",
+        options,
+    );
+    try testing.expect(!after.failed);
+    try testing.expectEqualStrings("No unread messages.", after.text);
+
+    // 3. tools.wait{ids, mail=true} also runs the run+mail wait, not msg read.
+    const direct = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return json.encode(tools.wait{ids={\"yw_done\"}, mail=true, seconds=0})",
+        options,
+    );
+    try testing.expect(!direct.failed);
+    try testing.expect(std.mem.find(u8, direct.text, "\"woke_by\":\"run\"") != null);
+}
+
+test "ORCH-S1 rework B2: wait{ids} without mail=true preserves mail and ignores nudges" {
+    const gpa = testing.allocator;
+    var clock: clock_module.SystemClock = .init(testing.io);
+    var coordination: Coordination = undefined;
+    try WaitReview.open(&coordination, clock.clock());
+    defer coordination.deinit();
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_child",
+        .parent = WaitReview.recipient,
+        .state = .running,
+    }, "s_1", null);
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var none: u8 = 0;
+    const tools_catalog = try WaitReview.catalog(&coordination, &none);
+    const stop: std.atomic.Value(bool) = .init(false);
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .io = testing.io,
+        .coordination = coordination.helpers(),
+    };
+
+    // 1. Non-interrupt mail (plain message / nudge) does not end wait{ids} without mail=true.
+    _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .message,
+        .priority = .normal,
+        .sender = "yw_other",
+        .recipient = WaitReview.recipient,
+        .text = "routine nudge",
+    }, 10);
+    const nudge_wait = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return json.encode(wait{ids={\"yw_child\"}, seconds=0})",
+        options,
+    );
+    try testing.expect(!nudge_wait.failed);
+    try testing.expect(std.mem.find(u8, nudge_wait.text, "\"notice\"") == null);
+    try testing.expect(std.mem.find(u8, nudge_wait.text, "\"woke\":false") != null);
+    // And the mail is still unread for wait{mail=true}.
+    const read_nudge = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return wait{mail=true, seconds=0}",
+        options,
+    );
+    try testing.expect(!read_nudge.failed);
+    try testing.expect(std.mem.find(u8, read_nudge.text, "routine nudge") != null);
+
+    // 2. Interrupt mail wakes wait{ids} with notice, but is NOT marked read or lost.
+    _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .message,
+        .priority = .interrupt,
+        .urgent = true,
+        .sender = "yw_other",
+        .recipient = WaitReview.recipient,
+        .text = "urgent alert",
+    }, 20);
+    const alert_wait = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return json.encode(wait{ids={\"yw_child\"}, seconds=0})",
+        options,
+    );
+    try testing.expect(!alert_wait.failed);
+    try testing.expect(std.mem.find(u8, alert_wait.text, "\"notice\"") != null);
+    // Subsequent wait{mail=true} still receives the unread alert.
+    const read_alert = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return wait{mail=true, seconds=0}",
+        options,
+    );
+    try testing.expect(!read_alert.failed);
+    try testing.expect(std.mem.find(u8, read_alert.text, "urgent alert") != null);
 }
 
 // no reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'.
@@ -14988,4 +15289,250 @@ test "ORCH-S2(b): cancel guard requires force and reason for work" {
         try testing.expect(std.mem.find(u8, ev, "abandoned branch") != null);
         try testing.expect(std.mem.find(u8, ev, tip_sha) != null);
     }
+}
+
+test "ORCH-S1(b): msg to parent and main aliases" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var time: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, time.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_grand", .session = "s_1", .cwd = "/p", .role = .worker },
+    });
+    defer coordination.deinit();
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_sup",
+        .parent = "sup:s_1",
+        .state = .running,
+    }, "s_1", null);
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_child",
+        .parent = "yw_sup",
+        .state = .running,
+    }, "s_1", null);
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_grand",
+        .parent = "yw_child",
+        .state = .running,
+    }, "s_1", null);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Codemode msg{to="parent"} from grandchild goes to yw_child.
+    const to_parent = try coordination.msg(alloc, "{\"to\":\"parent\",\"text\":\"hi parent\"}");
+    try testing.expect(!to_parent.failed);
+    const parent_mail = try db_module.mail_take(coordination.db, alloc, "yw_child", 10);
+    try testing.expectEqual(@as(usize, 1), parent_mail.len);
+    try testing.expectEqualStrings("hi parent", parent_mail[0].text);
+
+    // Codemode msg{to="main"} from grandchild follows parent links to sup:s_1.
+    const to_main = try coordination.msg(alloc, "{\"to\":\"main\",\"text\":\"hi main\"}");
+    try testing.expect(!to_main.failed);
+    const main_mail = try db_module.mail_take(coordination.db, alloc, "sup:s_1", 10);
+    try testing.expectEqual(@as(usize, 1), main_mail.len);
+    try testing.expectEqualStrings("hi main", main_mail[0].text);
+
+    // Native msg tool action="send" also accepts "parent" and "main".
+    const native_parent = try coordination.coordinator.call(
+        alloc,
+        .msg,
+        "{\"action\":\"send\",\"to\":\"parent\",\"text\":\"native parent\"}",
+    );
+    try testing.expect(!native_parent.failed);
+    const native_main = try coordination.coordinator.call(
+        alloc,
+        .msg,
+        "{\"action\":\"send\",\"to\":\"main\",\"text\":\"native main\"}",
+    );
+    try testing.expect(!native_main.failed);
+
+    // Main session itself has no parent and cannot msg "parent" or "main".
+    coordination.coordinator.caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" };
+    const ses_parent = try coordination.msg(alloc, "{\"to\":\"parent\",\"text\":\"nope\"}");
+    try testing.expect(ses_parent.failed);
+    const ses_main = try coordination.msg(alloc, "{\"to\":\"main\",\"text\":\"nope\"}");
+    try testing.expect(ses_main.failed);
+}
+
+test "ORCH-S1(c): worker handles net_helper ids and cancel ends net without Constraint" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var time: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, time.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // 1. A net run whose DB id already has the "net_" prefix (as net{start} creates).
+    const net_md =
+        \\# net demo
+        \\
+        \\## Purpose
+        \\
+        \\Run one worker.
+        \\
+        \\## Places
+        \\
+        \\| place | capacity | note |
+        \\|---|---|---|
+        \\| job | 1 | a job |
+        \\| done | - | - |
+        \\
+        \\## Transitions
+        \\
+        \\| transition | in | out | handler | note |
+        \\|---|---|---|---|---|
+        \\| work | job | done | worker | - |
+        \\
+        \\## Code
+        \\
+        \\```lua work.run
+        \\return { task = tok.job }
+        \\```
+        \\
+    ;
+    var started_net = switch (try nets.engine.start(
+        gpa,
+        alloc,
+        coordination.db,
+        "net_0123456789abcdef",
+        net_md,
+        &.{.{ .place = "job", .token = "\"x\"" }},
+        "sup:s_1",
+        100,
+    )) {
+        .run => |r| r,
+        else => return error.TestUnexpectedResult,
+    };
+    defer started_net.deinit(gpa);
+
+    // worker{id=<net_helper id>} status succeeds (no "net_net_" or missing run).
+    const status = try coordination.worker(alloc, "{\"id\":\"net_0123456789abcdef\"}");
+    try testing.expect(!status.failed);
+
+    // worker{action="cancel"} ends the net cleanly even if a concurrent event advances seq.
+    const RaceHook = struct {
+        db: db_module.Db,
+        run_id: []const u8,
+        fn request_fn(
+            context: *anyopaque,
+            a: Allocator,
+            req: requests.Request,
+        ) Coordinator.RequestError!requests.Reply {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (req.kind == .cancel) {
+                // Simulate the host net_driver appending an event during cancel_open_workers.
+                var r = nets.engine.recover(a, self.db, self.run_id) catch
+                    return .{ .ok = true };
+                defer r.deinit(a);
+                _ = nets.engine.control(&r, a, self.db, .pause, "driver", 101) catch
+                    return .{ .ok = true };
+            }
+            return .{ .ok = true };
+        }
+    };
+    var hook: RaceHook = .{ .db = coordination.db, .run_id = "net_0123456789abcdef" };
+    // Fire one round so there is an open worker op to cancel.
+    var began: std.ArrayList(u32) = .empty;
+    defer began.deinit(gpa);
+    _ = try nets.engine.round(&started_net, gpa, coordination.db, 100, &began);
+    coordination.coordinator.control.context = @ptrCast(&hook);
+    coordination.coordinator.control.request_fn = RaceHook.request_fn;
+
+    const cancelled = try native_worker(
+        @ptrCast(&coordination),
+        alloc,
+        "{\"action\":\"cancel\",\"id\":\"net_0123456789abcdef\"}",
+    );
+    try testing.expect(!cancelled.failed);
+    const after = (try nets.store.get_run(coordination.db, alloc, "net_0123456789abcdef")).?;
+    try testing.expectEqual(nets.store.RunState.stopped, after.state);
+}
+
+test "ORCH-S1(d): worker action=start accepts kind and effort like start" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var time: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, time.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+
+    // WORKER_SCHEMA effort enum must include "adaptive" to match EFFORT_ERROR.
+    var worker_schema: []const u8 = "";
+    for (Coordinator.TOOLS) |tool| {
+        if (std.meta.stringToEnum(Coordinator.Name, tool.name) == .worker) {
+            worker_schema = tool.schema_json;
+        }
+    }
+    try testing.expect(std.mem.find(u8, worker_schema, "\"adaptive\"") != null);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Invalid kind and effort produce the same errors as start{}.
+    const bad_kind = try native_worker(
+        @ptrCast(&coordination),
+        alloc,
+        "{\"action\":\"start\",\"task\":\"x\",\"kind\":\"bogus\",\"scout_skip\":\"no files\"}",
+    );
+    try testing.expect(bad_kind.failed);
+    try testing.expectEqualStrings(Coordinator.KIND_ERROR, bad_kind.text);
+
+    const bad_effort = try native_worker(
+        @ptrCast(&coordination),
+        alloc,
+        "{\"action\":\"start\",\"task\":\"x\",\"effort\":\"bogus\",\"scout_skip\":\"no files\"}",
+    );
+    try testing.expect(bad_effort.failed);
+    try testing.expectEqualStrings(Coordinator.EFFORT_ERROR, bad_effort.text);
+
+    // Valid kind="review" and effort="adaptive" are accepted by worker{action="start"}.
+    const StartHook = struct {
+        kind: ?run_module.TaskKind = null,
+        thinking: ?run_module.Thinking = null,
+        fn request_fn(
+            context: *anyopaque,
+            _: Allocator,
+            req: requests.Request,
+        ) Coordinator.RequestError!requests.Reply {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (req.kind == .start) {
+                if (req.run) |r| {
+                    self.kind = r.kind;
+                    self.thinking = r.thinking;
+                }
+            }
+            return .{ .ok = true };
+        }
+    };
+    var hook: StartHook = .{};
+    coordination.coordinator.control.context = @ptrCast(&hook);
+    coordination.coordinator.control.request_fn = StartHook.request_fn;
+    coordination.coordinator.control.start_model_fn = null;
+
+    const ok_start = try native_worker(
+        @ptrCast(&coordination),
+        alloc,
+        "{\"action\":\"start\",\"task\":\"review diff\",\"kind\":\"review\"," ++
+            "\"effort\":\"adaptive\",\"worktree\":false,\"scout_skip\":\"no files\"}",
+    );
+    try testing.expect(!ok_start.failed);
+    try testing.expectEqual(@as(?run_module.TaskKind, .review), hook.kind);
+    try testing.expectEqual(@as(?run_module.Thinking, .adaptive), hook.thinking);
 }

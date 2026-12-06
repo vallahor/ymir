@@ -126,14 +126,16 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "wait_mail", "wait_mail{seconds?:number, call?:integer} -> mail text, or nil and the text after " ++
         "the time (untimed, default 30, max 120); call=N: only the answer to your call #N " ++
         "(msg call returns at once)." },
-    .{ "wait_workers", "wait_workers{ids:string[], seconds?:number} -> {[id]={id, " ++
+    .{ "wait_workers", "wait_workers{ids:string[], mail?:boolean, seconds?:number} -> " ++
+        "{[id]={id, " ++
         "state:\"ended\"|\"waiting\"|\"running\"|\"timeout\", " ++
         "phase:\"queued\"|\"running\"|\"idle\"|\"blocked\"|\"done\"|\"failed\", reason:string (e.g. " ++
         "\"no_report\", \"waiting_lock\", \"provider\"), next?:string (what you can do), " ++
         "since:number (ms), report?:string (final text), verdict?:\"approve\"|\"changes\"|\"none\" " ++
         "(a review run's; \"none\": it ended with no verdict entry, its report is no " ++
         "approval), verdict_by?:string (who recorded it), result?:table (its report{}, ended " ++
-        "only; nil without one), text:string}, notice?:string}: notice (e.g. \"A call from " ++
+        "only; nil without one), text:string}, notice?:string, " ++
+        "woke_by?:\"run\"|\"mail\"|\"timeout\", mail?:string}: notice (e.g. \"A call from " ++
         "w2\"): actionable mail ended the wait; it is data, not an error, the workers may " ++
         "still run, the later ids carry their status without a wait, the mail joins your " ++
         "conversation when the script ends, and a later wait in the same script raises." },
@@ -735,7 +737,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "wait", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "ids", "seconds" },
+            .fields = &.{ "ids", "mail", "seconds" },
             .required = &.{"ids"},
         },
         .{
@@ -751,7 +753,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "wait_workers", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "ids", "seconds" },
+            .fields = &.{ "ids", "mail", "seconds" },
             .required = &.{},
         },
     } } },

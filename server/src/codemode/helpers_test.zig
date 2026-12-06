@@ -2386,7 +2386,7 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
         .{
             .source = "return tostring(contract('wait_workers'))",
             .text =
-            \\wait_workers args (helper check): {ids?, seconds?}
+            \\wait_workers args (helper check): {ids?, mail?, seconds?}
             \\wait_workers returns map (always): {[id]={id, state, status, text, phase?, reason?, next?, since?, verdict?, verdict_by?, report?, result?}}
             ,
         },

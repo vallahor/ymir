@@ -527,7 +527,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{ended, next_step, next_owner, plan}, text",
     },
     .wait_workers = .{
-        .fields = &.{ "ids", "seconds" },
+        .fields = &.{ "ids", "mail", "seconds" },
         .usage = WAIT_WORKERS_USAGE,
         .returns = "the worker status for each id, and an optional notice field",
     },
@@ -1449,6 +1449,8 @@ pub fn wait_workers_fields(ev: *Eval, given: Value, seconds: Value) LuaFailure!V
         const named = try check_named(ev, .wait_workers, input, false);
         const time = get(ev, named, "seconds");
         if (value.truthy(time)) try put(ev, fields, "seconds", time);
+        const mail = get(ev, named, "mail");
+        if (value.truthy(mail)) try put(ev, fields, "mail", mail);
     } else if (value.to_number(&ev.o, seconds)) |time| {
         try put(ev, fields, "seconds", time);
     }
