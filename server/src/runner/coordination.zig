@@ -3118,7 +3118,18 @@ fn worker_brief(
     if (run.note.len > 0) {
         // The host keeps the note's head; its facts are read now from the tree and transcript.
         var rows_log: look_module.RowsLog = .{ .rows = try coordination.look_rows(arena, run.id) };
-        note = resume_note.text(arena, coordination.io, run, rows_log.log()) catch
+        const ledger = if (coordination.backlog_project.len > 0)
+            backlog.block_lines(
+                coordination.planner_db,
+                arena,
+                coordination.backlog_project,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => "",
+            }
+        else
+            "";
+        note = resume_note.text(arena, coordination.io, run, rows_log.log(), ledger) catch
             return error.OutOfMemory;
         try writer.print("\n\nResume note (the host's, at its last stop):\n{s}", .{note});
     }
