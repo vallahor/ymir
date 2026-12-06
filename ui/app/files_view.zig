@@ -59,6 +59,8 @@ scroll_x: f32 = 0,
 widest: u32 = 0,
 bar_grab: f32 = 0,
 vbar_grab: f32 = 0,
+/// The last frame drew a vertical bar: the list reserves its gutter before its box is known.
+has_vbar: bool = false,
 preview: Preview = .loading,
 markdown: MarkdownPreview = .{},
 source: std.ArrayList(u8) = .empty,
@@ -828,6 +830,24 @@ fn draw_preview(
 fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
     const list = try ctx.make_id(@src(), .none);
     const g: diff_body.Geometry = .of(ctx, font);
+    const pixel = ctx.metrics.unit == .pixel;
+    const vbar_gutter: f32 = if (pixel and files.has_vbar)
+        ymui.scroll.VerticalBar.gutter_width(ctx)
+    else
+        0;
+    const list_open = elements.open(ctx);
+    const list_box = div().with_id(list).tag("file_source").size_full().overflow_hidden().bg(.code);
+    const column = try list_open.begin_and_close(ctx, if (vbar_gutter > 0)
+        list_box.flex_row()
+    else
+        list_box.flex_col());
+    const content: ?elements.Tree = if (vbar_gutter > 0)
+        try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .flex_col().w(.grow).h(.grow).overflow_hidden())
+    else
+        null;
+    if (!ctx.previous_ids.contains(list)) ctx.refresh(@src());
+    // Read after the list opens: its box is found by the layout id of this frame's element.
     const height = if (ctx.box_of(list)) |box| box.height else ctx.metrics.size.height;
     const count: u32 = if (files.lines.items.len > 1) @intCast(files.lines.items.len - 1) else 0;
     // The rows end above the sideways bar's band: the bar never covers row text.
@@ -836,20 +856,11 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
         VISIBLE_ROWS_MAX,
         @max(1, @floor(rows_end / g.pitch)),
     ));
-    const has_vbar = ctx.metrics.unit == .pixel and count > visible_rows;
-    const vbar_gutter: f32 = if (has_vbar) ymui.scroll.VerticalBar.gutter_width(ctx) else 0;
-    const list_open = elements.open(ctx);
-    const list_box = div().with_id(list).tag("file_source").size_full().overflow_hidden().bg(.code);
-    const column = try list_open.begin_and_close(ctx, if (has_vbar)
-        list_box.flex_row()
-    else
-        list_box.flex_col());
-    const content: ?elements.Tree = if (has_vbar)
-        try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-            .flex_col().w(.grow).h(.grow).overflow_hidden())
-    else
-        null;
-    if (!ctx.previous_ids.contains(list)) ctx.refresh(@src());
+    const has_vbar = pixel and count > visible_rows;
+    if (has_vbar != files.has_vbar) {
+        files.has_vbar = has_vbar;
+        ctx.redo_frame(@src());
+    }
     const digits: u8 = if (count > 0) @intCast(std.math.log10_int(count) + 1) else 1;
     const code_x = g.gutter(digits) + g.separator + g.text_pad;
     const bar_id = try ctx.make_id(@src(), .none);
