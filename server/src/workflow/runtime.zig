@@ -656,12 +656,19 @@ fn binding_decide(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Va
             return lua_eval.throw(ev, "decide: reply lookup unavailable");
         };
         const answer = lookup(rt.opts.callbacks.ctx, ev.arena, call_id) catch |err| {
-            return lua_eval.throw(ev, try ev.arena.print("decide reply lookup failed: {t}", .{err}));
+            const msg = try ev.arena.print("decide reply lookup failed: {t}", .{err});
+            return lua_eval.throw(ev, msg);
         };
         if (answer) |ans| {
             const result_json = try std.json.Stringify.valueAlloc(ev.arena, ans, .{});
-            journal.journal_end(rt.opts.db, ref, .{ .done = result_json }, rt.opts.now_ms) catch |err| {
-                return lua_eval.throw(ev, try ev.arena.print("workflow journal_end error: {t}", .{err}));
+            journal.journal_end(
+                rt.opts.db,
+                ref,
+                .{ .done = result_json },
+                rt.opts.now_ms,
+            ) catch |err| {
+                const msg = try ev.arena.print("workflow journal_end error: {t}", .{err});
+                return lua_eval.throw(ev, msg);
             };
             return lua_lib.ret1(ev, try lua_value.str_copy(&ev.o, ev.arena, ans));
         }

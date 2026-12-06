@@ -405,12 +405,19 @@ fn handle(
                 return .{ .ok = false, .@"error" = "no such run" };
             }
             if (request.text.len == 0) {
-                return .{ .ok = false, .@"error" = "workflow.patch: code must be a non-empty string" };
+                return .{
+                    .ok = false,
+                    .@"error" = "workflow.patch: code must be a non-empty string",
+                };
             }
             if (request.text.len > run_module.WORKFLOW_CODE_MAX) {
                 return .{ .ok = false, .@"error" = "workflow.patch: code exceeds 64 KiB cap" };
             }
-            const refusal = scheduler.patch_workflow(arena, index, request.text) catch |err| switch (err) {
+            const refusal = scheduler.patch_workflow(
+                arena,
+                index,
+                request.text,
+            ) catch |err| switch (err) {
                 error.CleanupBusy => return .{
                     .ok = false,
                     .@"error" = Scheduler.CLEANUP_BUSY,

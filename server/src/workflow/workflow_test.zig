@@ -802,7 +802,11 @@ fn count_calls_from(db: workers_db.Db, sender: []const u8) !i64 {
     return stmt.column_int(0);
 }
 
-fn latest_call_from(db: workers_db.Db, gpa: std.mem.Allocator, sender: []const u8) !?workers_db.Mail {
+fn latest_call_from(
+    db: workers_db.Db,
+    gpa: std.mem.Allocator,
+    sender: []const u8,
+) !?workers_db.Mail {
     var stmt = try db.prepare(
         "SELECT id FROM mail WHERE sender = ?1 AND call = 1 ORDER BY id DESC LIMIT 1",
     );
@@ -1116,7 +1120,10 @@ test "workflow W3.7: patch with different prefix refuses naming the first differ
     );
     // Code was not replaced and run stayed failed.
     try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
-    try testing.expectEqualStrings("sleep{ms=100}\nerror(\"boom\")", s.actor.get(wf_idx).workflow_code);
+    try testing.expectEqualStrings(
+        "sleep{ms=100}\nerror(\"boom\")",
+        s.actor.get(wf_idx).workflow_code,
+    );
 }
 
 test "workflow W3.8: patch by a sender that does not command the run refuses" {
