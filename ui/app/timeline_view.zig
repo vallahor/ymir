@@ -448,6 +448,8 @@ pub const Choices = struct {
     shift: u32 = 0,
     rows_seen: u32 = 0,
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    open_ids: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    open_toggled: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     groups_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     groups_touched: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     turn_folds_open: turn_fold.OpenSet = .empty,
@@ -476,6 +478,7 @@ pub const Choices = struct {
     }
 
     pub fn deinit(choices: *Choices, gpa: Allocator) void {
+        choices.open_ids.deinit(gpa);
         choices.user_folds.deinit(gpa);
         choices.notice_open.deinit(gpa);
         choices.card_folds.deinit(gpa);
@@ -504,6 +507,12 @@ pub const View = struct {
     /// Per-row finished-turn fold state (`turn_fold.compute`).
     folds: std.ArrayList(turn_fold.Fold) = .empty,
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    /// Item-id keys (`row_open_key`) of open rows, independent of row index.
+    open_ids: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Rows toggled via `set_open` since the last `sync_open`.
+    open_toggled: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    /// `row_open_key` of each row from the previous `build_with`, for resolving `open_toggled`.
+    last_row_ids: std.ArrayList(u64) = .empty,
     /// The scripts whose 'Executed calls' or 'Output' section the user closed, the tools
     /// whose whole output shows (Show all), and the tools whose output wraps (Wrap).
     calls_closed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
@@ -1132,6 +1141,8 @@ pub const View = struct {
         view.line_starts.deinit(gpa);
         view.cached.deinit(gpa);
         view.pieces.deinit(gpa);
+        view.open_ids.deinit(gpa);
+        view.last_row_ids.deinit(gpa);
         view.card_folds.deinit(gpa);
         view.folds.deinit(gpa);
         view.* = undefined;
@@ -1156,6 +1167,9 @@ pub const View = struct {
         view.cite_len = 0;
         view.cite_action = .cite;
         view.open = .empty;
+        view.open_toggled = .empty;
+        view.open_ids.clearRetainingCapacity();
+        view.last_row_ids.clearRetainingCapacity();
         view.groups_open = .empty;
         view.groups_touched = .empty;
         view.turn_folds_open = .empty;
@@ -1215,6 +1229,8 @@ pub const View = struct {
         try shift_map(usize, void, gpa, &view.user_folds.opened, added);
         try shift_blocks(bool, gpa, &view.fence_wrap, added);
         try shift_blocks(markdown.CodeScroll, gpa, &view.code_scrolls, added);
+        try view.flush_open_toggled(gpa, null);
+        view.last_row_ids.clearRetainingCapacity();
         const sets = [_]*RowSet{
             &view.open,         &view.groups_open,         &view.groups_touched,
             &view.calls_closed, &view.output_closed,       &view.output_full,
@@ -1296,8 +1312,84 @@ pub const View = struct {
     pub fn set_open(view: *View, row: u32, value: bool) void {
         assert(row < timeline_file.ROWS_MAX);
         view.open.setValue(row, value);
+        view.open_toggled.set(row);
         if (!value) view.diff_full.unset(row);
         view.check_from = @min(view.check_from, row);
+    }
+
+    fn row_open_key(row: RowView) u64 {
+        if (row.id.len == 0) return 0;
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(std.mem.asBytes(&row.kind));
+        hasher.update(row.id);
+        const h = hasher.final();
+        return if (h == 0) 1 else h;
+    }
+
+    fn flush_open_toggled(
+        view: *View,
+        gpa: Allocator,
+        timeline: ?*const Timeline,
+    ) Allocator.Error!void {
+        var it = view.open_toggled.iterator(.{});
+        while (it.next()) |idx| {
+            const row: u32 = @intCast(idx);
+            const id_key: u64 = if (row < view.last_row_ids.items.len and
+                view.last_row_ids.items[row] != 0)
+                view.last_row_ids.items[row]
+            else if (timeline) |tl|
+                if (row < tl.row_count()) row_open_key(tl.row(row)) else 0
+            else
+                0;
+            if (id_key != 0) {
+                if (view.open.isSet(row)) {
+                    try view.open_ids.put(gpa, id_key, {});
+                } else {
+                    _ = view.open_ids.remove(id_key);
+                }
+            }
+        }
+        view.open_toggled = .empty;
+    }
+
+    fn sync_open(
+        view: *View,
+        gpa: Allocator,
+        timeline: *const Timeline,
+        full_resync: bool,
+    ) Allocator.Error!void {
+        if (view.open_toggled.count() > 0) {
+            try view.flush_open_toggled(gpa, timeline);
+        }
+        const count = timeline.row_count();
+        const prev_len: u32 = @intCast(view.last_row_ids.items.len);
+        if (!full_resync and prev_len == count) return;
+        if (!full_resync and count > prev_len) {
+            try view.last_row_ids.ensureTotalCapacity(gpa, count);
+            for (prev_len..count) |i| {
+                const row: u32 = @intCast(i);
+                const id_key = row_open_key(timeline.row(row));
+                view.last_row_ids.appendAssumeCapacity(id_key);
+                const should_open = id_key != 0 and view.open_ids.contains(id_key);
+                if (view.open.isSet(row) != should_open) {
+                    view.open.setValue(row, should_open);
+                    view.check_from = @min(view.check_from, row);
+                }
+            }
+            return;
+        }
+        try view.last_row_ids.resize(gpa, count);
+        var next_open: RowSet = .empty;
+        for (0..count) |i| {
+            const row: u32 = @intCast(i);
+            const id_key = row_open_key(timeline.row(row));
+            view.last_row_ids.items[row] = id_key;
+            if (id_key != 0 and view.open_ids.contains(id_key)) next_open.set(row);
+        }
+        if (!view.open.eql(next_open)) {
+            view.open = next_open;
+            view.check_from = 0;
+        }
     }
 
     const ScriptFlag = enum {
@@ -1699,6 +1791,7 @@ pub const View = struct {
             view.width_settle_next = 0;
         }
         const changes = if (view.revision) |since| timeline.changes_since(since) else null;
+        try view.sync_open(gpa, timeline, hard_reset or changes == null);
         if (changes == null and view.rows.items.len > 0) view.check_from = 0;
         const old_count: u32 = @intCast(view.rows.items.len);
         // A new row or the end of the run can end the turn of the last row: its card shows.
