@@ -1059,6 +1059,7 @@ pub fn run(
     checks_with_parsers.files = loads.checks_files;
     checks_with_parsers.launch = launch;
     session_tools.harness.checks = checks_with_parsers;
+    try gate.load_reviewer_checks(loads.checks_files);
     session_tools.harness.context.grep_column = std.meta.stringToEnum(
         EnvSwitch,
         init.environ_map.get("YMIR_GREP_COL") orelse "",
@@ -4863,15 +4864,19 @@ const SessionTools = struct {
         if (inputs.scratch.len > 0) std.Io.Dir.cwd().createDirPath(io, inputs.scratch) catch |err| {
             std.log.warn("sandbox: the scratch folder was not made: {t}", .{err});
         };
-        const run_dir = prepare_run_out_dir(io, inputs.run_dir);
-        const trees = try Profile.session_trees(
-            arena,
-            io,
-            inputs.root,
-            inputs.scratch,
-            run_dir,
-        );
-        const written = try Profile.level_inputs(arena, level, trees, inputs.scratch);
+        // A reviewer writes only its scratch and the build folders: no run output grant.
+        const trees = if (inputs.policy.role == .reviewer)
+            try Profile.reviewer_trees(arena, io, inputs.root, inputs.scratch)
+        else
+            try Profile.session_trees(
+                arena,
+                io,
+                inputs.root,
+                inputs.scratch,
+                prepare_run_out_dir(io, inputs.run_dir),
+            );
+        var written = try Profile.level_inputs(arena, level, trees, inputs.scratch);
+        if (inputs.policy.role == .reviewer) written.writes_open = false;
         const profile = try Profile.build(arena, io, .{
             .write = written.write,
             .writes_open = written.writes_open,

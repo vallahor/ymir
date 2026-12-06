@@ -8,7 +8,7 @@ wait "=Keep entry storage reliable" 3000
 dump
 expect "entry-store-slug · yw_s"
 expect "Description: Preserve saved entries"
-expect "=worker"
+expect "=Worker"
 expect "Now:"
 expect-not "INTERNAL ONLY"
 expect-not "/private/source"
@@ -20,7 +20,7 @@ move 900 800
 wait 800
 move "=legacy-review-slug"
 wait "=legacy-review-slug" 3000
-expect "=supervisor"
+expect "=Supervisor"
 wait "Task: Tally the rest" 3000
 expect-not "Description: No description"
 expect-not "Description: Tally"

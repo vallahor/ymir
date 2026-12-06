@@ -18,6 +18,13 @@ pub const State = enum(u8) {
     cancelled,
     died,
 
+    pub fn is_live(state: State) bool {
+        return switch (state) {
+            .queued, .running, .sleeping => true,
+            .done, .failed, .cancelled, .died => false,
+        };
+    }
+
     // A failed row does not say whether the scheduler recorded an end for that run.
     pub fn known_end(state: State) bool {
         return switch (state) {
@@ -1012,12 +1019,46 @@ pub const Tabs = struct {
         }
     }
 
+    /// Oldest ended slot with no open tab and no pending cleanup, or null when none is free.
+    fn evict_ended_slot(self: *const Tabs) ?u16 {
+        for (0..self.count) |idx| {
+            const i: u16 = @intCast(idx);
+            if (self.states[i].is_live()) continue;
+            if (self.cleanup_at[i] != null) continue;
+            if (self.find_tab(@fromBackingInt(i)) != null) continue;
+            return i;
+        }
+        return null;
+    }
+
+    fn drop_past_id(self: *Tabs, id: []const u8) bool {
+        for (self.past_ids[0..self.past_kept], 0..) |*past, index| {
+            if (!std.mem.eql(u8, past.get(), id)) continue;
+            self.past_kept -= 1;
+            self.past_ids[index] = self.past_ids[self.past_kept];
+            return true;
+        }
+        return false;
+    }
+
     pub fn update(self: *Tabs, data: wire.WorkerInfo) Error!void {
         const next = std.meta.stringToEnum(State, data.state) orelse return error.InvalidWorker;
         if (data.session.len == 0 or data.session.len > ID_MAX) return error.InvalidWorker;
         const worker = self.find(data.session) orelse add: {
-            if (self.count == WORKERS_MAX) return self.count_past_slots(data, next);
-            const i = self.count;
+            const i: u16 = if (self.count < WORKERS_MAX) slot: {
+                const next_slot = self.count;
+                self.count += 1;
+                break :slot next_slot;
+            } else if (next.is_live()) slot: {
+                const evicted = self.evict_ended_slot() orelse
+                    return self.count_past_slots(data, next);
+                // The evicted ended worker now has no row; count it in `+N more` unless the
+                // incoming worker was already counted there.
+                if (!self.drop_past_id(data.session)) self.counts.more += 1;
+                break :slot evicted;
+            } else {
+                return self.count_past_slots(data, next);
+            };
             @memcpy(self.ids[i][0..data.session.len], data.session);
             self.lengths[i] = @intCast(data.session.len);
             self.view_keys[i] = std.hash.Wyhash.hash(0, data.session);
@@ -1031,7 +1072,6 @@ pub const Tabs = struct {
             self.plan_picks[i] = 0;
             self.plan_popups[i] = false;
             self.states[i] = next;
-            self.count += 1;
             break :add @as(Worker, @fromBackingInt(i));
         };
         const i = @backingInt(worker);
@@ -1912,4 +1952,45 @@ test "worker_tabs: a background owner's dismissed ended worker takes no slot or 
     // The reply lists it: its dismissal stays for the next roster.
     dismissed.load_background(&rows);
     try testing.expect(dismissed.hidden(last));
+}
+
+test "worker_tabs: a live update evicts the oldest free ended slot when full" {
+    var rows: [WORKERS_MAX]wire.WorkerInfo = undefined;
+    var ids: [rows.len][16]u8 = undefined;
+    try roster_live_first(&rows, &ids, 0);
+    var tabs: Tabs = .{};
+    try testing.expect(!tabs.load(&rows, &.{}));
+    try testing.expectEqual(WORKERS_MAX, tabs.count);
+    try testing.expectEqual(0, tabs.counts.more);
+
+    try tabs.update(.{ .session = "run_new", .state = "running", .name = "New worker" });
+    try testing.expectEqual(WORKERS_MAX, tabs.count);
+    const added = tabs.find("run_new") orelse return error.TestExpectedEqual;
+    try testing.expectEqual(0, @backingInt(added));
+    try testing.expectEqual(1, tabs.counts.more);
+    try testing.expect(tabs.find(rows[0].session) == null);
+    try testing.expect(tabs.find(rows[1].session) != null);
+
+    // An ended worker with pending cleanup stays; the next free ended slot is evicted.
+    tabs.schedule_cleanup(1, 5000, false);
+    try tabs.update(.{ .session = "run_second", .state = "queued" });
+    try testing.expectEqual(2, tabs.counts.more);
+    try testing.expect(tabs.find("run_second") != null);
+    try testing.expect(tabs.find(rows[1].session) != null);
+    try testing.expect(tabs.find(rows[2].session) == null);
+}
+
+test "worker_tabs: a live update falls back to +N more when every ended slot is open" {
+    var rows: [WORKERS_MAX]wire.WorkerInfo = undefined;
+    var ids: [rows.len][16]u8 = undefined;
+    try roster_live_first(&rows, &ids, 0);
+    var tabs: Tabs = .{};
+    try testing.expect(!tabs.load(&rows, &.{}));
+    for (rows) |row| tabs.restore(row.session, true);
+    try testing.expectEqual(WORKERS_MAX, tabs.open_count);
+
+    try tabs.update(.{ .session = "run_new", .state = "running" });
+    try testing.expect(tabs.find("run_new") == null);
+    try testing.expectEqual(1, tabs.counts.more);
+    try testing.expect(tabs.find(rows[0].session) != null);
 }

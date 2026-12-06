@@ -24,6 +24,8 @@ const secrets_module = @import("../platform/secrets.zig");
 const Procs = @import("../harness/procs.zig");
 const bash_parse = @import("bash.zig");
 const rules_module = @import("rules.zig");
+const checks_config = @import("../codemode/checks_config.zig");
+const checks_lint = @import("../checks/config.zig");
 const WriteTarget = @import("../platform/write_target.zig").WriteTarget;
 
 const Policy = layers.Policy;
@@ -40,6 +42,8 @@ roots: Roots = .{},
 mode_override: ?layers.Mode = null,
 /// The worker chain's policy text that `swap_settings` keeps; null: none.
 chain: ?[]const u8 = null,
+/// Trusted checks.json files for reviewer declared-check allowlisting; owned by `grant_arena`.
+checks_files: []const []const u8 = &.{},
 session: check_module.Session,
 clock: Clock,
 /// The session database for the audit rows; null: no audit.
@@ -238,12 +242,117 @@ fn resolver_now(
 /// The policy of `stack` with the gate's roots, mode override and role; nothing in force
 /// changes. The caller owns it. `mode_written`: the `mode` setting comes before the
 /// override.
+/// Loads the project's declared test/check commands from trusted `files` into the active
+/// policy (when its role is `.reviewer`) and keeps `files` for subsequent policy rebuilds.
+pub fn load_reviewer_checks(
+    gate: *PolicyGate,
+    files: []const []const u8,
+) std.mem.Allocator.Error!void {
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    const arena = gate.grant_arena.allocator();
+    const copy = try arena.alloc([]const u8, files.len);
+    for (files, copy) |file, *dst| dst.* = try arena.dupe(u8, file);
+    gate.checks_files = copy;
+    if (gate.policy.role == .reviewer) {
+        try load_reviewer_checks_into(&gate.policy, gate.gpa, gate.io, gate.checks_files);
+    }
+}
+
+fn file_inside_worktree(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    file: []const u8,
+    workspace: []const u8,
+    project: []const u8,
+) std.mem.Allocator.Error!bool {
+    if (workspace.len == 0 or project.len == 0) return false;
+    if (std.mem.eql(u8, workspace, project)) return false;
+    const paths = @import("../platform/paths.zig");
+    if (paths.is_inside(.native, file, workspace)) return true;
+    const real_ws = paths.real_path(arena, io, workspace) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    const real_file = paths.real_path(arena, io, file) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return paths.is_inside(.native, real_file, real_ws);
+}
+
+fn load_reviewer_checks_into(
+    policy: *Policy,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    files: []const []const u8,
+) std.mem.Allocator.Error!void {
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var trusted_files: std.ArrayList([]const u8) = .empty;
+    for (files) |file| {
+        if (try file_inside_worktree(
+            arena,
+            io,
+            file,
+            policy.roots.workspace,
+            policy.roots.project,
+        )) continue;
+        try trusted_files.append(arena, file);
+    }
+    var patterns: std.ArrayList([]const []const u8) = .empty;
+    const loaded = try checks_config.load(arena, io, trusted_files.items);
+    for (loaded.config.runners) |runner| {
+        try append_argv_pattern(arena, &patterns, runner.run);
+    }
+    for (loaded.config.gate) |entry| {
+        if (std.meta.stringToEnum(checks_config.Kind, entry) != null) continue;
+        try append_shell_pattern(arena, &patterns, entry);
+    }
+    const empty_languages: settings_languages.Table = .{};
+    const table: *const settings_languages.Table = if (policy.languages) |*lang|
+        lang
+    else
+        &empty_languages;
+    const checkers = try checks_lint.load(arena, io, table, trusted_files.items);
+    for (checkers) |checker| {
+        if (!checker.enabled) continue;
+        try append_argv_pattern(arena, &patterns, checker.run);
+    }
+    try policy.set_reviewer_checks(patterns.items);
+}
+
+fn append_argv_pattern(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList([]const []const u8),
+    argv: []const []const u8,
+) std.mem.Allocator.Error!void {
+    if (argv.len == 0 or argv[0].len == 0) return;
+    if (std.mem.findAny(u8, argv[0], "/{}") != null) return;
+    if (bash_parse.Program.of(argv[0]) == .git) return;
+    const copy = try arena.dupe([]const u8, argv);
+    try out.append(arena, copy);
+}
+
+fn append_shell_pattern(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList([]const []const u8),
+    command: []const u8,
+) std.mem.Allocator.Error!void {
+    const parsed = try bash_parse.parse(arena, command, .{ .cwd = "/" });
+    if (parsed.hard_lock != null or parsed.actions.len != 1) return;
+    const act = parsed.actions[0];
+    if (act.kind != .exec or act.simple_argv.len == 0) return;
+    try append_argv_pattern(arena, out, act.simple_argv);
+}
+
 pub fn build(
     gate: *PolicyGate,
     stack: *const settings_layers.Stack,
     mode_written: bool,
 ) std.mem.Allocator.Error!Policy {
-    return load_settings(
+    var built = try load_settings(
         gate.gpa,
         stack,
         gate.roots,
@@ -251,6 +360,11 @@ pub fn build(
         gate.policy.role,
         gate.chain,
     );
+    errdefer built.deinit();
+    if (built.role == .reviewer and gate.checks_files.len > 0) {
+        try load_reviewer_checks_into(&built, gate.gpa, gate.io, gate.checks_files);
+    }
+    return built;
 }
 
 /// Puts `policy` in force at once and frees the old one. `mode_written`: the override of
