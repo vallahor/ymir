@@ -24,6 +24,8 @@ const POLL_MS_MAX: u32 = 50;
 /// The most time `kill` waits to reap a killed child, and the step between polls.
 const KILL_WAIT_MS: u32 = 5_000;
 const KILL_POLL_MS: u32 = 5;
+/// The most EINTR retries when waiting on an exiting child.
+const WAIT_INTR_MAX: u32 = 1024;
 /// The most time `send` waits while the terminal's input queue is full.
 const SEND_TIMEOUT_MS: u32 = 5_000;
 /// The bytes of one read, and the reads of one pump; more output waits for the next pump.
@@ -304,15 +306,34 @@ const PosixProcess = struct {
         if (plain_start < bytes.len) p.stream.nextSlice(bytes[plain_start..]);
     }
 
-    fn reap(p: *PosixProcess) void {
-        if (p.end != null) return;
-        var status: c_int = 0;
-        if (c.waitpid(p.pid, &status, c.W.NOHANG) != p.pid) return;
+    fn record_status(p: *PosixProcess, status: c_int) void {
         const raw: u32 = @bitCast(status);
         if (c.W.IFEXITED(raw)) {
             p.end = .{ .exited = @intCast(c.W.EXITSTATUS(raw)) };
         } else {
             p.end = .{ .signaled = @intCast(@backingInt(c.W.TERMSIG(raw))) };
+        }
+    }
+
+    fn reap(p: *PosixProcess) void {
+        if (p.end != null) return;
+        var status: c_int = 0;
+        if (c.waitpid(p.pid, &status, c.W.NOHANG) != p.pid) return;
+        p.record_status(status);
+    }
+
+    /// Blocks until the child exits and records its exit status through the reap path.
+    pub fn wait_exit(p: *PosixProcess) void {
+        if (p.end != null) return;
+        var status: c_int = 0;
+        for (0..WAIT_INTR_MAX) |_| {
+            const rc = c.waitpid(p.pid, &status, 0);
+            if (rc == p.pid) {
+                p.record_status(status);
+                return;
+            }
+            if (rc < 0 and posix.errno(rc) == .INTR) continue;
+            return;
         }
     }
 
