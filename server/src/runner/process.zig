@@ -11559,7 +11559,8 @@ test "runner process: coordination refuses invalid close, worker and wait fields
         \\refused(worker, {id={}}, 'worker: id is required: worker{id="yw_...", cancel=true}')
         \\refused(worker, {id='w0', zz=1}, 'worker: unknown field zz; fields: id, cancel, model, '
         \\  .. 'effort, brief, name')
-        \\refused(wait, {ids={'w0'}, zz=1}, 'wait_workers: unknown field zz; fields: ids, mail, seconds')
+        \\refused(wait, {ids={'w0'}, zz=1}, 'wait_workers: unknown field zz; fields: ids, mail, '
+        \\  .. 'seconds')
         \\refused(wait, {ids='x'}, 'wait_workers{ids={"w1"}, seconds=30}: fields ids, seconds')
         \\refused(wait, {mail=true, zz=1}, 'wait: unknown field zz; fields: ids, mail, seconds, call, timeout')
     );
