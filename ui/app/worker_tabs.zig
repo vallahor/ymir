@@ -741,6 +741,39 @@ pub const Background = struct {
         }
     }
 
+    /// Drops `owner` and its rows; the owners after it keep their order and their rows.
+    pub fn remove(self: *Background, owner: []const u8) void {
+        const index = self.owner_index(owner) orelse return;
+        const rows = self.ranges[index];
+        const rows_end = rows.start + rows.count;
+        std.debug.assert(rows_end <= self.count);
+        const tail = self.count - rows_end;
+        @memmove(self.ids[rows.start..][0..tail], self.ids[rows_end..self.count]);
+        @memmove(self.states[rows.start..][0..tail], self.states[rows_end..self.count]);
+        @memmove(self.meta[rows.start..][0..tail], self.meta[rows_end..self.count]);
+        self.count -= rows.count;
+        const kept = self.need_you_ranges[index];
+        const kept_end = kept.start + kept.count;
+        std.debug.assert(kept_end <= self.need_you_kept);
+        const kept_tail = self.need_you_kept - kept_end;
+        @memmove(
+            self.need_you[kept.start..][0..kept_tail],
+            self.need_you[kept_end..self.need_you_kept],
+        );
+        self.need_you_kept -= kept.count;
+        for (index..self.owner_count - 1) |o| {
+            self.owners[o] = self.owners[o + 1];
+            self.ranges[o] = self.ranges[o + 1];
+            self.need_you_ranges[o] = self.need_you_ranges[o + 1];
+            self.counts[o] = self.counts[o + 1];
+            if (self.ranges[o].start >= rows_end) self.ranges[o].start -= rows.count;
+            if (self.need_you_ranges[o].start >= kept_end) {
+                self.need_you_ranges[o].start -= kept.count;
+            }
+        }
+        self.owner_count -= 1;
+    }
+
     /// The live workers, then the newest ended ones, take the slots left; the others count in
     /// `counts`. `dismissed` is the owner's dismissals: a dismissed ended worker gets no slot.
     pub fn append(
@@ -1999,4 +2032,33 @@ test "worker_tabs: a live update falls back to +N more when every ended slot is 
     try testing.expect(tabs.find("run_new") == null);
     try testing.expectEqual(1, tabs.counts.more);
     try testing.expect(tabs.find(rows[0].session) != null);
+}
+
+test "worker_tabs: a removed background owner leaves the other owners their rows" {
+    const first = [_]wire.WorkerInfo{
+        .{ .session = "w_1", .state = "running" },
+        .{ .session = "w_2", .state = "done", .needs_you = true },
+    };
+    const second = [_]wire.WorkerInfo{
+        .{ .session = "w_3", .state = "running" },
+        .{ .session = "w_4", .state = "failed", .needs_you = true },
+    };
+    var background: Background = .{};
+    try background.append("first", &first, &.{});
+    try background.append("second", &second, &.{});
+    background.remove("first");
+    try testing.expectEqual(1, background.owner_count);
+    try testing.expectEqual(0, background.range("first").count);
+    const range = background.range("second");
+    try testing.expectEqual(0, range.start);
+    try testing.expectEqual(1, range.count);
+    try testing.expectEqual(1, background.count);
+    try testing.expectEqualStrings("w_3", background.ids[range.start].get());
+    const need_you = background.need_you_of("second");
+    try testing.expectEqual(1, need_you.len);
+    try testing.expectEqualStrings("w_4", need_you[0].id.get());
+    try testing.expectEqual(1, background.counts_of("second").need_you);
+    // An owner that is not listed changes nothing.
+    background.remove("first");
+    try testing.expectEqual(1, background.owner_count);
 }

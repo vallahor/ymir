@@ -148,7 +148,7 @@ fn install_group(app: *App, page: *const SessionPage, group: u8) app_file.Sessio
     try app.set_project_sessions(page.sessions, group);
     app.side.set_next_cursor(page.next);
     app.side.next_group = group;
-    app.side.background = .{};
+    drop_group_rosters(app, page);
     app.side.folded_workers = @splat(false);
     var partial = page.partial;
     for (page.sessions[0..@min(page.sessions.len, Rosters.OWNERS_MAX)], 0..) |summary, index| {
@@ -167,6 +167,56 @@ fn install_group(app: *App, page: *const SessionPage, group: u8) app_file.Sessio
         if (view) |found| app.views.items[found].dismissed.load_background(rows);
     }
     if (partial) app.composer.set_notice(.info, "Worker list is partial", .{});
+}
+
+/// The rosters of the page's sessions and of the sessions no group lists any more go; the
+/// sessions of the other groups keep their rows.
+fn drop_group_rosters(app: *App, page: *const SessionPage) void {
+    const background = &app.side.background;
+    var index: u32 = 0;
+    while (index < background.owner_count) {
+        const owner = background.owners[index].get();
+        if (app.find_session(owner) != null and !page_lists(page, owner)) {
+            index += 1;
+            continue;
+        }
+        background.remove(owner);
+    }
+}
+
+fn page_lists(page: *const SessionPage, id: []const u8) bool {
+    for (page.sessions) |summary| {
+        if (std.mem.eql(u8, summary.id, id)) return true;
+    }
+    return false;
+}
+
+/// The left session's workers now: its rows in the sidebar were read when its group loaded.
+/// A refused or failed list keeps those rows.
+fn left_roster(
+    client: *Client,
+    arena: Allocator,
+    id: []const u8,
+) ymir_client.client.Error!?[]const wire.WorkerInfo {
+    if (!client.serves(.@"workers/list")) return null;
+    const list = client.call(arena, .@"workers/list", .{ .session = id }) catch |err| switch (err) {
+        error.Remote => return null,
+        else => |other| return other,
+    };
+    return list.workers;
+}
+
+/// `owner` gets `rows` in place of its old sidebar rows.
+fn replace_roster(app: *App, owner: []const u8, rows: []const wire.WorkerInfo) void {
+    app.side.background.remove(owner);
+    const view = app.view_index(owner);
+    const dismissed: *const worker_tabs.Dismissals =
+        if (view) |found| &app.views.items[found].dismissed else &.{};
+    app.side.background.append(owner, rows, dismissed) catch {
+        app.composer.set_notice(.info, "Worker list is partial", .{});
+        return;
+    };
+    if (view) |found| app.views.items[found].dismissed.load_background(rows);
 }
 
 /// The first page of the project's sessions, newest first.
@@ -220,12 +270,17 @@ fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []con
     const first = try project_sessions(client, arena, project, SESSIONS_PAGE, null);
     var method: wire.Method = .@"workers/list";
     const page = try fetch_rosters(client, arena, first, &method);
+    var left: ?[]const u8 = null;
+    var left_rows: ?[]const wire.WorkerInfo = null;
+    if (app.current()) |current| {
+        left = try arena.dupe(u8, current);
+        left_rows = try left_roster(client, arena, current);
+    }
     const draft_key = try app.gpa.print("new:{s}", .{root});
     var adopted = false;
     defer if (!adopted) app.gpa.free(draft_key);
-    if (app.current()) |current| {
+    if (left) |before| {
         // The left session goes on at the host; a watched queue keeps its subscription.
-        const before = try arena.dupe(u8, current);
         try app.leave_session();
         try keep_left(app, client, arena, before);
     } else if (app.new_draft_key.len != 0) {
@@ -237,6 +292,7 @@ fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []con
     try state_file.add_project(app.gpa, &app.ui_state, root);
     const group = try sidebar.add_project_group(app, root);
     try install_group(app, page, group);
+    if (left) |before| if (left_rows) |rows| replace_roster(app, before, rows);
     enter_folder(app, root, draft_key);
     adopted = true;
 }
@@ -250,7 +306,6 @@ fn enter_folder(app: *App, root: []const u8, draft_key: []u8) void {
     app.side.first = 0;
     app.side.wheeled = false;
     app.side.pending = null;
-    app.side.background = .{};
     app.draft_mode = null;
 }
 
