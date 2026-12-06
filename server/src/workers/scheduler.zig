@@ -3062,6 +3062,16 @@ pub fn patch_workflow(
         ) workflow_runtime.CallbackError![]const workflow_runtime.ChildStatus {
             return &.{};
         }
+        fn no_cleanup(
+            _: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) workflow_runtime.CallbackError!workflow_journal.Outcome {
+            return .{ .failed = .{
+                .cause = .@"error",
+                .result = "{\"ok\":false,\"error\":\"dry replay forbids effects\"}",
+            } };
+        }
         fn read_mail(
             raw: *anyopaque,
             mail_arena: std.mem.Allocator,
@@ -3092,6 +3102,14 @@ pub fn patch_workflow(
     };
 
     var ctx: DryCtx = .{ .scheduler = scheduler, .owner = owner };
+    const verbs = [_]workflow_runtime.VerbHandler{
+        .{
+            .verb = .cleanup,
+            .name = "cleanup",
+            .call = DryCtx.no_cleanup,
+            .ctx = &ctx,
+        },
+    };
     var dry = try workflow_runtime.dry_replay(gpa, .{
         .db = scheduler.db,
         .owner = owner,
@@ -3105,6 +3123,7 @@ pub fn patch_workflow(
             .list_children = DryCtx.no_list,
             .read_mail = DryCtx.read_mail,
         },
+        .verbs = &verbs,
     });
     defer dry.deinit(gpa);
 
@@ -5525,4 +5544,102 @@ test "workers scheduler: auto-sleeping parent wakes on first child end mail or i
     );
     try s.check_mail();
     try testing.expectEqual(run_module.State.running, s.actor.get(p).state);
+}
+
+test "workers scheduler: patch_workflow accepts matching journaled cleanup step" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+
+    const old_code =
+        \\local r = cleanup{id = "yw_child"}
+        \\sleep{ms = 60000}
+        \\return r.ok and "old" or "err"
+    ;
+    const new_code =
+        \\local r = cleanup{id = "yw_child"}
+        \\sleep{ms = 60000}
+        \\return r.ok and "patched" or "err"
+    ;
+
+    const step1 = try workflow_journal.journal_begin(
+        rig.t.db,
+        "yw_wf",
+        .cleanup,
+        "{\"id\":\"yw_child\"}",
+        1_000,
+    );
+    try workflow_journal.journal_end(
+        rig.t.db,
+        step1,
+        .{ .done = "{\"ok\":true,\"removed\":true}" },
+        1_001,
+    );
+
+    var wf_run = try new_run("yw_wf", "sup:s1", false);
+    wf_run.role = .workflow;
+    try wf_run.set(testing.allocator, "workflow_code", old_code);
+    const wf = try s.start(wf_run);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf).state);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const refusal = try s.patch_workflow(arena.allocator(), wf, new_code);
+    try testing.expectEqual(@as(?[]const u8, null), refusal);
+    try testing.expectEqualStrings(new_code, s.actor.get(wf).workflow_code);
+
+    const steps = try workflow_journal.journal_load(rig.t.db, arena.allocator(), "yw_wf");
+    try testing.expectEqual(@as(usize, 2), steps.len);
+    try testing.expectEqual(workflow_journal.Verb.cleanup, steps[0].verb);
+    try testing.expectEqual(workflow_journal.Verb.sleep, steps[1].verb);
+}
+
+test "workers scheduler: patch_workflow refuses diverging journaled cleanup step" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+
+    const old_code =
+        \\local r = cleanup{id = "yw_child"}
+        \\sleep{ms = 60000}
+        \\return r.ok and "old" or "err"
+    ;
+    const diverging_code =
+        \\local r = cleanup{id = "yw_other"}
+        \\sleep{ms = 60000}
+        \\return r.ok and "bad" or "err"
+    ;
+
+    const step1 = try workflow_journal.journal_begin(
+        rig.t.db,
+        "yw_wf_div",
+        .cleanup,
+        "{\"id\":\"yw_child\"}",
+        1_000,
+    );
+    try workflow_journal.journal_end(
+        rig.t.db,
+        step1,
+        .{ .done = "{\"ok\":true,\"removed\":true}" },
+        1_001,
+    );
+
+    var wf_run = try new_run("yw_wf_div", "sup:s1", false);
+    wf_run.role = .workflow;
+    try wf_run.set(testing.allocator, "workflow_code", old_code);
+    const wf = try s.start(wf_run);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf).state);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const refusal = try s.patch_workflow(arena.allocator(), wf, diverging_code);
+    try testing.expect(refusal != null);
+    try testing.expect(std.mem.find(u8, refusal.?, "diverged at step 1") != null);
+    try testing.expectEqualStrings(old_code, s.actor.get(wf).workflow_code);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf).state);
+
+    const steps = try workflow_journal.journal_load(rig.t.db, arena.allocator(), "yw_wf_div");
+    try testing.expectEqual(@as(usize, 2), steps.len);
 }
