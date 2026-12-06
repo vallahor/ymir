@@ -6446,7 +6446,7 @@ test "agent core: the provider gets the system text of each role byte-equal to t
     const Role = prompt.Role;
     const cases = [_]struct { role: Role, golden: []const u8 }{
         .{ .role = .main, .golden = @embedFile("testdata/system_main.txt") },
-        .{ .role = .supervisor, .golden = @embedFile("testdata/system_supervisor.txt") },
+        .{ .role = .orchestrator, .golden = @embedFile("testdata/system_supervisor.txt") },
         .{ .role = .worker, .golden = @embedFile("testdata/system_worker.txt") },
         .{ .role = .reviewer, .golden = @embedFile("testdata/system_reviewer.txt") },
         .{ .role = .oracle, .golden = @embedFile("testdata/system_oracle.txt") },

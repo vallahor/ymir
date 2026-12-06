@@ -88,7 +88,7 @@ pub const Facts = struct {
 /// A run that should end with report{}: a plan step's worker, or a task that asks for it.
 /// A consultant answers its caller instead.
 pub fn report_expected(run: *const Run) bool {
-    if (run.agent == .consultant) return false;
+    if (run.role == .consultant) return false;
     return (run.plan > 0 and run.step > 0) or std.mem.find(u8, run.task, "report{") != null;
 }
 
@@ -392,7 +392,7 @@ test "workers status: the status table" {
         }, .phase = .idle, .reason = .no_report },
         .{ .run = .{
             .state = .done,
-            .agent = .consultant,
+            .role = .consultant,
             .task = "report{",
         }, .phase = .done, .reason = .answered },
         .{ .run = .{ .state = .done }, .phase = .done, .reason = .answered },

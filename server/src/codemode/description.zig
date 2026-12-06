@@ -142,7 +142,10 @@ pub const TAIL =
     "Coordination (implicit run, plan, step, parent; a refusal names the fix): " ++
     "plan{title,steps={{title,kind?,accept?,needs?,task?,scout_skip?}}} creates and starts " ++
     "the tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. " ++
-    "start{task,kind?,agent?=worker|supervisor,step?,of?,scout|scout_skip} -> {run,text}.\n" ++
+    "subagent.code|fix|investigate|design|docs|review{of=}|specialist{name=} -> " ++
+    "{run,role,text}; " ++
+    "subagent.list|status|msg|cancel|wait. " ++
+    "Alias: start{task,kind?,agent?,step?,of?,scout|scout_skip}.\n" ++
     \\done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a step).
     \\close{step,checks="claimed"|{{n=1,pass=true},...}}: the owner closes a step (a check per criterion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.
     \\msg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}.
@@ -174,14 +177,14 @@ const TPL = "One call: verify, and in the same script read the failing lines if 
 /// The agent the description is for (docs 03b section 1.2).
 pub const Form = enum {
     main,
-    supervisor,
+    orchestrator,
     worker,
     oracle,
 
     /// The agent can plan and delegate: it gets `DELEGATE`.
     fn plans(form: Form) bool {
         return switch (form) {
-            .main, .supervisor => true,
+            .main, .orchestrator => true,
             .worker, .oracle => false,
         };
     }
@@ -464,7 +467,7 @@ test "codemode description: the main form equals the testdata bytes" {
 
 test "codemode description: the supervisor form equals the main form" {
     try expect_form(
-        .{ .form = .supervisor, .project_lines = &PROJECT_LINES, .tree_sitter = true },
+        .{ .form = .orchestrator, .project_lines = &PROJECT_LINES, .tree_sitter = true },
         @embedFile("testdata/description_main.txt"),
     );
 }
@@ -472,7 +475,7 @@ test "codemode description: the supervisor form equals the main form" {
 test "codemode description: main and supervisor forms name agent supervisor" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    for ([_]Form{ .main, .supervisor }) |form| {
+    for ([_]Form{ .main, .orchestrator }) |form| {
         const text = try build(arena.allocator(), .{ .form = form });
         try testing.expect(std.mem.find(u8, text, "agent") != null);
         try testing.expect(std.mem.find(u8, text, "supervisor") != null);

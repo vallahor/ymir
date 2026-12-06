@@ -315,7 +315,7 @@ test "workers limit route: a worker at the fourth level cannot start a fifth" {
     _ = try s.start(try new_run("yw_5", "yw_2", "work"));
     // The review of a run at level 4 still starts.
     var reviewer = try new_run("yw_6", "yw_3", "review");
-    reviewer.agent = .reviewer;
+    reviewer.role = .reviewer;
     _ = try s.start(reviewer);
 }
 
