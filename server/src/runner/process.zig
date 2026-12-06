@@ -583,13 +583,14 @@ fn jobs_running(context: *anyopaque) bool {
 /// (no re-derivation from `of`), else oracle or main.
 pub fn prompt_role_of(worker_run: ?WorkerRun, oracle: bool) prompt.Role {
     const run_row = worker_run orelse return if (oracle) .oracle else .main;
+    if (run_row.kind == .eval) return .eval;
     return run_row.role.prompt_role();
 }
 
 /// The run output folder shown in the prompt tail: omitted for reviewers because they cannot
 /// write there.
 pub fn prompt_run_dir_of(role: prompt.Role, run_dir: []const u8) []const u8 {
-    return if (role == .reviewer) "" else run_dir;
+    return if (role == .reviewer or role == .eval) "" else run_dir;
 }
 
 /// Main's session id when session `session_id` is an oracle; null: it is not, or its
@@ -6162,7 +6163,8 @@ test "runner process: a dead provider fails the worker at once with libcurl's te
 const PROVIDER_END_USAGE = "Usage: 0 turns, 0 tokens, ";
 const PROVIDER_END_COST = "; answer cost own: cost unknown; subtree: cost unknown " ++
     "(excludes summaries and keepwarm)";
-const PROVIDER_END_NEXT = "Next: fix the provider (login, quota, network), then worker resume\n\n";
+const PROVIDER_END_NEXT =
+    "Next: resume it: worker{action=\"resume\", id=\"yw_provider\"}\n\n";
 
 test "runner process: the receiver tells the parent of a quota end and does not resume it" {
     try test_worker_provider_end(.{
@@ -6177,7 +6179,8 @@ test "runner process: the receiver tells the parent of a quota end and does not 
             "HTTP 429: busy [quota: usage limit reached, resets 2027-01-15 08:00 UTC " ++
             "(in 16 min)]) " ++
             "· cause quota\n" ++ PROVIDER_END_USAGE ++ "0 s active" ++
-            PROVIDER_END_COST ++ "\n\nStatus: failed: provider (quota)\n" ++ PROVIDER_END_NEXT,
+            PROVIDER_END_COST ++ "\n\nStatus: failed: provider (quota)\n" ++
+            "Next: wait for the quota reset, then worker resume\n\n",
     });
 }
 

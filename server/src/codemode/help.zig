@@ -76,14 +76,15 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "start (kind=\"review\" -> reviewer, agent=\"supervisor\" -> orchestrator); " ++
         "a refusal raises." },
     .{ "subagent", "subagent.code{} | .fix{} | .investigate{} | .design{} | .docs{} | " ++
-        ".review{of=} | .specialist{name=} | .worker{kind=} | .reviewer{of=} -> " ++
+        ".review{of=} | .eval{of=} | .specialist{name=} | .worker{kind=} | .reviewer{of=} -> " ++
         "{run:string, role:string, text}: starts a subagent with role derived from the verb. " ++
         "Management: subagent.list{}, .status{id}, .msg{}, .cancel{id}, .wait{}." },
     .{ "done", "done{status:\"pass\"|\"issues\"|\"blocked\", summary:string, checks?:({cmd, exit}|{n, " ++
         "pass, note?})[], issues?, not_checked?, red_green?} -> {..., line}: your own work " ++
         "ends (report{}); it never closes a step." },
     .{ "close", "close{step:integer (required), checks?:{n:integer, pass:boolean, note?}[] | " ++
-        "\"claimed\" | {cmd, exit}[] (one open criterion), brief?, plan?} -> {plan, " ++
+        "\"claimed\" | {cmd, exit}[] (one open criterion), eval?:string, brief?, plan?} -> " ++
+        "{plan, " ++
         "ended:boolean, next_step:integer, next_owner:string, text}: the owner closes a " ++
         "step. Refused: no step=, a worker's own step (done{} ends its work), a {cmd, exit} " ++
         "for a step with more open criteria (the refusal names them)." },

@@ -447,6 +447,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "{task, kind?, agent?, step?, of?, scout or scout_skip, name?, model?, " ++
             "effort?, worktree?, policy?, lessons?}",
         .returns = "{run, text}",
+        .hidden = &.{ "goal", "accept", "checks" },
     },
     .plan = .{
         .fields = &.{
@@ -457,7 +458,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{plan, starts, text} on create; {text} on change or show",
     },
     .close = .{
-        .fields = &.{ "step", "checks", "brief", "plan" },
+        .fields = &.{ "step", "checks", "eval", "brief", "plan" },
         .usage = "close{step, checks}",
         .returns = "{text}",
     },
@@ -552,7 +553,8 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "status",           "summary",   "text",             "checks",       "issues",
             "not_checked",      "red_green", "red_green_verify", "text_changes", "cause",
             "answer",           "findings",  "open_questions",   "doc_path",     "slices",
-            "decisions_needed", "verdict",   "blockers",         "notes",
+            "decisions_needed", "verdict",   "blockers",         "notes",        "criteria",
+            "rework",
         },
         .usage = "done{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
@@ -565,7 +567,8 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "status",           "summary",   "text",             "checks",       "issues",
             "not_checked",      "red_green", "red_green_verify", "text_changes", "cause",
             "answer",           "findings",  "open_questions",   "doc_path",     "slices",
-            "decisions_needed", "verdict",   "blockers",         "notes",
+            "decisions_needed", "verdict",   "blockers",         "notes",        "criteria",
+            "rework",
         },
         .usage = "report{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
@@ -614,9 +617,9 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{id, kind, state, text, run, rank, session, decision}",
     },
     .workflow = .{
-        .fields = &.{ "action", "code", "path", "name", "args", "ref" },
-        .usage = "workflow.run{code=LUA | path=PATH, name?, args?} or " ++
-            "workflow.resume{ref=ID_OR_NAME}",
+        .fields = &.{ "action", "code", "path", "name", "args", "ref", "run" },
+        .usage = "workflow.run{code=LUA | path=PATH, name?, args?}, " ++
+            "workflow.resume{ref=ID_OR_NAME}, or workflow.patch{run=ID_OR_NAME, code=LUA}",
         .returns = "{run, text}",
     },
 });
@@ -979,7 +982,7 @@ pub fn setup(
         ev.o.natives.items(.state)[ev.o.native_index(index)] = context;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
-    // Bind workflow namespace table (`workflow.run{...}`, `workflow.resume{...}`).
+    // Bind workflow namespace table (`workflow.run`, `workflow.resume`, `workflow.patch`).
     {
         const wf_tbl = try value.new_table(&ev.o, ev.arena, 0, .none);
         const wf_run = try lib.builtin(ev, "workflow.run", lua_workflow_run);
@@ -988,6 +991,9 @@ pub fn setup(
         const wf_res = try lib.builtin(ev, "workflow.resume", lua_workflow_resume);
         ev.o.natives.items(.state)[ev.o.native_index(@backingInt(wf_res.u.func))] = context;
         try value.raw_set_str(&ev.o, ev.arena, wf_tbl, "resume", wf_res);
+        const wf_patch = try lib.builtin(ev, "workflow.patch", lua_workflow_patch);
+        ev.o.natives.items(.state)[ev.o.native_index(@backingInt(wf_patch.u.func))] = context;
+        try value.raw_set_str(&ev.o, ev.arena, wf_tbl, "patch", wf_patch);
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, "workflow", value.table_value(wf_tbl));
     }
     for (TOOL_ALIASES) |name| {
@@ -1037,7 +1043,8 @@ pub fn rebind(
 }
 
 fn is_helper_native(builtin: value.Builtin) bool {
-    if (builtin == lua_workflow_run or builtin == lua_workflow_resume) return true;
+    if (builtin == lua_workflow_run or builtin == lua_workflow_resume or
+        builtin == lua_workflow_patch) return true;
     for (std.enums.values(Helper)) |helper| {
         const native = NATIVES.get(helper) orelse continue;
         if (native == builtin) return true;
@@ -1053,6 +1060,10 @@ fn lua_workflow_run(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
 
 fn lua_workflow_resume(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     return lua_workflow_action(ev, args, f, .@"resume");
+}
+
+fn lua_workflow_patch(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    return lua_workflow_action(ev, args, f, .patch);
 }
 
 fn lua_workflow_action(
@@ -1071,6 +1082,7 @@ fn lua_workflow_action(
     const fn_name = switch (action) {
         .run => "workflow.run",
         .@"resume" => "workflow.resume",
+        .patch => "workflow.patch",
     };
     const tbl = try lib.check_table(ev, args, 0, fn_name);
     const req_tbl = try value.new_table(&ev.o, ev.arena, 0, .none);

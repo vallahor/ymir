@@ -693,6 +693,7 @@ pub const TaskKind = enum {
     design,
     docs,
     integrate,
+    eval,
 
     /// The closed set of names, comma-separated, for refusal messages.
     pub const NAMES = names: {
@@ -1023,6 +1024,8 @@ pub const Run = struct {
     held_extra: u32 = 0,
     /// The run this one reviews (a reviewer's target id); empty: none.
     of: []const u8 = "",
+    /// The of-run tip recorded when an eval run started; empty: none recorded.
+    of_tip: []const u8 = "",
     plan: i64 = 0,
     step: u32 = 0,
     cause: EndCause = .none,
@@ -1313,7 +1316,7 @@ test "workers run: first line skips marks and blank lines, and cuts at a charact
 test "task kind: closed set parses at the edge and round-trips on Run" {
     const gpa = testing.allocator;
     try testing.expectEqualStrings(
-        "code, fix, review, investigate, design, docs, integrate",
+        "code, fix, review, investigate, design, docs, integrate, eval",
         TaskKind.NAMES,
     );
     for (std.enums.values(TaskKind)) |kind| {

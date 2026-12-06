@@ -3095,6 +3095,18 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "workflow {\"action\":\"resume\",\"ref\":\"deploy\"}",
         desk.seen,
     );
+    const wf_patch = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "local r = workflow.patch{run='deploy', code='return 2'} return r.id",
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(!wf_patch.failed);
+    try testing.expectEqualStrings(
+        "workflow {\"action\":\"patch\",\"code\":\"return 2\",\"run\":\"deploy\"}",
+        desk.seen,
+    );
 }
 
 test "codemode helpers: worker look checks its arguments and returns data or raises" {
@@ -3301,7 +3313,7 @@ test "codemode helpers: done{} checks its fields and status before the coordinat
     var stop: std.atomic.Value(bool) = .init(false);
     const fields = "fields: status, summary, text, checks, issues, not_checked, red_green, " ++
         "red_green_verify, text_changes, cause, answer, findings, open_questions, doc_path, " ++
-        "slices, decisions_needed, verdict, blockers, notes\nform: " ++
+        "slices, decisions_needed, verdict, blockers, notes, criteria, rework\nform: " ++
         "done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
         "checks={{cmd=\"./test.sh\", exit=0}} or {{n=1, pass=true}}, issues={\"...\"}, " ++
         "not_checked={\"...\"}}";
@@ -3345,7 +3357,8 @@ test "codemode helpers: report, worker and db take the reference forms and refus
     var stop: std.atomic.Value(bool) = .init(false);
     const report_fields = "fields: status, summary, text, checks, issues, not_checked, " ++
         "red_green, red_green_verify, text_changes, cause, answer, findings, open_questions, " ++
-        "doc_path, slices, decisions_needed, verdict, blockers, notes\nform: " ++
+        "doc_path, slices, decisions_needed, verdict, blockers, notes, criteria, rework\n" ++
+        "form: " ++
         "report{status=\"pass\"|\"issues\"|\"blocked\", " ++
         "summary=\"...\", checks={{cmd=\"./test.sh\", exit=0}, ...} or " ++
         "{\"./test.sh exit 0\", ...}, issues={\"...\"}, not_checked={\"...\"}}";
