@@ -37,7 +37,6 @@ pub const Toolbar = struct {
     loading: bool,
     /// The time while Refresh spins: each frame draws its next step.
     spin_ms: u64,
-    stale: bool,
 };
 
 pub const ToolbarMeasure = struct {
@@ -47,7 +46,6 @@ pub const ToolbarMeasure = struct {
     has_files: bool,
     added: u64,
     deleted: u64,
-    stale: bool,
     tests_present: bool,
     has_branches: bool,
     base: []const u8,

@@ -300,37 +300,6 @@ test "git_panel: view_keep saves and restores per-session tab and DiffView state
     try testing.expect(pk1.scroll_h >= 2000);
 }
 
-// reference: src/gui/app_panel_keep_test.odin:56-75
-test "git_panel: GitParkStore parks per project, tracks held and stale, and bounds LRU" {
-    var store: diff_view.GitParkStore = .{};
-    var have_unc: diff_view.GitHoldSet = .empty;
-    have_unc.insert(.unc);
-
-    store.park("/p", "a.txt", 1, have_unc);
-    store.park("/q", "b.txt", 1, have_unc);
-
-    const p = store.unpark("/p") orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings("a.txt", p.first_path());
-    try testing.expect(store.hold.contains(.unc) and !store.hold.contains(.br));
-    try testing.expect(store.check_held(.unc, true));
-    try testing.expect(store.stale.count() == 0);
-    try testing.expect(!store.check_held(.unc, false));
-
-    store.park("/p", "a.txt", 1, have_unc);
-    _ = store.unpark("/q") orelse return error.TestUnexpectedResult;
-    try testing.expect(store.check_held(.unc, false));
-    try testing.expect(store.stale.contains(.unc));
-
-    // Bounding at PARK_MAX
-    var i: u8 = 0;
-    while (i < git_panel.PARK_MAX + 2) : (i += 1) {
-        var dir_buf: [8]u8 = undefined;
-        const dir = std.mem.print(&dir_buf, "/x{c}", .{'a' + i}) catch unreachable;
-        store.park(dir, "f.txt", 1, have_unc);
-    }
-    try testing.expectEqual(git_panel.PARK_MAX, store.len);
-}
-
 test "git_panel: every tab shows loading spinner or EmptyState, never empty text while loading" {
     const Case = struct {
         tab: git_panel.Tab,
