@@ -3065,7 +3065,7 @@ fn run_keeper(
         },
     };
 
-    backlog.apply_triage(
+    const marked = backlog.apply_triage(
         target.db,
         target.project,
         rows,
@@ -3080,7 +3080,9 @@ fn run_keeper(
             return .store_error;
         },
     };
-    native.keeper_failed_max_id = 0;
+    // When coverage skips any input row, keep max_id so threshold triage does not
+    // re-call the keeper on the same batch every turn until a new said row arrives.
+    native.keeper_failed_max_id = if (marked < rows.len) max_id else 0;
     native.last_keeper_outcome = .ok;
     return .ok;
 }

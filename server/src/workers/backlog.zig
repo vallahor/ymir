@@ -624,8 +624,8 @@ pub fn apply_triage(
     rows: []const Item,
     entries: []const TriageEntry,
     now_ms: i64,
-) Error!void {
-    if (entries.len == 0) return;
+) Error!usize {
+    if (entries.len == 0) return 0;
     for (entries) |entry| {
         const source = find_row(rows, entry.said_id) orelse return error.Mismatch;
         assert(std.mem.find(u8, source.text, entry.span) != null);
@@ -647,6 +647,7 @@ pub fn apply_triage(
     );
     defer mark_stmt.finalize();
 
+    var marked: usize = 0;
     for (rows) |source| {
         if (!row_covered(source.text, source.id, entries)) continue;
         mark_stmt.reset();
@@ -655,6 +656,7 @@ pub fn apply_triage(
         try mark_stmt.bind_text(3, project);
         _ = try mark_stmt.step();
         if (db.changes() != 1) continue;
+        marked += 1;
 
         for (entries) |entry| {
             if (entry.said_id != source.id) continue;
@@ -676,6 +678,7 @@ pub fn apply_triage(
         }
     }
     try db.exec("COMMIT");
+    return marked;
 }
 
 fn trim_ascii_ws(text: []const u8) []const u8 {
@@ -1553,9 +1556,9 @@ test "keeper S9 B1a: partial ack span keeps said row untriaged and visible as [s
     const text = "thanks, but never push to main";
     const id = (try add(t.db, "p1", .{ .kind = .said, .text = text, .actor = .user }, 1)).ok;
     const rows = try untriaged_said(t.db, arena, "p1", BLOCK_ITEMS_MAX);
-    try apply_triage(t.db, "p1", rows, &.{
+    try testing.expectEqual(@as(usize, 0), try apply_triage(t.db, "p1", rows, &.{
         .{ .said_id = id, .class = .ack, .span = "thanks" },
-    }, 2);
+    }, 2));
     const got = (try get(t.db, arena, "p1", id)).?;
     try testing.expect(!got.triaged);
     try testing.expectEqual(@as(usize, 1), (try list(t.db, arena, "p1", .all, LIST_MAX)).len);
@@ -1566,10 +1569,10 @@ test "keeper S9 B1a: partial ack span keeps said row untriaged and visible as [s
     );
 
     // Mixed ack + request on the same said row is never acked and stays untriaged.
-    try apply_triage(t.db, "p1", rows, &.{
+    try testing.expectEqual(@as(usize, 0), try apply_triage(t.db, "p1", rows, &.{
         .{ .said_id = id, .class = .ack, .span = "thanks," },
         .{ .said_id = id, .class = .request, .span = "but never push to main" },
-    }, 3);
+    }, 3));
     try testing.expect(!(try get(t.db, arena, "p1", id)).?.triaged);
     try testing.expectEqual(@as(usize, 1), (try list(t.db, arena, "p1", .all, LIST_MAX)).len);
 }
@@ -1588,10 +1591,10 @@ test "keeper S9 B1b: partial request span keeps said row untriaged and visible a
     const rows = try untriaged_said(t.db, arena, "p1", BLOCK_ITEMS_MAX);
 
     // Row 1 is fully covered; row 2 has only a partial request span.
-    try apply_triage(t.db, "p1", rows, &.{
+    try testing.expectEqual(@as(usize, 1), try apply_triage(t.db, "p1", rows, &.{
         .{ .said_id = id1, .class = .request, .span = text1 },
         .{ .said_id = id2, .class = .request, .span = "Please add JSON export" },
-    }, 3);
+    }, 3));
 
     try testing.expect((try get(t.db, arena, "p1", id1)).?.triaged);
     try testing.expect(!(try get(t.db, arena, "p1", id2)).?.triaged);
@@ -1634,10 +1637,10 @@ test "keeper S9 B1c: long row classified ack whole stays untriaged and visible a
     )).ok;
     const rows = try untriaged_said(t.db, arena, "p1", BLOCK_ITEMS_MAX);
 
-    try apply_triage(t.db, "p1", rows, &.{
+    try testing.expectEqual(@as(usize, 1), try apply_triage(t.db, "p1", rows, &.{
         .{ .said_id = id_long, .class = .ack, .span = &long_buf },
         .{ .said_id = id_short, .class = .ack, .span = &short_body },
-    }, 3);
+    }, 3));
 
     try testing.expect(!(try get(t.db, arena, "p1", id_long)).?.triaged);
     try testing.expect((try get(t.db, arena, "p1", id_short)).?.triaged);
@@ -1677,9 +1680,9 @@ test "keeper S9 N3: dropped or already-triaged said row inserts no linked rows" 
         .{ .said_id = id_drop, .class = .request, .span = "Please add CSV export." },
         .{ .said_id = id_race, .class = .request, .span = "Keep tests green." },
     };
-    try apply_triage(t.db, "p1", rows, &entries, 4);
+    try testing.expectEqual(@as(usize, 1), try apply_triage(t.db, "p1", rows, &entries, 4));
     // Second concurrent apply with the same stale rows must insert no duplicate.
-    try apply_triage(t.db, "p1", rows, &entries, 5);
+    try testing.expectEqual(@as(usize, 0), try apply_triage(t.db, "p1", rows, &entries, 5));
 
     const all = try list(t.db, arena, "p1", .all, LIST_MAX);
     // 2 original said rows + 1 linked request for id_race = 3 rows total.

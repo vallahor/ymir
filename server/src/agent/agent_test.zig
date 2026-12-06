@@ -11590,6 +11590,116 @@ test "keeper S9 A1: before_fold and N-row threshold triage keep original said ro
     try testing.expect(saw_request);
 }
 
+test "keeper S9 cost: skipped rows do not repeat threshold call until a new said row arrives" {
+    const NoteSources = @import("../runner/note_sources.zig");
+    const store = @import("../store/store.zig");
+    const backlog = @import("../workers/backlog.zig");
+    const keeper = @import("keeper.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const project_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var refusal: store.Refusal = .{};
+    var pdb = try store.open(.project, project_path, .read_write, &refusal);
+    defer pdb.close();
+    var ldb = try store.open(.planner, planner_path, .read_write, &refusal);
+    defer ldb.close();
+
+    // Seed TRIAGE_THRESHOLD (5) said rows; keeper reply covers only Part A of each row.
+    var partial_reply: std.ArrayList(u8) = .empty;
+    try partial_reply.append(arena, '[');
+    for (0..keeper.TRIAGE_THRESHOLD) |i| {
+        const msg = try arena.print(
+            "Part A of row {d}: keep this. Part B of row {d}: uncovered tail.",
+            .{ i + 1, i + 1 },
+        );
+        const part_a = try arena.print("Part A of row {d}: keep this.", .{i + 1});
+        const id = (try backlog.add(
+            ldb,
+            "proj_s9_cost",
+            .{ .kind = .said, .text = msg, .actor = .user },
+            @intCast(i + 1),
+        )).ok;
+        if (i > 0) try partial_reply.append(arena, ',');
+        try partial_reply.print(
+            arena,
+            "{{\"id\":{d},\"kind\":\"request\",\"span\":\"{s}\"}}",
+            .{ id, part_a },
+        );
+    }
+    try partial_reply.append(arena, ']');
+
+    var clock: FakeClock = .{};
+    var sources: NoteSources = .{
+        .project_hints = .{ .io = testing.io, .root = root },
+        .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, root),
+        .workers = .init(testing.allocator, testing.io, clock.clock(), pdb, ldb, "s_s9_cost"),
+    };
+    defer sources.deinit();
+    sources.workers.?.backlog_project = "proj_s9_cost";
+
+    const new_msg = "New row 6: handle this completely.";
+    const row6_reply = try arena.print(
+        "[{{\"id\":6,\"kind\":\"request\",\"span\":\"{s}\"}}]",
+        .{new_msg},
+    );
+
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = partial_reply.items } }, // turn 1 keeper (partial coverage)
+        .{ .script = .{ .text = "turn 1" } },
+        .{ .script = .{ .text = "turn 2" } }, // no keeper call
+        .{ .script = .{ .text = "turn 3" } }, // no keeper call
+        .{ .script = .{ .text = "turn 4" } }, // no keeper call
+        .{ .script = .{ .text = row6_reply } }, // turn 5 keeper after new said row
+        .{ .script = .{ .text = "turn 5" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.notes = sources.sources();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    // Turn 1 triggers keeper once; all 5 rows stay untriaged due to partial coverage.
+    try h.native.agent().prompt(.{ .text = "Turn 1." });
+    try pull(&h.native, &out, null);
+    try testing.expectEqual(@as(?keeper.Outcome, .ok), h.native.last_keeper_outcome);
+    try testing.expectEqual(
+        @as(u32, keeper.TRIAGE_THRESHOLD),
+        try backlog.untriaged_said_count(ldb, "proj_s9_cost"),
+    );
+
+    // 3 more turns must make NO extra keeper calls.
+    for ([_][]const u8{ "Turn 2.", "Turn 3.", "Turn 4." }) |prompt_text| {
+        out.clearRetainingCapacity();
+        try h.native.agent().prompt(.{ .text = prompt_text });
+        try pull(&h.native, &out, null);
+    }
+    try testing.expectEqual(@as(usize, 5), h.server.routes.items.len);
+
+    // Adding a new said row allows one new keeper call on turn 5.
+    const row6_id = (try backlog.add(
+        ldb,
+        "proj_s9_cost",
+        .{ .kind = .said, .text = new_msg, .actor = .user },
+        100,
+    )).ok;
+    try testing.expectEqual(@as(i64, 6), row6_id);
+
+    out.clearRetainingCapacity();
+    try h.native.agent().prompt(.{ .text = "Turn 5." });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    try testing.expectEqual(@as(usize, 7), h.server.routes.items.len);
+    const row6 = (try backlog.get(ldb, arena, "proj_s9_cost", row6_id)).?;
+    try testing.expect(row6.triaged);
+}
+
 test "keeper S9 A3: keeper failures leave rows untriaged and fold continues" {
     const NoteSources = @import("../runner/note_sources.zig");
     const backlog = @import("../workers/backlog.zig");
