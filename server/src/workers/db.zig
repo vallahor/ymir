@@ -289,7 +289,7 @@ pub fn inline_stage_owner(
     return std.fmt.allocPrint(arena, "{s}/{s}", .{ caller_id, @tagName(role) });
 }
 
-/// Opens (or replaces) the caller's active inline stage and records the current `run_test` watermark.
+/// Opens (or replaces) the caller's active inline stage and records its `run_test` watermark.
 pub fn inline_stage_open(
     db: Db,
     arena: std.mem.Allocator,

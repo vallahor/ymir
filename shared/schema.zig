@@ -490,7 +490,9 @@ pub const in_place = struct {
     };
     /// project.db: the open inline stage of a main or oracle caller.
     pub const inline_stage: Object = .{ .name = "inline_stage", .sql =
-        \\CREATE TABLE inline_stage (owner TEXT PRIMARY KEY, stage_id TEXT NOT NULL, verb TEXT NOT NULL, started_ms INTEGER NOT NULL, start_rowid INTEGER NOT NULL, base_head TEXT NOT NULL)
+        \\CREATE TABLE inline_stage (owner TEXT PRIMARY KEY, stage_id TEXT NOT NULL,
+        \\ verb TEXT NOT NULL, started_ms INTEGER NOT NULL, start_rowid INTEGER NOT NULL,
+        \\ base_head TEXT NOT NULL)
     };
     /// project.db: a worker's test record; `run_test_run` goes with it.
     pub const run_test: Object = .{ .name = "run_test", .sql =
