@@ -3208,6 +3208,69 @@ test "app right pane: open both view menus and show Diff from the center" {
     try testing.expect(ctx.find_tag("right_card") != null);
 }
 
+test "view launcher: every row shares the same icon and label x with aligned shortcuts" {
+    var app: App = undefined;
+    try diff_app(&app);
+    defer app.deinit();
+    app.terminals.available = true;
+    try app.workers.update(.{ .session = "w_a", .state = "running", .name = "Parser" });
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "surf_plus");
+    _ = try t.settle(ctx, &app);
+    const menu = try box_of(ctx, "view_menu");
+    const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+
+    const labels = [_][]const u8{ "Diff", "Files", "Plan", "Terminal", "Image", "/btw", "Parser" };
+    var label_x: [labels.len]?f32 = @splat(null);
+    var label_color: [labels.len]?ymui.command.Rgba = @splat(null);
+    var shortcut_p: ?ymui.metrics.Rect = null;
+    var shortcut_t: ?ymui.metrics.Rect = null;
+    var icon_x: ?f32 = null;
+    var icon_count: usize = 0;
+
+    var icon_xs: [labels.len]f32 = undefined;
+    for (frame.commands) |*cmd| {
+        if (cmd.kind != .text or cmd.z <= 0) continue;
+        if (!menu.contains(cmd.box.center())) continue;
+        const data = frame.user_data(cmd);
+        if (data != null and data.?.icon != .none) {
+            if (icon_count < icon_xs.len) icon_xs[icon_count] = cmd.box.x;
+            icon_count += 1;
+            continue;
+        }
+        const text = frame.bytes(cmd.kind.text.text);
+        for (labels, 0..) |want, i| {
+            if (std.mem.eql(u8, text, want)) {
+                label_x[i] = cmd.box.x;
+                label_color[i] = cmd.kind.text.color;
+            }
+        }
+        if (std.mem.eql(u8, text, "P")) shortcut_p = cmd.box;
+        if (std.mem.eql(u8, text, "T")) shortcut_t = cmd.box;
+    }
+
+    const expected_x = label_x[0] orelse return error.MissingDiffLabel;
+    for (label_x) |maybe_x| {
+        const x = maybe_x orelse return error.MissingLauncherLabel;
+        try testing.expectEqual(expected_x, x);
+    }
+    try testing.expectEqual(labels.len, icon_count);
+    icon_x = icon_xs[0];
+    for (icon_xs[1..]) |x| try testing.expectEqual(icon_x.?, x);
+    const p_box = shortcut_p orelse return error.MissingPlanShortcut;
+    const t_box = shortcut_t orelse return error.MissingTerminalShortcut;
+    try testing.expect(p_box.x > expected_x);
+    try testing.expect(t_box.x > expected_x);
+    try testing.expectApproxEqAbs(p_box.x + p_box.width, t_box.x + t_box.width, 1.0);
+    // Disabled Image row stays dimmed compared to enabled Diff row.
+    try testing.expect(!std.meta.eql(label_color[0].?, label_color[4].?));
+    try testing.expectEqual(ctx.options.theme.rgba(.faint), label_color[4].?);
+}
+
 test "app right pane: refresh requests the open session diff once" {
     var app: App = undefined;
     try diff_app(&app);
