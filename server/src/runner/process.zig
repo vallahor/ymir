@@ -10968,7 +10968,7 @@ test "wait review: the handling request delivers the named call before re-parkin
     rig.base = try safe_root.create(arena, io, null);
     const dir = std.Io.Dir.cwd();
     defer dir.deleteTree(io, rig.base) catch |err| std.log.warn("wait fixture: {t}", .{err});
-    try rig.init_at(.{ .id = "yw_1", .agent = .worker });
+    try rig.init_at(.{ .id = "yw_1", .role = .worker });
     defer rig.coordination.deinit();
     const db = rig.coordination.db;
     try safe_root.init_git(gpa, io, rig.base, rig.root);
