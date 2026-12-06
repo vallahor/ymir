@@ -143,6 +143,8 @@ pub const KIND_EVAL_ERROR =
 pub const KIND_SUMMARIZE_ERROR =
     "subagent: use subagent.summarize{of=...} for summarize";
 pub const REVIEWER_OF_REQUIRED_ERROR = "subagent: reviewer requires of=<run id>";
+pub const OF_REVIEWER_ONLY_ERROR =
+    "subagent: of= is only for reviewer calls (use subagent.review{of=...}, eval, or summarize).";
 pub const EVAL_OF_REQUIRED_ERROR = "subagent: eval requires of=<run id>";
 pub const SUMMARIZE_OF_REQUIRED_ERROR = "subagent: summarize requires of=<run id>";
 pub const AGENT_SUMMARIZE_OF_ERROR =
@@ -362,6 +364,8 @@ pub fn decode_start(
             return .{ .refused = of_err };
         }
         if (resolved_kind == null) resolved_kind = .review;
+    } else if (of_text.len > 0) {
+        return .{ .refused = OF_REVIEWER_ONLY_ERROR };
     }
 
     // 4. Inline stage contract: starts nothing, returns checklist + pass schema.
@@ -776,6 +780,26 @@ test "orch-verbs summarize: rework inline=true refused for summarize" {
             "subagent: inline=true is not supported for summarize",
             msg,
         ),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+}
+
+test "subagent: decode_start rejects of= on worker and specialist roles" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    switch (try decode_start(arena, .worker, .code, "{\"task\":\"x\",\"of\":\"w1\"}")) {
+        .refused => |msg| try testing.expect(std.mem.find(u8, msg, "of=") != null),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+    switch (try decode_start(
+        arena,
+        .specialist,
+        null,
+        "{\"name\":\"sec\",\"task\":\"x\",\"of\":\"w1\"}",
+    )) {
+        .refused => |msg| try testing.expect(std.mem.find(u8, msg, "of=") != null),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
 }

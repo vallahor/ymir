@@ -4714,7 +4714,7 @@ fn call_subagent_start(
     try drain_handles(runner, runner.handles.len);
     try check_call_stop(ev, runner);
     const result = if (link) |coord|
-        try call_coordination(ev, runner, coord, .subagent, payload_json)
+        try call_coordination(ev, runner, coord, .subagent, with_role)
     else if (runner.catalog.find("subagent") != null)
         try call_catalog(ev, runner, "subagent", with_role, true)
     else

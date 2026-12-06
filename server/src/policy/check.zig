@@ -2499,7 +2499,7 @@ test "one check: a consultant's start and consult reach the tool; its worker can
     policy.role = .consultant;
     policy.mode = .read_only;
     const a = arena.allocator();
-    for ([_][]const u8{ "consult", "start", "worker_start" }) |tool| {
+    for ([_][]const u8{ "consult", "subagent" }) |tool| {
         const outcome = try check(a, &policy, .{
             .tool = tool,
             .args = "{\"task\":\"x\",\"question\":\"y\"}",
@@ -2522,8 +2522,8 @@ test "one check: a consultant's start and consult reach the tool; its worker can
     }, .worker, .{}, .{});
     try testing.expectEqual(Decision.allow, asked.decision);
     const started = try check(a, &policy, .{
-        .tool = "start",
-        .args = "{\"task\":\"x\"}",
+        .tool = "subagent",
+        .args = "{\"role\":\"worker\",\"task\":\"x\"}",
     }, .worker, .{}, .{});
     try testing.expectEqual(Decision.deny, started.decision);
     try testing.expectEqual(action.Layer.role, started.verdict.layer);
@@ -3856,8 +3856,8 @@ test "coordination actions: each tool and helper gives the actions of its effect
         .{ .tool = "done", .args = "{\"status\":\"pass\"}", .actions = "plan done;" },
         // The codemode helpers.
         .{
-            .tool = "start",
-            .args = "{\"task\":\"x\",\"model\":\"m2\",\"worktree\":false}",
+            .tool = "subagent",
+            .args = "{\"role\":\"worker\",\"task\":\"x\",\"model\":\"m2\",\"worktree\":false}",
             .actions = "spawn worker model=m2 worktree=no;",
         },
         .{ .tool = "close", .args = "{\"step\":1}", .actions = "plan close;" },
@@ -4027,8 +4027,8 @@ test "coordination actions: a helper call is checked by the helper it is, whatev
             .actions = "signal yw_a;",
         },
         .{
-            .tool = "start",
-            .args = "{\"action\":\"status\",\"task\":\"x\",\"model\":\"m2\",\"worktree\":false}",
+            .tool = "subagent",
+            .args = "{\"action\":\"status\",\"role\":\"worker\",\"task\":\"x\",\"model\":\"m2\",\"worktree\":false}",
             .actions = "spawn worker model=m2 worktree=no;",
         },
         .{ .tool = "close", .args = "{\"action\":\"show\",\"step\":1}", .actions = "plan close;" },
@@ -4099,9 +4099,9 @@ test "coordination actions: a coord deny is the deny of the helper its verb name
     };
     const fixed: FixedRuns = .{ .model = "p/caller-model", .rows = &rows };
     const runs = fixed.runs();
-    const start_args = "{\"task\":\"x\",\"model\":\"p/opus\",\"worktree\":false}";
+    const start_args = "{\"role\":\"worker\",\"task\":\"x\",\"model\":\"p/opus\",\"worktree\":false}";
     const direct = try check(arena, &policy, .{
-        .tool = "start",
+        .tool = "subagent",
         .args = start_args,
         .runs = runs,
     }, .worker, .{}, .{});
@@ -4533,8 +4533,8 @@ test "orch-role b2: spawn action derives from decoded role and keeps supervisor 
         arena,
         &policy,
         .{
-            .tool = "start",
-            .args = "{\"task\":\"x\",\"metadata\":{\"role\":\"supervisor\"}}",
+            .tool = "worker",
+            .args = "{\"action\":\"start\",\"task\":\"x\",\"metadata\":{\"role\":\"supervisor\"}}",
             .runs = fixed.runs(),
         },
         .main,
@@ -4560,7 +4560,11 @@ test "orch-role b2: spawn action derives from decoded role and keeps supervisor 
     const kind_rev = try actions_of(
         arena,
         &policy,
-        .{ .tool = "start", .args = "{\"task\":\"x\",\"kind\":\"review\"}", .runs = fixed.runs() },
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"start\",\"task\":\"x\",\"kind\":\"review\"}",
+            .runs = fixed.runs(),
+        },
         .{},
     );
     try testing.expect(kind_rev.refusal == null);
@@ -4600,10 +4604,16 @@ test "orch-role b2: a deny spawn worker rule still refuses every start main name
     };
     const fixed: FixedRuns = .{ .model = "main-model", .rows = &rows };
     const cases = [_]struct { tool: []const u8, args: []const u8 }{
-        .{ .tool = "start", .args = "{\"task\":\"x\",\"metadata\":{\"role\":\"supervisor\"}}" },
-        .{ .tool = "start", .args = "{\"task\":\"x\",\"agent\":\"supervisor\"}" },
-        .{ .tool = "start", .args = "{\"task\":\"x\",\"kind\":\"review\"}" },
-        .{ .tool = "start", .args = "{\"task\":\"x\",\"of\":\"yw_o\"}" },
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"start\",\"task\":\"x\",\"metadata\":{\"role\":\"supervisor\"}}",
+        },
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"start\",\"task\":\"x\",\"agent\":\"supervisor\"}",
+        },
+        .{ .tool = "worker", .args = "{\"action\":\"start\",\"task\":\"x\",\"kind\":\"review\"}" },
+        .{ .tool = "worker", .args = "{\"action\":\"start\",\"task\":\"x\",\"of\":\"yw_o\"}" },
         .{ .tool = "worker", .args = "{\"action\":\"resume\",\"id\":\"yw_o\"}" },
     };
     for (cases) |c| {

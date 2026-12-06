@@ -6130,3 +6130,79 @@ test "prerun: subagent.reviewer{} refuses with removed and names subagent.review
     try testing.expect(std.mem.find(u8, r.result.text, "subagent.reviewer{} is removed") != null);
     try testing.expect(std.mem.find(u8, r.result.text, "subagent.review{of=...}") != null);
 }
+
+test "prerun: tools.start{} refuses with removed and names subagent.code, no effect" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("tools.write{path='a', content='b'}\ntools.start{task='x'}", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    try testing.expect(std.mem.find(u8, r.result.text, "start{} is removed") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "subagent.code{task=...}") != null);
+}
+
+test "prerun: tools.worker_start{} refuses with removed and names subagent.code, no effect" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("tools.write{path='a', content='b'}\ntools.worker_start{task='x'}", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    try testing.expect(std.mem.find(u8, r.result.text, "worker_start{} is removed") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "subagent.code{task=...}") != null);
+}
+
+fn gate_prerun_check(
+    context: *anyopaque,
+    arena: std.mem.Allocator,
+    calls: []const @import("../policy/prerun.zig").LiteralCall,
+    parent_id: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context));
+    return gate.prerun(arena, calls, parent_id);
+}
+
+test "prerun: denied subagent.code refuses before earlier tools.write executes" {
+    const Policy = @import("../policy/check.zig").Policy;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var r: Run = .init();
+    defer r.deinit();
+    var clock = SystemClock.init(io);
+    var gate: PolicyGate = .init(gpa, io, try Policy.load(gpa, &.{
+        null, null, null, "{\"rules\":[{\"deny\":\"spawn worker *\"}]}",
+    }, .{ .workspace = "/p", .project = "/p" }), .main, clock.clock());
+    defer gate.deinit();
+    gate.guide_on = false;
+    var opts = r.opts();
+    opts.prerun = .{ .context = &gate, .check = gate_prerun_check };
+    try r.go(
+        "tools.write{path='a', content='b'}\nsubagent.code{task='x', scout_skip='none'}",
+        opts,
+    );
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    try testing.expect(std.mem.find(u8, r.result.text, "deny spawn worker *") != null);
+}
+
+test "prerun: denied agent.summarize refuses before earlier tools.write executes" {
+    const Policy = @import("../policy/check.zig").Policy;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var r: Run = .init();
+    defer r.deinit();
+    var clock = SystemClock.init(io);
+    var gate: PolicyGate = .init(gpa, io, try Policy.load(gpa, &.{
+        null, null, null, "{\"rules\":[{\"deny\":\"spawn reviewer *\"}]}",
+    }, .{ .workspace = "/p", .project = "/p" }), .main, clock.clock());
+    defer gate.deinit();
+    gate.guide_on = false;
+    var opts = r.opts();
+    opts.prerun = .{ .context = &gate, .check = gate_prerun_check };
+    try r.go(
+        "tools.write{path='a', content='b'}\nagent.summarize{of='session'}",
+        opts,
+    );
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    try testing.expect(std.mem.find(u8, r.result.text, "deny spawn reviewer *") != null);
+}

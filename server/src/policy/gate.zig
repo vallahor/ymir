@@ -3090,8 +3090,8 @@ test "policy_refusal_coord: spawn, signal, msg and plan rules refuse coordinatio
             .text = "",
         },
         .{
-            .tool = "start",
-            .args = "{\"task\":\"x\",\"model\":\"p/opus\",\"worktree\":false}",
+            .tool = "subagent",
+            .args = "{\"role\":\"worker\",\"task\":\"x\",\"model\":\"p/opus\",\"worktree\":false}",
             .text = opus,
         },
         .{ .tool = "consult", .args = "{\"question\":\"q\",\"model\":\"p/opus\"}", .text = opus },
@@ -3180,8 +3180,8 @@ test "policy_refusal_coord: a deny rule refuses each coordination action the cal
         },
         // No model: the caller's.
         .{
-            .tool = "start",
-            .args = "{\"task\":\"x\",\"worktree\":false}",
+            .tool = "subagent",
+            .args = "{\"role\":\"worker\",\"task\":\"x\",\"worktree\":false}",
             .text = blocked ++ "\"deny spawn * model=*opus*\".",
         },
         // A resume: the run's own model and worktree.

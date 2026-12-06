@@ -12280,7 +12280,7 @@ test "runner process: a helper call with computed arguments meets the policy whe
         },
         .{
             .script = call ++ "local s = {task='x', name='a test run', model='p/denied', " ++
-                "scout_skip='a test'}\nreturn call(start, s)",
+                "scout_skip='a test'}\nreturn call(subagent.code, s)",
             .text = spawn_denied,
         },
         .{

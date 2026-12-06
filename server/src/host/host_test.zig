@@ -1434,13 +1434,13 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
 
     const fake = @import("../providers/fake.zig");
     const script =
-        \\local worker = start{task='Check the receiver', name='Receiver check',
+        \\local worker = subagent.code{task='Check the receiver', name='Receiver check',
         \\    scout_skip='No files are needed', worktree=false}
         \\return wait{ids={worker.run}, seconds=15}
     ;
     const direct_script =
-        \\local started = tools.worker_start{task='Check the receiver', name='Receiver check',
-        \\    scout_skip='No files are needed', worktree=true}
+        \\local started = tools.subagent{role='worker', task='Check the receiver',
+        \\    name='Receiver check', scout_skip='No files are needed', worktree=true}
         \\return wait{ids={assert(started:match('yw_%x+'))}, seconds=15}
     ;
     const exe_path = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
