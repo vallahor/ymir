@@ -118,7 +118,6 @@ test "diff pending: clicking Refresh sends a vcs/diff reload request" {
     try app.set_current("root");
     app.panel_show();
     try app.diff.load(&.{.{ .path = "prior.txt" }}, "main", "main");
-    app.diff.stale = true;
     const ctx = try ymui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var frames: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
@@ -130,7 +129,6 @@ test "diff pending: clicking Refresh sends a vcs/diff reload request" {
     try frames.click_tag(ctx, "refresh");
     _ = try ymui.renderer.run_frame(ctx, &frames, &app);
     try testing.expect(app.diff_pending);
-    try testing.expect(!app.diff.stale);
     try link.perform(&app, &client, arena.allocator(), project);
     var buffer: [4096]u8 = undefined;
     var reader = peer.reader(io, &buffer);
@@ -140,4 +138,40 @@ test "diff pending: clicking Refresh sends a vcs/diff reload request" {
     try writer.interface.writeAll(reply);
     try testing.expect(try link.read_connected(&app, &client, arena.allocator(), project));
     try testing.expectEqualStrings("late.txt", app.diff.path(0));
+}
+
+test "diff pending: agent file edit and turn end re-ask vcs/diff while showing Git diff" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    app.panel_show();
+    try app.diff.load(&.{.{ .path = "prior.txt" }}, "main", "main");
+    app.diff.pick = .changes;
+    app.diff_pending = false;
+
+    const wire = @import("ymir_client").wire;
+    const scratch = arena.allocator();
+    for ([_][]const u8{ "item.started", "item.completed" }, 1..) |kind, seq| {
+        const line = try std.fmt.allocPrint(scratch,
+            \\{{"session":"root","seq":{d},"type":"{s}","item":"g","data":{{"id":"g",
+            \\"kind":"file_change","status":"completed","data":{{"path":"two.zig","kind":"modify",
+            \\"diff":"--- a/two.zig\n+++ b/two.zig\n@@ -1 +1 @@\n-a\n+b"}}}}}}
+        , .{ seq, kind });
+        const event = try std.json.parseFromSliceLeaky(wire.Event, scratch, line, .{});
+        try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = event }));
+    }
+    try testing.expect(app.diff_pending);
+
+    app.diff_pending = false;
+    const turn_done = try std.json.parseFromSliceLeaky(
+        wire.Event,
+        scratch,
+        \\{"session":"root","seq":3,"type":"turn.completed","data":{"status":"completed"}}
+    ,
+        .{},
+    );
+    try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = turn_done }));
+    try testing.expect(app.diff_pending);
 }

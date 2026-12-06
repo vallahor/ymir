@@ -38,7 +38,6 @@ const dock_file = @import("dock.zig");
 const crumb_menu_file = @import("crumb_menu.zig");
 const title_strip = @import("title_strip.zig");
 const diff_view = @import("diff_view.zig");
-const DiffPark = @import("diff_park.zig");
 const git_panel = @import("git_panel.zig");
 const timeline_layout = @import("timeline_layout.zig");
 const plan_view_file = @import("plan_view.zig");
@@ -616,7 +615,6 @@ pub const App = struct {
     open_palette_due: bool = false,
     diff_pending: bool = false,
     /// The last Git answer of each project, held against the first answer back there.
-    diff_park: DiffPark = .empty,
     /// The file of a turn card row to open when the turn's recorded edits arrive.
     turn_reveal_bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
     turn_reveal_len: u16 = 0,
@@ -712,7 +710,6 @@ pub const App = struct {
         app.session_panel_keeps.deinit(app.gpa);
         app.gpa.free(app.new_draft_key);
         app.diff.clear();
-        app.diff_park.deinit();
         app.git.deinit();
         app.sessions.deinit(app.gpa);
         app.store.deinit(app.gpa);
@@ -2412,7 +2409,6 @@ pub const App = struct {
         app.diff.worker.clear();
         app.take_diff(&.{});
         app.diff.truncated = false;
-        app.diff.stale = false;
         app.restore_choices(shown.text());
         app.restore_surface(shown.text());
         const no_file: FileKeep = .{};
@@ -2747,17 +2743,6 @@ pub const App = struct {
     /// Asks the server for `intent` unless the frame asked for another one first.
     pub fn ask(app: *App, intent: Intent) void {
         if (app.intent == .none) app.intent = intent;
-    }
-
-    /// Shows Git's answer for the project on screen. The first answer after another project
-    /// showed is held: when it differs from the kept view, that view stays, marked stale
-    /// (src/gui/app_panel_keep.odin:226-233, git_held).
-    pub fn take_git_diff(app: *App, files: []const diff_view.FileInput) Allocator.Error!void {
-        const stream: DiffPark.Stream =
-            if (app.diff.pick == .uncommitted) .uncommitted else .changes;
-        const shown = try app.diff_park.answer(app.gpa, app.project_root(), stream, files);
-        app.take_diff(shown.files);
-        app.diff.stale = shown.stale;
     }
 
     pub fn take_diff(app: *App, files: []const diff_view.FileInput) void {

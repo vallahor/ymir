@@ -30,7 +30,6 @@ pub const MSG_BYTES_MAX: usize = 1024;
 pub const INPUT_BYTES_MAX: usize = 256;
 pub const CONFIRM_REF_BYTES_MAX: usize = 256;
 pub const OPEN_KEYS_MAX: usize = 64;
-pub const PARK_MAX: usize = 6;
 
 /// Tabs of the Git panel (`src/gui/app_git_tabs.odin:36`).
 pub const Tab = enum(u8) {

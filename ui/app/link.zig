@@ -539,7 +539,10 @@ fn apply_worker(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
     }
     if (event.seq) |seq| if (seq <= app.worker_timeline.last_seq) return .ignored;
     const change = try app.worker_timeline.apply(scratch, event);
-    if (change == .applied and event.type == .@"item.completed" and app.diff.source == .recorded) {
+    if (change == .applied and event.type == .@"turn.completed" and app.diff.source == .git) {
+        app.diff_pending = true;
+    }
+    if (change == .applied and event.type == .@"item.completed" and app.diff.source != .pending) {
         const item = event.item orelse return change;
         const index = app.worker_timeline.find(item) orelse return change;
         const row = app.worker_timeline.row(index);
@@ -968,7 +971,7 @@ fn install_diff(app: *App, arena: Allocator, result: wire.Result(.@"vcs/diff")) 
         app.take_diff(files.files);
     } else {
         app.diff.worker.clear();
-        try app.take_git_diff(files.files);
+        app.take_diff(files.files);
     }
     app.diff.probe_source = false;
     app.put_diff_keep();
@@ -3117,6 +3120,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     if (change == .applied and event.type == .@"turn.completed") {
         if (app.local_queue()) |q| q.due = true;
         app.paths.forget_misses();
+        if (app.diff.source == .git and app.active_worker_tab() == null) app.diff_pending = true;
         if (decode(wire.TurnCompletedData, scratch, event.data)) |data| {
             app.observe_turn_usage(id, data.usage);
         }
@@ -3127,7 +3131,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         }
         if (draft_item) |item| take_draft(app, item);
         if (event.item) |item| {
-            if (app.diff.source == .recorded) {
+            if (app.diff.source != .pending and app.active_worker_tab() == null) {
                 if (app.timeline.find(item)) |index| {
                     const row = app.timeline.row(index);
                     if (row.patch.len != 0 or row.detail == .file_change) app.diff_pending = true;
