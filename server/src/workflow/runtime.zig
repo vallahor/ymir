@@ -537,7 +537,8 @@ fn binding_pluggable_verb(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
                 const r: journal.StepRef = .{ .run = rt.opts.owner, .n = step.n };
                 if (step.attempt >= MAX_ATTEMPTS) {
                     const fail_json =
-                        "{\"ok\":false,\"error\":\"step exceeded max attempts after host restart\"}";
+                        "{\"ok\":false,\"error\":" ++
+                        "\"step exceeded max attempts after host restart\"}";
                     journal.journal_end(rt.opts.db, r, .{
                         .failed = .{ .cause = .host_restart, .result = fail_json },
                     }, rt.opts.now_ms) catch |err| {

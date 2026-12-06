@@ -2638,7 +2638,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         owner: []const u8,
         cwd: []const u8,
 
-        fn map_err(err: anytype) workflow_runtime.CallbackError {
+        fn map_err(err: Error) workflow_runtime.CallbackError {
             return if (err == error.OutOfMemory) error.OutOfMemory else error.Failed;
         }
 

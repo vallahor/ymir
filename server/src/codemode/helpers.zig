@@ -1039,19 +1039,21 @@ fn is_helper_native(builtin: value.Builtin) bool {
     return false;
 }
 
+const WorkflowAction = enum { run, @"resume" };
+
 fn lua_workflow_run(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    return lua_workflow_action(ev, args, f, "run");
+    return lua_workflow_action(ev, args, f, .run);
 }
 
 fn lua_workflow_resume(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    return lua_workflow_action(ev, args, f, "resume");
+    return lua_workflow_action(ev, args, f, .@"resume");
 }
 
 fn lua_workflow_action(
     ev: *Eval,
     args: []const Value,
     f: FuncId,
-    action: []const u8,
+    action: WorkflowAction,
 ) LuaFailure![]const Value {
     const context: *Context = @ptrCast(@alignCast(
         ev.o.natives.items(.state)[ev.o.native_index(@backingInt(f))].?,
@@ -1060,10 +1062,13 @@ fn lua_workflow_action(
         ev,
         "workflow: not available in this server yet",
     );
-    const fn_name = if (std.mem.eql(u8, action, "run")) "workflow.run" else "workflow.resume";
+    const fn_name = switch (action) {
+        .run => "workflow.run",
+        .@"resume" => "workflow.resume",
+    };
     const tbl = try lib.check_table(ev, args, 0, fn_name);
     const req_tbl = try value.new_table(&ev.o, ev.arena, 0, .none);
-    const act_val = try value.str_copy(&ev.o, ev.arena, action);
+    const act_val = try value.str_copy(&ev.o, ev.arena, @tagName(action));
     try value.raw_set_str(&ev.o, ev.arena, req_tbl, "action", act_val);
     var it: json.Entries = .{};
     while (it.next(&ev.o, tbl)) |entry| {
