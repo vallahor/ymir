@@ -373,26 +373,133 @@ pub const WebUrl = struct {
     }
 };
 
-/// A project path from a chat chip. A numeric suffix names a one-based source line.
+/// A project path from a chat chip or `file://` link. A `:line` or `#L<n>[-L<m>]` suffix
+/// names a one-based source line (and optional end line).
 pub const SourceTarget = struct {
     pub const PATH_BYTES_MAX = 1024;
     path: []const u8,
     line: ?u32 = null,
+    end_line: ?u32 = null,
+
+    pub fn is_file_url(text: []const u8) bool {
+        var buf: [PATH_BYTES_MAX]u8 = undefined;
+        return parse_file_url(&buf, text) != null;
+    }
 
     pub fn parse(text: []const u8) ?SourceTarget {
+        if (is_file_scheme(text)) return parse_file_url_raw(text);
+        return parse_plain(text);
+    }
+
+    pub fn parse_into(buf: []u8, text: []const u8) ?SourceTarget {
+        if (is_file_scheme(text)) return parse_file_url(buf, text);
+        return parse_plain(text);
+    }
+
+    fn is_file_scheme(text: []const u8) bool {
+        return text.len >= "file://".len and
+            std.ascii.eqlIgnoreCase(text[0.."file://".len], "file://");
+    }
+
+    fn parse_plain(text: []const u8) ?SourceTarget {
         if (text.len == 0 or text.len > PATH_BYTES_MAX) return null;
         for (text) |byte| if (std.ascii.isControl(byte)) return null;
-        var target: SourceTarget = .{ .path = text };
-        if (std.mem.findScalarLast(u8, text, ':')) |colon| {
-            if (colon > 0 and colon + 1 < text.len) {
-                const suffix = text[colon + 1 ..];
-                for (suffix) |byte| if (!std.ascii.isDigit(byte)) return target;
-                target.line = std.fmt.parseInt(u32, suffix, 10) catch return null;
-                if (target.line.? == 0) return null;
-                target.path = text[0..colon];
+        const parts = split_line(text);
+        if (parts.line.len > 0 and parts.path.len > 0) {
+            const first = if (std.mem.findScalar(u8, parts.line, ':')) |colon|
+                parts.line[0..colon]
+            else
+                parts.line;
+            const line = std.fmt.parseInt(u32, first, 10) catch return null;
+            if (line == 0) return null;
+            return .{ .path = parts.path, .line = line };
+        }
+        return .{ .path = text };
+    }
+
+    fn parse_line_fragment(fragment: []const u8) ?struct { line: ?u32, end_line: ?u32 } {
+        if (fragment.len < 2) return .{ .line = null, .end_line = null };
+        if (fragment[0] != 'L' and fragment[0] != 'l') return .{ .line = null, .end_line = null };
+        if (!std.ascii.isDigit(fragment[1])) return .{ .line = null, .end_line = null };
+        const rest = fragment[1..];
+        if (std.mem.findScalar(u8, rest, '-')) |dash| {
+            const start = std.fmt.parseInt(u32, rest[0..dash], 10) catch return null;
+            if (start == 0) return null;
+            var end_part = rest[dash + 1 ..];
+            if (end_part.len > 0 and (end_part[0] == 'L' or end_part[0] == 'l')) {
+                end_part = end_part[1..];
+            }
+            const end = std.fmt.parseInt(u32, end_part, 10) catch return null;
+            if (end < start) return null;
+            return .{ .line = start, .end_line = end };
+        }
+        const start = std.fmt.parseInt(u32, rest, 10) catch return null;
+        if (start == 0) return null;
+        return .{ .line = start, .end_line = null };
+    }
+
+    fn strip_file_authority(text: []const u8) ?[]const u8 {
+        if (!is_file_scheme(text)) return null;
+        var rest = text["file://".len..];
+        if (rest.len >= "localhost/".len and
+            std.ascii.eqlIgnoreCase(rest[0.."localhost/".len], "localhost/"))
+        {
+            rest = rest["localhost".len..];
+        }
+        if (!std.mem.startsWith(u8, rest, "/") or std.mem.startsWith(u8, rest, "//")) return null;
+        return rest;
+    }
+
+    fn parse_file_url_raw(text: []const u8) ?SourceTarget {
+        const rest = strip_file_authority(text) orelse return null;
+        const hash = std.mem.findScalar(u8, rest, '#');
+        const raw_path = if (hash) |h| rest[0..h] else rest;
+        const fragment = if (hash) |h| rest[h + 1 ..] else "";
+        if (std.mem.findScalar(u8, raw_path, '%') != null) return null;
+        if (raw_path.len == 0 or raw_path.len > PATH_BYTES_MAX) return null;
+        for (raw_path) |byte| if (std.ascii.isControl(byte)) return null;
+        if (!std.unicode.utf8ValidateSlice(raw_path)) return null;
+        const lines = parse_line_fragment(fragment) orelse return null;
+        if (lines.line != null) {
+            return .{ .path = raw_path, .line = lines.line, .end_line = lines.end_line };
+        }
+        return parse_plain(raw_path);
+    }
+
+    fn parse_file_url(buf: []u8, text: []const u8) ?SourceTarget {
+        const rest = strip_file_authority(text) orelse return null;
+        const hash = std.mem.findScalar(u8, rest, '#');
+        const raw_path = if (hash) |h| rest[0..h] else rest;
+        const fragment = if (hash) |h| rest[h + 1 ..] else "";
+        const limit = @min(buf.len, PATH_BYTES_MAX);
+        var out_len: usize = 0;
+        var i: usize = 0;
+        while (i < raw_path.len) {
+            if (out_len >= limit) return null;
+            if (raw_path[i] == '%') {
+                if (i + 2 >= raw_path.len) return null;
+                const hi = std.fmt.charToDigit(raw_path[i + 1], 16) catch return null;
+                const lo = std.fmt.charToDigit(raw_path[i + 2], 16) catch return null;
+                const byte = (hi << 4) | lo;
+                if (std.ascii.isControl(byte)) return null;
+                buf[out_len] = byte;
+                out_len += 1;
+                i += 3;
+            } else {
+                if (std.ascii.isControl(raw_path[i])) return null;
+                buf[out_len] = raw_path[i];
+                out_len += 1;
+                i += 1;
             }
         }
-        return target;
+        const decoded = buf[0..out_len];
+        if (decoded.len == 0 or std.mem.startsWith(u8, decoded, "//")) return null;
+        if (!std.unicode.utf8ValidateSlice(decoded)) return null;
+        const lines = parse_line_fragment(fragment) orelse return null;
+        if (lines.line != null) {
+            return .{ .path = decoded, .line = lines.line, .end_line = lines.end_line };
+        }
+        return parse_plain(decoded);
     }
 };
 
@@ -549,6 +656,24 @@ pub const Span = struct {
     len: u32,
     url_start: u32 = 0,
     url_len: u32 = 0,
+    bold: bool = false,
+};
+
+/// Active enclosing emphasis delimiter while streaming inner inline spans.
+const Emphasis = enum(u8) {
+    none,
+    bold,
+    italic,
+    strike,
+
+    fn span_kind(emphasis: Emphasis) SpanKind {
+        return switch (emphasis) {
+            .none => .text,
+            .bold => .bold,
+            .italic => .italic,
+            .strike => .strike,
+        };
+    }
 };
 
 /// The ends an inline part looks ahead for.
@@ -569,6 +694,9 @@ const Found = struct {
 pub const Inline = struct {
     text: []const u8,
     position: u32 = 0,
+    emphasis: Emphasis = .none,
+    emphasis_end: u32 = 0,
+    emphasis_close_len: u8 = 0,
     found: std.enums.EnumArray(Closer, Found) = .initFill(.{}),
     /// The bytes the closer searches read (saturated): at most one pass per closer kind.
     scanned: u32 = 0,
@@ -580,17 +708,34 @@ pub const Inline = struct {
 
     pub fn next(parts: *Inline) ?Span {
         var span = parts.raw() orelse return null;
-        if (span.kind != .text) return span;
+        const mergeable = switch (span.kind) {
+            .text, .bold, .italic, .strike => true,
+            .code, .path, .link => false,
+        };
+        if (!mergeable) return span;
         while (parts.position < parts.text.len) {
-            const saved = parts.position;
+            const saved_position = parts.position;
+            const saved_emphasis = parts.emphasis;
+            const saved_end = parts.emphasis_end;
+            const saved_close_len = parts.emphasis_close_len;
             const following = parts.raw() orelse break;
-            if (following.kind != .text) {
-                parts.position = saved;
+            if (following.kind != span.kind or following.start != span.start + span.len) {
+                parts.position = saved_position;
+                parts.emphasis = saved_emphasis;
+                parts.emphasis_end = saved_end;
+                parts.emphasis_close_len = saved_close_len;
                 break;
             }
             span.len += following.len;
         }
         return span;
+    }
+
+    fn close_emphasis(parts: *Inline) void {
+        parts.position = parts.emphasis_end + parts.emphasis_close_len;
+        parts.emphasis = .none;
+        parts.emphasis_end = 0;
+        parts.emphasis_close_len = 0;
     }
 
     pub fn bytes(parts: *const Inline, span: Span) []const u8 {
@@ -629,72 +774,112 @@ pub const Inline = struct {
 
     fn raw(parts: *Inline) ?Span {
         const text = parts.text;
-        const start: u32 = parts.position;
-        if (start >= text.len) return null;
-        switch (text[start]) {
-            '`' => if (parts.find(.backtick, start + 1)) |end| {
-                if (end > start + 1) {
-                    parts.position = @intCast(end + 1);
-                    const value = text[start + 1 .. end];
-                    // A path candidate: the view shows it as a file chip only when the
-                    // file exists (reference: src/gui/app_markdown.odin:809).
-                    const path = looks_like_path(value);
-                    return .{
-                        .kind = if (path) .path else .code,
-                        .start = start + 1,
-                        .len = @intCast(value.len),
-                    };
-                }
-            },
-            '*', '_' => if (std.mem.startsWith(u8, text[start..], "**")) {
-                if (parts.find(.stars, start + 2)) |end| {
-                    if (end > start + 2) {
-                        parts.position = end + 2;
-                        const len: u32 = end - start - 2;
-                        return .{ .kind = .bold, .start = start + 2, .len = len };
-                    }
-                }
-            } else if (start == 0 or !std.ascii.isAlphanumeric(text[start - 1])) {
-                const closer: Closer = if (text[start] == '*') .star else .underscore;
-                if (parts.find(closer, start + 1)) |end| {
-                    if (end > start + 1 and !std.ascii.isWhitespace(text[start + 1]) and
-                        !std.ascii.isWhitespace(text[end - 1]) and
-                        (end + 1 == text.len or !std.ascii.isAlphanumeric(text[end + 1])))
-                    {
+        while (parts.position < text.len) {
+            if (parts.emphasis != .none and parts.position >= parts.emphasis_end) {
+                parts.close_emphasis();
+                continue;
+            }
+            const start: u32 = parts.position;
+            const limit: u32 = if (parts.emphasis != .none)
+                parts.emphasis_end
+            else
+                @intCast(text.len);
+            switch (text[start]) {
+                '`' => if (parts.find(.backtick, start + 1)) |end| {
+                    if (end > start + 1 and end < limit) {
+                        const bold = parts.emphasis == .bold;
                         parts.position = end + 1;
-                        return .{ .kind = .italic, .start = start + 1, .len = end - start - 1 };
-                    }
-                }
-            },
-            '~' => if (std.mem.startsWith(u8, text[start..], "~~")) {
-                if (parts.find(.tildes, start + 2)) |end| {
-                    if (end > start + 2 and !std.ascii.isWhitespace(text[start + 2]) and
-                        !std.ascii.isWhitespace(text[end - 1]))
-                    {
-                        parts.position = end + 2;
-                        return .{ .kind = .strike, .start = start + 2, .len = end - start - 2 };
-                    }
-                }
-            },
-            '[' => if (parts.find(.bracket, start + 1)) |close| {
-                const has_url = close + 1 < text.len and text[close + 1] == '(';
-                if (has_url and close > start + 1) {
-                    if (parts.find(.paren, close + 2)) |end| {
-                        parts.position = @intCast(end + 1);
+                        if (parts.emphasis != .none and parts.position == parts.emphasis_end) {
+                            parts.close_emphasis();
+                        }
+                        const value = text[start + 1 .. end];
+                        // A path candidate: the view shows it as a file chip only when the
+                        // file exists (reference: src/gui/app_markdown.odin:809).
+                        const path = looks_like_path(value);
                         return .{
-                            .kind = .link,
+                            .kind = if (path) .path else .code,
                             .start = start + 1,
-                            .len = @intCast(close - start - 1),
-                            .url_start = @intCast(close + 2),
-                            .url_len = @intCast(end - close - 2),
+                            .len = @intCast(value.len),
+                            .bold = bold,
                         };
                     }
-                }
-            },
-            else => {},
+                },
+                '*', '_' => if (parts.emphasis == .none) {
+                    if (std.mem.startsWith(u8, text[start..], "**")) {
+                        if (parts.find(.stars, start + 2)) |end| {
+                            if (end > start + 2) {
+                                parts.emphasis = .bold;
+                                parts.emphasis_end = end;
+                                parts.emphasis_close_len = 2;
+                                parts.position = start + 2;
+                                continue;
+                            }
+                        }
+                    } else if (start == 0 or !std.ascii.isAlphanumeric(text[start - 1])) {
+                        const closer: Closer = if (text[start] == '*') .star else .underscore;
+                        if (parts.find(closer, start + 1)) |end| {
+                            if (end > start + 1 and !std.ascii.isWhitespace(text[start + 1]) and
+                                !std.ascii.isWhitespace(text[end - 1]) and
+                                (end + 1 == text.len or !std.ascii.isAlphanumeric(text[end + 1])))
+                            {
+                                parts.emphasis = .italic;
+                                parts.emphasis_end = end;
+                                parts.emphasis_close_len = 1;
+                                parts.position = start + 1;
+                                continue;
+                            }
+                        }
+                    }
+                },
+                '~' => if (parts.emphasis == .none and
+                    std.mem.startsWith(u8, text[start..], "~~"))
+                {
+                    if (parts.find(.tildes, start + 2)) |end| {
+                        if (end > start + 2 and !std.ascii.isWhitespace(text[start + 2]) and
+                            !std.ascii.isWhitespace(text[end - 1]))
+                        {
+                            parts.emphasis = .strike;
+                            parts.emphasis_end = end;
+                            parts.emphasis_close_len = 2;
+                            parts.position = start + 2;
+                            continue;
+                        }
+                    }
+                },
+                '[' => if (parts.find(.bracket, start + 1)) |close| {
+                    const has_url = close + 1 < limit and text[close + 1] == '(';
+                    if (has_url and close > start + 1) {
+                        if (parts.find(.paren, close + 2)) |end| {
+                            if (end < limit) {
+                                const bold = parts.emphasis == .bold;
+                                parts.position = end + 1;
+                                if (parts.emphasis != .none and
+                                    parts.position == parts.emphasis_end)
+                                {
+                                    parts.close_emphasis();
+                                }
+                                return .{
+                                    .kind = .link,
+                                    .start = start + 1,
+                                    .len = close - start - 1,
+                                    .url_start = close + 2,
+                                    .url_len = end - close - 2,
+                                    .bold = bold,
+                                };
+                            }
+                        }
+                    }
+                },
+                else => {},
+            }
+            const kind: SpanKind = parts.emphasis.span_kind();
+            parts.position = start + 1;
+            if (parts.emphasis != .none and parts.position == parts.emphasis_end) {
+                parts.close_emphasis();
+            }
+            return .{ .kind = kind, .start = start, .len = 1 };
         }
-        parts.position = start + 1;
-        return .{ .kind = .text, .start = start, .len = 1 };
+        return null;
     }
 };
 
@@ -1495,4 +1680,92 @@ test "markdown code block: shell_command and Play run button match reference" {
 
     var w6: std.Io.Writer = .fixed(&buf);
     try testing.expect(!try run_command_for_fence("python", "print(1)\n", &w6));
+}
+
+test "markdown: inline code inside bold and emphasis renders without literal backticks" {
+    try expect_spans("**`18/18`**", &.{
+        .{ .path, "18/18", "" },
+    });
+    try expect_spans("**Checks na integração (`m-195`, em `int-w2`):**", &.{
+        .{ .bold, "Checks na integração (", "" },
+        .{ .code, "m-195", "" },
+        .{ .bold, ", em ", "" },
+        .{ .code, "int-w2", "" },
+        .{ .bold, "):", "" },
+    });
+    try expect_spans("*see `x` here* and ~~old `y`~~ and `plain`", &.{
+        .{ .italic, "see ", "" },
+        .{ .code, "x", "" },
+        .{ .italic, " here", "" },
+        .{ .text, " and ", "" },
+        .{ .strike, "old ", "" },
+        .{ .code, "y", "" },
+        .{ .text, " and ", "" },
+        .{ .code, "plain", "" },
+    });
+    try expect_spans("**a `b**", &.{
+        .{ .bold, "a `b", "" },
+    });
+    try expect_spans("**`unclosed", &.{
+        .{ .text, "**`unclosed", "" },
+    });
+    try expect_spans("a **unclosed `code`", &.{
+        .{ .text, "a **unclosed ", "" },
+        .{ .code, "code", "" },
+    });
+    try expect_plain("18/18", "**`18/18`**", 0, "**`18/18`**".len);
+    const pt = "**Checks na integração (`m-195`, em `int-w2`):**";
+    try expect_plain("Checks na integração (m-195, em int-w2):", pt, 0, pt.len);
+
+    var bold_link: Inline = .init("**[agent.zig](file:///p/agent.zig#L10)**");
+    const link_span = bold_link.next() orelse return error.TestExpectedSpan;
+    try testing.expectEqual(SpanKind.link, link_span.kind);
+    try testing.expect(link_span.bold);
+    try testing.expectEqualStrings("agent.zig", bold_link.bytes(link_span));
+    try testing.expectEqualStrings("file:///p/agent.zig#L10", bold_link.url(link_span));
+    try testing.expectEqual(@as(?Span, null), bold_link.next());
+}
+
+test "markdown: SourceTarget parses file:// URLs with line ranges and percent-encoding" {
+    var buf: [SourceTarget.PATH_BYTES_MAX]u8 = undefined;
+
+    const range = SourceTarget.parse_into(
+        &buf,
+        "file:///Users/dev/ymir/server/agent.zig#L2299-L2370",
+    ) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("/Users/dev/ymir/server/agent.zig", range.path);
+    try testing.expectEqual(@as(?u32, 2299), range.line);
+    try testing.expectEqual(@as(?u32, 2370), range.end_line);
+
+    const single = SourceTarget.parse("file:///Users/dev/ymir/server/agent.zig#L42") orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("/Users/dev/ymir/server/agent.zig", single.path);
+    try testing.expectEqual(@as(?u32, 42), single.line);
+    try testing.expectEqual(@as(?u32, null), single.end_line);
+
+    const encoded = SourceTarget.parse_into(
+        &buf,
+        "file://localhost/tmp/my%20dir/my%20file.zig#L10-L20",
+    ) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("/tmp/my dir/my file.zig", encoded.path);
+    try testing.expectEqual(@as(?u32, 10), encoded.line);
+    try testing.expectEqual(@as(?u32, 20), encoded.end_line);
+
+    const heading = SourceTarget.parse("file:///tmp/README.md#overview") orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("/tmp/README.md", heading.path);
+    try testing.expectEqual(@as(?u32, null), heading.line);
+
+    const with_col = SourceTarget.parse("src/a.zig:12:3") orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("src/a.zig", with_col.path);
+    try testing.expectEqual(@as(?u32, 12), with_col.line);
+
+    try testing.expect(!SourceTarget.is_file_url("https://example.com/a.zig#L1"));
+    try testing.expect(!SourceTarget.is_file_url("javascript:bad"));
+    try testing.expect(!SourceTarget.is_file_url("file:///tmp/a%00b"));
+    try testing.expect(!SourceTarget.is_file_url("file:///tmp/a#L0"));
+    try testing.expect(!SourceTarget.is_file_url("file:///tmp/a#L20-L10"));
+    try testing.expect(!SourceTarget.is_file_url("file://otherhost/a.zig"));
+    try testing.expect(!SourceTarget.is_file_url("file:////bad"));
 }

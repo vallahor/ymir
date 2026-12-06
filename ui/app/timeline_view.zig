@@ -3907,7 +3907,8 @@ fn inline_runs(
         const role: ymui.metrics.TextRole = switch (kind) {
             .code => .mono,
             .bold => .bold,
-            .text, .link, .italic, .strike, .path => .ui,
+            .link => if (span.bold) .bold else .ui,
+            .text, .italic, .strike, .path => .ui,
         };
         buffer[count] = .{ .start = span.start, .len = span.len, .role = role };
         const scale = layout.pixel_scale;
@@ -9010,7 +9011,8 @@ const LinkSite = struct {
         }
         if (events.clicked_url) |url| site.view.open_web(url);
         if (events.clicked_chip_text.len > 0) {
-            if (markdown.SourceTarget.parse(events.clicked_chip_text)) |source| {
+            var path_buf: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined;
+            if (markdown.SourceTarget.parse_into(&path_buf, events.clicked_chip_text)) |source| {
                 try open_path(site.view, ctx, diff, events.clicked_chip_id, source);
             }
         }

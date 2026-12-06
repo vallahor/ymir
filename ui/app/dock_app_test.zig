@@ -1137,3 +1137,44 @@ test "dock panel toggle: header panel buttons hide and restore right Diff and le
     _ = try f.t.settle(f.ctx, &f.app);
     try std.testing.expect(std.mem.find(u8, f.t.recorded(), "Search") != null);
 }
+
+test "chat file link: clicking file:// link in chat opens file in a new tab in the right split" {
+    const wire = @import("ymir_client").wire;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    f.app.set_project_root("/proj");
+    try f.app.set_sessions(&.{.{ .id = "s_1", .title = "Main", .status = .idle }});
+    try f.app.set_current("s_1");
+    // Hide the right split before clicking the chat link.
+    if (f.app.panels.shown(.right)) f.app.panels.toggle(.right);
+    const snap_json =
+        \\{"snapshot_seq":1,"session":{"id":"s_1","status":"idle","last_seq":1},
+        \\"items":[{"id":"a1","kind":"agent_message","status":"completed",
+        \\"data":{"text":"Check [agent.zig](file:///proj/server/agent.zig#L2299-L2370) now."}}]}
+    ;
+    const parsed = try std.json.parseFromSliceLeaky(
+        wire.Snapshot,
+        arena,
+        snap_json,
+        .{ .ignore_unknown_fields = true },
+    );
+    try f.app.timeline.load(arena, parsed);
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(!f.app.panels.shown(.right));
+
+    const link_box = try drawn(f.t.recorded(), "text", "\"agent.zig\"", null);
+    try f.t.click(link_box.center());
+    _ = try f.t.settle(f.ctx, &f.app);
+
+    try std.testing.expect(f.app.panels.shown(.right));
+    try std.testing.expect(f.app.diff.file_shown);
+    try std.testing.expectEqualStrings("server/agent.zig", f.app.files.open_path() orelse "");
+    try std.testing.expectEqual(@as(?u32, 2299), f.app.files.reveal_line);
+    const strip = try box(f.ctx, "panel_tabs");
+    _ = try drawn(f.t.recorded(), "text", "\"Diff\"", strip);
+    _ = try drawn(f.t.recorded(), "text", "\"agent.zig\"", strip);
+}

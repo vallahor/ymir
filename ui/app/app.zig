@@ -7022,7 +7022,7 @@ pub const App = struct {
         var source = target;
         source.path = ymir_client.diff.relative_path(target.path, app.project_root());
         if (app.diff.focus_recorded(source.path, source.line)) {
-            if (!app.panels.shown(.right)) app.toggle_side(.right);
+            app.show_views();
         } else if (app.files.open(source)) {
             app.show_file();
             if (app.current() != null and app.diff.source == .pending) {
@@ -7056,6 +7056,11 @@ pub const App = struct {
     /// (reference: src/gui/app_surfaces.odin:132-135, surf_show); over another view it shows
     /// in Files.
     fn show_file(app: *App) void {
+        if (app.dock.find_opt(.file)) |place| {
+            app.dock.show(.file);
+            app.ensure_dock_leaf_shown(place.leaf);
+            return;
+        }
         if (app.diff.surface != .diff) return app.show_files();
         app.show_views();
         app.diff.file_shown = true;
@@ -7066,7 +7071,12 @@ pub const App = struct {
         app.diff.launcher = .closed;
         app.composer.image_preview.shown = false;
         app.images.panel_on = false;
-        if (!app.panels.shown(.right)) app.toggle_side(.right);
+        if (app.dock.find_opt(.views)) |place| {
+            app.dock.show(.views);
+            app.ensure_dock_leaf_shown(place.leaf);
+        } else if (!app.panels.shown(.right)) {
+            app.toggle_side(.right);
+        }
     }
 
     fn add_file_mention(app: *App, ctx: *Context, path: []const u8) Error!void {
