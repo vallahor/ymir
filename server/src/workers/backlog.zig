@@ -34,20 +34,32 @@ pub const LIST_MAX: u32 = 500;
 pub const BLOCK_ITEMS_MAX: u32 = 20;
 pub const BLOCK_BYTES_MAX: usize = 2048;
 pub const BLOCK_LINE_BYTES_MAX: usize = 300;
+/// The head line of the host-written fold ledger block.
+pub const BLOCK_HEAD = "Open user requests (verbatim, from the project db):";
 /// The `#N` ids one ask_user question is read for.
 pub const IDS_SCAN_MAX: u32 = 8;
+
+/// Who performs a state change: the user (wire) or the model (codemode).
+pub const Actor = enum { user, model };
 
 pub const Refusal = enum {
     no_item,
     /// Empty text, or a `blocked` without its need.
     empty_text,
     too_long,
+    /// Model tried to drop/reject without a decision quoting a user message id.
+    drop_requires_decision,
+    /// Model tried to set a user-only state (approved or open).
+    user_only,
 
     pub fn text(refusal: Refusal) []const u8 {
         return switch (refusal) {
             .no_item => "no such backlog item",
             .empty_text => "the text is empty",
             .too_long => "the text is too long",
+            .drop_requires_decision => "dropping or rejecting requires a decision quoting a " ++
+                "user message id",
+            .user_only => "only the user may set this state",
         };
     }
 };
@@ -56,35 +68,193 @@ pub fn Result(comptime T: type) type {
     return union(enum) { ok: T, refused: Refusal };
 }
 
-/// Makes the table on first use; planner.db's version stays.
+/// Whether `kind` is one of the user-request ledger kinds (`request`, `said`, `constraint`).
+pub fn is_request_kind(kind: Kind) bool {
+    return switch (kind) {
+        .request, .said, .constraint => true,
+        .question, .task => false,
+    };
+}
+
+fn table_exists(db: Db, name: []const u8) Error!bool {
+    var stmt = try db.prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1 LIMIT 1",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, name);
+    return try stmt.step();
+}
+
+fn is_user_message_number(db: Db, num: i64) Error!bool {
+    if (num <= 0) return false;
+    if (try table_exists(db, "agent_message")) {
+        var stmt = try db.prepare(
+            "SELECT 1 FROM agent_message WHERE n = ?1 AND json_valid(data) " ++
+                "AND json_extract(data, '$.role') = 'user' LIMIT 1",
+        );
+        defer stmt.finalize();
+        try stmt.bind_int(1, num);
+        if (try stmt.step()) return true;
+    }
+    if (try table_exists(db, "item")) {
+        var stmt = try db.prepare(
+            "SELECT 1 FROM item WHERE seq = ?1 AND kind = 'user_message' LIMIT 1",
+        );
+        defer stmt.finalize();
+        try stmt.bind_int(1, num);
+        if (try stmt.step()) return true;
+    }
+    return false;
+}
+
+fn is_user_message_id(db: Db, id: []const u8) Error!bool {
+    if (id.len == 0) return false;
+    if (!try table_exists(db, "item")) return false;
+    var stmt = try db.prepare(
+        "SELECT 1 FROM item WHERE id = ?1 AND kind = 'user_message' LIMIT 1",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, id);
+    return try stmt.step();
+}
+
+fn is_id_char(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
+}
+
+/// Whether `decision` quotes a message id (`#123`, `msg_...`, `item_...`, `m_...`, `u_...`,
+/// `seq=123`, or `n=123`) that resolves to a real user message in `session_db`.
+pub fn has_verified_user_message(session_db: ?Db, decision: []const u8) Error!bool {
+    const sdb = session_db orelse return false;
+    const trimmed = std.mem.trim(u8, decision, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    var i: usize = 0;
+    while (i < trimmed.len) : (i += 1) {
+        if (trimmed[i] == '#' and i + 1 < trimmed.len and std.ascii.isDigit(trimmed[i + 1])) {
+            var end = i + 1;
+            while (end < trimmed.len and std.ascii.isDigit(trimmed[end])) : (end += 1) {}
+            if (std.fmt.parseInt(i64, trimmed[i + 1 .. end], 10)) |num| {
+                if (try is_user_message_number(sdb, num)) return true;
+            } else |_| {}
+            continue;
+        }
+        const prefixes = [_][]const u8{ "msg_", "item_", "m_", "u_" };
+        for (prefixes) |prefix| {
+            if (std.mem.startsWith(u8, trimmed[i..], prefix)) {
+                const after = i + prefix.len;
+                if (after < trimmed.len and std.ascii.isAlphanumeric(trimmed[after]) and
+                    (i == 0 or !is_id_char(trimmed[i - 1])))
+                {
+                    var end = after;
+                    while (end < trimmed.len and is_id_char(trimmed[end])) : (end += 1) {}
+                    if (try is_user_message_id(sdb, trimmed[i..end])) return true;
+                }
+            }
+        }
+        const eq_prefixes = [_][]const u8{ "seq=", "n=" };
+        for (eq_prefixes) |prefix| {
+            if (std.mem.startsWith(u8, trimmed[i..], prefix)) {
+                const after = i + prefix.len;
+                if (after < trimmed.len and std.ascii.isDigit(trimmed[after]) and
+                    (i == 0 or !std.ascii.isAlphanumeric(trimmed[i - 1])))
+                {
+                    var end = after;
+                    while (end < trimmed.len and std.ascii.isDigit(trimmed[end])) : (end += 1) {}
+                    if (std.fmt.parseInt(i64, trimmed[after..end], 10)) |num| {
+                        if (try is_user_message_number(sdb, num)) return true;
+                    } else |_| {}
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// Makes the table on first use and upgrades an older backlog table in place; planner.db's
+/// version stays.
 pub fn ensure(db: Db) store.OpenError!void {
+    try migrate_if_old(db);
     var refusal: store.Refusal = .{};
     try store.ensure(db, schema.in_place.backlog, &refusal);
     try store.ensure(db, schema.in_place.backlog_project, &refusal);
 }
 
+fn migrate_if_old(db: Db) store.OpenError!void {
+    const needs_upgrade = blk: {
+        var stmt = try db.prepare(
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'backlog'",
+        );
+        defer stmt.finalize();
+        if (!try stmt.step()) break :blk false;
+        const ddl = stmt.column_text(0);
+        break :blk std.mem.find(u8, ddl, "'in_lane'") == null;
+    };
+    if (!needs_upgrade) return;
+    try db.exec("BEGIN IMMEDIATE");
+    errdefer db.exec("ROLLBACK") catch |err| {
+        std.log.warn("backlog: rollback failed during migration: {t}", .{err});
+    };
+    try db.exec("DROP INDEX IF EXISTS backlog_project");
+    try db.exec("ALTER TABLE backlog RENAME TO backlog_old");
+    try db.exec(schema.in_place.backlog.sql);
+    try db.exec(
+        \\INSERT INTO backlog (id, project, kind, text, state, answer, answer_ref, answer_by,
+        \\ need, done_ref, source, created, updated)
+        \\SELECT id, project, kind, text, state, answer, answer_ref, answer_by,
+        \\ need, done_ref, source, created, updated FROM backlog_old
+    );
+    try db.exec("DROP TABLE backlog_old");
+    try db.exec(schema.in_place.backlog_project.sql);
+    try db.exec("COMMIT");
+}
+
 pub const New = struct {
     kind: Kind = .task,
     text: []const u8,
+    state: State = .open,
     /// The session or run that adds it.
     source: []const u8 = "",
+    run: []const u8 = "",
+    rank: i64 = 0,
+    session: []const u8 = "",
+    decision: []const u8 = "",
+    actor: Actor = .user,
+    /// Caller's session.db used to verify quoted user message ids for model drops/rejects.
+    session_db: ?Db = null,
 };
 
-/// A new `open` item; its id.
+/// A new item; its id. Request/said/constraint rows keep `new.text` verbatim.
 pub fn add(db: Db, project: []const u8, new: New, now_ms: i64) Error!Result(i64) {
-    const text = std.mem.trim(u8, new.text, " \t\r\n");
-    if (text.len == 0) return .{ .refused = .empty_text };
-    if (text.len > TEXT_BYTES_MAX or
-        new.source.len > REF_BYTES_MAX) return .{ .refused = .too_long };
+    const trimmed = std.mem.trim(u8, new.text, " \t\r\n");
+    if (trimmed.len == 0) return .{ .refused = .empty_text };
+    const stored_text = if (is_request_kind(new.kind)) new.text else trimmed;
+    if ((new.kind != .said and stored_text.len > TEXT_BYTES_MAX) or
+        new.source.len > REF_BYTES_MAX or
+        new.run.len > REF_BYTES_MAX or
+        new.session.len > REF_BYTES_MAX or
+        new.decision.len > TEXT_BYTES_MAX) return .{ .refused = .too_long };
+    if (new.actor == .model) switch (new.state) {
+        .approved => return .{ .refused = .user_only },
+        .dropped, .rejected => if (!try has_verified_user_message(new.session_db, new.decision))
+            return .{ .refused = .drop_requires_decision },
+        .open, .queued, .in_lane, .done, .blocked => {},
+    };
     try ensure(db);
-    var statement = try db.prepare("INSERT INTO backlog (project, kind, text, source, created, " ++
-        "updated) VALUES (?1, ?2, ?3, ?4, ?5, ?5)");
+    var statement = try db.prepare(
+        "INSERT INTO backlog (project, kind, text, state, source, run, rank, session, " ++
+            "decision, created, updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+    );
     defer statement.finalize();
     try statement.bind_text(1, project);
     try statement.bind_text(2, @tagName(new.kind));
-    try statement.bind_text(3, text);
-    try statement.bind_text(4, new.source);
-    try statement.bind_int(5, now_ms);
+    try statement.bind_text(3, stored_text);
+    try statement.bind_text(4, @tagName(new.state));
+    try statement.bind_text(5, new.source);
+    try statement.bind_text(6, new.run);
+    try statement.bind_int(7, new.rank);
+    try statement.bind_text(8, new.session);
+    try statement.bind_text(9, new.decision);
+    try statement.bind_int(10, now_ms);
     _ = try statement.step();
     return .{ .ok = db.last_insert_rowid() };
 }
@@ -117,48 +287,120 @@ pub fn answer(db: Db, project: []const u8, id: i64, given: Answer, now_ms: i64) 
     return .{ .ok = {} };
 }
 
+pub const Lane = struct {
+    run: []const u8 = "",
+    rank: ?i64 = null,
+    decision: []const u8 = "",
+};
+
+pub const Drop = struct {
+    decision: []const u8 = "",
+    actor: Actor = .user,
+    /// Caller's session.db used to verify quoted user message ids for model drops/rejects.
+    session_db: ?Db = null,
+};
+
 pub const Change = union(enum) {
     /// The new text.
     edit: []const u8,
-    /// The commit, step or run that did it; may be empty.
+    /// The commit, step or run that did it; may be empty for user, required for model request{}.
     done: []const u8,
     /// What outside input is missing.
     blocked: []const u8,
     /// Open again: the answer, the need and the done ref go.
     open,
+    /// Queued for a lane, with optional run/rank/decision.
+    queued: Lane,
+    /// Assigned to a running lane, with optional run/rank/decision.
+    in_lane: Lane,
+    /// Dropped (user over wire, or model with decision quoting a user message id).
+    dropped: Drop,
+    /// Rejected (user over wire, or model with decision quoting a user message id).
+    rejected: Drop,
 };
 
 pub fn set(db: Db, project: []const u8, id: i64, change: Change, now_ms: i64) Error!Result(void) {
-    const value = switch (change) {
-        .edit, .blocked => |text| std.mem.trim(u8, text, " \t\r\n"),
-        .done => |ref| ref,
-        .open => "",
-    };
-    switch (change) {
-        .edit, .blocked => {
-            if (value.len == 0) return .{ .refused = .empty_text };
-            if (value.len > TEXT_BYTES_MAX) return .{ .refused = .too_long };
-        },
-        .done => if (value.len > REF_BYTES_MAX) return .{ .refused = .too_long },
-        .open => {},
-    }
     try ensure(db);
-    const sql = switch (change) {
-        .edit => "UPDATE backlog SET text = ?1, updated = ?2 WHERE id = ?3 AND project = ?4",
-        .done => "UPDATE backlog SET state = 'done', done_ref = ?1, need = '', updated = ?2 " ++
-            "WHERE id = ?3 AND project = ?4",
-        .blocked => "UPDATE backlog SET state = 'blocked', need = ?1, updated = ?2 WHERE id = " ++
-            "?3 AND project = ?4",
-        .open => "UPDATE backlog SET state = 'open', answer = ?1, answer_ref = ?1, answer_by = " ++
-            "?1, need = ?1, done_ref = ?1, updated = ?2 WHERE id = ?3 AND project = ?4",
-    };
-    var statement = try db.prepare(sql);
-    defer statement.finalize();
-    try statement.bind_text(1, value);
-    try statement.bind_int(2, now_ms);
-    try statement.bind_int(3, id);
-    try statement.bind_text(4, project);
-    _ = try statement.step();
+    switch (change) {
+        .edit, .done, .blocked, .open => {
+            const value = switch (change) {
+                .edit, .blocked => |text| std.mem.trim(u8, text, " \t\r\n"),
+                .done => |ref| ref,
+                .open => "",
+                else => unreachable,
+            };
+            switch (change) {
+                .edit, .blocked => {
+                    if (value.len == 0) return .{ .refused = .empty_text };
+                    if (value.len > TEXT_BYTES_MAX) return .{ .refused = .too_long };
+                },
+                .done => if (value.len > REF_BYTES_MAX) return .{ .refused = .too_long },
+                .open => {},
+                else => unreachable,
+            }
+            const sql = switch (change) {
+                .edit => "UPDATE backlog SET text = ?1, updated = ?2 " ++
+                    "WHERE id = ?3 AND project = ?4",
+                .done => "UPDATE backlog SET state = 'done', done_ref = ?1, need = '', " ++
+                    "updated = ?2 WHERE id = ?3 AND project = ?4",
+                .blocked => "UPDATE backlog SET state = 'blocked', need = ?1, updated = ?2 " ++
+                    "WHERE id = ?3 AND project = ?4",
+                .open => "UPDATE backlog SET state = 'open', answer = ?1, answer_ref = ?1, " ++
+                    "answer_by = ?1, need = ?1, done_ref = ?1, updated = ?2 " ++
+                    "WHERE id = ?3 AND project = ?4",
+                else => unreachable,
+            };
+            var statement = try db.prepare(sql);
+            defer statement.finalize();
+            try statement.bind_text(1, value);
+            try statement.bind_int(2, now_ms);
+            try statement.bind_int(3, id);
+            try statement.bind_text(4, project);
+            _ = try statement.step();
+        },
+        .queued, .in_lane => |lane| {
+            if (lane.run.len > REF_BYTES_MAX or
+                lane.decision.len > TEXT_BYTES_MAX) return .{ .refused = .too_long };
+            const state_name: []const u8 = if (change == .queued) "queued" else "in_lane";
+            var statement = try db.prepare(
+                "UPDATE backlog SET state = ?1, " ++
+                    "run = CASE WHEN ?2 != '' THEN ?2 ELSE run END, " ++
+                    "rank = COALESCE(?3, rank), " ++
+                    "decision = CASE WHEN ?4 != '' THEN ?4 ELSE decision END, " ++
+                    "updated = ?5 WHERE id = ?6 AND project = ?7",
+            );
+            defer statement.finalize();
+            try statement.bind_text(1, state_name);
+            try statement.bind_text(2, lane.run);
+            if (lane.rank) |r| try statement.bind_int(3, r) else try statement.bind_null(3);
+            try statement.bind_text(4, lane.decision);
+            try statement.bind_int(5, now_ms);
+            try statement.bind_int(6, id);
+            try statement.bind_text(7, project);
+            _ = try statement.step();
+        },
+        .dropped, .rejected => |drop| {
+            if (drop.decision.len > TEXT_BYTES_MAX) return .{ .refused = .too_long };
+            if (drop.actor == .model and
+                !try has_verified_user_message(drop.session_db, drop.decision))
+            {
+                return .{ .refused = .drop_requires_decision };
+            }
+            const state_name: []const u8 = if (change == .dropped) "dropped" else "rejected";
+            var statement = try db.prepare(
+                "UPDATE backlog SET state = ?1, " ++
+                    "decision = CASE WHEN ?2 != '' THEN ?2 ELSE decision END, " ++
+                    "updated = ?3 WHERE id = ?4 AND project = ?5",
+            );
+            defer statement.finalize();
+            try statement.bind_text(1, state_name);
+            try statement.bind_text(2, drop.decision);
+            try statement.bind_int(3, now_ms);
+            try statement.bind_int(4, id);
+            try statement.bind_text(5, project);
+            _ = try statement.step();
+        },
+    }
     if (db.changes() == 0) return .{ .refused = .no_item };
     return .{ .ok = {} };
 }
@@ -176,7 +418,8 @@ pub const Clear = union(enum) {
 pub fn clear(db: Db, project: []const u8, what: Clear) Error!i64 {
     try ensure(db);
     const sql = switch (what) {
-        .finished => "DELETE FROM backlog WHERE project = ?1 AND state IN ('done', 'rejected')",
+        .finished => "DELETE FROM backlog WHERE project = ?1 " ++
+            "AND state IN ('done', 'rejected', 'dropped')",
         .state => "DELETE FROM backlog WHERE project = ?1 AND state = ?2",
         .id => "DELETE FROM backlog WHERE project = ?1 AND id = ?2",
         .all => "DELETE FROM backlog WHERE project = ?1",
@@ -193,8 +436,8 @@ pub fn clear(db: Db, project: []const u8, what: Clear) Error!i64 {
     return db.changes();
 }
 
-const COLUMNS = "id, kind, text, state, answer, answer_ref, answer_by, need, done_ref, source, " ++
-    "created, updated";
+const COLUMNS = "id, kind, text, state, answer, answer_ref, answer_by, need, done_ref, " ++
+    "source, run, rank, session, decision, created, updated";
 
 fn item_of(arena: Allocator, statement: sqlite.Statement) Error!Item {
     const by = statement.column_text(6);
@@ -215,8 +458,12 @@ fn item_of(arena: Allocator, statement: sqlite.Statement) Error!Item {
         .need = try arena.dupe(u8, statement.column_text(7)),
         .done_ref = try arena.dupe(u8, statement.column_text(8)),
         .source = try arena.dupe(u8, statement.column_text(9)),
-        .created = statement.column_int(10),
-        .updated = statement.column_int(11),
+        .run = try arena.dupe(u8, statement.column_text(10)),
+        .rank = statement.column_int(11),
+        .session = try arena.dupe(u8, statement.column_text(12)),
+        .decision = try arena.dupe(u8, statement.column_text(13)),
+        .created = statement.column_int(14),
+        .updated = statement.column_int(15),
     };
 }
 
@@ -246,7 +493,7 @@ pub fn list(
     const states = if (filter) |one| switch (one) {
         .all => "",
         inline else => |tag| "," ++ @tagName(tag) ++ ",",
-    } else ",open,approved,";
+    } else ",open,queued,in_lane,approved,";
     var statement = try db.prepare("SELECT " ++ COLUMNS ++ " FROM backlog WHERE project = ?1 " ++
         "AND (?2 = '' OR instr(?2, ',' || state || ',') > 0) ORDER BY id DESC LIMIT ?3");
     defer statement.finalize();
@@ -274,7 +521,7 @@ pub fn answered_in(db: Db, arena: Allocator, project: []const u8, text: []const 
         const item = try get(db, arena, project, id) orelse continue;
         switch (item.state) {
             .approved, .rejected => return item,
-            .open, .done, .blocked => {},
+            .open, .done, .blocked, .queued, .in_lane, .dropped => {},
         }
     }
     return null;
@@ -287,7 +534,8 @@ pub fn block_lines(db: Db, arena: Allocator, project: []const u8) Error![]const 
     try ensure(db);
     const pending: i64 = pending: {
         var statement = try db.prepare(
-            "SELECT count(*) FROM backlog WHERE project = ?1 AND state IN ('open', 'approved')",
+            "SELECT count(*) FROM backlog WHERE project = ?1 " ++
+                "AND state IN ('open', 'queued', 'in_lane', 'approved')",
         );
         defer statement.finalize();
         try statement.bind_text(1, project);
@@ -295,9 +543,13 @@ pub fn block_lines(db: Db, arena: Allocator, project: []const u8) Error![]const 
         break :pending statement.column_int(0);
     };
     if (pending == 0) return "";
-    var statement = try db.prepare("SELECT " ++ COLUMNS ++ " FROM backlog WHERE project = ?1 " ++
-        "AND (state = 'approved' OR (state = 'open' AND kind = 'question')) ORDER BY state = " ++
-        "'open', id LIMIT ?2");
+    var statement = try db.prepare(
+        "SELECT " ++ COLUMNS ++ " FROM backlog WHERE project = ?1 " ++
+            "AND (state IN ('approved', 'queued', 'in_lane') " ++
+            "OR (state = 'open' AND kind IN ('question', 'request', 'said', 'constraint'))) " ++
+            "ORDER BY CASE state WHEN 'open' THEN 0 WHEN 'queued' THEN 1 " ++
+            "WHEN 'in_lane' THEN 2 WHEN 'approved' THEN 3 ELSE 4 END, rank DESC, id ASC LIMIT ?2",
+    );
     defer statement.finalize();
     try statement.bind_text(1, project);
     try statement.bind_int(2, BLOCK_ITEMS_MAX);
@@ -306,8 +558,8 @@ pub fn block_lines(db: Db, arena: Allocator, project: []const u8) Error![]const 
     return format_block(arena, items.items, @intCast(pending));
 }
 
-/// The block's lines of `items` (approved first, then open questions); `pending` counts the
-/// open and approved items, shown or not.
+/// The block's lines of `items` (open first, then queued, in_lane, approved); `pending` counts
+/// the active items, shown or not.
 pub fn format_block(
     arena: Allocator,
     items: []const Item,
@@ -316,12 +568,18 @@ pub fn format_block(
     assert(items.len <= pending);
     if (pending == 0) return "";
     var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, BLOCK_HEAD);
     var line: std.ArrayList(u8) = .empty;
     var shown: u32 = 0;
     for (items[0..@min(items.len, BLOCK_ITEMS_MAX)]) |item| {
         line.clearRetainingCapacity();
         try line.print(arena, "#{d} ", .{item.id});
-        switch (item.state) {
+        if (is_request_kind(item.kind)) {
+            try line.print(arena, "[{t}]", .{item.state});
+            if (item.run.len > 0) try line.print(arena, " run={s}", .{item.run});
+            try line.appendSlice(arena, ": ");
+            try line.appendSlice(arena, item.text);
+        } else switch (item.state) {
             .approved => {
                 try line.appendSlice(arena, "approved: ");
                 try append_flat(arena, &line, item.text);
@@ -330,6 +588,12 @@ pub fn format_block(
                     try append_flat(arena, &line, item.answer);
                 }
             },
+            .queued, .in_lane => {
+                try line.print(arena, "[{t}]", .{item.state});
+                if (item.run.len > 0) try line.print(arena, " run={s}", .{item.run});
+                try line.appendSlice(arena, ": ");
+                try append_flat(arena, &line, item.text);
+            },
             else => {
                 try line.appendSlice(arena, "open question: ");
                 try append_flat(arena, &line, item.text);
@@ -337,13 +601,13 @@ pub fn format_block(
         }
         const cut = cut_line(line.items);
         if (out.items.len + cut.len + 1 > BLOCK_BYTES_MAX) break;
-        if (out.items.len > 0) try out.append(arena, '\n');
+        try out.append(arena, '\n');
         try out.appendSlice(arena, cut);
         if (cut.len < line.items.len) try out.appendSlice(arena, "…");
         shown += 1;
     }
     if (pending > shown) {
-        if (out.items.len > 0) try out.append(arena, '\n');
+        try out.append(arena, '\n');
         try out.print(arena, "{d} more: query{{from=\"backlog\"}}", .{pending - shown});
     }
     return out.items;
@@ -590,8 +854,9 @@ test "backlog: the fold block is absent with no items, lists approved items and 
         4,
     );
     try testing.expectEqualStrings(
-        \\#1 approved: Use SQLite?; answer: yes, do it, do not ask
+        \\Open user requests (verbatim, from the project db):
         \\#2 open question: Ship on Friday?
+        \\#1 approved: Use SQLite?; answer: yes, do it, do not ask
         \\1 more: query{from="backlog"}
     , try block_lines(t.db, arena, "p1"));
     // A done or rejected item is not in the block; with only those the block is absent.
@@ -606,7 +871,7 @@ test "backlog: the fold block is absent with no items, lists approved items and 
         _ = try answer(t.db, "p3", id, .{ .verdict = .approved, .text = "yes" }, 11);
     }
     const capped = try block_lines(t.db, arena, "p3");
-    try testing.expectEqual(@as(usize, 21), std.mem.count(u8, capped, "\n") + 1);
+    try testing.expectEqual(@as(usize, 22), std.mem.count(u8, capped, "\n") + 1);
     try testing.expect(std.mem.endsWith(u8, capped, "\n10 more: query{from=\"backlog\"}"));
     // The byte cap: long lines are cut, and the block stays under 2 KiB.
     const long = try arena.alloc(u8, 1000);
@@ -639,4 +904,137 @@ test "backlog: answered_in finds the first #N with the user's verdict" {
     try testing.expectEqual(approved, (try answered_in(t.db, arena, "p1", text)).?.id);
     try testing.expect(try answered_in(t.db, arena, "p1", "no id # here #") == null);
     try testing.expect(try answered_in(t.db, arena, "p2", text) == null);
+}
+
+test "backlog: request kinds keep verbatim text, enforce drop rule, and migrate old table" {
+    var t = try TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Simulate an older planner.db table without run/rank/session/decision/in_lane.
+    try t.db.exec(
+        \\CREATE TABLE backlog (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL,
+        \\ kind TEXT NOT NULL CHECK(kind IN ('question','task')),
+        \\ text TEXT NOT NULL CHECK(text!=''),
+        \\ state TEXT NOT NULL DEFAULT 'open'
+        \\ CHECK(state IN ('open','approved','rejected','done','blocked')),
+        \\ answer TEXT NOT NULL DEFAULT '', answer_ref TEXT NOT NULL DEFAULT '',
+        \\ answer_by TEXT NOT NULL DEFAULT '' CHECK(answer_by IN ('','user','fold')),
+        \\ need TEXT NOT NULL DEFAULT '', done_ref TEXT NOT NULL DEFAULT '',
+        \\ source TEXT NOT NULL DEFAULT '',
+        \\ created INTEGER NOT NULL, updated INTEGER NOT NULL)
+    );
+    try t.db.exec(
+        "INSERT INTO backlog (project, kind, text, state, created, updated) " ++
+            "VALUES ('p1', 'task', 'old', 'approved', 1, 1)",
+    );
+    try ensure(t.db);
+
+    // Old backlog row survives in-place migration with its text and state intact.
+    const old = (try get(t.db, arena, "p1", 1)).?;
+    try testing.expectEqual(Kind.task, old.kind);
+    try testing.expectEqualStrings("old", old.text);
+    try testing.expectEqual(State.approved, old.state);
+
+    const verbatim = "  keep spaces and\nnewlines  ";
+    const id = (try add(t.db, "p1", .{
+        .kind = .request,
+        .text = verbatim,
+        .session = "s_1",
+        .actor = .model,
+    }, 2)).ok;
+    const got = (try get(t.db, arena, "p1", id)).?;
+    try testing.expectEqualStrings(verbatim, got.text);
+    try testing.expectEqualStrings("s_1", got.session);
+
+    // Seed a temp session.db with one user message (msg_42 / n=1) and one assistant message.
+    var sess_tmp = testing.tmpDir(.{});
+    defer sess_tmp.cleanup();
+    var sess_buf: [256]u8 = undefined;
+    const sess_path = try std.mem.printSentinel(
+        &sess_buf,
+        ".zig-cache/tmp/{s}/session.db",
+        .{&sess_tmp.sub_path},
+        0,
+    );
+    var sess_refusal: store.Refusal = .{};
+    var sdb = try store.open(.session, sess_path, .read_write, &sess_refusal);
+    defer sdb.close();
+    try store.ensure(sdb, schema.in_place.agent_message, &sess_refusal);
+    try sdb.exec(
+        \\INSERT INTO agent_message (n, at, data) VALUES
+        \\ (1, 10, '{"role":"user","content":"drop it"}'),
+        \\ (2, 20, '{"role":"assistant","content":"ok"}');
+        \\INSERT INTO item (id, seq, kind, data) VALUES
+        \\ ('msg_42', 1, 'user_message', '{"text":"drop it"}'),
+        \\ ('msg_asst', 2, 'agent_message', '{"text":"ok"}');
+    );
+
+    // Model drop without session_db, with made-up id, or with assistant id is refused.
+    try testing.expectEqual(
+        Result(void){ .refused = .drop_requires_decision },
+        try set(t.db, "p1", id, .{ .dropped = .{ .decision = "not needed", .actor = .model } }, 3),
+    );
+    try testing.expectEqual(
+        Result(void){ .refused = .drop_requires_decision },
+        try set(t.db, "p1", id, .{
+            .dropped = .{ .decision = "user canceled in msg_42", .actor = .model },
+        }, 3),
+    );
+    try testing.expectEqual(
+        Result(void){ .refused = .drop_requires_decision },
+        try set(t.db, "p1", id, .{
+            .dropped = .{
+                .decision = "user canceled in msg_999",
+                .actor = .model,
+                .session_db = sdb,
+            },
+        }, 3),
+    );
+    try testing.expectEqual(
+        Result(void){ .refused = .drop_requires_decision },
+        try set(t.db, "p1", id, .{
+            .dropped = .{
+                .decision = "canceled in msg_asst",
+                .actor = .model,
+                .session_db = sdb,
+            },
+        }, 3),
+    );
+    try testing.expectEqual(
+        Result(void){ .refused = .drop_requires_decision },
+        try set(t.db, "p1", id, .{
+            .rejected = .{
+                .decision = "rejected in n=2",
+                .actor = .model,
+                .session_db = sdb,
+            },
+        }, 3),
+    );
+    // Real user message id in session.db is accepted; user drop without session_db is allowed.
+    try testing.expectEqual(
+        Result(void){ .ok = {} },
+        try set(t.db, "p1", id, .{
+            .dropped = .{
+                .decision = "user canceled in msg_42",
+                .actor = .model,
+                .session_db = sdb,
+            },
+        }, 4),
+    );
+    const id2 = (try add(t.db, "p1", .{ .kind = .constraint, .text = "No raw px" }, 5)).ok;
+    try testing.expectEqual(
+        Result(void){ .ok = {} },
+        try set(t.db, "p1", id2, .{ .dropped = .{ .actor = .user } }, 6),
+    );
+
+    // Oversize text is refused.
+    const too_big = try arena.alloc(u8, TEXT_BYTES_MAX + 1);
+    @memset(too_big, 'a');
+    try testing.expectEqual(
+        Result(i64){ .refused = .too_long },
+        try add(t.db, "p1", .{ .kind = .request, .text = too_big }, 7),
+    );
 }

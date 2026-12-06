@@ -817,9 +817,25 @@ pub fn skill_lines_cut(arena: Allocator, text: []const u8) Allocator.Error![]con
     return std.mem.trim(u8, output.items, SPACE);
 }
 
+pub const LEDGER_HEAD = "Open user requests (verbatim, from the project db):";
+
+/// Removes a prior host-written ledger block (from `LEDGER_HEAD` to the next blank line or end)
+/// so a subsequent fold replaces it with fresh rows from the database.
+pub fn ledger_cut(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    const at = std.mem.find(u8, text, LEDGER_HEAD) orelse return text;
+    const after = text[at + LEDGER_HEAD.len ..];
+    const tail = if (std.mem.find(u8, after, "\n\n")) |end| after[end..] else "";
+    const head = std.mem.trimEnd(u8, text[0..at], " \t\r\n");
+    const rest = std.mem.trimStart(u8, tail, " \t\r\n");
+    if (head.len == 0) return rest;
+    if (rest.len == 0) return head;
+    return std.mem.concat(arena, u8, &.{ head, "\n\n", rest });
+}
+
 pub const Note = struct {
     body: []const u8,
     anchor: []const u8 = "",
+    ledger: []const u8 = "",
     scout: []const u8 = "",
     outline: []const u8 = "",
     digest: []const u8 = "",
@@ -830,7 +846,14 @@ pub const Note = struct {
 pub fn note_text(arena: Allocator, note: Note) Allocator.Error![]const u8 {
     var body: std.ArrayList(u8) = .empty;
     try body.appendSlice(arena, note.body);
-    const sections = [_][]const u8{ note.scout, note.outline, note.digest, note.regions, note.before };
+    const sections = [_][]const u8{
+        note.ledger,
+        note.scout,
+        note.outline,
+        note.digest,
+        note.regions,
+        note.before,
+    };
     for (sections) |section| {
         if (section.len == 0) continue;
         try body.appendSlice(arena, "\n\n");

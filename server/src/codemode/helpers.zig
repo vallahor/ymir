@@ -107,6 +107,7 @@ pub const Helper = enum {
     consult,
     backlog,
     branch,
+    request,
 };
 
 /// The coordination helpers: each calls `Coordination.call`.
@@ -139,6 +140,7 @@ pub const COORDINATION = [_]Helper{
     .decide,
     .backlog,
     .branch,
+    .request,
 };
 
 pub fn is_coordination(helper: Helper) bool {
@@ -461,8 +463,8 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{text}",
     },
     .review = .{
-        .fields = &.{ "verdict", "text", "step", "plan" },
-        .usage = "review{verdict, text, step?}",
+        .fields = &.{ "verdict", "text", "step", "plan", "run" },
+        .usage = "review{verdict, text, step?, run=ID} works without a plan.",
         .returns = "{text}",
     },
     .msg = .{
@@ -599,6 +601,14 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = "branch{run=ID, disposition=\"held_for_user\"|\"rejected\"|\"superseded\", " ++
             "reason=TEXT}",
         .returns = "{run, disposition, text}",
+    },
+    .request = .{
+        .fields = &.{
+            "text", "kind", "id", "state", "run", "rank", "done", "blocked", "decision",
+        },
+        .usage = "request{text=TEXT, kind?, state?, run?, rank?, decision?} or " ++
+            "request{id=N, state=STATE, run?, rank?, done?, blocked?, decision?}",
+        .returns = "{id, kind, state, text, run, rank, session, decision}",
     },
     .net = .{
         .fields = &.{
@@ -906,6 +916,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .consult = null,
     .backlog = null,
     .branch = null,
+    .request = null,
 });
 
 /// Binds the native helpers as globals over `tools` (the script's tools table), then sets

@@ -65,10 +65,16 @@ fn head_write(
 }
 
 /// The whole note of `run` (its head is `run.note`), in `arena`: the head, then the facts read
-/// now from its worktree and from `log`, its transcript.
-pub fn text(arena: Allocator, io: Io, run: *const Run, log: transcript.Log) Error![]const u8 {
+/// now from its worktree and from `log`, its transcript, plus the open user requests `ledger`.
+pub fn text(
+    arena: Allocator,
+    io: Io,
+    run: *const Run,
+    log: transcript.Log,
+    ledger: []const u8,
+) Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    try write(&out.writer, arena, io, run, log);
+    try write(&out.writer, arena, io, run, log, ledger);
     return out.written();
 }
 
@@ -78,6 +84,7 @@ pub fn write(
     io: Io,
     run: *const Run,
     log: transcript.Log,
+    ledger: []const u8,
 ) Error!void {
     assert(run.note.len > 0);
     try w.writeAll(run.note);
@@ -99,6 +106,10 @@ pub fn write(
     }
     if (seen.check.len > 0) try w.print("\n- Last check: {s}", .{seen.check});
     try w.writeAll(FOOT);
+    if (ledger.len > 0) {
+        try w.writeAll("\n\n");
+        try w.writeAll(ledger);
+    }
 }
 
 fn exists(io: Io, path: []const u8) bool {
@@ -336,7 +347,7 @@ test "resume note: the end, plan step, commits ahead, uncommitted files, last to
             "Check these claims on the worktree before you go on; do not redo finished work.",
         .{ head_line, tree },
     );
-    try testing.expectEqualStrings(want, try text(arena, io, &run, log.log()));
+    try testing.expectEqualStrings(want, try text(arena, io, &run, log.log(), ""));
 }
 
 test "resume note: a death with no tree yet; a check call with no result; a done end" {
@@ -361,7 +372,7 @@ test "resume note: a death with no tree yet; a check call with no result; a done
             "finishing.\n- No worktree yet.\n- Last tool call: bash; its output ended: " ++
             "last line.\n- Last check: codemode (no result: it was interrupted).\n" ++
             "Check these claims on the worktree before you go on; do not redo finished work.",
-        try text(arena, io, &run, log.log()),
+        try text(arena, io, &run, log.log(), ""),
     );
     try testing.expectEqualStrings(
         "[resume note] Your last run ended: done.",

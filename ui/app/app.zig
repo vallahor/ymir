@@ -41,6 +41,7 @@ const diff_view = @import("diff_view.zig");
 const git_panel = @import("git_panel.zig");
 const timeline_layout = @import("timeline_layout.zig");
 const plan_view_file = @import("plan_view.zig");
+const requests_view_file = @import("requests_view.zig");
 const plan_popup_file = @import("plan_popup.zig");
 const toasts_file = @import("toasts.zig");
 const dialogs_file = @import("dialogs.zig");
@@ -627,6 +628,7 @@ pub const App = struct {
     paths: @import("PathCache.zig") = .{},
     pulls: @import("PullRequests.zig") = .{},
     plan: plan_view_file.PlanView = .{},
+    requests: requests_view_file.RequestsView = .{},
     plan_popup: plan_popup_file.PopupState = .{},
     toasts: toasts_file.Toasts = .{},
     cache_watch: toasts_file.CacheWatch = .{},
@@ -732,6 +734,7 @@ pub const App = struct {
         app.files.deinit(app.gpa);
         app.pulls.deinit();
         app.plan.deinit(app.gpa);
+        app.requests.deinit(app.gpa);
         app.plan_popup.deinit(app.gpa);
         app.settings_window.deinit(app.gpa);
         app.install_skills.deinit(app.gpa);
@@ -6864,6 +6867,8 @@ pub const App = struct {
     }
 
     fn draw_plan_body(app: *App, ctx: *Context, width: f32) Error!void {
+        try app.requests.set_project(app.gpa, app.project_root());
+        try requests_view_file.draw(&app.requests, ctx);
         const act = try plan_view_file.draw(
             &app.plan,
             app.gpa,

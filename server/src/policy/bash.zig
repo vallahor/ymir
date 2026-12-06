@@ -58,6 +58,10 @@ const Parser = struct {
     sources: std.ArrayList(Source) = .empty,
     hard_lock: ?[]const u8 = null,
     unseen: ?[]const u8 = null,
+    command_count: u32 = 0,
+    has_compound: bool = false,
+    first_exec_index: ?usize = null,
+    first_simple_argv: []const []const u8 = &.{},
 
     fn lock(parser: *Parser, why: []const u8) void {
         if (parser.hard_lock == null) parser.hard_lock = why;
@@ -70,6 +74,7 @@ const Parser = struct {
     }
 
     fn push_source(parser: *Parser, text: []const u8, depth: u32) Error!void {
+        if (depth > 0) parser.has_compound = true;
         if (depth >= DEPTH_MAX or parser.sources.items.len >= SOURCES_MAX) {
             parser.limit(TOO_DEEP);
             return;
@@ -96,6 +101,43 @@ const Parser = struct {
     }
 };
 
+/// Strips the exact `test_run` log/rc wrapper (`<cmd> > <log> 2>&1; echo $? > <log>.rc`)
+/// when `<log>` and `<log>.rc` are single shell words (bare or single-quoted) that match.
+fn unwrap_test_run_prefix(command: []const u8) ?[]const u8 {
+    const marker = " 2>&1; echo $? > ";
+    const pos = std.mem.find(u8, command, marker) orelse return null;
+    const before = command[0..pos];
+    const rc_word = command[pos + marker.len ..];
+    const gt = std.mem.findLast(u8, before, " > ") orelse return null;
+    const inner = before[0..gt];
+    const log_word = before[gt + 3 ..];
+    if (inner.len == 0 or log_word.len == 0 or rc_word.len == 0) return null;
+    if (!single_quoted_or_bare_rc(log_word, rc_word)) return null;
+    return inner;
+}
+
+/// True when `log_word` and `rc_word` are each one bare or single-quoted shell word and
+/// `rc_word` equals `log_word` with `.rc` appended inside the quotes.
+fn single_quoted_or_bare_rc(log_word: []const u8, rc_word: []const u8) bool {
+    const log_quoted = log_word.len >= 2 and log_word[0] == '\'' and
+        log_word[log_word.len - 1] == '\'';
+    const rc_quoted = rc_word.len >= 2 and rc_word[0] == '\'' and
+        rc_word[rc_word.len - 1] == '\'';
+    if (log_quoted != rc_quoted) return false;
+    const log_inner = if (log_quoted) log_word[1 .. log_word.len - 1] else log_word;
+    const rc_inner = if (rc_quoted) rc_word[1 .. rc_word.len - 1] else rc_word;
+    if (!log_quoted) {
+        if (std.mem.findAny(u8, log_inner, " \t\n'\"\\$`;&|<>()*?[]{}~#!") != null) return false;
+        if (std.mem.findAny(u8, rc_inner, " \t\n'\"\\$`;&|<>()*?[]{}~#!") != null) return false;
+    } else {
+        if (std.mem.findScalar(u8, log_inner, '\'') != null) return false;
+        if (std.mem.findScalar(u8, rc_inner, '\'') != null) return false;
+    }
+    return rc_inner.len == log_inner.len + 3 and
+        std.mem.startsWith(u8, rc_inner, log_inner) and
+        std.mem.endsWith(u8, rc_inner, ".rc");
+}
+
 /// Parses `command`. The actions and their targets live in `arena`.
 pub fn parse(arena: std.mem.Allocator, command: []const u8, context: Context) Error!Parsed {
     var real = context;
@@ -118,6 +160,21 @@ pub fn parse(arena: std.mem.Allocator, command: []const u8, context: Context) Er
         }
         const source = parser.sources.pop().?;
         try parse_source(&parser, source);
+    }
+    if (parser.command_count == 1 and !parser.has_compound and done == 1) {
+        if (parser.first_exec_index) |idx| {
+            parser.actions.items[idx].simple_argv = parser.first_simple_argv;
+        }
+    } else if (unwrap_test_run_prefix(command)) |inner| {
+        if (parser.first_exec_index) |idx| {
+            const inner_parsed = try parse(arena, inner, context);
+            if (inner_parsed.hard_lock == null and inner_parsed.actions.len == 1 and
+                inner_parsed.actions[0].kind == .exec and
+                inner_parsed.actions[0].simple_argv.len > 0)
+            {
+                parser.actions.items[idx].simple_argv = inner_parsed.actions[0].simple_argv;
+            }
+        }
     }
     return .{
         .actions = parser.actions.items,
@@ -259,7 +316,8 @@ const Lexer = struct {
                     lexer.at += 1;
                     while (lexer.at < text.len and text[lexer.at] != '"') {
                         if (text[lexer.at] == '\\' and lexer.at + 1 < text.len) {
-                            try out.append(arena, text[lexer.at + 1]);
+                            // Bash removes `\` + newline in double quotes: a line join.
+                            if (text[lexer.at + 1] != '\n') try out.append(arena, text[lexer.at + 1]);
                             lexer.at += 2;
                             continue;
                         }
@@ -270,7 +328,10 @@ const Lexer = struct {
                     lexer.at = @min(lexer.at + 1, text.len);
                 },
                 '\\' => {
-                    if (lexer.at + 1 < text.len) try out.append(arena, text[lexer.at + 1]);
+                    // Bash removes an unquoted `\` + newline: the word goes on after it.
+                    if (lexer.at + 1 < text.len and text[lexer.at + 1] != '\n') {
+                        try out.append(arena, text[lexer.at + 1]);
+                    }
                     lexer.at += 2;
                 },
                 else => {
@@ -506,8 +567,12 @@ fn parse_source(parser: *Parser, source: Source) Error!void {
                 }
                 try command.words.append(parser.arena, text);
             },
-            .redirect => |kind| pending = kind,
+            .redirect => |kind| {
+                parser.has_compound = true;
+                pending = kind;
+            },
             .separator => |separator| {
+                parser.has_compound = true;
                 if (separator == .newline) try lexer.heredoc_bodies();
                 const program = try finish(parser, &command, source.depth);
                 command = .{ .piped_from = if (separator == .pipe) program else null };
@@ -727,6 +792,7 @@ pub fn is_assignment(word: []const u8) bool {
 /// does not read.
 fn finish(parser: *Parser, command: *Command, depth: u32) Error!?Program {
     const words = command.words.items;
+    if (words.len > 0) parser.command_count += 1;
     var at: usize = 0;
     // Assignments and wrappers before the program.
     var steps: u32 = 0;
@@ -794,6 +860,12 @@ fn finish(parser: *Parser, command: *Command, depth: u32) Error!?Program {
         try target.appendSlice(parser.arena, arg);
     }
     try parser.add(.exec, target.items);
+    if (parser.first_exec_index == null and depth == 0 and parser.command_count == 1 and
+        at == 0 and std.mem.findScalar(u8, words[0], '/') == null and parser.actions.items.len > 0)
+    {
+        parser.first_exec_index = parser.actions.items.len - 1;
+        parser.first_simple_argv = try parser.arena.dupe([]const u8, words);
+    }
     // A listing names a state file (its path, size, time) without reading it.
     const listing = std.meta.stringToEnum(Listing, name) != null;
     const program = Program.of(name) orelse {
@@ -1512,6 +1584,16 @@ test "bash parse: simple commands, redirects and writers" {
     try expect_action(parsed, .file_write, "/p/b/c");
     try expect_action(parsed, .file_write, "/p/log");
     try testing.expect(parsed.hard_lock == null);
+}
+
+test "bash parse: a line continuation inside a word joins it as bash does" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const context: Context = .{ .cwd = "/p", .home = "/h" };
+    const unquoted = try parse(arena.allocator(), "cp a \"\"\\\n/abs/out", context);
+    try expect_action(unquoted, .file_write, "/abs/out");
+    const quoted = try parse(arena.allocator(), "cp a \"\\\n\"/abs/two", context);
+    try expect_action(quoted, .file_write, "/abs/two");
 }
 
 test "bash parse: nested texts and wrappers" {

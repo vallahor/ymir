@@ -308,6 +308,10 @@ oracle_source: []u8 = &.{},
 oracle_import: []u8 = &.{},
 /// planner.db for the backlog methods, opened at the first call; null: not yet.
 backlog_db: ?store.Db = null,
+/// True when opening an existing main session (`turns > 0` and not a worker): the first
+/// prompt of the restarted runner prepends the open user requests ledger block (native path).
+restart_ledger_pending: bool = false,
+
 /// The running `x-ymir/files/find` searches, made at the first one; null: none yet.
 finds: ?*Finds = null,
 /// How an ended find wakes the loop (set by the process); none: the loop polls.
@@ -935,6 +939,7 @@ pub fn open(
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Session,
     };
+    runner.restart_ledger_pending = !options.worker and runner.turns > 0;
     errdefer runner.queue.deinit(gpa);
     runner.queue.restore(gpa, runner.writer.db) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -2442,20 +2447,27 @@ fn begin_prompt(
         .mode = mode,
         .author = author,
     };
-    const model_prefix = runner.command_context.items;
-    // The model sees the user's shell lines first; the user item keeps the user's text.
+    const arena = arena_state.allocator();
+    const restart_ledger = if (runner.restart_ledger_pending) ledger: {
+        runner.restart_ledger_pending = false;
+        if (runner.backend == .ymir) break :ledger try runner.ledger_block(arena);
+        break :ledger "";
+    } else "";
+    // The model sees the restart ledger and shell lines first; the user item keeps user text.
     defer runner.command_context.clearRetainingCapacity();
+    const model_prefix = if (restart_ledger.len > 0 and runner.command_context.items.len > 0)
+        try std.mem.concat(arena, u8, &.{ restart_ledger, "\n\n", runner.command_context.items })
+    else if (restart_ledger.len > 0)
+        try std.mem.concat(arena, u8, &.{ restart_ledger, "\n\n" })
+    else
+        runner.command_context.items;
     if (try runner.agent.submit(user, .prompt, model_prefix)) |accepted| {
         assert(accepted);
         return;
     }
     try runner.publish_user_item(user);
     if (model_prefix.len == 0) return runner.agent.prompt(input);
-    const text = try std.mem.concat(
-        arena_state.allocator(),
-        u8,
-        &.{ model_prefix, input.text },
-    );
+    const text = try std.mem.concat(arena, u8, &.{ model_prefix, input.text });
     try runner.agent.prompt(.{ .text = text, .images = input.images });
 }
 
@@ -3796,6 +3808,68 @@ pub fn backlog_project(runner: *const Runner) []const u8 {
     return if (runner.project_id.len > 0) runner.project_id else runner.root;
 }
 
+/// Opens planner.db of the state folder lazily without sending an RPC reply; null when the
+/// runner has no state folder or the database cannot be opened.
+fn open_backlog_db(runner: *Runner, arena: std.mem.Allocator) error{OutOfMemory}!?store.Db {
+    if (runner.backlog_db) |db| return db;
+    if (runner.state_root.len == 0) return null;
+    const path = try arena.dupeSentinel(u8, try std.fs.path.join(
+        arena,
+        &.{ runner.state_root, "planner.db" },
+    ), 0);
+    var refusal: store.Refusal = .{};
+    runner.backlog_db = store.open(.planner, path, .read_write, &refusal) catch |err| switch (err) {
+        error.NoMemory => return error.OutOfMemory,
+        else => {
+            std.log.warn("backlog: planner.db did not open: {t}", .{err});
+            return null;
+        },
+    };
+    return runner.backlog_db;
+}
+
+/// The host-written open user requests ledger block from planner.db; "" when none or unavailable.
+pub fn ledger_block(runner: *Runner, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+    const db = try runner.open_backlog_db(arena) orelse return "";
+    return backlog_module.block_lines(db, arena, runner.backlog_project()) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                std.log.warn("backlog: ledger block read failed: {t}", .{err});
+                return "";
+            },
+        };
+}
+
+/// Captures a user-authored prompt or steer verbatim as a `said` row in planner.db before the
+/// next model call. Agent-authored prompts and ymir notices are skipped.
+fn capture_user_said(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    text: []const u8,
+    author: protocol.Author,
+) error{OutOfMemory}!void {
+    if (agent_author(author)) return;
+    const db = try runner.open_backlog_db(arena) orelse return;
+    const new: backlog_module.New = .{
+        .kind = .said,
+        .text = text,
+        .state = .open,
+        .source = runner.session_id,
+        .run = if (runner.worker) runner.session_id else "",
+        .session = runner.session_id,
+        .actor = .user,
+    };
+    _ = backlog_module.add(db, runner.backlog_project(), new, runner.clock.wall_ms()) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                std.log.warn("backlog: user message capture failed: {t}", .{err});
+                return;
+            },
+        };
+}
+
 /// planner.db of the state folder, opened at the first backlog call; null after an error
 /// reply.
 fn backlog_open(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw) !?store.Db {
@@ -3837,10 +3911,16 @@ fn backlog_refused(
     item: i64,
 ) !void {
     return switch (refusal) {
-        .no_item => runner.reply_kind(id, .not_found, try arena.print("no backlog item #{d}; " ++
-            "x-ymir/backlog/list gives the items (state open, approved, rejected, done, blocked " ++
-            "or all)", .{item})),
-        .empty_text, .too_long => runner.reply_kind(id, .invalid_params, refusal.text()),
+        .no_item => runner.reply_kind(id, .not_found, try arena.print(
+            "no backlog item #{d}; x-ymir/backlog/list gives the items (state open, approved, " ++
+                "rejected, done, blocked, queued, in_lane, dropped or all)",
+            .{item},
+        )),
+        .empty_text, .too_long, .drop_requires_decision, .user_only => runner.reply_kind(
+            id,
+            .invalid_params,
+            refusal.text(),
+        ),
     };
 }
 
@@ -3912,6 +3992,11 @@ fn backlog_set(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mess
                 .kind = params.kind orelse .task,
                 .text = params.text,
                 .source = runner.session_id,
+                .run = params.run,
+                .rank = params.rank orelse 0,
+                .session = runner.session_id,
+                .decision = params.decision,
+                .actor = .user,
             };
             const added = backlog_module.add(db, project, new, now) catch |err|
                 return runner.backlog_failed(arena, message.id, err);
@@ -3924,6 +4009,17 @@ fn backlog_set(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mess
         .done => .{ .done = params.ref },
         .blocked => .{ .blocked = params.need },
         .open => .open,
+        .queued => .{ .queued = .{
+            .run = params.run,
+            .rank = params.rank,
+            .decision = params.decision,
+        } },
+        .in_lane => .{ .in_lane = .{
+            .run = params.run,
+            .rank = params.rank,
+            .decision = params.decision,
+        } },
+        .dropped => .{ .dropped = .{ .decision = params.decision, .actor = .user } },
     };
     const item_id = params.id orelse return runner.reply_path(
         message.id,
@@ -5207,6 +5303,7 @@ fn turn_start(
     }
     // The user acts: held mail goes with this message.
     runner.mail_release();
+    try runner.capture_user_said(arena, input.text, caller.author);
     var id_buffer: [ID_BYTES]u8 = undefined;
     const user_id = runner.new_id(&id_buffer, "u");
     runner.continuation.invalidate(.User_Input);
@@ -7193,6 +7290,7 @@ fn turn_interrupt(
         // starts a turn, and the reply is the seq.
         if (runner.continuation.live()) runner.continuation.invalidate(.Stop);
         if (has_then) {
+            try runner.capture_user_said(arena, then.?.text, caller.author);
             var id_buffer: [ID_BYTES]u8 = undefined;
             const user_id = runner.new_id(&id_buffer, "u");
             try runner.begin_turn(user_id, then.?, .steer, caller.author);
@@ -7203,6 +7301,7 @@ fn turn_interrupt(
     try runner.mark_interrupted();
     try runner.end_turn(.interrupted, !has_then);
     if (has_then) {
+        try runner.capture_user_said(arena, then.?.text, caller.author);
         var id_buffer: [ID_BYTES]u8 = undefined;
         const user_id = runner.new_id(&id_buffer, "u");
         try runner.begin_turn(user_id, then.?, .steer, caller.author);

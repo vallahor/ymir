@@ -4957,7 +4957,8 @@ test "codemode case 35: the transcript page keeps its continuation flag and refu
         \\return tostring(ok)..' '..err:match('(transcript:.*)$')
     , options);
     try testing.expectEqualStrings(
-        "false transcript: unknown field bogus; fields: id, role, tool, grep, from, last, limit",
+        "false transcript: unknown field bogus; " ++
+            "fields: id, role, tool, grep, from, last, limit, project",
         r.result.text,
     );
     try testing.expectEqual(1, page.calls);
@@ -5743,4 +5744,344 @@ test "remove: a missing folder is not listed" {
     );
     try testing.expect(!r2.is_error);
     try testing.expectEqualStrings("nothing to remove", strip_trace(r2.text));
+}
+
+test "reviewer policy: read-only and declared checks pass, writes denied" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "repo/.ymir");
+    try tmp.dir.createDirPath(io, "scratch");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/README.md", .data = "hello\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/checks.json",
+        .data = "{\"runners\":[{\"id\":\"tests\",\"run\":[\"printf\",\"PASS\"]," ++
+            "\"format\":\"lines\"}],\"gate\":[\"printf gate-ok\"]}",
+    });
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const checks_path = try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" });
+    const scratch = try std.fs.path.join(arena, &.{ base, "scratch" });
+
+    // Reviewer: read-only + declared tests{}/bash work; file write and git write are denied.
+    {
+        var clock = SystemClock.init(io);
+        var policy = try TestPolicy.load(gpa, &.{
+            null, null, null, "{\"mode\":\"auto\"}",
+        }, .{ .workspace = root, .project = root, .scratch = scratch, .tmp = scratch });
+        policy.role = .reviewer;
+        var gate: PolicyGate = .init(gpa, io, policy, .worker, clock.clock());
+        defer gate.deinit();
+        gate.guide_on = false;
+        var harness: FileHarness = undefined;
+        var session: SessionCatalog = undefined;
+        var mcp_set: McpSet = undefined;
+        try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, &gate);
+        defer harness.deinit();
+        defer session.deinit();
+        harness.spill.dir = scratch;
+        session.codemode.log_dir = scratch;
+        session.codemode.checks.io = io;
+        session.codemode.checks.files = &.{checks_path};
+        try gate.load_reviewer_checks(&.{checks_path});
+        const tools = session.tools();
+        const stop: std.atomic.Value(bool) = .init(false);
+
+        const r_ro = try run_session_cm(arena, tools, &stop,
+            \\return tools.bash{command = "ls README.md"}
+        );
+        try testing.expect(!r_ro.is_error);
+
+        const r_tests = try run_session_cm(arena, tools, &stop,
+            \\local r = tests{}
+            \\return r.ok and "ok" or r.text
+        );
+        try testing.expect(!r_tests.is_error);
+        try testing.expectEqualStrings("ok", strip_trace(r_tests.text));
+
+        const r_declared = try run_session_cm(arena, tools, &stop,
+            \\return tools.bash{command = "printf gate-ok"}
+        );
+        try testing.expect(!r_declared.is_error);
+        try testing.expectEqualStrings("gate-ok", strip_trace(r_declared.text));
+
+        const tmp_note = try arena.print(
+            "return tools.write{{path = {f}, content = \"ok\"}}",
+            .{std.json.fmt(try std.fs.path.join(arena, &.{ scratch, "note.txt" }), .{})},
+        );
+        const r_tmp_write = try run_session_cm(arena, tools, &stop, tmp_note);
+        try testing.expect(!r_tmp_write.is_error);
+
+        const r_write = try run_session_cm(arena, tools, &stop,
+            \\local ok, err = pcall(tools.write, {path = "hacked.txt", content = "no"})
+            \\assert(not ok)
+            \\return tostring(err)
+        );
+        try testing.expect(!r_write.is_error);
+        try testing.expect(std.mem.find(u8, strip_trace(r_write.text), "Blocked") != null);
+
+        const r_git_w = try run_session_cm(arena, tools, &stop,
+            \\local ok, err = pcall(tools.bash, {command = "git commit --allow-empty -m no"})
+            \\assert(not ok)
+            \\return tostring(err)
+        );
+        try testing.expect(!r_git_w.is_error);
+        try testing.expect(std.mem.find(u8, strip_trace(r_git_w.text), "Blocked") != null);
+
+        const r_git_push = try run_session_cm(arena, tools, &stop,
+            \\local ok, err = pcall(tools.bash, {command = "git push origin main"})
+            \\assert(not ok)
+            \\return tostring(err)
+        );
+        try testing.expect(!r_git_push.is_error);
+        try testing.expect(std.mem.find(u8, strip_trace(r_git_push.text), "Blocked") != null);
+    }
+
+    // Consultant: stays read-only (declared test runner is still denied).
+    {
+        var clock = SystemClock.init(io);
+        var policy = try TestPolicy.load(gpa, &.{
+            null, null, null, "{\"mode\":\"auto\"}",
+        }, .{ .workspace = root, .project = root, .scratch = scratch });
+        policy.role = .consultant;
+        var gate: PolicyGate = .init(gpa, io, policy, .worker, clock.clock());
+        defer gate.deinit();
+        gate.guide_on = false;
+        var harness: FileHarness = undefined;
+        var session: SessionCatalog = undefined;
+        var mcp_set: McpSet = undefined;
+        try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, &gate);
+        defer harness.deinit();
+        defer session.deinit();
+        session.codemode.checks.io = io;
+        session.codemode.checks.files = &.{checks_path};
+        try gate.load_reviewer_checks(&.{checks_path});
+        const tools = session.tools();
+        const stop: std.atomic.Value(bool) = .init(false);
+
+        const r_c = try run_session_cm(arena, tools, &stop,
+            \\local ok, err = pcall(tools.bash, {command = "printf gate-ok"})
+            \\assert(not ok)
+            \\return tostring(err)
+        );
+        try testing.expect(!r_c.is_error);
+        try testing.expect(std.mem.find(u8, strip_trace(r_c.text), "Blocked") != null);
+    }
+}
+
+test "reviewer policy B1: declared check requires exact argv" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "repo/.ymir");
+    try tmp.dir.createDirPath(io, "scratch");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/checks.json",
+        .data = "{\"runners\":[{\"id\":\"tests\",\"run\":[\"printf\",\"PASS\",\"-f={names}\"]," ++
+            "\"format\":\"lines\"},{\"id\":\"lint\",\"run\":[\"printf\",\"CHECK\",\"{file}\"]," ++
+            "\"format\":\"lines\"}],\"gate\":[\"printf gate-ok\"]}",
+    });
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const checks_path = try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" });
+    const scratch = try std.fs.path.join(arena, &.{ base, "scratch" });
+
+    var clock = SystemClock.init(io);
+    var policy = try TestPolicy.load(gpa, &.{
+        null, null, null, "{\"mode\":\"auto\"}",
+    }, .{ .workspace = root, .project = root, .scratch = scratch, .tmp = scratch });
+    policy.role = .reviewer;
+    var gate: PolicyGate = .init(gpa, io, policy, .worker, clock.clock());
+    defer gate.deinit();
+    gate.guide_on = false;
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, &gate);
+    defer harness.deinit();
+    defer session.deinit();
+    harness.spill.dir = scratch;
+    session.codemode.log_dir = scratch;
+    session.codemode.checks.io = io;
+    session.codemode.checks.files = &.{checks_path};
+    try gate.load_reviewer_checks(&.{checks_path});
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    // Positive: exact declared gate command and exact placeholder argv pass.
+    const r_ok = try run_session_cm(arena, tools, &stop,
+        \\return tools.bash{command = "printf gate-ok"}
+    );
+    try testing.expect(!r_ok.is_error);
+    const r_ph = try run_session_cm(arena, tools, &stop,
+        \\return tools.bash{command = "printf PASS -f=foo"}
+    );
+    try testing.expect(!r_ph.is_error);
+    const r_bare = try run_session_cm(arena, tools, &stop,
+        \\return tools.bash{command = "printf CHECK src/a.zig"}
+    );
+    try testing.expect(!r_bare.is_error);
+
+    // Negative: extra words, compounds, env/wrappers, paths, shell expansions, globs,
+    // option-like bare placeholders, and bad placeholder words fail.
+    const denied_cmds = [_][]const u8{
+        "printf gate-ok extra",
+        "printf gate-ok; rm x",
+        "printf gate-ok && touch x",
+        "printf gate-ok || true",
+        "printf gate-ok | cat",
+        "X=1 printf gate-ok",
+        "env printf gate-ok",
+        "./printf gate-ok",
+        "printf PASS --bad=foo",
+        "printf PASS -f=x${IFS}extra",
+        "printf PASS -f=$X",
+        "printf PASS -f=*",
+        "printf PASS -f=a?b",
+        "printf PASS -f=[a]",
+        "printf PASS -f=a{b,c}",
+        "printf PASS -f=~root",
+        "printf CHECK -fplugin=x",
+        // A line continuation joins words in bash; the lexer must join them too.
+        "printf CHECK \"\"\\\n-fplugin=x",
+        "printf CHECK \"\\\n\"-fplugin=x",
+        "printf CHECK \"\"\\\n",
+    };
+    for (denied_cmds) |cmd| {
+        const script = try arena.print(
+            "local ok, err = pcall(tools.bash, {{command = {f}}})\n" ++
+                "assert(not ok, 'expected deny for: ' .. {f})\n" ++
+                "return tostring(err)",
+            .{ std.json.fmt(cmd, .{}), std.json.fmt(cmd, .{}) },
+        );
+        const r = try run_session_cm(arena, tools, &stop, script);
+        try testing.expect(!r.is_error);
+        try testing.expect(std.mem.find(u8, strip_trace(r.text), "Blocked") != null);
+    }
+}
+
+test "reviewer policy B3: writes allowed in scratch only, denied in system tmp" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "repo");
+    try tmp.dir.createDirPath(io, "scratch");
+    try tmp.dir.createDirPath(io, "sys_tmp");
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const scratch = try std.fs.path.join(arena, &.{ base, "scratch" });
+    const sys_tmp = try std.fs.path.join(arena, &.{ base, "sys_tmp" });
+
+    var clock = SystemClock.init(io);
+    var policy = try TestPolicy.load(gpa, &.{
+        null, null, null, "{\"mode\":\"auto\"}",
+    }, .{ .workspace = root, .project = root, .scratch = scratch, .tmp = sys_tmp });
+    policy.role = .reviewer;
+    var gate: PolicyGate = .init(gpa, io, policy, .worker, clock.clock());
+    defer gate.deinit();
+    gate.guide_on = false;
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, &gate);
+    defer harness.deinit();
+    defer session.deinit();
+    harness.spill.dir = scratch;
+    session.codemode.log_dir = scratch;
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    // Scratch write passes.
+    const in_scratch = try arena.print(
+        "return tools.write{{path = {f}, content = \"ok\"}}",
+        .{std.json.fmt(try std.fs.path.join(arena, &.{ scratch, "note.txt" }), .{})},
+    );
+    const r_ok = try run_session_cm(arena, tools, &stop, in_scratch);
+    try testing.expect(!r_ok.is_error);
+
+    // System tmp (tmp != scratch) write is denied.
+    const in_tmp = try arena.print(
+        "local ok, err = pcall(tools.write, {{path = {f}, content = \"no\"}})\n" ++
+            "assert(not ok, 'expected deny for system tmp write')\n" ++
+            "return tostring(err)",
+        .{std.json.fmt(try std.fs.path.join(arena, &.{ sys_tmp, "escape.txt" }), .{})},
+    );
+    const r_deny = try run_session_cm(arena, tools, &stop, in_tmp);
+    try testing.expect(!r_deny.is_error);
+    try testing.expect(std.mem.find(u8, strip_trace(r_deny.text), "Blocked") != null);
+}
+
+test "reviewer policy N1: allowlist ignores lane worktree checks.json" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "main/.ymir/local/worktrees/yw_lane/.ymir");
+    try tmp.dir.createDirPath(io, "scratch");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main/.ymir/checks.json",
+        .data = "{\"gate\":[\"printf main-ok\"]}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main/.ymir/local/worktrees/yw_lane/.ymir/checks.json",
+        .data = "{\"gate\":[\"printf lane-evil\"]}",
+    });
+    const project = try std.fs.path.join(arena, &.{ base, "main" });
+    const lane_wt = try std.fs.path.join(
+        arena,
+        &.{ base, "main", ".ymir", "local", "worktrees", "yw_lane" },
+    );
+    const main_checks = try std.fs.path.join(arena, &.{ project, ".ymir", "checks.json" });
+    const lane_checks = try std.fs.path.join(arena, &.{ lane_wt, ".ymir", "checks.json" });
+    const scratch = try std.fs.path.join(arena, &.{ base, "scratch" });
+
+    var clock = SystemClock.init(io);
+    var policy = try TestPolicy.load(gpa, &.{
+        null, null, null, "{\"mode\":\"auto\"}",
+    }, .{ .workspace = lane_wt, .project = project, .scratch = scratch, .tmp = scratch });
+    policy.role = .reviewer;
+    var gate: PolicyGate = .init(gpa, io, policy, .worker, clock.clock());
+    defer gate.deinit();
+    gate.guide_on = false;
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, lane_wt, &clock, &gate);
+    defer harness.deinit();
+    defer session.deinit();
+    harness.spill.dir = scratch;
+    session.codemode.log_dir = scratch;
+    try gate.load_reviewer_checks(&.{ main_checks, lane_checks });
+    const tools = session.tools();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    const r_main = try run_session_cm(arena, tools, &stop,
+        \\return tools.bash{command = "printf main-ok"}
+    );
+    try testing.expect(!r_main.is_error);
+    try testing.expectEqualStrings("main-ok", strip_trace(r_main.text));
+
+    const r_lane = try run_session_cm(arena, tools, &stop,
+        \\local ok, err = pcall(tools.bash, {command = "printf lane-evil"})
+        \\assert(not ok, 'expected deny for lane worktree check')
+        \\return tostring(err)
+    );
+    try testing.expect(!r_lane.is_error);
+    try testing.expect(std.mem.find(u8, strip_trace(r_lane.text), "Blocked") != null);
 }

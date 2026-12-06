@@ -2157,7 +2157,7 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
             "\nreply: key, at, body" ++
             "\nrequest: seq, at, op, sender, run, body, reply" ++
             "\nrun: id, parent, name, state, created, ended, data, answer, metadata, " ++
-            "session, supervisor, plan, step" ++
+            "session, supervisor, plan, step, cost_reported, cost_estimate" ++
             "\nrun_summary: run, project_id, parent_session, of, agent, model, task_title, " ++
             "plan, step, state, result, error, created_ms, started_ms, ended_ms, attempts, " ++
             "restarts, input, output, cache_read, cache_write, cost, branch, base, " ++

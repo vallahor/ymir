@@ -50,6 +50,11 @@ pub const Phase = enum {
     resetting,
 };
 
+pub const LedgerSource = struct {
+    context: *anyopaque,
+    read_fn: *const fn (context: *anyopaque, arena: Allocator) Allocator.Error![]const u8,
+};
+
 pub const Config = struct {
     /// Explicit compaction threshold in tokens; 0 uses `agent/fold.trigger` (default max 180,000).
     at_tokens: u64 = 0,
@@ -57,6 +62,8 @@ pub const Config = struct {
     keep_tokens: u64 = DEFAULT_KEEP_TOKENS,
     /// Optional override for Ymir's summary prompt (empty uses `agent/fold.SUMMARY_PROMPT`).
     summary_prompt: []const u8 = "",
+    /// Optional host-written open user requests ledger block appended to fold handoffs.
+    ledger: ?LedgerSource = null,
 };
 
 gpa: Allocator,
@@ -139,6 +146,7 @@ pub fn build_handoff(
     summary: []const u8,
     record_entries: []const []const u8,
     keep_tokens: u64,
+    ledger: []const u8,
 ) Allocator.Error![]u8 {
     const effective_keep = if (keep_tokens > 0) keep_tokens else DEFAULT_KEEP_TOKENS;
     var budget: usize = @intCast(@min(effective_keep * 4, std.math.maxInt(usize)));
@@ -152,6 +160,10 @@ pub fn build_handoff(
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, SUMMARY_HEAD);
     try out.appendSlice(arena, std.mem.trim(u8, summary, " \t\r\n"));
+    if (ledger.len > 0) {
+        try out.appendSlice(arena, "\n\n");
+        try out.appendSlice(arena, ledger);
+    }
 
     if (first < record_entries.len) {
         try out.appendSlice(arena, "\n\n");
@@ -336,11 +348,16 @@ fn handle_summary_line(self: *FoldController, line: []const u8) Allocator.Error!
                 const const_recs = try arena.alloc([]const u8, rec_slice.len);
                 for (rec_slice, 0..) |entry, i| const_recs[i] = entry;
 
+                const ledger = if (self.config.ledger) |src|
+                    try src.read_fn(src.context, arena)
+                else
+                    "";
                 const handoff = try build_handoff(
                     arena,
                     trimmed,
                     const_recs,
                     self.config.keep_tokens,
+                    ledger,
                 );
                 try self.set_staged_handoff(handoff);
                 try self.session.set_pending_handoff(handoff);
@@ -848,7 +865,19 @@ test "backend_fold: handoff format, threshold defaults, autocompact window and o
     // keep_tokens = 12 => 48 bytes budget => fits "User: recent one" (16) +
     // "Assistant: recent two" (21) = 37 <= 48,
     // drops "User: very old..." (50).
-    const handoff = try build_handoff(arena, "## Done\n- A", &records, 12);
+    const handoff = try build_handoff(arena, "## Done\n- A", &records, 12, "");
+    const with_ledger = try build_handoff(
+        arena,
+        "## Done\n- A",
+        &records,
+        12,
+        "Open user requests (verbatim, from the project db):\n#1 [open]: Ship it verbatim",
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        with_ledger,
+        "Open user requests (verbatim, from the project db):\n#1 [open]: Ship it verbatim",
+    ) != null);
     try testing.expect(std.mem.startsWith(u8, handoff, SUMMARY_HEAD));
     try testing.expect(std.mem.indexOf(u8, handoff, "## Done\n- A") != null);
     try testing.expect(std.mem.indexOf(u8, handoff, RECENT_HEAD) != null);
