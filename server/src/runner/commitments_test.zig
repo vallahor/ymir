@@ -598,3 +598,120 @@ test "commitment verb: worker role may add, file and check, but state changes ar
     );
     try testing.expectEqualStrings("ok", o_out);
 }
+
+test "commitment verb: worker add with run and file with run or state are refused" {
+    var fw: Fixture = undefined;
+    try fw.open(.worker, false);
+    defer fw.deinit();
+
+    const w_out = try fw.run(
+        \\local ok_add, msg_add = pcall(commitment, {
+        \\  add='Try own', kind='fix', source={review='yw_r'}, run='yw_worker',
+        \\})
+        \\assert(not ok_add, 'worker add with run must be refused')
+        \\local exp_add = 'commitment: only main and orchestrator sessions may set run on add; '
+        \\  .. 'ask your supervisor (msg) if you need one owned'
+        \\assert(msg_add == exp_add, tostring(msg_add))
+        \\assert(query{from='commitments'}.count == 0)
+        \\
+        \\local ok_fr, msg_fr = pcall(commitment, {
+        \\  file = {
+        \\    {text='Good', kind='fix', source={review='yw_r'}},
+        \\    {text='Owned', kind='fix', source={review='yw_r'}, run='yw_worker'},
+        \\  },
+        \\})
+        \\assert(not ok_fr, 'worker file with run must be refused')
+        \\assert(msg_fr == 'commitment: file[2]: unknown field "run"', tostring(msg_fr))
+        \\assert(query{from='commitments'}.count == 0)
+        \\
+        \\local ok_fs, msg_fs = pcall(commitment, {
+        \\  file = {
+        \\    {text='With state', kind='fix', source={review='yw_r'}, state='owned'},
+        \\  },
+        \\})
+        \\assert(not ok_fs, 'file with state must be refused')
+        \\assert(msg_fs == 'commitment: file[1]: unknown field "state"', tostring(msg_fs))
+        \\assert(query{from='commitments'}.count == 0)
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", w_out);
+
+    var fm: Fixture = undefined;
+    try fm.open(.main, false);
+    defer fm.deinit();
+
+    const m_out = try fm.run(
+        \\local ok_mr, msg_mr = pcall(commitment, {
+        \\  file = {
+        \\    {text='Main file run', kind='fix', source={review='yw_r'}, run='yw_main'},
+        \\  },
+        \\})
+        \\assert(not ok_mr, 'main file with run must be refused')
+        \\assert(msg_mr == 'commitment: file[1]: unknown field "run"', tostring(msg_mr))
+        \\
+        \\local c = commitment{
+        \\  add='Main owned', kind='feature', source={decision='d.md'}, run='yw_main',
+        \\}
+        \\assert(c.state == 'owned' and c.run == 'yw_main')
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", m_out);
+}
+
+test "commitment verb: drop cascades to parts, blocks part edits, and part demotes verified" {
+    var f: Fixture = undefined;
+    try f.open(.main, true);
+    defer f.deinit();
+
+    const out = try f.run(
+        \\local c1 = commitment{
+        \\  add='Drop me', kind='feature', source={decision='d.md'}, parts={'code', 'wiring'},
+        \\}
+        \\commitment{id=c1.id, part='code', state='merged', commit='sha_c'}
+        \\
+        \\-- Verified gate still refuses while a part is open.
+        \\local ok_v, msg_v = pcall(commitment, {
+        \\  id=c1.id, state='verified', commit='sha_c', test='zig build test',
+        \\})
+        \\assert(not ok_v)
+        \\local exp_v = 'commitment: #1 cannot be verified while parts are not verified: '
+        \\  .. 'code (merged), wiring (open)'
+        \\assert(msg_v == exp_v, tostring(msg_v))
+        \\
+        \\-- Drop cascades to all non-dropped parts and check stays ok.
+        \\local d = commitment{id=c1.id, state='dropped', reason='user dropped in msg_user1'}
+        \\assert(d.state == 'dropped' and d.by_user == true)
+        \\assert(d.parts[1].state == 'dropped' and d.parts[1].by_user == true)
+        \\assert(d.parts[1].reason == 'user dropped in msg_user1')
+        \\assert(d.parts[2].state == 'dropped' and d.parts[2].by_user == true)
+        \\assert(d.parts[2].reason == 'user dropped in msg_user1')
+        \\local chk1 = commitment{check=true}
+        \\assert(chk1.ok == true and #chk1.merged_unverified_parts == 0)
+        \\
+        \\-- Any part change on a dropped commitment is refused.
+        \\local ok_dp, msg_dp = pcall(commitment, {id=c1.id, part='code', state='open'})
+        \\assert(not ok_dp)
+        \\assert(msg_dp == 'commitment: #1 is dropped; its parts do not change', tostring(msg_dp))
+        \\
+        \\-- Part leaving verified demotes a verified parent to merged and check lists it.
+        \\local c2 = commitment{
+        \\  add='Demote me', kind='fix', source={decision='d2.md'}, parts={'code', 'wiring'},
+        \\}
+        \\commitment{id=c2.id, part='code', state='verified', commit='sha_c', test='t1'}
+        \\commitment{id=c2.id, part='wiring', state='verified', commit='sha_w', test='t2'}
+        \\local v2 = commitment{id=c2.id, state='verified', commit='sha_all', test='all'}
+        \\assert(v2.state == 'verified')
+        \\assert(commitment{check=true}.ok == true)
+        \\
+        \\local dem = commitment{id=c2.id, part='code', state='open'}
+        \\assert(dem.state == 'merged' and dem.commit == 'sha_all')
+        \\assert(dem.gate == nil or dem.gate == '')
+        \\assert(dem.parts[1].state == 'open' and dem.parts[2].state == 'verified')
+        \\local chk2 = commitment{check=true}
+        \\assert(chk2.ok == false and #chk2.merged_unverified == 1)
+        \\assert(chk2.merged_unverified[1].id == c2.id)
+        \\assert(chk2.merged_unverified[1].commit == 'sha_all')
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", out);
+}

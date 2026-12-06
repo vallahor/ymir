@@ -8727,6 +8727,11 @@ fn commitment_refused(
             }
             break :blk out.items;
         },
+        .parent_dropped => try arena.print(
+            "commitment: #{d} is dropped; its parts do not change",
+            .{id orelse 0},
+        ),
+        .file_open_only => "commitment: file creates only open commitments",
     };
     return .{ .text = text, .failed = true };
 }
@@ -8897,7 +8902,7 @@ fn commitment_file_call(
             };
         }
         const obj = elem.object;
-        const FileEntryField = enum { text, kind, source, parts, run };
+        const FileEntryField = enum { text, kind, source, parts };
         var it = obj.iterator();
         while (it.next()) |kv| {
             const k = kv.key_ptr.*;
@@ -8959,28 +8964,11 @@ fn commitment_file_call(
             }
         else
             &.{};
-        const run_str: []const u8 = if (obj.get("run")) |rv| blk: {
-            if (rv != .string) {
-                return .{
-                    .text = try arena.print("{s}run must be a string", .{prefix}),
-                    .failed = true,
-                };
-            }
-            const trimmed = std.mem.trim(u8, rv.string, " \t\r\n");
-            if (trimmed.len == 0) {
-                return .{
-                    .text = try arena.print("{s}run must not be empty", .{prefix}),
-                    .failed = true,
-                };
-            }
-            break :blk trimmed;
-        } else "";
         entries[i] = .{
             .text = text_val.string,
             .kind = kind,
             .source = source,
             .parts = parts,
-            .run = run_str,
         };
     }
 
@@ -9075,6 +9063,14 @@ fn commitment_call(
         else
             &.{};
         const run_str: []const u8 = if (args.run) |raw_run| blk: {
+            switch (coordination.coordinator.caller.role) {
+                .main, .orchestrator => {},
+                .oracle, .worker, .reviewer, .specialist, .consultant, .workflow => return .{
+                    .text = "commitment: only main and orchestrator sessions may set run on " ++
+                        "add; ask your supervisor (msg) if you need one owned",
+                    .failed = true,
+                },
+            }
             const trimmed = std.mem.trim(u8, raw_run, " \t\r\n");
             if (trimmed.len == 0) return .{
                 .text = "commitment: run must not be empty",

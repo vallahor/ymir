@@ -137,6 +137,8 @@ pub const Refusal = union(enum) {
     missing_field: []const u8,
     drop_requires_user_message,
     open_parts: []const Part,
+    parent_dropped,
+    file_open_only,
 };
 
 pub fn Result(comptime T: type) type {
@@ -452,6 +454,7 @@ pub fn file(db: Db, arena: Allocator, entries: []const New, now_ms: i64) Error!R
             .ok => |v| v,
             .refused => |r| return .{ .refused = r },
         };
+        if (cleaned[i].run.len > 0) return .{ .refused = .file_open_only };
     }
     try ensure(db);
     try db.exec("BEGIN IMMEDIATE");
@@ -521,11 +524,18 @@ pub fn set_state(
     now_ms: i64,
 ) Error!Result(void) {
     try ensure(db);
-    if (!try commitment_exists(db, id)) return .{ .refused = .no_commitment };
     const clean = switch (try validate_state(state, actor, session_db)) {
         .ok => |v| v,
         .refused => |r| return .{ .refused = r },
     };
+    try db.exec("BEGIN IMMEDIATE");
+    var committed = false;
+    defer if (!committed) {
+        db.exec("ROLLBACK") catch |err| {
+            std.log.warn("commitments: rollback failed in set_state: {t}", .{err});
+        };
+    };
+    if (!try commitment_exists(db, id)) return .{ .refused = .no_commitment };
     if (clean == .verified) {
         const parts = try list_parts(db, arena, id);
         var open_list: std.ArrayList(Part) = .empty;
@@ -537,22 +547,39 @@ pub fn set_state(
         }
     }
     const cols = state_cols(clean);
-    var stmt = try db.prepare(
-        "UPDATE commitment SET state_tag = ?1, run = ?2, branch = ?3, \"commit\" = ?4, " ++
-            "gate = ?5, test = ?6, reason = ?7, by_user = ?8, updated = ?9 WHERE id = ?10",
-    );
-    defer stmt.finalize();
-    try stmt.bind_text(1, cols.tag);
-    try stmt.bind_text(2, cols.run);
-    try stmt.bind_text(3, cols.branch);
-    try stmt.bind_text(4, cols.commit);
-    try stmt.bind_text(5, cols.gate);
-    try stmt.bind_text(6, cols.@"test");
-    try stmt.bind_text(7, cols.reason);
-    try stmt.bind_int(8, cols.by_user);
-    try stmt.bind_int(9, now_ms);
-    try stmt.bind_int(10, id);
-    _ = try stmt.step();
+    {
+        var stmt = try db.prepare(
+            "UPDATE commitment SET state_tag = ?1, run = ?2, branch = ?3, \"commit\" = ?4, " ++
+                "gate = ?5, test = ?6, reason = ?7, by_user = ?8, updated = ?9 WHERE id = ?10",
+        );
+        defer stmt.finalize();
+        try stmt.bind_text(1, cols.tag);
+        try stmt.bind_text(2, cols.run);
+        try stmt.bind_text(3, cols.branch);
+        try stmt.bind_text(4, cols.commit);
+        try stmt.bind_text(5, cols.gate);
+        try stmt.bind_text(6, cols.@"test");
+        try stmt.bind_text(7, cols.reason);
+        try stmt.bind_int(8, cols.by_user);
+        try stmt.bind_int(9, now_ms);
+        try stmt.bind_int(10, id);
+        _ = try stmt.step();
+    }
+    if (clean == .dropped) {
+        var pdrop = try db.prepare(
+            "UPDATE commitment_part SET state_tag = 'dropped', run = '', branch = '', " ++
+                "\"commit\" = '', gate = '', test = '', reason = ?1, by_user = ?2, " ++
+                "updated = ?3 WHERE commitment = ?4 AND state_tag != 'dropped'",
+        );
+        defer pdrop.finalize();
+        try pdrop.bind_text(1, cols.reason);
+        try pdrop.bind_int(2, cols.by_user);
+        try pdrop.bind_int(3, now_ms);
+        try pdrop.bind_int(4, id);
+        _ = try pdrop.step();
+    }
+    try db.exec("COMMIT");
+    committed = true;
     return .{ .ok = {} };
 }
 
@@ -566,7 +593,29 @@ pub fn set_part_state(
     now_ms: i64,
 ) Error!Result(void) {
     try ensure(db);
-    if (!try commitment_exists(db, id)) return .{ .refused = .no_commitment };
+    const clean = switch (try validate_state(state, actor, session_db)) {
+        .ok => |v| v,
+        .refused => |r| return .{ .refused = r },
+    };
+    const cols = state_cols(clean);
+    try db.exec("BEGIN IMMEDIATE");
+    var committed = false;
+    defer if (!committed) {
+        db.exec("ROLLBACK") catch |err| {
+            std.log.warn("commitments: rollback failed in set_part_state: {t}", .{err});
+        };
+    };
+    const parent_tag: StateTag = blk: {
+        var parent_stmt = try db.prepare(
+            "SELECT state_tag FROM commitment WHERE id = ?1 LIMIT 1",
+        );
+        defer parent_stmt.finalize();
+        try parent_stmt.bind_int(1, id);
+        if (!try parent_stmt.step()) return .{ .refused = .no_commitment };
+        break :blk std.meta.stringToEnum(StateTag, parent_stmt.column_text(0)) orelse
+            return error.Mismatch;
+    };
+    if (parent_tag == .dropped) return .{ .refused = .parent_dropped };
     {
         var check_stmt = try db.prepare(
             "SELECT 1 FROM commitment_part WHERE commitment = ?1 AND kind = ?2 LIMIT 1",
@@ -576,15 +625,6 @@ pub fn set_part_state(
         try check_stmt.bind_text(2, @tagName(part_kind));
         if (!try check_stmt.step()) return .{ .refused = .{ .no_part = part_kind } };
     }
-    const clean = switch (try validate_state(state, actor, session_db)) {
-        .ok => |v| v,
-        .refused => |r| return .{ .refused = r },
-    };
-    const cols = state_cols(clean);
-    try db.exec("BEGIN IMMEDIATE");
-    errdefer db.exec("ROLLBACK") catch |err| {
-        std.log.warn("commitments: rollback failed in set_part_state: {t}", .{err});
-    };
     {
         var stmt = try db.prepare(
             "UPDATE commitment_part SET state_tag = ?1, run = ?2, branch = ?3, \"commit\" = ?4, " ++
@@ -605,7 +645,16 @@ pub fn set_part_state(
         try stmt.bind_text(11, @tagName(part_kind));
         _ = try stmt.step();
     }
-    {
+    if (parent_tag == .verified and clean != .verified) {
+        var demote = try db.prepare(
+            "UPDATE commitment SET state_tag = 'merged', run = '', branch = '', gate = '', " ++
+                "test = '', reason = '', by_user = 0, updated = ?1 WHERE id = ?2",
+        );
+        defer demote.finalize();
+        try demote.bind_int(1, now_ms);
+        try demote.bind_int(2, id);
+        _ = try demote.step();
+    } else {
         var touch = try db.prepare("UPDATE commitment SET updated = ?1 WHERE id = ?2");
         defer touch.finalize();
         try touch.bind_int(1, now_ms);
@@ -613,6 +662,7 @@ pub fn set_part_state(
         _ = try touch.step();
     }
     try db.exec("COMMIT");
+    committed = true;
     return .{ .ok = {} };
 }
 
@@ -695,7 +745,7 @@ pub fn check(db: Db, arena: Allocator) Error!CheckReport {
             "SELECT p.commitment, p.kind, p.state_tag, p.run, p.branch, p.\"commit\", " ++
                 "p.gate, p.test, p.reason, p.by_user, p.created, p.updated, c.text, c.kind " ++
                 "FROM commitment_part p JOIN commitment c ON c.id = p.commitment " ++
-                "WHERE p.state_tag = 'merged' " ++
+                "WHERE p.state_tag = 'merged' AND c.state_tag != 'dropped' " ++
                 "ORDER BY p.commitment ASC, " ++
                 "CASE p.kind WHEN 'code' THEN 0 WHEN 'wiring' THEN 1 " ++
                 "WHEN 'bench' THEN 2 ELSE 3 END LIMIT ?1",
@@ -798,4 +848,29 @@ test "commitments store: unknown stored tag decodes as error.Mismatch" {
     try testing.expectError(error.Mismatch, get(raw, arena, 2));
     try testing.expectError(error.Mismatch, get(raw, arena, 3));
     try testing.expectError(error.Mismatch, get(raw, arena, 4));
+}
+
+test "commitments store: check excludes merged parts of a dropped commitment" {
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer db.close();
+    try ensure(db);
+
+    const added = try add(db, .{
+        .text = "Dropped parent",
+        .kind = .fix,
+        .source = .{ .decision = "d.md" },
+        .parts = &.{.code},
+    }, 100);
+    const id = added.ok;
+    try db.exec("UPDATE commitment SET state_tag = 'dropped', reason = 'r', by_user = 1");
+    try db.exec("UPDATE commitment_part SET state_tag = 'merged', \"commit\" = 'sha1'");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const report = try check(db, arena_state.allocator());
+    try testing.expectEqual(@as(usize, 0), report.unowned_open.len);
+    try testing.expectEqual(@as(usize, 0), report.merged_unverified.len);
+    try testing.expectEqual(@as(usize, 0), report.merged_unverified_parts.len);
+    _ = id;
 }
