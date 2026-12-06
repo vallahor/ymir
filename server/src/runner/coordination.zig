@@ -42,6 +42,7 @@ const Status = @import("../workers/status.zig");
 const limits_module = @import("../workers/limits.zig");
 const red_green_run = @import("red_green_run.zig");
 const housekeeping = @import("../workers/housekeeping.zig");
+const lane_report_module = @import("../workers/lane_report.zig");
 const worker_query = @import("../workers/query.zig");
 const peer = @import("../policy/peer.zig");
 const settings_layers = @import("../settings/layers.zig");
@@ -3462,10 +3463,12 @@ fn native_worker(
         limit,
         purge,
         cleanup,
+        lane,
     };
     const NativeArgs = struct {
         action: []const u8,
         id: []const u8 = "",
+        base: []const u8 = "",
         to: []const u8 = "",
         text: []const u8 = "",
         reason: []const u8 = "",
@@ -3559,6 +3562,7 @@ fn native_worker(
         .limit => return coordination.worker_limit(arena, args.max),
         .purge => return coordination.worker_purge(arena, args.dry),
         .cleanup => return coordination.cleanup_worker(arena, args.id),
+        .lane => return coordination.lane_report(arena, args.id, args.base),
     }
 }
 
@@ -4088,6 +4092,63 @@ fn send_steer(
     coordination.ring_of(target);
     coordination.ring_of(requests.SCHEDULER_BELL);
     return .{ .text = result };
+}
+
+/// worker{action="lane", id, base?}: bounded lane report built from git and the run row.
+fn lane_report(
+    coordination: *Coordination,
+    arena: Allocator,
+    id: []const u8,
+    base: []const u8,
+) Allocator.Error!catalog_module.Result {
+    if (id.len == 0) return refused(arena, "worker lane: id is required", .{});
+    const found = coordination.run_state(arena, id) catch |err|
+        return failed(arena, "worker lane", err);
+    const run = found.run orelse return refused(
+        arena,
+        "no worker {s}",
+        .{try link_module.quote_alloc(arena, id)},
+    );
+    const admitted = coordination.is_ancestor_of(arena, run.parent) catch |err|
+        return failed(arena, "worker lane", err);
+    if (!admitted) return refused(
+        arena,
+        "no worker {s}",
+        .{try link_module.quote_alloc(arena, id)},
+    );
+    return lane_report_module.build(arena, .{
+        .db = coordination.db,
+        .io = coordination.io,
+        .run = &run,
+        .base = base,
+    });
+}
+
+/// Caller is the parent or an ancestor of a run whose direct parent is `first_parent`.
+fn is_ancestor_of(
+    coordination: *Coordination,
+    arena: Allocator,
+    first_parent: []const u8,
+) !bool {
+    const caller = coordination.coordinator.caller;
+    var here: []const u8 = first_parent;
+    const depth_max: usize = 64;
+    for (0..depth_max) |_| {
+        if (here.len == 0) return false;
+        if (std.mem.eql(u8, here, caller.id)) return true;
+        if (caller.role == .main and caller.session.len > 0 and
+            std.mem.startsWith(u8, here, "sup:") and
+            std.mem.eql(u8, here["sup:".len..], caller.session))
+        {
+            return true;
+        }
+        var statement = try coordination.db.prepare("SELECT parent FROM run WHERE id = ?1");
+        defer statement.finalize();
+        try statement.bind_text(1, here);
+        if (!try statement.step()) return false;
+        here = try arena.dupe(u8, statement.column_text(0));
+    }
+    return false;
 }
 
 /// Run `id` has the caller as its parent.

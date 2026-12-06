@@ -155,7 +155,8 @@ test "quote refusal: worker refusals quote the action, id, plan and field" {
             .source = "return select(2, pcall(tools.worker, {action=" ++ LUA_VALUE ++ "}))",
             .text = "worker: unknown action \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\". " ++
                 "Actions: start, status, list, wait, steer, cancel, resume, give, link, " ++
-                "monitor, cleanup, limit, model, activity, brief, find, delete, orphans, purge.",
+                "monitor, cleanup, limit, model, activity, brief, find, delete, orphans, purge, " ++
+                "lane.",
         },
         .{
             .source = "return select(2, pcall(tools.worker_look, {action=" ++ LUA_VALUE ++ "}))",
@@ -670,4 +671,274 @@ test "user request: model drop/reject verifies quoted user message id against se
         opts,
     );
     try testing.expectEqualStrings("dropped:rejected", res.text);
+}
+
+fn lane_git(arena: Allocator, cwd: []const u8, args: []const []const u8) ![]const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{
+        "git",
+        "-C",
+        cwd,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "commit.gpgsign=false",
+    });
+    try argv.appendSlice(arena, args);
+    const out = try std.process.run(arena, testing.io, .{ .argv = argv.items });
+    if (!out.term.success()) return error.GitFailed;
+    return std.mem.trimEnd(u8, out.stdout, "\r\n");
+}
+
+fn lane_write(cwd: []const u8, rel: []const u8, body: []const u8) !void {
+    const dir = try std.Io.Dir.cwd().openDir(testing.io, cwd, .{});
+    defer dir.close(testing.io);
+    if (std.fs.path.dirname(rel)) |parent| {
+        try dir.createDirPath(testing.io, parent);
+    }
+    var file = try dir.createFile(testing.io, rel, .{ .truncate = true });
+    defer file.close(testing.io);
+    try file.writeStreamingAll(testing.io, body);
+}
+
+test "worker lane: reports tip, merged_base, tests, golden diff, checks, and base-moved next" {
+    const gpa = testing.allocator;
+    const worker_db = @import("../workers/db.zig");
+    const run_module = @import("../workers/run.zig");
+
+    var clock: clock_module.FakeClock = .{ .wall = 50_000 };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const rel_root = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const tmp_root = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, rel_root, arena);
+    const repo = try std.fmt.allocPrint(arena, "{s}/repo", .{tmp_root});
+    const wt = try std.fmt.allocPrint(arena, "{s}/wt_child", .{tmp_root});
+    try std.Io.Dir.cwd().createDirPath(testing.io, repo);
+
+    _ = try lane_git(arena, repo, &.{ "init", "-b", "main" });
+    try lane_write(repo, "testdata/sample_golden.txt", "line one\nold golden line\n");
+    try lane_write(
+        repo,
+        "foo_test.zig",
+        "const testing = @import(\"std\").testing;\n" ++
+            "test \"existing check\" {\n" ++
+            "    try testing.expectEqualStrings(\"old msg\", \"old msg\");\n" ++
+            "}\n",
+    );
+    _ = try lane_git(arena, repo, &.{ "add", "." });
+    _ = try lane_git(arena, repo, &.{ "commit", "-m", "initial" });
+
+    // Create child worktree on branch ymir/yw_child.
+    _ = try lane_git(arena, repo, &.{ "worktree", "add", "-b", "ymir/yw_child", wt, "main" });
+    try lane_write(wt, "testdata/sample_golden.txt", "line one\nnew golden line\n");
+    try lane_write(
+        wt,
+        "foo_test.zig",
+        "const testing = @import(\"std\").testing;\n" ++
+            "test \"existing check\" {\n" ++
+            "    try testing.expectEqualStrings(\"new msg\", \"new msg\");\n" ++
+            "}\n" ++
+            "test \"added lane test\" {\n" ++
+            "    try testing.expect(true);\n" ++
+            "}\n",
+    );
+    _ = try lane_git(arena, wt, &.{ "add", "." });
+    _ = try lane_git(arena, wt, &.{ "commit", "-m", "Add lane test and update golden" });
+    const tip = try lane_git(arena, wt, &.{ "rev-parse", "HEAD" });
+
+    var path_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &path_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_lane", .session = "s_lane", .cwd = repo, .role = .main },
+    });
+    defer coordination.deinit();
+
+    // Seed child run row and stored report checks.
+    const child: run_module.Run = .{
+        .id = "yw_child",
+        .parent = "sup:s_lane",
+        .name = "det-child",
+        .cwd = wt,
+        .wt_path = wt,
+        .wt_branch = "ymir/yw_child",
+        .wt_base = "main",
+        .state = .done,
+        .cause = .done,
+        .report = .pass,
+        .active_ms = 12_345,
+        .input = 1000,
+        .output = 250,
+        .cache_read = 500,
+        .cache_write = 100,
+        .created_ms = 1000,
+        .ended_ms = 40_000,
+    };
+    try worker_db.run_put(coordination.db, gpa, &child, "s_lane", "done");
+    try worker_db.result_put(
+        coordination.db,
+        "yw_child",
+        40_000,
+        "{\"status\":\"pass\",\"summary\":\"done\"," ++
+            "\"checks\":[{\"cmd\":\"zig build check\",\"exit\":0}]}",
+    );
+
+    // Seed an unrelated run in another tree to test admission refusal.
+    const stranger: run_module.Run = .{
+        .id = "yw_other",
+        .parent = "sup:other_session",
+        .name = "other",
+        .cwd = repo,
+        .state = .done,
+        .cause = .done,
+        .created_ms = 1000,
+    };
+    try worker_db.run_put(coordination.db, gpa, &stranger, "other_session", "");
+
+    var empty: u8 = 0;
+    const tools_catalog = try coordination.catalog(.{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    var stop: std.atomic.Value(bool) = .init(false);
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .coordination = coordination.helpers(),
+    };
+
+    // Case 1: merged_base=true, tip, test name, old/new golden lines, expectEqualStrings, checks.
+    const res1 = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return tools.worker{action='lane', id='yw_child'}",
+        options,
+    );
+    try testing.expect(!res1.failed);
+    try testing.expect(std.mem.indexOf(u8, res1.text, tip) != null);
+    try testing.expect(std.mem.indexOf(u8, res1.text, "merged_base: true") != null);
+    try testing.expect(std.mem.indexOf(u8, res1.text, "added lane test") != null);
+    try testing.expect(std.mem.indexOf(u8, res1.text, "-old golden line") != null);
+    try testing.expect(std.mem.indexOf(u8, res1.text, "+new golden line") != null);
+    try testing.expect(std.mem.indexOf(u8, res1.text, "zig build check") != null);
+
+    // Structured output check.
+    const res1_json = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "local r = tools.worker({action='lane', id='yw_child'}, {structured=true}); " ++
+            "return tostring(r.git.merged_base) .. ':' .. " ++
+            "tostring(r.git.in_base) .. ':' .. r.git.tip",
+        options,
+    );
+    const expected_structured = try std.fmt.allocPrint(arena, "true:false:{s}", .{tip});
+    try testing.expectEqualStrings(expected_structured, res1_json.text);
+
+    // Case 2: base moves after the branch -> merged_base=false and next says to merge base first.
+    try lane_write(repo, "base_only.txt", "base moved\n");
+    _ = try lane_git(arena, repo, &.{ "add", "base_only.txt" });
+    _ = try lane_git(arena, repo, &.{ "commit", "-m", "Advance main" });
+
+    const res2 = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return tools.worker{action='lane', id='yw_child'}",
+        options,
+    );
+    try testing.expect(!res2.failed);
+    try testing.expect(std.mem.indexOf(u8, res2.text, "merged_base: false") != null);
+    try testing.expect(std.mem.indexOf(u8, res2.text, "merge base into the lane first") != null);
+
+    // Case 3: unknown and non-own runs are refused with "no worker ...".
+    const res_unknown = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return select(2, pcall(tools.worker, {action='lane', id='yw_missing'}))",
+        options,
+    );
+    try testing.expectEqualStrings("no worker \"yw_missing\"", res_unknown.text);
+
+    const res_stranger = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return select(2, pcall(tools.worker, {action='lane', id='yw_other'}))",
+        options,
+    );
+    try testing.expectEqualStrings("no worker \"yw_other\"", res_stranger.text);
+
+    // Missing id is refused.
+    const res_no_id = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return select(2, pcall(tools.worker, {action='lane'}))",
+        options,
+    );
+    try testing.expectEqualStrings("worker lane: id is required", res_no_id.text);
+
+    // Explicit base= override works.
+    const res_base = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return tools.worker{action='lane', id='yw_child', base='main'}",
+        options,
+    );
+    try testing.expect(!res_base.failed);
+    try testing.expect(std.mem.indexOf(u8, res_base.text, tip) != null);
+
+    // Ancestor admission: grandchild run under yw_child is admitted by sup:s_lane.
+    const grand: run_module.Run = .{
+        .id = "yw_grand",
+        .parent = "yw_child",
+        .name = "grand",
+        .cwd = wt,
+        .wt_path = wt,
+        .wt_branch = "ymir/yw_child",
+        .wt_base = "main",
+        .state = .done,
+        .cause = .done,
+        .created_ms = 2000,
+    };
+    try worker_db.run_put(coordination.db, gpa, &grand, "s_lane", "");
+    const res_grand = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return tools.worker{action='lane', id='yw_grand'}",
+        options,
+    );
+    try testing.expect(!res_grand.failed);
+    try testing.expect(std.mem.indexOf(u8, res_grand.text, tip) != null);
+
+    // Case 4: lane tip merged into base -> in_base=true and next says already in base.
+    _ = try lane_git(arena, repo, &.{ "merge", "--no-ff", "ymir/yw_child", "-m", "Merge child" });
+    const res_merged = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return tools.worker{action='lane', id='yw_child'}",
+        options,
+    );
+    try testing.expect(!res_merged.failed);
+    try testing.expect(std.mem.indexOf(u8, res_merged.text, "in_base: true") != null);
+    try testing.expect(std.mem.indexOf(u8, res_merged.text, "already in base: clean up") != null);
 }
