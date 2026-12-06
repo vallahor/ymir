@@ -517,6 +517,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             if (run.state == .running) try out.add(.{ .kill = p.run });
             run.state = .sleeping;
             run.wait_kind = .paused;
+            run.wait_any_child = false;
             run.wait_until = 0;
             try run.set(actor.gpa, "wait_arg", "");
             if (p.reason.len != 0) try run.set(actor.gpa, "error", p.reason);
@@ -570,6 +571,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                     try run.set(actor.gpa, "resume_text", text);
                     run.resume_task = r.text.len != 0;
                     run.wait_kind = .none;
+                    run.wait_any_child = false;
                     if (run.told or run.released) run.retries = .{};
                     run.told = false;
                     run.released = false;
@@ -600,7 +602,8 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                         m.reply_to == call
                     else |_|
                         false,
-                .none, .worker, .children, .timer, .typed, .paused, .limit => false,
+                .children => run.wait_any_child,
+                .none, .worker, .timer, .typed, .paused, .limit => false,
             };
             if (wakes) try actor.wake(
                 m.run,
@@ -942,6 +945,18 @@ fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effec
         .done => |text| {
             run.retries = .{};
             try run.set(actor.gpa, "result", Run.first_line(text));
+            // A parent ending a turn without a report while children are still live sleeps
+            // until any child finishes or mail arrives, instead of terminating or nudging.
+            if (run.report == .none and run.cleanup == .none and actor.live_children(index) > 0) {
+                actor.entries.items[index].wait_mail_fingerprint = null;
+                run.state = .sleeping;
+                run.wait_kind = .children;
+                run.wait_any_child = true;
+                try run.set(actor.gpa, "wait_arg", "");
+                run.wait_until = 0;
+                try out.add(.{ .persist = index });
+                return;
+            }
             // Only a run that should end with report{} gets the nudge (04 §2.4).
             if (actor.config.nudge_report and run.report == .none and !run.nudged and
                 run.cleanup == .none and report_expected(run))
@@ -963,6 +978,7 @@ fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effec
             actor.entries.items[index].wait_mail_fingerprint = null;
             run.state = .sleeping;
             run.wait_kind = w.kind;
+            run.wait_any_child = false;
             try run.set(actor.gpa, "wait_arg", w.arg);
             run.wait_until = w.until_ms;
             try out.add(.{ .persist = index });
@@ -1004,6 +1020,7 @@ fn limit(
             if (run.state == .running) try out.add(.{ .kill = index });
             run.state = .sleeping;
             run.wait_kind = .limit;
+            run.wait_any_child = false;
             run.wait_until = now_ms + actor.config.limit_recheck_ms;
             try run.set(actor.gpa, "wait_arg", "");
             try run.set(actor.gpa, "error", reason);
@@ -1033,6 +1050,7 @@ fn limit_clear(actor: *Actor, index: u32) error{OutOfMemory}!void {
     assert(run.state == .queued);
     assert(run.wait_kind == .limit);
     run.wait_kind = .none;
+    run.wait_any_child = false;
     run.wait_until = 0;
     try run.set(actor.gpa, "error", "");
 }
@@ -1185,6 +1203,7 @@ fn fail(
             run.cause = cause;
             run.ended_ms = now_ms;
             run.wait_kind = .none;
+            run.wait_any_child = false;
             run.wait_until = 0;
             run.retry_at = @max(1, now_ms +| delay_ms);
             try out.add(.{ .persist = index });
@@ -1215,6 +1234,7 @@ fn requeue(actor: *Actor, index: u32) void {
     run.state = .queued;
     run.retry_at = 0;
     run.wait_kind = .none;
+    run.wait_any_child = false;
     run.wait_until = 0;
 }
 
@@ -1242,6 +1262,7 @@ fn wake_typed(actor: *Actor, ready: @FieldType(Msg, "typed_wake"), out: *Effects
     actor.requeue(ready.run);
     // The new process needs the delivery order, even if this wake used up the wait.
     run.wait_kind = .typed;
+    run.wait_any_child = false;
     if (ready.keep_wait) run.wait_until = deadline;
     try out.add(.{ .persist = ready.run });
 }
@@ -1265,6 +1286,7 @@ fn end(
     run.cause = cause;
     run.ended_ms = now_ms;
     run.wait_kind = .none;
+    run.wait_any_child = false;
     run.told = false;
     if (message.len != 0) try run.set(actor.gpa, "error", message);
     // Each end writes its resume note head; a fresh worker's brief shows it before any resume.
@@ -1372,13 +1394,15 @@ fn wake_parent(actor: *Actor, index: u32, out: *Effects) Error!void {
     if (waiting.state != .sleeping) return;
     const wakes = switch (waiting.wait_kind) {
         .worker => std.mem.eql(u8, waiting.wait_arg, run.id),
-        .children => actor.live_children(parent) == 0,
+        .children => waiting.wait_any_child or actor.live_children(parent) == 0,
         .none, .message, .reply, .timer, .typed, .paused, .limit => false,
     };
     if (wakes) try actor.wake(
         parent,
         if (waiting.wait_kind == .worker)
             .{ .worker_ended = waiting.wait_arg }
+        else if (waiting.wait_any_child and actor.live_children(parent) > 0)
+            .{ .worker_ended = run.id }
         else
             .children_ended,
         out,
@@ -2684,4 +2708,82 @@ test "workers actor: orchestrator continues once at step limit; a second in a ro
     try testing.expectEqual(State.failed, f.state(o));
     try testing.expectEqual(EndCause.step_limit, f.actor.get(o).cause);
     try testing.expect(f.has(.{ .end_notice = o }));
+}
+
+test "workers actor: parent ending turn without report while children live auto-sleeps" {
+    var f = Fixture.init(.{ .nudge_report = true });
+    defer f.deinit();
+
+    // (a) Orchestrator ending a plain-text turn without report while 2 children are live
+    // enters .sleeping with no end_notice and no nudge.
+    const o = try f.admit("yw_o", "sup:s1", .{});
+    f.actor.get(o).role = .orchestrator;
+    const c1 = try f.admit("yw_c1", "yw_o", .{});
+    const c2 = try f.admit("yw_c2", "yw_o", .{});
+    try f.send(.{ .turn_ended = .{ .run = o, .end = .{ .done = "dispatched workers" } } });
+    try testing.expectEqual(State.sleeping, f.state(o));
+    try testing.expectEqual(WaitKind.children, f.actor.get(o).wait_kind);
+    try testing.expect(!f.has(.{ .end_notice = o }));
+    try testing.expect(!f.has(.{ .nudge_notice = o }));
+    try testing.expect(!f.actor.get(o).nudged);
+
+    // (b) When 1 of 2 live children completes, the sleeping parent wakes immediately.
+    f.actor.get(c1).report = .pass;
+    try f.send(.{ .turn_ended = .{ .run = c1, .end = .{ .done = "c1 done" } } });
+    try f.send(.{ .told = .{ .run = c1 } });
+    try testing.expectEqual(State.running, f.state(o));
+    try testing.expect(std.mem.find(u8, f.actor.get(o).resume_text, "yw_c1 ended") != null);
+
+    // (c) Incoming mail wakes the auto-sleeping parent while c2 is still live.
+    try f.send(.{ .turn_ended = .{ .run = o, .end = .{ .done = "waiting on c2" } } });
+    try testing.expectEqual(State.sleeping, f.state(o));
+    try f.send(.{ .mail = .{ .run = o, .sender = "main" } });
+    try testing.expectEqual(State.running, f.state(o));
+    try testing.expect(std.mem.find(u8, f.actor.get(o).resume_text, "a message came") != null);
+
+    // (d) When c2 finishes, parent wakes; with 0 live children and report, it ends .done.
+    try f.send(.{ .turn_ended = .{ .run = o, .end = .{ .done = "still waiting on c2" } } });
+    try testing.expectEqual(State.sleeping, f.state(o));
+    f.actor.get(c2).report = .pass;
+    try f.send(.{ .turn_ended = .{ .run = c2, .end = .{ .done = "c2 done" } } });
+    try f.send(.{ .told = .{ .run = c2 } });
+    try testing.expectEqual(State.running, f.state(o));
+    f.actor.get(o).report = .pass;
+    try f.send(.{ .turn_ended = .{ .run = o, .end = .{ .done = "all done" } } });
+    try testing.expectEqual(State.done, f.state(o));
+    try testing.expect(f.has(.{ .end_notice = o }));
+
+    // (d2) Explicit done{} (report != .none) finishes .done even if a child is still live.
+    const p_done = try f.admit("yw_pd", "sup:s1", .{});
+    f.actor.get(p_done).role = .orchestrator;
+    _ = try f.admit("yw_pdc", "yw_pd", .{});
+    f.actor.get(p_done).report = .pass;
+    try f.send(.{ .turn_ended = .{ .run = p_done, .end = .{ .done = "explicit done" } } });
+    try testing.expectEqual(State.done, f.state(p_done));
+    try testing.expect(f.has(.{ .end_notice = p_done }));
+
+    // (e) Workflow parent and subagent/worker parent get the same auto-sleep guarantee.
+    const wf = try f.admit("yw_wf", "sup:s1", .{});
+    f.actor.get(wf).role = .workflow;
+    const wfc = try f.admit("yw_wfc", "yw_wf", .{});
+    try f.send(.{ .turn_ended = .{ .run = wf, .end = .{ .done = "step launched" } } });
+    try testing.expectEqual(State.sleeping, f.state(wf));
+    try testing.expect(!f.has(.{ .end_notice = wf }));
+    try testing.expect(!f.has(.{ .nudge_notice = wf }));
+    f.actor.get(wfc).report = .pass;
+    try f.send(.{ .turn_ended = .{ .run = wfc, .end = .{ .done = "wfc done" } } });
+    try f.send(.{ .told = .{ .run = wfc } });
+    try testing.expectEqual(State.running, f.state(wf));
+
+    const sub = try f.admit("yw_sub", "sup:s1", .{});
+    f.actor.get(sub).role = .worker;
+    const subc = try f.admit("yw_subc", "yw_sub", .{});
+    try f.send(.{ .turn_ended = .{ .run = sub, .end = .{ .done = "delegated" } } });
+    try testing.expectEqual(State.sleeping, f.state(sub));
+    try testing.expect(!f.has(.{ .end_notice = sub }));
+    try testing.expect(!f.has(.{ .nudge_notice = sub }));
+    f.actor.get(subc).report = .pass;
+    try f.send(.{ .turn_ended = .{ .run = subc, .end = .{ .done = "subc done" } } });
+    try f.send(.{ .told = .{ .run = subc } });
+    try testing.expectEqual(State.running, f.state(sub));
 }

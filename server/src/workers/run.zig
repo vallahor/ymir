@@ -1028,6 +1028,8 @@ pub const Run = struct {
     wait_arg: []const u8 = "",
     /// A timer's end or the wait's timeout; 0: none.
     wait_until: i64 = 0,
+    /// True when `.children` sleep began automatically at turn end (wakes on any child or mail).
+    wait_any_child: bool = false,
     /// A failed run that will resume at or after this time; 0: no pending resume.
     retry_at: i64 = 0,
     window_at: i64 = 0,
@@ -1279,6 +1281,7 @@ test "workers run: the row round trips with enum names, an unknown name is refus
     try run.set(gpa, "task", "do it");
     run.state = .sleeping;
     run.wait_kind = .reply;
+    run.wait_any_child = true;
     run.cause = .overload;
     run.retries.counts[@backingInt(EndCause.overload)] = 1;
     defer run.deinit(gpa);
@@ -1298,6 +1301,7 @@ test "workers run: the row round trips with enum names, an unknown name is refus
     defer back.deinit(gpa);
     try testing.expectEqual(State.sleeping, back.state);
     try testing.expectEqual(WaitKind.reply, back.wait_kind);
+    try testing.expect(back.wait_any_child);
     try testing.expectEqualStrings("do it", back.task);
     try testing.expectEqual(@as(u8, 1), back.retries.counts[@backingInt(EndCause.overload)]);
     // A row written with a string of counts still decodes.
