@@ -155,21 +155,21 @@ pub const Probe = struct {
 /// Maximum automatic failover rotations for a single worker run.
 pub const FAILOVER_ROTATIONS_MAX: u8 = 8;
 
-/// Optional resolver returning a Net's high-level routing intent for a worker run.
+/// Optional resolver returning a workflow's high-level routing intent for a worker run.
 /// Never touches raw API keys or slot IDs.
-pub const NetIntentResolver = struct {
+pub const RoutingIntentResolver = struct {
     context: *anyopaque,
     resolve_fn: *const fn (
         context: *anyopaque,
         arena: std.mem.Allocator,
         run: *const Run,
-    ) error{OutOfMemory}!?credential_pool.NetRoutingIntent,
+    ) error{OutOfMemory}!?credential_pool.RoutingIntent,
 
     pub fn resolve(
-        resolver: NetIntentResolver,
+        resolver: RoutingIntentResolver,
         arena: std.mem.Allocator,
         run: *const Run,
-    ) error{OutOfMemory}!?credential_pool.NetRoutingIntent {
+    ) error{OutOfMemory}!?credential_pool.RoutingIntent {
         return resolver.resolve_fn(resolver.context, arena, run);
     }
 };
@@ -178,10 +178,10 @@ pub const NetIntentResolver = struct {
 pub const Failover = struct {
     pool: *credential_pool.CredentialPool,
     policy: *const credential_pool.SettingsRoutingPolicy,
-    /// Optional default batch for workers without a Net routing intent.
+    /// Optional default batch for workers without a workflow routing intent.
     default_batch: []const u8 = "",
-    /// Optional per-run Net routing intent resolver (clamped by `policy.safety_cap`).
-    net_intent: ?NetIntentResolver = null,
+    /// Optional per-run workflow routing intent resolver (clamped by `policy.safety_cap`).
+    routing_intent: ?RoutingIntentResolver = null,
     /// Maximum automatic model/effort rotations for one worker run.
     max_rotations: u8 = FAILOVER_ROTATIONS_MAX,
 };
@@ -2234,7 +2234,7 @@ fn format_exhausted_targets(
     arena: std.mem.Allocator,
     pool: *credential_pool.CredentialPool,
     policy: *const credential_pool.SettingsRoutingPolicy,
-    net_intent: ?*const credential_pool.NetRoutingIntent,
+    routing_intent: ?*const credential_pool.RoutingIntent,
     ex: credential_pool.Exhausted,
     dropped_by_cap: u32,
     now_ms: i64,
@@ -2246,7 +2246,7 @@ fn format_exhausted_targets(
 
     var targets: [credential_pool.FAILOVER_TARGETS_MAX]credential_pool.FailoverTarget = undefined;
     var targets_len: usize = 0;
-    if (net_intent) |intent| {
+    if (routing_intent) |intent| {
         if (intent.preferred_targets.len > 0) {
             for (intent.preferred_targets) |pref| {
                 if (targets_len >= targets.len) break;
@@ -2354,7 +2354,7 @@ fn try_failover(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var resolved_intent: ?credential_pool.NetRoutingIntent = if (cfg.net_intent) |resolver|
+    var resolved_intent: ?credential_pool.RoutingIntent = if (cfg.routing_intent) |resolver|
         try resolver.resolve(arena, run)
     else
         null;
@@ -2408,8 +2408,8 @@ fn try_failover(
         } else |_| {}
     }
 
-    const intent_ptr: ?*const credential_pool.NetRoutingIntent = if (resolved_intent) |*ni|
-        ni
+    const intent_ptr: ?*const credential_pool.RoutingIntent = if (resolved_intent) |*ri|
+        ri
     else
         null;
     var routing = credential_pool.resolve_routing(
@@ -4435,19 +4435,19 @@ test "workers scheduler: failover rotates on login within SafetyCap without esca
             _: *anyopaque,
             arena: std.mem.Allocator,
             _: *const Run,
-        ) error{OutOfMemory}!?credential_pool.NetRoutingIntent {
-            const specs = [_][]const u8{
-                "antigravity:claude-sonnet-4-6@medium",
-                "openai-chatgpt:gpt-5.4@xhigh",
-                "openai-chatgpt:gpt-5.4@medium",
+        ) error{OutOfMemory}!?credential_pool.RoutingIntent {
+            return credential_pool.routing_intent_from_spec(arena, .{
+                .batch = "impl-med",
+                // Workflow asks for xhigh first (dropped by SafetyCap), then medium.
+                .target_specs = &.{
+                    "antigravity:claude-sonnet-4-6@medium",
+                    "openai-chatgpt:gpt-5.4@xhigh",
+                    "openai-chatgpt:gpt-5.4@medium",
+                },
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
             };
-            const prefs = try arena.alloc(credential_pool.NetTargetPreference, specs.len);
-            for (specs, 0..) |raw, i| {
-                var pref = credential_pool.parse_net_target_spec(raw) catch return null;
-                if (pref.batch.len == 0) pref.batch = "impl-med";
-                prefs[i] = pref;
-            }
-            return .{ .batch = "impl-med", .preferred_targets = prefs };
         }
     };
     var dummy_ctx: u8 = 0;
@@ -4458,7 +4458,7 @@ test "workers scheduler: failover rotates on login within SafetyCap without esca
         .failover = .{
             .pool = &pool,
             .policy = &policy,
-            .net_intent = .{ .context = &dummy_ctx, .resolve_fn = IntentCtx.resolve },
+            .routing_intent = .{ .context = &dummy_ctx, .resolve_fn = IntentCtx.resolve },
         },
     });
     defer s.deinit();
