@@ -69,10 +69,11 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "plan=ID: another plan." },
     .{ "start", "start{task:string, " ++
         "kind?:\"code\"|\"fix\"|\"review\"|\"investigate\"|\"design\"|\"docs\"|\"integrate\", " ++
+        "agent?:\"worker\"|\"supervisor\", " ++
         "step?:integer, of?:string, scout?|scout_skip?:string, plan?, " ++
         "name?:string (2-5 words), model?, effort?, " ++
-        "worktree?:boolean, lessons?} -> {run:string, text}: starts a worker (tools.worker " ++
-        "start); a refusal raises." },
+        "worktree?:boolean, lessons?} -> {run:string, text}: starts a worker or supervisor " ++
+        "(tools.worker start); a refusal raises." },
     .{ "done", "done{status:\"pass\"|\"issues\"|\"blocked\", summary:string, checks?:({cmd, exit}|{n, " ++
         "pass, note?})[], issues?, not_checked?, red_green?} -> {..., line}: your own work " ++
         "ends (report{}); it never closes a step." },
@@ -81,8 +82,10 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "ended:boolean, next_step:integer, next_owner:string, text}: the owner closes a " ++
         "step. Refused: no step=, a worker's own step (done{} ends its work), a {cmd, exit} " ++
         "for a step with more open criteria (the refusal names them)." },
-    .{ "review", "review{verdict:\"approve\"|\"changes\", text:string, step?:integer, plan?} -> {verdict, " ++
-        "text}: the verdict entry; approve never closes the step." },
+    .{ "review", "review{verdict:\"approve\"|\"changes\", text?:string (optional only with " ++
+        "run= and no plan), step?:integer, plan?, run?:string} -> {verdict, text}: the " ++
+        "verdict entry; approve never closes the step. review{verdict, text, step?, " ++
+        "run=ID} works without a plan." },
     .{ "msg", "msg{to?:string (default: your parent), text:string, call?:boolean, reply?:integer, " ++
         "urgent?:boolean} -> {resumed?:string, text}: to an ended child of yours resumes it " ++
         "with the text (resumed is its id)." },
@@ -125,14 +128,16 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "wait_mail", "wait_mail{seconds?:number, call?:integer} -> mail text, or nil and the text after " ++
         "the time (untimed, default 30, max 120); call=N: only the answer to your call #N " ++
         "(msg call returns at once)." },
-    .{ "wait_workers", "wait_workers{ids:string[], seconds?:number} -> {[id]={id, " ++
+    .{ "wait_workers", "wait_workers{ids:string[], mail?:boolean, seconds?:number} -> " ++
+        "{[id]={id, " ++
         "state:\"ended\"|\"waiting\"|\"running\"|\"timeout\", " ++
         "phase:\"queued\"|\"running\"|\"idle\"|\"blocked\"|\"done\"|\"failed\", reason:string (e.g. " ++
         "\"no_report\", \"waiting_lock\", \"provider\"), next?:string (what you can do), " ++
         "since:number (ms), report?:string (final text), verdict?:\"approve\"|\"changes\"|\"none\" " ++
         "(a review run's; \"none\": it ended with no verdict entry, its report is no " ++
         "approval), verdict_by?:string (who recorded it), result?:table (its report{}, ended " ++
-        "only; nil without one), text:string}, notice?:string}: notice (e.g. \"A call from " ++
+        "only; nil without one), text:string}, notice?:string, " ++
+        "woke_by?:\"run\"|\"mail\"|\"timeout\", mail?:string}: notice (e.g. \"A call from " ++
         "w2\"): actionable mail ended the wait; it is data, not an error, the workers may " ++
         "still run, the later ids carry their status without a wait, the mail joins your " ++
         "conversation when the script ends, and a later wait in the same script raises." },
@@ -148,7 +153,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "kind?:\"code\"|\"fix\"|\"review\"|\"investigate\"|\"design\"|\"docs\"|\"integrate\", " ++
         "name?, model?, " ++
         "effort?:\"off\"|\"minimal\"|\"low\"|\"medium\"|\"high\"|\"xhigh\" (wins over a model :suffix), " ++
-        "plan?:integer, step?:integer, worktree?:boolean, of?, agent?, metadata?, " ++
+        "plan?:integer, step?:integer, worktree?:boolean, of?, " ++
+        "agent?:\"worker\"|\"supervisor\", metadata?, " ++
         "scout_skip?:string (nonempty justification for a task with no checkout source; " ++
         "refused when the task names checkout files. With neither scout nor scout_skip, start " ++
         "runs the scout of the files the task names; a task that names none needs one of the " ++
@@ -660,7 +666,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "review", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "verdict", "text", "step", "plan" },
+            .fields = &.{ "verdict", "text", "step", "plan", "run" },
             .required = &.{"verdict"},
         },
     } } },
@@ -679,7 +685,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "start", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",       "kind", "step",  "plan",   "of",       "scout",
+                "task",       "kind", "agent", "step",   "plan",     "of",      "scout",
                 "scout_skip", "name", "model", "effort", "worktree", "lessons",
             },
             .required = &.{"task"},
@@ -733,7 +739,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "wait", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "ids", "seconds" },
+            .fields = &.{ "ids", "mail", "seconds" },
             .required = &.{"ids"},
         },
         .{
@@ -749,7 +755,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "wait_workers", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "ids", "seconds" },
+            .fields = &.{ "ids", "mail", "seconds" },
             .required = &.{},
         },
     } } },
@@ -761,7 +767,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "worker", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "id", "cancel", "model", "effort", "brief", "name" },
+            .fields = &.{ "id", "cancel", "force", "reason", "model", "effort", "brief", "name" },
             .required = &.{"id"},
         },
     } } },

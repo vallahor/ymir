@@ -1016,7 +1016,14 @@ fn msg(
 
 /// Resolve a run by ID first, then by the name of a live run. Session addresses pass through.
 fn msg_recipient(coordination: *Coordination, arena: Allocator, to: []const u8) !?[]const u8 {
-    if (std.mem.eql(u8, to, "supervisor")) return coordination.parent_of(arena);
+    if (std.meta.stringToEnum(Coordinator.RecipientAlias, to)) |alias| {
+        return Coordinator.resolve_alias(
+            coordination.db,
+            arena,
+            coordination.coordinator.caller.id,
+            alias,
+        );
+    }
     if (std.mem.startsWith(u8, to, "sup:")) return to;
     if (std.mem.eql(u8, to, Coordinator.EVERYONE)) return to;
     var statement = try coordination.db.prepare(
@@ -1085,6 +1092,7 @@ const ForwardArgs = union(enum) {
     start: struct {
         task: []const u8,
         kind: ?[]const u8 = null,
+        agent: ?[]const u8 = null,
         step: u32,
         of: []const u8,
         scout: ?std.json.Value,
@@ -1411,6 +1419,7 @@ const REVIEWER_STARTS = "start refused: a reviewer starts no workers; it reviews
 const StartArgs = struct {
     task: ?[]const u8 = null,
     kind: ?[]const u8 = null,
+    agent: []const u8 = "",
     step: u32 = 0,
     plan: i64 = 0,
     of: []const u8 = "",
@@ -1537,6 +1546,7 @@ fn start(
     const result = try coordination.forward(arena, .{ .start = .{
         .task = task,
         .kind = args.kind,
+        .agent = if (args.agent.len > 0) args.agent else null,
         .step = args.step,
         .of = args.of,
         .scout = args.scout,
@@ -2334,15 +2344,19 @@ fn criteria_refusal(
     return .{ .text = text.written(), .failed = true };
 }
 
-const ReviewArgs = struct { verdict: []const u8 = "", text: []const u8 = "", step: u32 =
-    0,
-    plan: i64 = 0 };
+const ReviewArgs = struct {
+    verdict: []const u8 = "",
+    text: []const u8 = "",
+    step: u32 = 0,
+    plan: i64 = 0,
+    run: []const u8 = "",
+};
 /// The verdicts review{} takes. The word stays a text in ReviewArgs: an unknown word gets
 /// the review refusal, not the refusal of bad arguments.
-const Verdict = enum { approve, changes };
+const Verdict = branch_ledger.Verdict;
 
-/// review{verdict, text, step}: a verdict entry on a step; approve does not close the
-/// step. details: {verdict, text}.
+/// review{verdict, text?, step?, plan?, run?}: a verdict on a plan step and/or branch row.
+/// With `run=ID`, works without a plan. Approve does not close a step.
 fn review(
     coordination: *Coordination,
     arena: Allocator,
@@ -2356,7 +2370,7 @@ fn review(
         .string => |text| text,
         else => "",
     } else "";
-    const verdict = std.meta.stringToEnum(Verdict, word) orelse return .{
+    const verdict = Verdict.parse(word) catch return .{
         .text = "review: verdict is \"approve\" or \"changes\": " ++
             "review{verdict=\"approve\", text=\"...\", step=N}",
         .failed = true,
@@ -2365,23 +2379,85 @@ fn review(
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     }) catch |err| return bad_args(arena, .review, err);
+    const run_id = std.mem.trim(u8, args.run, " \t\r\n");
+    const caller_id = coordination.coordinator.caller.id;
+    if (run_id.len > 0) {
+        if (std.mem.eql(u8, run_id, caller_id)) {
+            return .{
+                .text = try arena.print(
+                    "review: run {s} cannot file a verdict on itself",
+                    .{run_id},
+                ),
+                .failed = true,
+            };
+        }
+        const existing = branch_ledger.get(coordination.db, arena, run_id) catch |err|
+            return branch_review_failed(arena, run_id, err);
+        if (existing == null) {
+            return .{
+                .text = try arena.print("review: no branch row for run {s}", .{run_id}),
+                .failed = true,
+            };
+        }
+    }
     if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
     coordination.use_plan(args.plan) catch |err| return failed(arena, "review", err);
+    const has_plan = coordination.coordinator.caller.plan != 0;
+    const is_reviewer = coordination.coordinator.caller.role == .reviewer;
+    const effective_step: u32 = if (args.step > 0)
+        args.step
+    else if (has_plan and run_id.len > 0)
+        coordination.resolve_review_step(
+            coordination.coordinator.caller.plan,
+            run_id,
+        ) catch |err| return failed(arena, "review", err)
+    else
+        0;
+    const write_plan = run_id.len == 0 or effective_step > 0 or (!has_plan and is_reviewer);
+    if (!write_plan) {
+        const updated = branch_ledger.set_verdict(
+            coordination.db,
+            run_id,
+            verdict,
+            caller_id,
+            args.text,
+        ) catch |err| return branch_review_failed(arena, run_id, err);
+        if (!updated) {
+            return .{
+                .text = try arena.print("review: no branch row for run {s}", .{run_id}),
+                .failed = true,
+            };
+        }
+        const summary = try arena.print("review {t} recorded on branch {s}", .{ verdict, run_id });
+        return with_text(arena, .{ .text = summary }, .{ .reviewed = .{
+            .verdict = verdict,
+            .text = summary,
+        } });
+    }
     if (std.mem.trim(u8, args.text, " \t\r\n").len == 0) {
         return .{ .text = "plan: entry text is empty", .failed = true };
     }
     var result = try coordination.forward(arena, .{ .review = .{
         .verdict = verdict,
         .text = args.text,
-        .step = args.step,
+        .step = effective_step,
         .plan = args.plan,
     } });
     if (result.failed) return result;
+    if (run_id.len > 0) {
+        _ = branch_ledger.set_verdict(
+            coordination.db,
+            run_id,
+            verdict,
+            caller_id,
+            args.text,
+        ) catch |err| return branch_review_failed(arena, run_id, err);
+    }
     switch (verdict) {
         .approve => {
             var step_buffer: [16]u8 = undefined;
-            const step = if (args.step > 0)
-                std.mem.print(&step_buffer, "{d}", .{args.step}) catch unreachable
+            const step = if (effective_step > 0)
+                std.mem.print(&step_buffer, "{d}", .{effective_step}) catch unreachable
             else
                 "N";
             result.text = try arena.print("{s}\nApprove records the verdict; it does " ++
@@ -2398,6 +2474,43 @@ fn review(
     } });
 }
 
+/// Resolves the plan step for `review{run=ID}` when a plan is open and `step=` was omitted:
+/// uses `run_id`'s own step on `plan_id`, else 0 (no plan entry).
+fn resolve_review_step(
+    coordination: *Coordination,
+    plan_id: i64,
+    run_id: []const u8,
+) !u32 {
+    if (run_id.len == 0 or plan_id == 0) return 0;
+    var stmt = try coordination.db.prepare("SELECT plan, step FROM run WHERE id = ?1");
+    defer stmt.finalize();
+    try stmt.bind_text(1, run_id);
+    if (try stmt.step()) {
+        const run_plan = std.fmt.parseInt(i64, stmt.column_text(0), 10) catch 0;
+        const run_step = stmt.column_int(1);
+        if (run_plan == plan_id and run_step > 0) return @intCast(run_step);
+    }
+    return 0;
+}
+
+fn branch_review_failed(
+    arena: Allocator,
+    run_id: []const u8,
+    err: branch_ledger.Error,
+) Allocator.Error!catalog_module.Result {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.SelfVerdict => .{
+            .text = try arena.print("review: run {s} cannot file a verdict on itself", .{run_id}),
+            .failed = true,
+        },
+        else => .{
+            .text = try arena.print("review: database error ({t})", .{err}),
+            .failed = true,
+        },
+    };
+}
+
 const STEER_NOTE = "A steer message came during this wait. End this script now: " ++
     "the message joins your conversation at your next step.";
 
@@ -2411,6 +2524,8 @@ fn steer_pending(coordination: *Coordination) db_module.Error!bool {
 const WAIT_DEFAULT_MS = helpers_module.WAIT_DEFAULT_MS;
 /// The longest one bell wait of wait{}: then the rows are read again.
 const WAIT_SLICE_MS: i64 = 500;
+
+const WaitWake = enum { run, mail, timeout };
 
 const WaitArgs = struct { ids: ?std.json.Value = null, mail: bool = false, seconds: ?f64 =
     null,
@@ -2450,8 +2565,8 @@ fn wait_helper(
             .failed = true,
         },
     } else &.{};
-    // Given ids, even none, wait for runs: wait{ids={}} gives an empty table.
-    if (args.mail or args.ids == null) return coordination.wait_mail(
+    // No ids (or empty ids with mail=true) waits for mail; wait{ids={}} gives an empty table.
+    if (args.ids == null or (args.mail and ids.len == 0)) return coordination.wait_mail(
         arena,
         args.call,
         wait_ms,
@@ -2467,6 +2582,7 @@ fn wait_helper(
     var notice: []const u8 = "";
     var outcome: WaitOutcome = .{};
     var fingerprint: ?MailFingerprint = null;
+    var any_ended = false;
     const scope = coordination.coordinator.wait_scope;
     for (ids) |item| {
         const id = switch (item) {
@@ -2540,6 +2656,7 @@ fn wait_helper(
             const receipt = try coordination.coordinator.net_worker(arena, id, false);
             if (receipt.failed) return receipt;
             const end = net_ended(state);
+            if (end) any_ended = true;
             const shown = if (end) receipt.text else try arena.print(
                 "{s}\n\nNo end after {d} s: you get a message when it ends.",
                 .{ receipt.text, @divTrunc(wait_ms, 1000) },
@@ -2566,6 +2683,7 @@ fn wait_helper(
                 .targets_json = targets_json,
                 .deadline_ms = deadline orelse admitted_ms +| wait_ms,
                 .active_until_ms = active_until orelse admitted_ms +| wait_ms,
+                .any_mail = args.mail,
             }, &fingerprint, &outcome, stop) catch |err| return failed(arena, "wait", err);
         if (view == .wait) notice = outcome.notice;
         if (ended.steered) return .{ .text = STEER_NOTE, .failed = true };
@@ -2581,6 +2699,7 @@ fn wait_helper(
             if (view == .wait) notice else "",
             outcome.saved,
         ) catch |err| return failed(arena, "wait", err);
+        if (shown.ended) any_ended = true;
         const report: ?[]const u8 = if (shown.ended) report: {
             const cut = std.mem.find(u8, shown.text, "\n\n") orelse break :report "";
             break :report shown.text[cut + 2 ..];
@@ -2619,6 +2738,40 @@ fn wait_helper(
         std.json.Stringify.value(notice, .{}, &out.writer) catch return error.OutOfMemory;
         text.writer.writeAll(notice) catch return error.OutOfMemory;
     }
+    var mail_taken = false;
+    if (args.mail) {
+        const woke_by: WaitWake = if (outcome.event != null and !outcome.matched)
+            .mail
+        else if (any_ended)
+            .run
+        else
+            .timeout;
+        out.writer.writeAll(",\"woke_by\":") catch return error.OutOfMemory;
+        std.json.Stringify.value(@tagName(woke_by), .{}, &out.writer) catch
+            return error.OutOfMemory;
+        if (woke_by == .mail) {
+            var mail_fp: ?MailFingerprint = null;
+            const took = coordination.poll_mail_wait(arena, .{
+                .call = args.call,
+                .explicit = true,
+                .duration_ms = 0,
+                .deadline_ms = 0,
+            }, &mail_fp, false) catch |err| return failed(arena, "wait", err);
+            if (took) |reply| {
+                if (reply.failed) return reply.result();
+                if (reply.mail_taken) {
+                    mail_taken = true;
+                    out.writer.writeAll(",\"mail\":") catch return error.OutOfMemory;
+                    std.json.Stringify.value(reply.text, .{}, &out.writer) catch
+                        return error.OutOfMemory;
+                    if (text.written().len > 0) {
+                        text.writer.writeByte('\n') catch return error.OutOfMemory;
+                    }
+                    text.writer.writeAll(reply.text) catch return error.OutOfMemory;
+                }
+            }
+        }
+    }
     out.writer.writeByte('}') catch return error.OutOfMemory;
     var details = out.written();
     if (ids.len > 0) {
@@ -2633,7 +2786,7 @@ fn wait_helper(
             typed[0 .. typed.len - 1], ",", details[1..],
         });
     }
-    return .{ .text = text.written(), .details_json = details };
+    return .{ .text = text.written(), .details_json = details, .mail_taken = mail_taken };
 }
 
 fn wait_workers(
@@ -3370,6 +3523,7 @@ fn native_worker(
         wait,
         status,
         cancel,
+        give,
         model,
         brief,
         activity,
@@ -3379,8 +3533,12 @@ fn native_worker(
     const NativeArgs = struct {
         action: []const u8,
         id: []const u8 = "",
+        to: []const u8 = "",
         text: []const u8 = "",
+        reason: []const u8 = "",
+        force: bool = false,
         timeout: ?f64 = null,
+        mail: bool = false,
         max: i64 = 0,
         dry: bool = true,
     };
@@ -3430,17 +3588,28 @@ fn native_worker(
             }
             const payload = try std.json.Stringify.valueAlloc(arena, .{
                 .ids = &.{args.id},
+                .mail = args.mail,
                 .seconds = args.timeout,
             }, .{ .emit_null_optional_fields = false });
             const stopped: std.atomic.Value(bool) = .init(false);
             return coordination.wait_helper(arena, payload, coordination.coordinator.stop orelse
                 &stopped);
         },
+        .give => return coordination.give_worker(arena, args.id, args.to),
         .status, .cancel, .model, .brief => {
             var legacy: WorkerArgs = .{};
             legacy.id = .{ .string = args.id };
             legacy.cancel = action == .cancel;
             legacy.brief = action == .brief;
+            if (action == .cancel) {
+                legacy.force = args.force;
+                legacy.reason = if (args.reason.len > 0)
+                    args.reason
+                else if (!args.force)
+                    args.text
+                else
+                    "";
+            }
             if (action == .model) {
                 legacy.model = "";
                 if (input.object.get("model")) |item| {
@@ -3626,11 +3795,50 @@ fn main_plan_id(coordination: *Coordination) db_module.Error!i64 {
 const WorkerArgs = struct {
     id: std.json.Value = .null,
     cancel: bool = false,
+    force: bool = false,
+    reason: []const u8 = "",
     model: ?[]const u8 = null,
     effort: ?[]const u8 = null,
     brief: bool = false,
     name: ?[]const u8 = null,
 };
+
+fn give_worker(
+    coordination: *Coordination,
+    arena: Allocator,
+    id: []const u8,
+    to: []const u8,
+) Allocator.Error!catalog_module.Result {
+    if (id.len == 0) return refused(arena, "worker give: id is required", .{});
+    if (to.len == 0) return refused(arena, "worker give: to is required", .{});
+    const found = coordination.run_state(arena, id) catch |err|
+        return failed(arena, "worker give", err);
+    if (found.state == null) return refused(
+        arena,
+        "no worker {s}",
+        .{try link_module.quote_alloc(arena, id)},
+    );
+    const target = coordination.run_state(arena, to) catch |err|
+        return failed(arena, "worker give", err);
+    if (target.state == null) return refused(
+        arena,
+        "no worker {s}",
+        .{try link_module.quote_alloc(arena, to)},
+    );
+    const reply = request(coordination, arena, .{
+        .kind = .give,
+        .id = found.id,
+        .to = target.id,
+    }) catch |err| switch (err) {
+        error.NoReply => return .{
+            .text = "worker: the session host's worker scheduler did not answer",
+            .failed = true,
+        },
+        else => return failed(arena, "worker give", err),
+    };
+    if (!reply.ok) return refused(arena, "worker give: {s}", .{reply.@"error"});
+    return .{ .text = try arena.print("Done: gave {s} to {s}.", .{ found.id, target.id }) };
+}
 
 fn worker_facts(
     coordination: *Coordination,
@@ -3785,7 +3993,12 @@ fn worker(
         const reply = request(
             coordination,
             arena,
-            .{ .kind = .cancel, .id = found.id },
+            .{
+                .kind = .cancel,
+                .id = found.id,
+                .cancel_mode = if (args.force) .forced else .guarded,
+                .text = args.reason,
+            },
         ) catch |err| switch (err) {
             error.NoReply => return .{
                 .text = "worker: the session host's worker scheduler did not answer",
@@ -5439,7 +5652,8 @@ test "runner coordination: reference plan_create takes a string step" {
 test "runner coordination: reference start with no name checks the task type" {
     try expect_coordination_refusal(.main,
         \\return select(2, pcall(start, {task = {}}))
-    , "start refused: bad arguments (UnexpectedToken); start{task, kind?, step?, of?, scout or " ++
+    , "start refused: bad arguments (UnexpectedToken); start{task, kind?, agent?, step?, " ++
+        "of?, scout or " ++
         "scout_skip, name?, model?, effort?, worktree?, policy?, lessons?} or start{net, " ++
         "tokens?} or start{net_strategy, tokens?} (a net run)");
 }
@@ -6645,6 +6859,7 @@ const RunWait = struct {
     targets_json: []const u8,
     deadline_ms: i64,
     active_until_ms: ?i64 = null,
+    any_mail: bool = false,
 };
 
 const MailWait = struct {
@@ -7182,6 +7397,7 @@ fn poll_run_wait(
         .targets_json = waiting.targets_json,
         .terminal_id = if (terminal) found.id else "",
         .expired = expired,
+        .any_mail = waiting.any_mail,
     }, fingerprint)) |wake| {
         outcome.event_id = wake.row.id;
         outcome.event = WaitEvent.from_row(&wake.row);
@@ -7307,13 +7523,34 @@ const WorkerText = struct {
     verdict_by: []const u8,
 };
 
-/// The verdict of review run `id`: its own latest review entry's; none: it wrote none.
-/// Null: planner.db does not read (no claim then).
-fn verdict_of(coordination: *Coordination, id: []const u8) ?planner.Verdict {
-    return planner.review_verdict(coordination.planner_db, id) catch |err| {
+/// The verdict of review run `id`: its own latest review entry's, else its branch verdict
+/// on `of` (`verdict_run == id`); none when it wrote neither. Null: planner.db does not read.
+fn verdict_of(
+    coordination: *Coordination,
+    arena: Allocator,
+    id: []const u8,
+    of: []const u8,
+) ?planner.Verdict {
+    const planned = planner.review_verdict(coordination.planner_db, id) catch |err| {
         std.log.warn("coordination: the verdict of {s} was not read: {t}", .{ id, err });
         return null;
     };
+    if (planned != .none or of.len == 0) return planned;
+    const row = branch_ledger.get(coordination.db, arena, of) catch |err| {
+        std.log.warn("coordination: branch verdict of {s} was not read: {t}", .{ of, err });
+        return planned;
+    };
+    if (row) |found| {
+        if (found.verdict) |branch_verdict| {
+            if (std.mem.eql(u8, found.verdict_run, id)) {
+                return switch (branch_verdict) {
+                    .approve => .approve,
+                    .changes => .changes,
+                };
+            }
+        }
+    }
+    return planned;
 }
 
 /// The text a parent reads for run `found`: its line, then what the parent can do next;
@@ -7344,7 +7581,7 @@ fn worker_text(
     if (next.len > 0) w.print("\nnext: {s}", .{next}) catch return error.OutOfMemory;
     // A review run's verdict once it ended: none, its own entry's, or unknown (no claim).
     const verdict: ?planner.Verdict = if (end and run.of.len > 0)
-        coordination.verdict_of(run.id)
+        coordination.verdict_of(arena, run.id, run.of)
     else
         null;
     if (verdict == .none) {
@@ -10813,6 +11050,256 @@ test "runner coordination: mail that ends a wait names itself; plain sends do no
     try testing.expect(std.mem.find(u8, called.details_json, "Still going: you get a " ++
         "message when it ends. A call from yw_other came for you; It joins your " ++
         "conversation when this script ends;") != null);
+}
+
+test "ORCH-S1(a): wait{ids, mail=true} and worker wait wake on run end or new mail" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var time: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, time.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_sup", .session = "s_1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_child",
+        .parent = "yw_sup",
+        .state = .running,
+    }, "s_1", null);
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_done",
+        .parent = "yw_sup",
+        .state = .done,
+        .result = "all green",
+    }, "s_1", null);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. wait{ids, mail=true} with an already-ended run and no mail wakes on run end.
+    const on_run = try coordination.wait_helper(
+        alloc,
+        "{\"ids\":[\"yw_done\"],\"mail\":true,\"seconds\":0}",
+        &stop,
+    );
+    try testing.expect(!on_run.failed);
+    try testing.expect(std.mem.find(u8, on_run.details_json, "\"woke_by\":\"run\"") != null);
+    try testing.expect(std.mem.find(u8, on_run.details_json, "\"yw_done\"") != null);
+
+    // 2. wait{ids, mail=true} with a running child and no mail times out.
+    const on_timeout = try coordination.wait_helper(
+        alloc,
+        "{\"ids\":[\"yw_child\"],\"mail\":true,\"seconds\":0}",
+        &stop,
+    );
+    try testing.expect(!on_timeout.failed);
+    try testing.expect(
+        std.mem.find(u8, on_timeout.details_json, "\"woke_by\":\"timeout\"") != null,
+    );
+
+    // 3. wait{ids, mail=true} with a running child and a plain message wakes on mail and takes it.
+    _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .message,
+        .sender = "sup:s_1",
+        .recipient = "yw_sup",
+        .text = "change of plan",
+    }, 10);
+    const on_mail = try coordination.wait_helper(
+        alloc,
+        "{\"ids\":[\"yw_child\"],\"mail\":true,\"seconds\":0}",
+        &stop,
+    );
+    try testing.expect(!on_mail.failed);
+    try testing.expect(std.mem.find(u8, on_mail.details_json, "\"woke_by\":\"mail\"") != null);
+    try testing.expect(std.mem.find(u8, on_mail.details_json, "\"mail\":") != null);
+    try testing.expect(std.mem.find(u8, on_mail.text, "change of plan") != null);
+    // The mail was taken (read = 1), so a second wait_mail finds nothing.
+    const after = try coordination.wait_helper(alloc, "{\"mail\":true,\"seconds\":0}", &stop);
+    try testing.expect(!after.failed);
+    try testing.expectEqualStrings("No unread messages.", after.text);
+
+    // 4. worker{action="wait"} wakes on a plain message too and takes it.
+    _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .message,
+        .sender = "sup:s_1",
+        .recipient = "yw_sup",
+        .text = "ping from main",
+    }, 20);
+    const w_wait = try native_worker(
+        @ptrCast(&coordination),
+        alloc,
+        "{\"action\":\"wait\",\"id\":\"yw_child\",\"timeout\":0,\"mail\":true}",
+    );
+    try testing.expect(!w_wait.failed);
+    try testing.expect(std.mem.find(u8, w_wait.details_json, "\"woke_by\":\"mail\"") != null);
+    try testing.expect(std.mem.find(u8, w_wait.text, "ping from main") != null);
+}
+
+test "ORCH-S1 rework B1: wait{ids, mail=true} through coordination catalog" {
+    const gpa = testing.allocator;
+    var clock: clock_module.SystemClock = .init(testing.io);
+    var coordination: Coordination = undefined;
+    try WaitReview.open(&coordination, clock.clock());
+    defer coordination.deinit();
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_child",
+        .parent = WaitReview.recipient,
+        .state = .running,
+    }, "s_1", null);
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_done",
+        .parent = WaitReview.recipient,
+        .state = .done,
+        .result = "all green",
+    }, "s_1", null);
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var none: u8 = 0;
+    const tools_catalog = try WaitReview.catalog(&coordination, &none);
+    const stop: std.atomic.Value(bool) = .init(false);
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .io = testing.io,
+        .coordination = coordination.helpers(),
+    };
+
+    // 1. wait{ids, mail=true} with an ended run goes to run wait, not msg read.
+    const on_run = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return json.encode(wait{ids={\"yw_done\"}, mail=true, seconds=0})",
+        options,
+    );
+    try testing.expect(!on_run.failed);
+    try testing.expect(std.mem.find(u8, on_run.text, "\"woke_by\":\"run\"") != null);
+    try testing.expect(std.mem.find(u8, on_run.text, "\"yw_done\"") != null);
+
+    // 2. wait{ids, mail=true} with a running child wakes on new mail and carries it.
+    _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .message,
+        .sender = "yw_other",
+        .recipient = WaitReview.recipient,
+        .text = "catalog mail wake",
+    }, 10);
+    const on_mail = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return json.encode(wait{ids={\"yw_child\"}, mail=true, seconds=0})",
+        options,
+    );
+    try testing.expect(!on_mail.failed);
+    try testing.expect(std.mem.find(u8, on_mail.text, "\"woke_by\":\"mail\"") != null);
+    try testing.expect(std.mem.find(u8, on_mail.text, "catalog mail wake") != null);
+
+    // The mail was taken, so a follow-up wait{mail=true} sees none.
+    const after = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return wait{mail=true, seconds=0}",
+        options,
+    );
+    try testing.expect(!after.failed);
+    try testing.expectEqualStrings("No unread messages.", after.text);
+
+    // 3. tools.wait{ids, mail=true} also runs the run+mail wait, not msg read.
+    const direct = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return json.encode(tools.wait{ids={\"yw_done\"}, mail=true, seconds=0})",
+        options,
+    );
+    try testing.expect(!direct.failed);
+    try testing.expect(std.mem.find(u8, direct.text, "\"woke_by\":\"run\"") != null);
+}
+
+test "ORCH-S1 rework B2: wait{ids} without mail=true preserves mail and ignores nudges" {
+    const gpa = testing.allocator;
+    var clock: clock_module.SystemClock = .init(testing.io);
+    var coordination: Coordination = undefined;
+    try WaitReview.open(&coordination, clock.clock());
+    defer coordination.deinit();
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_child",
+        .parent = WaitReview.recipient,
+        .state = .running,
+    }, "s_1", null);
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var none: u8 = 0;
+    const tools_catalog = try WaitReview.catalog(&coordination, &none);
+    const stop: std.atomic.Value(bool) = .init(false);
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .io = testing.io,
+        .coordination = coordination.helpers(),
+    };
+
+    // 1. Non-interrupt mail (plain message / nudge) does not end wait{ids} without mail=true.
+    _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .message,
+        .priority = .normal,
+        .sender = "yw_other",
+        .recipient = WaitReview.recipient,
+        .text = "routine nudge",
+    }, 10);
+    const nudge_wait = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return json.encode(wait{ids={\"yw_child\"}, seconds=0})",
+        options,
+    );
+    try testing.expect(!nudge_wait.failed);
+    try testing.expect(std.mem.find(u8, nudge_wait.text, "\"notice\"") == null);
+    try testing.expect(std.mem.find(u8, nudge_wait.text, "\"woke\":false") != null);
+    // And the mail is still unread for wait{mail=true}.
+    const read_nudge = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return wait{mail=true, seconds=0}",
+        options,
+    );
+    try testing.expect(!read_nudge.failed);
+    try testing.expect(std.mem.find(u8, read_nudge.text, "routine nudge") != null);
+
+    // 2. Interrupt mail wakes wait{ids} with notice, but is NOT marked read or lost.
+    _ = try db_module.mail_send(coordination.db, .{
+        .event_kind = .message,
+        .priority = .interrupt,
+        .urgent = true,
+        .sender = "yw_other",
+        .recipient = WaitReview.recipient,
+        .text = "urgent alert",
+    }, 20);
+    const alert_wait = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return json.encode(wait{ids={\"yw_child\"}, seconds=0})",
+        options,
+    );
+    try testing.expect(!alert_wait.failed);
+    try testing.expect(std.mem.find(u8, alert_wait.text, "\"notice\"") != null);
+    // Subsequent wait{mail=true} still receives the unread alert.
+    const read_alert = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return wait{mail=true, seconds=0}",
+        options,
+    );
+    try testing.expect(!read_alert.failed);
+    try testing.expect(std.mem.find(u8, read_alert.text, "urgent alert") != null);
 }
 
 // no reference test: git grep -niE 'saved wait|typed.*wait' a0301b53d -- '*_test.odin'.
@@ -14683,4 +15170,1330 @@ test "peer: S1 msg to net run refuses a locked session without leaking state or 
         "{\"to\":\"net_nr_live_two\",\"place\":\"job\",\"text\":\"ok\"}",
     );
     try testing.expect(!unlocked_put.failed);
+}
+
+test "KEEP-S6: review{verdict, text, run=ID} without a plan writes branch verdict" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_s6", .session = "s_s6", .cwd = root, .role = .main },
+    });
+    defer coordination.deinit();
+
+    try branch_ledger.record_run_end(
+        coordination.db,
+        "yw_target",
+        "ymir/yw_target",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        2,
+        1_700_000_000_000,
+    );
+
+    const changes = try coordination.review(
+        arena,
+        "{\"verdict\":\"changes\",\"text\":\"fix null check\",\"run\":\"yw_target\"}",
+    );
+    try testing.expect(!changes.failed);
+    const row1 = (try branch_ledger.get(coordination.db, arena, "yw_target")) orelse
+        return error.MissingRow;
+    try testing.expectEqual(@as(?branch_ledger.Verdict, .changes), row1.verdict);
+    try testing.expectEqualStrings("fix null check", row1.verdict_text);
+    try testing.expectEqualStrings("sup:s_s6", row1.verdict_run);
+
+    const approved = try coordination.review(
+        arena,
+        "{\"verdict\":\"approve\",\"run\":\"yw_target\"}",
+    );
+    try testing.expect(!approved.failed);
+    const row2 = (try branch_ledger.get(coordination.db, arena, "yw_target")) orelse
+        return error.MissingRow;
+    try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row2.verdict);
+    try testing.expectEqualStrings("", row2.verdict_text);
+    try testing.expectEqualStrings("sup:s_s6", row2.verdict_run);
+}
+
+test "KEEP-S6: review{} with a plan writes both plan entry and branch row" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_s6", .session = "s_s6", .cwd = root, .role = .main },
+    });
+    defer coordination.deinit();
+
+    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"one\"]}");
+    try testing.expect(!created.failed);
+
+    try branch_ledger.record_run_end(
+        coordination.db,
+        "yw_step1",
+        "ymir/yw_step1",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        1,
+        1_700_000_000_000,
+    );
+
+    const res = try coordination.review(
+        arena,
+        "{\"verdict\":\"approve\",\"text\":\"looks right\",\"step\":1,\"run\":\"yw_step1\"}",
+    );
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "Approve records the verdict") != null);
+
+    // Plan entry exists in planner.db.
+    var stmt = try coordination.planner_db.prepare(
+        "SELECT verdict, body FROM entry WHERE plan = 1 AND n = 1 AND kind = 2 LIMIT 1",
+    );
+    defer stmt.finalize();
+    try testing.expect(try stmt.step());
+    try testing.expectEqual(@as(i64, 1), stmt.column_int(0));
+    try testing.expectEqualStrings("looks right", stmt.column_text(1));
+
+    // Branch row is written too.
+    const row = (try branch_ledger.get(coordination.db, arena, "yw_step1")) orelse
+        return error.MissingRow;
+    try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row.verdict);
+    try testing.expectEqualStrings("looks right", row.verdict_text);
+    try testing.expectEqualStrings("sup:s_s6", row.verdict_run);
+}
+
+test "KEEP-S6: review{} refuses self-verdict, unknown run, and missing branch row" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "yw_self", .session = "s_s6", .cwd = root, .role = .worker },
+    });
+    defer coordination.deinit();
+
+    // Seed a branch row for the caller itself, and a run row with no branch row.
+    try branch_ledger.record_run_end(
+        coordination.db,
+        "yw_self",
+        "ymir/yw_self",
+        "cccccccccccccccccccccccccccccccccccccccc",
+        1,
+        1_700_000_000_000,
+    );
+    var no_branch_run: run_module.Run = .{};
+    try no_branch_run.set(gpa, "id", "yw_no_branch");
+    defer no_branch_run.deinit(gpa);
+    try db_module.run_put(coordination.db, gpa, &no_branch_run, "s_s6", null);
+
+    // 1. Self-verdict refused.
+    const self_res = try coordination.review(
+        arena,
+        "{\"verdict\":\"approve\",\"text\":\"lgtm\",\"run\":\"yw_self\"}",
+    );
+    try testing.expect(self_res.failed);
+    try testing.expect(std.mem.find(u8, self_res.text, "itself") != null);
+    const self_row = (try branch_ledger.get(coordination.db, arena, "yw_self")) orelse
+        return error.MissingRow;
+    try testing.expectEqual(@as(?branch_ledger.Verdict, null), self_row.verdict);
+
+    // 2. Unknown run id refused.
+    const unknown_res = try coordination.review(
+        arena,
+        "{\"verdict\":\"changes\",\"text\":\"bad\",\"run\":\"yw_unknown\"}",
+    );
+    try testing.expect(unknown_res.failed);
+    try testing.expect(std.mem.find(u8, unknown_res.text, "no branch row") != null);
+
+    // 3. Existing run with no branch row refused.
+    const nobranch_res = try coordination.review(
+        arena,
+        "{\"verdict\":\"approve\",\"run\":\"yw_no_branch\"}",
+    );
+    try testing.expect(nobranch_res.failed);
+    try testing.expect(std.mem.find(u8, nobranch_res.text, "no branch row") != null);
+}
+
+test "KEEP-S6: review{run=ID} with open plan and no step= writes plan entry and branch" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_s6_b1", .session = "s_s6_b1", .cwd = root, .role = .main },
+    });
+    defer coordination.deinit();
+
+    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"one\"]}");
+    try testing.expect(!created.failed);
+
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_nostep",
+        .parent = "sup:s_s6_b1",
+        .plan = 1,
+        .step = 1,
+        .state = .done,
+    }, "s_s6_b1", null);
+    try branch_ledger.record_run_end(
+        coordination.db,
+        "yw_nostep",
+        "ymir/yw_nostep",
+        "cccccccccccccccccccccccccccccccccccccccc",
+        1,
+        1_700_000_000_000,
+    );
+
+    const res = try coordination.review(
+        arena,
+        "{\"verdict\":\"approve\",\"text\":\"looks good\",\"run\":\"yw_nostep\"}",
+    );
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "Approve records the verdict") != null);
+
+    // Plan entry on P1.1 exists in planner.db.
+    var stmt = try coordination.planner_db.prepare(
+        "SELECT verdict, body FROM entry WHERE plan = 1 AND n = 1 AND kind = 2 LIMIT 1",
+    );
+    defer stmt.finalize();
+    try testing.expect(try stmt.step());
+    try testing.expectEqual(@as(i64, 1), stmt.column_int(0));
+    try testing.expectEqualStrings("looks good", stmt.column_text(1));
+
+    // Branch row is written too.
+    const row = (try branch_ledger.get(coordination.db, arena, "yw_nostep")) orelse
+        return error.MissingRow;
+    try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row.verdict);
+    try testing.expectEqualStrings("looks good", row.verdict_text);
+    try testing.expectEqualStrings("sup:s_s6_b1", row.verdict_run);
+}
+
+test "KEEP-S6: review{run=ID} on another plan with open plan writes branch only" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_s6_n1", .session = "s_s6_n1", .cwd = root, .role = .main },
+    });
+    defer coordination.deinit();
+
+    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"one\"]}");
+    try testing.expect(!created.failed);
+
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_other_plan",
+        .parent = "sup:s_other",
+        .plan = 2,
+        .step = 1,
+        .state = .done,
+    }, "s_other", null);
+    try branch_ledger.record_run_end(
+        coordination.db,
+        "yw_other_plan",
+        "ymir/yw_other_plan",
+        "dddddddddddddddddddddddddddddddddddddddd",
+        1,
+        1_700_000_000_000,
+    );
+
+    const res = try coordination.review(
+        arena,
+        "{\"verdict\":\"approve\",\"text\":\"other plan ok\",\"run\":\"yw_other_plan\"}",
+    );
+    try testing.expect(!res.failed);
+
+    var stmt = try coordination.planner_db.prepare("SELECT COUNT(*) FROM entry WHERE kind = 2");
+    defer stmt.finalize();
+    try testing.expect(try stmt.step());
+    try testing.expectEqual(@as(i64, 0), stmt.column_int(0));
+
+    const row = (try branch_ledger.get(coordination.db, arena, "yw_other_plan")) orelse
+        return error.MissingRow;
+    try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row.verdict);
+    try testing.expectEqualStrings("other plan ok", row.verdict_text);
+    try testing.expectEqualStrings("sup:s_s6_n1", row.verdict_run);
+}
+
+test "KEEP-S6: review{run=ID} with empty plan and open plan writes branch only" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_s6_n2", .session = "s_s6_n2", .cwd = root, .role = .main },
+    });
+    defer coordination.deinit();
+
+    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"one\"]}");
+    try testing.expect(!created.failed);
+
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_empty_plan",
+        .parent = "sup:s_s6_n2",
+        .plan = 0,
+        .step = 0,
+        .state = .done,
+    }, "s_s6_n2", null);
+    try branch_ledger.record_run_end(
+        coordination.db,
+        "yw_empty_plan",
+        "ymir/yw_empty_plan",
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        1,
+        1_700_000_000_000,
+    );
+
+    const res = try coordination.review(
+        arena,
+        "{\"verdict\":\"changes\",\"text\":\"fix lint\",\"run\":\"yw_empty_plan\"}",
+    );
+    try testing.expect(!res.failed);
+
+    var stmt = try coordination.planner_db.prepare("SELECT COUNT(*) FROM entry WHERE kind = 2");
+    defer stmt.finalize();
+    try testing.expect(try stmt.step());
+    try testing.expectEqual(@as(i64, 0), stmt.column_int(0));
+
+    const row = (try branch_ledger.get(coordination.db, arena, "yw_empty_plan")) orelse
+        return error.MissingRow;
+    try testing.expectEqual(@as(?branch_ledger.Verdict, .changes), row.verdict);
+    try testing.expectEqualStrings("fix lint", row.verdict_text);
+    try testing.expectEqualStrings("sup:s_s6_n2", row.verdict_run);
+}
+
+test "KEEP-S6: review{run=ID} with no run row and open plan writes branch only or refuses" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_s6_n3", .session = "s_s6_n3", .cwd = root, .role = .main },
+    });
+    defer coordination.deinit();
+
+    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"one\"]}");
+    try testing.expect(!created.failed);
+
+    try branch_ledger.record_run_end(
+        coordination.db,
+        "yw_norow",
+        "ymir/yw_norow",
+        "ffffffffffffffffffffffffffffffffffffffff",
+        1,
+        1_700_000_000_000,
+    );
+
+    const res = try coordination.review(
+        arena,
+        "{\"verdict\":\"approve\",\"text\":\"branch only\",\"run\":\"yw_norow\"}",
+    );
+    try testing.expect(!res.failed);
+
+    const missing = try coordination.review(
+        arena,
+        "{\"verdict\":\"approve\",\"text\":\"missing\",\"run\":\"yw_missing\"}",
+    );
+    try testing.expect(missing.failed);
+    try testing.expect(std.mem.find(u8, missing.text, "no branch row") != null);
+
+    var stmt = try coordination.planner_db.prepare("SELECT COUNT(*) FROM entry WHERE kind = 2");
+    defer stmt.finalize();
+    try testing.expect(try stmt.step());
+    try testing.expectEqual(@as(i64, 0), stmt.column_int(0));
+
+    const row = (try branch_ledger.get(coordination.db, arena, "yw_norow")) orelse
+        return error.MissingRow;
+    try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row.verdict);
+    try testing.expectEqualStrings("branch only", row.verdict_text);
+    try testing.expectEqualStrings("sup:s_s6_n3", row.verdict_run);
+}
+
+test "KEEP-S6: review run calling review{run=ID} records verdict in wait and status" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+
+    // Reviewer run (role = .reviewer, no plan) calls review{verdict, text, run=ID}.
+    var rev_coord: Coordination = undefined;
+    try rev_coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "yw_rev_caller", .session = "s_s6_rev", .cwd = root, .role = .reviewer },
+    });
+    defer rev_coord.deinit();
+
+    try branch_ledger.record_run_end(
+        rev_coord.db,
+        "yw_lane_rev",
+        "ymir/yw_lane_rev",
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        1,
+        1_700_000_000_000,
+    );
+
+    const res = try rev_coord.review(
+        arena,
+        "{\"verdict\":\"approve\",\"text\":\"verified\",\"run\":\"yw_lane_rev\"}",
+    );
+    try testing.expect(!res.failed);
+
+    // Both run_verdict in planner.db and branch row in project.db exist.
+    try testing.expectEqual(
+        planner.Verdict.approve,
+        try planner.review_verdict(rev_coord.planner_db, "yw_rev_caller"),
+    );
+    const row = (try branch_ledger.get(rev_coord.db, arena, "yw_lane_rev")) orelse
+        return error.MissingRow;
+    try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row.verdict);
+    try testing.expectEqualStrings("verified", row.verdict_text);
+    try testing.expectEqualStrings("yw_rev_caller", row.verdict_run);
+
+    // Save the ended reviewer run and check parent wait{}/status sees the verdict without warning.
+    var rev_run: run_module.Run = .{
+        .kind = .review,
+        .agent = .reviewer,
+        .state = .done,
+        .report = .pass,
+        .created_ms = 1_700_000_000_000,
+        .ended_ms = 1_700_000_005_000,
+    };
+    defer rev_run.deinit(gpa);
+    try rev_run.set(gpa, "id", "yw_rev_caller");
+    try rev_run.set(gpa, "parent", "sup:s_s6_rev");
+    try rev_run.set(gpa, "of", "yw_lane_rev");
+    try db_module.run_put(rev_coord.db, gpa, &rev_run, "s_s6_rev", null);
+
+    var parent_coord: Coordination = undefined;
+    try parent_coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_s6_rev", .session = "s_s6_rev", .cwd = root, .role = .main },
+    });
+    defer parent_coord.deinit();
+
+    const status = try parent_coord.worker(arena, "{\"id\":\"yw_rev_caller\"}");
+    try testing.expect(!status.failed);
+    try testing.expect(std.mem.find(u8, status.text, "No verdict recorded") == null);
+
+    var stop = std.atomic.Value(bool).init(false);
+    const waited = try parent_coord.wait_helper(arena, "{\"ids\":[\"yw_rev_caller\"]}", &stop);
+    try testing.expect(!waited.failed);
+    try testing.expect(std.mem.find(u8, waited.text, "No verdict recorded") == null);
+    try testing.expect(std.mem.find(u8, waited.details_json, "\"verdict\":\"approve\"") != null);
+}
+
+test "KEEP-S6: review run done{pass} without review{} drops warning in notice and wait" {
+    const NullRunners = struct {
+        fn spawn(_: *anyopaque, _: *const run_module.Run) void {}
+        fn kill(_: *anyopaque, _: *const run_module.Run) void {}
+        fn runners(self: *@This()) Scheduler.Runners {
+            return .{ .context = self, .vtable = &.{ .spawn = spawn, .kill = kill } };
+        }
+    };
+    const NullPreparer = struct {
+        fn begin(_: *anyopaque, _: u32, _: *const run_module.Run) void {}
+        fn preparer(self: *@This()) Scheduler.Preparer {
+            return .{ .context = self, .begin_fn = begin };
+        }
+    };
+
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+    var planner_db = try store.open(.planner, planner_path, .read_write, &refusal);
+    defer planner_db.close();
+
+    // Target lane has a branch row.
+    try branch_ledger.record_run_end(
+        db,
+        "yw_lane_b2",
+        "ymir/yw_lane_b2",
+        "ffffffffffffffffffffffffffffffffffffffff",
+        1,
+        1_700_000_000_000,
+    );
+
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_700_000_010_000 };
+    var runners: NullRunners = .{};
+    var preparer: NullPreparer = .{};
+    var scheduler = Scheduler.init(gpa, db, fake_clock.clock(), .{
+        .runners = runners.runners(),
+        .preparer = preparer.preparer(),
+        .state_root = root,
+    });
+    defer scheduler.deinit();
+
+    // Review run R (of=yw_lane_b2) ends with done{status="pass"} and no review{} call.
+    var rev: run_module.Run = .{ .kind = .review, .agent = .reviewer };
+    try rev.set(gpa, "id", "yw_rev_b2");
+    try rev.set(gpa, "parent", "sup:s_b2");
+    try rev.set(gpa, "of", "yw_lane_b2");
+    const idx = try scheduler.start(rev);
+    try db_module.result_put(
+        db,
+        "yw_rev_b2",
+        1_700_000_011_000,
+        "{\"status\":\"pass\",\"summary\":\"all green\"}",
+    );
+    try scheduler.send(.{ .report = .{ .run = idx, .status = .pass } });
+    try scheduler.send(.{ .turn_ended = .{ .run = idx, .end = .{ .done = "finished" } } });
+
+    // 1. End-notice mail to parent drops NO_VERDICT_TEXT.
+    var mail_stmt = try db.prepare(
+        "SELECT text FROM mail WHERE recipient = 'sup:s_b2' ORDER BY id DESC LIMIT 1",
+    );
+    defer mail_stmt.finalize();
+    try testing.expect(try mail_stmt.step());
+    const notice_text = mail_stmt.column_text(0);
+    try testing.expect(std.mem.find(u8, notice_text, "No verdict recorded") == null);
+
+    // 2. Parent wait{} and worker{} status also drop NO_VERDICT_TEXT and report approve.
+    var parent_coord: Coordination = undefined;
+    try parent_coord.open(gpa, io, fake_clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_b2", .session = "s_b2", .cwd = root, .role = .main },
+    });
+    defer parent_coord.deinit();
+
+    const status = try parent_coord.worker(arena, "{\"id\":\"yw_rev_b2\"}");
+    try testing.expect(!status.failed);
+    try testing.expect(std.mem.find(u8, status.text, "No verdict recorded") == null);
+
+    var stop = std.atomic.Value(bool).init(false);
+    const waited = try parent_coord.wait_helper(arena, "{\"ids\":[\"yw_rev_b2\"]}", &stop);
+    try testing.expect(!waited.failed);
+    try testing.expect(std.mem.find(u8, waited.text, "No verdict recorded") == null);
+    try testing.expect(std.mem.find(u8, waited.details_json, "\"verdict\":\"approve\"") != null);
+}
+
+test "KEEP-S6: review{} usage text says it works without a plan" {
+    const spec = helpers_module.SPECS.get(.review);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            spec.usage,
+            "review{verdict, text, step?, run=ID} works without a plan.",
+        ) != null,
+    );
+    var has_run = false;
+    if (spec.fields) |fields| {
+        for (fields) |field| {
+            if (std.mem.eql(u8, field, "run")) has_run = true;
+        }
+    }
+    try testing.expect(has_run);
+    const help_mod = @import("../codemode/help.zig");
+    const help_text = help_mod.SIGNATURES.get("review") orelse return error.MissingHelp;
+    try testing.expect(
+        std.mem.find(
+            u8,
+            help_text,
+            "review{verdict, text, step?, run=ID} works without a plan.",
+        ) != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, help_text, "optional only with run= and no plan") != null,
+    );
+}
+
+test "ORCH-S2(a): worker give transfers ownership to O and revokes P" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &project_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &planner_buffer,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var system_clock: clock_module.SystemClock = .init(io);
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    // Seed runs in the scheduler before starting the host loop.
+    _ = try host.scheduler.start(try (run_module.Run{
+        .id = "yw_orch",
+        .parent = "sup:s_1",
+        .cwd = "/p",
+        .task = "orchestrate",
+    }).clone(gpa));
+    const x_idx = try host.scheduler.start(try (run_module.Run{
+        .id = "yw_x",
+        .parent = "sup:s_1",
+        .cwd = "/p",
+        .task = "lane x",
+    }).clone(gpa));
+    _ = try host.scheduler.start(try (run_module.Run{
+        .id = "yw_child_of_x",
+        .parent = "yw_x",
+        .cwd = "/p",
+        .task = "child of x",
+    }).clone(gpa));
+    const dead_idx = try host.scheduler.start(try (run_module.Run{
+        .id = "yw_dead_orch",
+        .parent = "sup:s_1",
+        .cwd = "/p",
+        .task = "ended orch",
+    }).clone(gpa));
+    _ = try host.scheduler.start(try (run_module.Run{
+        .id = "yw_other_sess",
+        .parent = "sup:s_2",
+        .cwd = "/p",
+        .task = "other session",
+    }).clone(gpa));
+    try host.scheduler.send(.{ .turn_ended = .{ .run = x_idx, .end = .{ .done = "first pass" } } });
+    try host.scheduler.send(.{ .turn_ended = .{ .run = dead_idx, .end = .{ .done = "done" } } });
+
+    const host_thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    var joined = false;
+    defer if (!joined) {
+        host.stop.store(true, .release);
+        host_thread.join();
+    };
+
+    var coord_p: Coordination = undefined;
+    try coord_p.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
+        .reply_timeout_ms = 10_000,
+    });
+    defer coord_p.deinit();
+
+    var coord_o: Coordination = undefined;
+    try coord_o.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "yw_orch", .session = "s_1", .cwd = "/p", .role = .worker },
+        .reply_timeout_ms = 10_000,
+    });
+    defer coord_o.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Before give: O messaging ended yw_x does not resume it.
+    const before_msg = try coord_o.msg(arena, "{\"to\":\"yw_x\",\"text\":\"rework\"}");
+    try testing.expect(std.mem.find(u8, before_msg.details_json, "\"resumed\"") == null);
+
+    // P hands yw_x to O.
+    const given = try native_worker(
+        &coord_p,
+        arena,
+        "{\"action\":\"give\",\"id\":\"yw_x\",\"to\":\"yw_orch\"}",
+    );
+    try testing.expect(!given.failed);
+
+    // DB run row parent column and data JSON both name yw_orch.
+    {
+        var st = try coord_p.db.prepare("SELECT parent, data FROM run WHERE id = 'yw_x'");
+        defer st.finalize();
+        try testing.expect(try st.step());
+        try testing.expectEqualStrings("yw_orch", st.column_text(0));
+        const decoded = try run_module.Run.decode(arena, st.column_text(1));
+        try testing.expectEqualStrings("yw_orch", decoded.parent);
+    }
+
+    // O got one mail saying it now owns yw_x.
+    {
+        var st = try coord_o.db.prepare("SELECT text FROM mail WHERE recipient = 'yw_orch'");
+        defer st.finalize();
+        var ownership_notices: usize = 0;
+        while (try st.step()) {
+            if (std.mem.find(u8, st.column_text(0), "yw_x") != null) ownership_notices += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), ownership_notices);
+    }
+
+    // O sends msg{to="yw_x"} to the ended run -> resumes yw_x.
+    const resumed_msg = try coord_o.msg(arena, "{\"to\":\"yw_x\",\"text\":\"fix blocker\"}");
+    try testing.expect(!resumed_msg.failed);
+    try testing.expect(std.mem.find(u8, resumed_msg.details_json, "\"resumed\":\"yw_x\"") != null);
+
+    // O can check status and steer yw_x.
+    const st_res = try native_worker(&coord_o, arena, "{\"action\":\"status\",\"id\":\"yw_x\"}");
+    try testing.expect(!st_res.failed);
+    const steer_res = try native_worker(
+        &coord_o,
+        arena,
+        "{\"action\":\"steer\",\"id\":\"yw_x\",\"text\":\"stay focused\"}",
+    );
+    try testing.expect(!steer_res.failed);
+
+    // P lost control rights: resume, cancel, give are all refused.
+    const p_resume = try native_worker(
+        &coord_p,
+        arena,
+        "{\"action\":\"resume\",\"id\":\"yw_x\",\"text\":\"no\"}",
+    );
+    try testing.expect(p_resume.failed);
+    const p_cancel = try native_worker(&coord_p, arena, "{\"action\":\"cancel\",\"id\":\"yw_x\"}");
+    try testing.expect(p_cancel.failed);
+    const p_give = try native_worker(
+        &coord_p,
+        arena,
+        "{\"action\":\"give\",\"id\":\"yw_x\",\"to\":\"yw_orch\"}",
+    );
+    try testing.expect(p_give.failed);
+
+    // O's invalid give targets are refused: self, descendant (cycle), non-live, other session.
+    const self_give = try native_worker(
+        &coord_o,
+        arena,
+        "{\"action\":\"give\",\"id\":\"yw_x\",\"to\":\"yw_x\"}",
+    );
+    try testing.expect(self_give.failed);
+    const cycle_give = try native_worker(
+        &coord_o,
+        arena,
+        "{\"action\":\"give\",\"id\":\"yw_x\",\"to\":\"yw_child_of_x\"}",
+    );
+    try testing.expect(cycle_give.failed);
+    const dead_give = try native_worker(
+        &coord_o,
+        arena,
+        "{\"action\":\"give\",\"id\":\"yw_x\",\"to\":\"yw_dead_orch\"}",
+    );
+    try testing.expect(dead_give.failed);
+    const cross_sess_give = try native_worker(
+        &coord_o,
+        arena,
+        "{\"action\":\"give\",\"id\":\"yw_x\",\"to\":\"yw_other_sess\"}",
+    );
+    try testing.expect(cross_sess_give.failed);
+
+    // O cancels yw_x (0 turns, no commits): child_end goes to O, not P.
+    const p_ends_before = count_child_ends: {
+        var st = try coord_p.db.prepare(
+            "SELECT count(*) FROM mail " ++
+                "WHERE recipient = 'sup:s_1' AND kind = 'child_end' AND run = 'yw_x'",
+        );
+        defer st.finalize();
+        try testing.expect(try st.step());
+        break :count_child_ends st.column_int(0);
+    };
+    const o_cancel = try native_worker(&coord_o, arena, "{\"action\":\"cancel\",\"id\":\"yw_x\"}");
+    try testing.expect(!o_cancel.failed);
+
+    const o_ends = count_o_ends: {
+        var st = try coord_o.db.prepare(
+            "SELECT count(*) FROM mail " ++
+                "WHERE recipient = 'yw_orch' AND kind = 'child_end' AND run = 'yw_x'",
+        );
+        defer st.finalize();
+        try testing.expect(try st.step());
+        break :count_o_ends st.column_int(0);
+    };
+    try testing.expectEqual(@as(i64, 1), o_ends);
+    const p_ends_after = count_p_after: {
+        var st = try coord_p.db.prepare(
+            "SELECT count(*) FROM mail " ++
+                "WHERE recipient = 'sup:s_1' AND kind = 'child_end' AND run = 'yw_x'",
+        );
+        defer st.finalize();
+        try testing.expect(try st.step());
+        break :count_p_after st.column_int(0);
+    };
+    try testing.expectEqual(p_ends_before, p_ends_after);
+
+    // O can wait on ended yw_x (returns immediately without error).
+    const o_wait = try native_worker(
+        &coord_o,
+        arena,
+        "{\"action\":\"wait\",\"id\":\"yw_x\",\"timeout\":1}",
+    );
+    try testing.expect(!o_wait.failed);
+
+    // P messaging ended yw_x does not resume it; O's worker resume works.
+    const p_msg_ended = try coord_p.msg(arena, "{\"to\":\"yw_x\",\"text\":\"no\"}");
+    try testing.expect(std.mem.find(u8, p_msg_ended.details_json, "\"resumed\"") == null);
+    const o_resume = try native_worker(
+        &coord_o,
+        arena,
+        "{\"action\":\"resume\",\"id\":\"yw_x\",\"text\":\"again\"}",
+    );
+    try testing.expect(!o_resume.failed);
+
+    // Stop host thread and verify scheduler's in-memory entry has parent == "yw_orch".
+    host.stop.store(true, .release);
+    host_thread.join();
+    joined = true;
+    const in_mem = host.scheduler.actor.find("yw_x").?;
+    try testing.expectEqualStrings("yw_orch", host.scheduler.actor.get(in_mem).parent);
+}
+
+test "ORCH-S2(b): cancel guard requires force and reason for work" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Create a temp git repo and a worktree with 1 commit ahead of base.
+    const nested = try git_facts.test_repo(arena, io, &tmp);
+    const repo_root = std.fs.path.dirname(nested).?;
+    const base_sha_raw = (try @import("../workers/risk_review.zig").git(
+        arena,
+        io,
+        repo_root,
+        &.{ "rev-parse", "HEAD" },
+    )).?;
+    const base_sha = std.mem.trim(u8, base_sha_raw, " \t\r\n");
+    const wt_c = try arena.print("{s}/wt_c", .{repo_root});
+    _ = (try @import("../workers/risk_review.zig").git(
+        arena,
+        io,
+        repo_root,
+        &.{ "worktree", "add", "-b", "ymir/yw_c", wt_c, base_sha },
+    )).?;
+    try std.Io.Dir.writeFile(.cwd(), io, .{
+        .sub_path = try arena.print("{s}/work.txt", .{wt_c}),
+        .data = "work\n",
+    });
+    _ = (try @import("../workers/risk_review.zig").git(arena, io, wt_c, &.{ "add", "work.txt" })).?;
+    _ = (try @import("../workers/risk_review.zig").git(
+        arena,
+        io,
+        wt_c,
+        &.{ "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "work" },
+    )).?;
+    const tip_sha_raw = (try @import("../workers/risk_review.zig").git(
+        arena,
+        io,
+        wt_c,
+        &.{ "rev-parse", "HEAD" },
+    )).?;
+    const tip_sha = std.mem.trim(u8, tip_sha_raw, " \t\r\n");
+
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &project_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &planner_buffer,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var system_clock: clock_module.SystemClock = .init(io);
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .io = io,
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    // 1) Queued run with 0 turns and no commits.
+    try db_module.run_put(host.db, arena, &.{
+        .id = "yw_q",
+        .parent = "sup:s_1",
+        .cwd = repo_root,
+        .task = "queued",
+        .state = .queued,
+        .turns = 0,
+    }, "s_1", null);
+    // 2) Running run with turns > 0 and no commits.
+    const t_idx = try host.scheduler.start(try (run_module.Run{
+        .id = "yw_t",
+        .parent = "sup:s_1",
+        .cwd = repo_root,
+        .task = "has turns",
+        .turns = 2,
+    }).clone(gpa));
+    _ = t_idx;
+    // 3) Running run with 0 turns and 1 commit ahead of base.
+    const c_idx = try host.scheduler.start(try (run_module.Run{
+        .id = "yw_c",
+        .parent = "sup:s_1",
+        .cwd = repo_root,
+        .task = "has commit",
+        .worktree = true,
+        .wt_path = wt_c,
+        .wt_branch = "ymir/yw_c",
+        .wt_base = base_sha,
+        .turns = 0,
+    }).clone(gpa));
+    _ = c_idx;
+
+    const host_thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        host_thread.join();
+    }
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = repo_root, .role = .main },
+        .reply_timeout_ms = 10_000,
+    });
+    defer coord.deinit();
+
+    // Queued 0-turn run with no commits cancels as today.
+    const q_cancel = try native_worker(&coord, arena, "{\"action\":\"cancel\",\"id\":\"yw_q\"}");
+    try testing.expect(!q_cancel.failed);
+
+    // Run with turns > 0 is refused without force+reason (native_worker and codemode worker{}).
+    const t_refused = try native_worker(&coord, arena, "{\"action\":\"cancel\",\"id\":\"yw_t\"}");
+    try testing.expect(t_refused.failed);
+    try testing.expect(std.mem.find(u8, t_refused.text, "2") != null);
+    try testing.expect(std.mem.find(u8, t_refused.text, "0") != null);
+    try testing.expect(std.mem.find(u8, t_refused.text, "force=true") != null);
+    try testing.expect(std.mem.find(u8, t_refused.text, "reason=") != null);
+
+    const t_helper_refused = try coord.worker(arena, "{\"id\":\"yw_t\",\"cancel\":true}");
+    try testing.expect(t_helper_refused.failed);
+
+    const t_no_reason = try native_worker(
+        &coord,
+        arena,
+        "{\"action\":\"cancel\",\"id\":\"yw_t\",\"force\":true}",
+    );
+    try testing.expect(t_no_reason.failed);
+
+    const t_blank_reason = try native_worker(
+        &coord,
+        arena,
+        "{\"action\":\"cancel\",\"id\":\"yw_t\",\"force\":true,\"reason\":\"   \"}",
+    );
+    try testing.expect(t_blank_reason.failed);
+
+    const t_forced = try native_worker(
+        &coord,
+        arena,
+        "{\"action\":\"cancel\",\"id\":\"yw_t\",\"force\":true,\"reason\":\"superseded\"}",
+    );
+    try testing.expect(!t_forced.failed);
+
+    // Run with commits ahead of base is refused without force+reason.
+    const c_refused = try native_worker(&coord, arena, "{\"action\":\"cancel\",\"id\":\"yw_c\"}");
+    try testing.expect(c_refused.failed);
+    try testing.expect(std.mem.find(u8, c_refused.text, "1") != null);
+    try testing.expect(std.mem.find(u8, c_refused.text, "force=true") != null);
+    try testing.expect(std.mem.find(u8, c_refused.text, "reason=") != null);
+
+    // Forced cancel via codemode worker{} succeeds and records reason and branch tip.
+    const c_forced = try coord.worker(
+        arena,
+        "{\"id\":\"yw_c\",\"cancel\":true,\"force\":true,\"reason\":\"abandoned branch\"}",
+    );
+    try testing.expect(!c_forced.failed);
+
+    // Verify reason and tip are recorded in run row and event table.
+    {
+        var st = try coord.db.prepare("SELECT data FROM run WHERE id = 'yw_c'");
+        defer st.finalize();
+        try testing.expect(try st.step());
+        const decoded = try run_module.Run.decode(arena, st.column_text(0));
+        try testing.expectEqual(run_module.State.cancelled, decoded.state);
+        try testing.expectEqualStrings(tip_sha, decoded.wt_tip);
+        try testing.expect(std.mem.find(u8, decoded.@"error", "abandoned branch") != null);
+    }
+    {
+        var st = try coord.db.prepare(
+            "SELECT text FROM event " ++
+                "WHERE run = 'yw_c' AND kind = 'cancelled' ORDER BY at DESC LIMIT 1",
+        );
+        defer st.finalize();
+        try testing.expect(try st.step());
+        const ev = st.column_text(0);
+        try testing.expect(std.mem.find(u8, ev, "abandoned branch") != null);
+        try testing.expect(std.mem.find(u8, ev, tip_sha) != null);
+    }
+}
+
+test "ORCH-S1(b): msg to parent and main aliases" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var time: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, time.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_grand", .session = "s_1", .cwd = "/p", .role = .worker },
+    });
+    defer coordination.deinit();
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_sup",
+        .parent = "sup:s_1",
+        .state = .running,
+    }, "s_1", null);
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_child",
+        .parent = "yw_sup",
+        .state = .running,
+    }, "s_1", null);
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_grand",
+        .parent = "yw_child",
+        .state = .running,
+    }, "s_1", null);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Codemode msg{to="parent"} from grandchild goes to yw_child.
+    const to_parent = try coordination.msg(alloc, "{\"to\":\"parent\",\"text\":\"hi parent\"}");
+    try testing.expect(!to_parent.failed);
+    const parent_mail = try db_module.mail_take(coordination.db, alloc, "yw_child", 10);
+    try testing.expectEqual(@as(usize, 1), parent_mail.len);
+    try testing.expectEqualStrings("hi parent", parent_mail[0].text);
+
+    // Codemode msg{to="main"} from grandchild follows parent links to sup:s_1.
+    const to_main = try coordination.msg(alloc, "{\"to\":\"main\",\"text\":\"hi main\"}");
+    try testing.expect(!to_main.failed);
+    const main_mail = try db_module.mail_take(coordination.db, alloc, "sup:s_1", 10);
+    try testing.expectEqual(@as(usize, 1), main_mail.len);
+    try testing.expectEqualStrings("hi main", main_mail[0].text);
+
+    // Native msg tool action="send" also accepts "parent" and "main".
+    const native_parent = try coordination.coordinator.call(
+        alloc,
+        .msg,
+        "{\"action\":\"send\",\"to\":\"parent\",\"text\":\"native parent\"}",
+    );
+    try testing.expect(!native_parent.failed);
+    const native_main = try coordination.coordinator.call(
+        alloc,
+        .msg,
+        "{\"action\":\"send\",\"to\":\"main\",\"text\":\"native main\"}",
+    );
+    try testing.expect(!native_main.failed);
+
+    // Main session itself has no parent and cannot msg "parent" or "main".
+    coordination.coordinator.caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" };
+    const ses_parent = try coordination.msg(alloc, "{\"to\":\"parent\",\"text\":\"nope\"}");
+    try testing.expect(ses_parent.failed);
+    const ses_main = try coordination.msg(alloc, "{\"to\":\"main\",\"text\":\"nope\"}");
+    try testing.expect(ses_main.failed);
+}
+
+test "ORCH-S1(c): worker handles net_helper ids and cancel ends net without Constraint" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var time: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, time.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // 1. A net run whose DB id already has the "net_" prefix (as net{start} creates).
+    const net_md =
+        \\# net demo
+        \\
+        \\## Purpose
+        \\
+        \\Run one worker.
+        \\
+        \\## Places
+        \\
+        \\| place | capacity | note |
+        \\|---|---|---|
+        \\| job | 1 | a job |
+        \\| done | - | - |
+        \\
+        \\## Transitions
+        \\
+        \\| transition | in | out | handler | note |
+        \\|---|---|---|---|---|
+        \\| work | job | done | worker | - |
+        \\
+        \\## Code
+        \\
+        \\```lua work.run
+        \\return { task = tok.job }
+        \\```
+        \\
+    ;
+    var started_net = switch (try nets.engine.start(
+        gpa,
+        alloc,
+        coordination.db,
+        "net_0123456789abcdef",
+        net_md,
+        &.{.{ .place = "job", .token = "\"x\"" }},
+        "sup:s_1",
+        100,
+    )) {
+        .run => |r| r,
+        else => return error.TestUnexpectedResult,
+    };
+    defer started_net.deinit(gpa);
+
+    // worker{id=<net_helper id>} status succeeds (no "net_net_" or missing run).
+    const status = try coordination.worker(alloc, "{\"id\":\"net_0123456789abcdef\"}");
+    try testing.expect(!status.failed);
+
+    // worker{action="cancel"} ends the net cleanly even if a concurrent event advances seq.
+    const RaceHook = struct {
+        db: db_module.Db,
+        run_id: []const u8,
+        fn request_fn(
+            context: *anyopaque,
+            a: Allocator,
+            req: requests.Request,
+        ) Coordinator.RequestError!requests.Reply {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (req.kind == .cancel) {
+                // Simulate the host net_driver appending an event during cancel_open_workers.
+                var r = nets.engine.recover(a, self.db, self.run_id) catch
+                    return .{ .ok = true };
+                defer r.deinit(a);
+                _ = nets.engine.control(&r, a, self.db, .pause, "driver", 101) catch
+                    return .{ .ok = true };
+            }
+            return .{ .ok = true };
+        }
+    };
+    var hook: RaceHook = .{ .db = coordination.db, .run_id = "net_0123456789abcdef" };
+    // Fire one round so there is an open worker op to cancel.
+    var began: std.ArrayList(u32) = .empty;
+    defer began.deinit(gpa);
+    _ = try nets.engine.round(&started_net, gpa, coordination.db, 100, &began);
+    coordination.coordinator.control.context = @ptrCast(&hook);
+    coordination.coordinator.control.request_fn = RaceHook.request_fn;
+
+    const cancelled = try native_worker(
+        @ptrCast(&coordination),
+        alloc,
+        "{\"action\":\"cancel\",\"id\":\"net_0123456789abcdef\"}",
+    );
+    try testing.expect(!cancelled.failed);
+    const after = (try nets.store.get_run(coordination.db, alloc, "net_0123456789abcdef")).?;
+    try testing.expectEqual(nets.store.RunState.stopped, after.state);
+}
+
+test "ORCH-S1(d): worker action=start accepts kind and effort like start" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var time: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, time.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+
+    // WORKER_SCHEMA effort enum must include "adaptive" to match EFFORT_ERROR.
+    var worker_schema: []const u8 = "";
+    for (Coordinator.TOOLS) |tool| {
+        if (std.meta.stringToEnum(Coordinator.Name, tool.name) == .worker) {
+            worker_schema = tool.schema_json;
+        }
+    }
+    try testing.expect(std.mem.find(u8, worker_schema, "\"adaptive\"") != null);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Invalid kind and effort produce the same errors as start{}.
+    const bad_kind = try native_worker(
+        @ptrCast(&coordination),
+        alloc,
+        "{\"action\":\"start\",\"task\":\"x\",\"kind\":\"bogus\",\"scout_skip\":\"no files\"}",
+    );
+    try testing.expect(bad_kind.failed);
+    try testing.expectEqualStrings(Coordinator.KIND_ERROR, bad_kind.text);
+
+    const bad_effort = try native_worker(
+        @ptrCast(&coordination),
+        alloc,
+        "{\"action\":\"start\",\"task\":\"x\",\"effort\":\"bogus\",\"scout_skip\":\"no files\"}",
+    );
+    try testing.expect(bad_effort.failed);
+    try testing.expectEqualStrings(Coordinator.EFFORT_ERROR, bad_effort.text);
+
+    // Valid kind="review" and effort="adaptive" are accepted by worker{action="start"}.
+    const StartHook = struct {
+        kind: ?run_module.TaskKind = null,
+        thinking: ?run_module.Thinking = null,
+        fn request_fn(
+            context: *anyopaque,
+            _: Allocator,
+            req: requests.Request,
+        ) Coordinator.RequestError!requests.Reply {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (req.kind == .start) {
+                if (req.run) |r| {
+                    self.kind = r.kind;
+                    self.thinking = r.thinking;
+                }
+            }
+            return .{ .ok = true };
+        }
+    };
+    var hook: StartHook = .{};
+    coordination.coordinator.control.context = @ptrCast(&hook);
+    coordination.coordinator.control.request_fn = StartHook.request_fn;
+    coordination.coordinator.control.start_model_fn = null;
+
+    const ok_start = try native_worker(
+        @ptrCast(&coordination),
+        alloc,
+        "{\"action\":\"start\",\"task\":\"review diff\",\"kind\":\"review\"," ++
+            "\"effort\":\"adaptive\",\"worktree\":false,\"scout_skip\":\"no files\"}",
+    );
+    try testing.expect(!ok_start.failed);
+    try testing.expectEqual(@as(?run_module.TaskKind, .review), hook.kind);
+    try testing.expectEqual(@as(?run_module.Thinking, .adaptive), hook.thinking);
 }

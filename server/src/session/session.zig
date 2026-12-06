@@ -424,7 +424,13 @@ pub fn read_subscribe(
     // Declared before the connection: it stays valid until the connection closes.
     const interrupt: sqlite.Interrupt = .{ .flag = request.cancelled };
     var refusal: store.Refusal = .{};
-    var db = store.open(.session, request.db_path, .read_only, &refusal) catch |err| switch (err) {
+    var db = store.open_with_timeout(
+        .session,
+        request.db_path,
+        .read_only,
+        store.BUSY_TIMEOUT_MS,
+        &refusal,
+    ) catch |err| switch (err) {
         error.NoMemory => return error.OutOfMemory,
         else => return result,
     };

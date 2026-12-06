@@ -11808,3 +11808,156 @@ test "keeper S9 A4: keeper extracts exact verbatim substrings and never drops or
         }
     }
 }
+
+test "agent credential rotation: exhausted pool falls back through login prepare and renew" {
+    const quota_body = "{\"error\":{\"message\":\"5-hour usage limit reached\"}}";
+    // Case A: all slots already in window -> must go through login prepare + renew on 401.
+    {
+        var pool: credential_pool.CredentialPool = try .open_memory();
+        defer pool.deinit();
+        try pool.upsert_slot(.{
+            .id = "claude1",
+            .provider = "claude-subscription",
+            .kind = .oauth_sub,
+            .secret_ref = "sk-ant-oat-slot1",
+        });
+        const now_ms: i64 = 1_700_000_000_000;
+        try pool.report_limit(
+            "claude1",
+            .window_5h,
+            now_ms + credential_pool.WINDOW_5H_MS,
+            now_ms,
+            "5h limit",
+        );
+
+        var h: Harness = undefined;
+        try h.start(&.{
+            LOGIN_REFUSED,
+            .{ .recorded = @embedFile("../providers/testdata/anthropic_text.sse") },
+        }, false);
+        defer h.close();
+        h.descriptor = @import("../providers/descriptor.zig").test_claude_subscription;
+        h.descriptor.base_url = h.server.url(&h.url_buffer);
+        h.native.config.credential = .{ .secret = "stale-shared-token" };
+        var login: TestLogin = .{ .fresh = "fresh-renewed-token" };
+        h.native.config.login = login.login();
+        var rot: PoolTestRotator = .{
+            .pool = &pool,
+            .gpa = testing.allocator,
+            .now_ms = now_ms + 1_000,
+        };
+        h.native.config.credential_rotator = rot.rotator();
+
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "hello" });
+        try pull(&h.native, &out, null);
+        try testing.expectEqual(@as(u32, 1), login.prepared);
+        try testing.expectEqual(@as(u32, 1), login.renewals);
+        try h.finish();
+        try testing.expectEqual(@as(usize, 2), h.server.routes.items.len);
+        try testing.expect(
+            std.mem.find(u8, h.server.routes.items[1].authorization, "fresh-renewed-token") != null,
+        );
+    }
+
+    // Case B: all slots in window + login prepare fails -> fail cleanly without sending.
+    {
+        var pool: credential_pool.CredentialPool = try .open_memory();
+        defer pool.deinit();
+        try pool.upsert_slot(.{
+            .id = "claude1",
+            .provider = "claude-subscription",
+            .kind = .oauth_sub,
+            .secret_ref = "sk-ant-oat-slot1",
+        });
+        const now_ms: i64 = 1_700_000_000_000;
+        try pool.report_limit(
+            "claude1",
+            .window_5h,
+            now_ms + credential_pool.WINDOW_5H_MS,
+            now_ms,
+            "5h limit",
+        );
+
+        var h: Harness = undefined;
+        try h.start(&.{}, false);
+        defer h.close();
+        h.descriptor = @import("../providers/descriptor.zig").test_claude_subscription;
+        h.descriptor.base_url = h.server.url(&h.url_buffer);
+        h.native.config.credential = .{ .secret = "" };
+        var login: TestLogin = .{ .failure = "no Claude login" };
+        h.native.config.login = login.login();
+        var rot: PoolTestRotator = .{
+            .pool = &pool,
+            .gpa = testing.allocator,
+            .now_ms = now_ms + 1_000,
+        };
+        h.native.config.credential_rotator = rot.rotator();
+
+        const agent = h.native.agent();
+        try agent.prompt(.{ .text = "hello" });
+        const failed = wait: {
+            for (0..10_000) |_| {
+                const seen = h.wake.snapshot();
+                switch (agent.next() orelse return error.MissingRefusal) {
+                    .pending => try h.wake.wait_after(seen),
+                    .failure => |f| break :wait f.text,
+                    else => return error.ExpectedRefusal,
+                }
+            }
+            return error.Timeout;
+        };
+        try testing.expectEqualStrings("no Claude login", failed);
+        try testing.expectEqual(@as(u32, 1), login.prepared);
+        try h.finish();
+        try testing.expectEqual(@as(usize, 0), h.server.routes.items.len);
+    }
+
+    // Case C: call that exhausts the last slot retries on login in the same call.
+    {
+        var pool: credential_pool.CredentialPool = try .open_memory();
+        defer pool.deinit();
+        try pool.upsert_slot(.{
+            .id = "claude1",
+            .provider = "claude-subscription",
+            .kind = .oauth_sub,
+            .secret_ref = "sk-ant-oat-last-slot",
+        });
+
+        var h: Harness = undefined;
+        try h.start(&.{
+            .{ .status = .{ .code = 429, .body = quota_body } },
+            LOGIN_REFUSED,
+            .{ .recorded = @embedFile("../providers/testdata/anthropic_text.sse") },
+        }, false);
+        defer h.close();
+        h.descriptor = @import("../providers/descriptor.zig").test_claude_subscription;
+        h.descriptor.base_url = h.server.url(&h.url_buffer);
+        h.native.config.credential = .{ .secret = "stale-shared-token" };
+        var login: TestLogin = .{ .fresh = "fresh-after-exhaust" };
+        h.native.config.login = login.login();
+        var rot: PoolTestRotator = .{
+            .pool = &pool,
+            .gpa = testing.allocator,
+            .now_ms = 1_700_000_000_000,
+        };
+        h.native.config.credential_rotator = rot.rotator();
+
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "hello" });
+        try pull(&h.native, &out, null);
+        try testing.expectEqual(@as(u32, 1), login.prepared);
+        try testing.expectEqual(@as(u32, 1), login.renewals);
+        try h.finish();
+        try testing.expectEqual(@as(usize, 3), h.server.routes.items.len);
+        try testing.expect(
+            std.mem.find(u8, h.server.routes.items[0].authorization, "sk-ant-oat-last-slot") !=
+                null,
+        );
+        try testing.expect(
+            std.mem.find(u8, h.server.routes.items[2].authorization, "fresh-after-exhaust") != null,
+        );
+    }
+}

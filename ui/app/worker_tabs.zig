@@ -1822,7 +1822,7 @@ test "worker_tabs: snapshot carries the wire agent for role metadata labels" {
     const worker_snap = worker_meta.snapshot(.running);
     try testing.expectEqualStrings("worker", worker_snap.agent);
     try testing.expectEqualStrings(
-        "worker",
+        "Worker",
         worker_activity.worker_metadata_label(worker_snap, &buf),
     );
     const sup_meta = Meta.from_wire(.{
@@ -1833,7 +1833,7 @@ test "worker_tabs: snapshot carries the wire agent for role metadata labels" {
     const sup_snap = sup_meta.snapshot(.running);
     try testing.expectEqualStrings("supervisor", sup_snap.agent);
     try testing.expectEqualStrings(
-        "supervisor",
+        "Supervisor",
         worker_activity.worker_metadata_label(sup_snap, &buf),
     );
 }

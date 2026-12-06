@@ -3,8 +3,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const FIELDS = [_][]const u8{
-    "task",   "kind",     "step",    "plan", "of", "scout", "scout_skip", "name", "model",
-    "effort", "worktree", "lessons",
+    "task",       "kind", "agent", "step",   "plan",     "of",      "scout",
+    "scout_skip", "name", "model", "effort", "worktree", "lessons",
 };
 pub const TEXT = text: {
     var list: []const u8 = "";
@@ -48,10 +48,9 @@ pub fn unknown(
         if (std.meta.stringToEnum(Known, key)) |field| switch (field) {
             .plan => if (form == .coordination) continue,
             .group => if (form != .coordination) continue,
-            // worker_start names its agent (src/cm_lib/control.odin:300).
-            .agent => if (form == .worker_start) continue,
             .task,
             .kind,
+            .agent,
             .step,
             .of,
             .scout,

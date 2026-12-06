@@ -140,7 +140,7 @@ a, search, stacks, replace_all, tail, wait_for, procs; me(), parent(), children(
 b (read-only SELECT: project, session, planner, a session or run id), transcript{id}.\nCoordinat
 ion (implicit run, plan, step, parent; a refusal names the fix): plan{title,steps={{title,kind?,
 accept?,needs?,task?,scout_skip?}}} creates and starts the tasks; plan{step=N,state=?,brief=?} c
-hanges a step; plan{} shows. start{task,kind?,step?,of?,scout|scout_skip} -> {run,text}.\ndone{s
+hanges a step; plan{} shows. start{task,kind?,agent?=worker|supervisor,step?,of?,scout|scout_skip} -> {run,text}.\ndone{s
 tatus=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never close
 s a step).\nclose{step,checks=\"claimed\"|{{n=1,pass=true},...}}: the owner closes a step (a che
 ck per criterion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.\nmsg{to?=p

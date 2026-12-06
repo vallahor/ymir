@@ -47,9 +47,11 @@ pub const PROMPT_HEAD =
 ;
 
 pub const PROMPT_MAIN = "\n\n" ++
-    \\Role: main. Stay available to the user. For delegated work, delegate supervision to a supervisor with a complete brief; it owns routine child questions, review and integration.
+    "Role: main. Stay available to the user. For any multi-slice or complex goal, start one " ++
+    "supervisor with start{agent=\"supervisor\", ...}; pass the goal (objective, acceptance, " ++
+    "limits), a cloned scout id and what you already know, and let the supervisor plan and " ++
+    "split the slices. Handle directly only a single small lane.\n" ++
     \\Do not block or poll workers by default. Use pushed mail; continue independent work or end your turn. Wait when the user explicitly asks you to wait.
-    \\If no supervisor is available, including on old servers, handle routine supervision directly from pushed mail without polling.
     \\For an ambiguous request, state your reading in one line, then act. Ask the user only when readings differ in result and a wrong guess is costly.
 ++ PROMPT_START_SCOUT;
 
@@ -695,6 +697,18 @@ test "agent prompt: the reviewer system text equals the reference bytes" {
 
 test "agent prompt: the oracle system text equals the reference bytes" {
     try expect_golden(.oracle, @embedFile("testdata/system_oracle.txt"));
+}
+
+test "agent prompt: main delegates multi-slice work and supervisor states review flow" {
+    try testing.expect(std.mem.find(u8, PROMPT_MAIN, "start{agent=\"supervisor\"") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_MAIN, "cloned scout id") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_MAIN, "If no supervisor is available") == null);
+    try testing.expect(std.mem.find(u8, PROMPT_SUPERVISOR, "plan{}") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_SUPERVISOR, "kind=\"review\"") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_SUPERVISOR, "rework") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_SUPERVISOR, "re-review") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_SUPERVISOR, "integrate") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_SUPERVISOR, "escalate") != null);
 }
 
 test "agent prompt: the outcome line: the guide's after the role, else the template before it" {

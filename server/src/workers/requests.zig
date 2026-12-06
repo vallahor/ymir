@@ -38,6 +38,7 @@ pub const Kind = enum {
     housekeep,
     limit,
     rename,
+    give,
     purge,
     peer_resolve,
     peer_projects,
@@ -72,12 +73,18 @@ const RESOLVE_HOWS = std.StaticStringMap(run_module.CleanupHow).initComptime(.{
     .{ "retry", .retry },
 });
 
+pub const CancelMode = Scheduler.CancelMode;
+
 pub const Request = struct {
     kind: Kind,
     /// start: the run to admit (its id is set).
     run: ?Run = null,
-    /// cancel, resume: the run id.
+    /// cancel, resume, give: the run id.
     id: []const u8 = "",
+    /// give: the new parent run id.
+    to: []const u8 = "",
+    /// cancel: guarded (default), forced (requires non-empty reason), or internal (bypasses guard).
+    cancel_mode: CancelMode = .guarded,
     /// resume: the text; cancel: the reason (empty: "cancelled by" the sender).
     text: []const u8 = "",
     /// cleanup: the decision on run `id`.
@@ -340,9 +347,23 @@ fn handle(
             const index = found orelse return .{ .ok = false, .@"error" = "no such run" };
             switch (request.kind) {
                 .cancel => {
+                    const guard = try scheduler.check_cancel_guard(
+                        arena,
+                        index,
+                        request.cancel_mode,
+                        request.text,
+                    );
+                    if (guard.refusal.len > 0) {
+                        return .{ .ok = false, .@"error" = guard.refusal };
+                    }
+                    if (guard.tip.len > 0) {
+                        try scheduler.actor.get(index).set(scheduler.gpa, "wt_tip", guard.tip);
+                    }
                     // A done run's held end notice goes at once: its waiters are released.
                     _ = try risk_review.cancel(scheduler, arena, index);
-                    const reason = if (request.text.len != 0)
+                    const reason = if (guard.reason.len != 0)
+                        guard.reason
+                    else if (request.text.len != 0)
                         request.text
                     else
                         try arena.print("cancelled by {s}", .{sender});
@@ -383,6 +404,11 @@ fn handle(
         .rename => {
             if (request.name.len == 0) return .{ .ok = false, .@"error" = "rename needs a name" };
             const why = try scheduler.rename(arena, sender, request.id, request.name);
+            if (why.len > 0) return .{ .ok = false, .@"error" = why };
+            return .{ .ok = true, .id = request.id };
+        },
+        .give => {
+            const why = try scheduler.give(arena, sender, request.id, request.to);
             if (why.len > 0) return .{ .ok = false, .@"error" = why };
             return .{ .ok = true, .id = request.id };
         },

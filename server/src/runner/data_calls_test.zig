@@ -154,8 +154,8 @@ test "quote refusal: worker refusals quote the action, id, plan and field" {
         .{
             .source = "return select(2, pcall(tools.worker, {action=" ++ LUA_VALUE ++ "}))",
             .text = "worker: unknown action \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\". " ++
-                "Actions: start, status, list, wait, steer, cancel, resume, link, monitor, " ++
-                "cleanup, limit, model, activity, brief, find, delete, orphans, purge.",
+                "Actions: start, status, list, wait, steer, cancel, resume, give, link, " ++
+                "monitor, cleanup, limit, model, activity, brief, find, delete, orphans, purge.",
         },
         .{
             .source = "return select(2, pcall(tools.worker_look, {action=" ++ LUA_VALUE ++ "}))",
