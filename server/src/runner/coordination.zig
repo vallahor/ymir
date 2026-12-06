@@ -9516,14 +9516,16 @@ pub fn workflow_call(
             const receipt = if (name.len > 0)
                 try arena.print(
                     "Started {s} (workflow {s}); its end comes as mail. " ++
+                        "wait{{ids={{\"{s}\"}}}}: wait; " ++
                         "worker{{id=\"{s}\"}}: status; cancel=true: stop.",
-                    .{ run_id, name, run_id },
+                    .{ run_id, name, run_id, run_id },
                 )
             else
                 try arena.print(
                     "Started {s} (workflow); its end comes as mail. " ++
+                        "wait{{ids={{\"{s}\"}}}}: wait; " ++
                         "worker{{id=\"{s}\"}}: status; cancel=true: stop.",
-                    .{ run_id, run_id },
+                    .{ run_id, run_id, run_id },
                 );
             const details = try std.json.Stringify.valueAlloc(
                 arena,
@@ -18232,6 +18234,97 @@ test "runner coordination: workflow_call patch route and action texts" {
     const native_res = try coordination.coordinator.call(arena, .workflow, native_args);
     try testing.expect(!native_res.failed);
     try testing.expectEqualStrings(expected_receipt, native_res.text);
+}
+
+test "runner coordination: workflow.run receipt names wait and worker controls" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ root, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ root, "planner.db" });
+    defer gpa.free(planner_db);
+
+    var clock: clock_module.FakeClock = .{ .wall = 20_000 };
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{ .db = try store.open(
+        .project,
+        project_db,
+        .read_write,
+        &refusal,
+    ), .bell = try Bell.open(io) };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_rcpt", .session = "s_rcpt", .cwd = root, .role = .main },
+        .reply_timeout_ms = 2_000,
+    });
+    defer coordination.deinit();
+    const server = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        host.bell.ring(io, host.bell.port());
+        server.join();
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const named = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"name\":\"three-slices\",\"code\":\"return 1\"}",
+    );
+    try testing.expect(!named.failed);
+    const named_obj = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        named.details_json,
+        .{},
+    );
+    const named_id = named_obj.object.get("run").?.string;
+    const want_named = try arena.print(
+        "Started {s} (workflow three-slices); its end comes as mail. " ++
+            "wait{{ids={{\"{s}\"}}}}: wait; worker{{id=\"{s}\"}}: status; cancel=true: stop.",
+        .{ named_id, named_id, named_id },
+    );
+    try testing.expectEqualStrings(want_named, named.text);
+
+    const unnamed = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"code\":\"return 2\"}",
+    );
+    try testing.expect(!unnamed.failed);
+    const unnamed_obj = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        unnamed.details_json,
+        .{},
+    );
+    const unnamed_id = unnamed_obj.object.get("run").?.string;
+    const want_unnamed = try arena.print(
+        "Started {s} (workflow); its end comes as mail. " ++
+            "wait{{ids={{\"{s}\"}}}}: wait; worker{{id=\"{s}\"}}: status; cancel=true: stop.",
+        .{ unnamed_id, unnamed_id, unnamed_id },
+    );
+    try testing.expectEqualStrings(want_unnamed, unnamed.text);
 }
 
 test "runner coordination: workflow.run W2 path= runs file and keeps code on edit" {
