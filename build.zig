@@ -418,6 +418,13 @@ pub fn build(b: *std.Build) void {
     gate.addPassthruArgs();
     b.step("gate", "Run the gate of a revision in a clone (REV after --)")
         .dependOn(&gate.step);
+    // `zig build gate_triage -- OUT/gate-SHA`: blame-backed failure triage for a gate folder
+    // (tools/gate/triage.zig).
+    const gate_triage = gate_run(b, "triage");
+    gate_triage.addPassthruArgs();
+    const triage_desc = "Triage a failed gate folder into triage.txt and triage.json " ++
+        "(DIR after --)";
+    b.step("gate_triage", triage_desc).dependOn(&gate_triage.step);
     // `zig build preview -Dpreview_out=DIR`: a ReleaseFast GUI build of HEAD in DIR/release-SHA
     // and DIR/current (docs/gate.md, tools/gate/preview.zig).
     const preview = gate_run(b, "preview");
@@ -1722,6 +1729,7 @@ const GATE_TEST_ROOTS = [_][]const u8{
     "smoke",
     "headless_check",
     "gate",
+    "triage",
     "preview",
 };
 
@@ -1733,6 +1741,13 @@ fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
     });
     // The smoke and the headless check guard their private roots (each path they write or
     // remove) like the servers do.
+    if (std.mem.eql(u8, name, "triage") or std.mem.eql(u8, name, "gate")) {
+        module.addImport("failure_lines", b.createModule(.{
+            .root_source_file = b.path("server/src/harness/failure_lines.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }));
+    }
     const smoke = std.mem.eql(u8, name, "smoke");
     const headless = std.mem.eql(u8, name, "headless_check");
     if (smoke or headless) {
