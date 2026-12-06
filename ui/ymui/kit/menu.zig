@@ -71,6 +71,7 @@ pub const Options = struct {
     disabled: bool = false,
     tab_index: u16 = 0,
     side: Popover.Side = .below,
+    align_to: Popover.Align = .start,
     /// Null sizes the menu to its widest row, within the frame.
     width: ?f32 = null,
     /// For a menu opened by a pointer, the point to use instead of the anchor box.
@@ -115,6 +116,12 @@ pub fn tab_index(menu: Menu, value: u16) Menu {
 pub fn side(menu: Menu, value: Popover.Side) Menu {
     var next = menu;
     next.options.side = value;
+    return next;
+}
+
+pub fn align_to(menu: Menu, value: Popover.Align) Menu {
+    var next = menu;
+    next.options.align_to = value;
     return next;
 }
 
@@ -653,7 +660,8 @@ fn draw_pane(
             gaps * row_gap + 2 * style.padding,
     };
     const pane_side: Popover.Side = if (level == 0) style.options.side else .right;
-    const corner = Popover.position(frame, anchor, size, pane_side);
+    const pane_align: Popover.Align = if (level == 0) style.options.align_to else .start;
+    const corner = Popover.position_aligned(frame, anchor, size, pane_side, pane_align);
     const cards = try cards_of(ctx, owner);
     const pointer_level = pane_at(ctx, cards, state.count, ctx.pointer);
     var outer = elements.open(ctx);
