@@ -9,6 +9,7 @@ const run_module = @import("../workers/run.zig");
 const Scheduler = @import("../workers/scheduler.zig");
 const lifetime = @import("../workers/lifetime.zig");
 const requests = @import("../workers/requests.zig");
+const Coordinator = @import("../workers/tools.zig");
 const journal = @import("journal.zig");
 const runtime = @import("runtime.zig");
 
@@ -155,10 +156,10 @@ test "workflow W1.1: replay after restart skips done steps and retries cut step"
             ctx: *anyopaque,
             _: std.mem.Allocator,
             spec: runtime.ChildSpec,
-        ) runtime.CallbackError![]const u8 {
+        ) runtime.CallbackError!runtime.StartResult {
             const st: *@This() = @ptrCast(@alignCast(ctx));
             st.starts += 1;
-            return spec.id;
+            return .{ .ok = spec.id };
         }
         fn lookup_child(
             _: *anyopaque,
@@ -259,7 +260,7 @@ test "workflow W1.2: idempotent child start finds existing child when row write 
         owner,
         "session:s1",
         "idem",
-        "local a = subagent.start{task=\"slice A\"}\nreturn a.run",
+        "local a = subagent.start{task=\"slice A\", scout_skip=\"workflow test\"}\nreturn a.run",
     );
     const idx = try s.start(wf);
     const run = s.actor.get(idx);
@@ -309,7 +310,7 @@ test "workflow W1.4: wake on child end replays workflow and returns child result
         "yw_0000000000000004",
         "session:s1",
         "waiter",
-        \\local a = subagent.start{task="do work"}
+        \\local a = subagent.start{task="do work", scout_skip="workflow test"}
         \\local w = wait{runs={a.run}}
         \\return w.runs[1].state .. ":" .. w.runs[1].result
         ,
@@ -394,7 +395,7 @@ test "workflow W1.7: host auto-resume wakes workflow at recover after offline en
             owner,
             "session:s1",
             "auto-resume",
-            \\local a = subagent.start{task="work"}
+            \\local a = subagent.start{task="work", scout_skip="workflow test"}
             \\local w = wait{runs={a.run}}
             \\return w.runs[1].result
             ,
@@ -435,7 +436,7 @@ test "workflow W1.8: workflow resume by name reruns failed workflow from its jou
         "yw_0000000000000008",
         "session:s1",
         "resumable",
-        \\local a = subagent.start{task="step1"}
+        \\local a = subagent.start{task="step1", scout_skip="workflow test"}
         \\local m = state.mail{}
         \\if #m == 0 then error("waiting for go") end
         \\return a.run .. ":" .. m[1].text
@@ -452,7 +453,9 @@ test "workflow W1.8: workflow resume by name reruns failed workflow from its jou
         .recipient = "yw_0000000000000008",
         .text = "go",
     }, 10_100);
-    const found = (try s.find_workflow_ref("resumable")).?;
+    var ref_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer ref_arena.deinit();
+    const found = (try s.find_workflow_ref(ref_arena.allocator(), "session:s1", "resumable")).?;
     try testing.expectEqual(wf_idx, found);
     try s.send(.{ .@"resume" = .{ .run = found, .text = "retry" } });
 
@@ -499,7 +502,7 @@ test "workflow W1.10: purge keeps children of a live workflow run" {
         "yw_0000000000000010",
         "session:s1",
         "keeper",
-        \\local a = subagent.start{task="child1"}
+        \\local a = subagent.start{task="child1", scout_skip="workflow test"}
         \\local w = wait{runs={a.run}}
         \\sleep{ms=60000}
         \\return w.runs[1].result
@@ -578,4 +581,191 @@ test "workflow W1.11: requests.serve resolves workflow resume by name and return
     try testing.expectEqualStrings(owner, reply.id);
     try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
     try testing.expectEqualStrings("proceed", s.actor.get(wf_idx).result);
+}
+
+test "workflow W1.12: policy chain copies to children and start route checks apply" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const deny_policy =
+        \\{"rules":[{"deny":"exec rm"}]}
+    ;
+    var wf = try make_workflow(
+        "yw_0000000000000012",
+        "sup:s1",
+        "policy-wf",
+        \\local a = subagent.start{task="slice A", scout_skip="workflow test"}
+        \\return a.run
+        ,
+    );
+    try wf.set(gpa, "policy", deny_policy);
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+    const child_id = rig.runners.spawned.items[0];
+    const child_idx = s.actor.find(child_id).?;
+    const child_policy = s.actor.get(child_idx).policy;
+    try testing.expect(std.mem.find(u8, child_policy, "\"deny\"") != null);
+    try testing.expect(std.mem.find(u8, child_policy, "exec rm") != null);
+
+    // Invalid model is refused by the shared start route check.
+    const bad_wf = try make_workflow(
+        "yw_000000000000012b",
+        "sup:s1",
+        "bad-model-wf",
+        \\local a = subagent.start{task="slice B", model="not-a-model", scout_skip="workflow test"}
+        \\return a.run
+        ,
+    );
+    const bad_idx = try s.start(bad_wf);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(bad_idx).state);
+    try testing.expect(std.mem.find(u8, s.actor.get(bad_idx).@"error", "provider/id") != null);
+}
+
+test "workflow W1.13: native workflow tool enforces may_start role gate" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+
+    const Stub = struct {
+        fn req(_: *anyopaque, _: std.mem.Allocator, _: requests.Request) Coordinator.RequestError!requests.Reply {
+            return .{ .ok = true };
+        }
+        fn wf_fn(_: *anyopaque, _: std.mem.Allocator, _: []const u8) std.mem.Allocator.Error!@import("../codemode/catalog.zig").Result {
+            return .{ .text = "should not run" };
+        }
+    };
+    var dummy: u8 = 0;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+
+    inline for (.{
+        .{ run_module.Role.consultant, "start refused: a consultant starts no workers" },
+        .{
+            run_module.Role.oracle,
+            "start refused: an oracle only answers the workers' calls; the main session starts workers",
+        },
+    }) |case| {
+        var coord: Coordinator = .{
+            .db = rig.t.db,
+            .planner_db = rig.t.db,
+            .control = .{
+                .context = &dummy,
+                .request_fn = Stub.req,
+                .workflow_fn = Stub.wf_fn,
+            },
+            .clock = rig.fake_clock.clock(),
+            .caller = .{ .id = "yw_caller", .session = "s1", .cwd = ".", .role = case[0] },
+            .seed = 1,
+        };
+        const run_res = try coord.call(
+            arena.allocator(),
+            .workflow,
+            "{\"action\":\"run\",\"code\":\"return 1\"}",
+        );
+        try testing.expect(run_res.failed);
+        try testing.expectEqualStrings(case[1], run_res.text);
+
+        const res_res = try coord.call(
+            arena.allocator(),
+            .workflow,
+            "{\"action\":\"resume\",\"ref\":\"wf1\"}",
+        );
+        try testing.expect(res_res.failed);
+        try testing.expectEqualStrings(case[1], res_res.text);
+    }
+}
+
+test "workflow W1.14: resume rejects another session's workflow by name and by id" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000014";
+    const wf = try make_workflow(
+        owner,
+        "sup:s1",
+        "secret-wf",
+        "error('stopped')",
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+
+    // Another session tries to resume by name and by id.
+    for ([_][]const u8{ "secret-wf", owner }) |ref| {
+        const seq = try requests.send(
+            rig.t.db,
+            gpa,
+            "sup:s2",
+            .{ .kind = .@"resume", .id = ref, .text = "hijack" },
+            10_500,
+        );
+        const key = try workers_db.control_key(gpa, seq);
+        defer gpa.free(key);
+        _ = try requests.serve(&s);
+        const reply_raw = (try workers_db.reply_row_take(rig.t.db, gpa, key)).?;
+        defer gpa.free(reply_raw);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const reply = try requests.parse_reply(arena.allocator(), reply_raw);
+        try testing.expect(!reply.ok);
+        try testing.expectEqualStrings("no such run", reply.@"error");
+        try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+    }
+}
+
+test "workflow W1.15: wait accepts only the workflow's own children" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    // Start a foreign worker owned by another session.
+    var foreign: Run = .{ .role = .worker, .kind = .code };
+    try foreign.set(gpa, "id", "yw_00000000000000f1");
+    try foreign.set(gpa, "parent", "sup:other");
+    try foreign.set(gpa, "task", "foreign task");
+    try foreign.set(gpa, "cwd", ".");
+    _ = try s.start(foreign);
+
+    const wf = try make_workflow(
+        "yw_0000000000000015",
+        "sup:s1",
+        "wait-foreign",
+        \\local w = wait{runs={"yw_00000000000000f1"}}
+        \\return w
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+    try testing.expect(std.mem.find(u8, s.actor.get(wf_idx).@"error", "not a child") != null);
+}
+
+test "workflow W1.16: workflow globals exclude store, string.dump, and coroutine" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    const wf = try make_workflow(
+        "yw_0000000000000016",
+        "sup:s1",
+        "closed-globals",
+        \\assert(store == nil, "store must be nil")
+        \\assert(coroutine == nil, "coroutine must be nil")
+        \\assert(string.dump == nil, "string.dump must be nil")
+        \\assert(debug == nil, "debug must be nil")
+        \\assert(load == nil, "load must be nil")
+        \\return "closed"
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("closed", s.actor.get(wf_idx).result);
 }

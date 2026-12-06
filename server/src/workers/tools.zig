@@ -808,6 +808,8 @@ pub const Caller = struct {
     cwd: []const u8,
     /// The caller's own worker chain (JSON policy text); empty: none.
     policy: []const u8 = "",
+    /// Inherited skill names when `Coordinator.skills` is null (host-side workflow child starts).
+    skills: []const u8 = "",
     role: Role = .main,
     /// The plan the caller owns or works on; 0: none.
     plan: i64 = 0,
@@ -969,10 +971,13 @@ fn dispatch(
             try coordinator.runs_dir(arena),
             args_json,
         ),
-        .workflow => if (coordinator.control.workflow_fn) |wf|
-            wf(coordinator.control.context, arena, args_json)
-        else
-            .{ .text = "workflow: not available in this server yet", .failed = true },
+        .workflow => blk: {
+            try coordinator.may_start(arena);
+            break :blk if (coordinator.control.workflow_fn) |wf|
+                wf(coordinator.control.context, arena, args_json)
+            else
+                .{ .text = "workflow: not available in this server yet", .failed = true };
+        },
     };
 }
 
@@ -986,7 +991,7 @@ fn runs_dir(coordinator: Coordinator, arena: Allocator) Allocator.Error![]const 
 const NO_STOP: std.atomic.Value(bool) = .init(false);
 
 /// Refuses a start of workers by a caller that may not start them.
-fn may_start(coordinator: *Coordinator, arena: Allocator) error{ Refused, OutOfMemory }!void {
+pub fn may_start(coordinator: *Coordinator, arena: Allocator) error{ Refused, OutOfMemory }!void {
     switch (coordinator.caller.role) {
         .consultant => return coordinator.refuse(
             arena,
@@ -1310,6 +1315,43 @@ pub const WorkerStartOptions = struct {
     subagent_role: ?run_module.SubagentRole = null,
     subagent_specialist: []const u8 = "",
 };
+
+/// Shared start route for workflow child starts: extracts `skills`, forwards `StartArgs`
+/// fields, and runs the same `worker_start` / `start_with_options` checks as the start route.
+pub fn start_child_json(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    args_json: []const u8,
+    request_id: []const u8,
+) Allocator.Error!Result {
+    const parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        if (args_json.len == 0) "{}" else args_json,
+        .{},
+    ) catch return .{ .text = "worker: the arguments are not JSON", .failed = true };
+    if (parsed != .object) return .{ .text = "worker: the arguments are not JSON", .failed = true };
+    const object = parsed.object;
+    const options: WorkerStartOptions = .{
+        .skills = object.get("skills") orelse .null,
+        .request_id = request_id,
+    };
+    var forwarded: std.json.ObjectMap = .empty;
+    for ([_][]const u8{
+        "task",     "kind",  "name",  "step",       "of",       "model",  "effort",
+        "worktree", "group", "scout", "scout_skip", "metadata", "policy", "agent",
+        "lessons",
+    }) |key| {
+        if (object.get(key)) |field| try forwarded.put(arena, key, field);
+    }
+    if (!forwarded.contains("task")) try forwarded.put(arena, "task", .{ .string = "" });
+    const payload = try std.json.Stringify.valueAlloc(
+        arena,
+        std.json.Value{ .object = forwarded },
+        .{},
+    );
+    return coordinator.worker_start(arena, payload, options);
+}
 
 /// Worker starts through codemode can leave the run unnamed outside a plan.
 pub fn worker_start(
@@ -1671,7 +1713,10 @@ fn start_with_options(
         .high
     else
         .medium;
-    const inherited = if (coordinator.skills) |skills| try skills.inherited(arena) else "";
+    const inherited = if (coordinator.skills) |skills|
+        try skills.inherited(arena)
+    else
+        coordinator.caller.skills;
     const step_plan = if (args.step != 0) coordinator.caller.plan else 0;
     const task = if (args.of.len != 0)
         try coordinator.reviewer_task(
@@ -3883,7 +3928,7 @@ fn parse_lenient(comptime T: type, arena: Allocator, args_json: []const u8) Args
 
 /// The worker chain of a start (`layers.worker_chain`): by the caller's policy in force,
 /// else by the caller's own chain alone.
-fn worker_chain(
+pub fn worker_chain(
     coordinator: *Coordinator,
     arena: Allocator,
     own: []const u8,

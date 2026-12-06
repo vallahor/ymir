@@ -44,6 +44,7 @@ const housekeeping = @import("../workers/housekeeping.zig");
 const worker_query = @import("../workers/query.zig");
 const peer = @import("../policy/peer.zig");
 const settings_layers = @import("../settings/layers.zig");
+const policy_layers = @import("../policy/layers.zig");
 const agent_module = @import("agent.zig");
 const policy_check = @import("../policy/check.zig");
 const proc_stacks = @import("../platform/proc_stacks.zig");
@@ -8008,7 +8009,7 @@ fn native_workflow(
     return coordination_of(context).workflow_call(arena, args_json);
 }
 
-const WorkflowAction = enum { run, @"resume" };
+const WorkflowAction = @import("../workflow/root.zig").WorkflowAction;
 
 /// Coordination route for `workflow.run{code=, name=?, args=?}`, `workflow.resume{ref=}`,
 /// and native `workflow{action="run"|"resume", ...}`.
@@ -8017,6 +8018,13 @@ pub fn workflow_call(
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
+    coordination.coordinator.may_start(arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Refused => return .{ .text = coordination.coordinator.last_refusal, .failed = true },
+    };
+    if (coordination.coordinator.caller.role == .reviewer) {
+        return .{ .text = REVIEWER_STARTS, .failed = true };
+    }
     const parsed = std.json.parseFromSliceLeaky(
         std.json.Value,
         arena,
@@ -8067,6 +8075,30 @@ pub fn workflow_call(
             else
                 "";
 
+            var chain_diagnostics: policy_layers.ChainDiagnostics = .{};
+            const chain = coordination.coordinator.worker_chain(
+                arena,
+                "",
+                &chain_diagnostics,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.OwnPolicy => return .{
+                    .text = try arena.print(
+                        "workflow.run: policy: {s}",
+                        .{chain_diagnostics.why},
+                    ),
+                    .failed = true,
+                },
+            };
+            const inherited = if (coordination.coordinator.skills) |skills|
+                try skills.inherited(arena)
+            else
+                coordination.coordinator.caller.skills;
+            const default_model = if (coordination.coordinator.control.start_model_fn) |get|
+                try get(coordination.coordinator.control.context, arena)
+            else
+                "";
+
             var id_buf: [19]u8 = undefined;
             const id = try arena.dupe(u8, coordination.coordinator.new_id(&id_buf));
             const wf_run: run_module.Run = .{
@@ -8076,6 +8108,9 @@ pub fn workflow_call(
                 .parent = coordination.coordinator.caller.id,
                 .cwd = coordination.coordinator.caller.cwd,
                 .task = "workflow",
+                .model = default_model,
+                .skills = inherited,
+                .policy = chain,
                 .workflow_code = code_val.string,
                 .workflow_name = name,
                 .workflow_args = wf_args_json,
@@ -16400,4 +16435,105 @@ test "runner coordination: KEEP-A4 reviewer notice and answer name verdict route
     try db_module.result_put(sched_db, "yw_rev_a4_cut", clock.wall + 1, short_data);
     const answer_short = (try coord.handoff(arena)) orelse return error.MissingReport;
     try testing.expect(std.mem.find(u8, answer_short, "Full verdict:") == null);
+}
+
+test "runner coordination: workflow_call copies caller deny rule to workflow and child, and enforces role gate" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ root, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ root, "planner.db" });
+    defer gpa.free(planner_db);
+
+    var clock: clock_module.FakeClock = .{ .wall = 10_000 };
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{ .db = try store.open(
+        .project,
+        project_db,
+        .read_write,
+        &refusal,
+    ), .bell = try Bell.open(io) };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    // 1. Disallowed roles get the same refusal as start{}.
+    inline for (.{
+        .{ run_module.Role.consultant, "start refused: a consultant starts no workers" },
+        .{
+            run_module.Role.oracle,
+            "start refused: an oracle only answers the workers' calls; the main session starts workers",
+        },
+        .{ run_module.Role.reviewer, REVIEWER_STARTS },
+    }) |case| {
+        var blocked: Coordination = undefined;
+        try blocked.open(gpa, io, clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "yw_blk", .session = "s_1", .cwd = root, .role = case[0] },
+        });
+        defer blocked.deinit();
+        const r1 = try blocked.workflow_call(arena, "{\"action\":\"run\",\"code\":\"return 1\"}");
+        try testing.expect(r1.failed);
+        try testing.expectEqualStrings(case[1], r1.text);
+        const r2 = try blocked.workflow_call(arena, "{\"action\":\"resume\",\"ref\":\"w\"}");
+        try testing.expect(r2.failed);
+        try testing.expectEqualStrings(case[1], r2.text);
+    }
+
+    // 2. Caller under a deny rule starts a workflow; both workflow and its child carry the rule.
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{
+            .id = "sup:s_1",
+            .session = "s_1",
+            .cwd = root,
+            .policy = "{\"rules\":[{\"deny\":\"exec rm *\"}]}",
+        },
+        .reply_timeout_ms = 2_000,
+    });
+    defer coordination.deinit();
+
+    const server = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        host.bell.ring(io, host.bell.port());
+        server.join();
+    }
+
+    const res = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"name\":\"pol-chain\"," ++
+            "\"code\":\"local a = subagent.start{task=\\\"c1\\\", scout_skip=\\\"test\\\"}; return a.run\"}",
+    );
+    try testing.expect(!res.failed);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, res.details_json, .{});
+    const wf_id = parsed.object.get("run").?.string;
+
+    const wf_row = (try db_module.run_get(host.db, arena, wf_id)).?;
+    try testing.expect(std.mem.find(u8, wf_row.policy, "exec rm *") != null);
+    try testing.expectEqual(run_module.State.done, wf_row.state);
+
+    const child_id = wf_row.result;
+    const child_row = (try db_module.run_get(host.db, arena, child_id)).?;
+    try testing.expect(std.mem.find(u8, child_row.policy, "exec rm *") != null);
 }

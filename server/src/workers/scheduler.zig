@@ -36,6 +36,8 @@ const credential_pool = @import("../providers/credential_pool.zig");
 const thinking_module = @import("../agent/thinking.zig");
 const prices = @import("../spend/prices.zig");
 const workflow_runtime = @import("../workflow/runtime.zig");
+const Coordinator = @import("tools.zig");
+const requests_module = @import("requests.zig");
 
 const Actor = actor_module;
 const Msg = actor_module.Msg;
@@ -1825,7 +1827,7 @@ pub const ModelChange = struct {
 };
 
 /// The request sender can command its descendants, but not a peer or another session's run.
-fn commands(
+pub fn commands(
     scheduler: *Scheduler,
     arena: std.mem.Allocator,
     sender: []const u8,
@@ -2581,18 +2583,29 @@ fn has_live_workflow_name(scheduler: *Scheduler, name: []const u8) Error!bool {
     return try stmt.step();
 }
 
-/// Resolves a workflow reference (run id or workflow name) to an actor index.
-pub fn find_workflow_ref(scheduler: *Scheduler, ref: []const u8) Error!?u32 {
-    if (ref.len == 0) return null;
+/// Resolves a workflow reference (run id or workflow name) among `sender`'s descendants.
+pub fn find_workflow_ref(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    sender: []const u8,
+    ref: []const u8,
+) Error!?u32 {
+    if (ref.len == 0 or sender.len == 0) return null;
+    const person = std.mem.eql(u8, sender, cleanup_module.PERSON);
     if (scheduler.actor.find(ref)) |index| {
-        if (scheduler.actor.get(index).role == .workflow) return index;
+        if (scheduler.actor.get(index).role == .workflow and
+            (person or try scheduler.commands(arena, sender, ref)))
+        {
+            return index;
+        }
     }
-    // Search in-memory entries by workflow_name (preferring most recently created).
+    // Search in-memory entries by workflow_name among sender's descendants (newest first).
     var best: ?u32 = null;
     var best_created: i64 = std.math.minInt(i64);
     for (scheduler.actor.entries.items, 0..) |entry, i| {
         if (entry.run.role != .workflow) continue;
         if (!std.mem.eql(u8, entry.run.workflow_name, ref)) continue;
+        if (!person and !try scheduler.commands(arena, sender, entry.run.id)) continue;
         if (best == null or entry.run.created_ms >= best_created) {
             best = @intCast(i);
             best_created = entry.run.created_ms;
@@ -2600,25 +2613,26 @@ pub fn find_workflow_ref(scheduler: *Scheduler, ref: []const u8) Error!?u32 {
     }
     if (best) |index| return index;
 
-    // Fallback to project.db by id or workflow_name (newest first).
+    // Fallback to project.db by id or workflow_name (newest first, descendants of sender only).
     var stmt = try scheduler.db.prepare(
-        "SELECT data FROM run WHERE json_extract(data, '$.role') = 'workflow' " ++
+        "SELECT id, data FROM run WHERE json_extract(data, '$.role') = 'workflow' " ++
             "AND (id = ?1 OR json_extract(data, '$.workflow_name') = ?1) " ++
-            "ORDER BY created DESC LIMIT 1",
+            "ORDER BY created DESC",
     );
     defer stmt.finalize();
     try stmt.bind_text(1, ref);
-    if (!try stmt.step()) return null;
-    if (scheduler.actor.entries.items.len >= actor_module.RUNS_MAX) return error.RunsFull;
-    var run = try Run.decode(scheduler.gpa, stmt.column_text(0));
-    errdefer run.deinit(scheduler.gpa);
-    if (scheduler.actor.find(run.id)) |existing| {
-        run.deinit(scheduler.gpa);
-        return existing;
+    while (try stmt.step()) {
+        const candidate_id = stmt.column_text(0);
+        if (!person and !try scheduler.commands(arena, sender, candidate_id)) continue;
+        if (scheduler.actor.find(candidate_id)) |existing| return existing;
+        if (scheduler.actor.entries.items.len >= actor_module.RUNS_MAX) return error.RunsFull;
+        var run = try Run.decode(scheduler.gpa, stmt.column_text(1));
+        errdefer run.deinit(scheduler.gpa);
+        const index: u32 = @intCast(scheduler.actor.entries.items.len);
+        try scheduler.actor.entries.append(scheduler.gpa, .{ .run = run, .saved = run.state });
+        return index;
     }
-    const index: u32 = @intCast(scheduler.actor.entries.items.len);
-    try scheduler.actor.entries.append(scheduler.gpa, .{ .run = run, .saved = run.state });
-    return index;
+    return null;
 }
 
 /// Runs one replay turn of a workflow run in the host process and feeds `.turn_ended` back.
@@ -2632,51 +2646,89 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
     defer gpa.free(args_json);
     const cwd = gpa.dupe(u8, scheduler.actor.get(index).cwd) catch return;
     defer gpa.free(cwd);
+    const policy = gpa.dupe(u8, scheduler.actor.get(index).policy) catch return;
+    defer gpa.free(policy);
+    const skills = gpa.dupe(u8, scheduler.actor.get(index).skills) catch return;
+    defer gpa.free(skills);
+    const model = gpa.dupe(u8, scheduler.actor.get(index).model) catch return;
+    defer gpa.free(model);
 
     const Ctx = struct {
         scheduler: *Scheduler,
         owner: []const u8,
         cwd: []const u8,
+        policy: []const u8,
+        skills: []const u8,
+        model: []const u8,
 
         fn map_err(err: Error) workflow_runtime.CallbackError {
             return if (err == error.OutOfMemory) error.OutOfMemory else error.Failed;
+        }
+
+        fn direct_request(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            req: requests_module.Request,
+        ) Coordinator.RequestError!requests_module.Reply {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (req.kind != .start) return .{ .ok = false, .@"error" = "unsupported request" };
+            const run = req.run orelse return .{ .ok = false, .@"error" = "start needs a run" };
+            if (run.id.len == 0) return .{ .ok = false, .@"error" = "start needs a run id" };
+            if (self.scheduler.actor.find(run.id) != null) {
+                return .{ .ok = true, .id = run.id };
+            }
+            const owned = try run.clone(self.scheduler.gpa);
+            _ = self.scheduler.start(owned) catch |err| switch (err) {
+                error.LimitRefused => return .{
+                    .ok = false,
+                    .@"error" = try arena.dupe(u8, self.scheduler.refused()),
+                },
+                else => |e| return e,
+            };
+            return .{ .ok = true, .id = run.id };
+        }
+
+        fn workflow_model(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+        ) std.mem.Allocator.Error![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return arena.dupe(u8, self.model);
         }
 
         fn start_child(
             raw: *anyopaque,
             arena: std.mem.Allocator,
             spec: workflow_runtime.ChildSpec,
-        ) workflow_runtime.CallbackError![]const u8 {
+        ) workflow_runtime.CallbackError!workflow_runtime.StartResult {
             const self: *@This() = @ptrCast(@alignCast(raw));
             // Idempotent: if the deterministic request_run_id already exists, return it.
             if (self.scheduler.actor.find(spec.id) != null) {
-                return try arena.dupe(u8, spec.id);
+                return .{ .ok = try arena.dupe(u8, spec.id) };
             }
-            const loaded = db_module.run_get(
-                self.scheduler.db,
-                self.scheduler.gpa,
-                spec.id,
-            ) catch |e| return map_err(e);
-            if (loaded) |existing| {
-                var mut = existing;
-                mut.deinit(self.scheduler.gpa);
-                return try arena.dupe(u8, spec.id);
-            }
-            var child: Run = .{
-                .role = .worker,
-                .kind = spec.kind,
-                .worktree = spec.worktree,
+            var coord: Coordinator = .{
+                .db = self.scheduler.db,
+                .planner_db = self.scheduler.db,
+                .io = self.scheduler.options.io,
+                .control = .{
+                    .context = self,
+                    .request_fn = direct_request,
+                    .start_model_fn = workflow_model,
+                },
+                .clock = self.scheduler.clock,
+                .caller = .{
+                    .id = self.owner,
+                    .session = "",
+                    .cwd = self.cwd,
+                    .policy = self.policy,
+                    .skills = self.skills,
+                    .role = .workflow,
+                },
+                .seed = 0,
             };
-            errdefer child.deinit(self.scheduler.gpa);
-            try child.set(self.scheduler.gpa, "id", spec.id);
-            try child.set(self.scheduler.gpa, "parent", self.owner);
-            try child.set(self.scheduler.gpa, "task", spec.task);
-            try child.set(self.scheduler.gpa, "cwd", self.cwd);
-            if (spec.name.len > 0) try child.set(self.scheduler.gpa, "name", spec.name);
-            if (spec.model.len > 0) try child.set(self.scheduler.gpa, "model", spec.model);
-            if (spec.group.len > 0) try child.set(self.scheduler.gpa, "group", spec.group);
-            _ = self.scheduler.start(child) catch |e| return map_err(e);
-            return try arena.dupe(u8, spec.id);
+            const res = try coord.start_child_json(arena, spec.args_json, spec.request_id);
+            if (res.failed) return .{ .refused = res.text };
+            return .{ .ok = try arena.dupe(u8, spec.id) };
         }
 
         fn lookup_child(
@@ -2687,6 +2739,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (self.scheduler.actor.find(id)) |ci| {
                 const r = self.scheduler.actor.get(ci);
+                if (!std.mem.eql(u8, r.parent, self.owner)) return null;
                 return .{
                     .id = try arena.dupe(u8, r.id),
                     .state = r.state,
@@ -2702,6 +2755,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             if (loaded) |found| {
                 var r = found;
                 defer r.deinit(self.scheduler.gpa);
+                if (!std.mem.eql(u8, r.parent, self.owner)) return null;
                 return .{
                     .id = try arena.dupe(u8, r.id),
                     .state = r.state,
@@ -2756,7 +2810,14 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         }
     };
 
-    var ctx: Ctx = .{ .scheduler = scheduler, .owner = owner, .cwd = cwd };
+    var ctx: Ctx = .{
+        .scheduler = scheduler,
+        .owner = owner,
+        .cwd = cwd,
+        .policy = policy,
+        .skills = skills,
+        .model = model,
+    };
     var outcome = workflow_runtime.replay(gpa, .{
         .db = scheduler.db,
         .owner = owner,

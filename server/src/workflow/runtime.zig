@@ -32,12 +32,19 @@ const RUNS_ARG_MAX: usize = 256;
 
 pub const ChildSpec = struct {
     id: []const u8,
+    request_id: []const u8 = "",
+    args_json: []const u8 = "",
     task: []const u8,
     kind: run_module.TaskKind = .code,
     name: []const u8 = "",
     model: []const u8 = "",
     worktree: bool = false,
     group: []const u8 = "",
+};
+
+pub const StartResult = union(enum) {
+    ok: []const u8,
+    refused: []const u8,
 };
 
 pub const ChildStatus = struct {
@@ -75,7 +82,7 @@ pub const Callbacks = struct {
         ctx: *anyopaque,
         arena: Allocator,
         spec: ChildSpec,
-    ) CallbackError![]const u8,
+    ) CallbackError!StartResult,
     lookup_child: *const fn (
         ctx: *anyopaque,
         arena: Allocator,
@@ -323,8 +330,10 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]
     else
         run_module.request_run_id(&id_buf, rt.opts.owner, req_id);
 
-    const started_id = rt.opts.callbacks.start_child(rt.opts.callbacks.ctx, ev.arena, .{
+    const start_res = rt.opts.callbacks.start_child(rt.opts.callbacks.ctx, ev.arena, .{
         .id = child_id,
+        .request_id = req_id,
+        .args_json = input_json,
         .task = task,
         .kind = kind,
         .name = field_str(ev, tbl, "name"),
@@ -343,6 +352,22 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]
             std.log.warn("workflow: journal_end on start failure failed: {t}", .{end_err});
         };
         return lua_eval.throw(ev, try ev.arena.print("subagent.start failed: {t}", .{err}));
+    };
+    const started_id = switch (start_res) {
+        .ok => |id| id,
+        .refused => |why| {
+            const err_json = try std.json.Stringify.valueAlloc(
+                ev.arena,
+                .{ .ok = false, .@"error" = why },
+                .{},
+            );
+            journal.journal_end(rt.opts.db, ref, .{
+                .failed = .{ .cause = .@"error", .result = err_json },
+            }, rt.opts.now_ms) catch |end_err| {
+                std.log.warn("workflow: journal_end on start refusal failed: {t}", .{end_err});
+            };
+            return lua_eval.throw(ev, why);
+        },
     };
 
     journal.journal_child(rt.opts.db, ref, started_id) catch |err| {
@@ -411,11 +436,18 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
                 }
                 try statuses.append(ev.arena, status);
             } else {
-                try statuses.append(ev.arena, .{
-                    .id = id,
-                    .state = .died,
-                    .@"error" = "not found",
-                });
+                const msg = try ev.arena.print("wait: {s} is not a child of this workflow", .{id});
+                const err_json = try std.json.Stringify.valueAlloc(
+                    ev.arena,
+                    .{ .ok = false, .@"error" = msg },
+                    .{},
+                );
+                journal.journal_end(rt.opts.db, ref, .{
+                    .failed = .{ .cause = .@"error", .result = err_json },
+                }, rt.opts.now_ms) catch |end_err| {
+                    std.log.warn("workflow: journal_end on wait refusal failed: {t}", .{end_err});
+                };
+                return lua_eval.throw(ev, msg);
             }
         }
     } else {
@@ -585,9 +617,12 @@ fn setup_env(ev: *Eval) LuaError!void {
     const g = ev.globals;
 
     // Strip non-workflow globals from base setup.
-    for ([_][]const u8{ "debug", "load", "loadfile", "dofile", "collectgarbage" }) |name| {
+    for ([_][]const u8{
+        "debug", "load", "loadfile", "dofile", "collectgarbage", "coroutine", "store",
+    }) |name| {
         try lua_value.raw_set_str(&ev.o, ev.arena, g, name, NIL);
     }
+    try lua_value.raw_set_str(&ev.o, ev.arena, ev.string_lib, "dump", NIL);
 
     // args global
     if (rt.opts.args_json.len > 0) {

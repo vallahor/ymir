@@ -1042,7 +1042,7 @@ pub const Run = struct {
     report_git: []const u8 = "",
     /// The current report line and red-green evidence (`red_green.Report` as JSON).
     report_red_green: []const u8 = "",
-    /// Durable workflow program text (agent == .workflow, cap WORKFLOW_CODE_MAX).
+    /// Durable workflow program text (role == .workflow, cap WORKFLOW_CODE_MAX).
     workflow_code: []const u8 = "",
     /// Durable workflow source path (empty for inline code).
     workflow_path: []const u8 = "",

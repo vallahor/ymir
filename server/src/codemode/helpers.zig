@@ -1039,7 +1039,7 @@ fn is_helper_native(builtin: value.Builtin) bool {
     return false;
 }
 
-const WorkflowAction = enum { run, @"resume" };
+const WorkflowAction = @import("../workflow/root.zig").WorkflowAction;
 
 fn lua_workflow_run(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     return lua_workflow_action(ev, args, f, .run);
