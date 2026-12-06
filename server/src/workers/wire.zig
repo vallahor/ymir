@@ -216,14 +216,17 @@ pub fn write_usage(out: *std.Io.Writer, usage: run_module.Usage) std.Io.Writer.E
 
 fn write_count(out: *std.Io.Writer, u: run_module.Usage) std.Io.Writer.Error!void {
     try out.print(",\"usage\":{{\"input\":{d},\"output\":{d},\"cache_read\":{d},\"cache_write\":" ++
-        "{d},\"cost\":{d},\"calls\":{d}}}", .{
+        "{d},\"cost\":{d}", .{
         u.input, u.output, u.cache_read, u.cache_write,
         if (std.math.isFinite(u.cost))
             u.cost
         else
             0,
-        u.calls,
     });
+    if (u.cost_estimate) |est| {
+        if (std.math.isFinite(est)) try out.print(",\"cost_estimate\":{d}", .{est});
+    }
+    try out.print(",\"calls\":{d}}}", .{u.calls});
 }
 
 /// The usage of a usage line; null: `line` is another line.

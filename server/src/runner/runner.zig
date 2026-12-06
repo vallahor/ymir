@@ -280,6 +280,7 @@ last_call: protocol.UsageCount = .{
     .cache_write = 0,
     .calls = 0,
 },
+last_call_estimate: ?f64 = null,
 call_reports: u32 = 0,
 /// The model calls that ended in an error: each retried attempt and each failed turn. The
 /// usage events leave them out; a worker's end notice counts them as turns.
@@ -2621,6 +2622,10 @@ pub fn report_calls(runner: *Runner) !void {
         .cost = if (priced > 0) of.cost - seen.cost else null,
         .calls = calls,
     };
+    runner.last_call_estimate = if (of.cost_estimates > seen.cost_estimates)
+        of.cost_estimate - seen.cost_estimate
+    else
+        null;
     runner.call_reports += 1;
     const now = runner.clock.wall_ms();
     var run_buffer: [SESSION_PREFIX.len + SESSION_ID_BYTES_MAX]u8 = undefined;

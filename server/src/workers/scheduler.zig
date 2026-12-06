@@ -24,6 +24,7 @@ const protocol = @import("../wire/protocol.zig");
 const sources = @import("../search/sources.zig");
 const risk_review = @import("risk_review.zig");
 const git_facts = @import("git_facts.zig");
+const branch_ledger = @import("branch_ledger.zig");
 const progress = @import("progress.zig");
 const store = @import("../store/store.zig");
 const red_green = @import("red_green.zig");
@@ -32,6 +33,7 @@ const typed_wait = @import("typed_wait.zig");
 const planner = @import("planner.zig");
 const credential_pool = @import("../providers/credential_pool.zig");
 const thinking_module = @import("../agent/thinking.zig");
+const prices = @import("../spend/prices.zig");
 
 const Actor = actor_module;
 const Msg = actor_module.Msg;
@@ -201,6 +203,8 @@ pub const Options = struct {
     /// Optional automatic failover on `.login` / `.quota` via `CredentialPool`.
     /// Null: no automatic failover; failed turns go directly to the actor.
     failover: ?Failover = null,
+    /// Prices tokens on every usage event without a precomputed estimate.
+    pricer: prices.Pricer = .none,
 };
 
 /// A running run's row is written at most this often (ms) while its state stays running:
@@ -223,6 +227,29 @@ pub const NO_VERDICT_TEXT = "No verdict recorded: this review run ended without 
     "verdict: tools.worker{{action=\"resume\", id=\"{s}\", text=\"record your verdict\"}}. " ++
     "A verdict you record yourself must come from your own review of the diff; it shows as " ++
     "recorded by you.";
+
+/// Records `merge_pending` in the branch ledger when an ended run is ahead of its base.
+fn record_branch_end(scheduler: *Scheduler, index: u32) void {
+    const run = scheduler.actor.get(index);
+    if (run.report_git.len == 0) return;
+    var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer arena_state.deinit();
+    const facts = std.json.parseFromSliceLeaky(
+        git_facts.GitFacts,
+        arena_state.allocator(),
+        run.report_git,
+        .{ .ignore_unknown_fields = true },
+    ) catch return;
+    const ahead = facts.ahead orelse return;
+    if (ahead == 0) return;
+    const branch_name = if (facts.branch.len != 0) facts.branch else run.wt_branch;
+    const tip = if (facts.head.len != 0) facts.head else run.wt_tip;
+    if (branch_name.len == 0) return;
+    const now = if (run.ended_ms != 0) run.ended_ms else scheduler.clock.wall_ms();
+    branch_ledger.record_run_end(scheduler.db, run.id, branch_name, tip, ahead, now) catch |err| {
+        std.log.warn("workers: branch ledger record for {s} failed: {t}", .{ run.id, err });
+    };
+}
 
 fn child_end_event(arena: std.mem.Allocator, run: *const Run) db_module.ChildEnd {
     const status: db_module.EndStatus = switch (run.state) {
@@ -360,9 +387,10 @@ fn end_text_write(
         "\nUsage: {d} turns, {d} tokens, {d} s active; answer cost own: ",
         .{ run.calls, subtree.input + subtree.output, @divTrunc(run.active_ms, 1000) },
     );
-    try cost_text(w, run.cost);
+    const reported = if (run.cost_reported > 0) run.cost_reported else run.cost;
+    try cost_text(w, reported, run.cost_estimate);
     try w.writeAll("; subtree: ");
-    try cost_text(w, subtree.cost);
+    try cost_text(w, subtree.cost, subtree.cost_estimate);
     try w.writeAll(" (excludes summaries and keepwarm)");
     // The lines before the answer: unless the run simply ended well, its status and what the
     // parent can do; then report{}'s result and its risk review.
@@ -388,6 +416,23 @@ fn end_text_write(
     if (lines or answer.len != 0) try w.print("\n\n{s}", .{answer});
 }
 
+/// Estimates `call.cost_estimate` from `options.pricer` when absent and tokens were used.
+/// Leaves `cost_estimate` null when the model is unpriced or has no rate for a used class.
+fn price_usage(scheduler: *Scheduler, index: u32, call: *run_module.Usage) void {
+    if (call.cost_estimate != null) return;
+    if (call.input <= 0 and call.output <= 0 and call.cache_read <= 0 and call.cache_write <= 0) {
+        return;
+    }
+    const parts = run_module.split_model(scheduler.actor.get(index).model);
+    if (parts.provider.len == 0 or parts.model.len == 0) return;
+    call.cost_estimate = scheduler.options.pricer.cost(parts.provider, parts.model, .{
+        .input = @intCast(@max(0, call.input)),
+        .output = @intCast(@max(0, call.output)),
+        .cache_read = @intCast(@max(0, call.cache_read)),
+        .cache_write = @intCast(@max(0, call.cache_write)),
+    });
+}
+
 /// The parent must act on this end: the run did not end well, ended without its report, is
 /// blocked, or its branch moved after its risk review.
 fn end_urgent(gpa: std.mem.Allocator, run: *const Run) error{OutOfMemory}!bool {
@@ -398,10 +443,22 @@ fn end_urgent(gpa: std.mem.Allocator, run: *const Run) error{OutOfMemory}!bool {
     return risk_review.moved_of(arena.allocator(), run);
 }
 
-pub fn cost_text(w: *std.Io.Writer, cost: f64) std.Io.Writer.Error!void {
-    if (cost <= 0) return w.writeAll("cost unknown");
-    if (cost < 0.005) return w.writeAll("reported <$0.01");
-    try w.print("reported ${d:.2}", .{cost});
+pub fn cost_text(
+    w: *std.Io.Writer,
+    reported: f64,
+    estimate: ?f64,
+) std.Io.Writer.Error!void {
+    if (reported > 0) {
+        if (reported < 0.005) return w.writeAll("reported <$0.01");
+        return w.print("reported ${d:.2}", .{reported});
+    }
+    if (estimate) |est| {
+        if (est > 0) {
+            if (est < 0.005) return w.writeAll("estimated <$0.01");
+            return w.print("estimated ${d:.2}", .{est});
+        }
+    }
+    return w.writeAll("cost unknown");
 }
 
 /// The parent's notice of a nudge (04 §2.4): the end notice's header form, the status, what
@@ -618,6 +675,11 @@ pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
                 } };
             },
         }
+    }
+    switch (effective_msg) {
+        .usage => |*u| scheduler.price_usage(u.run, &u.call),
+        .turn_ended => |*t| if (t.usage.calls > 0) scheduler.price_usage(t.run, &t.usage),
+        else => {},
     }
     try scheduler.actor.receive(effective_msg, now_ms, &effects);
     // A tick counted the active time itself.
@@ -1042,6 +1104,7 @@ fn run_effect(scheduler: *Scheduler, effect: Effect, save_now: ?u32) Error!void 
         .kill => |index| scheduler.options.runners.kill(scheduler.actor.get(index)),
         .end_notice => |index| {
             scheduler.end_event(index);
+            scheduler.record_branch_end(index);
             // First: every end lets its claims go, so the next in line gets them.
             try scheduler.release_claims(index);
             const decision: NoticeHook.Decision = if (scheduler.options.notice) |hook| hook.decide(
@@ -4199,4 +4262,140 @@ test "workers scheduler: failover rotates on 5h quota and fails clearly when all
         .{1_700_000_000_000 + credential_pool.WINDOW_5H_MS},
     );
     try testing.expect(std.mem.find(u8, after_second.@"error", expected_next) != null);
+}
+
+test "workers scheduler: subscription cost estimate lands on run row and end notice" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ymir_path_buf: [256]u8 = undefined;
+    const ymir_path = std.mem.printSentinel(
+        &ymir_path_buf,
+        ".zig-cache/tmp/{s}/ymir.db",
+        .{&tmp.sub_path},
+        0,
+    ) catch unreachable;
+    var refusal: store.Refusal = .{};
+    var ymir_db = try store.open(.ymir, ymir_path, .read_write, &refusal);
+    defer ymir_db.close();
+    try prices.put_manual(ymir_db, testing.allocator, .{
+        .provider = "anthropic",
+        .model = "claude-sonnet-4-6",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":3.0,\"output\":15.0," ++
+            "\"cache_read\":0.3,\"cache_write\":3.75}}",
+    });
+    var db_pricer: prices.DbPricer = .{ .db = ymir_db, .gpa = testing.allocator };
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    s.options.pricer = db_pricer.pricer();
+
+    // 1. Subscription route (fallback claude-subscription -> anthropic), no reported cost.
+    var sub_run = try new_run("yw_sub_cost", "sup:s1", false);
+    try sub_run.set(testing.allocator, "model", "claude-subscription/claude-sonnet-4-6");
+    const w_sub = try s.start(sub_run);
+    try s.send(.{ .usage = .{
+        .run = w_sub,
+        .call = .{ .input = 100_000, .output = 10_000, .cost = 0, .calls = 1 },
+    } });
+    try s.send(.{ .turn_ended = .{ .run = w_sub, .end = .{ .done = "sub ok" } } });
+
+    // 2. Provider-reported cost lands in cost_reported alongside cost_estimate.
+    var rep_run = try new_run("yw_rep_cost", "sup:s2", false);
+    try rep_run.set(testing.allocator, "model", "anthropic/claude-sonnet-4-6");
+    const w_rep = try s.start(rep_run);
+    try s.send(.{ .usage = .{
+        .run = w_rep,
+        .call = .{ .input = 100_000, .output = 10_000, .cost = 0.52, .calls = 1 },
+    } });
+    try s.send(.{ .turn_ended = .{ .run = w_rep, .end = .{ .done = "rep ok" } } });
+
+    // 3. Unpriced model keeps cost_estimate null and notice says cost unknown.
+    var unk_run = try new_run("yw_unk_cost", "sup:s3", false);
+    try unk_run.set(testing.allocator, "model", "unknown-provider/no-price-model");
+    const w_unk = try s.start(unk_run);
+    try s.send(.{ .usage = .{
+        .run = w_unk,
+        .call = .{ .input = 100_000, .output = 10_000, .cost = 0, .calls = 1 },
+    } });
+    try s.send(.{ .turn_ended = .{ .run = w_unk, .end = .{ .done = "unk ok" } } });
+
+    // Verify SQLite columns directly.
+    {
+        var stmt = try rig.t.db.prepare(
+            "SELECT cost_reported, cost_estimate FROM run WHERE id = 'yw_sub_cost'",
+        );
+        defer stmt.finalize();
+        try testing.expect(try stmt.step());
+        try testing.expectEqual(@as(f64, 0), stmt.column_float(0));
+        try testing.expect(stmt.column_type(1) != .null);
+        try testing.expectApproxEqAbs(@as(f64, 0.45), stmt.column_float(1), 1e-9);
+    }
+    {
+        var stmt = try rig.t.db.prepare(
+            "SELECT cost_reported, cost_estimate FROM run WHERE id = 'yw_rep_cost'",
+        );
+        defer stmt.finalize();
+        try testing.expect(try stmt.step());
+        try testing.expectApproxEqAbs(@as(f64, 0.52), stmt.column_float(0), 1e-9);
+        try testing.expect(stmt.column_type(1) != .null);
+        try testing.expectApproxEqAbs(@as(f64, 0.45), stmt.column_float(1), 1e-9);
+    }
+    {
+        var stmt = try rig.t.db.prepare(
+            "SELECT cost_reported, cost_estimate FROM run WHERE id = 'yw_unk_cost'",
+        );
+        defer stmt.finalize();
+        try testing.expect(try stmt.step());
+        try testing.expectEqual(@as(f64, 0), stmt.column_float(0));
+        try testing.expect(stmt.column_type(1) == .null);
+    }
+
+    // Verify end notices for all three runs.
+    {
+        const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+        defer db_module.Mail.free_all(testing.allocator, mails);
+        try testing.expectEqual(@as(usize, 1), mails.len);
+        try testing.expect(std.mem.find(
+            u8,
+            mails[0].text,
+            "answer cost own: estimated $0.45; subtree: estimated $0.45",
+        ) != null);
+    }
+    {
+        const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s2", 10);
+        defer db_module.Mail.free_all(testing.allocator, mails);
+        try testing.expectEqual(@as(usize, 1), mails.len);
+        try testing.expect(std.mem.find(
+            u8,
+            mails[0].text,
+            "answer cost own: reported $0.52; subtree: reported $0.52",
+        ) != null);
+    }
+    {
+        const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s3", 10);
+        defer db_module.Mail.free_all(testing.allocator, mails);
+        try testing.expectEqual(@as(usize, 1), mails.len);
+        try testing.expect(std.mem.find(
+            u8,
+            mails[0].text,
+            "answer cost own: cost unknown; subtree: cost unknown",
+        ) != null);
+    }
+}
+
+test "workers scheduler: cost_text formats small estimates and unknown" {
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try cost_text(&w, 0, 0.001);
+    try testing.expectEqualStrings("estimated <$0.01", w.buffered());
+    w = .fixed(&buf);
+    try cost_text(&w, 0, null);
+    try testing.expectEqualStrings("cost unknown", w.buffered());
+    w = .fixed(&buf);
+    try cost_text(&w, 0.002, 0.50);
+    try testing.expectEqualStrings("reported <$0.01", w.buffered());
 }
