@@ -4957,7 +4957,8 @@ test "codemode case 35: the transcript page keeps its continuation flag and refu
         \\return tostring(ok)..' '..err:match('(transcript:.*)$')
     , options);
     try testing.expectEqualStrings(
-        "false transcript: unknown field bogus; fields: id, role, tool, grep, from, last, limit",
+        "false transcript: unknown field bogus; " ++
+            "fields: id, role, tool, grep, from, last, limit, project",
         r.result.text,
     );
     try testing.expectEqual(1, page.calls);

@@ -3084,7 +3084,7 @@ test "coordination tools: a script sees the reference names and flags; helpers k
             "close: [string \"codemode\"]:1: attempt to call a nil value (field '?')\n" ++
             "review: [string \"codemode\"]:1: attempt to call a nil value (field '?')\n" ++
             "query: query: from is required; fields: from, where, select, order, limit, " ++
-            "count, group, of\n" ++
+            "count, group, of, project\n" ++
             "worker_start: worker_start: task is required; fields: task, kind, name, model, " ++
             "effort, " ++
             "plan, step, worktree, of, agent, group, strategy, priority, restart, " ++
@@ -3290,14 +3290,15 @@ test "task kind: explicit, step, reviewer, specialty and bad step kind" {
     try testing.expect(!rev.failed);
     try testing.expectEqual(run_module.TaskKind.review, rig.scheduler.actor.get(2).kind);
 
-    // Typed fields through worker_start: agent="reviewer", specialty="review"/"exploration".
+    // Typed fields through worker_start: agent="reviewer" is refused by the closed role enum
+    // (worker/supervisor), while specialty="review"/"exploration" still selects the task kind.
     const ws_rev = try rig.coordinator.worker_start(
         arena,
         "{\"task\":\"check\",\"agent\":\"reviewer\",\"scout_skip\":\"no files\"}",
         .{},
     );
-    try testing.expect(!ws_rev.failed);
-    try testing.expectEqual(run_module.TaskKind.review, rig.scheduler.actor.get(3).kind);
+    try testing.expect(ws_rev.failed);
+    try testing.expectEqualStrings(Coordinator.AGENT_ERROR, ws_rev.text);
 
     const ws_spec_rev = try rig.coordinator.worker_start(
         arena,
@@ -3306,7 +3307,7 @@ test "task kind: explicit, step, reviewer, specialty and bad step kind" {
         .{},
     );
     try testing.expect(!ws_spec_rev.failed);
-    try testing.expectEqual(run_module.TaskKind.review, rig.scheduler.actor.get(4).kind);
+    try testing.expectEqual(run_module.TaskKind.review, rig.scheduler.actor.get(3).kind);
 
     const ws_explore = try rig.coordinator.worker_start(
         arena,
@@ -3315,7 +3316,7 @@ test "task kind: explicit, step, reviewer, specialty and bad step kind" {
         .{},
     );
     try testing.expect(!ws_explore.failed);
-    try testing.expectEqual(run_module.TaskKind.investigate, rig.scheduler.actor.get(5).kind);
+    try testing.expectEqual(run_module.TaskKind.investigate, rig.scheduler.actor.get(4).kind);
 
     const ws_bad = try rig.coordinator.worker_start(
         arena,
