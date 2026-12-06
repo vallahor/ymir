@@ -614,8 +614,9 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{id, kind, state, text, run, rank, session, decision}",
     },
     .workflow = .{
-        .fields = &.{ "action", "code", "name", "args", "ref" },
-        .usage = "workflow.run{code=LUA, name?, args?} or workflow.resume{ref=ID_OR_NAME}",
+        .fields = &.{ "action", "code", "path", "name", "args", "ref" },
+        .usage = "workflow.run{code=LUA | path=PATH, name?, args?} or " ++
+            "workflow.resume{ref=ID_OR_NAME}",
         .returns = "{run, text}",
     },
 });
@@ -3134,6 +3135,12 @@ pub fn signature(
         try report.print(arena, help.DATA_POINTER, .{label});
     }
     if (std.mem.eql(u8, bare, "scout")) try report.appendSlice(arena, help.SCOUT_RECIPES);
+    const WORKFLOW_GUIDE_NAMES = std.StaticStringMap(void).initComptime(.{
+        .{ "workflow", {} },
+        .{ "workflow.run", {} },
+        .{ "workflow.resume", {} },
+    });
+    if (WORKFLOW_GUIDE_NAMES.has(bare)) try report.appendSlice(arena, help.WORKFLOW_GUIDE);
     try report.appendSlice(arena, @import("root_signature.zig").of(bare));
     return .{ .text = report.items };
 }
