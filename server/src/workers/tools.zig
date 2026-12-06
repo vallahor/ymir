@@ -125,7 +125,8 @@ const WORKER_SCHEMA =
     "\"list\",\"wait\",\"steer\",\"cancel\",\"resume\",\"link\",\"monitor\"," ++
     "\"cleanup\",\"limit\",\"model\",\"activity\",\"brief\",\"find\"," ++
     "\"delete\",\"orphans\",\"purge\"],\"type\":\"string\"},\"agent\":{\"description\":" ++
-    "\"start: agent kind (default worker)\"," ++
+    "\"start: agent role (worker or supervisor; default worker)\"," ++
+    "\"enum\":[\"worker\",\"supervisor\"]," ++
     "\"type\":\"string\"},\"display_description\":{\"description\":\"UI objective, ≤320 bytes\"," ++
     "\"type\":\"string\"},\"policy\":{\"description\":\"start only: the worker's own pol" ++
     "icy {\\\"rules\\\":[...]}; its deny and ask rules narrow your policy, allows are dr" ++
@@ -1249,6 +1250,7 @@ fn new_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
 
 pub const EFFORT_ERROR = "worker: effort must be adaptive, off, low, medium, high or xhigh";
 pub const KIND_ERROR = "worker: kind must be one of: " ++ run_module.TaskKind.NAMES;
+pub const AGENT_ERROR = "worker: agent must be worker or supervisor";
 const Thinking = @import("../agent/thinking.zig").Level;
 const RouteThinking = enum(u8) { unset = 255, _ };
 
@@ -1290,6 +1292,15 @@ fn start_effort(value: std.json.Value) error{BadEffort}!?Thinking {
 fn start_kind(value: ?[]const u8) error{BadKind}!?run_module.TaskKind {
     const raw = value orelse return null;
     return run_module.TaskKind.parse(raw) catch return error.BadKind;
+}
+
+fn start_agent(value: []const u8) error{BadAgent}!?run_module.Role {
+    if (value.len == 0) return null;
+    const role = std.meta.stringToEnum(run_module.Role, value) orelse return error.BadAgent;
+    return switch (role) {
+        .worker, .supervisor => role,
+        .unknown, .oracle => error.BadAgent,
+    };
 }
 
 fn resolve_task_kind(
@@ -1361,6 +1372,10 @@ fn start_with_options(
         .text = KIND_ERROR,
         .failed = true,
     };
+    const explicit_agent = start_agent(args.agent) catch return .{
+        .text = AGENT_ERROR,
+        .failed = true,
+    };
     var declared = try start_metadata(arena, args.metadata) orelse return .{
         .text = "worker: bad worker metadata or JSON",
         .failed = true,
@@ -1368,9 +1383,7 @@ fn start_with_options(
     // A named supervisor agent keeps its role with no metadata object
     // (src/worker_host/start_metadata.odin:68).
     if (args.metadata == null) {
-        if (std.meta.stringToEnum(run_module.Role, args.agent) == .supervisor) {
-            declared.role = .supervisor;
-        }
+        if (explicit_agent) |role| declared.role = role;
     }
     if (coordinator.caller.role == .consultant) return coordinator.refuse(
         arena,

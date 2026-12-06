@@ -2209,7 +2209,8 @@ test "codemode helpers: fmt, signature and contract" {
                 "\"investigate\"|" ++
                 "\"design\"|\"docs\"|\"integrate\", name?, model?, effort?:\"off\"|\"minimal\"|" ++
                 "\"low\"|\"medium\"|\"high\"|\"xhigh\" (wins over a model :suffix), " ++
-                "plan?:integer, step?:integer, worktree?:boolean, of?, agent?, metadata?, " ++
+                "plan?:integer, step?:integer, worktree?:boolean, of?, " ++
+                "agent?:\"worker\"|\"supervisor\", metadata?, " ++
                 "scout_skip?:string (nonempty justification for a task with no checkout " ++
                 "source; refused when the task names checkout files. With neither scout nor " ++
                 "scout_skip, start runs the scout of the files the task names; a task that " ++
@@ -6755,4 +6756,30 @@ test "bash: denied dir gives the same policy refusal whether it exists or not" {
     try testing.expect(std.mem.find(u8, r_steps_bg_absent.text, "is not a folder") == null);
     try testing.expectEqualStrings(r_steps_exists.text, r_steps_absent.text);
     try testing.expectEqualStrings(r_steps_exists.text, r_steps_bg_absent.text);
+}
+
+test "start contract: names agent with worker and supervisor" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cat: StepsPolicyCatalog = .{ .arena = arena };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const c = try codemode.run(
+        testing.allocator,
+        arena,
+        cat.catalog(),
+        "return contract('start')",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!c.failed);
+    try testing.expect(std.mem.find(u8, c.text, "agent?") != null);
+    const s = try codemode.run(
+        testing.allocator,
+        arena,
+        cat.catalog(),
+        "return signature('start')",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!s.failed);
+    try testing.expect(std.mem.find(u8, s.text, "agent?:\"worker\"|\"supervisor\"") != null);
 }
