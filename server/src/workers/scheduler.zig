@@ -79,6 +79,57 @@ slot_lookup_opens: u32 = 0,
 trees_arena: std.heap.ArenaAllocator,
 /// Wall time of the last planner.db check for tree limits (`PLAN_CHECK_MS`).
 plans_at_ms: i64 = 0,
+/// Active yielded inline stages keyed by workflow run id. Owned by `gpa`.
+inline_stages: std.ArrayList(ActiveInlineStage) = .empty,
+/// Solo actor bindings for `inline_background` workflows. Owned by `gpa`.
+inline_solo_actors: std.ArrayList(InlineSoloBinding) = .empty,
+
+pub const ActiveInlineStage = struct {
+    workflow_id: []u8,
+    stage: workflow_runtime.InlineStage,
+
+    pub fn deinit(self: *ActiveInlineStage, gpa: std.mem.Allocator) void {
+        gpa.free(self.workflow_id);
+        self.stage.deinit(gpa);
+        self.* = undefined;
+    }
+};
+
+pub const InlineSoloBinding = struct {
+    workflow_id: []u8,
+    solo_id: []u8,
+
+    pub fn deinit(self: *InlineSoloBinding, gpa: std.mem.Allocator) void {
+        gpa.free(self.workflow_id);
+        gpa.free(self.solo_id);
+        self.* = undefined;
+    }
+};
+
+pub const InlineDeliverError = error{
+    NotFound,
+    WorkflowNotLive,
+    NotOwner,
+    NoOpenStage,
+    VerbMismatch,
+} || Error || workflow_runtime.DeliverError;
+
+pub const InlineDeliverResult = union(enum) {
+    stage: workflow_runtime.InlineStage,
+    done: []u8,
+    failed: []u8,
+    waiting,
+
+    pub fn deinit(self: *InlineDeliverResult, gpa: std.mem.Allocator) void {
+        switch (self.*) {
+            .stage => |*st| st.deinit(gpa),
+            .done => |s| gpa.free(s),
+            .failed => |s| gpa.free(s),
+            .waiting => {},
+        }
+        self.* = undefined;
+    }
+};
 
 /// Starts and ends runner processes.
 pub const Runners = struct {
@@ -689,6 +740,10 @@ pub fn deinit(scheduler: *Scheduler) void {
             .{ entry.run.id, what },
         );
     }
+    for (scheduler.inline_stages.items) |*item| item.deinit(scheduler.gpa);
+    scheduler.inline_stages.deinit(scheduler.gpa);
+    for (scheduler.inline_solo_actors.items) |*item| item.deinit(scheduler.gpa);
+    scheduler.inline_solo_actors.deinit(scheduler.gpa);
     for (scheduler.resumes_held.items) |held| scheduler.gpa.free(held.text);
     scheduler.resumes_held.deinit(scheduler.gpa);
     scheduler.usage_arena.deinit();
@@ -2684,9 +2739,246 @@ pub fn find_workflow_ref(
     return null;
 }
 
+fn runtime_exec_mode(mode: run_module.ExecMode) workflow_runtime.ExecMode {
+    return switch (mode) {
+        .subagents => .subagents,
+        .inline_local => .inline_local,
+        .inline_background => .inline_background,
+    };
+}
+
+fn clone_inline_stage(
+    gpa: std.mem.Allocator,
+    stage: workflow_runtime.InlineStage,
+) error{OutOfMemory}!workflow_runtime.InlineStage {
+    const step_key = try gpa.dupe(u8, stage.step_key);
+    errdefer gpa.free(step_key);
+    const task = try gpa.dupe(u8, stage.task);
+    errdefer gpa.free(task);
+    const name = try gpa.dupe(u8, stage.name);
+    errdefer gpa.free(name);
+    const args_json = try gpa.dupe(u8, stage.args_json);
+    return .{
+        .step_seq = stage.step_seq,
+        .step_key = step_key,
+        .verb = stage.verb,
+        .kind = stage.kind,
+        .task = task,
+        .name = name,
+        .args_json = args_json,
+    };
+}
+
+/// Returns the currently yielded inline stage for `workflow_id`, or `null` when none is open.
+pub fn active_inline_stage(
+    scheduler: *const Scheduler,
+    workflow_id: []const u8,
+) ?*const workflow_runtime.InlineStage {
+    for (scheduler.inline_stages.items) |*item| {
+        if (std.mem.eql(u8, item.workflow_id, workflow_id)) return &item.stage;
+    }
+    return null;
+}
+
+/// Returns the bound solo actor run id for an `inline_background` workflow, or `null`.
+pub fn inline_solo_actor(scheduler: *const Scheduler, workflow_id: []const u8) ?[]const u8 {
+    for (scheduler.inline_solo_actors.items) |item| {
+        if (std.mem.eql(u8, item.workflow_id, workflow_id)) return item.solo_id;
+    }
+    return null;
+}
+
+fn is_inline_solo_actor(
+    scheduler: *const Scheduler,
+    workflow_id: []const u8,
+    caller_id: []const u8,
+) bool {
+    const solo = scheduler.inline_solo_actor(workflow_id) orelse return false;
+    return std.mem.eql(u8, solo, caller_id);
+}
+
+fn set_inline_stage(
+    scheduler: *Scheduler,
+    workflow_id: []const u8,
+    stage: workflow_runtime.InlineStage,
+) error{OutOfMemory}!void {
+    const gpa = scheduler.gpa;
+    const cloned = try clone_inline_stage(gpa, stage);
+    for (scheduler.inline_stages.items) |*item| {
+        if (std.mem.eql(u8, item.workflow_id, workflow_id)) {
+            item.stage.deinit(gpa);
+            item.stage = cloned;
+            return;
+        }
+    }
+    var owned_stage = cloned;
+    errdefer owned_stage.deinit(gpa);
+    const owned_wf = try gpa.dupe(u8, workflow_id);
+    errdefer gpa.free(owned_wf);
+    try scheduler.inline_stages.append(gpa, .{
+        .workflow_id = owned_wf,
+        .stage = owned_stage,
+    });
+}
+
+fn clear_inline_stage(scheduler: *Scheduler, workflow_id: []const u8) void {
+    for (scheduler.inline_stages.items, 0..) |*item, i| {
+        if (std.mem.eql(u8, item.workflow_id, workflow_id)) {
+            item.deinit(scheduler.gpa);
+            _ = scheduler.inline_stages.swapRemove(i);
+            return;
+        }
+    }
+}
+
+fn clear_inline_solo_actor(scheduler: *Scheduler, workflow_id: []const u8) void {
+    for (scheduler.inline_solo_actors.items, 0..) |*item, i| {
+        if (std.mem.eql(u8, item.workflow_id, workflow_id)) {
+            item.deinit(scheduler.gpa);
+            _ = scheduler.inline_solo_actors.swapRemove(i);
+            return;
+        }
+    }
+}
+
+fn format_inline_stage_prompt(
+    gpa: std.mem.Allocator,
+    workflow_id: []const u8,
+    stage: workflow_runtime.InlineStage,
+) error{OutOfMemory}![]u8 {
+    return gpa.print(
+        "[ymir inline_stage] workflow `{s}` step {d} ({t})\n\n{s}",
+        .{ workflow_id, stage.step_seq, stage.kind, stage.task },
+    );
+}
+
+fn dispatch_inline_background_stage(
+    scheduler: *Scheduler,
+    wf_index: u32,
+    workflow_id: []const u8,
+    stage: workflow_runtime.InlineStage,
+) Error!void {
+    const gpa = scheduler.gpa;
+    const prompt = try format_inline_stage_prompt(gpa, workflow_id, stage);
+    defer gpa.free(prompt);
+
+    if (scheduler.inline_solo_actor(workflow_id)) |existing_solo| {
+        const solo_id = try gpa.dupe(u8, existing_solo);
+        defer gpa.free(solo_id);
+        _ = try db_module.mail_send(scheduler.db, .{
+            .event_kind = .message,
+            .sender = workflow_id,
+            .recipient = solo_id,
+            .text = prompt,
+        }, scheduler.clock.wall_ms());
+        if (scheduler.options.ring) |r| r.ring(solo_id);
+        if (scheduler.actor.find(solo_id)) |solo_idx| {
+            try scheduler.send(.{ .mail = .{
+                .run = solo_idx,
+                .sender = workflow_id,
+                .reply_to = 0,
+            } });
+        }
+        return;
+    }
+
+    const wf = scheduler.actor.get(wf_index);
+    var solo_id_buf: [19]u8 = undefined;
+    const hash = std.hash.Wyhash.hash(0x5010_b4c0, workflow_id);
+    const solo_id = std.fmt.bufPrint(&solo_id_buf, "yw_{x:0>16}", .{hash}) catch unreachable;
+
+    var solo_run: Run = .{
+        .role = .worker,
+        .worktree = wf.worktree,
+    };
+    errdefer solo_run.deinit(gpa);
+    try solo_run.set(gpa, "id", solo_id);
+    try solo_run.set(gpa, "parent", workflow_id);
+    try solo_run.set(gpa, "task", prompt);
+    const solo_name = if (wf.workflow_name.len > 0) wf.workflow_name else "inline-solo";
+    try solo_run.set(gpa, "name", solo_name);
+    try solo_run.set(gpa, "cwd", wf.cwd);
+    try solo_run.set(gpa, "policy", wf.policy);
+    try solo_run.set(gpa, "skills", wf.skills);
+    try solo_run.set(gpa, "model", wf.model);
+
+    const wf_id_copy = try gpa.dupe(u8, workflow_id);
+    errdefer gpa.free(wf_id_copy);
+    const solo_id_copy = try gpa.dupe(u8, solo_id);
+    errdefer gpa.free(solo_id_copy);
+    try scheduler.inline_solo_actors.ensureUnusedCapacity(gpa, 1);
+
+    _ = try scheduler.start(solo_run);
+    scheduler.inline_solo_actors.appendAssumeCapacity(.{
+        .workflow_id = wf_id_copy,
+        .solo_id = solo_id_copy,
+    });
+}
+
+/// Delivers the result of an open inline workflow stage and deterministically advances the
+/// workflow to its next stage, wait, or terminal state.
+pub fn deliver_inline_stage(
+    scheduler: *Scheduler,
+    workflow_id: []const u8,
+    caller_id: []const u8,
+    verb: run_module.TaskKind,
+    outcome: workflow_journal.Outcome,
+    now_ms: i64,
+) InlineDeliverError!InlineDeliverResult {
+    const wf_idx = scheduler.actor.find(workflow_id) orelse return error.NotFound;
+    const wf = scheduler.actor.get(wf_idx);
+    if (wf.role != .workflow) return error.NotFound;
+    if (!wf.state.live()) return error.WorkflowNotLive;
+
+    const is_owner = std.mem.eql(u8, wf.parent, caller_id) or
+        std.mem.eql(u8, wf.id, caller_id) or
+        (wf.exec_mode == .inline_background and
+            scheduler.is_inline_solo_actor(wf.id, caller_id));
+    if (!is_owner) return error.NotOwner;
+
+    const seq = wf.inline_stage_seq orelse return error.NoOpenStage;
+    const expected_verb = wf.inline_stage_verb orelse return error.NoOpenStage;
+    if (verb != expected_verb) return error.VerbMismatch;
+
+    try workflow_runtime.deliver_inline_stage(
+        scheduler.db,
+        scheduler.gpa,
+        workflow_id,
+        seq,
+        outcome,
+        now_ms,
+    );
+
+    const wf_mut = scheduler.actor.get(wf_idx);
+    wf_mut.inline_stage_seq = null;
+    wf_mut.inline_stage_verb = null;
+    try wf_mut.set(scheduler.gpa, "inline_stage_key", "");
+    scheduler.clear_inline_stage(workflow_id);
+    try scheduler.persist(wf_idx);
+
+    try scheduler.send(.{ .@"resume" = .{ .run = wf_idx, .text = "" } });
+
+    const after = scheduler.actor.get(wf_idx);
+    switch (after.state) {
+        .done => return .{ .done = try scheduler.gpa.dupe(u8, after.result) },
+        .failed, .cancelled, .died => return .{
+            .failed = try scheduler.gpa.dupe(u8, after.@"error"),
+        },
+        .sleeping, .queued, .running => {
+            if (after.inline_stage_seq != null) {
+                if (scheduler.active_inline_stage(workflow_id)) |st| {
+                    return .{ .stage = try clone_inline_stage(scheduler.gpa, st.*) };
+                }
+            }
+            return .waiting;
+        },
+    }
+}
+
 /// Runs one replay turn of a workflow run in the host process and feeds `.turn_ended` back.
 fn run_workflow(scheduler: *Scheduler, index: u32) void {
     const gpa = scheduler.gpa;
+    const exec_mode = scheduler.actor.get(index).exec_mode;
     const owner = gpa.dupe(u8, scheduler.actor.get(index).id) catch return;
     defer gpa.free(owner);
     const parent = gpa.dupe(u8, scheduler.actor.get(index).parent) catch return;
@@ -3119,6 +3411,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             .find_call = Ctx.find_call,
         },
         .verbs = &verbs,
+        .exec_mode = runtime_exec_mode(exec_mode),
     }) catch |err| {
         var buf: [96]u8 = undefined;
         const msg = std.fmt.bufPrint(
@@ -3136,14 +3429,83 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
     };
     defer outcome.deinit(gpa);
 
+    switch (outcome) {
+        .stage => |st| {
+            const wf = scheduler.actor.get(index);
+            wf.inline_stage_seq = st.step_seq;
+            wf.inline_stage_verb = st.kind;
+            wf.set(gpa, "inline_stage_key", st.step_key) catch |err| {
+                scheduler.fail_inline_stage(index, owner, "inline_stage_key set failed", err);
+                return;
+            };
+            scheduler.set_inline_stage(owner, st) catch |err| {
+                scheduler.fail_inline_stage(index, owner, "inline stage store failed", err);
+                return;
+            };
+            scheduler.send(.{ .turn_ended = .{
+                .run = index,
+                .end = .{ .wait = .{ .kind = .none, .arg = st.step_key, .until_ms = 0 } },
+            } }) catch |err| {
+                scheduler.fail_inline_stage(index, owner, "inline stage sleep failed", err);
+                return;
+            };
+            scheduler.persist(index) catch |err| {
+                std.log.warn("workers: inline stage persist for {s} failed: {t}", .{ owner, err });
+            };
+            if (exec_mode == .inline_background) {
+                scheduler.dispatch_inline_background_stage(index, owner, st) catch |err| {
+                    std.log.warn(
+                        "workers: inline_background dispatch for {s} failed: {t}",
+                        .{ owner, err },
+                    );
+                };
+            }
+            return;
+        },
+        .done, .failed, .wait => {
+            const wf = scheduler.actor.get(index);
+            wf.inline_stage_seq = null;
+            wf.inline_stage_verb = null;
+            wf.set(gpa, "inline_stage_key", "") catch |err| {
+                std.log.warn(
+                    "workers: clear inline_stage_key for {s} failed: {t}",
+                    .{ owner, err },
+                );
+            };
+            scheduler.clear_inline_stage(owner);
+            if (outcome != .wait) scheduler.clear_inline_solo_actor(owner);
+        },
+    }
+
     const end: actor_module.TurnEnd = switch (outcome) {
         .done => |text| .{ .done = text },
         .failed => |err_text| .{ .failed = .{ .cause = .other, .@"error" = err_text } },
         .wait => |w| .{ .wait = .{ .kind = w.kind, .arg = w.arg, .until_ms = w.until_ms } },
-        .stage => .{ .failed = .{ .cause = .other, .@"error" = "inline stage runner not wired" } },
+        .stage => unreachable,
     };
     scheduler.send(.{ .turn_ended = .{ .run = index, .end = end } }) catch |err| {
         std.log.warn("workers: workflow turn_ended for {s} failed: {t}", .{ owner, err });
+    };
+}
+
+fn fail_inline_stage(
+    scheduler: *Scheduler,
+    index: u32,
+    owner: []const u8,
+    context: []const u8,
+    err: Error,
+) void {
+    const wf = scheduler.actor.get(index);
+    wf.inline_stage_seq = null;
+    wf.inline_stage_verb = null;
+    scheduler.clear_inline_stage(owner);
+    var buf: [128]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, "{s}: {t}", .{ context, err }) catch context;
+    scheduler.send(.{ .turn_ended = .{
+        .run = index,
+        .end = .{ .failed = .{ .cause = .other, .@"error" = msg } },
+    } }) catch |send_err| {
+        std.log.warn("workers: workflow fail notice for {s} failed: {t}", .{ owner, send_err });
     };
 }
 
@@ -3302,6 +3664,7 @@ pub fn patch_workflow(
             .read_mail = DryCtx.read_mail,
         },
         .verbs = &verbs,
+        .exec_mode = runtime_exec_mode(run.exec_mode),
     });
     defer dry.deinit(gpa);
 
