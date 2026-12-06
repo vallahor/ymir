@@ -4656,6 +4656,7 @@ fn setup_subagent(ev: *Eval, wait_fn: Value) LuaFailure!void {
             .design,
             .docs,
             .review,
+            .eval,
             .specialist,
             .worker,
             .reviewer,

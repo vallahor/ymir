@@ -100,6 +100,98 @@ pub const Review = struct {
     checks: []const Check = &.{},
 };
 
+pub const EvalVerdict = enum {
+    pass,
+    fail,
+
+    pub fn parse(text: []const u8) error{UnknownEvalVerdict}!EvalVerdict {
+        return std.meta.stringToEnum(EvalVerdict, text) orelse error.UnknownEvalVerdict;
+    }
+};
+
+pub const CriterionVerdict = enum {
+    pass,
+    fail,
+    unverified,
+
+    pub fn parse(text: []const u8) error{UnknownCriterionVerdict}!CriterionVerdict {
+        return std.meta.stringToEnum(CriterionVerdict, text) orelse
+            error.UnknownCriterionVerdict;
+    }
+};
+
+pub const CmdEvidence = struct {
+    cmd: []const u8 = "",
+    exit: i64 = 0,
+    log: []const u8 = "",
+};
+
+pub const FileEvidence = struct {
+    path: []const u8 = "",
+    line: u32 = 0,
+};
+
+pub const EvalEvidence = union(enum) {
+    cmd: CmdEvidence,
+    file: FileEvidence,
+
+    pub fn jsonStringify(self: EvalEvidence, jw: *std.json.Stringify) Io.Writer.Error!void {
+        switch (self) {
+            .cmd => |c| try jw.write(c),
+            .file => |f| try jw.write(f),
+        }
+    }
+
+    pub fn jsonParse(
+        arena: Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!EvalEvidence {
+        const val = try std.json.innerParse(std.json.Value, arena, source, options);
+        if (val != .object) return error.UnexpectedToken;
+        const obj = val.object;
+        if (obj.get("cmd")) |cmd_v| {
+            if (cmd_v != .string) return error.UnexpectedToken;
+            const exit_v: i64 = if (obj.get("exit")) |e| switch (e) {
+                .integer => |n| n,
+                else => return error.UnexpectedToken,
+            } else 0;
+            const log_v: []const u8 = if (obj.get("log")) |l| switch (l) {
+                .string => |s| s,
+                .null => "",
+                else => return error.UnexpectedToken,
+            } else "";
+            return .{ .cmd = .{ .cmd = cmd_v.string, .exit = exit_v, .log = log_v } };
+        }
+        if (obj.get("path")) |path_v| {
+            if (path_v != .string) return error.UnexpectedToken;
+            const line_v: u32 = if (obj.get("line")) |l| switch (l) {
+                .integer => |n| std.math.cast(u32, n) orelse return error.Overflow,
+                else => return error.UnexpectedToken,
+            } else 0;
+            return .{ .file = .{ .path = path_v.string, .line = line_v } };
+        }
+        return error.UnexpectedToken;
+    }
+};
+
+pub const EvalCriterion = struct {
+    text: []const u8 = "",
+    verdict: CriterionVerdict = .unverified,
+    evidence: ?EvalEvidence = null,
+};
+
+pub const EvalRework = struct {
+    criterion: []const u8 = "",
+    hint: []const u8 = "",
+};
+
+pub const Eval = struct {
+    criteria: []const EvalCriterion = &.{},
+    verdict: ?EvalVerdict = null,
+    rework: []const EvalRework = &.{},
+};
+
 pub const Result = union(TaskKind) {
     code: Code,
     fix: Fix,
@@ -108,6 +200,7 @@ pub const Result = union(TaskKind) {
     design: Design,
     docs: Docs,
     integrate: Integrate,
+    eval: Eval,
 
     pub fn jsonStringify(self: Result, jw: *std.json.Stringify) Io.Writer.Error!void {
         switch (self) {
@@ -136,6 +229,7 @@ pub fn decode(arena: Allocator, kind: TaskKind, json: []const u8) DecodeError!Re
         .design => .{ .design = try parse_member(Design, arena, json, opts) },
         .docs => .{ .docs = try parse_member(Docs, arena, json, opts) },
         .integrate => .{ .integrate = try parse_member(Integrate, arena, json, opts) },
+        .eval => .{ .eval = try parse_member(Eval, arena, json, opts) },
     };
     try check_bounds(parsed);
     return parsed;
@@ -184,6 +278,11 @@ fn check_bounds(value: Result) DecodeError!void {
         },
         .docs => |v| {
             if (v.files.len > LIST_MAX or v.checks.len > LIST_MAX) return error.LimitExceeded;
+        },
+        .eval => |v| {
+            if (v.criteria.len > LIST_MAX or v.rework.len > LIST_MAX) {
+                return error.LimitExceeded;
+            }
         },
     }
 }
@@ -254,6 +353,16 @@ pub fn write_line_segment(w: *Io.Writer, value: Result) Io.Writer.Error!void {
                 try w.writeAll(" · integrate");
             }
         },
+        .eval => |v| {
+            try w.writeAll(" · eval");
+            if (v.verdict) |verdict| {
+                var passed: usize = 0;
+                for (v.criteria) |c| {
+                    if (c.verdict == .pass) passed += 1;
+                }
+                try w.print(": {t}, {d}/{d} criteria", .{ verdict, passed, v.criteria.len });
+            }
+        },
     }
 }
 
@@ -279,6 +388,7 @@ pub fn step_done_hint(kind: TaskKind) []const u8 {
         .review => "done{status, summary, verdict}",
         .investigate => "done{status, summary, answer}",
         .design => "done{status, summary, doc_path, slices}",
+        .eval => "done{status, summary, verdict, criteria}",
     };
 }
 
@@ -293,6 +403,8 @@ pub fn close_done_hint(kind: TaskKind) []const u8 {
         .investigate => "done{status=\"pass\", summary=\"...\", answer=\"...\"}",
         .design => "done{status=\"pass\", summary=\"...\", doc_path=\"...\", " ++
             "slices={{title=\"...\", accept=\"...\"}}}",
+        .eval => "done{status=\"pass\", summary=\"...\", verdict=\"pass\"|\"fail\", " ++
+            "criteria={{text=\"...\", verdict=\"pass\", evidence={cmd=\"...\"}}}}",
     };
 }
 
@@ -433,4 +545,79 @@ test "workers result: write_line_segment formats each kind and leaves code empty
         try write_line_segment(&out.writer, c.value);
         try testing.expectEqualStrings(c.want, out.written());
     }
+}
+
+test "orch-verbs eval: result eval round-trip, line segment, and done hints" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const kind = try TaskKind.parse("eval");
+
+    const sample: Result = .{ .eval = .{
+        .verdict = .fail,
+        .criteria = &.{
+            .{
+                .text = "builds cleanly",
+                .verdict = .pass,
+                .evidence = .{ .cmd = .{ .cmd = "zig build", .exit = 0, .log = "ok" } },
+            },
+            .{
+                .text = "handles edge case",
+                .verdict = .fail,
+                .evidence = .{ .file = .{ .path = "src/a.zig", .line = 42 } },
+            },
+            .{
+                .text = "deploy check",
+                .verdict = .unverified,
+                .evidence = null,
+            },
+        },
+        .rework = &.{.{ .criterion = "handles edge case", .hint = "guard empty input" }},
+    } };
+    const encoded = try encode(arena, sample);
+    const decoded = try decode(arena, kind, encoded);
+    try testing.expectEqual(EvalVerdict.fail, decoded.eval.verdict.?);
+    try testing.expectEqual(@as(usize, 3), decoded.eval.criteria.len);
+    try testing.expectEqualStrings("zig build", decoded.eval.criteria[0].evidence.?.cmd.cmd);
+    try testing.expectEqual(@as(u32, 42), decoded.eval.criteria[1].evidence.?.file.line);
+    try testing.expectEqual(CriterionVerdict.unverified, decoded.eval.criteria[2].verdict);
+    try testing.expectEqual(@as(usize, 1), decoded.eval.rework.len);
+
+    // Line segments: exact strings for pass and fail.
+    var fail_out: Io.Writer.Allocating = .init(arena);
+    try write_line_segment(&fail_out.writer, decoded);
+    try testing.expectEqualStrings(" · eval: fail, 1/3 criteria", fail_out.written());
+
+    const pass_res: Result = .{ .eval = .{
+        .verdict = .pass,
+        .criteria = &.{
+            .{ .text = "a", .verdict = .pass, .evidence = .{ .file = .{ .path = "x", .line = 1 } } },
+            .{ .text = "b", .verdict = .pass, .evidence = .{ .cmd = .{ .cmd = "t", .exit = 0 } } },
+        },
+    } };
+    var pass_out: Io.Writer.Allocating = .init(arena);
+    try write_line_segment(&pass_out.writer, pass_res);
+    try testing.expectEqualStrings(" · eval: pass, 2/2 criteria", pass_out.written());
+
+    // Invalid verdict and oversized criteria list.
+    try testing.expectError(error.InvalidJson, decode(arena, .eval, "{\"verdict\":\"maybe\"}"));
+    var big: Io.Writer.Allocating = .init(arena);
+    try big.writer.writeAll("{\"criteria\":[");
+    for (0..LIST_MAX + 1) |i| {
+        if (i > 0) try big.writer.writeByte(',');
+        try big.writer.writeAll("{\"text\":\"c\",\"verdict\":\"unverified\"}");
+    }
+    try big.writer.writeAll("]}");
+    try testing.expectError(error.LimitExceeded, decode(arena, .eval, big.written()));
+
+    // Hand-off done{} hints.
+    try testing.expectEqualStrings(
+        "done{status, summary, verdict, criteria}",
+        step_done_hint(kind),
+    );
+    try testing.expectEqualStrings(
+        "done{status=\"pass\", summary=\"...\", verdict=\"pass\"|\"fail\", " ++
+            "criteria={{text=\"...\", verdict=\"pass\", evidence={cmd=\"...\"}}}}",
+        close_done_hint(kind),
+    );
 }

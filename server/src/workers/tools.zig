@@ -34,6 +34,7 @@ const policy_layers = @import("../policy/layers.zig");
 const settings_layers = @import("../settings/layers.zig");
 const link = @import("link.zig");
 const result_module = @import("result.zig");
+const git_facts = @import("git_facts.zig");
 const notes_module = @import("../agent/notes.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const status_push = @import("status_push.zig");
@@ -1238,6 +1239,9 @@ const StartArgs = struct {
     metadata: ?std.json.Value = null,
     /// Legacy alias for role ("worker" or "supervisor" -> orchestrator).
     agent: []const u8 = "",
+    goal: []const u8 = "",
+    accept: ?std.json.Value = null,
+    checks: ?std.json.Value = null,
 };
 
 const METADATA_VERSION = 1;
@@ -1401,7 +1405,9 @@ fn resolve_role(
         };
         return .reviewer;
     }
-    if (explicit_kind == .review or step_kind == .review) {
+    if (explicit_kind == .review or explicit_kind == .eval or
+        step_kind == .review or step_kind == .eval)
+    {
         if (explicit_agent) |r| if (r != .worker) return error.OfRequiresReviewer;
         if (declared_role) |r| if (r != .worker) return error.OfRequiresReviewer;
         return .reviewer;
@@ -1530,7 +1536,7 @@ fn start_with_options(
         }
     }
     try coordinator.may_start(arena);
-    if (blank_task(args.task))
+    if (explicit_kind != .eval and blank_task(args.task))
         return coordinator.refuse(arena, "worker start: the task is empty", .{});
     if (options != null) if (args.scout) |given| {
         if (given != .array or given.array.items.len == 0 or given.array.items.len > 4)
@@ -1563,7 +1569,11 @@ fn start_with_options(
         declared.specialty,
         args.worktree,
     );
-    const is_review = role == .reviewer or task_kind == .review;
+    const is_eval = task_kind == .eval;
+    const is_review = role == .reviewer or task_kind == .review or is_eval;
+    if (is_eval and args.of.len == 0) {
+        return coordinator.refuse(arena, "worker start: eval requires of=<run id>", .{});
+    }
     const target: ?Run = if (args.of.len != 0)
         try db_module.run_get(coordinator.db, arena, args.of)
     else
@@ -1599,19 +1609,44 @@ fn start_with_options(
         }
         break :review_cwd coordinator.caller.cwd;
     } else coordinator.caller.cwd;
-    const scout = try start_scout.prepare_with(
-        arena,
-        coordinator.scout,
-        args.scout,
-        args.scout_skip,
-        args.task,
-        .{
-            .root = if (is_review) run_cwd else null,
-            .skip_policy = if (is_review) .allow_named_source else .refuse_named_source,
-        },
-    );
-    if (scout.failed) return coordinator.refuse(arena, "worker: {s}", .{scout.text});
-    const named = try worker_name.resolve(arena, name, args.task);
+    const scout_text: []const u8 = if (is_eval) "" else blk: {
+        const scout = try start_scout.prepare_with(
+            arena,
+            coordinator.scout,
+            args.scout,
+            args.scout_skip,
+            args.task,
+            .{
+                .root = if (is_review) run_cwd else null,
+                .skip_policy = if (is_review) .allow_named_source else .refuse_named_source,
+            },
+        );
+        if (scout.failed) return coordinator.refuse(arena, "worker: {s}", .{scout.text});
+        break :blk scout.text;
+    };
+    const eval_accept: ?[]const []const u8 = if (is_eval and args.accept != null)
+        switch (try eval_string_list(arena, args.accept.?, "accept")) {
+            .items => |items| items,
+            .why => |why| return coordinator.refuse(arena, "worker start: {s}", .{why}),
+        }
+    else
+        null;
+    const eval_checks: []const []const u8 = if (is_eval and args.checks != null)
+        switch (try eval_string_list(arena, args.checks.?, "checks")) {
+            .items => |items| items,
+            .why => |why| return coordinator.refuse(arena, "worker start: {s}", .{why}),
+        }
+    else
+        &.{};
+    const name_source = if (!blank_task(args.task))
+        args.task
+    else if (!blank_task(args.goal))
+        args.goal
+    else if (target) |of|
+        of.task
+    else
+        "eval";
+    const named = try worker_name.resolve(arena, name, name_source);
     // The start's own policy: an object, or a string that holds one; any other value is none.
     const policy_text = if (args.policy) |value| switch (value) {
         .object => try std.json.Stringify.valueAlloc(arena, value, .{}),
@@ -1647,13 +1682,15 @@ fn start_with_options(
     const route = coordinator.workers_thinking.load(.acquire);
     const thinking: Thinking = explicit orelse if (route != .unset)
         @as(Thinking, @fromBackingInt(@backingInt(route)))
-    else if (task_kind == .review)
+    else if (task_kind == .review or is_eval)
         .high
     else
         .medium;
     const inherited = if (coordinator.skills) |skills| try skills.inherited(arena) else "";
     const step_plan = if (args.step != 0) coordinator.caller.plan else 0;
-    const task = if (args.of.len != 0)
+    const task = if (is_eval)
+        try coordinator.eval_task(arena, target.?, run_cwd, args, eval_accept, eval_checks)
+    else if (args.of.len != 0)
         try coordinator.reviewer_task(
             arena,
             args.task,
@@ -1673,7 +1710,7 @@ fn start_with_options(
         .cwd = run_cwd,
         .task = task,
         .lessons = args.lessons,
-        .scout_seed = scout.text,
+        .scout_seed = scout_text,
         .model = try coordinator.control.start_model(arena, explicit_model),
         .thinking = @import("run.zig").Thinking.from(thinking),
         .thinking_from = if (explicit != null) .worker_start else .workers,
@@ -1712,6 +1749,224 @@ fn start_with_options(
 /// The task of a worker started for step `n` of plan `plan_id`: its own task, the done contract,
 /// the outline of its step with the linked steps, and the step's criteria and notes. The task
 /// as given when there is no such plan or step.
+const EvalStringList = union(enum) { items: []const []const u8, why: []const u8 };
+
+fn eval_string_list(
+    arena: Allocator,
+    value: std.json.Value,
+    field: []const u8,
+) Allocator.Error!EvalStringList {
+    if (value != .array) return .{ .why = try arena.print(
+        "{s} must be a list of strings",
+        .{field},
+    ) };
+    if (value.array.items.len > result_module.LIST_MAX) return .{ .why = try arena.print(
+        "{s} has {d} items; at most {d}",
+        .{ field, value.array.items.len, result_module.LIST_MAX },
+    ) };
+    var out: std.ArrayList([]const u8) = .empty;
+    for (value.array.items) |item| {
+        if (item != .string) return .{ .why = try arena.print(
+            "{s} must be a list of strings",
+            .{field},
+        ) };
+        const trimmed = std.mem.trim(u8, item.string, " \t\r\n");
+        if (trimmed.len > 0) try out.append(arena, trimmed);
+    }
+    return .{ .items = out.items };
+}
+
+fn is_accept_heading(line: []const u8) ?[]const u8 {
+    var s = std.mem.trim(u8, line, " \t\r");
+    while (s.len > 0 and s[0] == '#') s = std.mem.trimStart(u8, s[1..], " \t");
+    const prefixes = [_][]const u8{
+        "acceptance criteria:",
+        "acceptance:",
+        "accept:",
+    };
+    for (prefixes) |prefix| {
+        if (s.len >= prefix.len and std.ascii.eqlIgnoreCase(s[0..prefix.len], prefix)) {
+            return std.mem.trim(u8, s[prefix.len..], " \t");
+        }
+    }
+    return null;
+}
+
+fn strip_list_marker(line: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, line, " \t\r");
+    if (trimmed.len >= 2 and (trimmed[0] == '-' or trimmed[0] == '*') and trimmed[1] == ' ') {
+        const rest = std.mem.trim(u8, trimmed[2..], " \t");
+        return if (rest.len > 0) rest else null;
+    }
+    var i: usize = 0;
+    while (i < trimmed.len and std.ascii.isDigit(trimmed[i])) i += 1;
+    if (i > 0 and i + 1 < trimmed.len and (trimmed[i] == '.' or trimmed[i] == ')') and
+        trimmed[i + 1] == ' ')
+    {
+        const rest = std.mem.trim(u8, trimmed[i + 2 ..], " \t");
+        return if (rest.len > 0) rest else null;
+    }
+    return null;
+}
+
+fn extract_accept_lines(arena: Allocator, brief: []const u8) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var in_section = false;
+    var lines = std.mem.splitScalar(u8, brief, '\n');
+    while (lines.next()) |raw| {
+        if (out.items.len >= result_module.LIST_MAX) break;
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (is_accept_heading(line)) |inline_text| {
+            in_section = true;
+            if (inline_text.len > 0) try out.append(arena, inline_text);
+            continue;
+        }
+        if (!in_section) continue;
+        if (line.len == 0) {
+            if (out.items.len > 0) in_section = false;
+            continue;
+        }
+        if (strip_list_marker(line)) |item| {
+            try out.append(arena, item);
+        } else {
+            in_section = false;
+        }
+    }
+    return out.items;
+}
+
+fn eval_task(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    of: Run,
+    run_cwd: []const u8,
+    args: StartArgs,
+    explicit_accept: ?[]const []const u8,
+    checks: []const []const u8,
+) CallError![]const u8 {
+    const goal = blk: {
+        const g = std.mem.trim(u8, args.goal, " \t\r\n");
+        if (g.len > 0) break :blk g;
+        break :blk std.mem.trim(u8, of.task, " \t\r\n");
+    };
+    const accept_list: []const []const u8 = if (explicit_accept) |items|
+        items
+    else blk: {
+        if (of.plan != 0 and of.step >= 1) {
+            if (try planner.load(coordinator.planner_db, arena, of.plan)) |plan_row| {
+                if (of.step <= plan_row.steps.len and
+                    plan_row.steps[of.step - 1].criteria.len > 0)
+                {
+                    const crits = plan_row.steps[of.step - 1].criteria;
+                    const count = @min(crits.len, result_module.LIST_MAX);
+                    const list = try arena.alloc([]const u8, count);
+                    for (crits[0..count], 0..) |c, i| list[i] = c.text;
+                    break :blk list;
+                }
+            }
+        }
+        break :blk try extract_accept_lines(arena, of.task);
+    };
+    const facts: ?git_facts.GitFacts = if (coordinator.io) |io|
+        try git_facts.read(arena, io, run_cwd)
+    else
+        null;
+    const branch = if (of.wt_branch.len > 0)
+        of.wt_branch
+    else if (facts) |f| f.branch else "";
+    const tip = if (of.wt_tip.len > 0)
+        of.wt_tip
+    else if (facts) |f| f.head else "";
+    const base = if (of.wt_base.len > 0)
+        of.wt_base
+    else if (facts) |f| f.base else "";
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    if (!blank_task(args.task)) {
+        w.print("{s}\n\n", .{std.mem.trim(u8, args.task, " \t\r\n")}) catch
+            return error.OutOfMemory;
+    }
+    w.print("Evaluate run {s} (kind: {t}).\n", .{ of.id, of.kind }) catch
+        return error.OutOfMemory;
+    w.print("Goal: {s}\n", .{goal}) catch return error.OutOfMemory;
+    w.print(
+        "Branch: {s} | Tip: {s} | Base: {s}\n",
+        .{
+            if (branch.len > 0) branch else "unknown",
+            if (tip.len > 0) tip else "unknown",
+            if (base.len > 0) base else "unknown",
+        },
+    ) catch return error.OutOfMemory;
+    if (facts) |f| {
+        if (f.diff_files) |files| {
+            w.print(
+                "Diff stat: {d} files, +{d} -{d}\n",
+                .{ files, f.diff_add orelse 0, f.diff_del orelse 0 },
+            ) catch return error.OutOfMemory;
+        } else {
+            w.writeAll("Diff stat: unavailable\n") catch return error.OutOfMemory;
+        }
+    } else {
+        w.writeAll("Diff stat: unavailable\n") catch return error.OutOfMemory;
+    }
+    if (try db_module.result_get(coordinator.db, arena, &of)) |raw_res| {
+        if (decode_target_result(arena, of.kind, raw_res)) |decoded_json| {
+            w.print("Target result ({t}): {s}\n", .{ of.kind, decoded_json }) catch
+                return error.OutOfMemory;
+        } else {
+            w.writeAll("Target result: unreadable\n") catch return error.OutOfMemory;
+        }
+    } else {
+        w.writeAll("Target result: none\n") catch return error.OutOfMemory;
+    }
+    if (accept_list.len > 0) {
+        w.writeAll("\nAcceptance criteria:\n") catch return error.OutOfMemory;
+        for (accept_list, 1..) |item, k| {
+            w.print("{d}. {s}\n", .{ k, item }) catch return error.OutOfMemory;
+        }
+    } else {
+        w.writeAll("\nAcceptance criteria: none\n") catch return error.OutOfMemory;
+    }
+    if (checks.len > 0) {
+        w.writeAll("\nChecks to run:\n") catch return error.OutOfMemory;
+        for (checks) |cmd| {
+            w.print("- {s}\n", .{cmd}) catch return error.OutOfMemory;
+        }
+    }
+    w.print(
+        "\nEnd your evaluation with {s} in codemode.\n",
+        .{result_module.step_done_hint(.eval)},
+    ) catch return error.OutOfMemory;
+    return out.written();
+}
+
+fn decode_target_result(
+    arena: Allocator,
+    default_kind: run_module.TaskKind,
+    data_json: []const u8,
+) ?[]const u8 {
+    const parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        data_json,
+        .{},
+    ) catch return null;
+    if (parsed != .object) return null;
+    const member = parsed.object.get("result") orelse return null;
+    const kind = blk: {
+        if (parsed.object.get("kind")) |k| {
+            if (k == .string) {
+                break :blk run_module.TaskKind.parse(k.string) catch default_kind;
+            }
+        }
+        break :blk default_kind;
+    };
+    const member_json = std.json.Stringify.valueAlloc(arena, member, .{}) catch return null;
+    const typed = result_module.decode(arena, kind, member_json) catch return null;
+    return result_module.encode(arena, typed) catch null;
+}
+
 fn step_task(
     coordinator: *Coordinator,
     arena: Allocator,

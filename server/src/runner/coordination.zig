@@ -1106,6 +1106,9 @@ const ForwardArgs = union(enum) {
         policy: ?std.json.Value,
         worktree: ?bool,
         lessons: []const u8,
+        goal: []const u8 = "",
+        accept: ?std.json.Value = null,
+        checks: ?std.json.Value = null,
     },
     plan_create: struct { title: []const u8, summary: []const u8, steps: []const StepOut },
     plan_step: struct {
@@ -1434,6 +1437,9 @@ const StartArgs = struct {
     effort: std.json.Value = .{ .number_string = "" },
     policy: ?std.json.Value = null,
     worktree: ?bool = null,
+    goal: []const u8 = "",
+    accept: ?std.json.Value = null,
+    checks: ?std.json.Value = null,
 };
 
 /// Use the model in force when the caller did not select one for the worker.
@@ -1564,6 +1570,9 @@ fn start(
         .policy = args.policy,
         .worktree = args.worktree,
         .lessons = lessons,
+        .goal = args.goal,
+        .accept = args.accept,
+        .checks = args.checks,
     } });
     if (result.failed) return result;
     const started = try read_details(Started, arena, result.details_json) orelse return result;
@@ -2240,6 +2249,7 @@ const StepDoneArgs = struct { step: u32 = 0, checks: ?std.json.Value = null, pla
 const CloseArgs = struct {
     step: std.json.Value = .null,
     checks: ?std.json.Value = null,
+    eval: []const u8 = "",
     plan: i64 = 0,
 };
 
@@ -2282,14 +2292,30 @@ fn close(
         id,
     ) catch |err| return failed(arena, "close", err);
     if (loaded) |found| if (n <= found.steps.len) {
-        const criteria = found.steps[n - 1].criteria;
+        const step = found.steps[n - 1];
+        const criteria = step.criteria;
         var open_count: u32 = 0;
         var which: u32 = 0;
         for (criteria, 1..) |criterion, k| if (!(criterion.pass orelse false)) {
             open_count += 1;
             which = @intCast(k);
         };
-        if (args.checks) |given| switch (given) {
+        const eval_id = std.mem.trim(u8, args.eval, " \t\r\n");
+        if (eval_id.len > 0) {
+            if (args.checks != null) return .{
+                .text = "close: give either checks= or eval=, not both.",
+                .failed = true,
+            };
+            if (try coordination.close_eval_checks(
+                arena,
+                id,
+                n,
+                step.who,
+                criteria.len,
+                eval_id,
+                &checks,
+            )) |refusal| return refusal;
+        } else if (args.checks) |given| switch (given) {
             .string => |word| {
                 if (!std.mem.eql(u8, word, "claimed"))
                     return .{ .text = "close: checks is a list or \"claimed\".", .failed = true };
@@ -2349,6 +2375,83 @@ fn criteria_refusal(
         text.writer.print(" {d} \"{s}\";", .{ k, criterion.text }) catch return error.OutOfMemory;
     };
     return .{ .text = text.written(), .failed = true };
+}
+
+fn close_eval_checks(
+    coordination: *Coordination,
+    arena: Allocator,
+    plan_id: i64,
+    step_n: u32,
+    step_who: []const u8,
+    accept_count: usize,
+    eval_id: []const u8,
+    checks: *std.ArrayList(CheckOut),
+) Allocator.Error!?catalog_module.Result {
+    const eval_run = (db_module.run_get(coordination.db, arena, eval_id) catch |err|
+        return try failed(arena, "close", err)) orelse
+        return try refused(arena, "close: eval run {s} was not found.", .{eval_id});
+    if (eval_run.kind != .eval) return try refused(
+        arena,
+        "close: run {s} is not an eval run (kind is {t}).",
+        .{ eval_id, eval_run.kind },
+    );
+    const of_matches = blk: {
+        if (eval_run.of.len == 0) break :blk false;
+        if (step_who.len > 0 and std.mem.eql(u8, step_who, eval_run.of)) break :blk true;
+        const target = (db_module.run_get(coordination.db, arena, eval_run.of) catch |err|
+            return try failed(arena, "close", err)) orelse break :blk false;
+        break :blk target.plan == plan_id and target.step == step_n;
+    };
+    if (!of_matches) return try refused(
+        arena,
+        "close: eval run {s} is not an eval of a run for step {d}.",
+        .{ eval_id, step_n },
+    );
+    const raw = (db_module.result_get(coordination.db, arena, &eval_run) catch |err|
+        return try refused(
+            arena,
+            "close: eval run {s} result could not be read ({t}).",
+            .{ eval_id, err },
+        )) orelse
+        return try refused(arena, "close: eval run {s} has no recorded result.", .{eval_id});
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch
+        return try refused(arena, "close: eval run {s} result is unreadable.", .{eval_id});
+    if (parsed != .object) {
+        return try refused(arena, "close: eval run {s} result is unreadable.", .{eval_id});
+    }
+    const member = parsed.object.get("result") orelse
+        return try refused(arena, "close: eval run {s} has no typed eval result.", .{eval_id});
+    const member_json = try std.json.Stringify.valueAlloc(arena, member, .{});
+    const decoded = result_module.decode(arena, .eval, member_json) catch
+        return try refused(arena, "close: eval run {s} result is unreadable.", .{eval_id});
+    const ev = decoded.eval;
+    if (ev.verdict == null) return try refused(
+        arena,
+        "close: eval run {s} has no pass verdict; cannot close step {d}.",
+        .{ eval_id, step_n },
+    );
+    if (ev.verdict.? != .pass) return try refused(
+        arena,
+        "close: eval run {s} verdict is fail; cannot close step {d}.",
+        .{ eval_id, step_n },
+    );
+    if (ev.criteria.len != accept_count) return try refused(
+        arena,
+        "close: eval run {s} has {d} criteria, but step {d} has {d} acceptance criteria.",
+        .{ eval_id, ev.criteria.len, step_n, accept_count },
+    );
+    for (ev.criteria, 1..) |crit, k| {
+        const note = if (crit.evidence) |e| switch (e) {
+            .cmd => |c| try arena.print("eval {s}: {s} exit {d}", .{ eval_id, c.cmd, c.exit }),
+            .file => |f| try arena.print("eval {s}: {s}:{d}", .{ eval_id, f.path, f.line }),
+        } else try arena.print("eval {s}: {t}", .{ eval_id, crit.verdict });
+        try checks.append(arena, .{
+            .n = @intCast(k),
+            .pass = crit.verdict == .pass,
+            .note = note,
+        });
+    }
+    return null;
 }
 
 const ReviewArgs = struct {
@@ -4302,6 +4405,8 @@ const DoneArgs = struct {
     verdict: []const u8 = "",
     blockers: ?std.json.Value = null,
     notes: ?std.json.Value = null,
+    criteria: ?std.json.Value = null,
+    rework: ?std.json.Value = null,
 };
 const ResultCheck = result_module.Check;
 
@@ -4459,10 +4564,19 @@ fn done(
         .tests => |tests| tests,
         .why => |why| return refused(arena, "{s} Form: {s}", .{ why, REPORT_FORM }),
     };
+    const caller_run = db_module.run_get(
+        coordination.db,
+        arena,
+        caller_id,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    const task_kind: run_module.TaskKind = if (caller_run) |row| row.kind else .code;
     const git = try coordination.git_read(arena);
     const no_changes = if (git) |facts| facts.no_changes() else false;
     if (status == .pass) {
-        if (checks.items.len == 0 and !no_changes) return .{
+        if (checks.items.len == 0 and !no_changes and task_kind != .eval) return .{
             .text = "report{}: this run changed files, so a pass needs its checks: " ++
                 "checks={{cmd=\"./test.sh\", exit=0}, ...}, one per command you ran, " ++
                 "with the exit you read (\"./test.sh exit 0\" works too). Without checks, " ++
@@ -4479,15 +4593,6 @@ fn done(
     }
     const evidence = try coordination.report_evidence(arena, named, args.red_green_verify, stop);
     const facts: git_facts.GitFacts = git orelse .{};
-    const caller_run = db_module.run_get(
-        coordination.db,
-        arena,
-        caller_id,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => null,
-    };
-    const task_kind: run_module.TaskKind = if (caller_run) |row| row.kind else .code;
     const review_of: []const u8 = if (caller_run) |row| row.of else "";
     const typed_result = switch (try coordination.build_typed_result(
         arena,
@@ -4499,6 +4604,7 @@ fn done(
         lists[1],
         evidence,
         review_of,
+        recorded,
     )) {
         .ok => |value| value,
         .why => |why| return .{ .text = why, .failed = true },
@@ -4989,6 +5095,7 @@ fn build_typed_result(
     not_checked: []const []const u8,
     evidence: []const red_green.Evidence,
     review_of: []const u8,
+    recorded: red_green.RecordedChecks,
 ) Allocator.Error!BuiltResult {
     const commit = try clip(arena, facts.head);
     const files = facts.files[0..@min(facts.files.len, RESULT_LIST_MAX)];
@@ -5104,6 +5211,37 @@ fn build_typed_result(
                 .checks = checks,
             } };
         },
+        .eval => blk: {
+            const criteria_items = switch (try result_eval_criteria(
+                arena,
+                args.criteria,
+                recorded,
+            )) {
+                .ok => |items| items,
+                .why => |why| return .{ .why = why },
+            };
+            const rework_items = switch (try result_eval_rework(arena, args.rework)) {
+                .ok => |items| items,
+                .why => |why| return .{ .why = why },
+            };
+            var verdict: ?result_module.EvalVerdict = null;
+            const given_word = std.mem.trim(u8, args.verdict, " \t\r\n");
+            if (given_word.len > 0) {
+                verdict = result_module.EvalVerdict.parse(given_word) catch return .{
+                    .why = try arena.print(
+                        "report{{}}: eval verdict {s} is not \"pass\" or \"fail\". " ++
+                            "Form: done{{status=\"pass\", summary=\"...\", " ++
+                            "verdict=\"pass\"|\"fail\", criteria={{...}}}}",
+                        .{try link_module.quote_alloc(arena, args.verdict)},
+                    ),
+                };
+            }
+            break :blk .{ .eval = .{
+                .criteria = criteria_items,
+                .verdict = verdict,
+                .rework = rework_items,
+            } };
+        },
     };
     if (status == .pass) {
         if (try coordination.validate_pass_result(arena, typed)) |why| {
@@ -5159,7 +5297,192 @@ fn validate_pass_result(
                 "notes={{text=\"...\", owner=\"...\"}}}"
         else
             null,
+        .eval => |v| blk: {
+            const verdict = v.verdict orelse break :blk "report{}: an eval pass needs " ++
+                "verdict=\"pass\" or \"fail\". Form: done{status=\"pass\", summary=\"...\", " ++
+                "verdict=\"pass\"|\"fail\", criteria={{text=\"...\", verdict=\"pass\", " ++
+                "evidence={cmd=\"...\"}}}}";
+            for (v.criteria, 1..) |c, k| {
+                if (c.verdict == .pass and c.evidence == null) {
+                    break :blk try arena.print(
+                        "report{{}}: eval criterion {d} has verdict \"pass\" without evidence; " ++
+                            "give evidence={{cmd=\"...\"}} or {{path=\"...\", line=N}}.",
+                        .{k},
+                    );
+                }
+                if (verdict == .pass and c.verdict != .pass) {
+                    break :blk try arena.print(
+                        "report{{}}: eval verdict \"pass\" requires every criterion to pass " ++
+                            "(criterion {d} is \"{t}\").",
+                        .{ k, c.verdict },
+                    );
+                }
+                if (c.verdict == .fail and !has_rework_for(v.rework, k, c.text)) {
+                    break :blk try arena.print(
+                        "report{{}}: eval criterion {d} failed without a rework entry; " ++
+                            "add rework={{{{criterion=..., hint=\"...\"}}}}.",
+                        .{k},
+                    );
+                }
+            }
+            break :blk null;
+        },
     };
+}
+
+fn has_rework_for(
+    rework: []const result_module.EvalRework,
+    index_1: usize,
+    criterion_text: []const u8,
+) bool {
+    var num_buf: [24]u8 = undefined;
+    const num_str = std.fmt.bufPrint(&num_buf, "{d}", .{index_1}) catch "";
+    for (rework) |entry| {
+        if (entry.hint.len == 0) continue;
+        if (criterion_text.len > 0 and std.mem.eql(u8, entry.criterion, criterion_text)) {
+            return true;
+        }
+        if (num_str.len > 0 and std.mem.eql(u8, entry.criterion, num_str)) return true;
+    }
+    return false;
+}
+
+fn result_eval_criteria(
+    arena: Allocator,
+    input: ?std.json.Value,
+    recorded: red_green.RecordedChecks,
+) Allocator.Error!ListOrWhy(result_module.EvalCriterion) {
+    const val = input orelse return .{ .ok = &.{} };
+    if (val == .null) return .{ .ok = &.{} };
+    if (val != .array) return .{
+        .why = "report{}: criteria must be a list of {text, verdict, evidence?}.",
+    };
+    if (val.array.items.len > RESULT_LIST_MAX) return .{ .why = try arena.print(
+        "report{{}}: criteria has {d} items; at most {d}.",
+        .{ val.array.items.len, RESULT_LIST_MAX },
+    ) };
+    var out: std.ArrayList(result_module.EvalCriterion) = .empty;
+    for (val.array.items, 1..) |item, k| {
+        if (item != .object) return .{
+            .why = "report{}: each criterion must be {text, verdict, evidence?}.",
+        };
+        const obj = item.object;
+        const text = try clip(arena, std.mem.trim(u8, json_string(obj.get("text")), " \t\r\n"));
+        const verdict_word = std.mem.trim(u8, json_string(obj.get("verdict")), " \t\r\n");
+        const verdict = result_module.CriterionVerdict.parse(verdict_word) catch return .{
+            .why = try arena.print(
+                "report{{}}: eval criterion {d} verdict {s} is not \"pass\", \"fail\" " ++
+                    "or \"unverified\".",
+                .{ k, try link_module.quote_alloc(arena, verdict_word) },
+            ),
+        };
+        var ev: ?result_module.EvalEvidence = null;
+        if (obj.get("evidence")) |ev_val| {
+            if (ev_val != .null) {
+                if (ev_val != .object) return .{
+                    .why = "report{}: eval evidence must be {cmd, exit?, log?} or {path, line}.",
+                };
+                const ev_obj = ev_val.object;
+                if (ev_obj.get("cmd") != null) {
+                    const cmd = try clip(
+                        arena,
+                        std.mem.trim(u8, json_string(ev_obj.get("cmd")), " \t\r\n"),
+                    );
+                    if (cmd.len == 0) return .{
+                        .why = "report{}: eval criterion evidence.cmd must be non-empty.",
+                    };
+                    const actual = recorded.find_ran(cmd) orelse return .{
+                        .why = try arena.print(
+                            "report{{}}: eval evidence {s} did not run in this run " ++
+                                "(no hand-typed exit for a command that never ran); " ++
+                                "run steps{{}} or tests{{}} first.",
+                            .{try link_module.quote_alloc(arena, cmd)},
+                        ),
+                    };
+                    if (ev_obj.get("exit")) |exit_val| {
+                        if (exit_val != .null) {
+                            const given_exit: i64 = switch (exit_val) {
+                                .integer => |n| n,
+                                else => return .{
+                                    .why = "report{}: eval evidence.exit must be an integer.",
+                                },
+                            };
+                            if (given_exit != actual.exit) return .{
+                                .why = try arena.print(
+                                    "report{{}}: eval evidence {s} exited {d} in this run, " ++
+                                        "not {d}; omit exit or run it again.",
+                                    .{
+                                        try link_module.quote_alloc(arena, cmd),
+                                        actual.exit,
+                                        given_exit,
+                                    },
+                                ),
+                            };
+                        }
+                    }
+                    const log = try clip(
+                        arena,
+                        std.mem.trim(u8, json_string(ev_obj.get("log")), " \t\r\n"),
+                    );
+                    ev = .{ .cmd = .{ .cmd = actual.cmd, .exit = actual.exit, .log = log } };
+                } else if (ev_obj.get("path") != null) {
+                    const path = try clip(
+                        arena,
+                        std.mem.trim(u8, json_string(ev_obj.get("path")), " \t\r\n"),
+                    );
+                    if (path.len == 0) return .{
+                        .why = "report{}: eval criterion evidence.path must be non-empty.",
+                    };
+                    const line: u32 = if (ev_obj.get("line")) |l| switch (l) {
+                        .integer => |n| std.math.cast(u32, n) orelse 0,
+                        else => 0,
+                    } else 0;
+                    ev = .{ .file = .{ .path = path, .line = line } };
+                } else {
+                    return .{
+                        .why = "report{}: eval evidence must be {cmd, exit?, log?} or {path, line}.",
+                    };
+                }
+            }
+        }
+        try out.append(arena, .{ .text = text, .verdict = verdict, .evidence = ev });
+    }
+    return .{ .ok = out.items };
+}
+
+fn result_eval_rework(
+    arena: Allocator,
+    input: ?std.json.Value,
+) Allocator.Error!ListOrWhy(result_module.EvalRework) {
+    const val = input orelse return .{ .ok = &.{} };
+    if (val == .null) return .{ .ok = &.{} };
+    if (val != .array) return .{
+        .why = "report{}: rework must be a list of {criterion, hint}.",
+    };
+    if (val.array.items.len > RESULT_LIST_MAX) return .{ .why = try arena.print(
+        "report{{}}: rework has {d} items; at most {d}.",
+        .{ val.array.items.len, RESULT_LIST_MAX },
+    ) };
+    var out: std.ArrayList(result_module.EvalRework) = .empty;
+    for (val.array.items) |item| {
+        if (item != .object) return .{
+            .why = "report{}: each rework item must be {criterion, hint}.",
+        };
+        const obj = item.object;
+        const crit = try clip(
+            arena,
+            std.mem.trim(u8, json_string(obj.get("criterion")), " \t\r\n"),
+        );
+        const hint = try clip(
+            arena,
+            std.mem.trim(u8, json_string(obj.get("hint")), " \t\r\n"),
+        );
+        if (crit.len == 0 or hint.len == 0) return .{
+            .why = "report{}: each rework item needs non-empty criterion and hint.",
+        };
+        try out.append(arena, .{ .criterion = crit, .hint = hint });
+    }
+    return .{ .ok = out.items };
 }
 
 fn design_doc_exists(
@@ -17857,4 +18180,380 @@ test "orch-result: close own-step refusal names required done fields per kind" {
     try testing.expect(res.failed);
     try testing.expect(std.mem.find(u8, res.text, "cause=\"...\"") != null);
     try testing.expect(std.mem.find(u8, res.text, "red_green=") != null);
+}
+
+test "orch-verbs eval: close with eval refuses unknown eval run" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &project_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &planner_buffer,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1000 };
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, fake_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
+    });
+    defer coord.deinit();
+
+    const plan_id = (try planner.create(coord.planner_db, "/p", "s_1", "p", "", &.{
+        .{ .title = "step 1", .accept = &.{"builds"} },
+    }, 1000)).ok;
+    coord.coordinator.caller.plan = plan_id;
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    const res = try Coordination.helper_call(
+        &coord,
+        arena,
+        .close,
+        "{\"step\":1,\"eval\":\"yw_missing\"}",
+        &stop,
+    );
+    try testing.expect(res.failed);
+    try testing.expectEqualStrings("close: eval run yw_missing was not found.", res.text);
+}
+
+test "orch-verbs eval: done validates eval result, derives evidence, and close uses eval" {
+    // skip: requires POSIX (not supported on Windows).
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &project_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &planner_buffer,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var system_clock: clock_module.SystemClock = .init(io);
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    // Eval runner coordination instance.
+    var eval_coord: Coordination = undefined;
+    try eval_coord.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "yw_eval_1", .session = "s_1", .cwd = "/p", .role = .reviewer },
+    });
+    defer eval_coord.deinit();
+
+    const plan_id = (try planner.create(eval_coord.planner_db, "/p", "s_1", "p", "", &.{
+        .{ .title = "step 1", .accept = &.{ "builds", "tests pass" }, .who = "yw_w1" },
+        .{ .title = "step 2", .accept = &.{"docs"}, .who = "yw_w2" },
+    }, 1000)).ok;
+
+    // Seed worker runs and start eval run in scheduler so report requests succeed.
+    var w1: run_module.Run = .{ .kind = .code, .role = .worker, .plan = plan_id, .step = 1 };
+    defer w1.deinit(gpa);
+    try w1.set(gpa, "id", "yw_w1");
+    try w1.set(gpa, "parent", "sup:s_1");
+    try db_module.run_put(eval_coord.db, arena, &w1, "s_1", null);
+
+    var w2: run_module.Run = .{ .kind = .code, .role = .worker, .plan = plan_id, .step = 2 };
+    defer w2.deinit(gpa);
+    try w2.set(gpa, "id", "yw_w2");
+    try w2.set(gpa, "parent", "sup:s_1");
+    try db_module.run_put(eval_coord.db, arena, &w2, "s_1", null);
+
+    var ev1: run_module.Run = .{ .kind = .eval, .role = .reviewer };
+    errdefer ev1.deinit(gpa);
+    try ev1.set(gpa, "id", "yw_eval_1");
+    try ev1.set(gpa, "parent", "sup:s_1");
+    try ev1.set(gpa, "of", "yw_w1");
+    _ = try host.scheduler.start(ev1);
+
+    const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        thread.join();
+    }
+
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. Missing verdict on pass -> refused.
+    const no_verdict = try Coordination.helper_call(
+        &eval_coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"summary\":\"done\"}",
+        &stop,
+    );
+    try testing.expect(no_verdict.failed);
+    try testing.expectEqualStrings(
+        "report{}: an eval pass needs verdict=\"pass\" or \"fail\". " ++
+            "Form: done{status=\"pass\", summary=\"...\", verdict=\"pass\"|\"fail\", " ++
+            "criteria={{text=\"...\", verdict=\"pass\", evidence={cmd=\"...\"}}}}",
+        no_verdict.text,
+    );
+
+    // 2. Pass criterion without evidence -> refused.
+    const no_ev = try Coordination.helper_call(
+        &eval_coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"summary\":\"done\",\"verdict\":\"pass\"," ++
+            "\"criteria\":[{\"text\":\"builds\",\"verdict\":\"pass\"}]}",
+        &stop,
+    );
+    try testing.expect(no_ev.failed);
+    try testing.expectEqualStrings(
+        "report{}: eval criterion 1 has verdict \"pass\" without evidence; " ++
+            "give evidence={cmd=\"...\"} or {path=\"...\", line=N}.",
+        no_ev.text,
+    );
+
+    // 3. Verdict pass with unverified criterion -> refused.
+    const unv = try Coordination.helper_call(
+        &eval_coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"summary\":\"done\",\"verdict\":\"pass\"," ++
+            "\"criteria\":[{\"text\":\"builds\",\"verdict\":\"unverified\"}]}",
+        &stop,
+    );
+    try testing.expect(unv.failed);
+    try testing.expectEqualStrings(
+        "report{}: eval verdict \"pass\" requires every criterion to pass " ++
+            "(criterion 1 is \"unverified\").",
+        unv.text,
+    );
+
+    // 4. Fail criterion without rework entry -> refused.
+    const no_rw = try Coordination.helper_call(
+        &eval_coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"summary\":\"done\",\"verdict\":\"fail\"," ++
+            "\"criteria\":[{\"text\":\"builds\",\"verdict\":\"fail\"}]}",
+        &stop,
+    );
+    try testing.expect(no_rw.failed);
+    try testing.expectEqualStrings(
+        "report{}: eval criterion 1 failed without a rework entry; " ++
+            "add rework={{criterion=..., hint=\"...\"}}.",
+        no_rw.text,
+    );
+
+    // 5. Hand-typed cmd that did not run in this run -> refused.
+    const fake_cmd = try Coordination.helper_call(
+        &eval_coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"summary\":\"done\",\"verdict\":\"pass\"," ++
+            "\"criteria\":[{\"text\":\"builds\",\"verdict\":\"pass\"," ++
+            "\"evidence\":{\"cmd\":\"zig build test\",\"exit\":0}}]}",
+        &stop,
+    );
+    try testing.expect(fake_cmd.failed);
+    try testing.expectEqualStrings(
+        "report{}: eval evidence \"zig build test\" did not run in this run " ++
+            "(no hand-typed exit for a command that never ran); " ++
+            "run steps{} or tests{} first.",
+        fake_cmd.text,
+    );
+
+    // Record a check execution for yw_eval_1: "zig build test" exit 0.
+    try red_green.save(eval_coord.db, arena, "yw_eval_1", 1001, .{
+        .kind = .step,
+        .cmd = "zig build test",
+        .ok = true,
+        .exit = 0,
+        .ran = true,
+        .from_steps = true,
+    });
+
+    // 6. Wrong exit for a ran cmd -> refused.
+    const bad_exit = try Coordination.helper_call(
+        &eval_coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"summary\":\"done\",\"verdict\":\"pass\"," ++
+            "\"criteria\":[{\"text\":\"builds\",\"verdict\":\"pass\"," ++
+            "\"evidence\":{\"cmd\":\"zig build test\",\"exit\":1}}]}",
+        &stop,
+    );
+    try testing.expect(bad_exit.failed);
+    try testing.expectEqualStrings(
+        "report{}: eval evidence \"zig build test\" exited 0 in this run, not 1; " ++
+            "omit exit or run it again.",
+        bad_exit.text,
+    );
+
+    // 7. Valid pass eval with host-derived exit + file evidence -> ok + line segment!
+    const ok_eval = try Coordination.helper_call(
+        &eval_coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"summary\":\"all good\",\"verdict\":\"pass\"," ++
+            "\"criteria\":[" ++
+            "{\"text\":\"builds\",\"verdict\":\"pass\"," ++
+            "\"evidence\":{\"cmd\":\"zig build test\",\"log\":\"all passed\"}}," ++
+            "{\"text\":\"tests pass\",\"verdict\":\"pass\"," ++
+            "\"evidence\":{\"path\":\"src/a.zig\",\"line\":10}}]}",
+        &stop,
+    );
+    try testing.expect(!ok_eval.failed);
+    try testing.expect(std.mem.find(u8, ok_eval.text, " · eval: pass, 2/2 criteria") != null);
+
+    // Owner close{step=1, eval=...} tests.
+    var owner: Coordination = undefined;
+    try owner.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
+    });
+    defer owner.deinit();
+    owner.coordinator.caller.plan = plan_id;
+
+    // 8. Non-eval run -> refused.
+    const non_eval = try Coordination.helper_call(
+        &owner,
+        arena,
+        .close,
+        "{\"step\":1,\"eval\":\"yw_w1\"}",
+        &stop,
+    );
+    try testing.expect(non_eval.failed);
+    try testing.expectEqualStrings(
+        "close: run yw_w1 is not an eval run (kind is code).",
+        non_eval.text,
+    );
+
+    // 9. Eval of a different step's run -> refused.
+    var ev_other: run_module.Run = .{ .kind = .eval, .role = .reviewer };
+    defer ev_other.deinit(gpa);
+    try ev_other.set(gpa, "id", "yw_eval_other");
+    try ev_other.set(gpa, "parent", "sup:s_1");
+    try ev_other.set(gpa, "of", "yw_w2");
+    try db_module.run_put(owner.db, arena, &ev_other, "s_1", null);
+    const wrong_step = try Coordination.helper_call(
+        &owner,
+        arena,
+        .close,
+        "{\"step\":1,\"eval\":\"yw_eval_other\"}",
+        &stop,
+    );
+    try testing.expect(wrong_step.failed);
+    try testing.expectEqualStrings(
+        "close: eval run yw_eval_other is not an eval of a run for step 1.",
+        wrong_step.text,
+    );
+
+    // 10. Eval verdict fail -> refused.
+    var ev_fail: run_module.Run = .{ .kind = .eval, .role = .reviewer };
+    defer ev_fail.deinit(gpa);
+    try ev_fail.set(gpa, "id", "yw_eval_fail");
+    try ev_fail.set(gpa, "parent", "sup:s_1");
+    try ev_fail.set(gpa, "of", "yw_w1");
+    try db_module.run_put(owner.db, arena, &ev_fail, "s_1", null);
+    try db_module.result_put(
+        owner.db,
+        "yw_eval_fail",
+        1002,
+        "{\"kind\":\"eval\",\"result\":{\"verdict\":\"fail\",\"criteria\":[" ++
+            "{\"text\":\"builds\",\"verdict\":\"pass\",\"evidence\":{\"path\":\"a\",\"line\":1}}," ++
+            "{\"text\":\"tests pass\",\"verdict\":\"fail\"}]," ++
+            "\"rework\":[{\"criterion\":\"2\",\"hint\":\"fix test\"}]}}",
+    );
+    const fail_close = try Coordination.helper_call(
+        &owner,
+        arena,
+        .close,
+        "{\"step\":1,\"eval\":\"yw_eval_fail\"}",
+        &stop,
+    );
+    try testing.expect(fail_close.failed);
+    try testing.expectEqualStrings(
+        "close: eval run yw_eval_fail verdict is fail; cannot close step 1.",
+        fail_close.text,
+    );
+
+    // 11. Eval criteria count mismatch -> refused.
+    var ev_cnt: run_module.Run = .{ .kind = .eval, .role = .reviewer };
+    defer ev_cnt.deinit(gpa);
+    try ev_cnt.set(gpa, "id", "yw_eval_cnt");
+    try ev_cnt.set(gpa, "parent", "sup:s_1");
+    try ev_cnt.set(gpa, "of", "yw_w1");
+    try db_module.run_put(owner.db, arena, &ev_cnt, "s_1", null);
+    try db_module.result_put(
+        owner.db,
+        "yw_eval_cnt",
+        1003,
+        "{\"kind\":\"eval\",\"result\":{\"verdict\":\"pass\",\"criteria\":[" ++
+            "{\"text\":\"builds\",\"verdict\":\"pass\",\"evidence\":{\"path\":\"a\",\"line\":1}}" ++
+            "],\"rework\":[]}}",
+    );
+    const cnt_close = try Coordination.helper_call(
+        &owner,
+        arena,
+        .close,
+        "{\"step\":1,\"eval\":\"yw_eval_cnt\"}",
+        &stop,
+    );
+    try testing.expect(cnt_close.failed);
+    try testing.expectEqualStrings(
+        "close: eval run yw_eval_cnt has 1 criteria, but step 1 has 2 acceptance criteria.",
+        cnt_close.text,
+    );
+
+    // 12. Valid pass eval closes step 1 with per-criterion checks!
+    const ok_close = try Coordination.helper_call(
+        &owner,
+        arena,
+        .close,
+        "{\"step\":1,\"eval\":\"yw_eval_1\"}",
+        &stop,
+    );
+    try testing.expect(!ok_close.failed);
+    const after_plan = (try planner.load(owner.planner_db, arena, plan_id)).?;
+    try testing.expectEqual(planner.StepState.done, after_plan.steps[0].state);
+    try testing.expectEqual(@as(?bool, true), after_plan.steps[0].criteria[0].pass);
+    try testing.expectEqual(@as(?bool, true), after_plan.steps[0].criteria[1].pass);
 }

@@ -690,6 +690,7 @@ pub const TaskKind = enum {
     design,
     docs,
     integrate,
+    eval,
 
     /// The closed set of names, comma-separated, for refusal messages.
     pub const NAMES = names: {

@@ -3985,3 +3985,76 @@ test "orch-result: step_task names required done fields per kind and keeps code 
         ) != null,
     );
 }
+
+test "orch-verbs eval: subagent.eval fills defaults, target result, and skips scout" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+
+    // Missing of= is refused with exact text.
+    const missing = try rig.go("return subagent.eval{}");
+    try testing.expect(missing.failed);
+    try testing.expect(
+        std.mem.find(u8, missing.text, "subagent: eval requires of=<run id>") != null,
+    );
+
+    // 1. Non-step worker with brief acceptance lines + stored typed result.
+    const w = try rig.go(
+        "return start{task='Build widget\\nAccept:\\n- builds cleanly\\n- tests pass'," ++
+            " scout_skip='no files'}",
+    );
+    try testing.expect(!w.failed);
+    const worker_id = rig.scheduler.actor.get(0).id;
+    try db_module.result_put(
+        rig.db,
+        worker_id,
+        1000,
+        "{\"status\":\"pass\",\"kind\":\"code\",\"result\":{\"commit\":\"abc12345\"," ++
+            "\"files\":[\"src/w.zig\"],\"tests\":[],\"checks\":[],\"text_changes\":[]," ++
+            "\"not_checked\":[]}}",
+    );
+
+    const ev = try rig.go(try arena.print(
+        "return subagent.eval{{of='{s}', checks={{'zig build test'}}}}",
+        .{worker_id},
+    ));
+    try testing.expect(!ev.failed);
+    const eval_run = rig.scheduler.actor.get(1);
+    try testing.expectEqual(run_module.Role.reviewer, eval_run.role);
+    try testing.expectEqual(run_module.TaskKind.eval, eval_run.kind);
+    try testing.expect(!eval_run.worktree);
+    try testing.expectEqualStrings(worker_id, eval_run.of);
+    try testing.expectEqualStrings("", eval_run.scout_seed);
+    try expect_prompt_role_line(eval_run.*, "Role: evaluator.");
+    try testing.expect(std.mem.find(u8, eval_run.task, "Goal: Build widget") != null);
+    try testing.expect(std.mem.find(u8, eval_run.task, "Target result (code):") != null);
+    try testing.expect(std.mem.find(u8, eval_run.task, "abc12345") != null);
+    try testing.expect(std.mem.find(u8, eval_run.task, "1. builds cleanly") != null);
+    try testing.expect(std.mem.find(u8, eval_run.task, "2. tests pass") != null);
+    try testing.expect(std.mem.find(u8, eval_run.task, "- zig build test") != null);
+    try testing.expect(
+        std.mem.find(u8, eval_run.task, "done{status, summary, verdict, criteria}") != null,
+    );
+
+    // 2. Plan-step worker: accept defaults to step criteria; goal override works.
+    const plan_res = try rig.go(
+        "return plan{title='eval plan', steps={{title='step 1', " ++
+            "accept={'step crit A', 'step crit B'}}}}",
+    );
+    try testing.expect(!plan_res.failed);
+    const sw = try rig.go("return start{task='implement step 1', step=1, scout_skip='no files'}");
+    try testing.expect(!sw.failed);
+    const step_worker_id = rig.scheduler.actor.get(2).id;
+    const ev2 = try rig.go(try arena.print(
+        "return subagent.eval{{of='{s}', goal='verify step 1 outcome'}}",
+        .{step_worker_id},
+    ));
+    try testing.expect(!ev2.failed);
+    const eval_run2 = rig.scheduler.actor.get(3);
+    try testing.expect(
+        std.mem.find(u8, eval_run2.task, "Goal: verify step 1 outcome") != null,
+    );
+    try testing.expect(std.mem.find(u8, eval_run2.task, "1. step crit A") != null);
+    try testing.expect(std.mem.find(u8, eval_run2.task, "2. step crit B") != null);
+}

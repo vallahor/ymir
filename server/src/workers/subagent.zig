@@ -22,6 +22,7 @@ pub const Verb = enum {
     design,
     docs,
     review,
+    eval,
     specialist,
     worker,
     reviewer,
@@ -35,7 +36,7 @@ pub const Verb = enum {
     pub fn start_role(verb: Verb) ?SubagentRole {
         return switch (verb) {
             .code, .fix, .investigate, .design, .docs, .worker => .worker,
-            .review, .reviewer => .reviewer,
+            .review, .eval, .reviewer => .reviewer,
             .specialist => .specialist,
             .list, .status, .msg, .cancel, .wait => null,
         };
@@ -50,6 +51,7 @@ pub const Verb = enum {
             .design => .design,
             .docs => .docs,
             .review, .reviewer => .review,
+            .eval => .eval,
             .worker, .specialist, .list, .status, .msg, .cancel, .wait => null,
         };
     }
@@ -209,7 +211,10 @@ pub const KIND_FIXED_ERROR =
     "subagent: kind is already set by this verb; use subagent.worker{kind=...} to pick a kind";
 pub const KIND_REVIEW_ERROR =
     "subagent: use role reviewer (or subagent.review{of=...}) for reviews";
+pub const KIND_EVAL_ERROR =
+    "subagent: use role reviewer (or subagent.eval{of=...}) for eval";
 pub const REVIEWER_OF_REQUIRED_ERROR = "subagent: reviewer requires of=<run id>";
+pub const EVAL_OF_REQUIRED_ERROR = "subagent: eval requires of=<run id>";
 
 /// Shared decode for both native tool forms (`subagent{role=...}` and `subagent_<role>{...}`)
 /// and codemode `subagent.*` start helpers.
@@ -257,19 +262,24 @@ pub fn decode_start(
                 .{TaskKind.NAMES},
             ) };
             if (k == .review) return .{ .refused = KIND_REVIEW_ERROR };
+            if (k == .eval) return .{ .refused = KIND_EVAL_ERROR };
             resolved_kind = k;
         }
     }
 
     // 3. Validate reviewer requires of=.
     if (sub_role == .reviewer) {
-        const of_val = obj.get("of") orelse return .{ .refused = REVIEWER_OF_REQUIRED_ERROR };
+        const of_err = if (fixed_kind == .eval)
+            EVAL_OF_REQUIRED_ERROR
+        else
+            REVIEWER_OF_REQUIRED_ERROR;
+        const of_val = obj.get("of") orelse return .{ .refused = of_err };
         const of_text = switch (of_val) {
             .string => |s| std.mem.trim(u8, s, " \t\r\n"),
             else => "",
         };
-        if (of_text.len == 0) return .{ .refused = REVIEWER_OF_REQUIRED_ERROR };
-        resolved_kind = .review;
+        if (of_text.len == 0) return .{ .refused = of_err };
+        if (resolved_kind == null) resolved_kind = .review;
     }
 
     // 4. Validate specialist profile name.
@@ -446,5 +456,37 @@ test "subagent shared decode enforces role, kind (worker-only), of (reviewer), a
     switch (try decode_start(arena, .specialist, null, spec_kind)) {
         .refused => |msg| try testing.expectEqualStrings(KIND_WORKER_ONLY_ERROR, msg),
         .ok => return error.TestExpectedEqual,
+    }
+}
+
+test "orch-verbs eval: verb eval, task kind eval, and decode_start" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const verb = std.meta.stringToEnum(Verb, "eval") orelse return error.TestExpectedEqual;
+    try testing.expectEqual(SubagentRole.reviewer, verb.start_role().?);
+    const kind = try TaskKind.parse("eval");
+    try testing.expectEqual(kind, verb.default_kind().?);
+
+    // Missing of= -> refused with exact text.
+    switch (try decode_start(arena, .reviewer, .eval, "{}")) {
+        .refused => |msg| try testing.expectEqualStrings(EVAL_OF_REQUIRED_ERROR, msg),
+        .ok => return error.TestExpectedEqual,
+    }
+    // Worker with kind="eval" -> refused with exact text.
+    switch (try decode_start(arena, .worker, null, "{\"kind\":\"eval\",\"task\":\"x\"}")) {
+        .refused => |msg| try testing.expectEqualStrings(KIND_EVAL_ERROR, msg),
+        .ok => return error.TestExpectedEqual,
+    }
+    // Valid eval start preserves kind="eval" and fills empty task.
+    switch (try decode_start(arena, .reviewer, .eval, "{\"of\":\"yw_1\",\"goal\":\"ship\"}")) {
+        .ok => |dec| {
+            try testing.expectEqual(SubagentRole.reviewer, dec.role);
+            try testing.expect(std.mem.find(u8, dec.payload_json, "\"kind\":\"eval\"") != null);
+            try testing.expect(std.mem.find(u8, dec.payload_json, "\"of\":\"yw_1\"") != null);
+            try testing.expect(std.mem.find(u8, dec.payload_json, "\"task\":\"\"") != null);
+        },
+        .refused => return error.TestExpectedEqual,
     }
 }

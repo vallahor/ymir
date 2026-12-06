@@ -448,6 +448,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "effort?, worktree?, policy?, lessons?} or start{net, tokens?} or " ++
             "start{net_strategy, tokens?} (a net run)",
         .returns = "{run, text}",
+        .hidden = &.{ "goal", "accept", "checks" },
     },
     .plan = .{
         .fields = &.{
@@ -458,7 +459,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{plan, starts, text} on create; {text} on change or show",
     },
     .close = .{
-        .fields = &.{ "step", "checks", "brief", "plan" },
+        .fields = &.{ "step", "checks", "eval", "brief", "plan" },
         .usage = "close{step, checks}",
         .returns = "{text}",
     },
@@ -554,7 +555,8 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "status",           "summary",   "text",             "checks",       "issues",
             "not_checked",      "red_green", "red_green_verify", "text_changes", "cause",
             "answer",           "findings",  "open_questions",   "doc_path",     "slices",
-            "decisions_needed", "verdict",   "blockers",         "notes",
+            "decisions_needed", "verdict",   "blockers",         "notes",        "criteria",
+            "rework",
         },
         .usage = "done{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
@@ -567,7 +569,8 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "status",           "summary",   "text",             "checks",       "issues",
             "not_checked",      "red_green", "red_green_verify", "text_changes", "cause",
             "answer",           "findings",  "open_questions",   "doc_path",     "slices",
-            "decisions_needed", "verdict",   "blockers",         "notes",
+            "decisions_needed", "verdict",   "blockers",         "notes",        "criteria",
+            "rework",
         },
         .usage = "report{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
