@@ -2429,6 +2429,21 @@ fn review(
             .text = summary,
         } });
     }
+    if (run_id.len > 0) {
+        const has_run = coordination.run_exists(run_id) catch |err|
+            return failed(arena, "review", err);
+        const has_branch = if (has_run)
+            true
+        else
+            (branch_ledger.get(coordination.db, arena, run_id) catch |err|
+                return branch_review_failed(arena, run_id, err)) != null;
+        if (!has_branch) {
+            return .{
+                .text = try arena.print("review: no branch row for run {s}", .{run_id}),
+                .failed = true,
+            };
+        }
+    }
     if (std.mem.trim(u8, args.text, " \t\r\n").len == 0) {
         return .{ .text = "plan: entry text is empty", .failed = true };
     }
@@ -2482,6 +2497,13 @@ fn review(
         .verdict = verdict,
         .text = result.text,
     } });
+}
+
+fn run_exists(coordination: *Coordination, run_id: []const u8) !bool {
+    var stmt = try coordination.db.prepare("SELECT 1 FROM run WHERE id = ?1");
+    defer stmt.finalize();
+    try stmt.bind_text(1, run_id);
+    return try stmt.step();
 }
 
 /// Resolves the plan step for `review{run=ID}` when a plan is open and `step=` was omitted:
@@ -16781,6 +16803,47 @@ test "runner coordination: KEEP-A1 plan-path review{run=lane} with no branch row
     }, arena, parsed_args);
     try testing.expect(!q.failed);
     try testing.expect(std.mem.find(u8, q.text, "plan-path verdict") != null);
+}
+
+test "runner coordination: KEEP-A1 plan-path review{run=unknown} refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_a1u", .session = "s_a1u", .cwd = root, .role = .main },
+    });
+    defer coordination.deinit();
+
+    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"one\"]}");
+    try testing.expect(!created.failed);
+
+    const res = try coordination.review(
+        arena,
+        "{\"verdict\":\"approve\",\"text\":\"typo\",\"run\":\"yw_nope\",\"plan\":1,\"step\":1}",
+    );
+    try testing.expect(res.failed);
+    try testing.expectEqualStrings("review: no branch row for run yw_nope", res.text);
+
+    const reviews = try branch_ledger.list_reviews(coordination.db, arena, "yw_nope");
+    try testing.expectEqual(@as(usize, 0), reviews.len);
+
+    var stmt = try coordination.planner_db.prepare("SELECT COUNT(*) FROM entry WHERE kind = 2");
+    defer stmt.finalize();
+    try testing.expect(try stmt.step());
+    try testing.expectEqual(@as(i64, 0), stmt.column_int(0));
 }
 
 test "runner coordination: KEEP-A4 reviewer notice and answer name verdict route when cut" {
