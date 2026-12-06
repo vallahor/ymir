@@ -2484,6 +2484,20 @@ pub fn read_plan(app: *App, client: *Client, arena: Allocator, project: Project)
         error.OutOfMemory => return error.OutOfMemory,
         error.TooManyRows, error.TextTooLarge, error.BadData => {},
     };
+    try read_requests(app, client, arena);
+}
+
+/// Reads the project's open requests via `x-ymir/backlog/list` for the Requests list.
+pub fn read_requests(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (!client.serves(.@"x-ymir/backlog/list")) return;
+    const session = app.current() orelse return;
+    const result = client.call(arena, .@"x-ymir/backlog/list", .{
+        .session = session,
+    }) catch |err| switch (err) {
+        error.Remote => return,
+        else => return err,
+    };
+    try app.requests.apply_wire(app.gpa, app.project_root(), result);
 }
 
 pub fn read_path(app: *App, client: *Client, arena: Allocator, session: ?[]const u8) Error!void {
