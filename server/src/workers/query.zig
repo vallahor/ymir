@@ -87,6 +87,8 @@ const Field = enum {
     model,
     agent,
     cost,
+    cost_reported,
+    cost_estimate,
     input,
     output,
     @"error",
@@ -163,6 +165,8 @@ const entities = std.EnumArray(From, Entity).init(.{
             .{ .name = .model, .kind = .text, .column = "data", .path = "$.model" },
             .{ .name = .agent, .kind = .text, .column = "data", .path = "$.agent" },
             .{ .name = .cost, .kind = .real, .column = "data", .path = "$.cost" },
+            .{ .name = .cost_reported, .kind = .real },
+            .{ .name = .cost_estimate, .kind = .real },
             .{ .name = .input, .kind = .integer, .column = "data", .path = "$.input" },
             .{ .name = .output, .kind = .integer, .column = "data", .path = "$.output" },
             .{ .name = .@"error", .kind = .text, .column = "data", .path = "$.error" },
@@ -2146,8 +2150,8 @@ const BAD = [_][2][]const u8{
     .{ "{\"from\":\"run\"}", "query: unknown entity run; entities: runs, events," },
     .{ "{\"from\":\"runs\",\"select\":[\"id\",\"cots\"]}", "query: unknown field cots in runs; " ++
         "fields: id, name, state, parent, supervisor, created, ended, plan, step, task, model, " ++
-        "agent, cost, input, output, error, branch, worktree, answer; " ++
-        "relations: plan.<field of plans>, parent.<field of runs>" },
+        "agent, cost, cost_reported, cost_estimate, input, output, error, branch, worktree, " ++
+        "answer; relations: plan.<field of plans>, parent.<field of runs>" },
     .{ "{\"from\":\"kv\",\"where\":{\"nope\":1}}", "query: unknown field nope in kv; " ++
         "fields: key, value" },
     .{ "{\"from\":\"kv\",\"order\":\"-nope\"}", "query: unknown field nope in kv" },
@@ -2471,4 +2475,57 @@ test "query map: consistent: each entity has fields; each shown, order and relat
             try testing.expect(target.database != .session);
         }
     }
+}
+
+test "query: runs exposes cost_reported and cost_estimate with null for unpriced" {
+    var fixture: TestPlace = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.project.exec(
+        \\DROP TABLE run;
+        \\CREATE TABLE run (id TEXT PRIMARY KEY, parent TEXT NOT NULL,
+        \\ name TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
+        \\ created INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0,
+        \\ data TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', metadata TEXT,
+        \\ session TEXT NOT NULL DEFAULT '', supervisor TEXT NOT NULL DEFAULT '',
+        \\ plan TEXT NOT NULL DEFAULT '', step INTEGER NOT NULL DEFAULT 0,
+        \\ cost_reported REAL NOT NULL DEFAULT 0, cost_estimate REAL);
+        \\INSERT INTO run (id, parent, state, created, data, supervisor,
+        \\ cost_reported, cost_estimate)
+        \\ VALUES ('yw_sub', 'sup:s1', 'done', 1, '{"cost":0}', 's1', 0, 0.45),
+        \\        ('yw_rep', 'sup:s1', 'done', 2, '{"cost":0.52}', 's1', 0.52, 0.45),
+        \\        ('yw_unk', 'sup:s1', 'done', 3, '{"cost":0}', 's1', 0, NULL);
+    );
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const args = try std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        "{\"from\":\"runs\",\"select\":[\"id\",\"cost\",\"cost_reported\",\"cost_estimate\"]," ++
+            "\"order\":\"id\"}",
+        .{},
+    );
+    const result = try run(
+        fixture.place(.{ .id = "s1", .session = "s1", .cwd = "" }),
+        arena,
+        args,
+    );
+    try testing.expect(!result.failed);
+    const rows_json = result.details_json;
+    try testing.expect(std.mem.find(
+        u8,
+        rows_json,
+        "{\"id\":\"yw_rep\",\"cost\":0.52,\"cost_reported\":0.52,\"cost_estimate\":0.45}",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        rows_json,
+        "{\"id\":\"yw_sub\",\"cost\":0,\"cost_reported\":0,\"cost_estimate\":0.45}",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        rows_json,
+        "{\"id\":\"yw_unk\",\"cost\":0,\"cost_reported\":0,\"cost_estimate\":null}",
+    ) != null);
 }

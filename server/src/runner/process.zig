@@ -2166,6 +2166,7 @@ fn send_calls(runner: *const Runner, sent: *u32, out: *std.Io.Writer) !void {
         .cache_read = call.cache_read,
         .cache_write = call.cache_write,
         .cost = call.cost orelse 0,
+        .cost_estimate = runner.last_call_estimate,
         .calls = @intCast(std.math.clamp(call.calls, 0, std.math.maxInt(u32))),
     });
     try out.flush();

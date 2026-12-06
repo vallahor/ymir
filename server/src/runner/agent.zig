@@ -155,10 +155,13 @@ pub const Stats = struct {
     cost: f64 = 0,
     /// US$: model_price's estimate of the calls with no reported cost.
     estimated: f64 = 0,
+    /// US$: model_price's estimate of all priced conversation calls (reported or not).
+    cost_estimate: f64 = 0,
     /// Calls whose cost the provider reported, calls that model_price priced, and calls whose
     /// cost is unknown.
     reported: i64 = 0,
     estimates: i64 = 0,
+    cost_estimates: i64 = 0,
     unknown: i64 = 0,
 };
 

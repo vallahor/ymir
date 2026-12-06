@@ -6159,7 +6159,7 @@ test "runner coordination: a db miss names the tables or columns, in db{} and to
         "search_unit, session, setting, share, step, summary, task_context_bundle, " ++
         "task_context_record, task_context_task";
     const run_columns = "columns of run: id, parent, name, state, created, ended, data, " ++
-        "answer, metadata, session, supervisor, plan, step";
+        "answer, metadata, session, supervisor, plan, step, cost_reported, cost_estimate";
     const mail_columns = "columns of mail: id, at, sender, recipient, text, urgent, call, " ++
         "reply_to, read, hops, chain, delivered, failed";
     const cases = [_]struct { args: []const u8, text: []const u8 }{
@@ -7126,13 +7126,14 @@ test "runner coordination: a run line quotes its result with escapes" {
 /// The tree a run's usage counts: its children, their children, ... at most this deep.
 const TREE_DEPTH_MAX = 64;
 
-/// The tokens (in `input`) and the reported cost of run `id` and every run under it.
+/// The tokens (in `input`) and the costs of run `id` and every run under it.
 fn tree_usage(db: db_module.Db, id: []const u8) db_module.Error!run_module.Usage {
     var statement = try db.prepare("WITH RECURSIVE tree(id, depth) AS (SELECT ?1, 0 UNION " ++
         "SELECT run.id, tree.depth + 1 FROM run JOIN tree ON run.parent = tree.id WHERE " ++
         "tree.depth < ?2) SELECT coalesce(sum(coalesce(json_extract(data, '$.input'), 0) + " ++
         "coalesce(json_extract(data, '$.output'), 0)), 0), printf('%.17g', coalesce(sum(" ++
-        "json_extract(data, '$.cost')), 0)) FROM run WHERE id IN (SELECT id FROM tree)");
+        "coalesce(cost_reported, coalesce(json_extract(data, '$.cost'), 0))), 0)), " ++
+        "sum(cost_estimate) FROM run WHERE id IN (SELECT id FROM tree)");
     defer statement.finalize();
     try statement.bind_text(1, id);
     try statement.bind_int(2, TREE_DEPTH_MAX);
@@ -7140,6 +7141,10 @@ fn tree_usage(db: db_module.Db, id: []const u8) db_module.Error!run_module.Usage
     return .{
         .input = statement.column_int(0),
         .cost = std.fmt.parseFloat(f64, statement.column_text(1)) catch 0,
+        .cost_estimate = if (statement.column_type(2) == .null)
+            null
+        else
+            statement.column_float(2),
     };
 }
 
@@ -7158,9 +7163,10 @@ fn run_line_write(
     try w.print(" · {t} · {t} · ", .{ run.agent, run.state });
     try Status.write_text(w, run, status);
     try w.writeAll(" · answer cost own: ");
-    try Scheduler.cost_text(w, run.cost);
+    const reported = if (run.cost_reported > 0) run.cost_reported else run.cost;
+    try Scheduler.cost_text(w, reported, run.cost_estimate);
     try w.writeAll("; subtree: ");
-    try Scheduler.cost_text(w, tree.cost);
+    try Scheduler.cost_text(w, tree.cost, tree.cost_estimate);
     try w.writeAll(" (excludes summaries and keepwarm)");
     try w.print(" · usage own: {d} turns, {d} tokens, {d} s active; subtree: {d} tokens", .{
         run.calls, run.input + run.output, @divTrunc(run.active_ms, 1000), tree.input,
