@@ -5109,7 +5109,7 @@ fn build_typed_result(
     not_checked: []const []const u8,
     evidence: []const red_green.Evidence,
     review_of: []const u8,
-    recorded: red_green.RecordedChecks,
+    recorded_checks: red_green.RecordedChecks,
 ) Allocator.Error!BuiltResult {
     const commit = try clip(arena, facts.head);
     const files = facts.files[0..@min(facts.files.len, RESULT_LIST_MAX)];
@@ -5245,7 +5245,7 @@ fn build_typed_result(
             const criteria_items = switch (try result_eval_criteria(
                 arena,
                 args.criteria,
-                recorded,
+                recorded_checks,
             )) {
                 .ok => |items| items,
                 .why => |why| return .{ .why = why },
