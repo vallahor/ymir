@@ -720,7 +720,7 @@ pub fn verdict_clip(arena: Allocator, answer: []const u8) error{OutOfMemory}![]c
 /// A risk reviewer: a reviewer run whose target is its parent. Its end mail is its parent's
 /// verdict, not news.
 pub fn is_reviewer(run: *const Run) bool {
-    return run.agent == .reviewer and run.of.len != 0 and std.mem.eql(u8, run.of, run.parent);
+    return run.role == .reviewer and run.of.len != 0 and std.mem.eql(u8, run.of, run.parent);
 }
 
 var hook_context: u8 = 0;
@@ -873,8 +873,7 @@ fn start_reviewer(
             "Risk review of {s}: {s}",
             .{ run.id, try std.mem.join(arena, "; ", review.reasons) },
         ),
-        .agent = .reviewer,
-        .role = .worker,
+        .role = .reviewer,
         .specialty = .review,
         .model = review.model,
         .thinking = .high,
@@ -1427,7 +1426,7 @@ fn expect_end_verdict(
     try testing.expectEqual(run_module.RiskReview.running, s.actor.get(c).risk_review_state);
     const r = try reviewer_of(&s, arena, c);
     const reviewer = s.actor.get(r);
-    try testing.expectEqual(run_module.Agent.reviewer, reviewer.agent);
+    try testing.expectEqual(run_module.Role.reviewer, reviewer.role);
     try testing.expectEqualStrings("yw_c", reviewer.parent);
     try testing.expectEqual(run_module.Security.read_only, reviewer.security);
     try testing.expectEqual(run_module.Restart.temporary, reviewer.restart);

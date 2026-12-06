@@ -1,6 +1,7 @@
 //! Workers: runs, the scheduler actor, mail and calls, claims, and plans with acceptance.
 
 pub const run = @import("run.zig");
+pub const subagent = @import("subagent.zig");
 pub const Actor = @import("actor.zig");
 pub const db = @import("db.zig");
 pub const Bus = @import("bus.zig");
@@ -10,6 +11,8 @@ pub const backlog = @import("backlog.zig");
 pub const risk_review = @import("risk_review.zig");
 pub const git_facts = @import("git_facts.zig");
 pub const branch_ledger = @import("branch_ledger.zig");
+pub const retention = @import("retention.zig");
+pub const created_paths = @import("created_paths.zig");
 pub const Scheduler = @import("scheduler.zig");
 pub const requests = @import("requests.zig");
 pub const Coordinator = @import("tools.zig");
@@ -28,6 +31,7 @@ pub const info = @import("info.zig");
 pub const typed_wait_harness = @import("typed_wait_harness.zig");
 
 test {
+    _ = subagent;
     _ = Bus;
     _ = pin;
     _ = Prep;
@@ -60,5 +64,7 @@ test {
     _ = info;
     _ = typed_wait_harness;
     _ = @import("lifetime.zig");
+    _ = retention;
     _ = @import("branch_ledger_test.zig");
+    _ = @import("created_paths_test.zig");
 }

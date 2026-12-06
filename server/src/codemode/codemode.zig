@@ -25,6 +25,7 @@ const lib = @import("../lua/lib.zig");
 const json = @import("../lua/json.zig");
 const support_json = @import("../lua/support/json.zig");
 const coordination_module = @import("../runner/coordination.zig");
+const subagent_module = @import("../workers/subagent.zig");
 const support_io = @import("../lua/support/io.zig");
 const io_lib = @import("../lua/io_lib.zig");
 const os_lib = @import("../lua/os_lib.zig");
@@ -37,7 +38,6 @@ const harness_catalog = @import("../harness/catalog.zig");
 const static_check = @import("static_check.zig");
 const file_helpers = @import("file_helpers.zig");
 const helpers = @import("helpers.zig");
-const net_helper = @import("net_helper.zig");
 const SpecTests = @import("SpecTests.zig");
 const checks_config = @import("checks_config.zig");
 const steps_lane = @import("steps_lane.zig");
@@ -293,8 +293,6 @@ pub const Options = struct {
     /// The session's speculative tests{} (SpecTests.zig); null: none.
     spec: ?SpecTests.Link = null,
     test_reuse: ?*@import("../harness/TestReuse.zig") = null,
-    /// Durable net runtime handles for net{}; empty allows only net{check=...}.
-    net: net_helper.Runtime = .{},
     /// External MCP call budget in ms (`0` = unlimited, native mode untouched).
     mcp_call_budget_ms: u32 = 0,
 };
@@ -977,7 +975,6 @@ fn run_parsed(
     if (run_opts.mcp_call_budget_ms == 0) {
         run_opts.mcp_call_budget_ms = thread_mcp_call_budget_ms;
     }
-    run_opts.net = resolve_net(gpa, catalog, run_opts);
     var runner: Runner = .{
         .arena = arena,
         .catalog = catalog,
@@ -1127,7 +1124,6 @@ fn resume_run(
         options.gate,
         options.coordination,
         if (options.explore) |state| state.finder else null,
-        resolve_net(gpa, catalog, options),
         options.stop,
     );
     const resumed = engine.resume_tree(
@@ -1271,15 +1267,6 @@ fn revert_of(gpa: Allocator, options: Options) ?Revert {
     return .{ .gpa = gpa, .files = options.files };
 }
 
-fn resolve_net(gpa: Allocator, catalog: Catalog, options: Options) net_helper.Runtime {
-    var net = options.net;
-    if (net.gpa == null) net.gpa = gpa;
-    if (net.io == null) net.io = options.io;
-    if (net.catalog == null) net.catalog = catalog;
-    if (net.workspace.len == 0) net.workspace = options.root;
-    return net;
-}
-
 fn trace_of(options: Options) ?Trace {
     if (!options.outcome.contains(.trace)) return null;
     const files = options.files orelse return null;
@@ -1374,13 +1361,11 @@ pub fn stream_run(
     const tools = try script_tools(arena, catalog);
     const names = try arena.alloc([]const u8, tools.len);
     for (tools, names) |tool, *name| name.* = tool.name;
-    var stream_opts = options;
-    stream_opts.net = resolve_net(gpa, catalog, options);
     s.* = .{
         .runner = .{
             .arena = arena,
             .catalog = catalog,
-            .options = stream_opts,
+            .options = options,
             .tools = try run_tools(arena, catalog, options.bash_preferred),
             .trace = trace_of(options),
             .clock = .start(options),
@@ -2057,7 +2042,6 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.options.gate,
         runner.options.coordination,
         if (runner.options.explore) |state| state.finder else null,
-        runner.options.net,
         runner.options.stop,
     );
     try entry_helpers(ev, table);
@@ -2076,6 +2060,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     }
     try value.raw_set_str(&ev.o, ev.arena, table, "wait", wait);
     try value.raw_set_str(&ev.o, ev.arena, table, "read_mail", wait_any);
+    try setup_subagent(ev, wait_any);
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
     ev.io.core.effects = .{ .context = ev, .vtable = &FILE_EFFECTS };
@@ -4637,6 +4622,102 @@ fn call_coordination(
     wire.wire_details = "{}";
     _ = try record_nested(runner, ev.arena, call, wire);
     return result;
+}
+
+fn setup_subagent(ev: *Eval, wait_fn: Value) LuaFailure!void {
+    const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+    const start_fn = value.raw_get_str(&ev.o, ev.globals, "start");
+    const worker_fn = value.raw_get_str(&ev.o, ev.globals, "worker");
+    const workers_fn = value.raw_get_str(&ev.o, ev.globals, "workers");
+    const msg_fn = value.raw_get_str(&ev.o, ev.globals, "msg");
+    for (std.enums.values(subagent_module.Verb)) |verb| {
+        const verb_name = @tagName(verb);
+        const fn_val: Value = switch (verb) {
+            .code,
+            .fix,
+            .investigate,
+            .design,
+            .docs,
+            .review,
+            .specialist,
+            .worker,
+            .reviewer,
+            => blk: {
+                const f = try lib.builtin(ev, verb_name, lua_subagent_start);
+                const vals = try ev.arena.dupe(Value, &.{
+                    value.int_value(@backingInt(verb)),
+                    start_fn,
+                });
+                ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
+                break :blk f;
+            },
+            .list => workers_fn,
+            .status => blk: {
+                const f = try lib.builtin(ev, verb_name, lua_subagent_status);
+                const vals = try ev.arena.dupe(Value, &.{worker_fn});
+                ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
+                break :blk f;
+            },
+            .msg => msg_fn,
+            .cancel => blk: {
+                const f = try lib.builtin(ev, verb_name, lua_subagent_cancel);
+                const vals = try ev.arena.dupe(Value, &.{worker_fn});
+                ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
+                break :blk f;
+            },
+            .wait => wait_fn,
+        };
+        try value.raw_set_str(&ev.o, ev.arena, tbl, verb_name, fn_val);
+    }
+    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "subagent", value.table_value(tbl));
+}
+
+fn lua_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
+    const verb: subagent_module.Verb = @fromBackingInt(@intCast(vals[0].u.i));
+    const start_fn = vals[1];
+    const given = lib.arg(args, 0);
+    if (given.kind != .table) return eval.throw(ev, try ev.arena.print(
+        "subagent.{t}: give a table of arguments",
+        .{verb},
+    ));
+    const args_json = try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, given, 0)}));
+    const decoded = try subagent_module.decode_start(
+        ev.arena,
+        verb.start_role(),
+        verb.default_kind(),
+        args_json,
+    );
+    return switch (decoded) {
+        .refused => |why| eval.throw(ev, why),
+        .ok => |dec| blk: {
+            const payload = try json.decode(
+                ev,
+                try value.str_copy(&ev.o, ev.arena, dec.payload_json),
+            );
+            break :blk eval.call_value(ev, start_fn, &.{payload});
+        },
+    };
+}
+
+fn lua_subagent_status(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const worker_fn = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0];
+    return eval.call_value(ev, worker_fn, args);
+}
+
+fn lua_subagent_cancel(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const worker_fn = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0];
+    const given = lib.arg(args, 0);
+    if (given.kind != .table) return eval.throw(ev, "subagent.cancel: give a table with id=");
+    const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
+    var key = NIL;
+    while (value.table_next(&ev.o, given.u.t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
+    }
+    try value.raw_set_str(&ev.o, ev.arena, copy, "cancel", value.bool_value(true));
+    return eval.call_value(ev, worker_fn, &.{value.table_value(copy)});
 }
 
 fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {

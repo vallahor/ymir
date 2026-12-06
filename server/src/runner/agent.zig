@@ -105,8 +105,14 @@ pub const Compact = union(enum) {
     failed: []const u8,
 };
 
+pub const FailureKind = enum {
+    other,
+    step_limit,
+};
+
 pub const Failure = struct {
     text: []const u8,
+    kind: FailureKind = .other,
     provider_end: ?@import("../providers/transport.zig").Ended = null,
 };
 

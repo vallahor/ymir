@@ -104,9 +104,8 @@ fn update_from_json(app: *App, json: []const u8) !void {
     try app.update_worker(row);
 }
 
-// no reference test: the user asked on 2026-12-04 that the worker row and tab say what happens
-// now, with the step and the net, when the Nets tab went away.
-test "worker tab: the row and the bar say what happens now, the step and the net" {
+// no reference test: the user asked that the worker row and tab say what happens now and the step.
+test "worker tab: the row and the bar say what happens now and the step" {
     var app: App = .init(gpa);
     defer app.deinit();
     const ctx = try ymui.Context.create(gpa, .{});
@@ -116,67 +115,64 @@ test "worker tab: the row and the bar say what happens now, the step and the net
     try app.set_sessions(&.{.{ .id = "root", .status = .idle }});
     try app.set_current("root");
     const plan =
-        \\"step":2,"plan":4,"plan_summary":{"id":4,"title":"Nets",
-        \\"step_title":"Remove the Nets tab","steps_total":3,"steps_done":1}
-    ;
-    const net =
-        \\"net":{"run":"nr_1","name":"review","state":"failed","transition":"build",
-        \\"reason":"the check failed"}
+        \\"step":2,"plan":4,"plan_summary":{"id":4,"title":"Workflow",
+        \\"step_title":"Build the worker bar","steps_total":3,"steps_done":1}
     ;
     try update_from_json(
         &app,
-        "{\"session\":\"w_net\",\"state\":\"running\",\"activity\":\"tool\"," ++
+        "{\"session\":\"w_step\",\"state\":\"running\",\"activity\":\"tool\"," ++
             "\"running_tool\":{\"call\":\"zig build\",\"since_ms\":10000}," ++
-            plan ++ "," ++ net ++ "}",
+            plan ++ "}",
     );
     app.open_worker(0);
     app.wall_ms = 52_000;
     _ = try t.settle(ctx, &app);
     try T.expect(try drawn_in(ctx, "child_0_0", "42s · zig build"));
     try T.expect(try drawn_in(ctx, "worker_bar", "42s · zig build"));
-    const detail = "Step 2: Remove the Nets tab · Net review at build · failed: the check failed";
+    const detail = "Step 2: Build the worker bar";
     try T.expect(try drawn_in(ctx, "worker_bar", detail));
-    // The sidebar row also shows the step and net detail (ellipsized to the sidebar width).
-    try T.expect(try drawn_prefix_in(ctx, "child_0_0", "Step 2: Remove"));
+    try T.expect(std.mem.find(u8, t.recorded(), "Net ") == null);
+    // The sidebar row also shows the step detail (ellipsized to the sidebar width).
+    try T.expect(try drawn_prefix_in(ctx, "child_0_0", "Step 2: Build"));
 
     // A worker that waits names what holds it, or what it waits on.
     try update_from_json(
         &app,
-        "{\"session\":\"w_net\",\"state\":\"sleeping\",\"held_by\":\"lock\"," ++
+        "{\"session\":\"w_step\",\"state\":\"sleeping\",\"held_by\":\"lock\"," ++
             "\"held_reason\":\"a claim\"," ++ plan ++ "}",
     );
     _ = try t.settle(ctx, &app);
     try T.expect(try drawn_in(ctx, "child_0_0", "Waiting · a claim"));
     try T.expect(try drawn_in(ctx, "worker_bar", "Waiting · a claim"));
-    try T.expect(try drawn_in(ctx, "worker_bar", "Step 2: Remove the Nets tab"));
+    try T.expect(try drawn_in(ctx, "worker_bar", "Step 2: Build the worker bar"));
 
-    try update_from_json(&app, "{\"session\":\"w_net\",\"state\":\"sleeping\"," ++
+    try update_from_json(&app, "{\"session\":\"w_step\",\"state\":\"sleeping\"," ++
         "\"reason\":\"waiting_worker\"}");
     _ = try t.settle(ctx, &app);
     try T.expect(try drawn_in(ctx, "child_0_0", "Waiting on a worker"));
     try T.expect(try drawn_in(ctx, "worker_bar", "Waiting on a worker"));
 
-    try update_from_json(&app, "{\"session\":\"w_net\",\"state\":\"queued\"," ++
+    try update_from_json(&app, "{\"session\":\"w_step\",\"state\":\"queued\"," ++
         "\"held_by\":\"global\",\"held_reason\":\"the limit\"}");
     _ = try t.settle(ctx, &app);
     try T.expect(try drawn_in(ctx, "child_0_0", "Queued · the limit"));
     try T.expect(try drawn_in(ctx, "worker_bar", "Queued · the limit"));
 
     // A blocked report names its reason when present, and falls back when empty.
-    try update_from_json(&app, "{\"session\":\"w_net\",\"state\":\"done\"," ++
+    try update_from_json(&app, "{\"session\":\"w_step\",\"state\":\"done\"," ++
         "\"reason\":\"reported_blocked\",\"result\":\"no key\"}");
     _ = try t.settle(ctx, &app);
     try T.expect(try drawn_in(ctx, "child_0_0", "Blocked · no key"));
     try T.expect(try drawn_in(ctx, "worker_bar", "Blocked · no key"));
 
-    try update_from_json(&app, "{\"session\":\"w_net\",\"state\":\"done\"," ++
+    try update_from_json(&app, "{\"session\":\"w_step\",\"state\":\"done\"," ++
         "\"reason\":\"reported_blocked\"}");
     _ = try t.settle(ctx, &app);
     try T.expect(try drawn_prefix_in(ctx, "child_0_0", "Done · Reported"));
     try T.expect(try drawn_in(ctx, "worker_bar", "Done · Reported blocked"));
 
     // A done report with issues names the issues state.
-    try update_from_json(&app, "{\"session\":\"w_net\",\"state\":\"done\",\"reason\":\"issues\"}");
+    try update_from_json(&app, "{\"session\":\"w_step\",\"state\":\"done\",\"reason\":\"issues\"}");
     _ = try t.settle(ctx, &app);
     try T.expect(try drawn_in(ctx, "child_0_0", "Done · Issues"));
     try T.expect(try drawn_in(ctx, "worker_bar", "Done · Issues"));
@@ -755,7 +751,7 @@ test "worker tab rules: dock Worker panel shows loading spinner or EmptyState wi
     }
 }
 
-test "worker tab: net activity shows in sidebar and tabs and launcher drops Nets" {
+test "worker tab: step activity shows in sidebar and tabs and launcher drops Nets" {
     var app: App = .init(gpa);
     defer app.deinit();
     const ctx = try ymui.Context.create(gpa, .{});
@@ -764,56 +760,44 @@ test "worker tab: net activity shows in sidebar and tabs and launcher drops Nets
     defer t.deinit();
     app.panels.sidebar_w = 620;
     try app.set_sessions(&.{
-        .{ .id = "net_root", .title = "Check worker net activity", .status = .idle },
+        .{ .id = "step_root", .title = "Check worker step activity", .status = .idle },
     });
-    try app.set_current("net_root");
+    try app.set_current("step_root");
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const main_snap = try std.json.parseFromSliceLeaky(
         client.wire.Snapshot,
         arena.allocator(),
-        "{\"session\":{\"id\":\"net_root\",\"status\":\"idle\",\"last_seq\":1}," ++
+        "{\"session\":{\"id\":\"step_root\",\"status\":\"idle\",\"last_seq\":1}," ++
             "\"snapshot_seq\":1," ++
             "\"items\":[{\"id\":\"m1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
-            "\"data\":{\"text\":\"Check worker net activity\"}}]}",
+            "\"data\":{\"text\":\"Check worker step activity\"}}]}",
         .{},
     );
-    try app.load_current(arena.allocator(), "net_root", &main_snap, .existing);
+    try app.load_current(arena.allocator(), "step_root", &main_snap, .existing);
     try update_from_json(
         &app,
         "{\"session\":\"w_tool\",\"name\":\"worker: Build lane\",\"state\":\"running\"," ++
             "\"role\":\"worker\",\"activity\":\"tool\",\"plan\":4,\"step\":2," ++
-            "\"plan_summary\":{\"id\":4,\"title\":\"Nets\"," ++
-            "\"step_title\":\"Remove the Nets tab\"," ++
+            "\"plan_summary\":{\"id\":4,\"title\":\"Build\"," ++
+            "\"step_title\":\"Build the server\"," ++
             "\"step_state\":\"active\",\"steps_total\":3,\"steps_done\":1}," ++
-            "\"running_tool\":{\"call\":\"zig build\",\"since_ms\":1000}," ++
-            "\"net\":{\"run\":\"nr_1\",\"name\":\"review\",\"state\":\"failed\"," ++
-            "\"transition\":\"build\",\"reason\":\"the check failed\"}}",
+            "\"running_tool\":{\"call\":\"zig build\",\"since_ms\":1000}}",
     );
     try update_from_json(
         &app,
         "{\"session\":\"w_blocked\",\"name\":\"worker: Blocked lane\",\"state\":\"done\"," ++
             "\"role\":\"worker\",\"reason\":\"reported_blocked\"," ++
             "\"result\":\"disk below 13 GiB\",\"plan\":4,\"step\":3," ++
-            "\"plan_summary\":{\"id\":4,\"title\":\"Nets\",\"step_title\":\"Verify gate\"," ++
-            "\"step_state\":\"blocked\",\"steps_total\":3,\"steps_done\":2}," ++
-            "\"net\":{\"run\":\"nr_2\",\"name\":\"gate\",\"state\":\"failed\"," ++
-            "\"transition\":\"verify\",\"reason\":\"gate refused\"}}",
+            "\"plan_summary\":{\"id\":4,\"title\":\"Build\",\"step_title\":\"Verify gate\"," ++
+            "\"step_state\":\"blocked\",\"steps_total\":3,\"steps_done\":2}}",
     );
     app.wall_ms = 1000;
     _ = try t.settle(ctx, &app);
     try T.expect(try drawn_in(ctx, "child_0_0", "0s · zig build"));
-    try T.expect(try drawn_prefix_in(
-        ctx,
-        "child_0_0",
-        "Step 2: Remove the Nets tab · Net review at build · failed:",
-    ));
+    try T.expect(try drawn_in(ctx, "child_0_0", "Step 2: Build the server"));
     try T.expect(try drawn_in(ctx, "child_0_1", "Blocked · disk below 13 GiB"));
-    try T.expect(try drawn_prefix_in(
-        ctx,
-        "child_0_1",
-        "Step 3: Verify gate · Net gate at verify · failed:",
-    ));
+    try T.expect(try drawn_in(ctx, "child_0_1", "Step 3: Verify gate"));
 
     // Restore narrow sidebar width before opening worker tabs (as the script's drag back).
     app.panels.sidebar_w = 256;
@@ -831,11 +815,8 @@ test "worker tab: net activity shows in sidebar and tabs and launcher drops Nets
     _ = try t.settle(ctx, &app);
     try T.expect(std.mem.find(u8, t.recorded(), "Running zig build now.") != null);
     try T.expect(try drawn_in(ctx, "worker_bar", "0s · zig build"));
-    try T.expect(try drawn_in(
-        ctx,
-        "worker_bar",
-        "Step 2: Remove the Nets tab · Net review at build · failed: the check failed",
-    ));
+    try T.expect(try drawn_in(ctx, "worker_bar", "Step 2: Build the server"));
+    try T.expect(std.mem.find(u8, t.recorded(), "Net ") == null);
 
     // Open blocked worker tab and verify transcript, bar, and full detail line.
     try t.click_tag(ctx, "child_0_1");
@@ -850,11 +831,7 @@ test "worker tab: net activity shows in sidebar and tabs and launcher drops Nets
     _ = try t.settle(ctx, &app);
     try T.expect(std.mem.find(u8, t.recorded(), "Blocked on disk space.") != null);
     try T.expect(try drawn_in(ctx, "worker_bar", "Blocked · disk below 13 GiB"));
-    try T.expect(try drawn_in(
-        ctx,
-        "worker_bar",
-        "Step 3: Verify gate · Net gate at verify · failed: gate refused",
-    ));
+    try T.expect(try drawn_in(ctx, "worker_bar", "Step 3: Verify gate"));
 
     // Return to main via Back to main and verify + launcher has Files and not Nets.
     var back_box: ?ymui.metrics.Rect = null;
@@ -867,7 +844,7 @@ test "worker tab: net activity shows in sidebar and tabs and launcher drops Nets
     }
     try t.click((back_box orelse return error.MissingBackButton).center());
     _ = try t.settle(ctx, &app);
-    try T.expect(std.mem.find(u8, t.recorded(), "Check worker net activity") != null);
+    try T.expect(std.mem.find(u8, t.recorded(), "Check worker step activity") != null);
     try t.click_tag(ctx, "center_plus");
     _ = try t.settle(ctx, &app);
     try T.expect(std.mem.find(u8, t.recorded(), "\"Files\"") != null);

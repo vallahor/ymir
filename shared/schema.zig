@@ -519,21 +519,6 @@ pub const in_place = struct {
         \\ written INTEGER NOT NULL DEFAULT 0, needs_trim INTEGER NOT NULL DEFAULT 0, missing_paths TEXT NOT NULL DEFAULT '[]',
         \\ missing_symbols TEXT NOT NULL DEFAULT '[]', check_stamp TEXT NOT NULL DEFAULT '', checked INTEGER NOT NULL DEFAULT 0)
     };
-    /// project.db: the runs of durable nets (server/src/nets/store.zig).
-    pub const net_run: Object = .{ .name = "net_run", .sql =
-        \\CREATE TABLE net_run (id TEXT PRIMARY KEY, name TEXT NOT NULL, owner TEXT NOT NULL,
-        \\ state TEXT NOT NULL, started INTEGER NOT NULL, updated INTEGER NOT NULL)
-    };
-    /// project.db: the event log of each net run, `seq` from 1 with no gap.
-    pub const net_event: Object = .{ .name = "net_event", .sql =
-        \\CREATE TABLE net_event (run TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL,
-        \\ kind TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (run, seq)) WITHOUT ROWID
-    };
-    /// project.db: exclusive cross-process net driver claims (server/src/nets/store.zig).
-    pub const net_claim: Object = .{ .name = "net_claim", .sql =
-        \\CREATE TABLE net_claim (run TEXT PRIMARY KEY, holder TEXT NOT NULL,
-        \\ claimed INTEGER NOT NULL, expires INTEGER NOT NULL) WITHOUT ROWID
-    };
     /// planner.db: the project's backlog (workers/backlog.zig). AUTOINCREMENT: a removed
     /// item's id is never given again.
     pub const backlog: Object = .{ .name = "backlog", .sql =
@@ -584,6 +569,30 @@ pub const in_place = struct {
     };
     pub const review_lane: Object = .{ .name = "review_lane", .sql =
         \\CREATE INDEX review_lane ON review (lane, at, id)
+    };
+    /// project.db: bundle prune events for the branch ledger (workers/branch_ledger.zig).
+    pub const branch_event: Object = .{ .name = "branch_event", .sql =
+        \\CREATE TABLE branch_event (id INTEGER PRIMARY KEY AUTOINCREMENT,
+        \\ run TEXT NOT NULL, branch TEXT NOT NULL, tip TEXT NOT NULL DEFAULT '',
+        \\ size INTEGER NOT NULL DEFAULT 0,
+        \\ reason TEXT NOT NULL CHECK(reason IN ('age','total','user','missing')),
+        \\ at INTEGER NOT NULL)
+    };
+    pub const branch_event_run: Object = .{ .name = "branch_event_run", .sql =
+        \\CREATE INDEX branch_event_run ON branch_event (run, at, id)
+    };
+    /// project.db: per-run paths and refs created by the engine (workers/created_paths.zig).
+    pub const created_path: Object = .{ .name = "created_path", .sql =
+        \\CREATE TABLE created_path (run TEXT NOT NULL,
+        \\ kind TEXT NOT NULL CHECK(kind IN
+        \\ ('worktree','branch','run_folder','run_out','scratch','bundle')),
+        \\ path TEXT NOT NULL,
+        \\ created_at INTEGER NOT NULL,
+        \\ removed_at INTEGER,
+        \\ UNIQUE (run, kind, path))
+    };
+    pub const created_path_run: Object = .{ .name = "created_path_run", .sql =
+        \\CREATE INDEX created_path_run ON created_path (run, removed_at)
     };
     /// project.db: the search index; only when SQLite has FTS5.
     pub const search_fts: Object = .{ .name = "search_fts", .sql =

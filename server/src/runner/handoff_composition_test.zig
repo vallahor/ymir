@@ -240,13 +240,13 @@ test "worker_scout: first request uses the receiver checkout" {
     try expect_contains(parent_row.scout_seed, "\"path\":\"src\"");
 
     try testing.expectEqualStrings(supervisor_id, child_row.parent);
-    try testing.expectEqual(worker.Agent.worker, child_row.agent);
+    try testing.expectEqual(worker.Role.worker, child_row.role);
     try testing.expectEqualStrings("scout parse budget", child_row.lessons);
     try expect_contains(child_row.scout_seed, "\"path\":\"src/narrow\"");
     try testing.expect(std.mem.find(u8, child_row.task, CHECKOUT_FACT) == null);
 
     try testing.expectEqualStrings(child_id, review_row.of);
-    try testing.expectEqual(worker.Agent.reviewer, review_row.agent);
+    try testing.expectEqual(worker.Role.reviewer, review_row.role);
 
     try testing.expectEqualStrings("", plain_row.scout_seed);
 
@@ -366,7 +366,7 @@ fn expect_checkout_request(
     };
     for (noise) |part| try testing.expect(std.mem.find(u8, evidence, part) == null);
     const has_body = std.mem.find(u8, evidence, REVIEW_MARKER) != null;
-    try testing.expectEqual(row.agent == .reviewer, has_body);
+    try testing.expectEqual(row.role == .reviewer, has_body);
 }
 
 const Case = struct {

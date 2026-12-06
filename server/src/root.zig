@@ -98,8 +98,6 @@ pub const plugin = @import("plugin/root.zig");
 /// session.db: the writer lock, durable appends, snapshot and replay reads.
 pub const session = @import("session/session.zig");
 pub const workers = @import("workers/workers.zig");
-/// Durable nets: the handlers of a transition and their typed records.
-pub const nets = @import("nets/root.zig");
 /// Agent backends: external product clients driven with codemode as the only tool.
 pub const backend = @import("backend/root.zig");
 /// The session runner: one writer per session, its queue, its agent and its folders.
@@ -165,7 +163,6 @@ pub const host = struct {
     pub const serve = @import("host/serve.zig");
     pub const session_index = @import("host/session_index.zig");
     pub const gui_ops = @import("host/gui_ops.zig");
-    pub const net_driver = @import("host/net_driver.zig");
     pub const pool_settings = @import("host/pool_settings.zig");
     pub const peer = @import("host/peer.zig");
 };
@@ -175,7 +172,6 @@ pub const cli = struct {
 };
 
 test {
-    _ = nets;
     _ = @import("catalog/model_catalog.zig");
     _ = sqlite;
     _ = home_secrets;
@@ -207,9 +203,7 @@ test {
     _ = host.serve;
     _ = host.work;
     _ = host.gui_ops;
-    _ = host.net_driver;
     _ = host.peer;
-    _ = @import("host/net_driver_test.zig");
     _ = wire.codec;
     _ = wire.document;
     _ = wire.members;
@@ -277,8 +271,6 @@ test {
     _ = @import("codemode/host_json.zig");
     _ = @import("codemode/decl_lines.zig");
     _ = @import("codemode/helpers_test.zig");
-    _ = @import("codemode/net_helper.zig");
-    _ = @import("codemode/net_helper_test.zig");
     _ = @import("codemode/tool_fields.zig");
     _ = @import("codemode/check_items.zig");
     _ = @import("checks/report.zig");
