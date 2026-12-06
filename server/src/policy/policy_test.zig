@@ -571,6 +571,58 @@ test "worker confinement: own run folder is writable; other runs and main checko
     try testing.expectEqualStrings(expected_why, shared_other.why);
 }
 
+test "worker run_dir locks claude-settings, db sidecars and mixed-case names" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const project = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(project);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const own_run = try std.fs.path.join(arena, &.{ project, ".ymir/local/runs/yw_own" });
+    const worktree = try std.fs.path.join(arena, &.{ project, ".ymir/local/worktrees/yw_own" });
+    const scratch = try std.fs.path.join(arena, &.{ project, ".ymir/local/tmp/yw_own" });
+
+    var policy = try Policy.load(testing.allocator, &.{}, .{
+        .home = "/h",
+        .project = project,
+        .workspace = worktree,
+        .scratch = scratch,
+        .run_dir = own_run,
+    });
+    defer policy.deinit();
+    policy.role = .worker;
+
+    for ([_][]const u8{
+        "claude-settings.json",
+        "session.db-wal",
+        "session.db-shm",
+        "session.db-journal",
+        "session.db.writer-lock",
+        "Settings.json",
+        "CLAUDE-SETTINGS.JSON",
+        "Session.DB-wal",
+    }) |name| {
+        const target = try std.fs.path.join(arena, &.{ own_run, name });
+        const v = decide(&policy, .file_write, target);
+        try testing.expectEqual(policy_module.Decision.deny, v.decision);
+        try testing.expectEqual(policy_module.Layer.floor, v.layer);
+    }
+
+    // Main session also cannot write sessions/*/claude-settings.json or mixed-case settings.
+    policy.role = .main;
+    for ([_][]const u8{
+        ".ymir/local/sessions/s1/claude-settings.json",
+        ".ymir/local/sessions/s1/CLAUDE-SETTINGS.JSON",
+    }) |rel| {
+        const target = try std.fs.path.join(arena, &.{ project, rel });
+        const v = decide(&policy, .file_write, target);
+        try testing.expectEqual(policy_module.Decision.deny, v.decision);
+        try testing.expectEqual(policy_module.Layer.floor, v.layer);
+    }
+}
+
 test "deny paths and floor paths" {
     var policy = try load(&.{ null, null, "{\"rules\":[{\"deny\":\"file.write docs/**\"}]}" });
     defer policy.deinit();

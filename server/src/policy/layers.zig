@@ -721,9 +721,12 @@ pub fn floor_paths(
             "/.ymir/*.db*",
             "/.ymir/local/settings.json",
             "/.ymir/local/*.db*",
-            // A session's own settings (mode, sandbox) and session db: only ymir writes them.
+            // A session's own settings (mode, sandbox), Claude settings and session db:
+            // only ymir writes them.
             "/.ymir/local/sessions/*/settings.json",
+            "/.ymir/local/sessions/*/claude-settings.json",
             "/.ymir/local/runs/*/settings.json",
+            "/.ymir/local/runs/*/claude-settings.json",
             "/.ymir/local/runs/*/session.db*",
         }) |suffix| {
             try out.append(arena, .{
@@ -1105,7 +1108,11 @@ const Builder = struct {
             for (try floor_paths(arena, roots)) |entry| {
                 if (entry.set == set) try builder.add_glob(entry.glob);
             }
-            if (set == .secrets) rule.secret_names = true;
+            if (set == .secrets) {
+                rule.secret_names = true;
+                rule.any_case = true;
+            }
+            if (set == .ymir_state) rule.any_case = true;
             return;
         }
         if (std.meta.stringToEnum(enum { @"**", @"*" }, pattern) != null) {
