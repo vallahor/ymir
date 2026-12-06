@@ -9,6 +9,7 @@ const Scheduler = @import("scheduler.zig");
 const git_facts = @import("git_facts.zig");
 const branch_ledger = @import("branch_ledger.zig");
 const retention = @import("retention.zig");
+const created_paths = @import("created_paths.zig");
 const settings_table = @import("../settings/table.zig");
 const cleanup = @import("cleanup.zig");
 const lifetime = @import("lifetime.zig");
@@ -1359,4 +1360,48 @@ test "branch ledger: KEEP-A13 prune_one refuses mismatched bundle path" {
     try testing.expectEqualStrings(wrong_path, row.bundle);
     const events = try branch_ledger.list_events(db, arena, "yw_bad_path");
     try testing.expectEqual(@as(usize, 0), events.len);
+}
+
+test "branch ledger: KEEP-A13 prune marks the created bundle path removed" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    const now_ms: i64 = 100 * std.time.ms_per_day;
+    const old_at = now_ms - 60 * std.time.ms_per_day;
+    const run_dir = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "runs", "yw_cp" });
+    try Io.Dir.cwd().createDirPath(io, run_dir);
+    var bbuf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const bpath = branch_ledger.bundle_path_for(&bbuf, root, "yw_cp") orelse
+        return error.PathTooLong;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = bpath, .data = "bundle" });
+
+    try created_paths.record(db, "yw_cp", .bundle, bpath, old_at);
+    try branch_ledger.record_run_end(db, "yw_cp", "ymir/cp", "sha_cp", 1, old_at);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_cp", bpath));
+    try testing.expect(try branch_ledger.set_disposition(
+        db,
+        io,
+        "yw_cp",
+        .rejected,
+        "sup:s1",
+        "old",
+        old_at,
+    ));
+
+    const outcome = try branch_ledger.prune_bundles(db, io, root, arena, now_ms, .{});
+    try testing.expectEqual(@as(u32, 1), outcome.pruned);
+    try testing.expect(!bundle_exists(io, bpath));
+    const open = try created_paths.list_open(db, arena, "yw_cp");
+    try testing.expectEqual(@as(usize, 0), open.len);
 }

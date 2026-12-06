@@ -627,6 +627,12 @@ pub fn prune_one(
     try db.exec("COMMIT");
     errdefer comptime unreachable;
     if (!item.missing) delete_file_quiet(io, item.bundle);
+    _ = created_paths.mark_removed(db, item.run, .bundle, item.bundle, now_ms) catch |err| {
+        std.log.warn("workers: created_paths bundle removal for {s} failed: {t}", .{
+            item.run,
+            err,
+        });
+    };
     return true;
 }
 
