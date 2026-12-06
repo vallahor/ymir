@@ -101,6 +101,18 @@ pub fn run_load(db: Db, gpa: std.mem.Allocator, live_only: bool) Error![]Run {
     return runs_read(&statement, gpa);
 }
 
+/// The child runs of `parent` in creation order, at most `ROWS_MAX`. Owned by `gpa`: free each
+/// with `Run.deinit`, then the slice.
+pub fn run_load_children(db: Db, gpa: std.mem.Allocator, parent: []const u8) Error![]Run {
+    var statement = try db.prepare(
+        "SELECT data FROM run WHERE parent = ?1 ORDER BY created, id LIMIT ?2",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, parent);
+    try statement.bind_int(2, ROWS_MAX);
+    return runs_read(&statement, gpa);
+}
+
 /// All runs of the project in creation order, up to `RUNS_ALL_MAX` plus one sentinel row so
 /// callers that need the complete set can detect truncation. Owned by `gpa`, as `run_load`.
 pub fn run_load_all(db: Db, gpa: std.mem.Allocator) Error![]Run {
@@ -2831,4 +2843,37 @@ test "workers db: changes_cursor_get and changes_cursor_set persist per reader" 
         "3000:check:yw_1:2",
         (try changes_cursor_get(t.db, arena, "yw_1")).?,
     );
+}
+
+test "workers db: run_load_children filters by parent and orders by created then id" {
+    var t: TestDb = try .init();
+    defer t.deinit();
+    const gpa = testing.allocator;
+
+    var c2: Run = .{ .state = .done, .created_ms = 200 };
+    defer c2.deinit(gpa);
+    try c2.set(gpa, "id", "yw_00000000000000b2");
+    try c2.set(gpa, "parent", "yw_parent_a");
+    try run_put(t.db, gpa, &c2, "s1", null);
+
+    var c1: Run = .{ .state = .done, .created_ms = 100 };
+    defer c1.deinit(gpa);
+    try c1.set(gpa, "id", "yw_00000000000000b1");
+    try c1.set(gpa, "parent", "yw_parent_a");
+    try run_put(t.db, gpa, &c1, "s1", null);
+
+    var other: Run = .{ .state = .done, .created_ms = 50 };
+    defer other.deinit(gpa);
+    try other.set(gpa, "id", "yw_00000000000000c1");
+    try other.set(gpa, "parent", "yw_parent_b");
+    try run_put(t.db, gpa, &other, "s1", null);
+
+    const rows = try run_load_children(t.db, gpa, "yw_parent_a");
+    defer {
+        for (rows) |*r| r.deinit(gpa);
+        gpa.free(rows);
+    }
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    try testing.expectEqualStrings("yw_00000000000000b1", rows[0].id);
+    try testing.expectEqualStrings("yw_00000000000000b2", rows[1].id);
 }

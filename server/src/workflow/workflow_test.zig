@@ -1669,3 +1669,268 @@ test "workflow wait: wait without ids uses list_children and returns enriched fi
     try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
     try testing.expectEqualStrings("blocked|ymir/all-branch|cccc3333|", s.actor.get(wf_idx).result);
 }
+
+test "workflow WF-4A: wait without ids after restart returns persisted children" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const wf_id = "yw_0000000000000401";
+    const child1_id = "yw_0000000000000411";
+    const child2_id = "yw_0000000000000412";
+
+    var child1: Run = .{
+        .state = .done,
+        .report = .pass,
+        .created_ms = 1000,
+    };
+    defer child1.deinit(gpa);
+    try child1.set(gpa, "id", child1_id);
+    try child1.set(gpa, "parent", wf_id);
+    try child1.set(gpa, "task", "persisted one");
+    try child1.set(gpa, "result", "ok one");
+    try child1.set(gpa, "wt_tip", "1111aaaa");
+    try workers_db.run_put(rig.t.db, gpa, &child1, "session:s1", null);
+
+    try branch_ledger.record_run_end(
+        rig.t.db,
+        child1_id,
+        "ymir/wf4a-one",
+        "2222bbbb",
+        1,
+        10_500,
+    );
+    _ = try branch_ledger.set_verdict_at(
+        rig.t.db,
+        child1_id,
+        .approve,
+        "yw_reviewer00000401",
+        "looks good",
+        10_600,
+    );
+
+    var child2: Run = .{
+        .state = .done,
+        .report = .issues,
+        .created_ms = 2000,
+    };
+    defer child2.deinit(gpa);
+    try child2.set(gpa, "id", child2_id);
+    try child2.set(gpa, "parent", wf_id);
+    try child2.set(gpa, "task", "persisted two");
+    try child2.set(gpa, "result", "issues two");
+    try child2.set(gpa, "wt_branch", "ymir/wf4a-two");
+    try child2.set(gpa, "wt_tip", "3333cccc");
+    try workers_db.run_put(rig.t.db, gpa, &child2, "session:s1", null);
+
+    const wf = try make_workflow(
+        wf_id,
+        "session:s1",
+        "wf4a-wait-restart",
+        \\local w = wait{}
+        \\local out = tostring(#w.runs)
+        \\for i = 1, #w.runs do
+        \\  local r = w.runs[i]
+        \\  out = out .. ";" .. r.id .. "|" .. r.state .. "|" .. r.result .. "|" ..
+        \\    r.status .. "|" .. r.branch .. "|" .. r.head .. "|" .. r.verdict
+        \\end
+        \\return out
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expect(s.actor.find(child1_id) == null);
+    try testing.expect(s.actor.find(child2_id) == null);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings(
+        "2;yw_0000000000000411|done|ok one|pass|ymir/wf4a-one|2222bbbb|approve;" ++
+            "yw_0000000000000412|done|issues two|issues|ymir/wf4a-two|3333cccc|",
+        s.actor.get(wf_idx).result,
+    );
+}
+
+test "workflow WF-4A: list_children deduplicates child present in both actor and SQLite" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const wf_id = "yw_0000000000000402";
+    const child_id = "yw_0000000000000421";
+
+    var live: Run = .{};
+    try live.set(gpa, "id", child_id);
+    try live.set(gpa, "parent", wf_id);
+    try live.set(gpa, "task", "live child");
+    const child_idx = try s.start(live);
+    try s.actor.get(child_idx).set(gpa, "wt_branch", "ymir/live-branch");
+    try s.send(.{ .report = .{ .run = child_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = child_idx, .end = .{ .done = "live-memory" } } });
+
+    // Overwrite SQLite row with stale values so we verify in-memory state stays authoritative.
+    var stale: Run = .{
+        .state = .done,
+        .report = .blocked,
+    };
+    defer stale.deinit(gpa);
+    try stale.set(gpa, "id", child_id);
+    try stale.set(gpa, "parent", wf_id);
+    try stale.set(gpa, "task", "live child");
+    try stale.set(gpa, "result", "stale-db");
+    try stale.set(gpa, "wt_branch", "ymir/stale-branch");
+    try workers_db.run_put(rig.t.db, gpa, &stale, "session:s1", null);
+
+    const wf = try make_workflow(
+        wf_id,
+        "session:s1",
+        "wf4a-dedup",
+        \\local w = wait{}
+        \\local r = w.runs[1]
+        \\return tostring(#w.runs) .. "|" .. r.id .. "|" .. r.result .. "|" ..
+        \\  r.status .. "|" .. r.branch
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expect(s.actor.find(child_id) != null);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings(
+        "1|yw_0000000000000421|live-memory|pass|ymir/live-branch",
+        s.actor.get(wf_idx).result,
+    );
+}
+
+test "workflow WF-4A: list_children excludes persisted children of another parent" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const wf_id = "yw_0000000000000403";
+    const own_child_id = "yw_0000000000000431";
+    const other_child_id = "yw_0000000000000432";
+
+    var own_child: Run = .{ .state = .done, .report = .pass };
+    defer own_child.deinit(gpa);
+    try own_child.set(gpa, "id", own_child_id);
+    try own_child.set(gpa, "parent", wf_id);
+    try own_child.set(gpa, "task", "own work");
+    try own_child.set(gpa, "result", "own ok");
+    try workers_db.run_put(rig.t.db, gpa, &own_child, "session:s1", null);
+
+    var other_child: Run = .{ .state = .done, .report = .pass };
+    defer other_child.deinit(gpa);
+    try other_child.set(gpa, "id", other_child_id);
+    try other_child.set(gpa, "parent", "yw_0000000000009999");
+    try other_child.set(gpa, "task", "other work");
+    try other_child.set(gpa, "result", "other ok");
+    try workers_db.run_put(rig.t.db, gpa, &other_child, "session:s1", null);
+
+    const wf = try make_workflow(
+        wf_id,
+        "session:s1",
+        "wf4a-isolation",
+        \\local w = wait{}
+        \\local first = w.runs[1] and w.runs[1].id or "none"
+        \\return tostring(#w.runs) .. "|" .. first
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("1|yw_0000000000000431", s.actor.get(wf_idx).result);
+}
+
+test "workflow WF-4A: start_child after restart reuses persisted ended child without duplicating" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000404";
+    var child_buf: [19]u8 = undefined;
+    const expected_child = run_module.request_run_id(&child_buf, owner, "wf.1.1");
+
+    // Persist an ended child directly in SQLite (absent from s.actor, no journal row).
+    var persisted: Run = .{
+        .state = .done,
+        .report = .pass,
+    };
+    defer persisted.deinit(gpa);
+    try persisted.set(gpa, "id", expected_child);
+    try persisted.set(gpa, "parent", owner);
+    try persisted.set(gpa, "task", "slice A");
+    try persisted.set(gpa, "result", "original ended result");
+    try workers_db.run_put(rig.t.db, gpa, &persisted, "session:s1", null);
+
+    const wf = try make_workflow(
+        owner,
+        "session:s1",
+        "wf4a-idem-restart",
+        "local a = subagent.start{task=\"slice A\", scout_skip=\"workflow test\"}\nreturn a.run",
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings(expected_child, s.actor.get(wf_idx).result);
+    // No duplicate runner spawned and no new actor entry created.
+    try testing.expectEqual(@as(usize, 0), rig.runners.spawned.items.len);
+    try testing.expect(s.actor.find(expected_child) == null);
+
+    // Persisted ended row in SQLite stays intact.
+    var stored = (try workers_db.run_get(rig.t.db, gpa, expected_child)).?;
+    defer stored.deinit(gpa);
+    try testing.expectEqual(run_module.State.done, stored.state);
+    try testing.expectEqual(run_module.Report.pass, stored.report);
+    try testing.expectEqualStrings("original ended result", stored.result);
+}
+
+test "workflow WF-4A: start_child refuses when persisted run id belongs to another parent" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000405";
+    const foreign_parent = "yw_0000000000009995";
+    var child_buf: [19]u8 = undefined;
+    const colliding_id = run_module.request_run_id(&child_buf, owner, "wf.1.1");
+
+    // Persist a foreign run with the colliding id in SQLite (absent from s.actor).
+    var foreign: Run = .{
+        .state = .done,
+        .report = .pass,
+    };
+    defer foreign.deinit(gpa);
+    try foreign.set(gpa, "id", colliding_id);
+    try foreign.set(gpa, "parent", foreign_parent);
+    try foreign.set(gpa, "task", "foreign work");
+    try foreign.set(gpa, "result", "foreign result");
+    try workers_db.run_put(rig.t.db, gpa, &foreign, "session:s2", null);
+
+    const wf = try make_workflow(
+        owner,
+        "session:s1",
+        "wf4a-foreign-collision",
+        \\local ok, err = pcall(function()
+        \\  return subagent.start{task="slice A", scout_skip="workflow test"}
+        \\end)
+        \\return tostring(ok) .. "|" .. tostring(err)
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expect(std.mem.startsWith(u8, s.actor.get(wf_idx).result, "false|"));
+    try testing.expect(std.mem.indexOf(u8, s.actor.get(wf_idx).result, "another parent") != null);
+    try testing.expectEqual(@as(usize, 0), rig.runners.spawned.items.len);
+    try testing.expect(s.actor.find(colliding_id) == null);
+
+    // Foreign row in SQLite must not be overwritten.
+    var stored = (try workers_db.run_get(rig.t.db, gpa, colliding_id)).?;
+    defer stored.deinit(gpa);
+    try testing.expectEqualStrings(foreign_parent, stored.parent);
+    try testing.expectEqual(run_module.State.done, stored.state);
+    try testing.expectEqualStrings("foreign result", stored.result);
+}
