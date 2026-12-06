@@ -1100,8 +1100,8 @@ pub const USAGE_PATH_BYTES_MAX = 2048;
 const UsagePhase = enum { request, response };
 const UsageOperation = struct { provider: descriptor_module.Provider, native: Plugin };
 
-/// Wait at most `QUERY_LOCK_WAIT_MS` behind a tool or a reload. A published override does not fall back to the
-/// built-in account even when it is revoked or does not support usage.
+/// Wait at most `QUERY_LOCK_WAIT_MS` behind a tool or a reload. A published override does not
+/// fall back to the built-in account even when it is revoked or does not support usage.
 pub fn usage_source(
     host: *Host,
     id: []const u8,
