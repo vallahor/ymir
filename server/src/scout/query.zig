@@ -54,8 +54,10 @@ pub const Bounds = struct {
     entries_max: u32 = 20_000,
     /// Source bytes a call loads at most.
     source_bytes_max: u32 = 16 * 1024 * 1024,
-    /// A larger file is listed but not searched.
+    /// A larger file is listed; syntax queries skip it, occurrences scans under `scan_bytes_max`.
     file_bytes_max: u32 = 256 * 1024,
+    /// Bytes an occurrences query scans across size-skipped files at most.
+    scan_bytes_max: u32 = 64 * 1024 * 1024,
     /// Files a call parses for definitions at most.
     parses_max: u32 = 64,
     packet_bytes_max: u32 = PACKET_BYTES_MAX,
@@ -586,8 +588,11 @@ const Scan = struct {
     semantic_calls: u32 = 0,
     entries_left: u32,
     source_left: u32,
+    scan_left: u32 = 64 * 1024 * 1024,
     parses: u32 = 0,
     partial: bool = false,
+    /// Partial for a cause other than a file exceeding the source-size load bound.
+    non_source_partial: bool = false,
     entries_out: bool = false,
     blocked: bool = false,
     generated: @import("inventory_rules.zig").Generated = .{},
@@ -627,11 +632,16 @@ const Scan = struct {
         return scan.cancelled();
     }
 
+    fn mark_partial(scan: *Scan) void {
+        scan.partial = true;
+        scan.non_source_partial = true;
+    }
+
     fn admit(scan: *Scan, path: []const u8) Allocator.Error!bool {
         const denied = try scan.tree.denied(scan.arena, path);
         if (denied.len == 0) return true;
         scan.blocked = true;
-        scan.partial = true;
+        scan.mark_partial();
         return false;
     }
 };
@@ -736,24 +746,24 @@ const Rules = struct {
 
     fn read_input(rules: *Rules, scan: *Scan, path: []const u8) Allocator.Error!?[]const u8 {
         if (scan.stopped()) {
-            scan.partial = true;
+            scan.mark_partial();
             return null;
         }
         if (!try scan.admit(path)) return null;
         if (!rules.ignore.reserve()) {
-            scan.partial = true;
+            scan.mark_partial();
             return null;
         }
         // The file and one more byte fit, as the reference reads it.
         const room = @min(scan.bounds.file_bytes_max, scan.source_left -| 1);
         const read = try read_outside(scan, path, room);
         if (read.missing) {
-            if (read.refused) scan.partial = true;
+            if (read.refused) scan.mark_partial();
             rules.ignore.release();
             return null;
         }
         if (read.too_big or scan.source_left == 0) {
-            scan.partial = true;
+            scan.mark_partial();
             return null;
         }
         scan.source_left -= @intCast(read.data.len);
@@ -793,7 +803,7 @@ const Rules = struct {
                 error.Canceled, error.Timeout => unreachable,
             };
         if (entered) |result| return result;
-        scan.partial = true;
+        scan.mark_partial();
         return parent;
     }
 
@@ -821,7 +831,7 @@ fn walk(scan: *Scan, root: []const u8) Allocator.Error![]const Node {
     // Each folder is listed once, and every listed entry is charged to the entry bound.
     while (stack.pop()) |pending| {
         if (scan.stopped()) {
-            scan.partial = true;
+            scan.mark_partial();
             break;
         }
         try nodes.append(scan.arena, .{ .path = pending.path, .kind = pending.kind });
@@ -830,7 +840,7 @@ fn walk(scan: *Scan, root: []const u8) Allocator.Error![]const Node {
         assert(listing.examined <= scan.entries_left);
         scan.entries_left -= listing.examined;
         if (listing.cut) {
-            scan.partial = true;
+            scan.mark_partial();
             scan.entries_out = true;
         }
         const here = try rules.enter(scan, pending.path, pending.levels);
@@ -899,7 +909,7 @@ const Loaded = enum { retain, generated };
 
 fn load(scan: *Scan, source: *Source) Allocator.Error!Loaded {
     if (scan.stopped()) {
-        scan.partial = true;
+        scan.mark_partial();
         return .retain;
     }
     const bytes_max = @min(scan.bounds.file_bytes_max, scan.source_left);
@@ -932,7 +942,7 @@ fn collect(
     for (roots) |root| {
         if (!try scan.admit(root)) continue;
         const kind = scan.tree.kind(root) orelse {
-            scan.partial = true;
+            scan.mark_partial();
             continue;
         };
         if (kind == .file) {
@@ -1255,6 +1265,31 @@ const OccurrenceLines = struct {
     }
 };
 
+const OversizedScan = union(enum) {
+    data: []const u8,
+    limit,
+    skip,
+    stopped,
+};
+
+fn scan_oversized(
+    scan: *Scan,
+    scratch: Allocator,
+    path: []const u8,
+) Allocator.Error!OversizedScan {
+    if (scan.stopped()) return .stopped;
+    const bytes_max = @min(scan.scan_left, std.math.maxInt(u32) - 1);
+    if (bytes_max == 0) return .limit;
+    const read = try scan.tree.read(scratch, path, bytes_max);
+    if (read.too_big) return .limit;
+    if (read.missing) return .skip;
+    scan.scan_left -= @intCast(read.data.len);
+    const probe = read.data[0..@min(read.data.len, BINARY_PROBE_BYTES)];
+    if (std.mem.findScalar(u8, probe, 0) != null) return .skip;
+    if (try scan.generated.detect(scratch, path, read.data)) return .skip;
+    return .{ .data = read.data };
+}
+
 fn run_query(
     scan: *Scan,
     q: Query,
@@ -1264,7 +1299,7 @@ fn run_query(
     scratch: Allocator,
 ) Allocator.Error!QueryResult {
     const arena = scan.arena;
-    var r: QueryResult = .{ .id = q.id, .op = q.op, .partial = scan.partial };
+    var r: QueryResult = .{ .id = q.id, .op = q.op, .partial = scan.non_source_partial };
     var names: std.ArrayList([]const u8) = .empty;
     var candidates: std.ArrayList(Symbol) = .empty;
     if (q.symbol.len > 0) try names.append(arena, q.symbol);
@@ -1345,8 +1380,11 @@ fn run_query(
     var count: u32 = 0;
     var searched: u32 = 0;
     var size_skipped = false;
+    var scan_limit = false;
     var hits: Counts = .empty;
     var unread: Counts = .empty;
+    var file_arena: std.heap.ArenaAllocator = .init(scratch);
+    defer file_arena.deinit();
     const tests = q.op == .occurrences and hide_tests(
         .{ .id = q.id, .op = q.op, .path = q.path, .pattern = pattern },
         sources,
@@ -1361,7 +1399,7 @@ fn run_query(
             q.path,
             source.path,
         )) source.path else if (q.path.len > 0) q.path else source.root;
-        if (source.source_limit and q.op != .files and q.op != .orient) {
+        if (source.source_limit and q.op != .files and q.op != .orient and q.op != .occurrences) {
             size_skipped = true;
             try add_count(arena, &unread, try part_of(arena, base, source.path), 1);
         }
@@ -1401,16 +1439,44 @@ fn run_query(
                 continue;
             },
             .occurrences => {
-                if (source.data.len > 0) searched += 1;
-                if (source.data.len == 0 or std.mem.find(
-                    u8,
-                    source.data,
-                    pattern,
-                ) == null) continue;
+                var data = source.data;
+                var scanned = false;
+                if (source.source_limit) {
+                    if (late or scan.stopped()) {
+                        late = true;
+                        continue;
+                    }
+                    switch (try scan_oversized(scan, file_arena.allocator(), source.path)) {
+                        .data => |bytes| {
+                            data = bytes;
+                            scanned = true;
+                        },
+                        .limit => {
+                            scan_limit = true;
+                            try add_count(
+                                arena,
+                                &unread,
+                                try part_of(arena, base, source.path),
+                                1,
+                            );
+                            continue;
+                        },
+                        .skip => continue,
+                        .stopped => {
+                            late = true;
+                            continue;
+                        },
+                    }
+                }
+                defer if (scanned) {
+                    _ = file_arena.reset(.retain_capacity);
+                };
+                if (data.len > 0) searched += 1;
+                if (data.len == 0 or std.mem.find(u8, data, pattern) == null) continue;
                 const hidden = tests and is_test(source.path);
                 const before = count;
                 var file_hits: u32 = 0;
-                var lines: OccurrenceLines = .init(source.data, pattern);
+                var lines: OccurrenceLines = .init(data, pattern);
                 while (lines.next()) |hit| {
                     const line = hit.text;
                     const number = hit.number;
@@ -1419,7 +1485,11 @@ fn run_query(
                     if (count >= q.offset and count - q.offset < q.limit) {
                         const g = try r.group(arena, source.path);
                         g.language = try scan.language_of(source);
-                        const text = if (full) line else try clip(arena, line, LINE_BYTES_MAX);
+                        const clipped = if (full) line else try clip(arena, line, LINE_BYTES_MAX);
+                        const text = if (scanned and clipped.ptr == line.ptr)
+                            try arena.dupe(u8, clipped)
+                        else
+                            clipped;
                         try g.ranges.append(
                             arena,
                             .{ .path = source.path, .first = number, .last = number, .text = text },
@@ -1583,13 +1653,15 @@ fn run_query(
         try r.tests.append(arena, more);
     }
     late = late or scan.expired();
-    r.partial = r.partial or scan.partial or parse_skipped or late;
+    r.partial = r.partial or scan.non_source_partial or size_skipped or scan_limit or
+        parse_skipped or late;
     if (r.partial) {
         r.incomplete = !unavailable;
         r.stop = .{
             .deadline = late,
             .entries = scan.entries_out,
             .source_size = size_skipped,
+            .scan_bytes = scan_limit,
             .parses = parse_skipped,
             .read_scope = scan.blocked,
         };
@@ -2068,6 +2140,7 @@ pub fn run(
         .semantic = semantic,
         .entries_left = bounds.entries_max,
         .source_left = bounds.source_bytes_max,
+        .scan_left = bounds.scan_bytes_max,
     };
     // A root that is not an existing file or folder stops the request before any scan.
     for (request.roots) |root| {
@@ -2121,6 +2194,7 @@ pub fn run_expansion(
         .semantic = semantic,
         .entries_left = bounds.entries_max,
         .source_left = bounds.source_bytes_max,
+        .scan_left = bounds.scan_bytes_max,
     };
     var exact: [QUERIES_MAX][]const u8 = undefined;
     for (targets, 0..) |target, index| exact[index] = target.path;
@@ -2189,9 +2263,10 @@ fn run_queries(scan: *Scan, request: Request, sources: []Source) Allocator.Error
         _ = temporary.reset(.retain_capacity);
     }
     try name_hits(scan, &packet, sources);
-    packet.partial = packet.partial or scan.partial;
+    packet.partial = packet.partial or scan.non_source_partial;
     packet.usage = .{
-        .harness_io_bytes = scan.bounds.source_bytes_max - scan.source_left,
+        .harness_io_bytes = (scan.bounds.source_bytes_max - scan.source_left) +|
+            (scan.bounds.scan_bytes_max - scan.scan_left),
         .metadata_entries = scan.bounds.entries_max - scan.entries_left,
         .semantic_calls = scan.semantic_calls,
     };
@@ -2583,6 +2658,7 @@ test "ledger scout: fit omits bodies and reserves the enclosing name" {
     try testing.expect(request == .request);
     const outcome = try run(arena, testing.io, tree, finder.finder(), request.request, .{
         .source_bytes_max = 1,
+        .scan_bytes_max = 1,
     }, null);
     try testing.expect(outcome == .packet);
     const packet = try packet_module.display_packet(arena, &outcome.packet.packet, .{
