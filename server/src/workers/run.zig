@@ -63,6 +63,8 @@ pub const EndCause = enum {
     other,
     /// A limit plugin stopped it (state `cancelled`, the plugin's reason in `error`).
     limit,
+    /// The turn reached its step limit (`agent.STEPS_MAX`).
+    step_limit,
 };
 
 pub const END_CAUSE_COUNT = @typeInfo(EndCause).@"enum".field_names.len;
@@ -480,6 +482,7 @@ pub fn retry_delay_ms(cause: EndCause, spent: u8) ?i64 {
         .provider,
         .limit,
         .quota,
+        .step_limit,
         .other,
         => return null,
     };
@@ -504,6 +507,7 @@ test "workers run: only five end causes resume, with two delays for each cause" 
             .provider,
             .limit,
             .quota,
+            .step_limit,
             .other,
             => .{ null, null },
         };
@@ -935,6 +939,11 @@ pub const Run = struct {
     pub fn needs_you(run: *const Run) bool {
         return run.cleanup != .done and run.cleanup != .deleted and
             std.mem.startsWith(u8, run.cleanup_why, CleanupWhy.NEEDS_YOU);
+    }
+
+    /// Whether this run commands children as an orchestrator.
+    pub fn is_orchestrator(run: *const Run) bool {
+        return run.role == .supervisor;
     }
 
     /// Frees every owned string.

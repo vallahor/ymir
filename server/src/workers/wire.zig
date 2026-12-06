@@ -174,10 +174,13 @@ pub const End = struct {
     text: []const u8 = "",
     usage: run_module.Usage = .{},
     provider_end: ?ProviderEnd = null,
+    /// Typed end cause from the runner when not a provider failure (e.g. `step_limit`).
+    end_cause: ?run_module.EndCause = null,
     /// Set exactly when `status` is `wait`.
     wait: ?Wait = null,
 
     pub fn cause(end: End) run_module.EndCause {
+        if (end.end_cause) |typed_cause| return typed_cause;
         const typed = end.provider_end orelse return run_module.cause_of_text(end.text, .provider);
         return run_module.cause_of_failure(.{
             .class = typed.class,
@@ -202,6 +205,9 @@ pub fn write_end(out: *std.Io.Writer, end: End) std.Io.Writer.Error!void {
     if (end.provider_end) |provider_end| {
         try out.writeAll(",\"provider_end\":");
         try std.json.Stringify.value(provider_end, .{}, out);
+    }
+    if (end.end_cause) |end_cause| {
+        try out.print(",\"end_cause\":\"{t}\"", .{end_cause});
     }
     try write_count(out, end.usage);
     try out.writeAll("}\n");
@@ -311,6 +317,7 @@ pub fn find_end(arena: std.mem.Allocator, output: []const u8) ?End {
         text: []const u8 = "",
         usage: run_module.Usage = .{},
         provider_end: ?ProviderEnd = null,
+        end_cause: ?run_module.EndCause = null,
         wait: ?Wait = null,
     };
     var found: ?End = null;
@@ -334,7 +341,8 @@ pub fn find_end(arena: std.mem.Allocator, output: []const u8) ?End {
             .text = parsed.text,
             .usage = parsed.usage,
             .provider_end = parsed.provider_end,
-            .wait = parsed.wait,
+            .end_cause = parsed.end_cause,
+            .wait = if (status == .wait) parsed.wait else null,
         };
     }
     return found;
@@ -384,6 +392,22 @@ test "workers wire: the end line goes out and comes back; other lines are skippe
         arena.allocator(),
         "{\"type\":\"end\",\"status\":\"odd\"}\n",
     ) == null);
+}
+
+test "workers wire: a failed end carries a typed end_cause" {
+    var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer buffer.deinit();
+    try write_end(&buffer.writer, .{
+        .status = .failed,
+        .text = "the turn reached its step limit",
+        .end_cause = .step_limit,
+    });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const end = find_end(arena.allocator(), buffer.written()) orelse return error.MissingEnd;
+    try testing.expectEqual(Status.failed, end.status);
+    try testing.expectEqual(run_module.EndCause.step_limit, end.end_cause.?);
+    try testing.expectEqual(run_module.EndCause.step_limit, end.cause());
 }
 
 test "workers wire: a wait end carries its kind, argument and time limit" {
