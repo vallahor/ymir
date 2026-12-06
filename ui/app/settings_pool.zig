@@ -144,7 +144,7 @@ pub const Pool = struct {
     slot_batch_len: u32 = 0,
     slot_prio_bytes: [PRIO_BYTES_MAX]u8 = @splat(0),
     slot_prio_len: u32 = 0,
-    slot_secret_bytes: [SECRET_BYTES_MAX]u8 = @splat(0),
+    slot_secret_bytes: [SECRET_BYTES_MAX + 1]u8 = @splat(0),
     slot_secret_len: u32 = 0,
 
     // Snapshot of secret submitted to link (wiped right after take)
@@ -323,6 +323,10 @@ pub const Pool = struct {
             pool.set_message("Account label and OAuth token are required", true);
             return false;
         }
+        if (clean_token.len > SECRET_BYTES_MAX) {
+            pool.set_message("OAuth token exceeds maximum length", true);
+            return false;
+        }
         const id_n = @min(clean_label.len, ID_BYTES_MAX);
         @memcpy(pool.slot_id_bytes[0..id_n], clean_label[0..id_n]);
         pool.slot_id_len = @intCast(id_n);
@@ -332,9 +336,8 @@ pub const Pool = struct {
         pool.slot_kind = .oauth_token;
         pool.slot_batch_len = 0;
         pool.slot_prio_len = 0;
-        const sec_n = @min(clean_token.len, SECRET_BYTES_MAX);
-        @memcpy(pool.pending_secret_bytes[0..sec_n], clean_token[0..sec_n]);
-        pool.pending_secret_len = @intCast(sec_n);
+        @memcpy(pool.pending_secret_bytes[0..clean_token.len], clean_token);
+        pool.pending_secret_len = @intCast(clean_token.len);
         pool.clear_slot_secret();
         pool.ask(.add_slot);
         return true;
@@ -351,9 +354,12 @@ pub const Pool = struct {
             pool.set_message("Slot ID, Provider, and Secret are required", true);
             return;
         }
-        const n = @min(secret.len, SECRET_BYTES_MAX);
-        @memcpy(pool.pending_secret_bytes[0..n], secret[0..n]);
-        pool.pending_secret_len = @intCast(n);
+        if (secret.len > SECRET_BYTES_MAX) {
+            pool.set_message("Secret exceeds maximum length", true);
+            return;
+        }
+        @memcpy(pool.pending_secret_bytes[0..secret.len], secret);
+        pool.pending_secret_len = @intCast(secret.len);
         pool.clear_slot_secret();
         pool.ask(.add_slot);
     }
@@ -1039,4 +1045,15 @@ test "settings_pool: slot descriptions show kind, active status, and window reop
         "anthropic · OAuth account · Window reopens in 3h 25m",
         format_slot_description(&limited_slot, now_ms, &buf),
     );
+}
+
+test "settings_pool: refuses OAuth token longer than SECRET_BYTES_MAX" {
+    var pool: Pool = .{};
+    const long_tok: [SECRET_BYTES_MAX + 8]u8 = @splat('x');
+    const ok = pool.submit_subscription_account("claude2", &long_tok);
+    try testing.expect(!ok);
+    try testing.expect(!pool.asked);
+    try testing.expect(pool.message_is_error);
+    try testing.expect(pool.message().len > 0);
+    try testing.expectEqual(@as(usize, 0), pool.pending_secret().len);
 }

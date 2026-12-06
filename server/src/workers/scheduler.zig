@@ -25,6 +25,7 @@ const sources = @import("../search/sources.zig");
 const risk_review = @import("risk_review.zig");
 const git_facts = @import("git_facts.zig");
 const progress = @import("progress.zig");
+const sqlite = @import("sqlite");
 const store = @import("../store/store.zig");
 const red_green = @import("red_green.zig");
 const Status = @import("status.zig");
@@ -62,6 +63,10 @@ usage_arena_busy: bool = false,
 adopt_at_ms: i64 = 0,
 /// The user's limits were read from project.db once (`limits_step`).
 limits_loaded: bool = false,
+/// Cached read-only handle to `<state_root>/global.db` for slot-label lookups.
+slot_lookup_db: ?sqlite.Db = null,
+/// Count of `slot_lookup_db` opens across the scheduler's lifetime.
+slot_lookup_opens: u32 = 0,
 /// The arena backing `actor.config.trees` from `limits_step`.
 trees_arena: std.heap.ArenaAllocator,
 /// Wall time of the last planner.db check for tree limits (`PLAN_CHECK_MS`).
@@ -518,6 +523,7 @@ pub fn deinit(scheduler: *Scheduler) void {
     scheduler.resumes_held.deinit(scheduler.gpa);
     scheduler.usage_arena.deinit();
     scheduler.trees_arena.deinit();
+    if (scheduler.slot_lookup_db) |*pool_db| pool_db.close();
     scheduler.actor.deinit();
     scheduler.held.deinit(scheduler.gpa);
     scheduler.* = undefined;
@@ -1757,8 +1763,16 @@ pub fn rename(
     return "";
 }
 
+const SlotProviderAlias = enum(u8) {
+    anthropic,
+
+    const BY_ID: std.StaticStringMap(SlotProviderAlias) = .initComptime(.{
+        .{ "anthropic", .anthropic },
+    });
+};
+
 fn slot_label_model_refusal(
-    scheduler: *const Scheduler,
+    scheduler: *Scheduler,
     arena: std.mem.Allocator,
     model: []const u8,
 ) error{OutOfMemory}!?[]const u8 {
@@ -1767,6 +1781,7 @@ fn slot_label_model_refusal(
     const provider = model[0..slash];
     const model_id = model[slash + 1 ..];
     if (provider.len == 0 or model_id.len == 0) return null;
+    if (credential_pool.is_known_provider(provider)) return null;
 
     var hint: ?credential_pool.SlotProviderHint = null;
     if (scheduler.options.failover) |fo| {
@@ -1774,14 +1789,22 @@ fn slot_label_model_refusal(
             hint = .{ .provider = slot.provider, .kind = slot.kind };
         }
     } else if (scheduler.options.state_root.len > 0) {
-        hint = try credential_pool.slot_provider_for_label(
-            arena,
-            scheduler.options.state_root,
-            provider,
-        );
+        if (scheduler.slot_lookup_db == null) {
+            if (try credential_pool.open_read_only_pool(
+                arena,
+                scheduler.options.state_root,
+            )) |pool_db| {
+                scheduler.slot_lookup_db = pool_db;
+                scheduler.slot_lookup_opens += 1;
+            }
+        }
+        if (scheduler.slot_lookup_db) |pool_db| {
+            hint = try credential_pool.slot_provider_from_db(arena, pool_db, provider);
+        }
     }
     const found = hint orelse return null;
-    const suggested = if (std.mem.eql(u8, found.provider, "anthropic") and found.kind == .oauth_sub)
+    const suggested = if (SlotProviderAlias.BY_ID.get(found.provider) == .anthropic and
+        found.kind == .oauth_sub)
         "claude-subscription"
     else
         found.provider;
@@ -4199,4 +4222,69 @@ test "workers scheduler: failover rotates on 5h quota and fails clearly when all
         .{1_700_000_000_000 + credential_pool.WINDOW_5H_MS},
     );
     try testing.expect(std.mem.find(u8, after_second.@"error", expected_next) != null);
+}
+
+test "worker model change: known provider id is not refused when a slot shares its label" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [256]u8 = undefined;
+    const root = try std.mem.print(&root_buf, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const db_path = try credential_pool.pool_path(testing.allocator, root);
+    defer testing.allocator.free(db_path);
+    {
+        var pool = try credential_pool.CredentialPool.open(db_path);
+        defer pool.deinit();
+        try pool.upsert_slot(.{
+            .id = "openai",
+            .provider = "anthropic",
+            .kind = .api_key,
+            .secret_ref = "sk-fake-1",
+        });
+        try pool.upsert_slot(.{
+            .id = "claude2",
+            .provider = "anthropic",
+            .kind = .oauth_sub,
+            .secret_ref = "sk-fake-2",
+        });
+    }
+
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    s.options.state_root = root;
+    const w = try s.start(try new_run("yw_m1", "sup:s1", false));
+    _ = w;
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Known provider id "openai" must not be refused and must not open global.db.
+    const ok_why = try s.change_model(arena, "sup:s1", "yw_m1", .{
+        .model = "openai/gpt-5",
+        .thinking = null,
+    });
+    try testing.expectEqualStrings("", ok_why);
+    try testing.expectEqual(@as(u32, 0), s.slot_lookup_opens);
+
+    // Unknown provider id "claude2" that matches an oauth_sub slot is still refused.
+    const bad_why = try s.change_model(arena, "sup:s1", "yw_m1", .{
+        .model = "claude2/claude-opus-5-5",
+        .thinking = null,
+    });
+    try testing.expectEqualStrings(
+        "\"claude2\" is a credential slot label, not a provider; " ++
+            "use claude-subscription/claude-opus-5-5",
+        bad_why,
+    );
+    try testing.expectEqual(@as(u32, 1), s.slot_lookup_opens);
+
+    // A second unknown provider lookup reuses the cached handle instead of reopening global.db.
+    const other_why = try s.change_model(arena, "sup:s1", "yw_m1", .{
+        .model = "custom-provider/model-x",
+        .thinking = null,
+    });
+    try testing.expectEqualStrings("", other_why);
+    try testing.expectEqual(@as(u32, 1), s.slot_lookup_opens);
 }
