@@ -549,24 +549,28 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .done = .{
         .fields = &.{
-            "status",           "summary", "text", "checks", "issues", "not_checked", "red_green",
-            "red_green_verify",
+            "status",           "summary",   "text",             "checks",       "issues",
+            "not_checked",      "red_green", "red_green_verify", "text_changes", "cause",
+            "answer",           "findings",  "open_questions",   "doc_path",     "slices",
+            "decisions_needed", "verdict",   "blockers",         "notes",
         },
         .usage = "done{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
         .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
-            "dirty, no_changes, at, line, red_green}",
+            "dirty, no_changes, at, line, red_green, kind, result}",
     },
     // A worker's result: the same call as done{}, under the name the report nudge gives.
     .report = .{
         .fields = &.{
-            "status",           "summary", "text", "checks", "issues", "not_checked", "red_green",
-            "red_green_verify",
+            "status",           "summary",   "text",             "checks",       "issues",
+            "not_checked",      "red_green", "red_green_verify", "text_changes", "cause",
+            "answer",           "findings",  "open_questions",   "doc_path",     "slices",
+            "decisions_needed", "verdict",   "blockers",         "notes",
         },
         .usage = "report{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
         .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
-            "dirty, no_changes, at, line, red_green}",
+            "dirty, no_changes, at, line, red_green, kind, result}",
     },
     .decide = .{
         .fields = &.{ "what", "why", "evidence", "result", "step", "plan", "id" },
@@ -610,9 +614,9 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{id, kind, state, text, run, rank, session, decision}",
     },
     .workflow = .{
-        .fields = &.{ "action", "code", "name", "args", "ref", "run" },
-        .usage = "workflow.run{code=LUA, name?, args?}, workflow.resume{ref=ID_OR_NAME}, " ++
-            "or workflow.patch{run=ID_OR_NAME, code=LUA}",
+        .fields = &.{ "action", "code", "path", "name", "args", "ref", "run" },
+        .usage = "workflow.run{code=LUA | path=PATH, name?, args?}, " ++
+            "workflow.resume{ref=ID_OR_NAME}, or workflow.patch{run=ID_OR_NAME, code=LUA}",
         .returns = "{run, text}",
     },
 });
@@ -3140,6 +3144,12 @@ pub fn signature(
         try report.print(arena, help.DATA_POINTER, .{label});
     }
     if (std.mem.eql(u8, bare, "scout")) try report.appendSlice(arena, help.SCOUT_RECIPES);
+    const WORKFLOW_GUIDE_NAMES = std.StaticStringMap(void).initComptime(.{
+        .{ "workflow", {} },
+        .{ "workflow.run", {} },
+        .{ "workflow.resume", {} },
+    });
+    if (WORKFLOW_GUIDE_NAMES.has(bare)) try report.appendSlice(arena, help.WORKFLOW_GUIDE);
     try report.appendSlice(arena, @import("root_signature.zig").of(bare));
     return .{ .text = report.items };
 }

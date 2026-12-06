@@ -33,6 +33,7 @@ const clip_utf8 = @import("status_push.zig").clip_utf8;
 const policy_layers = @import("../policy/layers.zig");
 const settings_layers = @import("../settings/layers.zig");
 const link = @import("link.zig");
+const result_module = @import("result.zig");
 const notes_module = @import("../agent/notes.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const status_push = @import("status_push.zig");
@@ -134,7 +135,7 @@ const WORKER_SCHEMA =
     "{\"properties\":{\"action\":{\"enum\":[\"start\",\"status\"," ++
     "\"wait\",\"steer\",\"cancel\",\"resume\",\"give\"," ++
     "\"cleanup\",\"limit\",\"model\",\"activity\",\"brief\",\"find\"," ++
-    "\"delete\",\"orphans\",\"purge\"],\"type\":\"string\"},\"agent\":{\"description\":" ++
+    "\"delete\",\"orphans\",\"purge\",\"lane\"],\"type\":\"string\"},\"agent\":{\"description\":" ++
     "\"start: agent role (worker or supervisor; default worker)\"," ++
     "\"enum\":[\"worker\",\"supervisor\"]," ++
     "\"type\":\"string\"},\"display_description\":{\"description\":\"UI objective, ≤320 bytes\"," ++
@@ -169,7 +170,9 @@ const WORKER_SCHEMA =
     "\"type\":\"string\"}}}},\"effort\":{\"description\":\"start, model: thinking level;" ++
     " wins over a :thinking suffix\"," ++
     "\"enum\":[\"adaptive\",\"off\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"]," ++
-    "\"type\":\"string\"},\"group\":{\"type\":\"string\"},\"id\":{\"description\":\"worker id or name\"," ++
+    "\"type\":\"string\"},\"base\":{\"description\":\"lane: base branch or ref " ++
+    "(default main)\",\"type\":\"string\"}," ++
+    "\"group\":{\"type\":\"string\"},\"id\":{\"description\":\"worker id or name\"," ++
     "\"type\":\"string\"},\"kind\":{\"description\":\"start: task kind\"," ++
     "\"enum\":[\"code\",\"fix\",\"review\",\"investigate\",\"design\",\"docs\",\"integrate\"]," ++
     "\"type\":\"string\"},\"lessons\":{\"description\":\"start: receiver lessons about-query\"," ++
@@ -470,10 +473,11 @@ pub const TOOLS = [_]Tool{
             "(action: run, resume, or patch).",
         .schema_json = "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{" ++
             "\"action\":{\"type\":\"string\",\"enum\":[\"run\",\"resume\",\"patch\"]}," ++
-            "\"code\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}," ++
-            "\"args\":{},\"ref\":{\"type\":\"string\"},\"run\":{\"type\":\"string\"}}}",
+            "\"code\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}," ++
+            "\"name\":{\"type\":\"string\"},\"args\":{},\"ref\":{\"type\":\"string\"}," ++
+            "\"run\":{\"type\":\"string\"}}}",
         .effect = .agents,
-        .fields = &.{ "action", "code", "name", "args", "ref", "run" },
+        .fields = &.{ "action", "code", "path", "name", "args", "ref", "run" },
         .strict = true,
     },
     .{
@@ -1729,7 +1733,7 @@ fn start_with_options(
             args.step,
         )
     else if (args.step != 0)
-        try coordinator.step_task(arena, args.task, id, step_plan, args.step)
+        try coordinator.step_task(arena, args.task, id, step_plan, args.step, task_kind)
     else
         args.task;
     const run: Run = .{
@@ -1785,6 +1789,7 @@ fn step_task(
     id: []const u8,
     plan_id: i64,
     n: u32,
+    kind: run_module.TaskKind,
 ) CallError![]const u8 {
     const current = (try planner.load(coordinator.planner_db, arena, plan_id)) orelse return task;
     if (n < 1 or n > current.steps.len) return task;
@@ -1797,12 +1802,13 @@ fn step_task(
         " (its criteria: after another agent checked them)"
     else
         " when your work and its checks pass (no criteria: no other agent's check is needed)";
+    const done_hint = result_module.step_done_hint(kind);
     out.writer.print("{s}\n\nYou work on step {d} of plan P{d}. End your work with " ++
-        "done{{status, summary, checks}} in codemode (status=\"blocked\" with the reason when " ++
+        "{s} in codemode (status=\"blocked\" with the reason when " ++
         "you cannot go on); the plan's owner closes the step with close{{step={d}}}{s}. Your " ++
         "final answer becomes the step's report: say what you did, the files and the gate " ++
         "there. Ask the worker of a step yours uses with msg{{to=...}}; plan{{plan={d}}} shows " ++
-        "the plan.\n", .{ task, n, plan_id, n, done_rule, plan_id }) catch
+        "the plan.\n", .{ task, n, plan_id, done_hint, n, done_rule, plan_id }) catch
         return error.OutOfMemory;
     planner.write_outline_of(&out.writer, current, n) catch return error.OutOfMemory;
     out.writer.writeByte('\n') catch return error.OutOfMemory;
