@@ -162,7 +162,7 @@ fn receive(
         tab.input.shrinkRetainingCapacity(bytes.len - written);
     }
     const updated = process.poll_output(0);
-    if (!dirty and !updated and !input_lost) return false;
+    if (!dirty and !updated and !input_lost and process.end == null) return false;
     const screen = try process.screen_text(gpa);
     if (tab.screen) |old| {
         if (!std.mem.eql(u8, screen, old)) tab.clear_selection();
@@ -192,7 +192,13 @@ fn pump_until(
     defer arena.deinit();
     for (0..200) |_| {
         _ = arena.reset(.retain_capacity);
-        _ = try runtime.pump(tabs, testing.allocator, testing.io, arena.allocator(), options);
+        const pumped = try runtime.pump(
+            tabs,
+            testing.allocator,
+            testing.io,
+            arena.allocator(),
+            options,
+        );
         const tab = tabs.active() orelse return error.NoTerminal;
         if (tab.state == expected) {
             if (std.mem.find(u8, tab.screen orelse "", needle) != null) return;
@@ -203,7 +209,12 @@ fn pump_until(
                 .events = std.c.POLL.IN,
                 .revents = 0,
             }};
-            _ = std.c.poll(&pfd, 1, 500);
+            const ready = std.c.poll(&pfd, 1, 500);
+            const hung_up = (pfd[0].revents &
+                (std.c.POLL.HUP | std.c.POLL.ERR | std.c.POLL.NVAL)) != 0;
+            if (!pumped and ready > 0 and hung_up and runtime.slots[0].process.end == null) {
+                runtime.slots[0].process.wait_exit();
+            }
         }
     }
     return error.TerminalTimeout;
@@ -281,4 +292,42 @@ test "Terminal runtime: mode 1034 emits no stream warning and interactive echo p
     try pump_until(&runtime, &tabs, options, "ymir$", .running);
     try tabs.active().?.input.appendSlice(gpa, "printf '\\033[?1034h\\033[?1034l'; echo hi\r");
     try pump_until(&runtime, &tabs, options, "\nhi", .running);
+}
+
+test "Terminal runtime: wait for exit when PTY hangs up before reap" {
+    // skip: PTY terminal runtime unsupported on this OS.
+    if (!supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var folder = testing.tmpDir(.{});
+    defer folder.cleanup();
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try folder.dir.realPath(testing.io, &path);
+    var environ: Environ = .init(gpa);
+    defer environ.deinit();
+    const options: Options = .{ .folder = path[0..len], .environ = &environ, .mode = .headless };
+    var tabs: Tabs = .{ .available = true };
+    defer tabs.deinit(gpa);
+    var runtime: TerminalRuntime = .{};
+    defer runtime.deinit(gpa);
+    try tabs.open();
+    tabs.active().?.grid = .{ .columns = 60, .rows = 12 };
+    try pump_until(&runtime, &tabs, options, "ymir$", .running);
+    const pid = runtime.slots[0].process.pid;
+    try tabs.active().?.input.appendSlice(
+        gpa,
+        "echo closing; exec >/dev/null 2>&1; sleep 0.1; exit 3\r",
+    );
+    try pump_until(&runtime, &tabs, options, "\nclosing", .running);
+    // Drive the HUP-before-reap state directly: a pipe with a closed writer reports POLLHUP
+    // immediately while the child has not exited yet.
+    var pipe_fds: [2]std.c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&pipe_fds));
+    _ = std.c.close(pipe_fds[1]);
+    // Keep the real master open until teardown so closing it does not SIGHUP the shell.
+    const orig_master = runtime.slots[0].process.master;
+    defer _ = std.c.close(orig_master);
+    runtime.slots[0].process.master = pipe_fds[0];
+    try pump_until(&runtime, &tabs, options, "\nclosing", .exited);
+    try testing.expectEqual(3, tabs.active().?.state.exited);
+    try expect_reaped(pid);
 }
