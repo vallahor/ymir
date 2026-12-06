@@ -84,7 +84,8 @@ return {text = "bench chain:\n" .. table.concat(tok.round.tails, "\n")}
 
 ## Notes
 
-Start: `net{start = "bench-chain", tokens = {start = {{build = B, bench = C, rounds = 3}}}}`,
+Start: `start{net = TEXT, tokens = {start = {{build = B, bench = C, rounds = 3}}}}`
+(or `start{net_strategy = "bench-chain", tokens = ...}`),
 where B is the build command (for example "zig build -Doptimize=ReleaseFast") and C the bench
 command.
 

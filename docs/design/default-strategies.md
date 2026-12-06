@@ -10,8 +10,9 @@ strategies ship native in the binary), 175 (one actor tree), 176 (one API for ac
 models), 194 (workers are ephemeral), 196 (nets through the workers API) and
 [main merges on fast checks](../lessons/decisions/main-merges-on-fast-checks-gate-runs-after.md).
 
-Lane NS implements `start{net=md|strategy=name}`, the name order session > project > plugin > baked, and
-`docs/workers.md`. This design builds on that and does not change it.
+A worker is a model run or a net run under one API (`start{net = TEXT}` or `start{net_strategy = NAME}`),
+with strategies baked native in the binary and overridden by `project.db` rows or plugins (session > `project.db` > plugin > baked;
+see `docs/workers.md`). This design builds on that and does not change it.
 
 ## 1. What the data shows
 
@@ -72,7 +73,7 @@ The supervisor log adds the failures that a strategy must catch without main:
 | Settings | Layers default, global, project_shared, project, session (`server/src/settings/table.zig:9-31`). Keys are an enum (`server/src/settings/table.zig:210-254`). `checks` and `gate` are project settings (`server/src/settings/table.zig:441-446`). | No key maps a kind to a strategy. |
 | Net handlers | `Handler` bash, check, worker, msg, ask_user, wait, timer, lua (`server/src/nets/handlers.zig:32`). `WorkerArgs` has task, model, scout, scout_skip (`server/src/nets/handlers.zig:132-140`). | No effort: a net cannot say "high for review". |
 | Net blocks | Every guard and block runs through the Lua evaluator (`server/src/nets/engine.zig:542-556`). | Lesson 174 needs native Zig transitions for baked strategies. |
-| Built-in nets | `docs/nets/lane.md` and `docs/nets/integrate.md`, tested in `server/src/nets/builtin_nets_test.zig:335-973`. | Markdown with Lua: examples, not baked defaults. The lane resume starts a new task (`docs/nets/lane.md`, `resume_work`); integrate gates before the merge, against the current decision. |
+| Built-in nets | `docs/orchestration/lane.md` and `docs/orchestration/integrate.md`, tested in `server/src/nets/builtin_nets_test.zig:335-973`. | Markdown with Lua: examples, not baked defaults. The lane resume starts a new task (`docs/orchestration/lane.md`, `resume_work`); integrate gates before the merge, against the current decision. |
 | Planner | Steps have title, brief, notes, skills, criteria, needs, uses; at most 8 steps and 8 criteria (`server/src/workers/planner.zig:16-17,63-76`). | No kind on a step. |
 | Cleanup | The host cleanup receiver `serve_cleanup` (`server/src/host/workers.zig:926`). | Main runs it by hand after a merge (`main-plan-1203.md:197`). |
 
@@ -231,7 +232,7 @@ branch), never text (lesson 140).
 |---|---|---|---|
 | `work` | todo → worked | worker | `exec` route |
 | `accept` | worked → check_ready, blocked | native | status pass, worktree, branch not main, clean |
-| `rework` | worked, rework_budget → worked, rework_budget | msg + wait | status issues and budget left: resume **the same run** with the failed facts (not a new task, unlike `docs/nets/lane.md`) |
+| `rework` | worked, rework_budget → worked, rework_budget | msg + wait | status issues and budget left: resume **the same run** with the failed facts (not a new task, unlike `docs/orchestration/lane.md`) |
 | `route_next`, `restart` | as `solo` | | |
 | `steer` | (drift level 1 event) → steered | msg | one steer mail to the worker |
 | `check` | check_ready → proof_ready, worked | bash | project checks; a failure goes back as issues (uses the rework budget) |
@@ -257,7 +258,7 @@ setting and main delegated the step. Without delegation it stops at `ready`.
 | Variant | Places and transitions | Group policy |
 |---|---|---|
 | `review` | `todo → reviewed → reported`: one read-only worker on `think`, typed verdict `approve` or `changes` with blockers, then the end notice. No worktree writes. | none |
-| `review_panel` | Fan-out of one reviewer per scope (policy, tests, behavior; at most 3), join at the same tip, merge the blockers once each (example `docs/nets/examples/review-fan-out-fan-in.md`). | `one_for_all`: a failed member cancels the others; the panel reports `blocked` |
+| `review_panel` | Fan-out of one reviewer per scope (policy, tests, behavior; at most 3), join at the same tip, merge the blockers once each (example `docs/orchestration/examples/review-fan-out-fan-in.md`). | `one_for_all`: a failed member cancels the others; the panel reports `blocked` |
 
 #### `finding` and `finding_fan` (investigate)
 
@@ -275,10 +276,10 @@ to main as one list in the end notice; the strategy never answers them.
 #### `integrate`
 
 The integration net of [workers-and-nets.md](workers-and-nets.md) (lane 7 there), not
-`docs/nets/integrate.md` as it is: merge the frozen tips in the warm clone, fast checks (`zig build check
+`docs/orchestration/integrate.md` as it is: merge the frozen tips in the warm clone, fast checks (`zig build check
 -Dgui`, `zig fmt --check`, the `-Dfilter` tests of the merged areas), main approves the exact candidate,
 fast-forward, gate after the merge, tag on green, one fix lane per red gate. Disk floor 14 GiB before the
-gate (`docs/nets/integrate.md`, `check_disk`). Route `urgent`; on quota it waits for the reset, it does not
+gate (`docs/orchestration/integrate.md`, `check_disk`). Route `urgent`; on quota it waits for the reset, it does not
 move to Neon.
 
 ### 4.6 The end notice
@@ -323,8 +324,8 @@ A start resolves two things, in this order.
 3. a strategies skill (`strategy_skill`, session, then project): see 6.3;
 4. the baked default of the kind (table 4.4).
 
-**Strategy name → definition.** For `strategy=name` or a name from step 1-4, lane NS implements: a net of
-that name in the session, then the project, then a plugin, then the baked set.
+**Strategy name → definition.** For `net_strategy=name` or a name from step 1-4: a strategy of
+that name in the session, then a `project.db` row, then a plugin, then the baked native set.
 
 `strategy="plain"` is a baked name: one worker, no net, no checks: today's behavior, for a caller that
 orchestrates in codemode. `net=md` (lane NS) starts that net and skips both lookups.

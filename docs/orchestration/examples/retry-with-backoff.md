@@ -56,7 +56,8 @@ return tok.tried.exit ~= 0 and tok.tried.tries >= 5
 
 ## Notes
 
-Start: `net{start = "retry-with-backoff", tokens = {job = {{cmd = "curl -fsS URL", tries = 0}}}}`.
+Start: `start{net = TEXT, tokens = {job = {{cmd = "curl -fsS URL", tries = 0}}}}`
+(or `start{net_strategy = "retry-with-backoff", tokens = ...}`).
 
 An interrupted try (the host stopped while the command ran) has exit -1, so it counts as a failure
 and the net tries again after its delay. Use it only for a command that is safe to run again.

@@ -149,15 +149,15 @@ fn stage_inputs(io: Io, project: []const u8) !void {
     for ([_][]const u8{
         "docs/design/round-table.md",
         "docs/workers.md",
-        "docs/nets/lane.md",
-        "docs/nets/integrate.md",
+        "docs/orchestration/lane.md",
+        "docs/orchestration/integrate.md",
         "server/src/codemode/testdata/match_corpus.lua",
         "server/src/codemode/testdata/match_corpus.stock-5.4.8.expected",
         "server/src/codemode/testdata/registry_pilot.lua",
         "server/src/codemode/testdata/registry_pilot.expected",
     }) |path| try Io.Dir.cwd().copyFile(path, dest, path, io, .{ .make_path = true });
 
-    const examples = "docs/nets/examples";
+    const examples = "docs/orchestration/examples";
     var src = try Io.Dir.cwd().openDir(io, examples, .{ .iterate = true });
     defer src.close(io);
     var out = try dest.createDirPathOpen(io, examples, .{});

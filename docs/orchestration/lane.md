@@ -588,8 +588,8 @@ return {blocked = {{
 
 ## Notes
 
-Start: `net{start = "lane", tokens = {todo = {{lane = "N7", task = T, base = "ba3e7033",
-filter = "nets"}}}}`.
+Start: `start{net_strategy = "lane", tokens = {todo = {{lane = "N7", task = T, base = "ba3e7033",
+filter = "nets"}}}}` (or `start{net = TEXT, tokens = ...}`).
 
 `init` places the guarded counter token `{used = 0, max = 1}` on `resume_budget`, enforcing at
 most one worker resume on `issues`. Every guard inspects typed handler fields (`outcome`, `status`,

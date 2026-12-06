@@ -589,7 +589,7 @@ fn run_example(
     tokens: []const engine.StartToken,
     sent: *[]const u8,
 ) !engine.Run {
-    const path = try std.fs.path.join(arena, &.{ "docs/nets/examples", name });
+    const path = try std.fs.path.join(arena, &.{ "docs/orchestration/examples", name });
     const text = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, arena, .limited(65536));
     var run = switch (try engine.start(gpa, arena, db, "R", text, tokens, "sup:s1", START_MS)) {
         .run => |value| value,
@@ -639,7 +639,7 @@ fn run_example(
 }
 
 // no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits)
-// spec: docs/nets/examples/lane-gate-merge.md:7 (it ends in merged or in blocked)
+// spec: docs/orchestration/examples/lane-gate-merge.md:7 (it ends in merged or in blocked)
 test "nets engine: the lane-gate-merge and review-fan-out-fan-in examples run to their end" {
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);

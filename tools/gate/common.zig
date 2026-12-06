@@ -363,5 +363,5 @@ test "join and dir_name follow the script library" {
     defer gpa.free(joined);
     try std.testing.expectEqualStrings("docs/wire.md", joined);
     try std.testing.expectEqualStrings(".", dir_name("README.md"));
-    try std.testing.expectEqualStrings("docs/nets", dir_name("docs/nets/a.md"));
+    try std.testing.expectEqualStrings("docs/orchestration", dir_name("docs/orchestration/a.md"));
 }
