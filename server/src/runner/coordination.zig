@@ -17655,14 +17655,20 @@ test "runner coordination: workflow_call patch route and action texts" {
         "{\"action\":\"patch\",\"run\":\"\",\"code\":\"return 1\"}",
     );
     try testing.expect(empty_run.failed);
-    try testing.expectEqualStrings("workflow.patch: run must be a non-empty string", empty_run.text);
+    try testing.expectEqualStrings(
+        "workflow.patch: run must be a non-empty string",
+        empty_run.text,
+    );
 
     const bad_run = try coordination.workflow_call(
         arena,
         "{\"action\":\"patch\",\"run\":7,\"code\":\"return 1\"}",
     );
     try testing.expect(bad_run.failed);
-    try testing.expectEqualStrings("workflow.patch: run must be a non-empty string", bad_run.text);
+    try testing.expectEqualStrings(
+        "workflow.patch: run must be a non-empty string",
+        bad_run.text,
+    );
 
     const no_code = try coordination.workflow_call(
         arena,
