@@ -1065,3 +1065,43 @@ test "session: items pages back from the snapshot cursor to the first item, by l
     try testing.expectEqual(0, none.items.len);
     try testing.expectEqual(0, none.next);
 }
+
+test "session: read_subscribe waits out a brief exclusive lock on session.db" {
+    var dir: TestDir = try .init();
+    defer dir.deinit();
+    const path = try dir.db("s_lock");
+    defer testing.allocator.free(path);
+    var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_lock", T0);
+    defer writer.close();
+
+    // Hold an exclusive DB lock longer than READ_ONLY_BUSY_TIMEOUT_MS (50 ms).
+    try writer.db.exec("PRAGMA locking_mode = EXCLUSIVE");
+    try writer.db.exec("BEGIN EXCLUSIVE");
+    try writer.db.exec("UPDATE meta SET title = 'locked'");
+    const Holder = struct {
+        db: *store.Db,
+        fn release(self: *@This()) void {
+            testing.io.sleep(.fromMilliseconds(150), .awake) catch |err| {
+                std.log.warn("session lock sleep: {t}", .{err});
+                return;
+            };
+            self.db.exec("COMMIT") catch |err|
+                std.log.warn("session lock commit: {t}", .{err});
+            self.db.exec("PRAGMA locking_mode = NORMAL") catch |err|
+                std.log.warn("session lock mode: {t}", .{err});
+            self.db.exec("SELECT 1 FROM meta LIMIT 1") catch |err|
+                std.log.warn("session lock read: {t}", .{err});
+        }
+    };
+    var holder: Holder = .{ .db = &writer.db };
+    const thread = try std.Thread.spawn(.{}, Holder.release, .{&holder});
+    defer thread.join();
+
+    var result = try session.read_subscribe(
+        testing.allocator,
+        .{ .db_path = path, .session = "s_lock", .project_id = "p_1" },
+    );
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(session.Failure.none, result.failure);
+    try testing.expect(std.mem.find(u8, result.snapshot, "\"title\":\"locked\"") != null);
+}

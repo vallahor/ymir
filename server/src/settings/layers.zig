@@ -2402,7 +2402,8 @@ test "settings backends: validates path and max_children, merges layers, and ref
         testing.allocator,
         setting,
         "{\"claude-code\":{\"path\":\"/opt/homebrew/bin/claude\",\"max_children\":6}," ++
-            "\"antigravity\":{\"path\":\"~/.local/bin/agy\",\"max_children\":2}}",
+            "\"antigravity\":{\"path\":\"~/.local/bin/agy\",\"max_children\":2}," ++
+            "\"codex\":{\"path\":\"/usr/local/bin/codex\",\"max_children\":4}}",
     ));
 
     // Refuses arbitrary argv, unknown sub-keys, unknown backend ids, relative paths, and 0 cap.
@@ -2419,7 +2420,7 @@ test "settings backends: validates path and max_children, merges layers, and ref
     try testing.expect(!try valid(
         testing.allocator,
         setting,
-        "{\"codex\":{\"path\":\"/usr/local/bin/codex\"}}",
+        "{\"unknown-backend\":{\"path\":\"/usr/local/bin/unknown\"}}",
     ));
     try testing.expect(!try valid(
         testing.allocator,
