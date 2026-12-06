@@ -105,6 +105,7 @@ pub const Name = enum {
     worker_look,
     coord,
     read_link,
+    workflow,
 };
 
 /// The tools that give a helper's data as JSON text (db{} and query{}, search{}, lessons{}
@@ -464,6 +465,17 @@ pub const TOOLS = [_]Tool{
         .strict = true,
     },
     .{
+        .name = "workflow",
+        .description = "Start or resume a durable workflow run (action: run or resume).",
+        .schema_json = "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{" ++
+            "\"action\":{\"type\":\"string\",\"enum\":[\"run\",\"resume\"]}," ++
+            "\"code\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}," ++
+            "\"args\":{},\"ref\":{\"type\":\"string\"}}}",
+        .effect = .agents,
+        .fields = &.{ "action", "code", "name", "args", "ref" },
+        .strict = true,
+    },
+    .{
         .name = "approval",
         .description = "Answer a worker's ask that ymir handed to you ([ymir approval item] " ++
             "#id): allow or deny, with a note.",
@@ -693,6 +705,12 @@ pub const Control = struct {
         args_json: []const u8,
     ) Allocator.Error!Result = null,
 
+    workflow_fn: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        args_json: []const u8,
+    ) Allocator.Error!Result = null,
+
     decisions_fn: ?*const fn (
         context: *anyopaque,
         arena: Allocator,
@@ -829,6 +847,7 @@ pub fn call(
         .worker_look,
         .coord,
         .read_link,
+        .workflow,
         => null,
     };
     if (form) |start_form| {
@@ -950,6 +969,10 @@ fn dispatch(
             try coordinator.runs_dir(arena),
             args_json,
         ),
+        .workflow => if (coordinator.control.workflow_fn) |wf|
+            wf(coordinator.control.context, arena, args_json)
+        else
+            .{ .text = "workflow: not available in this server yet", .failed = true },
     };
 }
 
@@ -976,7 +999,7 @@ fn may_start(coordinator: *Coordinator, arena: Allocator) error{ Refused, OutOfM
                 "workers",
             .{},
         ),
-        .main, .orchestrator, .worker, .reviewer, .specialist => {},
+        .main, .orchestrator, .worker, .reviewer, .specialist, .workflow => {},
     }
 }
 
@@ -1045,7 +1068,7 @@ fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallE
             "consult: a consultant asks no consultant (no recursion)",
             .{},
         ),
-        .main, .orchestrator, .worker, .reviewer, .specialist => {},
+        .main, .orchestrator, .worker, .reviewer, .specialist, .workflow => {},
     }
     const question = std.mem.trim(u8, args.question, " \t\r\n");
     if (question.len == 0) return coordinator.refuse(arena, "consult: the question is empty", .{});
@@ -1261,7 +1284,7 @@ fn start_metadata(arena: Allocator, given: ?std.json.Value) Allocator.Error!?Dec
                 const parsed = run_module.Role.parse_alias(field.string) catch return null;
                 switch (parsed) {
                     .worker, .orchestrator => declared.role = parsed,
-                    .main, .oracle, .consultant, .reviewer, .specialist => return null,
+                    .main, .oracle, .consultant, .reviewer, .specialist, .workflow => return null,
                 }
             },
             .specialty => {
@@ -1306,7 +1329,7 @@ pub fn worker_start(
     };
 }
 
-fn new_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
+pub fn new_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
     coordinator.counter += 1;
     var hasher: std.hash.Wyhash = .init(coordinator.seed);
     hasher.update(std.mem.asBytes(&coordinator.counter));

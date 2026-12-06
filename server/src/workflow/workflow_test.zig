@@ -8,6 +8,7 @@ const workers_db = @import("../workers/db.zig");
 const run_module = @import("../workers/run.zig");
 const Scheduler = @import("../workers/scheduler.zig");
 const lifetime = @import("../workers/lifetime.zig");
+const requests = @import("../workers/requests.zig");
 const journal = @import("journal.zig");
 const runtime = @import("runtime.zig");
 
@@ -115,7 +116,7 @@ test "workflow run: Run encodes and decodes role=.workflow and workflow fields" 
     try testing.expectEqualStrings("{\"env\":\"prod\"}", back.workflow_args);
 }
 
-test "workflow W1.1: replay after restart does not rerun done steps and retries cut step as attempt 2" {
+test "workflow W1.1: replay after restart skips done steps and retries cut step" {
     var rig = try Rig.init();
     defer rig.deinit();
     const gpa = testing.allocator;
@@ -150,21 +151,39 @@ test "workflow W1.1: replay after restart does not rerun done steps and retries 
     const State = struct {
         starts: u32 = 0,
         checks: u32 = 0,
-        fn start_child(ctx: *anyopaque, _: std.mem.Allocator, spec: runtime.ChildSpec) ![]const u8 {
+        fn start_child(
+            ctx: *anyopaque,
+            _: std.mem.Allocator,
+            spec: runtime.ChildSpec,
+        ) runtime.CallbackError![]const u8 {
             const st: *@This() = @ptrCast(@alignCast(ctx));
             st.starts += 1;
             return spec.id;
         }
-        fn lookup_child(_: *anyopaque, _: std.mem.Allocator, _: []const u8) !?runtime.ChildStatus {
+        fn lookup_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!?runtime.ChildStatus {
             return null;
         }
-        fn list_children(_: *anyopaque, _: std.mem.Allocator) ![]const runtime.ChildStatus {
+        fn list_children(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.ChildStatus {
             return &.{};
         }
-        fn read_mail(_: *anyopaque, _: std.mem.Allocator) ![]const runtime.MailItem {
+        fn read_mail(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.MailItem {
             return &.{};
         }
-        fn run_check(ctx: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !journal.Outcome {
+        fn run_check(
+            ctx: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!journal.Outcome {
             const st: *@This() = @ptrCast(@alignCast(ctx.?));
             st.checks += 1;
             return .{ .done = "{\"ok\":true}" };
@@ -328,7 +347,8 @@ test "workflow W1.5: replay divergence ends run failed with exact divergence tex
     const wf_idx = try s.start(wf);
     try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
     try testing.expectEqualStrings(
-        "workflow: the replay diverged at step 1: the journal has sleep and the program called start",
+        "workflow: the replay diverged at step 1: " ++
+            "the journal has sleep and the program called start",
         s.actor.get(wf_idx).@"error",
     );
 }
@@ -360,7 +380,7 @@ test "workflow W1.6: tools.bash is unknown global and busy loop hits budget text
     try testing.expectEqualStrings(runtime.BUDGET_TEXT, s.actor.get(idx2).@"error");
 }
 
-test "workflow W1.7: host auto-resume wakes workflow at recover when child ended while host was down" {
+test "workflow W1.7: host auto-resume wakes workflow at recover after offline end" {
     var rig = try Rig.init();
     defer rig.deinit();
     const gpa = testing.allocator;
@@ -510,4 +530,52 @@ test "workflow W1.10: purge keeps children of a live workflow run" {
         var mut = c;
         mut.deinit(gpa);
     }
+}
+
+test "workflow W1.11: requests.serve resolves workflow resume by name and returns run id" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000011";
+    const wf = try make_workflow(
+        owner,
+        "session:s1",
+        "by-name-req",
+        \\local m = state.mail{}
+        \\if #m == 0 then error("not yet") end
+        \\return m[1].text
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+
+    _ = try workers_db.mail_send(rig.t.db, .{
+        .event_kind = .message,
+        .sender = "session:s1",
+        .recipient = owner,
+        .text = "proceed",
+    }, 10_200);
+
+    const seq = try requests.send(
+        rig.t.db,
+        gpa,
+        "session:s1",
+        .{ .kind = .@"resume", .id = "by-name-req", .text = "resume" },
+        10_300,
+    );
+    const key = try workers_db.control_key(gpa, seq);
+    defer gpa.free(key);
+    _ = try requests.serve(&s);
+    const reply_raw = (try workers_db.reply_row_take(rig.t.db, gpa, key)).?;
+    defer gpa.free(reply_raw);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const reply = try requests.parse_reply(arena.allocator(), reply_raw);
+    try testing.expect(reply.ok);
+    try testing.expectEqualStrings(owner, reply.id);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("proceed", s.actor.get(wf_idx).result);
 }

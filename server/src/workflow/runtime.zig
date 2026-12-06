@@ -56,6 +56,8 @@ pub const MailItem = struct {
     at: i64 = 0,
 };
 
+pub const CallbackError = error{ OutOfMemory, Failed };
+
 pub const VerbHandler = struct {
     verb: journal.Verb,
     name: []const u8,
@@ -63,16 +65,30 @@ pub const VerbHandler = struct {
         ctx: ?*anyopaque,
         arena: Allocator,
         input_json: []const u8,
-    ) anyerror!journal.Outcome,
+    ) CallbackError!journal.Outcome,
     ctx: ?*anyopaque = null,
 };
 
 pub const Callbacks = struct {
     ctx: *anyopaque,
-    start_child: *const fn (ctx: *anyopaque, arena: Allocator, spec: ChildSpec) anyerror![]const u8,
-    lookup_child: *const fn (ctx: *anyopaque, arena: Allocator, id: []const u8) anyerror!?ChildStatus,
-    list_children: *const fn (ctx: *anyopaque, arena: Allocator) anyerror![]const ChildStatus,
-    read_mail: *const fn (ctx: *anyopaque, arena: Allocator) anyerror![]const MailItem,
+    start_child: *const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        spec: ChildSpec,
+    ) CallbackError![]const u8,
+    lookup_child: *const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        id: []const u8,
+    ) CallbackError!?ChildStatus,
+    list_children: *const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+    ) CallbackError![]const ChildStatus,
+    read_mail: *const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+    ) CallbackError![]const MailItem,
 };
 
 pub const Wait = struct {
@@ -133,7 +149,13 @@ const Runtime = struct {
         return .{ .ctx = rt, .vtable = &HOST_VTABLE };
     }
 
-    fn trigger_suspend(rt: *Runtime, ev: *Eval, kind: run_module.WaitKind, arg: []const u8, until_ms: i64) LuaError {
+    fn trigger_suspend(
+        rt: *Runtime,
+        ev: *Eval,
+        kind: run_module.WaitKind,
+        arg: []const u8,
+        until_ms: i64,
+    ) LuaError {
         if (rt.suspend_wait) |old| rt.gpa.free(old.arg);
         rt.suspend_wait = .{
             .kind = kind,
@@ -144,11 +166,18 @@ const Runtime = struct {
         return lua_eval.throw(ev, "workflow suspended");
     }
 
-    fn trigger_divergence(rt: *Runtime, ev: *Eval, step_n: u32, have: journal.Verb, called: journal.Verb) LuaError {
+    fn trigger_divergence(
+        rt: *Runtime,
+        ev: *Eval,
+        step_n: u32,
+        have: journal.Verb,
+        called: journal.Verb,
+    ) LuaError {
         if (rt.divergence) |old| rt.gpa.free(old);
         rt.divergence = try std.fmt.allocPrint(
             rt.gpa,
-            "workflow: the replay diverged at step {d}: the journal has {s} and the program called {s}",
+            "workflow: the replay diverged at step {d}: " ++
+                "the journal has {s} and the program called {s}",
             .{ step_n, @tagName(have), @tagName(called) },
         );
         ev.stopped = true;
@@ -263,13 +292,15 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]
         .code
     else
         run_module.TaskKind.parse(kind_str) catch {
-            return lua_eval.throw(ev, try ev.arena.print("subagent.start: unknown kind '{s}'", .{kind_str}));
+            const msg = try ev.arena.print("subagent.start: unknown kind '{s}'", .{kind_str});
+            return lua_eval.throw(ev, msg);
         };
 
     const input_json = try encode_input(ev, args);
     const step_choice = try rt.next_step(ev, .start, input_json);
 
-    const ref: journal.StepRef, const attempt: u32, const existing_child: []const u8 = switch (step_choice) {
+    const StartStep = struct { journal.StepRef, u32, []const u8 };
+    const ref, const attempt, const existing_child = @as(StartStep, switch (step_choice) {
         .existing => |step| switch (step.state) {
             .done, .failed => {
                 const res = try decode_json_value(ev, step.result orelse "{}");
@@ -282,7 +313,7 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]
             },
         },
         .created => |r| .{ r, 1, "" },
-    };
+    });
 
     var id_buf: [19]u8 = undefined;
     var req_buf: [48]u8 = undefined;
@@ -308,7 +339,9 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]
         );
         journal.journal_end(rt.opts.db, ref, .{
             .failed = .{ .cause = .@"error", .result = err_json },
-        }, rt.opts.now_ms) catch {};
+        }, rt.opts.now_ms) catch |end_err| {
+            std.log.warn("workflow: journal_end on start failure failed: {t}", .{end_err});
+        };
         return lua_eval.throw(ev, try ev.arena.print("subagent.start failed: {t}", .{err}));
     };
 
@@ -365,7 +398,11 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
     var statuses: std.ArrayList(ChildStatus) = .empty;
     if (wanted.items.len > 0) {
         for (wanted.items) |id| {
-            const st = rt.opts.callbacks.lookup_child(rt.opts.callbacks.ctx, ev.arena, id) catch |err| {
+            const st = rt.opts.callbacks.lookup_child(
+                rt.opts.callbacks.ctx,
+                ev.arena,
+                id,
+            ) catch |err| {
                 return lua_eval.throw(ev, try ev.arena.print("wait lookup failed: {t}", .{err}));
             };
             if (st) |status| {
@@ -374,7 +411,11 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
                 }
                 try statuses.append(ev.arena, status);
             } else {
-                try statuses.append(ev.arena, .{ .id = id, .state = .died, .@"error" = "not found" });
+                try statuses.append(ev.arena, .{
+                    .id = id,
+                    .state = .died,
+                    .@"error" = "not found",
+                });
             }
         }
     } else {
@@ -439,7 +480,11 @@ fn binding_sleep(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Val
         return rt.trigger_suspend(ev, .timer, "", until_ms);
     }
 
-    const result_json = try std.fmt.allocPrint(ev.arena, "{{\"ok\":true,\"until_ms\":{d}}}", .{until_ms});
+    const result_json = try std.fmt.allocPrint(
+        ev.arena,
+        "{{\"ok\":true,\"until_ms\":{d}}}",
+        .{until_ms},
+    );
     journal.journal_end(rt.opts.db, ref, .{ .done = result_json }, rt.opts.now_ms) catch |err| {
         return lua_eval.throw(ev, try ev.arena.print("workflow journal_end error: {t}", .{err}));
     };
@@ -456,12 +501,17 @@ fn binding_state_mail(ev: *Eval, _: []const Value, _: FuncId) LuaError![]const V
     for (items, 0..) |m, i| {
         const entry = try lua_value.new_table(&ev.o, ev.arena, 0, .none);
         try lua_value.raw_set_str(&ev.o, ev.arena, entry, "id", lua_value.int_value(m.id));
-        try lua_value.raw_set_str(&ev.o, ev.arena, entry, "sender", try lua_value.str_copy(&ev.o, ev.arena, m.sender));
-        try lua_value.raw_set_str(&ev.o, ev.arena, entry, "text", try lua_value.str_copy(&ev.o, ev.arena, m.text));
-        try lua_value.raw_set_str(&ev.o, ev.arena, entry, "kind", try lua_value.str_copy(&ev.o, ev.arena, m.kind));
-        try lua_value.raw_set_str(&ev.o, ev.arena, entry, "run", try lua_value.str_copy(&ev.o, ev.arena, m.run));
+        const sender_s = try lua_value.str_copy(&ev.o, ev.arena, m.sender);
+        const text_s = try lua_value.str_copy(&ev.o, ev.arena, m.text);
+        const kind_s = try lua_value.str_copy(&ev.o, ev.arena, m.kind);
+        const run_s = try lua_value.str_copy(&ev.o, ev.arena, m.run);
+        try lua_value.raw_set_str(&ev.o, ev.arena, entry, "sender", sender_s);
+        try lua_value.raw_set_str(&ev.o, ev.arena, entry, "text", text_s);
+        try lua_value.raw_set_str(&ev.o, ev.arena, entry, "kind", kind_s);
+        try lua_value.raw_set_str(&ev.o, ev.arena, entry, "run", run_s);
         try lua_value.raw_set_str(&ev.o, ev.arena, entry, "at", lua_value.int_value(m.at));
-        try lua_value.raw_set(&ev.o, ev.arena, arr, lua_value.int_value(@intCast(i + 1)), lua_value.table_value(entry));
+        const idx_v = lua_value.int_value(@intCast(i + 1));
+        try lua_value.raw_set(&ev.o, ev.arena, arr, idx_v, lua_value.table_value(entry));
     }
     return lua_lib.ret1(ev, lua_value.table_value(arr));
 }
@@ -486,16 +536,19 @@ fn binding_pluggable_verb(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
             .pending, .running => blk: {
                 const r: journal.StepRef = .{ .run = rt.opts.owner, .n = step.n };
                 if (step.attempt >= MAX_ATTEMPTS) {
-                    const fail_json = "{\"ok\":false,\"error\":\"step exceeded max attempts after host restart\"}";
+                    const fail_json =
+                        "{\"ok\":false,\"error\":\"step exceeded max attempts after host restart\"}";
                     journal.journal_end(rt.opts.db, r, .{
                         .failed = .{ .cause = .host_restart, .result = fail_json },
                     }, rt.opts.now_ms) catch |err| {
-                        return lua_eval.throw(ev, try ev.arena.print("workflow journal_end error: {t}", .{err}));
+                        const msg = try ev.arena.print("workflow journal_end error: {t}", .{err});
+                        return lua_eval.throw(ev, msg);
                     };
                     return lua_lib.ret1(ev, try decode_json_value(ev, fail_json));
                 }
                 _ = journal.journal_retry(rt.opts.db, r, rt.opts.now_ms) catch |err| {
-                    return lua_eval.throw(ev, try ev.arena.print("workflow journal_retry error: {t}", .{err}));
+                    const msg = try ev.arena.print("workflow journal_retry error: {t}", .{err});
+                    return lua_eval.throw(ev, msg);
                 };
                 break :blk r;
             },
@@ -511,7 +564,9 @@ fn binding_pluggable_verb(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
         );
         journal.journal_end(rt.opts.db, ref, .{
             .failed = .{ .cause = .@"error", .result = fail_json },
-        }, rt.opts.now_ms) catch {};
+        }, rt.opts.now_ms) catch |end_err| {
+            std.log.warn("workflow: journal_end on verb failure failed: {t}", .{end_err});
+        };
         return lua_lib.ret1(ev, try decode_json_value(ev, fail_json));
     };
     journal.journal_end(rt.opts.db, ref, outcome, rt.opts.now_ms) catch |err| {
@@ -571,7 +626,8 @@ pub fn replay(gpa: Allocator, opts: Options) error{OutOfMemory}!Result {
     var step_arena: std.heap.ArenaAllocator = .init(gpa);
     defer step_arena.deinit();
     const steps = journal.journal_load(opts.db, step_arena.allocator(), opts.owner) catch |err| {
-        return .{ .failed = try std.fmt.allocPrint(gpa, "workflow journal load failed: {t}", .{err}) };
+        const msg = try std.fmt.allocPrint(gpa, "workflow journal load failed: {t}", .{err});
+        return .{ .failed = msg };
     };
 
     var rt: Runtime = .{
@@ -590,7 +646,8 @@ pub fn replay(gpa: Allocator, opts: Options) error{OutOfMemory}!Result {
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            return .{ .failed = try std.fmt.allocPrint(gpa, "workflow runtime error: {t}", .{err}) };
+            const msg = try std.fmt.allocPrint(gpa, "workflow runtime error: {t}", .{err});
+            return .{ .failed = msg };
         },
     };
 

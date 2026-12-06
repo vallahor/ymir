@@ -192,6 +192,7 @@ pub fn open(
                 .seed_fn = seed_context,
                 .claim_fn = native_claim,
                 .worker_fn = native_worker,
+                .workflow_fn = native_workflow,
                 .msg_fn = native_msg,
                 .decisions_fn = decisions,
                 .ask_user_fn = native_ask_user,
@@ -411,6 +412,7 @@ fn owner_helper_call(
         .backlog => coordination.backlog_call(arena, args_json),
         .branch => coordination.branch_call(arena, args_json),
         .request => coordination.request_call(arena, args_json),
+        .workflow => coordination.workflow_call(arena, args_json),
         .search, .lessons, .lesson => coordination.lessons_call(arena, helper, args_json),
         else => .{ .text = try arena.print(
             "{t}: not available in this server yet",
@@ -711,7 +713,7 @@ fn native_claim(
     const caller = coordination.coordinator.caller;
     switch (caller.role) {
         .consultant, .oracle => return .{ .text = "claim refused: read-only role", .failed = true },
-        .main, .orchestrator, .worker, .reviewer, .specialist => {},
+        .main, .orchestrator, .worker, .reviewer, .specialist, .workflow => {},
     }
     switch (args.action) {
         .claim => {
@@ -779,7 +781,7 @@ fn claim(
             .text = "claim refused: an oracle only answers the workers' calls",
             .failed = true,
         },
-        .main, .orchestrator, .worker, .reviewer, .specialist => {},
+        .main, .orchestrator, .worker, .reviewer, .specialist, .workflow => {},
     }
     const args = std.json.parseFromSliceLeaky(
         ClaimArgs,
@@ -3906,7 +3908,7 @@ fn worker(
                 .text = "worker model: a consultant or oracle commands no workers",
                 .failed = true,
             },
-            .main, .orchestrator, .worker, .reviewer, .specialist => {},
+            .main, .orchestrator, .worker, .reviewer, .specialist, .workflow => {},
         }
         if (args.model) |given| {
             model = std.mem.trim(u8, given, " \t\r\n");
@@ -4152,7 +4154,7 @@ fn done(
             .text = "report{}: only a worker run reports a result; this session is not one.",
             .failed = true,
         },
-        .orchestrator, .worker, .reviewer, .specialist, .consultant => {},
+        .orchestrator, .worker, .reviewer, .specialist, .consultant, .workflow => {},
     }
     const args = parse_args(DoneArgs, arena, args_json) catch |err|
         return bad_args(arena, helper, err);
@@ -7996,6 +7998,162 @@ fn seed_context(context: *anyopaque, arena: Allocator, id: []const u8) Coordinat
     errdefer db.rollback();
     _ = try oracle_seed.write_context(arena, source, db, coordination.clock.wall_ms());
     try db.commit();
+}
+
+fn native_workflow(
+    context: *anyopaque,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    return coordination_of(context).workflow_call(arena, args_json);
+}
+
+const WorkflowAction = enum { run, @"resume" };
+
+/// Coordination route for `workflow.run{code=, name=?, args=?}`, `workflow.resume{ref=}`,
+/// and native `workflow{action="run"|"resume", ...}`.
+pub fn workflow_call(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    const parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        args_json,
+        .{},
+    ) catch return .{ .text = "workflow: invalid JSON arguments", .failed = true };
+    if (parsed != .object) return .{
+        .text = "workflow: arguments must be an object",
+        .failed = true,
+    };
+    const obj = parsed.object;
+    const action_val = obj.get("action") orelse return .{
+        .text = "workflow: action is required (run or resume)",
+        .failed = true,
+    };
+    if (action_val != .string) return .{
+        .text = "workflow: action must be a string",
+        .failed = true,
+    };
+    const action = std.meta.stringToEnum(WorkflowAction, action_val.string) orelse return .{
+        .text = "workflow: action must be run or resume",
+        .failed = true,
+    };
+
+    switch (action) {
+        .run => {
+            const code_val = obj.get("code") orelse return .{
+                .text = "workflow.run: code is required",
+                .failed = true,
+            };
+            if (code_val != .string or code_val.string.len == 0) return .{
+                .text = "workflow.run: code must be a non-empty string",
+                .failed = true,
+            };
+            if (code_val.string.len > run_module.WORKFLOW_CODE_MAX) return .{
+                .text = "workflow.run: code exceeds 64 KiB cap",
+                .failed = true,
+            };
+            const name: []const u8 = if (obj.get("name")) |nv| blk: {
+                if (nv != .string) return .{
+                    .text = "workflow.run: name must be a string",
+                    .failed = true,
+                };
+                break :blk nv.string;
+            } else "";
+            const wf_args_json: []const u8 = if (obj.get("args")) |av|
+                try std.json.Stringify.valueAlloc(arena, av, .{})
+            else
+                "";
+
+            var id_buf: [19]u8 = undefined;
+            const id = try arena.dupe(u8, coordination.coordinator.new_id(&id_buf));
+            const wf_run: run_module.Run = .{
+                .role = .workflow,
+                .worktree = false,
+                .id = id,
+                .parent = coordination.coordinator.caller.id,
+                .cwd = coordination.coordinator.caller.cwd,
+                .task = "workflow",
+                .workflow_code = code_val.string,
+                .workflow_name = name,
+                .workflow_args = wf_args_json,
+            };
+            const reply = request(
+                coordination,
+                arena,
+                .{ .kind = .start, .run = wf_run },
+            ) catch |err| {
+                return .{
+                    .text = try arena.print("workflow.run failed: {t}", .{err}),
+                    .failed = true,
+                };
+            };
+            if (!reply.ok) {
+                return .{
+                    .text = if (reply.@"error".len > 0) reply.@"error" else "workflow.run refused",
+                    .failed = true,
+                };
+            }
+            const run_id = if (reply.id.len > 0) reply.id else id;
+            const receipt = if (name.len > 0)
+                try arena.print(
+                    "Started {s} (workflow {s}); its end comes as mail. " ++
+                        "worker{{id=\"{s}\"}}: status; cancel=true: stop.",
+                    .{ run_id, name, run_id },
+                )
+            else
+                try arena.print(
+                    "Started {s} (workflow); its end comes as mail. " ++
+                        "worker{{id=\"{s}\"}}: status; cancel=true: stop.",
+                    .{ run_id, run_id },
+                );
+            const details = try std.json.Stringify.valueAlloc(
+                arena,
+                .{ .run = run_id, .text = receipt },
+                .{},
+            );
+            return .{ .text = receipt, .details_json = details };
+        },
+        .@"resume" => {
+            const ref_val = obj.get("ref") orelse return .{
+                .text = "workflow.resume: ref is required",
+                .failed = true,
+            };
+            if (ref_val != .string or ref_val.string.len == 0) return .{
+                .text = "workflow.resume: ref must be a non-empty string",
+                .failed = true,
+            };
+            const reply = request(coordination, arena, .{
+                .kind = .@"resume",
+                .id = ref_val.string,
+                .text = "resume",
+            }) catch |err| {
+                return .{
+                    .text = try arena.print("workflow.resume failed: {t}", .{err}),
+                    .failed = true,
+                };
+            };
+            if (!reply.ok) {
+                return .{
+                    .text = if (reply.@"error".len > 0)
+                        reply.@"error"
+                    else
+                        "workflow.resume refused",
+                    .failed = true,
+                };
+            }
+            const run_id = if (reply.id.len > 0) reply.id else ref_val.string;
+            const receipt = try arena.print("Resumed {s}.", .{run_id});
+            const details = try std.json.Stringify.valueAlloc(
+                arena,
+                .{ .run = run_id, .text = receipt },
+                .{},
+            );
+            return .{ .text = receipt, .details_json = details };
+        },
+    }
 }
 
 /// Writes the request row, rings the host and waits for the reply row.

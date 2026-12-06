@@ -341,7 +341,8 @@ fn handle(
         .cancel, .pause, .@"resume" => {
             // A live row that no entry holds is adopted first, not refused.
             const found = if (request.kind == .@"resume")
-                try scheduler.find_for_resume(request.id)
+                (try scheduler.find_for_resume(request.id)) orelse
+                    (try scheduler.find_workflow_ref(request.id))
             else
                 try scheduler.find_or_adopt(request.id);
             const index = found orelse return .{ .ok = false, .@"error" = "no such run" };
@@ -385,7 +386,8 @@ fn handle(
                 },
                 else => unreachable,
             }
-            return .{ .ok = true, .id = request.id };
+            const resolved_id = try arena.dupe(u8, scheduler.actor.get(index).id);
+            return .{ .ok = true, .id = resolved_id };
         },
         .model => {
             if (request.model.len > 0) {

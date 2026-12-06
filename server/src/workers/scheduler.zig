@@ -2581,7 +2581,7 @@ fn has_live_workflow_name(scheduler: *Scheduler, name: []const u8) Error!bool {
     return try stmt.step();
 }
 
-/// Resolves a workflow reference (run id or workflow name) to an actor index, loading from db if needed.
+/// Resolves a workflow reference (run id or workflow name) to an actor index.
 pub fn find_workflow_ref(scheduler: *Scheduler, ref: []const u8) Error!?u32 {
     if (ref.len == 0) return null;
     if (scheduler.actor.find(ref)) |index| {
@@ -2638,13 +2638,26 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         owner: []const u8,
         cwd: []const u8,
 
-        fn start_child(raw: *anyopaque, arena: std.mem.Allocator, spec: workflow_runtime.ChildSpec) anyerror![]const u8 {
+        fn map_err(err: anytype) workflow_runtime.CallbackError {
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.Failed;
+        }
+
+        fn start_child(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            spec: workflow_runtime.ChildSpec,
+        ) workflow_runtime.CallbackError![]const u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             // Idempotent: if the deterministic request_run_id already exists, return it.
             if (self.scheduler.actor.find(spec.id) != null) {
                 return try arena.dupe(u8, spec.id);
             }
-            if (try db_module.run_get(self.scheduler.db, self.scheduler.gpa, spec.id)) |existing| {
+            const loaded = db_module.run_get(
+                self.scheduler.db,
+                self.scheduler.gpa,
+                spec.id,
+            ) catch |e| return map_err(e);
+            if (loaded) |existing| {
                 var mut = existing;
                 mut.deinit(self.scheduler.gpa);
                 return try arena.dupe(u8, spec.id);
@@ -2662,11 +2675,15 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             if (spec.name.len > 0) try child.set(self.scheduler.gpa, "name", spec.name);
             if (spec.model.len > 0) try child.set(self.scheduler.gpa, "model", spec.model);
             if (spec.group.len > 0) try child.set(self.scheduler.gpa, "group", spec.group);
-            _ = try self.scheduler.start(child);
+            _ = self.scheduler.start(child) catch |e| return map_err(e);
             return try arena.dupe(u8, spec.id);
         }
 
-        fn lookup_child(raw: *anyopaque, arena: std.mem.Allocator, id: []const u8) anyerror!?workflow_runtime.ChildStatus {
+        fn lookup_child(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            id: []const u8,
+        ) workflow_runtime.CallbackError!?workflow_runtime.ChildStatus {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (self.scheduler.actor.find(id)) |ci| {
                 const r = self.scheduler.actor.get(ci);
@@ -2677,8 +2694,13 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                     .@"error" = try arena.dupe(u8, r.@"error"),
                 };
             }
-            if (try db_module.run_get(self.scheduler.db, self.scheduler.gpa, id)) |loaded| {
-                var r = loaded;
+            const loaded = db_module.run_get(
+                self.scheduler.db,
+                self.scheduler.gpa,
+                id,
+            ) catch |e| return map_err(e);
+            if (loaded) |found| {
+                var r = found;
                 defer r.deinit(self.scheduler.gpa);
                 return .{
                     .id = try arena.dupe(u8, r.id),
@@ -2690,7 +2712,10 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             return null;
         }
 
-        fn list_children(raw: *anyopaque, arena: std.mem.Allocator) anyerror![]const workflow_runtime.ChildStatus {
+        fn list_children(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+        ) workflow_runtime.CallbackError![]const workflow_runtime.ChildStatus {
             const self: *@This() = @ptrCast(@alignCast(raw));
             var list: std.ArrayList(workflow_runtime.ChildStatus) = .empty;
             for (self.scheduler.actor.entries.items) |entry| {
@@ -2705,16 +2730,19 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             return list.items;
         }
 
-        fn read_mail(raw: *anyopaque, arena: std.mem.Allocator) anyerror![]const workflow_runtime.MailItem {
+        fn read_mail(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+        ) workflow_runtime.CallbackError![]const workflow_runtime.MailItem {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            var stmt = try self.scheduler.db.prepare(
+            var stmt = self.scheduler.db.prepare(
                 "SELECT id, sender, text, coalesce(kind, ''), coalesce(run, ''), at " ++
                     "FROM mail WHERE recipient = ?1 ORDER BY id ASC LIMIT 256",
-            );
+            ) catch |e| return map_err(e);
             defer stmt.finalize();
-            try stmt.bind_text(1, self.owner);
+            stmt.bind_text(1, self.owner) catch |e| return map_err(e);
             var list: std.ArrayList(workflow_runtime.MailItem) = .empty;
-            while (try stmt.step()) {
+            while (stmt.step() catch |e| return map_err(e)) {
                 try list.append(arena, .{
                     .id = stmt.column_int(0),
                     .sender = try arena.dupe(u8, stmt.column_text(1)),
@@ -2744,11 +2772,17 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         },
     }) catch |err| {
         var buf: [96]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "workflow replay failed: {t}", .{err}) catch "workflow replay failed";
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "workflow replay failed: {t}",
+            .{err},
+        ) catch "workflow replay failed";
         scheduler.send(.{ .turn_ended = .{
             .run = index,
             .end = .{ .failed = .{ .cause = .other, .@"error" = msg } },
-        } }) catch {};
+        } }) catch |send_err| {
+            std.log.warn("workers: workflow fail notice for {s} failed: {t}", .{ owner, send_err });
+        };
         return;
     };
     defer outcome.deinit(gpa);

@@ -90,7 +90,7 @@ pub const Outcome = union(enum) {
     },
 };
 
-pub fn ensure(db: Db) (sqlite.Error || store.OpenError)!void {
+pub fn ensure(db: Db) Error!void {
     var refusal: store.Refusal = .{};
     try store.ensure(db, schema.in_place.workflow_step, &refusal);
 }

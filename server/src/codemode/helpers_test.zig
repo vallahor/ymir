@@ -3065,6 +3065,33 @@ test "codemode helpers: the coordination helpers bind through the interface pass
             "it\",\"worktree\":false}",
         desk.seen,
     );
+    // workflow.run and workflow.resume route through coordination helper .workflow.
+    const wf_run = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "local r = workflow.run{code='return 1', name='deploy', args={env='prod'}} return r.id",
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(!wf_run.failed);
+    try testing.expectEqualStrings(
+        "workflow " ++
+            "{\"action\":\"run\",\"args\":{\"env\":\"prod\"}," ++
+            "\"code\":\"return 1\",\"name\":\"deploy\"}",
+        desk.seen,
+    );
+    const wf_res = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "local r = workflow.resume{ref='deploy'} return r.id",
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(!wf_res.failed);
+    try testing.expectEqualStrings(
+        "workflow {\"action\":\"resume\",\"ref\":\"deploy\"}",
+        desk.seen,
+    );
 }
 
 test "codemode helpers: worker look checks its arguments and returns data or raises" {

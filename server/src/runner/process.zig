@@ -1363,7 +1363,7 @@ pub fn run(
                         .step = worker_run.?.step,
                     } },
                 },
-                .reviewer, .consultant, .oracle => null,
+                .reviewer, .consultant, .oracle, .workflow => null,
             }
         else
             null,
