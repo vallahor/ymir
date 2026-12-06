@@ -1177,7 +1177,10 @@ fn admit_run(
         const msg = try ev.arena.print("net: unknown run \"{s}\"", .{run_id});
         return fail(ev, from_lua, msg);
     };
-    const address = try ev.arena.print("{s}{s}", .{ Coordinator.NET_PREFIX, run_id });
+    const address = if (std.mem.startsWith(u8, run_id, Coordinator.NET_PREFIX))
+        run_id
+    else
+        try ev.arena.print("{s}{s}", .{ Coordinator.NET_PREFIX, run_id });
     if (runtime.coordinator) |coordinator| {
         if (try coordinator.admit_peer_run(ev.arena, address)) |denied| {
             return fail(ev, from_lua, denied.text);
@@ -1203,7 +1206,10 @@ fn may_list_run(
     from_lua: bool,
 ) LuaFailure!bool {
     if (runtime.coordinator) |coordinator| {
-        const address = try ev.arena.print("{s}{s}", .{ Coordinator.NET_PREFIX, run_id });
+        const address = if (std.mem.startsWith(u8, run_id, Coordinator.NET_PREFIX))
+            run_id
+        else
+            try ev.arena.print("{s}{s}", .{ Coordinator.NET_PREFIX, run_id });
         const access = coordinator.peer_run_access(ev.arena, address) catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
             error.Canceled => return fail(ev, from_lua, "worker: Canceled"),
