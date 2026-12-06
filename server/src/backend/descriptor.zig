@@ -29,6 +29,7 @@ const ENV_ENTRIES_MAX: u32 = 256;
 pub const Wire = enum {
     stream_json,
     acp,
+    codex_app_server,
 };
 
 /// Where Ymir's rules block is placed for a backend.

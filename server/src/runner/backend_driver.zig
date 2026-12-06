@@ -32,6 +32,7 @@ const McpServer = backend.mcp_server;
 const wire = backend.wire;
 const StreamJsonAdapter = backend.wire_stream_json;
 const AcpAdapter = backend.wire_acp;
+const CodexAdapter = backend.wire_codex;
 const Session = backend.session;
 const FoldController = backend.fold;
 
@@ -59,6 +60,8 @@ const claude_catalog = @import("claude_catalog.zig");
 
 pub const ANTIGRAVITY_PROVIDER = products.ANTIGRAVITY_ID;
 pub const ANTIGRAVITY_WINDOW: i64 = products.ANTIGRAVITY.window_default;
+pub const CODEX_PROVIDER = products.CODEX_ID;
+pub const CODEX_WINDOW: i64 = products.CODEX.window_default;
 /// The codemode results whose details wait for their tool end at one time.
 const CODEMODE_DETAILS_MAX: u32 = 64;
 /// Bounded timeout (ms) for serializing Antigravity spawn + ACP initialize across workers.
@@ -89,6 +92,22 @@ fn antigravity_row(id: []const u8, name: []const u8) agent_module.Model {
         .id = id,
         .name = name,
         .context_window = ANTIGRAVITY_WINDOW,
+    };
+}
+
+/// Static Codex CLI model catalog (`codex/<id>`), offered only when L0 discovery succeeds.
+pub const CODEX_MODELS = [_]agent_module.Model{
+    codex_row("gpt-6-luna", "GPT-6-Luna (Codex)"),
+    codex_row("gpt-5.6-luna", "GPT-5.6-Luna (Codex)"),
+    codex_row("gpt-6.2-sol", "GPT-6.2-Sol (Codex)"),
+};
+
+fn codex_row(id: []const u8, name: []const u8) agent_module.Model {
+    return .{
+        .provider = CODEX_PROVIDER,
+        .id = id,
+        .name = name,
+        .context_window = CODEX_WINDOW,
     };
 }
 
@@ -168,6 +187,7 @@ pub fn resolve_route(model: []const u8) RouteDecision {
     return switch (id) {
         .@"claude-code" => .{ .backend = .@"claude-code" },
         .antigravity => .{ .backend = .antigravity },
+        .codex => .{ .backend = .codex },
     };
 }
 
@@ -176,6 +196,7 @@ pub fn backend_for_product(id: products.ProductId) claude_module.Backend {
     return switch (id) {
         .@"claude-code" => .@"claude-code",
         .antigravity => .antigravity,
+        .codex => .codex,
     };
 }
 
@@ -184,6 +205,7 @@ pub fn product_for_backend(b: claude_module.Backend) ?products.ProductId {
     return switch (b) {
         .@"claude-code" => .@"claude-code",
         .antigravity => .antigravity,
+        .codex => .codex,
         .ymir, .fake => null,
     };
 }
@@ -192,11 +214,13 @@ pub fn product_for_backend(b: claude_module.Backend) ?products.ProductId {
 pub const BackendOverrides = struct {
     claude_code: settings_layers.BackendConfig = .{},
     antigravity: settings_layers.BackendConfig = .{},
+    codex: settings_layers.BackendConfig = .{},
 
     pub fn for_id(self: BackendOverrides, id: products.ProductId) settings_layers.BackendConfig {
         return switch (id) {
             .@"claude-code" => self.claude_code,
             .antigravity => self.antigravity,
+            .codex => self.codex,
         };
     }
 
@@ -207,6 +231,7 @@ pub const BackendOverrides = struct {
         return .{
             .claude_code = try settings_layers.backend_config(arena, stack, .@"claude-code"),
             .antigravity = try settings_layers.backend_config(arena, stack, .antigravity),
+            .codex = try settings_layers.backend_config(arena, stack, .codex),
         };
     }
 };
@@ -216,6 +241,7 @@ pub fn models_for(id: products.ProductId) []const agent_module.Model {
     return switch (id) {
         .@"claude-code" => &claude_module.MODELS,
         .antigravity => &ANTIGRAVITY_MODELS,
+        .codex => &CODEX_MODELS,
     };
 }
 
@@ -231,13 +257,13 @@ pub fn discovered_models(
 ) Allocator.Error![]const agent_module.Model {
     const probe_guard = guard_module.detect(arena, io, guard_module.Kind.native());
     var list: std.ArrayList(agent_module.Model) = .empty;
-    for ([_]products.ProductId{ .@"claude-code", .antigravity }) |id| {
+    for ([_]products.ProductId{ .@"claude-code", .antigravity, .codex }) |id| {
         const desc = products.descriptor_for(id);
         const cfg = overrides.for_id(id);
         const found = try cache.discover(io, clock, &probe_guard, .full, desc, environ, cfg.path);
         switch (found) {
             .ready => |ready| switch (id) {
-                .@"claude-code" => try list.appendSlice(arena, models_for(id)),
+                .@"claude-code", .codex => try list.appendSlice(arena, models_for(id)),
                 .antigravity => try list.appendSlice(
                     arena,
                     try antigravity_models(arena, io, cache, ready.exe_path, environ),
@@ -300,6 +326,7 @@ pub const Config = struct {
 const WireStorage = union(enum) {
     stream_json: StreamJsonAdapter,
     acp: AcpAdapter,
+    codex_app_server: CodexAdapter,
 
     fn init(gpa: Allocator, desc: *const descriptor.Descriptor) Allocator.Error!WireStorage {
         return switch (desc.wire) {
@@ -312,6 +339,10 @@ const WireStorage = union(enum) {
                 desc.tool_name,
                 desc.login_hint,
             ) },
+            .codex_app_server => .{ .codex_app_server = try CodexAdapter.init(
+                gpa,
+                desc.tool_name,
+            ) },
         };
     }
 
@@ -319,6 +350,7 @@ const WireStorage = union(enum) {
         switch (self.*) {
             .stream_json => |*a| a.deinit(),
             .acp => |*a| a.deinit(),
+            .codex_app_server => |*a| a.deinit(),
         }
     }
 
@@ -326,6 +358,7 @@ const WireStorage = union(enum) {
         return switch (self.*) {
             .stream_json => |*a| Session.WireAdapter.from_stream_json(a),
             .acp => |*a| Session.WireAdapter.from_acp(a),
+            .codex_app_server => |*a| Session.WireAdapter.from_codex(a),
         };
     }
 };
@@ -1164,7 +1197,7 @@ fn vt_usable(
     const self = from(context);
     return switch (self.config.product) {
         .@"claude-code" => claude_catalog.usable(model),
-        .antigravity => agent_module.listed(models_for(self.config.product), model),
+        .antigravity, .codex => agent_module.listed(models_for(self.config.product), model),
     };
 }
 
@@ -1179,7 +1212,7 @@ fn catalog_enabled(self: *const BackendDriver) bool {
     if (self.config.catalogs_dir.len == 0) return false;
     return switch (self.config.product) {
         .@"claude-code" => true,
-        .antigravity => false,
+        .antigravity, .codex => false,
     };
 }
 
@@ -2480,6 +2513,8 @@ const ChildThreadState = struct {
             .effort = effort,
             .@"resume" = resume_id,
             .context_window = desc.window_default,
+            .ymir_server_exe = self.driver.config.ymir_server_exe,
+            .mcp_socket = mcp_sock,
         }) catch return;
         const argv = descriptor.resolve_argv(arena, exe_path, desc, values) catch return;
 

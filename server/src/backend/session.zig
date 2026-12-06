@@ -18,6 +18,7 @@ const Descriptor = descriptor.Descriptor;
 const wire = @import("wire.zig");
 const StreamJsonAdapter = @import("wire_stream_json.zig");
 const AcpAdapter = @import("wire_acp.zig");
+const CodexAdapter = @import("wire_codex.zig");
 
 /// Maximum time to wait for `turn_end` after sending `cancel`
 /// before stopping the child (spec 3.5 rule 5).
@@ -258,6 +259,41 @@ pub const WireAdapter = struct {
                 text: []const u8,
             ) Allocator.Error![]const wire.Event {
                 const a: *AcpAdapter = @ptrCast(@alignCast(ctx));
+                return a.stderr_line(arena, text);
+            }
+        };
+        return .{
+            .ctx = adapter,
+            .encode_fn = Wrap.enc,
+            .decode_fn = Wrap.dec,
+            .stderr_line_fn = Wrap.err_line,
+        };
+    }
+
+    pub fn from_codex(adapter: *CodexAdapter) WireAdapter {
+        const Wrap = struct {
+            fn enc(
+                ctx: *anyopaque,
+                arena: Allocator,
+                cmd: wire.Command,
+            ) Allocator.Error!wire.Output {
+                const a: *CodexAdapter = @ptrCast(@alignCast(ctx));
+                return a.encode(arena, cmd);
+            }
+            fn dec(
+                ctx: *anyopaque,
+                arena: Allocator,
+                line: []const u8,
+            ) Allocator.Error!wire.Output {
+                const a: *CodexAdapter = @ptrCast(@alignCast(ctx));
+                return a.decode(arena, line);
+            }
+            fn err_line(
+                ctx: *anyopaque,
+                arena: Allocator,
+                text: []const u8,
+            ) Allocator.Error![]const wire.Event {
+                const a: *CodexAdapter = @ptrCast(@alignCast(ctx));
                 return a.stderr_line(arena, text);
             }
         };
@@ -773,8 +809,8 @@ pub fn steer_with_mail_id(
             try self.handle_adapter_events(out.events);
             try self.steer_queue.append(self.gpa, owned);
         },
-        .acp => {
-            // Rule 2 (ACP):
+        .acp, .codex_app_server => {
+            // Rule 2 (ACP / Codex app-server):
             // Case A (tool call executing): hold for mid-turn MCP piggyback (zero wasted work).
             // Case B (thinking/streaming with no tool in flight): cancel active prompt and
             // immediately reprompt with `steer_queue` on the cancelled `turn_end`.
@@ -1031,7 +1067,7 @@ pub fn reset_product_session_for_fold(self: *Session) Allocator.Error!void {
     self.stats.context_used = 0;
 
     switch (self.desc.wire) {
-        .acp => {
+        .acp, .codex_app_server => {
             self.state = .starting;
             var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
             defer arena_state.deinit();
@@ -1061,7 +1097,8 @@ pub fn reset_product_session_for_fold(self: *Session) Allocator.Error!void {
 
 fn start_child(self: *Session, fresh_session: bool) Allocator.Error!void {
     self.start_attempts += 1;
-    const resume_id: []const u8 = if (!fresh_session and self.desc.wire == .stream_json)
+    const resume_id: []const u8 = if (!fresh_session and
+        (self.desc.wire == .stream_json or self.desc.wire == .codex_app_server))
         self.session_id
     else
         "";
@@ -1077,7 +1114,11 @@ fn start_child(self: *Session, fresh_session: bool) Allocator.Error!void {
             self.state = .starting;
             var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
             defer arena_state.deinit();
-            const out = try self.adapter.encode(arena_state.allocator(), .{
+            const arena = arena_state.allocator();
+            if (self.desc.wire == .codex_app_server) {
+                _ = try self.adapter.encode(arena, .close);
+            }
+            const out = try self.adapter.encode(arena, .{
                 .start = .{
                     .cwd = self.cwd,
                     .model = self.model,

@@ -7,6 +7,7 @@ pub const mcp_server = @import("mcp_server.zig");
 pub const wire = @import("wire.zig");
 pub const wire_stream_json = @import("wire_stream_json.zig");
 pub const wire_acp = @import("wire_acp.zig");
+pub const wire_codex = @import("wire_codex.zig");
 pub const session = @import("session.zig");
 pub const fold = @import("fold.zig");
 pub const products = @import("products.zig");
@@ -19,6 +20,7 @@ test {
     _ = wire;
     _ = wire_stream_json;
     _ = wire_acp;
+    _ = wire_codex;
     _ = session;
     _ = fold;
     _ = products;

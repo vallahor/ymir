@@ -341,6 +341,7 @@ pub const Backend = enum {
     fake,
     @"claude-code",
     antigravity,
+    codex,
 };
 
 /// Where the runner moves a session between backends. `to_ymir_fn` supports the legacy cold
