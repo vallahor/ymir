@@ -1236,100 +1236,118 @@ fn view_launcher(
         view.launcher_choice = null;
         ctx.refresh(@src());
     }
-    if (view.launcher != owner) return false;
-    _ = try ymui.Overlay.new()
-        .placement(if (owner == .center) .below else .below_right)
-        .trap(true)
-        .card(.{
-            .tag = "view_menu",
-            .direction = .column,
-            .width = .{ .fixed = sizes.launcher_width },
-            .padding = .menu_hover_inset,
-            .gap = .menu_row_gap,
-            .fill = .surface,
-            .border = .thin,
-            .radius = .round,
-        })
-        .begin(ctx, @src());
-    defer ymui.Overlay.end(ctx);
-    const picked = try ymui.list_item(ctx, @src(), "Diff", .{
-        .tag = "view_diff",
-        .icon = .file_diff,
-        .selected = view.launcher_choice == .diff,
-    });
-    const files_picked = try ymui.list_item(ctx, @src(), "Files", .{
-        .tag = "view_files",
-        .icon = .folder,
-        .selected = view.launcher_choice == .files,
-    });
-    if (files_picked) {
-        launch(view, ctx, owner, .files);
-    }
-    const plan_picked = try ymui.component.menu_item(ctx, @src(), "Plan", "P", .{
-        .tag = "view_plan",
-        .icon = .list_todo,
-        .selected = view.launcher_choice == .plan,
-    });
-    if (plan_picked) {
-        launch(view, ctx, owner, .plan);
-    }
-    if (terminals) |tabs| {
-        if (ctx.metrics.unit == .pixel and tabs.available) {
-            if (try ymui.component.menu_item(ctx, @src(), "Terminal", "T", .{
-                .tag = "view_terminal",
-                .icon = .terminal,
-                .selected = view.launcher_choice == .terminal,
-            })) {
-                launch(view, ctx, owner, .terminal);
+    const workers_max = @import("worker_tabs.zig").WORKERS_MAX;
+    const EntryAction = union(enum) { diff, files, plan, terminal, image, btw, worker: u32 };
+    const items_max = 6 + workers_max;
+    comptime assert(items_max <= ymui.Menu.ITEMS_MAX);
+    var open = view.launcher == owner;
+    var items: [items_max]ymui.Menu.Item = undefined;
+    var actions: [items_max]EntryAction = undefined;
+    var worker_tags: [workers_max][TAG_BYTES_MAX]u8 = undefined;
+    var worker_titles: [workers_max][worker_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+    var count: usize = 0;
+    if (open) {
+        items[count] = .{ .label = "Diff", .tag = "view_diff", .icon = .file_diff };
+        actions[count] = .diff;
+        count += 1;
+        items[count] = .{ .label = "Files", .tag = "view_files", .icon = .folder };
+        actions[count] = .files;
+        count += 1;
+        items[count] = .{
+            .label = "Plan",
+            .shortcut = "P",
+            .tag = "view_plan",
+            .icon = .list_todo,
+        };
+        actions[count] = .plan;
+        count += 1;
+        if (terminals) |tabs| {
+            if (ctx.metrics.unit == .pixel and tabs.available) {
+                items[count] = .{
+                    .label = "Terminal",
+                    .shortcut = "T",
+                    .tag = "view_terminal",
+                    .icon = .terminal,
+                };
+                actions[count] = .terminal;
+                count += 1;
             }
         }
-        if (picked or files_picked or plan_picked) {
-            tabs.selected = null;
+        const can_btw = if (app) |current| current.current() != null else false;
+        items[count] = .{ .label = "Image", .icon = .file, .disabled = true };
+        actions[count] = .image;
+        count += 1;
+        items[count] = .{
+            .label = "/btw",
+            .icon = .message_square,
+            .disabled = !can_btw,
+        };
+        actions[count] = .btw;
+        count += 1;
+        if (app) |current| {
+            const worker_n = @min(current.worker_count(), workers_max);
+            for (0..worker_n) |i| {
+                const worker: u32 = @intCast(i);
+                const meta = &current.workers.meta[worker];
+                const worker_tag = std.mem.print(
+                    &worker_tags[i],
+                    "worker_open_{d}",
+                    .{worker},
+                ) catch unreachable;
+                items[count] = .{
+                    .label = current.worker_display_title(worker, &worker_titles[i]),
+                    .tag = worker_tag,
+                    .icon = worker_activity.worker_role_icon(meta.role, meta.specialty),
+                };
+                actions[count] = .{ .worker = worker };
+                count += 1;
+            }
         }
     }
-    const can_btw = if (app) |current| current.current() != null else false;
-    const ExtraEntry = struct { kind: enum { image, btw }, name: []const u8, icon: Icon };
-    const extra_entries = [_]ExtraEntry{
-        .{ .kind = .image, .name = "Image", .icon = .file },
-        .{ .kind = .btw, .name = "/btw", .icon = .message_square },
-    };
-    inline for (extra_entries) |entry| {
-        const disabled = switch (entry.kind) {
-            .image => true,
-            .btw => !can_btw,
-        };
-        if (try ymui.list_item(ctx, @src(), entry.name, .{
-            .key = .{ .text = entry.name },
-            .icon = entry.icon,
-            .disabled = disabled,
-        }) and entry.kind == .btw) {
-            if (app) |current| {
+    const result = try ymui.Menu.new()
+        .tag("view_menu")
+        .key(.{ .number = @backingInt(owner) })
+        .side(.below)
+        .align_to(if (owner == .center) .start else .end)
+        .width(sizes.launcher_width)
+        .show(ctx, @src(), row.id, &open, items[0..count]);
+    if (!open and view.launcher == owner) {
+        view.launcher = .closed;
+        view.launcher_choice = null;
+    }
+    var picked_diff_or_files = false;
+    if (result.picked) |picked| {
+        switch (actions[picked]) {
+            .diff => {
+                if (terminals) |tabs| tabs.selected = null;
+                launch(view, ctx, owner, .diff);
+                picked_diff_or_files = true;
+            },
+            .files => {
+                if (terminals) |tabs| tabs.selected = null;
+                launch(view, ctx, owner, .files);
+                picked_diff_or_files = true;
+            },
+            .plan => {
+                if (terminals) |tabs| tabs.selected = null;
+                launch(view, ctx, owner, .plan);
+            },
+            .terminal => launch(view, ctx, owner, .terminal),
+            .image => {},
+            .btw => if (app) |current| {
                 current.ask(.{ .btw = .side });
                 current.focus = .composer;
                 view.launcher = .closed;
                 ctx.refresh(@src());
-            }
+            },
+            .worker => |worker| if (app) |current| {
+                current.open_worker(worker);
+                view.launcher = .closed;
+                ctx.refresh(@src());
+            },
         }
     }
-    if (app) |current| for (0..current.worker_count()) |i| {
-        const worker: u32 = @intCast(i);
-        var buf: [TAG_BYTES_MAX]u8 = undefined;
-        var title_buf: [worker_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
-        const meta = &current.workers.meta[worker];
-        if (try ymui.list_item(ctx, @src(), current.worker_display_title(worker, &title_buf), .{
-            .key = .{ .number = worker },
-            .tag = std.mem.print(&buf, "worker_open_{d}", .{worker}) catch unreachable,
-            .icon = worker_activity.worker_role_icon(meta.role, meta.specialty),
-        })) {
-            current.open_worker(worker);
-            view.launcher = .closed;
-            ctx.refresh(@src());
-        }
-    };
-    if (picked) {
-        launch(view, ctx, owner, .diff);
-    }
-    return picked or files_picked;
+    return picked_diff_or_files;
 }
 
 /// Closes the launcher and asks for `choice` in `owner`'s place.
