@@ -314,12 +314,56 @@ pub fn is_format_only(text: []const u8) bool {
     return true;
 }
 
+fn byte_in_blocks(blocks: []const TestBlock, pos: usize) bool {
+    var lo: usize = 0;
+    var hi: usize = blocks.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const b = blocks[mid];
+        if (pos < b.start_byte) {
+            hi = mid;
+        } else if (pos >= b.end_byte) {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+const TopConst = struct {
+    name: []const u8,
+    start_line: u32,
+    end_line: u32,
+    start_byte: usize,
+    end_byte: usize,
+};
+
+fn byte_in_consts(consts: []const TopConst, pos: usize) ?usize {
+    var lo: usize = 0;
+    var hi: usize = consts.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const c = consts[mid];
+        if (pos < c.start_byte) {
+            hi = mid;
+        } else if (pos >= c.end_byte) {
+            lo = mid + 1;
+        } else {
+            return mid;
+        }
+    }
+    return null;
+}
+
 fn find_test_blocks(allocator: std.mem.Allocator, source: []const u8) ![]TestBlock {
     const source_z = try dupe_z(allocator, source);
     defer allocator.free(source_z);
     var tokenizer: std.zig.Tokenizer = .init(source_z);
     var blocks: std.ArrayList(TestBlock) = .empty;
     errdefer blocks.deinit(allocator);
+    var top_consts: std.ArrayList(TopConst) = .empty;
+    defer top_consts.deinit(allocator);
 
     const Pending = struct {
         start_line: u32,
@@ -332,12 +376,20 @@ fn find_test_blocks(allocator: std.mem.Allocator, source: []const u8) ![]TestBlo
         name: ?[]const u8,
         depth: u32,
     };
+    const PendingConst = struct {
+        start_line: u32,
+        start_byte: usize,
+        name: ?[]const u8,
+    };
 
     var line: u32 = 1;
     var cursor: usize = 0;
     var depth: u32 = 0;
     var pending: ?Pending = null;
     var active: ?Active = null;
+    var cur_const: ?PendingConst = null;
+    var at_decl_start = true;
+    var is_pub = false;
 
     while (true) {
         const token = tokenizer.next();
@@ -347,34 +399,7 @@ fn find_test_blocks(allocator: std.mem.Allocator, source: []const u8) ![]TestBlo
         }
         if (token.tag == .eof) break;
 
-        if (active == null) {
-            if (token.tag == .keyword_test) {
-                pending = .{ .start_line = line, .start_byte = token.loc.start, .name = null };
-            } else if (pending) |*p| {
-                if (token.tag == .string_literal and p.name == null) {
-                    const tok_text = source_z[token.loc.start..token.loc.end];
-                    if (tok_text.len >= 2) {
-                        const inner = tok_text[1 .. tok_text.len - 1];
-                        p.name = try unescape_zig_string(allocator, inner);
-                    }
-                } else if (token.tag == .l_brace) {
-                    active = .{
-                        .start_line = p.start_line,
-                        .start_byte = p.start_byte,
-                        .name = p.name,
-                        .depth = depth,
-                    };
-                    pending = null;
-                    depth += 1;
-                } else if (token.tag == .semicolon) {
-                    pending = null;
-                }
-            } else if (token.tag == .l_brace) {
-                depth += 1;
-            } else if (token.tag == .r_brace) {
-                depth -|= 1;
-            }
-        } else {
+        if (active != null) {
             if (token.tag == .l_brace) {
                 depth += 1;
             } else if (token.tag == .r_brace) {
@@ -389,11 +414,163 @@ fn find_test_blocks(allocator: std.mem.Allocator, source: []const u8) ![]TestBlo
                             .end_byte = token.loc.end,
                         });
                         active = null;
+                        if (depth == 0) {
+                            at_decl_start = true;
+                            is_pub = false;
+                        }
                     }
+                }
+            }
+        } else if (cur_const) |*c| {
+            if (depth == 0 and c.name == null and token.tag == .identifier) {
+                c.name = source_z[token.loc.start..token.loc.end];
+            } else if (token.tag == .l_brace) {
+                depth += 1;
+            } else if (token.tag == .r_brace) {
+                depth -|= 1;
+            } else if (depth == 0 and token.tag == .semicolon) {
+                if (c.name) |name| {
+                    try top_consts.append(allocator, .{
+                        .name = name,
+                        .start_line = c.start_line,
+                        .end_line = line,
+                        .start_byte = c.start_byte,
+                        .end_byte = token.loc.end,
+                    });
+                }
+                cur_const = null;
+                at_decl_start = true;
+                is_pub = false;
+            }
+        } else if (pending) |*p| {
+            if (token.tag == .string_literal and p.name == null) {
+                const tok_text = source_z[token.loc.start..token.loc.end];
+                if (tok_text.len >= 2) {
+                    const inner = tok_text[1 .. tok_text.len - 1];
+                    p.name = try unescape_zig_string(allocator, inner);
+                }
+            } else if (token.tag == .l_brace) {
+                active = .{
+                    .start_line = p.start_line,
+                    .start_byte = p.start_byte,
+                    .name = p.name,
+                    .depth = depth,
+                };
+                pending = null;
+                depth += 1;
+            } else if (token.tag == .semicolon) {
+                pending = null;
+                if (depth == 0) {
+                    at_decl_start = true;
+                    is_pub = false;
+                }
+            }
+        } else if (depth == 0) {
+            if (at_decl_start and (token.tag == .keyword_pub or token.tag == .keyword_export)) {
+                is_pub = true;
+            } else if (at_decl_start and token.tag == .keyword_test) {
+                pending = .{ .start_line = line, .start_byte = token.loc.start, .name = null };
+                at_decl_start = false;
+                is_pub = false;
+            } else if (at_decl_start and token.tag == .keyword_const) {
+                if (!is_pub) {
+                    cur_const = .{
+                        .start_line = line,
+                        .start_byte = token.loc.start,
+                        .name = null,
+                    };
+                }
+                at_decl_start = false;
+                is_pub = false;
+            } else if (token.tag == .l_brace) {
+                depth += 1;
+                at_decl_start = false;
+                is_pub = false;
+            } else if (token.tag == .semicolon) {
+                at_decl_start = true;
+                is_pub = false;
+            } else {
+                at_decl_start = false;
+                is_pub = false;
+            }
+        } else {
+            if (token.tag == .l_brace) {
+                depth += 1;
+            } else if (token.tag == .r_brace) {
+                depth -|= 1;
+                if (depth == 0) {
+                    at_decl_start = true;
+                    is_pub = false;
                 }
             }
         }
     }
+
+    if (blocks.items.len > 0 and top_consts.items.len > 0) {
+        const n = top_consts.items.len;
+        var const_index: std.StringHashMapUnmanaged(usize) = .empty;
+        defer const_index.deinit(allocator);
+        for (top_consts.items, 0..) |c, idx| {
+            try const_index.put(allocator, c.name, idx);
+        }
+        const used_in_test = try allocator.alloc(bool, n);
+        defer allocator.free(used_in_test);
+        @memset(used_in_test, false);
+        const used_in_prod = try allocator.alloc(bool, n);
+        defer allocator.free(used_in_prod);
+        @memset(used_in_prod, false);
+
+        const Edge = struct { from: usize, to: usize };
+        var edges: std.ArrayList(Edge) = .empty;
+        defer edges.deinit(allocator);
+
+        var scan: std.zig.Tokenizer = .init(source_z);
+        while (true) {
+            const tok = scan.next();
+            if (tok.tag == .eof) break;
+            if (tok.tag != .identifier) continue;
+            const ident = source_z[tok.loc.start..tok.loc.end];
+            const idx = const_index.get(ident) orelse continue;
+            const own = top_consts.items[idx];
+            if (tok.loc.start >= own.start_byte and tok.loc.start < own.end_byte) continue;
+            if (byte_in_blocks(blocks.items, tok.loc.start)) {
+                used_in_test[idx] = true;
+            } else if (byte_in_consts(top_consts.items, tok.loc.start)) |other| {
+                try edges.append(allocator, .{ .from = other, .to = idx });
+            } else {
+                used_in_prod[idx] = true;
+            }
+        }
+
+        var iter: usize = 0;
+        while (iter < n) : (iter += 1) {
+            var changed = false;
+            for (edges.items) |e| {
+                if (used_in_prod[e.from] and !used_in_prod[e.to]) {
+                    used_in_prod[e.to] = true;
+                    changed = true;
+                }
+                if (used_in_test[e.from] and !used_in_test[e.to]) {
+                    used_in_test[e.to] = true;
+                    changed = true;
+                }
+            }
+            if (!changed) break;
+        }
+
+        for (top_consts.items, 0..) |c, idx| {
+            if (used_in_test[idx] and !used_in_prod[idx]) {
+                try blocks.append(allocator, .{
+                    .name = null,
+                    .start_line = c.start_line,
+                    .end_line = c.end_line,
+                    .start_byte = c.start_byte,
+                    .end_byte = c.end_byte,
+                });
+            }
+        }
+    }
+
     return blocks.toOwnedSlice(allocator);
 }
 
@@ -519,6 +696,122 @@ fn contains_literal(haystack: []const u8, needle: []const u8, escaped_needle: []
     return false;
 }
 
+fn find_placeholder_end(s: []const u8, open: usize) ?usize {
+    var i = open + 1;
+    while (i < s.len) : (i += 1) {
+        if (s[i] == '}') return i;
+        if (s[i] == '{' or s[i] == '\n' or s[i] == '\r') return null;
+    }
+    return null;
+}
+
+fn extract_format_fixed_parts(
+    allocator: std.mem.Allocator,
+    needle: []const u8,
+) ![]const []const u8 {
+    var has_placeholder = false;
+    var scan: usize = 0;
+    while (scan < needle.len) {
+        if (needle[scan] == '{') {
+            if (scan + 1 < needle.len and needle[scan + 1] == '{') {
+                scan += 2;
+                continue;
+            }
+            if (find_placeholder_end(needle, scan)) |close| {
+                has_placeholder = true;
+                scan = close + 1;
+                continue;
+            }
+        }
+        scan += 1;
+    }
+    if (!has_placeholder) return &.{};
+
+    var parts: std.ArrayList([]const u8) = .empty;
+    errdefer parts.deinit(allocator);
+    var cur: std.ArrayList(u8) = .empty;
+    defer cur.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < needle.len) {
+        const c = needle[i];
+        if (c == '\n' or c == '\r') {
+            if (cur.items.len >= LITERAL_MIN_BYTES) {
+                try parts.append(allocator, try allocator.dupe(u8, cur.items));
+            }
+            cur.clearRetainingCapacity();
+            i += 1;
+        } else if (c == '{') {
+            if (i + 1 < needle.len and needle[i + 1] == '{') {
+                try cur.append(allocator, '{');
+                i += 2;
+            } else if (find_placeholder_end(needle, i)) |close| {
+                if (cur.items.len >= LITERAL_MIN_BYTES) {
+                    try parts.append(allocator, try allocator.dupe(u8, cur.items));
+                }
+                cur.clearRetainingCapacity();
+                i = close + 1;
+            } else {
+                try cur.append(allocator, c);
+                i += 1;
+            }
+        } else if (c == '}' and i + 1 < needle.len and needle[i + 1] == '}') {
+            try cur.append(allocator, '}');
+            i += 2;
+        } else {
+            try cur.append(allocator, c);
+            i += 1;
+        }
+    }
+    if (cur.items.len >= LITERAL_MIN_BYTES) {
+        try parts.append(allocator, try allocator.dupe(u8, cur.items));
+    }
+    return parts.toOwnedSlice(allocator);
+}
+
+fn longest_slice(parts: []const []const u8) []const u8 {
+    var best: []const u8 = "";
+    for (parts) |p| {
+        if (p.len > best.len) best = p;
+    }
+    return best;
+}
+
+fn line_matches_parts(line: []const u8, parts: []const []const u8) bool {
+    var pos: usize = 0;
+    for (parts) |part| {
+        const rel = std.mem.find(u8, line[pos..], part) orelse return false;
+        pos += rel + part.len;
+    }
+    return true;
+}
+
+fn haystack_matches_parts(
+    haystack: []const u8,
+    raw_parts: []const []const u8,
+    esc_parts: []const []const u8,
+) bool {
+    var lines = std.mem.splitScalar(u8, haystack, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line_matches_parts(line, raw_parts)) return true;
+        if (line_matches_parts(line, esc_parts)) return true;
+    }
+    return false;
+}
+
+fn matches_needle(
+    haystack: []const u8,
+    needle: []const u8,
+    escaped_needle: []const u8,
+    raw_parts: []const []const u8,
+    esc_parts: []const []const u8,
+) bool {
+    if (contains_literal(haystack, needle, escaped_needle)) return true;
+    if (raw_parts.len > 0 and haystack_matches_parts(haystack, raw_parts, esc_parts)) return true;
+    return false;
+}
+
 fn add_testdata_ref_filters(
     arena: std.mem.Allocator,
     gpa: std.mem.Allocator,
@@ -553,6 +846,25 @@ fn add_testdata_ref_filters(
     }
 }
 
+fn add_grep_candidates(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    repo_dir: ?[]const u8,
+    rev: []const u8,
+    pattern: []const u8,
+    candidate_paths: *std.StringHashMapUnmanaged(void),
+) !void {
+    if (pattern.len == 0) return;
+    const files = try git_grep_files(gpa, io, repo_dir, rev, pattern);
+    defer gpa.free(files);
+    var it = std.mem.tokenizeScalar(u8, files, 0);
+    while (it.next()) |entry| {
+        const p = strip_rev_prefix(entry, rev);
+        try candidate_paths.put(arena, try arena.dupe(u8, p), {});
+    }
+}
+
 fn find_literal_in_tests(
     arena: std.mem.Allocator,
     gpa: std.mem.Allocator,
@@ -566,24 +878,29 @@ fn find_literal_in_tests(
     const search_raw = longest_nonempty_line(needle);
     const search_esc = longest_nonempty_line(escaped);
 
-    var candidate_paths: std.StringHashMapUnmanaged(void) = .empty;
-    if (search_raw.len > 0) {
-        const files = try git_grep_files(gpa, io, repo_dir, rev, search_raw);
-        defer gpa.free(files);
-        var it = std.mem.tokenizeScalar(u8, files, 0);
-        while (it.next()) |entry| {
-            const p = strip_rev_prefix(entry, rev);
-            try candidate_paths.put(arena, try arena.dupe(u8, p), {});
-        }
+    const raw_parts = try extract_format_fixed_parts(arena, needle);
+    var esc_parts_list: std.ArrayList([]const u8) = .empty;
+    for (raw_parts) |p| {
+        try esc_parts_list.append(arena, try escape_for_zig_search(arena, p));
     }
-    if (search_esc.len > 0 and !std.mem.eql(u8, search_raw, search_esc)) {
-        const files = try git_grep_files(gpa, io, repo_dir, rev, search_esc);
-        defer gpa.free(files);
-        var it = std.mem.tokenizeScalar(u8, files, 0);
-        while (it.next()) |entry| {
-            const p = strip_rev_prefix(entry, rev);
-            try candidate_paths.put(arena, try arena.dupe(u8, p), {});
-        }
+    const esc_parts = esc_parts_list.items;
+    const part_raw = longest_slice(raw_parts);
+    const part_esc = longest_slice(esc_parts);
+
+    var candidate_paths: std.StringHashMapUnmanaged(void) = .empty;
+    try add_grep_candidates(arena, gpa, io, repo_dir, rev, search_raw, &candidate_paths);
+    if (!std.mem.eql(u8, search_raw, search_esc)) {
+        try add_grep_candidates(arena, gpa, io, repo_dir, rev, search_esc, &candidate_paths);
+    }
+    if (part_raw.len > 0 and !std.mem.eql(u8, part_raw, search_raw) and
+        !std.mem.eql(u8, part_raw, search_esc))
+    {
+        try add_grep_candidates(arena, gpa, io, repo_dir, rev, part_raw, &candidate_paths);
+    }
+    if (part_esc.len > 0 and !std.mem.eql(u8, part_esc, part_raw) and
+        !std.mem.eql(u8, part_esc, search_raw) and !std.mem.eql(u8, part_esc, search_esc))
+    {
+        try add_grep_candidates(arena, gpa, io, repo_dir, rev, part_esc, &candidate_paths);
     }
 
     var found = false;
@@ -593,7 +910,7 @@ fn find_literal_in_tests(
         if (is_testdata_path(path)) {
             const src = try git_show_optional(gpa, io, repo_dir, rev, path) orelse continue;
             defer gpa.free(src);
-            if (!contains_literal(src, needle, escaped)) continue;
+            if (!matches_needle(src, needle, escaped, raw_parts, esc_parts)) continue;
             found = true;
             if (filters_out) |out| {
                 try add_testdata_ref_filters(arena, gpa, io, repo_dir, rev, path, out);
@@ -601,12 +918,13 @@ fn find_literal_in_tests(
         } else if (std.mem.endsWith(u8, path, "_test.zig")) {
             const src = try git_show_optional(gpa, io, repo_dir, rev, path) orelse continue;
             defer gpa.free(src);
-            if (!contains_literal(src, needle, escaped)) continue;
+            if (!matches_needle(src, needle, escaped, raw_parts, esc_parts)) continue;
             found = true;
             if (filters_out) |out| {
                 const blocks = try find_test_blocks(arena, src);
                 for (blocks) |block| {
-                    if (contains_literal(src[block.start_byte..block.end_byte], needle, escaped)) {
+                    const slice = src[block.start_byte..block.end_byte];
+                    if (matches_needle(slice, needle, escaped, raw_parts, esc_parts)) {
                         if (block.name) |name| {
                             if (name_prefix(name)) |prefix| {
                                 try out.append(arena, try arena.dupe(u8, prefix));
@@ -620,7 +938,8 @@ fn find_literal_in_tests(
             defer gpa.free(src);
             const blocks = try find_test_blocks(arena, src);
             for (blocks) |block| {
-                if (contains_literal(src[block.start_byte..block.end_byte], needle, escaped)) {
+                const slice = src[block.start_byte..block.end_byte];
+                if (matches_needle(slice, needle, escaped, raw_parts, esc_parts)) {
                     found = true;
                     if (filters_out) |out| {
                         if (block.name) |name| {
@@ -843,7 +1162,21 @@ pub fn detect_text_changes(
                     old_s,
                     null,
                 );
-                if (!in_base) break :blk .no_golden;
+                if (!in_base) {
+                    if (cand.new) |new_s| {
+                        const new_in_head = try find_literal_in_tests(
+                            arena,
+                            gpa,
+                            io,
+                            repo_dir,
+                            "HEAD",
+                            new_s,
+                            null,
+                        );
+                        if (new_in_head) break :blk .golden_updated;
+                    }
+                    break :blk .no_golden;
+                }
                 const old_in_head = try find_literal_in_tests(
                     arena,
                     gpa,
@@ -869,6 +1202,17 @@ pub fn detect_text_changes(
                     if (old_in_head) break :blk .golden_not_updated;
                     break :blk .golden_updated;
                 }
+            } else if (cand.new) |new_s| {
+                const new_in_head = try find_literal_in_tests(
+                    arena,
+                    gpa,
+                    io,
+                    repo_dir,
+                    "HEAD",
+                    new_s,
+                    null,
+                );
+                if (new_in_head) break :blk .golden_updated;
             }
             break :blk .no_golden;
         };
