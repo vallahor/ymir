@@ -1009,6 +1009,18 @@ pub fn codemode_preferred(
     return !std.mem.eql(u8, std.mem.trim(u8, merged.value.?, &std.ascii.whitespace), "false");
 }
 
+/// The `handoff_on_resume` setting: false unless the layer in force sets true.
+pub fn handoff_on_resume(
+    gpa: std.mem.Allocator,
+    stack: *const Stack,
+) std.mem.Allocator.Error!bool {
+    const BoolWord = enum { true, false };
+    const merged = try merge(gpa, stack, @tagName(table.Key.handoff_on_resume));
+    // merge gives only true or false.
+    const word = std.mem.trim(u8, merged.value.?, &std.ascii.whitespace);
+    return (std.meta.stringToEnum(BoolWord, word) orelse .false) == .true;
+}
+
 /// The `codemode_stream` setting as the stream's mode. `env_value` (YMIR_CODEMODE_STREAM)
 /// overrides it when it names a mode.
 pub fn codemode_stream(
@@ -1361,7 +1373,7 @@ fn narrowable(key: table.Key) ?Narrowable {
         => null,
         .review_timeout, .languages, .test_parsers, .auto_download, .search, .theme => null,
         .idle_alarm_min, .keep_awake, .test_reuse, .prompt_variant => null,
-        .claude_attribution, .backends, .retention_days => null,
+        .claude_attribution, .backends, .retention_days, .handoff_on_resume => null,
     };
 }
 
@@ -1733,6 +1745,23 @@ test "settings merge: codemode preferred" {
     try testing.expectEqual(
         WriteCheck.bad_value,
         try write_check(gpa, .global, "codemode_preferred", "1"),
+    );
+}
+
+test "settings merge: handoff_on_resume defaults to false and accepts booleans" {
+    const gpa = testing.allocator;
+    var stack = empty_stack();
+    try testing.expect(!try handoff_on_resume(gpa, &stack));
+    stack.set(.global, .{ .members = &.{.{ .key = "handoff_on_resume", .value = "true" }} });
+    try testing.expect(try handoff_on_resume(gpa, &stack));
+    // A value that is not a boolean is refused: the layer below holds.
+    stack.set(.session, .{ .members = &.{.{ .key = "handoff_on_resume", .value = "\"off\"" }} });
+    try testing.expect(try handoff_on_resume(gpa, &stack));
+    stack.set(.session, .{ .members = &.{.{ .key = "handoff_on_resume", .value = "false" }} });
+    try testing.expect(!try handoff_on_resume(gpa, &stack));
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .global, "handoff_on_resume", "1"),
     );
 }
 

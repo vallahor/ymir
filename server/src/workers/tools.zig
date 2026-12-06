@@ -27,6 +27,7 @@ const worker_name = @import("worker_name.zig");
 const git = @import("risk_review.zig").git;
 const query_module = @import("query.zig");
 const changes_module = @import("changes.zig");
+const handoff_module = @import("handoff.zig");
 const peer = @import("../policy/peer.zig");
 const approval_module = @import("../policy/approval.zig");
 const age_text = @import("../agent/focus.zig").age_text;
@@ -99,6 +100,7 @@ pub const Name = enum {
     consult,
     query,
     changes,
+    handoff,
     approval,
     claim,
     decisions,
@@ -442,6 +444,16 @@ pub const TOOLS = [_]Tool{
         .schema_json = schema_of(changes_module.Args),
         .effect = .read,
         .fields = &.{ "since", "limit" },
+        .strict = true,
+    },
+    .{
+        .name = "handoff",
+        .listed = false,
+        .description = "Build a deterministic resume packet for a run from stored db and " ++
+            "git state.",
+        .schema_json = schema_of(handoff_module.Args),
+        .effect = .read,
+        .fields = &.{"of"},
         .strict = true,
     },
     .{
@@ -857,6 +869,7 @@ pub fn call(
         .wait,
         .query,
         .changes,
+        .handoff,
         .consult,
         .approval,
         .claim,
@@ -947,6 +960,18 @@ fn dispatch(
                 coordinator.changes_place(),
                 arena,
                 try parse(changes_module.Args, arena, args_json),
+            );
+            break :blk .{
+                .text = res.text,
+                .details_json = res.details_json,
+                .failed = res.failed,
+            };
+        },
+        .handoff => blk: {
+            const res = try handoff_module.run(
+                coordinator.handoff_place(),
+                arena,
+                try parse(handoff_module.Args, arena, args_json),
             );
             break :blk .{
                 .text = res.text,
@@ -4271,6 +4296,16 @@ pub fn changes_place(coordinator: Coordinator) changes_module.Place {
         .caller = coordinator.caller,
         .io = coordinator.io,
         .now_ms = coordinator.clock.wall_ms(),
+    };
+}
+
+pub fn handoff_place(coordinator: Coordinator) handoff_module.Place {
+    return .{
+        .project = coordinator.db,
+        .planner = coordinator.planner_db,
+        .caller = coordinator.caller,
+        .io = coordinator.io,
+        .query = coordinator.query_place(),
     };
 }
 

@@ -2955,6 +2955,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "msg",
         "query",
         "changes",
+        "handoff",
         "me",
         "parent",
         "children",

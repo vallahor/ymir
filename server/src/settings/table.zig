@@ -262,6 +262,7 @@ pub const Key = enum(u8) {
     claude_attribution,
     backends,
     retention_days,
+    handoff_on_resume,
 };
 
 pub const KeepAwake = enum { when_working, never };
@@ -593,6 +594,13 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .layers = NO_SESSION,
             .effect = "Days to keep stored bundles of rejected or superseded branches before " ++
                 "automatic pruning.",
+        },
+        .handoff_on_resume = .{
+            .kind = .boolean,
+            .default = "false",
+            .layers = ALL,
+            .effect = "Append the deterministic handoff packet after the resume note when " ++
+                "resuming a worker run.",
         },
     });
     for (std.enums.values(Key)) |key| keys.getPtr(key).name = @tagName(key);

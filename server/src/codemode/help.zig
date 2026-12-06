@@ -112,6 +112,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "subtree since your cursor, oldest first. Default calls advance the stored cursor " ++
         "when returned; since= (\"<at>:<kind>:<id>\" or ms integer) peeks and replays a " ++
         "page without saving the cursor. When cut=true, call changes{} again to continue." },
+    .{ "handoff", "handoff{of:string} -> {run, text}: builds a deterministic resume packet " ++
+        "for run `of` from stored db and git state, with no model call. Allowed for main, " ++
+        "oracle and orchestrators that own or are an ancestor of `of`." },
     .{ "claim", "claim{paths:string[], priority?:integer} -> true; a busy path raises its \"busy: " ++
         "...\" line, so the edit after it never runs." },
     .{ "await", "await is gone: call tools directly; independent calls already run in parallel." },
@@ -556,6 +559,12 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
         .{
             .fields = &.{ "since", "limit" },
             .required = &.{},
+        },
+    } } },
+    .{ "handoff", Arguments{ .variants = &.{
+        .{
+            .fields = &.{"of"},
+            .required = &.{"of"},
         },
     } } },
     .{ "close", Arguments{ .variants = &.{
