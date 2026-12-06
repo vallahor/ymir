@@ -50,7 +50,6 @@ pub const provider_settings = @import("provider_settings.zig");
 pub const pool_settings = @import("pool_settings.zig");
 pub const plugin_settings = @import("plugin_settings.zig");
 pub const gui_ops = @import("gui_ops.zig");
-pub const net_driver = @import("net_driver.zig");
 const keep_awake = @import("keep_awake.zig");
 const Bell = @import("../workers/bell.zig");
 const Prep = @import("../workers/prep.zig");
@@ -133,8 +132,6 @@ pub const Kind = enum(u5) {
     pool_settings,
     /// `x-ymir/plugin/inspect` with no session, or `x-ymir/plugin/set`.
     plugin_settings,
-    /// The durable Petri net driver's next-deadline timer.
-    net_timer,
 };
 
 const GEN_MASK: u32 = (1 << 28) - 1;
@@ -354,8 +351,6 @@ pub const Host = struct {
     worker_procs: []workers.Proc = &.{},
     bell: ?Bell = null,
     bell_watch: Bell.Watch = .{},
-    net_driver: ?net_driver.Driver = null,
-    open_net_runs: u32 = 0,
     live_bytes: u32 = 0,
     live_lines: u32 = 0,
     /// Builds one outgoing line; reused.
@@ -506,14 +501,12 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     );
     defer gpa.free(h.worker_procs);
     for (h.worker_procs) |*entry| entry.* = .{};
-    h.net_driver = net_driver.init_host(&h);
     workers.start(&h);
     var clean_stop = false;
     defer if (clean_stop) records.finish(gpa, io, config.records_dir);
     // After `work.wait_all`: no preparation job is left on the pool.
     defer h.reaper.join();
     defer workers.stop(&h);
-    defer if (h.net_driver) |*driver| driver.deinit();
     for (config.projects) |entry| {
         add_project(&h, entry.id, entry.root) catch return fail(config.error_out, "out of memory");
     }
@@ -580,7 +573,6 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         };
     }
     h.stopping = true;
-    if (h.net_driver) |*driver| driver.stop();
     for (h.clients, 0..) |*entry, slot| {
         if (entry.live) client_close(&h, @intCast(slot));
         client_release(&h, @intCast(slot));
@@ -612,7 +604,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
 
 /// Only running work counts, not idle session processes, UI reads or sleeping workers.
 fn active_runs(h: *const Host) u32 {
-    var count = h.open_net_runs;
+    var count: u32 = 0;
     for (h.workers) |*project_slot| {
         if (!project_slot.open) continue;
         for (project_slot.scheduler.actor.entries.items) |entry| {
@@ -833,7 +825,6 @@ fn dispatch(h: *Host, ev: Event) void {
         .bell => workers.on_bell(h),
         .workers_slice => workers.on_slice(h),
         .worker_child => workers.on_child(h, d.slot, d.gen, ev),
-        .net_timer => net_driver.on_timer(h),
         else => {},
     }
 }

@@ -1704,7 +1704,6 @@ pub fn run(
             &.{ &claude_driver, &antigravity_driver, &codex_driver },
             runner.backlog_project(),
         );
-        runner.net_runtime = &session_catalog.codemode.net;
     }
     gate.db = runner.writer.db;
     backend_agent.backend = runner.backend;
@@ -1909,7 +1908,7 @@ pub fn run(
         else if (runner.waits_for_agent()) AGENT_POLL_NS else null;
         // Background bash (including gate{}) can outlive the current model call.
         const shells = session_tools.harness.shells();
-        const commands = runner.command_runs() or runner.net_drive_runs() or
+        const commands = runner.command_runs() or
             (if (shells) |pool| pool.jobs_running() else false);
         if (commands != command_active) {
             try out.print("{{\"jsonrpc\":\"2.0\",\"method\":\"runner/commands\"," ++
@@ -1917,7 +1916,7 @@ pub fn run(
             try out.flush();
             command_active = commands;
         }
-        // A user's shell line or background net drive job runs: poll it.
+        // A user's shell line runs: poll it.
         if (commands)
             timeout = @min(timeout orelse COMMAND_POLL_NS, COMMAND_POLL_NS);
         if (waits) |service| if (service.has_saved_wait()) {
@@ -1951,9 +1950,6 @@ pub fn run(
         runner.command_poll() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
             else => {},
-        };
-        runner.net_drive_poll() catch |err| switch (err) {
-            error.OutOfMemory => return err,
         };
         runner.ask_poll() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,

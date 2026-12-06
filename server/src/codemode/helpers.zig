@@ -22,7 +22,6 @@ const test_report = @import("test_report.zig");
 const test_context = @import("test_context.zig");
 const lua_parsers = @import("lua_parsers.zig");
 const regex_call = @import("../regex/call.zig");
-const net_helper = @import("net_helper.zig");
 const steps_lane = @import("steps_lane.zig");
 const build_gate = @import("../harness/build_gate.zig");
 const platform_paths = @import("../platform/paths.zig");
@@ -71,7 +70,6 @@ pub const Helper = enum {
     search,
     lessons,
     lesson,
-    net,
     // flow
     outcome,
     wait_mail,
@@ -445,8 +443,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             [_][]const u8{"policy"}),
         .usage = "start" ++
             "{task, kind?, agent?, step?, of?, scout or scout_skip, name?, model?, " ++
-            "effort?, worktree?, policy?, lessons?} or start{net, tokens?} or " ++
-            "start{net_strategy, tokens?} (a net run)",
+            "effort?, worktree?, policy?, lessons?}",
         .returns = "{run, text}",
     },
     .plan = .{
@@ -471,7 +468,6 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .fields = &.{ "to", "text", "call", "reply", "urgent" },
         .usage = "msg{to?, text, call?, reply?, urgent?}",
         .returns = "{id, state}",
-        .hidden = &.{"place"},
     },
     .query = .{
         .fields = &.{
@@ -609,15 +605,6 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = "request{text=TEXT, kind?, state?, run?, rank?, decision?} or " ++
             "request{id=N, state=STATE, run?, rank?, done?, blocked?, decision?}",
         .returns = "{id, kind, state, text, run, rank, session, decision}",
-    },
-    .net = .{
-        .fields = &.{
-            "check", "start", "tokens", "status", "edit", "text", "base", "pause", "resume",
-            "stop",  "step",  "drive",  "list",
-        },
-        .usage = "net{check|start|status|edit|pause|resume|stop|step|drive|list, ...}",
-        .returns = "{ok?, run?, digest?, state?, progress?, " ++
-            "places?, open?, error?, refusals?, runs?, text}",
     },
 });
 
@@ -842,7 +829,6 @@ const Context = struct {
     /// server yet".
     coordination: ?Coordination,
     git_finder: ?GitFinder,
-    net: net_helper.Runtime,
     stop: *const std.atomic.Value(bool),
 };
 
@@ -882,7 +868,6 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .search = lua_search,
     .lessons = lua_lessons,
     .lesson = lua_lesson,
-    .net = lua_net,
     .outcome = null,
     .wait_mail = null,
     .wait = null,
@@ -944,7 +929,6 @@ pub fn setup(
     gate: ?@import("codemode.zig").Gate,
     coordination: ?Coordination,
     git_finder: ?GitFinder,
-    net: net_helper.Runtime,
     stop: *const std.atomic.Value(bool),
 ) LuaFailure!void {
     const context = try ev.arena.create(Context);
@@ -969,7 +953,6 @@ pub fn setup(
         .outcome_note = outcome_note,
         .coordination = coordination,
         .git_finder = git_finder,
-        .net = net,
         .stop = stop,
     };
     for (std.enums.values(Helper)) |helper| {
@@ -1004,7 +987,6 @@ pub fn rebind(
     gate: ?@import("codemode.zig").Gate,
     coordination: ?Coordination,
     git_finder: ?GitFinder,
-    net: net_helper.Runtime,
     stop: *const std.atomic.Value(bool),
 ) void {
     const states = ev.o.natives.items(.state);
@@ -1024,7 +1006,6 @@ pub fn rebind(
         context.gate = gate;
         context.coordination = coordination;
         context.git_finder = git_finder;
-        context.net = net;
         context.stop = stop;
         return;
     }
@@ -1047,7 +1028,7 @@ const TOOL_ALIASES = [_][]const u8{
     "search",          "me",           "parent",       "children",  "siblings",    "workers",
     "worker_activity", "brief_of",     "report",       "db",        "query",       "transcript",
     "tests",           "headless",     "git",          "git_data",  "stacks",      "tail",
-    "wait_for",        "procs",        "store",        "load",      "net",
+    "wait_for",        "procs",        "store",        "load",
 };
 
 /// TOOL_CATALOG's strict: the coordination tools whose schema lists every field.
@@ -1127,24 +1108,6 @@ pub fn check_named(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailu
 const NamedFields = struct { table: TableId, note: []const u8 = "" };
 
 fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailure!NamedFields {
-    // start{net=<markdown>, tokens?} starts a net run: it has its own fields.
-    if (helper == .start and is_table(ev, t) and get(ev, t.u.t, "net").kind != .nil) {
-        return check_named_form(ev, helper, t, from_lua, .{
-            .fields = &.{ "net", "tokens" },
-            .field_text = "net, tokens",
-            .required = &.{.{ .field = "net" }},
-            .custom_fields = true,
-        });
-    }
-    // start{net_strategy=NAME, tokens?} starts a net run from a named net.
-    if (helper == .start and is_table(ev, t) and get(ev, t.u.t, "net_strategy").kind != .nil) {
-        return check_named_form(ev, helper, t, from_lua, .{
-            .fields = &.{ "net_strategy", "tokens" },
-            .field_text = "net_strategy, tokens",
-            .required = &.{.{ .field = "net_strategy" }},
-            .custom_fields = true,
-        });
-    }
     return check_named_form(ev, helper, t, from_lua, .{
         .fields = ACCEPTED.get(helper),
         .field_text = FIELD_TEXT.get(helper),
@@ -9261,21 +9224,6 @@ fn lua_lesson(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     for ([_][]const u8{ "body", "verified" }) |key| try put(ev, out, key, get(ev, t, key));
     const answer = try data_answer(c, .lesson_store, out);
     return lesson_text(c, answer, named.note);
-}
-
-/// net{check|start|status|edit|pause|resume|stop|step|drive|list, ...}: validates, runs and
-/// controls durable Petri nets in project.db (docs/workers.md).
-fn lua_net(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const c: Call = .of(ev, f);
-    const t = try check_named(ev, .net, lib.arg(args, 0), c.from_lua);
-    return net_helper.call(
-        ev,
-        c.context.net,
-        c.context.coordination,
-        c.context.stop,
-        t,
-        c.from_lua,
-    );
 }
 
 /// claim's argument table: a string or a list is paths; paths= a string is a list of one.

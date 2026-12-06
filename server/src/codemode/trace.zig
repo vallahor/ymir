@@ -43,7 +43,6 @@ pub const ENTRIES: std.EnumSet(Helper) = .initMany(
         .replace_all,
         .edit_files,
         .lesson,
-        .net,
         .check,
         .claim,
         .plan,
