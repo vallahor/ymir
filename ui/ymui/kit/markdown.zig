@@ -578,16 +578,32 @@ pub fn draw_inline(
                 if (color == .text) options.color = .strong;
             },
             .link => {
+                if (span.bold) options.role = .bold;
                 if (color == .text) options.color = .accent;
                 options.mods = .{ .underline = true };
                 const image = start > 0 and bytes[start - 1] == '!';
-                if (!image) if (markdown.WebUrl.parse(parts.url(span))) |url| {
-                    options.link = url.bytes;
-                    if (ctx.metrics.unit == .pixel) {
-                        try draw_web_link(ctx, link_opts, events, shown, url, options);
-                        continue;
+                if (!image) {
+                    const raw_url = parts.url(span);
+                    if (markdown.WebUrl.parse(raw_url)) |url| {
+                        options.link = url.bytes;
+                        if (ctx.metrics.unit == .pixel) {
+                            try draw_link(ctx, link_opts, events, shown, .{ .web = url }, options);
+                            continue;
+                        }
+                    } else if (markdown.SourceTarget.is_file_url(raw_url)) {
+                        if (ctx.metrics.unit == .pixel) {
+                            try draw_link(
+                                ctx,
+                                link_opts,
+                                events,
+                                shown,
+                                .{ .file = raw_url },
+                                options,
+                            );
+                            continue;
+                        }
                     }
-                };
+                }
             },
         }
         const body = if (ctx.metrics.unit == .pixel and span.kind == .text)
@@ -697,12 +713,24 @@ fn handle_file_chip(
     events.clicked_chip_text = text;
 }
 
-fn draw_web_link(
+const LinkTarget = union(enum) {
+    web: markdown.WebUrl,
+    file: []const u8,
+
+    fn raw_bytes(target: LinkTarget) []const u8 {
+        return switch (target) {
+            .web => |url| url.bytes,
+            .file => |raw| raw,
+        };
+    }
+};
+
+fn draw_link(
     ctx: *Context,
     link_opts: LinkOptions,
     events: *InlineEvents,
     shown: []const u8,
-    url: markdown.WebUrl,
+    link_target: LinkTarget,
     options: element.LabelOptions,
 ) Error!void {
     const hash = std.hash.Wyhash.hash;
@@ -711,11 +739,15 @@ fn draw_web_link(
         @intCast(addr - link_opts.body_base)
     else
         0;
-    const key = hash(hash(hash(link_opts.row_hash, std.mem.asBytes(&offset)), shown), url.bytes);
+    const key = hash(
+        hash(hash(link_opts.row_hash, std.mem.asBytes(&offset)), shown),
+        link_target.raw_bytes(),
+    );
     var tree = elements.open(ctx);
     defer tree.close();
     const id = try tree.lower_id(ctx, div().key(key).child(elements.label(shown, options)));
     record_run(link_opts, events, id, shown, options.role);
+    events.add_skip(id);
     var target = ctx.target_of(id) orelse return;
     if (link_opts.list_clip != .none) {
         target.clip = ctx.box_of(link_opts.list_clip) orelse return;
@@ -736,7 +768,15 @@ fn draw_web_link(
             .release => {
                 if (ctx.capture != id) continue;
                 ctx.capture_release(id);
-                if (ctx.match_point(mouse.position, target) == .yes) events.clicked_url = url;
+                if (ctx.match_point(mouse.position, target) == .yes) {
+                    switch (link_target) {
+                        .web => |url| events.clicked_url = url,
+                        .file => |raw| {
+                            events.clicked_chip_id = id;
+                            events.clicked_chip_text = raw;
+                        },
+                    }
+                }
             },
         }
         ctx.handle(event, @src());
@@ -1980,7 +2020,8 @@ fn doc_inline_runs(
         const role: TextRole = switch (kind) {
             .code => .mono,
             .bold => .bold,
-            .text, .link, .italic, .strike, .path => .ui,
+            .link => if (span.bold) .bold else .ui,
+            .text, .italic, .strike, .path => .ui,
         };
         buffer[count] = .{ .start = span.start, .len = span.len, .role = role };
         if (scale > 0) {
@@ -2767,7 +2808,8 @@ pub const Document = struct {
         }
         if (events.clicked_url) |url| doc.record_web_url(url);
         if (events.clicked_chip_text.len > 0) {
-            if (markdown.SourceTarget.parse(events.clicked_chip_text)) |target| {
+            var path_buf: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined;
+            if (markdown.SourceTarget.parse_into(&path_buf, events.clicked_chip_text)) |target| {
                 doc.record_source_target(target);
             }
         }

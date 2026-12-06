@@ -3672,6 +3672,62 @@ test "markdown web link: blocked targets and image labels stay inert" {
     }
 }
 
+test "markdown inline code inside bold: renders code pills without literal backticks" {
+    var paths: @import("PathCache.zig") = .{};
+    defer paths.deinit(gpa);
+    var f = try MarkdownFrame.init(
+        "**`18/18`**\n\n**Checks na integração (`m-195`, em `int-w2`):**\n\n**`src/main.zig`**",
+    );
+    defer f.deinit();
+    const output = try file_chip_output(&f, &paths);
+    try testing.expect(std.mem.find(u8, output, "\"18/18\"") != null);
+    try testing.expect(std.mem.find(u8, output, "\"m-195\"") != null);
+    try testing.expect(std.mem.find(u8, output, "\"int-w2\"") != null);
+    try testing.expect(std.mem.find(u8, output, "\"main.zig\"") != null);
+    try testing.expect(std.mem.findScalar(u8, output, '`') == null);
+    try testing.expect(std.mem.find(u8, output, "**") == null);
+}
+
+test "markdown file link: clicking file:// link with line range emits source target, not web url" {
+    var f = try MarkdownFrame.init(
+        "See [agent.zig](file:///p/server/agent.zig#L2299-L2370) and " ++
+            "[docs](https://example.org) and plain text.",
+    );
+    defer f.deinit();
+    const result = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+    try f.renderer.click(try label_center(&result, "agent.zig"));
+    _ = try f.record();
+    try testing.expect(f.view.take_web_url() == null);
+    const source = f.view.take_source() orelse return error.SourceNotOpened;
+    try testing.expectEqualStrings("/p/server/agent.zig", source.path);
+    try testing.expectEqual(@as(?u32, 2299), source.line);
+
+    // External https link still opens as web URL.
+    const r2 = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+    try f.renderer.click(try label_center(&r2, "docs"));
+    _ = try f.record();
+    try testing.expectEqualStrings("https://example.org", f.view.take_web_url() orelse "");
+    try testing.expect(f.view.take_source() == null);
+
+    // Non-link plain text triggers neither.
+    const r3 = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+    try f.renderer.click(try label_center(&r3, " and plain text."));
+    _ = try f.record();
+    try testing.expect(f.view.take_web_url() == null);
+    try testing.expect(f.view.take_source() == null);
+}
+
+test "markdown file link: percent-encoded file:// path decodes cleanly on click" {
+    var f = try MarkdownFrame.init("[my file](file:///p/my%20dir/my%20file.zig#L15)");
+    defer f.deinit();
+    const result = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+    try f.renderer.click(try label_center(&result, "my file"));
+    _ = try f.record();
+    const source = f.view.take_source() orelse return error.SourceNotOpened;
+    try testing.expectEqualStrings("/p/my dir/my file.zig", source.path);
+    try testing.expectEqual(@as(?u32, 15), source.line);
+}
+
 // reference: src/gui/app_msg_actions.odin:60-62 (each button one line high, 8 px apart) and
 // src/gui/app_msg_actions.odin:89-91 (the time beside them)
 test "message footer: keep order, gap and icon size at both densities" {
