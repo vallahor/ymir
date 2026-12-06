@@ -2529,12 +2529,12 @@ fn open_scroll(ctx: *Context, node: *const Node, id: Id, options: element.BoxOpt
     const content_height = if (inner_box) |box| box.height else 0;
     const limit: f32 = @max(0, content_height - view_height);
     const bar_id = id_file.make(id, SCROLL_VBAR_SRC, .none);
+    var vbar: scroll.VerticalBar = .{
+        .offset = state.offset,
+        .view_height = view_height,
+        .content_height = content_height,
+    };
     if (outer_box) |box| {
-        var vbar: scroll.VerticalBar = .{
-            .offset = state.offset,
-            .view_height = view_height,
-            .content_height = content_height,
-        };
         if (scroll.VerticalBar.drag(&state.grab, ctx, bar_id, box, &vbar)) {
             state.offset = vbar.offset;
             state.remainder = 0;
@@ -2556,6 +2556,7 @@ fn open_scroll(ctx: *Context, node: *const Node, id: Id, options: element.BoxOpt
         }
     }
     state.offset = std.math.clamp(state.offset, 0, limit);
+    vbar.offset = state.offset;
 
     var outer = options;
     outer.insets = .{};
@@ -2564,6 +2565,9 @@ fn open_scroll(ctx: *Context, node: *const Node, id: Id, options: element.BoxOpt
     outer.clip_y = true;
     var declaration = element.box_declaration(ctx, outer);
     declaration.clip.child_offset = .{ .x = 0, .y = -state.offset };
+    if (ctx.metrics.unit == .pixel and vbar.needs_scrollbar()) {
+        declaration.layout.padding.right +|= scroll.VerticalBar.gutter_px(ctx);
+    }
     try ctx.open(id, declaration, .{
         .semantic = if (node.semantic == .none) .group else node.semantic,
         .color = outer.fill,
@@ -2573,11 +2577,7 @@ fn open_scroll(ctx: *Context, node: *const Node, id: Id, options: element.BoxOpt
         .tag = try ctx.add_tag(id, options.tag),
     });
     if (outer_box) |box| {
-        try scroll.VerticalBar.draw(ctx, try ctx.make_id(SCROLL_VBAR_SRC, .none), "", box, .{
-            .offset = state.offset,
-            .view_height = view_height,
-            .content_height = content_height,
-        });
+        try scroll.VerticalBar.draw(ctx, try ctx.make_id(SCROLL_VBAR_SRC, .none), "", box, vbar);
     }
     var inner = options;
     inner.tag = "";

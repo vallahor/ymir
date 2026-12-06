@@ -584,13 +584,14 @@ fn jobs_running(context: *anyopaque) bool {
 pub fn prompt_role_of(worker_run: ?WorkerRun, oracle: bool) prompt.Role {
     const run_row = worker_run orelse return if (oracle) .oracle else .main;
     if (run_row.kind == .eval) return .eval;
+    if (run_row.kind == .summarize) return .summarize;
     return run_row.role.prompt_role();
 }
 
 /// The run output folder shown in the prompt tail: omitted for reviewers because they cannot
 /// write there.
 pub fn prompt_run_dir_of(role: prompt.Role, run_dir: []const u8) []const u8 {
-    return if (role == .reviewer or role == .eval) "" else run_dir;
+    return if (role == .reviewer or role == .eval or role == .summarize) "" else run_dir;
 }
 
 /// Main's session id when session `session_id` is an oracle; null: it is not, or its
@@ -1040,6 +1041,12 @@ pub fn run(
     if (worker_run == null or coordinated) gate.secret_offer = grant_card.seam();
     if (worker_run == null or coordinated)
         session_tools.harness.sandbox_lines.grant = grant_card.hook();
+    if (coordinated) {
+        coordination.handoff_on_resume = try settings_layers.handoff_on_resume(
+            arena,
+            &loaded.stack,
+        );
+    }
     if (coordinated and worker_run != null) {
         const risk = try settings_layers.risk_review(arena, &loaded.stack);
         coordination.risk = .{
@@ -1828,12 +1835,14 @@ pub fn run(
             try runner.ledger_block(arena)
         else
             "";
-        const note = if (run_row.resume_text.len > 0 and run_row.note.len > 0)
-            try resume_note.text(arena, io, &run_row, log, ledger)
-        else if (run_row.resume_text.len > 0)
-            ledger
-        else
-            "";
+        const note = try resume_note_for_worker(
+            arena,
+            io,
+            &run_row,
+            log,
+            ledger,
+            if (coordinated) &coordination else null,
+        );
         if (coordinated) try coordination.restore_saved_wait(&run_row);
         const first_prompt = try worker_prompt(arena, root, run_row, note);
         if (run_row.resume_text.len == 0) {
@@ -17938,4 +17947,78 @@ test "user request S2 A5: worker resume note and restart prompt hold ledger bloc
     try std.testing.expect(
         std.mem.find(u8, prompt_text, "Keep worker request on resume") != null,
     );
+}
+
+fn resume_note_for_worker(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    run_row: *const WorkerRun,
+    log: @import("../agent/transcript.zig").Log,
+    ledger: []const u8,
+    coordination: ?*Coordination,
+) ![]const u8 {
+    if (run_row.resume_text.len == 0) return "";
+    if (run_row.note.len == 0) return ledger;
+    const base_note = try resume_note.text(arena, io, run_row, log, ledger);
+    const coord = coordination orelse return base_note;
+    if (!coord.handoff_on_resume) return base_note;
+    return @import("../workers/handoff.zig").append_after_note(.{
+        .project = coord.db,
+        .planner = coord.planner_db,
+        .io = io,
+        .log = log,
+    }, arena, run_row.id, base_note);
+}
+
+test "runner process: resume note appends handoff packet only when handoff_on_resume is true" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 7000 };
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "yw_proc_hr", .session = "s_phr", .cwd = "", .role = .worker },
+        .handoff_on_resume = false,
+    });
+    defer coord.deinit();
+
+    const note_head = try resume_note.head(arena, .died, .crash, "exited 9");
+    var row: WorkerRun = .{
+        .id = "yw_proc_hr",
+        .parent = "sup:s_phr",
+        .task = "Process resume target",
+        .role = .worker,
+        .kind = .fix,
+        .state = .died,
+        .cause = .crash,
+        .note = note_head,
+        .resume_text = "continue work",
+        .created_ms = 1000,
+    };
+    try @import("../workers/db.zig").run_put(coord.db, gpa, &row, "s_phr", null);
+
+    const base_note = try resume_note.text(arena, io, &row, .none, "");
+    const got_off = try resume_note_for_worker(arena, io, &row, .none, "", &coord);
+    try std.testing.expectEqualStrings(base_note, got_off);
+
+    coord.handoff_on_resume = true;
+    const got_on = try resume_note_for_worker(arena, io, &row, .none, "", &coord);
+    const expected_on = try arena.print(
+        "{s}\n\n[handoff yw_proc_hr]\nGoal:\n  Process resume target\nRole: worker (fix)\n" ++
+            "State: died (crash)",
+        .{base_note},
+    );
+    try std.testing.expectEqualStrings(expected_on, got_on);
 }

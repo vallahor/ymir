@@ -76,10 +76,14 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "start (kind=\"review\" -> reviewer, agent=\"supervisor\" -> orchestrator); " ++
         "a refusal raises." },
     .{ "subagent", "subagent.code{} | .fix{} | .investigate{} | .design{} | .docs{} | " ++
-        ".review{of=} | .eval{of=} | .specialist{name=} | .worker{kind=} | .reviewer{of=} -> " ++
-        "{run:string, role:string, text}: starts a subagent with role derived from the verb " ++
+        ".review{of=} | .eval{of=} | .summarize{of=, since?} | .specialist{name=} | " ++
+        ".worker{kind=} | .reviewer{of=} -> {run:string, role:string, text}: starts a " ++
+        "subagent with role derived from the verb " ++
         "(inline=true returns the stage checklist and pass schema without starting). " ++
         "Management: subagent.list{}, .status{id}, .msg{}, .cancel{id}, .wait{}." },
+    .{ "agent", "agent.summarize{of:\"session\"|\"project\", since?:cursor|ms, " ++
+        "audience?:\"user\"|\"agent\"} -> {run:string, role:string, text}: starts a " ++
+        "read-only summarize subagent on a cheap model." },
     .{ "done", "done{status:\"pass\"|\"issues\"|\"blocked\", summary:string, checks?:({cmd, exit}|{n, " ++
         "pass, note?})[], issues?, not_checked?, red_green?} -> {..., line}: your own work " ++
         "ends (report{}); it never closes a step." },
@@ -108,6 +112,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "subtree since your cursor, oldest first. Default calls advance the stored cursor " ++
         "when returned; since= (\"<at>:<kind>:<id>\" or ms integer) peeks and replays a " ++
         "page without saving the cursor. When cut=true, call changes{} again to continue." },
+    .{ "handoff", "handoff{of:string} -> {run, text}: builds a deterministic resume packet " ++
+        "for run `of` from stored db and git state, with no model call. Allowed for main, " ++
+        "oracle and orchestrators that own or are an ancestor of `of`." },
     .{ "claim", "claim{paths:string[], priority?:integer} -> true; a busy path raises its \"busy: " ++
         "...\" line, so the edit after it never runs." },
     .{ "await", "await is gone: call tools directly; independent calls already run in parallel." },
@@ -555,6 +562,12 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{},
         },
     } } },
+    .{ "handoff", Arguments{ .variants = &.{
+        .{
+            .fields = &.{"of"},
+            .required = &.{"of"},
+        },
+    } } },
     .{ "close", Arguments{ .variants = &.{
         .{
             .fields = &.{ "step", "checks", "brief", "plan" },
@@ -597,7 +610,11 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "done", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "status", "summary", "text", "checks", "issues", "not_checked", "red_green", "red_green_verify" },
+            .fields = &.{
+                "status", "summary",     "text",      "checks",
+                "issues", "not_checked", "red_green", "red_green_verify",
+                "doing",  "done_since",  "next",      "cursor",
+            },
             .required = &.{"status"},
         },
     } } },

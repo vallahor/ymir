@@ -82,6 +82,7 @@ pub const Helper = enum {
     msg,
     query,
     changes,
+    handoff,
     me,
     parent,
     children,
@@ -121,6 +122,7 @@ pub const COORDINATION = [_]Helper{
     .msg,
     .query,
     .changes,
+    .handoff,
     .me,
     .parent,
     .children,
@@ -451,7 +453,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "{task, kind?, agent?, step?, of?, scout or scout_skip, name?, model?, " ++
             "effort?, worktree?, policy?, lessons?}",
         .returns = "{run, text}",
-        .hidden = &.{ "goal", "accept", "checks" },
+        .hidden = &.{ "goal", "accept", "checks", "since", "scope", "audience" },
     },
     .plan = .{
         .fields = &.{
@@ -487,6 +489,11 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .fields = &.{ "since", "limit" },
         .usage = "changes{since?, limit?}",
         .returns = "{items, cursor, cut, text}",
+    },
+    .handoff = .{
+        .fields = &.{"of"},
+        .usage = "handoff{of}",
+        .returns = "{run, text}",
     },
     .me = .{ .fields = &.{}, .usage = "me()", .returns = "this run" },
     .parent = .{ .fields = &.{}, .usage = "parent()", .returns = "the parent run" },
@@ -563,7 +570,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "not_checked",      "red_green", "red_green_verify", "text_changes", "cause",
             "answer",           "findings",  "open_questions",   "doc_path",     "slices",
             "decisions_needed", "verdict",   "blockers",         "notes",        "criteria",
-            "rework",
+            "rework",           "doing",     "done_since",       "next",         "cursor",
         },
         .usage = "done{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
@@ -577,7 +584,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "not_checked",      "red_green", "red_green_verify", "text_changes", "cause",
             "answer",           "findings",  "open_questions",   "doc_path",     "slices",
             "decisions_needed", "verdict",   "blockers",         "notes",        "criteria",
-            "rework",
+            "rework",           "doing",     "done_since",       "next",         "cursor",
         },
         .usage = "report{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
@@ -715,7 +722,7 @@ const HEADLESS_TIMEOUT_S: i64 = 900;
 const EXCERPT_BYTES_MAX: usize = 1200;
 
 /// The most named fields of one helper.
-const FIELDS_MAX = 24;
+const FIELDS_MAX = 32;
 
 comptime {
     for (std.enums.values(Helper)) |helper| {
@@ -922,6 +929,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .msg = null,
     .query = null,
     .changes = null,
+    .handoff = null,
     .me = null,
     .parent = null,
     .children = null,
@@ -1143,8 +1151,8 @@ const TOOL_ALIASES = [_][]const u8{
     "where",           "read_all",     "read_json",    "jsonl",     "replace_all", "edit_files",
     "search",          "me",           "parent",       "children",  "siblings",    "workers",
     "worker_activity", "brief_of",     "report",       "db",        "query",       "changes",
-    "transcript",      "tests",        "headless",     "git",       "git_data",    "stacks",
-    "tail",            "wait_for",     "procs",        "store",     "load",
+    "handoff",         "transcript",   "tests",        "headless",  "git",         "git_data",
+    "stacks",          "tail",         "wait_for",     "procs",     "store",       "load",
 };
 
 /// TOOL_CATALOG's strict: the coordination tools whose schema lists every field.

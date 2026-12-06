@@ -126,6 +126,7 @@ Use a fresh session for each experiment. A settings reload does not change this 
 | `review_risky` | one of "off", "on" | `"off"` | global, project shared, project local, session | A risky diff in a worker's report gets an independent review. |
 | `review_model` | a string "provider/id" | none | global, project shared, project local, session | The model of that review; unset: the next model of the worker's provider after its own in the agent's model list, else the worker's own model (the notice says so). |
 | `review_timeout` | an integer of 1 or more | `15` | global, project shared, project local, session | Minutes before a review counts as failed. |
+| `summarize_model` | a string "provider/id" | `"anthropic/claude-haiku-5-5"` | global, project shared, project local, session | The cheap model used by subagent.summarize{} and agent.summarize{} when model= is not given. |
 | `idle_alarm_min` | an integer from 0 to 4294967295 | `20` | global, project local | Minutes before a worker sends its parent an idle notice; 0 turns it off. |
 | `keep_awake` | one of "when_working", "never" | `"when_working"` | global | Block system sleep. |
 | `languages` | an array of language entries, each an object with a non-empty "id" | none | global, project shared, project local, session | What the server knows per language, merged over the built-in list: an entry with a known id replaces the fields it gives, "remove": true removes the id, a new id goes first. |
@@ -139,4 +140,5 @@ Use a fresh session for each experiment. A settings reload does not change this 
 | `claude_attribution` | one of "inherit", "off", "on" | `"inherit"` | global, project local | The attribution of the Claude Code backend's commits and pull requests. inherit adds nothing to the settings file ymir gives Claude, so Claude's own settings decide; off sets the commit and pr texts to empty and includeCoAuthoredBy to false; on adds nothing either and leaves Claude's default attribution. |
 | `backends` | an object of backend id ("claude-code", "antigravity") to {path, max_children} | none | global, project local | Agent backend overrides by backend id (claude-code, antigravity): path overrides the discovered executable (absolute path or starting with ~/), and max_children sets the concurrent child limit (positive integer). No setting adds argv. |
 | `retention_days` | an integer of 1 or more | `30` | global, project local | Days to keep stored bundles of rejected or superseded branches before automatic pruning. |
+| `handoff_on_resume` | true or false | `false` | global, project shared, project local, session | Append the deterministic handoff packet after the resume note when resuming a worker run. |
 <!-- end of settings table -->

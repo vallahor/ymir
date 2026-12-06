@@ -44,18 +44,33 @@ const VBAR_THUMB: f32 = 6;
 const VBAR_INSET: f32 = 4;
 const VBAR_RIGHT_INSET: f32 = 3;
 const VBAR_THUMB_MIN: f32 = 24;
+const VBAR_GAP: f32 = 4;
 const VBAR_SRC = vbar_src();
 
 fn vbar_src() SourceLocation {
     return @src();
 }
 
-/// Thin vertical overlay scrollbar for pixel frames. Floats on the right edge of its parent
-/// without changing layout; drags proportionally when grabbed.
+/// Thin vertical scrollbar for pixel frames. Draws at the right edge of its parent box; views
+/// reserve `gutter_width` / `gutter_px` on the right so content never runs under the thumb.
 pub const VerticalBar = struct {
     offset: f32 = 0,
     view_height: f32 = 0,
     content_height: f32 = 0,
+
+    /// Integer pixel width reserved on the right for the bar and its gap from content.
+    /// Returns 0 in cell frames where no pixel scrollbar is drawn.
+    pub fn gutter_px(ctx: *const Context) u16 {
+        if (ctx.metrics.unit != .pixel) return 0;
+        const scale = ctx.metrics.line / 20;
+        return @intFromFloat(@ceil((VBAR_W + VBAR_GAP) * scale));
+    }
+
+    /// Logical width reserved on the right for the bar and its gap, matching `gutter_px`.
+    /// Returns 0 in cell frames where no pixel scrollbar is drawn.
+    pub fn gutter_width(ctx: *const Context) f32 {
+        return @floatFromInt(gutter_px(ctx));
+    }
 
     pub fn max_offset(bar: VerticalBar) f32 {
         return @max(0, bar.content_height - bar.view_height);
@@ -346,7 +361,8 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
     const row_height = options.row_height orelse ctx.metrics.line;
     const rows: f32 = @floatFromInt(options.rows);
     const gap: f32 = @floatFromInt(ctx.metrics.space(options.gap));
-    try element.box_open(ctx, id, .{
+    const has_vbar = ctx.metrics.unit == .pixel and max_offset > 0;
+    try element.box_open_exact(ctx, id, .{
         .tag = options.tag,
         .direction = .column,
         .width = options.width,
@@ -354,8 +370,10 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
         .gap = options.gap,
         .clip_x = true,
         .clip_y = true,
+    }, .{
+        .right = if (has_vbar) VerticalBar.gutter_px(ctx) else null,
     });
-    if (ctx.metrics.unit == .pixel and max_offset > 0) {
+    if (has_vbar) {
         if (list_box) |box| {
             try VerticalBar.draw(ctx, try ctx.make_id(VBAR_SRC, .none), "", box, .{
                 .offset = @floatFromInt(scroll.offset),
@@ -568,4 +586,48 @@ test "ymui scroll: pixel scroll_list draws a vertical thumb when overflowing and
     const fits: PixelProbe = .{ .count = 3, .first = &first };
     _ = try t.settle(ctx, fits);
     try std.testing.expect(std.mem.find(u8, t.recorded(), " tag=vbar_thumb\n") == null);
+}
+
+test "ymui scroll: pixel scroll_list reserves right gutter for vertical bar" {
+    const gpa = std.testing.allocator;
+    const Testing = @import("testing.zig").Testing;
+    const RowProbe = struct {
+        count: u32,
+
+        pub fn run(self: @This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+            defer ctx.close();
+            const window = try scroll_list_begin(ctx, @src(), self.count, .{
+                .tag = "plist",
+                .rows = 4,
+                .width = .{ .fixed = 200 },
+            });
+            for (window.first..window.end) |row| {
+                _ = try element.box_begin(ctx, @src(), .{
+                    .key = .{ .number = row },
+                    .tag = if (row == window.first) "first_row" else "",
+                    .width = .grow,
+                    .height = .{ .fixed = ctx.metrics.line },
+                });
+                ctx.close();
+            }
+            scroll_list_end(ctx);
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 240, .height = 120 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, RowProbe{ .count = 20 });
+    const list_box = ctx.box_of(ctx.find_tag("plist").?).?;
+    const row_box = ctx.box_of(ctx.find_tag("first_row").?).?;
+    const thumb_box = ctx.box_of(ctx.find_tag("vbar_thumb").?).?;
+    const grab_left = list_box.x + list_box.width - VBAR_W;
+    try std.testing.expect(row_box.x + row_box.width <= grab_left);
+    try std.testing.expect(row_box.x + row_box.width < thumb_box.x);
+    // When rows fit, no scrollbar gutter is reserved and the row fills the list.
+    _ = try t.settle(ctx, RowProbe{ .count = 3 });
+    const full_list = ctx.box_of(ctx.find_tag("plist").?).?;
+    const full_row = ctx.box_of(ctx.find_tag("first_row").?).?;
+    try std.testing.expectEqual(full_list.width, full_row.width);
 }

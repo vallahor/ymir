@@ -3770,3 +3770,49 @@ test "K4 clipboard: toast and code block share the clipboard tag and feedback ti
     // Both use the same feedback duration.
     try testing.expectEqual(fence_feedback_ms, toast_feedback_ms);
 }
+
+test "app Diff vbar: code lines and clip stay clear of the vertical scrollbar" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    const wide: [160]u8 = @splat('w');
+    const hunk =
+        "@@ -1,18 +1,20 @@\n" ++
+        "+DIFF_" ++ wide ++ "\n" ++
+        " ctx 2\n ctx 3\n ctx 4\n ctx 5\n ctx 6\n ctx 7\n ctx 8\n ctx 9\n ctx 10\n" ++
+        " ctx 11\n ctx 12\n ctx 13\n ctx 14\n ctx 15\n ctx 16\n ctx 17\n ctx 18\n ctx 19\n" ++
+        "+DIFF_" ++ wide ++ "\n";
+    try app.diff.load_ordered(&.{
+        .{ .path = "a.zig", .add = 2, .del = 0, .patch = hunk },
+    }, "feat", "main");
+    for ([_]bool{ false, true }) |wrap| {
+        app.diff.wrap = wrap;
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 360 }, 1));
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+        const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+        const vbar = try box_of(ctx, "diff_vbar");
+        const line_box = try box_of(ctx, "diff_line_0");
+        try testing.expect(line_box.x + line_box.width <= vbar.x);
+        var active_clip: ymui.metrics.Rect = .{};
+        var saw_code = false;
+        for (frame.commands) |cmd| switch (cmd.kind) {
+            .scissor_start => active_clip = cmd.box,
+            .text => |txt| {
+                const shown = frame.bytes(txt.text);
+                if (std.mem.startsWith(u8, shown, "DIFF_")) {
+                    saw_code = true;
+                    const clipped_right = @min(
+                        cmd.box.x + cmd.box.width,
+                        active_clip.x + active_clip.width,
+                    );
+                    try testing.expect(clipped_right <= vbar.x);
+                }
+            },
+            else => {},
+        };
+        try testing.expect(saw_code);
+    }
+}

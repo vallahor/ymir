@@ -36,7 +36,7 @@ text 30,276 40x16 role=ui color=faint_text "Notes"
 border 24,270 672x60 color=border kind=hairline radius=field width=1,1,1,1 tag=notes
 scissor_end 0,0 0x0
 scissor_start 24,336 672x128
-rectangle 24,336 672x32 color=selection radius=round tag=item_1
+rectangle 24,336 656x32 color=selection radius=round tag=item_1
 text 32,344 48x16 role=ui color=strong "Item 1"
 text 32,376 48x16 role=ui color=text "Item 2"
 text 32,408 48x16 role=ui color=text "Item 3"

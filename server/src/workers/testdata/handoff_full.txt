@@ -1,0 +1,66 @@
+[handoff yw_full_1]
+Goal:
+  Implement deterministic handoff packet builder
+  Brief: Build pure renderer, db/git collector, codemode verb, and resume setting.
+Role: orchestrator (code)
+State: died (step_limit): turn reached step limit
+Plan step:
+  plan 4 step 2 [active]: Render deterministic handoff packet
+  - [pass] #1: Pure renderer matches golden full and minimal packets
+  - [fail] #2: Collector handles missing git directory (missing non-git test)
+  - [open] #3: Verb refuses non-ancestor callers
+  (2 more)
+Typed result:
+  status: issues
+  summary: Renderer works; non-git collector test still pending.
+  checks:
+  - exit 0: zig build check
+  - exit 1: zig build test_server -Dfilter="workers handoff"
+  (1 more)
+  issues:
+  - non-git collector test not yet run
+  (1 more)
+  not_checked:
+  - full suite
+  (1 more)
+Workflow journal:
+  - #1 code done child=yw_c1
+  - #2 review failed (child_failed) child=yw_c2 attempt=2
+  (3 more)
+Git:
+  branch: ymir/yw_full_1
+  tip: 43af357d
+  base: main
+  ahead: 3 (behind 1)
+  diff: 4 files, +120 -18
+Uncommitted files:
+  - server/src/workers/handoff.zig
+  - server/src/workers/resume_note.zig
+  (2 more)
+Last checks:
+  - exit 0: zig build check
+  - exit 1: zig build test_server -Dfilter="workers handoff"
+  (1 more)
+Open questions:
+  - Should bench v4 trim transcript messages to 8?
+  (1 more)
+Decisions needed:
+  - Confirm default for handoff_on_resume after bench
+  (1 more)
+Unread mail:
+  - #42 from yw_c1: finished renderer and golden test
+  (2 more)
+Children:
+  - yw_c1 (code) done verdict=approve
+  - yw_c2 (review) failed verdict=changes
+  - yw_c3 (eval) running
+  (1 more)
+Residue:
+  - yw_c1 branch=ymir/yw_c1
+  - yw_c2 worktree=/tmp/wt/yw_c2 branch=ymir/yw_c2
+  (1 more)
+Last messages:
+  - user: Implement deterministic handoff packet builder
+  - assistant: Reading resume_note.zig and git_facts.zig
+  - tool_result: ok: 12 passed
+  (4 more)

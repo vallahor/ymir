@@ -2955,6 +2955,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "msg",
         "query",
         "changes",
+        "handoff",
         "me",
         "parent",
         "children",
@@ -3316,7 +3317,8 @@ test "codemode helpers: done{} checks its fields and status before the coordinat
     var stop: std.atomic.Value(bool) = .init(false);
     const fields = "fields: status, summary, text, checks, issues, not_checked, red_green, " ++
         "red_green_verify, text_changes, cause, answer, findings, open_questions, doc_path, " ++
-        "slices, decisions_needed, verdict, blockers, notes, criteria, rework\nform: " ++
+        "slices, decisions_needed, verdict, blockers, notes, criteria, rework, doing, " ++
+        "done_since, next, cursor\nform: " ++
         "done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
         "checks={{cmd=\"./test.sh\", exit=0}} or {{n=1, pass=true}}, issues={\"...\"}, " ++
         "not_checked={\"...\"}}";
@@ -3360,7 +3362,8 @@ test "codemode helpers: report, worker and db take the reference forms and refus
     var stop: std.atomic.Value(bool) = .init(false);
     const report_fields = "fields: status, summary, text, checks, issues, not_checked, " ++
         "red_green, red_green_verify, text_changes, cause, answer, findings, open_questions, " ++
-        "doc_path, slices, decisions_needed, verdict, blockers, notes, criteria, rework\n" ++
+        "doc_path, slices, decisions_needed, verdict, blockers, notes, criteria, rework, " ++
+        "doing, done_since, next, cursor\n" ++
         "form: " ++
         "report{status=\"pass\"|\"issues\"|\"blocked\", " ++
         "summary=\"...\", checks={{cmd=\"./test.sh\", exit=0}, ...} or " ++
@@ -7135,4 +7138,62 @@ test "workflow W2 help and contract: signature and contract golden" {
     ,
         con.text,
     );
+}
+
+test "codemode helpers: summarize signature and contract pinned" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cat: StepsPolicyCatalog = .{ .arena = arena };
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    const sub_sig = try codemode.run(
+        testing.allocator,
+        arena,
+        cat.catalog(),
+        "return signature('subagent')",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!sub_sig.failed);
+    try testing.expectEqualStrings(
+        "subagent.code{} | .fix{} | .investigate{} | .design{} | .docs{} | " ++
+            ".review{of=} | .eval{of=} | .summarize{of=, since?} | .specialist{name=} | " ++
+            ".worker{kind=} | .reviewer{of=} -> {run:string, role:string, text}: starts a " ++
+            "subagent with role derived from the verb " ++
+            "(inline=true returns the stage checklist and pass schema without starting). " ++
+            "Management: subagent.list{}, .status{id}, .msg{}, .cancel{id}, .wait{}.",
+        sub_sig.text,
+    );
+
+    const agent_sig = try codemode.run(
+        testing.allocator,
+        arena,
+        cat.catalog(),
+        "return signature('agent')",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!agent_sig.failed);
+    try testing.expectEqualStrings(
+        "agent.summarize{of:\"session\"|\"project\", since?:cursor|ms, " ++
+            "audience?:\"user\"|\"agent\"} -> {run:string, role:string, text}: starts a " ++
+            "read-only summarize subagent on a cheap model.",
+        agent_sig.text,
+    );
+}
+
+test "orch-verbs summarize: rework done ARGUMENTS includes summarize fields" {
+    const help = @import("help.zig");
+    const done_args = help.ARGUMENTS.get("done") orelse return error.TestExpectedEqual;
+    try testing.expectEqual(@as(usize, 1), done_args.variants.len);
+    const fields = done_args.variants[0].fields;
+    for ([_][]const u8{ "doing", "done_since", "next", "cursor" }) |want| {
+        var found = false;
+        for (fields) |f| {
+            if (std.mem.eql(u8, f, want)) {
+                found = true;
+                break;
+            }
+        }
+        try testing.expect(found);
+    }
 }

@@ -78,6 +78,7 @@ pub const PROMPT_ORACLE = "\n\n" ++ @embedFile("roles/oracle.txt");
 pub const PROMPT_WORKER = "\n\n" ++ @embedFile("roles/worker.txt") ++ PROMPT_SCRATCH;
 pub const PROMPT_REVIEWER = "\n\n" ++ @embedFile("roles/reviewer.txt") ++ PROMPT_SCRATCH;
 pub const PROMPT_EVAL = "\n\n" ++ @embedFile("roles/eval.txt") ++ PROMPT_SCRATCH;
+pub const PROMPT_SUMMARIZE = "\n\n" ++ @embedFile("roles/summarizer.txt") ++ PROMPT_SCRATCH;
 
 /// Where a run's scratch files go: its folder, which its cleanup removes.
 pub const PROMPT_SCRATCH = "\nScratch files, tree copies and builds go to $YMIR_SCRATCH " ++
@@ -101,6 +102,7 @@ pub const Role = enum {
     worker,
     reviewer,
     eval,
+    summarize,
     oracle,
 
     /// The codemode description's form: a reviewer's tools are a worker's.
@@ -108,7 +110,7 @@ pub const Role = enum {
         return switch (role) {
             .main => .main,
             .orchestrator => .orchestrator,
-            .worker, .reviewer, .eval => .worker,
+            .worker, .reviewer, .eval, .summarize => .worker,
             .oracle => .oracle,
         };
     }
@@ -124,6 +126,7 @@ fn role_text(comptime role: Role) []const u8 {
         .worker => PROMPT_WORKER,
         .reviewer => PROMPT_REVIEWER,
         .eval => PROMPT_EVAL,
+        .summarize => PROMPT_SUMMARIZE,
         .oracle => PROMPT_ORACLE,
     };
 }
@@ -986,6 +989,23 @@ test "orch-verbs eval: eval role prompt text is pinned" {
         "context, so put all the independent reads you need next in one answer." ++
         PROMPT_SCRATCH;
     try testing.expectEqualStrings(want_role, PROMPT_EVAL);
+    const head = head_of(role, .empty);
+    try testing.expect(std.mem.find(u8, head, want_role) != null);
+}
+
+test "orch-verbs summarize: summarizer role prompt text is pinned" {
+    const role: Role = .summarize;
+    try testing.expectEqual(description.Form.worker, role.form());
+    const want_role =
+        "\n\nRole: summarizer. Condense the provided facts read-only; " ++
+        "do not edit files or invent claims.\n" ++
+        "Report via done{status=\"pass\", summary=\"...\", doing=\"...\", " ++
+        "done_since={{item=\"...\", evidence=\"<item id>\"}}, blockers={...}, " ++
+        "decisions_needed={...}, next={...}, cursor=\"<cursor>\"}.\n" ++
+        "Every done_since item must cite an exact item id from the provided facts; " ++
+        "omit claims that are not in the facts.\n" ++
+        PROMPT_SCRATCH;
+    try testing.expectEqualStrings(want_role, PROMPT_SUMMARIZE);
     const head = head_of(role, .empty);
     try testing.expect(std.mem.find(u8, head, want_role) != null);
 }

@@ -47,6 +47,9 @@ pub fn unknown(
             goal,
             accept,
             checks,
+            since,
+            scope,
+            audience,
         };
         if (std.meta.stringToEnum(Known, key)) |field| switch (field) {
             .plan => if (form == .coordination) continue,
@@ -67,6 +70,9 @@ pub fn unknown(
             .goal,
             .accept,
             .checks,
+            .since,
+            .scope,
+            .audience,
             => continue,
         };
         try fields.append(arena, key);

@@ -2063,6 +2063,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     try value.raw_set_str(&ev.o, ev.arena, table, "wait", wait);
     try value.raw_set_str(&ev.o, ev.arena, table, "read_mail", wait_any);
     try setup_subagent(ev, wait_any);
+    try setup_agent(ev);
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
     ev.io.core.effects = .{ .context = ev, .vtable = &FILE_EFFECTS };
@@ -4642,6 +4643,7 @@ fn setup_subagent(ev: *Eval, wait_fn: Value) LuaFailure!void {
             .docs,
             .review,
             .eval,
+            .summarize,
             .specialist,
             .worker,
             .reviewer,
@@ -4673,6 +4675,35 @@ fn setup_subagent(ev: *Eval, wait_fn: Value) LuaFailure!void {
         try value.raw_set_str(&ev.o, ev.arena, tbl, verb_name, fn_val);
     }
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "subagent", value.table_value(tbl));
+}
+
+fn setup_agent(ev: *Eval) LuaFailure!void {
+    const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+    const start_fn = value.raw_get_str(&ev.o, ev.globals, "start");
+    const f = try lib.builtin(ev, "summarize", lua_agent_summarize);
+    const vals = try ev.arena.dupe(Value, &.{start_fn});
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
+    try value.raw_set_str(&ev.o, ev.arena, tbl, "summarize", f);
+    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "agent", value.table_value(tbl));
+}
+
+fn lua_agent_summarize(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const start_fn = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0];
+    const given = lib.arg(args, 0);
+    if (given.kind != .table) return eval.throw(ev, "agent.summarize: give a table of arguments");
+    const args_json = try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, given, 0)}));
+    const decoded = try subagent_module.decode_agent_summarize(ev.arena, args_json);
+    return switch (decoded) {
+        .refused => |why| eval.throw(ev, why),
+        .inline_stage => eval.throw(ev, "agent.summarize: inline=true is not supported"),
+        .ok => |dec| blk: {
+            const payload = try json.decode(
+                ev,
+                try value.str_copy(&ev.o, ev.arena, dec.payload_json),
+            );
+            break :blk eval.call_value(ev, start_fn, &.{payload});
+        },
+    };
 }
 
 fn lua_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
@@ -5008,7 +5039,18 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
 /// result), as the reference marks it.
 fn textual(helper: helpers.Helper) bool {
     return switch (helper) {
-        .plan, .start, .close, .review, .msg, .worker, .db, .query, .changes, .transcript => true,
+        .plan,
+        .start,
+        .close,
+        .review,
+        .msg,
+        .worker,
+        .db,
+        .query,
+        .changes,
+        .handoff,
+        .transcript,
+        => true,
         else => false,
     };
 }

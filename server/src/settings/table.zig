@@ -248,6 +248,7 @@ pub const Key = enum(u8) {
     review_risky,
     review_model,
     review_timeout,
+    summarize_model,
     idle_alarm_min,
     keep_awake,
     languages,
@@ -261,6 +262,7 @@ pub const Key = enum(u8) {
     claude_attribution,
     backends,
     retention_days,
+    handoff_on_resume,
 };
 
 pub const KeepAwake = enum { when_working, never };
@@ -273,6 +275,8 @@ pub const WorkerRunFolder = enum { report, all };
 
 pub const IDLE_ALARM_DEFAULT_MIN: u32 = 20;
 pub const RETENTION_DEFAULT_DAYS: u32 = 30;
+/// Default cheap model from `providers/descriptor.zig` CATALOG for summarize runs.
+pub const SUMMARIZE_MODEL_DEFAULT = "anthropic/claude-haiku-5-5";
 
 /// Every setting by its key: its check, its default and the layers that may set it.
 pub const KEYS: std.EnumArray(Key, Setting) = keys: {
@@ -484,6 +488,13 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .layers = ALL,
             .effect = "Minutes before a review counts as failed.",
         },
+        .summarize_model = .{
+            .kind = .model,
+            .default = "\"" ++ SUMMARIZE_MODEL_DEFAULT ++ "\"",
+            .layers = ALL,
+            .effect = "The cheap model used by subagent.summarize{} and agent.summarize{} " ++
+                "when model= is not given.",
+        },
         .keep_awake = .{
             .kind = .choice,
             .choices = std.meta.fieldNames(KeepAwake),
@@ -583,6 +594,13 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .layers = NO_SESSION,
             .effect = "Days to keep stored bundles of rejected or superseded branches before " ++
                 "automatic pruning.",
+        },
+        .handoff_on_resume = .{
+            .kind = .boolean,
+            .default = "false",
+            .layers = ALL,
+            .effect = "Append the deterministic handoff packet after the resume note when " ++
+                "resuming a worker run.",
         },
     });
     for (std.enums.values(Key)) |key| keys.getPtr(key).name = @tagName(key);

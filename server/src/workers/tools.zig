@@ -27,12 +27,15 @@ const worker_name = @import("worker_name.zig");
 const git = @import("risk_review.zig").git;
 const query_module = @import("query.zig");
 const changes_module = @import("changes.zig");
+const handoff_module = @import("handoff.zig");
 const peer = @import("../policy/peer.zig");
 const approval_module = @import("../policy/approval.zig");
 const age_text = @import("../agent/focus.zig").age_text;
 const clip_utf8 = @import("status_push.zig").clip_utf8;
 const policy_layers = @import("../policy/layers.zig");
 const settings_layers = @import("../settings/layers.zig");
+const settings_table = @import("../settings/table.zig");
+const settings_files = @import("../settings/files.zig");
 const link = @import("link.zig");
 const result_module = @import("result.zig");
 const git_facts = @import("git_facts.zig");
@@ -97,6 +100,7 @@ pub const Name = enum {
     consult,
     query,
     changes,
+    handoff,
     approval,
     claim,
     decisions,
@@ -178,7 +182,7 @@ const WORKER_SCHEMA =
     "\"group\":{\"type\":\"string\"},\"id\":{\"description\":\"worker id or name\"," ++
     "\"type\":\"string\"},\"kind\":{\"description\":\"start: task kind\"," ++
     "\"enum\":[\"code\",\"fix\",\"review\",\"investigate\",\"design\",\"docs\",\"integrate\"," ++
-    "\"eval\"]," ++
+    "\"eval\",\"summarize\"]," ++
     "\"type\":\"string\"},\"lessons\":{\"description\":\"start: receiver lessons about-query\"," ++
     "\"type\":\"string\"},\"max\":{\"description\":\"limit: workers of your tree at once\"," ++
     "\"type\":\"integer\"},\"metadata\":{\"type\":\"object\"},\"minutes\":{" ++
@@ -269,7 +273,7 @@ const PLAN_SCHEMA =
     " entries only\"},\"steps\":{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"str" ++
     "ing\"},{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"kind\":" ++
     "{\"type\":\"string\",\"enum\":[\"code\",\"fix\",\"review\",\"investigate\",\"design\"," ++
-    "\"docs\",\"integrate\",\"eval\"]},\"who\":" ++
+    "\"docs\",\"integrate\",\"eval\",\"summarize\"]},\"who\":" ++
     "{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"design\":{\"type\":\"boole" ++
     "an\"},\"needs\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"uses\":{\"ty" ++
     "pe\":\"array\",\"items\":{\"type\":\"integer\"}},\"accept\":{\"type\":\"array\",\"it" ++
@@ -440,6 +444,16 @@ pub const TOOLS = [_]Tool{
         .schema_json = schema_of(changes_module.Args),
         .effect = .read,
         .fields = &.{ "since", "limit" },
+        .strict = true,
+    },
+    .{
+        .name = "handoff",
+        .listed = false,
+        .description = "Build a deterministic resume packet for a run from stored db and " ++
+            "git state.",
+        .schema_json = schema_of(handoff_module.Args),
+        .effect = .read,
+        .fields = &.{"of"},
         .strict = true,
     },
     .{
@@ -855,6 +869,7 @@ pub fn call(
         .wait,
         .query,
         .changes,
+        .handoff,
         .consult,
         .approval,
         .claim,
@@ -945,6 +960,18 @@ fn dispatch(
                 coordinator.changes_place(),
                 arena,
                 try parse(changes_module.Args, arena, args_json),
+            );
+            break :blk .{
+                .text = res.text,
+                .details_json = res.details_json,
+                .failed = res.failed,
+            };
+        },
+        .handoff => blk: {
+            const res = try handoff_module.run(
+                coordinator.handoff_place(),
+                arena,
+                try parse(handoff_module.Args, arena, args_json),
             );
             break :blk .{
                 .text = res.text,
@@ -1297,6 +1324,9 @@ const StartArgs = struct {
     goal: []const u8 = "",
     accept: ?std.json.Value = null,
     checks: ?std.json.Value = null,
+    since: ?std.json.Value = null,
+    scope: []const u8 = "",
+    audience: []const u8 = "",
 };
 
 const METADATA_VERSION = 1;
@@ -1498,7 +1528,9 @@ fn resolve_role(
         return .reviewer;
     }
     if (explicit_kind == .review or explicit_kind == .eval or
-        step_kind == .review or step_kind == .eval)
+        explicit_kind == .summarize or
+        step_kind == .review or step_kind == .eval or
+        step_kind == .summarize)
     {
         if (explicit_agent) |r| if (r != .worker) return error.OfRequiresReviewer;
         if (declared_role) |r| if (r != .worker) return error.OfRequiresReviewer;
@@ -1665,7 +1697,7 @@ fn start_with_options(
         }
     }
     try coordinator.may_start(arena);
-    if (explicit_kind != .eval and blank_task(args.task))
+    if (explicit_kind != .eval and explicit_kind != .summarize and blank_task(args.task))
         return coordinator.refuse(arena, "worker start: the task is empty", .{});
     if (options != null) if (args.scout) |given| {
         if (given != .array or given.array.items.len == 0 or given.array.items.len > 4)
@@ -1699,9 +1731,36 @@ fn start_with_options(
         args.worktree,
     );
     const is_eval = task_kind == .eval;
-    const is_review = role == .reviewer or task_kind == .review or is_eval;
+    const is_summarize = task_kind == .summarize;
+    const is_review = role == .reviewer or task_kind == .review or is_eval or is_summarize;
     if (is_eval and args.of.len == 0) {
         return coordinator.refuse(arena, "worker start: eval requires of=<run id>", .{});
+    }
+    const sum_scope: ?subagent.SummarizeScope = if (args.scope.len > 0)
+        subagent.SummarizeScope.parse(args.scope) catch return coordinator.refuse(
+            arena,
+            "worker start: {s}",
+            .{subagent.AGENT_SUMMARIZE_OF_ERROR},
+        )
+    else
+        null;
+    if (is_summarize and sum_scope == null and args.of.len == 0) {
+        return coordinator.refuse(arena, "worker start: summarize requires of=<run id>", .{});
+    }
+    if (is_summarize and sum_scope != null and args.of.len > 0) {
+        return coordinator.refuse(
+            arena,
+            "worker start: summarize takes either of=<run id> or scope, not both",
+            .{},
+        );
+    }
+    if (is_summarize and args.audience.len > 0) {
+        _ = subagent.SummarizeAudience.parse(args.audience) catch
+            return coordinator.refuse(
+                arena,
+                "worker start: {s}",
+                .{subagent.AGENT_SUMMARIZE_AUDIENCE_ERROR},
+            );
     }
     const target: ?Run = if (args.of.len != 0)
         try db_module.run_get(coordinator.db, arena, args.of)
@@ -1738,7 +1797,7 @@ fn start_with_options(
         }
         break :review_cwd coordinator.caller.cwd;
     } else coordinator.caller.cwd;
-    const scout_text: []const u8 = if (is_eval) "" else blk: {
+    const scout_text: []const u8 = if (is_eval or is_summarize) "" else blk: {
         const scout = try start_scout.prepare_with(
             arena,
             coordinator.scout,
@@ -1773,6 +1832,8 @@ fn start_with_options(
         args.goal
     else if (target) |of|
         of.task
+    else if (is_summarize)
+        "summarize"
     else
         "eval";
     const named = try worker_name.resolve(arena, name, name_source);
@@ -1834,7 +1895,16 @@ fn start_with_options(
         }
     else
         null;
+    const sum_built = if (is_summarize)
+        switch (try coordinator.summarize_task(arena, args, sum_scope)) {
+            .ok => |built| built,
+            .why => |why| return coordinator.refuse(arena, "worker start: {s}", .{why}),
+        }
+    else
+        null;
     const task = if (eval_built) |built|
+        built.task
+    else if (sum_built) |built|
         built.task
     else if (args.of.len != 0)
         try coordinator.reviewer_task(
@@ -1849,6 +1919,12 @@ fn start_with_options(
         try coordinator.step_task(arena, args.task, id, step_plan, args.step, task_kind)
     else
         args.task;
+    const run_model = if (explicit_model.len > 0)
+        explicit_model
+    else if (is_summarize)
+        try coordinator.summarize_model(arena)
+    else
+        try coordinator.control.start_model(arena, explicit_model);
     const run: Run = .{
         .id = id,
         .parent = coordinator.caller.id,
@@ -1857,7 +1933,7 @@ fn start_with_options(
         .task = task,
         .lessons = args.lessons,
         .scout_seed = scout_text,
-        .model = try coordinator.control.start_model(arena, explicit_model),
+        .model = run_model,
         .thinking = @import("run.zig").Thinking.from(thinking),
         .thinking_from = if (explicit != null) .worker_start else .workers,
         .skills = inherited,
@@ -1870,6 +1946,7 @@ fn start_with_options(
         .priority = if (options) |extra| extra.priority else 0,
         .of = args.of,
         .of_tip = if (eval_built) |built| built.of_tip else "",
+        .summarize_facts = if (sum_built) |built| built.facts_json else "",
         .kind = task_kind,
         .role = role,
         .specialist = if (options) |extra| extra.subagent_specialist else "",
@@ -2107,6 +2184,118 @@ fn eval_task(
         .{result_module.step_done_hint(.eval)},
     ) catch return error.OutOfMemory;
     return .{ .ok = .{ .task = out.written(), .of_tip = tip } };
+}
+
+const SummarizeTaskResult = union(enum) {
+    ok: struct { task: []const u8, facts_json: []const u8 },
+    why: []const u8,
+};
+
+fn summarize_model(coordinator: *const Coordinator, arena: Allocator) Allocator.Error![]const u8 {
+    const io = coordinator.io orelse return settings_table.SUMMARIZE_MODEL_DEFAULT;
+    const local_path = if (coordinator.root.len > 0)
+        try std.fs.path.join(arena, &.{ coordinator.root, ".ymir", "local", "settings.json" })
+    else
+        null;
+    const shared_path = if (coordinator.root.len > 0)
+        try std.fs.path.join(arena, &.{ coordinator.root, ".ymir", "settings.json" })
+    else
+        null;
+    const files: settings_files.Files = .{
+        .global = coordinator.global_settings,
+        .shared = shared_path,
+        .local = local_path,
+    };
+    const loaded = settings_files.load(
+        arena,
+        io,
+        std.Io.Dir.cwd(),
+        files,
+        coordinator.tree,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return settings_table.SUMMARIZE_MODEL_DEFAULT,
+    };
+    return settings_layers.summarize_model(arena, &loaded.stack) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+}
+
+fn summarize_task(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    args: StartArgs,
+    sum_scope: ?subagent.SummarizeScope,
+) CallError!SummarizeTaskResult {
+    const scope: changes_module.Scope = if (sum_scope) |s| switch (s) {
+        .session => .session,
+        .project => .project,
+    } else .{ .run_subtree = args.of };
+    const reader = try changes_module.summarize_reader_id(arena, coordinator.caller, scope);
+    const is_peek = if (args.since) |v| v != .null else false;
+    const collected = try changes_module.collect(
+        coordinator.changes_place(),
+        arena,
+        .{ .since = args.since },
+        scope,
+        reader,
+        false,
+    );
+    if (collected.failed) return .{ .why = collected.text };
+
+    var item_ids: std.ArrayList([]const u8) = .empty;
+    var commits: std.ArrayList(run_module.SummarizeCommit) = .empty;
+    for (collected.items) |it| {
+        try item_ids.append(arena, it.id);
+        if (it.kind == .commit) {
+            try commits.append(arena, .{ .sha = it.id, .at = it.at });
+        }
+    }
+    const facts: run_module.SummarizeFacts = .{
+        .reader = reader,
+        .cursor = collected.cursor,
+        .advance = !is_peek,
+        .item_ids = item_ids.items,
+        .commits = commits.items,
+    };
+    const facts_json = try std.json.Stringify.valueAlloc(arena, facts, .{});
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    if (sum_scope) |s| {
+        w.print("Summarize {t} changes.\n", .{s}) catch return error.OutOfMemory;
+    } else {
+        w.print("Summarize run {s} and its subtree.\n", .{args.of}) catch
+            return error.OutOfMemory;
+    }
+    if (args.audience.len > 0) {
+        w.print("Audience: {s}\n", .{args.audience}) catch return error.OutOfMemory;
+    }
+    const extra_task = std.mem.trim(u8, args.task, " \t\r\n");
+    if (extra_task.len > 0) {
+        w.print("Focus: {s}\n", .{extra_task}) catch return error.OutOfMemory;
+    }
+    if (collected.cursor.len > 0) {
+        w.print("Cursor: {s}\n", .{collected.cursor}) catch return error.OutOfMemory;
+    } else {
+        w.writeAll("Cursor: none\n") catch return error.OutOfMemory;
+    }
+    w.print("Facts ({d} items):\n", .{collected.items.len}) catch return error.OutOfMemory;
+    for (collected.items) |it| {
+        w.print("- [{t}] id={s} at={d}: {s}\n", .{ it.kind, it.id, it.at, it.text }) catch
+            return error.OutOfMemory;
+    }
+    if (collected.cut) {
+        w.writeAll("Note: facts truncated at limit; next page continues after cursor.\n") catch
+            return error.OutOfMemory;
+    }
+    w.writeAll(
+        "End with done{status=\"pass\", summary=\"...\", doing=\"...\", " ++
+            "done_since={{item=\"...\", evidence=\"<item id>\"}}, blockers={}, " ++
+            "decisions_needed={}, next={}, cursor=\"<cursor>\"}.",
+    ) catch return error.OutOfMemory;
+
+    return .{ .ok = .{ .task = out.written(), .facts_json = facts_json } };
 }
 
 fn decode_target_result(
@@ -4107,6 +4296,16 @@ pub fn changes_place(coordinator: Coordinator) changes_module.Place {
         .caller = coordinator.caller,
         .io = coordinator.io,
         .now_ms = coordinator.clock.wall_ms(),
+    };
+}
+
+pub fn handoff_place(coordinator: Coordinator) handoff_module.Place {
+    return .{
+        .project = coordinator.db,
+        .planner = coordinator.planner_db,
+        .caller = coordinator.caller,
+        .io = coordinator.io,
+        .query = coordinator.query_place(),
     };
 }
 

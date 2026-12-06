@@ -352,6 +352,7 @@ pub const DiffView = struct {
     bar_file: ?u32 = null,
     bar_grab: f32 = 0,
     vbar_grab: f32 = 0,
+    has_vbar: bool = false,
     find: DiffFind = .{},
     request: ?@import("DiffPending.zig") = null,
     /// A diff load waits: Refresh spins (src/gui/app_panel.odin:387).
@@ -2302,12 +2303,26 @@ fn draw_files(
 ) Error!Action {
     const code_font = options.code_font;
     const list = try ctx.make_id(@src(), .none);
-    const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(list)
-        .tag("diff_list").flex_col().w(.grow).h(.grow).overflow_hidden());
+    const pixel = ctx.metrics.unit == .pixel;
+    const empty = options.project_open and view.count == 0 and !view.loading;
+    const vbar_gutter: f32 = if (pixel and view.has_vbar and !empty)
+        ymui.scroll.VerticalBar.gutter_width(ctx)
+    else
+        0;
+    const list_open = elements.open(ctx);
+    const list_box = div().with_id(list).tag("diff_list").w(.grow).h(.grow).overflow_hidden();
+    const column = try list_open.begin_and_close(ctx, if (vbar_gutter > 0)
+        list_box.flex_row()
+    else
+        list_box.flex_col());
+    const content: ?elements.Tree = if (vbar_gutter > 0)
+        try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .flex_col().w(.grow).h(.grow).overflow_hidden())
+    else
+        null;
     // While a load runs the toolbar spins; the source's own empty text shows after it. With
     // no load (no session yet) the panel is the session's: src/gui/app_panel.odin:192,236.
-    const empty = options.project_open and view.count == 0 and !view.loading;
-    if (empty and ctx.metrics.unit == .pixel) {
+    if (empty and pixel) {
         try elements.mount(ctx, DiffView, view, render_empty);
     }
     if (view.copied != null and ctx.now_ms >= view.copied_at_ms + COPIED_MS) view.copied = null;
@@ -2320,11 +2335,11 @@ fn draw_files(
         @max(0, pane_width - sizes.tree)
     else
         pane_width;
-    const list_width = if (ctx.box_of(list)) |box|
+    const raw_list_width = if (ctx.box_of(list)) |box|
         if (@abs(box.width - expected_width) <= 2) box.width else expected_width
     else
         expected_width;
-    const pixel = ctx.metrics.unit == .pixel;
+    const list_width = @max(0, raw_list_width - vbar_gutter);
     const divider_w: f32 = if (view.split)
         (if (pixel) @floatFromInt(ctx.metrics.border(.thin)) else 1)
     else
@@ -2352,11 +2367,17 @@ fn draw_files(
             view.bar_file = null;
         } else if (list_target) |target| {
             var bar = file_bar(view, file, g, left_w);
-            ymui.components.OverlayBar.drag(&view.bar_grab, ctx, bar_id, target.box, &bar);
+            const hbar_box: ymui.metrics.Rect = .{
+                .x = target.box.x,
+                .y = target.box.y,
+                .width = @max(0, target.box.width - vbar_gutter),
+                .height = target.box.height,
+            };
+            ymui.components.OverlayBar.drag(&view.bar_grab, ctx, bar_id, hbar_box, &bar);
             view.files[file].scroll_x = bar.offset;
         }
     }
-    try body.draw_selection(ctx, list, g);
+    try body.draw_selection(ctx, if (content) |c| c.id else list, g);
     body.input(ctx, list, &view.rows, g);
     if (body.sideways_file) |file| {
         if (!view.wrap and list_target != null) {
@@ -2445,6 +2466,11 @@ fn draw_files(
         } else ctx.refresh(@src());
     }
     const max_first = total -| @max(1, tail);
+    const needs_vbar = pixel and max_first > 0;
+    if (needs_vbar != view.has_vbar) {
+        view.has_vbar = needs_vbar;
+        ctx.redo_frame(@src());
+    }
     body.first = @min(body.first, max_first);
     if (pixel and max_first > 0) if (list_target) |target| {
         var vbar: ymui.scroll.VerticalBar = .{
@@ -2573,8 +2599,16 @@ fn draw_files(
         }
     }
     try body.draw_hover_plus(ctx, list, g);
+    if (content) |c| c.end(ctx);
+    if (vbar_gutter > 0) {
+        var gutter_tree = elements.open(ctx);
+        defer gutter_tree.close();
+        try gutter_tree.lower(ctx, div().at(@src()).w(.{ .fixed = vbar_gutter }).h(.grow));
+    }
     if (!view.wrap) {
-        if (list_target) |target| try draw_bar(view, ctx, target, bar_id, g, left_w);
+        if (list_target) |target| {
+            try draw_bar(view, ctx, target, bar_id, g, left_w, vbar_gutter);
+        }
     }
     if (pixel and max_first > 0) if (list_target) |target| {
         try ymui.scroll.VerticalBar.draw(ctx, vbar_id, "diff_vbar", target.box, .{
@@ -2605,6 +2639,7 @@ fn draw_bar(
     bar_id: ymui.Id,
     g: body_file.Geometry,
     side_width: f32,
+    vbar_gutter: f32,
 ) Error!void {
     var hovered: ?u32 = null;
     if (ctx.hovered(target)) {
@@ -2627,7 +2662,13 @@ fn draw_bar(
     }
     const bar = file_bar(view, file, g, side_width);
     const shown = ctx.hovered(target);
-    try ymui.components.OverlayBar.draw(ctx, bar_id, "diff_hbar", target.box, shown, bar);
+    const hbar_box: ymui.metrics.Rect = .{
+        .x = target.box.x,
+        .y = target.box.y,
+        .width = @max(0, target.box.width - vbar_gutter),
+        .height = target.box.height,
+    };
+    try ymui.components.OverlayBar.draw(ctx, bar_id, "diff_hbar", hbar_box, shown, bar);
 }
 
 fn file_bar_eligible(view: *const DiffView, index: u32) bool {

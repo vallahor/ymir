@@ -694,6 +694,7 @@ pub const TaskKind = enum {
     docs,
     integrate,
     eval,
+    summarize,
 
     /// The closed set of names, comma-separated, for refusal messages.
     pub const NAMES = names: {
@@ -737,6 +738,24 @@ pub const Specialty = enum { unknown, general, implementation, review, explorati
 
 /// The status a run's `report{}` gave in its current attempt.
 pub const Report = enum { none, pass, issues, blocked };
+
+/// One commit item recorded in a summarize run's host facts (for advancing `changes_seen`
+/// only when the summary is delivered via `done{status="pass"}`).
+pub const SummarizeCommit = struct {
+    sha: []const u8 = "",
+    at: i64 = 0,
+};
+
+/// Host-recorded facts metadata for a `TaskKind.summarize` run: checked at `done{status="pass"}`
+/// so every `done_since` evidence cites an item id from the facts and the reader's cursor moves
+/// only on pass delivery.
+pub const SummarizeFacts = struct {
+    reader: []const u8 = "",
+    cursor: []const u8 = "",
+    advance: bool = true,
+    item_ids: []const []const u8 = &.{},
+    commits: []const SummarizeCommit = &.{},
+};
 
 /// The state of a run's risk review (`risk_review.zig`): pending at done{}, running once the
 /// host started the reviewer, then done (the verdict) or failed ("review failed: <why>").
@@ -1026,6 +1045,8 @@ pub const Run = struct {
     of: []const u8 = "",
     /// The of-run tip recorded when an eval run started; empty: none recorded.
     of_tip: []const u8 = "",
+    /// Host-recorded summarize facts (`SummarizeFacts` as JSON); empty: none.
+    summarize_facts: []const u8 = "",
     plan: i64 = 0,
     step: u32 = 0,
     cause: EndCause = .none,
@@ -1316,7 +1337,7 @@ test "workers run: first line skips marks and blank lines, and cuts at a charact
 test "task kind: closed set parses at the edge and round-trips on Run" {
     const gpa = testing.allocator;
     try testing.expectEqualStrings(
-        "code, fix, review, investigate, design, docs, integrate, eval",
+        "code, fix, review, investigate, design, docs, integrate, eval, summarize",
         TaskKind.NAMES,
     );
     for (std.enums.values(TaskKind)) |kind| {

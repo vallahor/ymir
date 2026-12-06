@@ -834,6 +834,20 @@ pub fn auto_download(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Alloca
 /// `review_timeout` in minutes.
 pub const RiskReview = struct { on: bool, model: []const u8, timeout_minutes: u32 };
 
+/// The `summarize_model` setting (`"provider/id"`), defaulting to `table.SUMMARIZE_MODEL_DEFAULT`.
+pub fn summarize_model(
+    gpa: std.mem.Allocator,
+    stack: *const Stack,
+) std.mem.Allocator.Error![]const u8 {
+    const val = try merge(gpa, stack, "summarize_model");
+    if (val.value) |raw| {
+        if (plain_string(raw)) |s| {
+            if (is_model(s)) return s;
+        }
+    }
+    return table.SUMMARIZE_MODEL_DEFAULT;
+}
+
 /// The `review_risky`, `review_model` and `review_timeout` settings. The strings are views
 /// into `stack`.
 pub fn risk_review(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!RiskReview {
@@ -993,6 +1007,18 @@ pub fn codemode_preferred(
     const merged = try merge(gpa, stack, "codemode_preferred");
     // merge gives only true or false.
     return !std.mem.eql(u8, std.mem.trim(u8, merged.value.?, &std.ascii.whitespace), "false");
+}
+
+/// The `handoff_on_resume` setting: false unless the layer in force sets true.
+pub fn handoff_on_resume(
+    gpa: std.mem.Allocator,
+    stack: *const Stack,
+) std.mem.Allocator.Error!bool {
+    const BoolWord = enum { true, false };
+    const merged = try merge(gpa, stack, @tagName(table.Key.handoff_on_resume));
+    // merge gives only true or false.
+    const word = std.mem.trim(u8, merged.value.?, &std.ascii.whitespace);
+    return (std.meta.stringToEnum(BoolWord, word) orelse .false) == .true;
 }
 
 /// The `codemode_stream` setting as the stream's mode. `env_value` (YMIR_CODEMODE_STREAM)
@@ -1343,10 +1369,11 @@ fn narrowable(key: table.Key) ?Narrowable {
         .share_policy,
         .review_risky,
         .review_model,
+        .summarize_model,
         => null,
         .review_timeout, .languages, .test_parsers, .auto_download, .search, .theme => null,
         .idle_alarm_min, .keep_awake, .test_reuse, .prompt_variant => null,
-        .claude_attribution, .backends, .retention_days => null,
+        .claude_attribution, .backends, .retention_days, .handoff_on_resume => null,
     };
 }
 
@@ -1718,6 +1745,23 @@ test "settings merge: codemode preferred" {
     try testing.expectEqual(
         WriteCheck.bad_value,
         try write_check(gpa, .global, "codemode_preferred", "1"),
+    );
+}
+
+test "settings merge: handoff_on_resume defaults to false and accepts booleans" {
+    const gpa = testing.allocator;
+    var stack = empty_stack();
+    try testing.expect(!try handoff_on_resume(gpa, &stack));
+    stack.set(.global, .{ .members = &.{.{ .key = "handoff_on_resume", .value = "true" }} });
+    try testing.expect(try handoff_on_resume(gpa, &stack));
+    // A value that is not a boolean is refused: the layer below holds.
+    stack.set(.session, .{ .members = &.{.{ .key = "handoff_on_resume", .value = "\"off\"" }} });
+    try testing.expect(try handoff_on_resume(gpa, &stack));
+    stack.set(.session, .{ .members = &.{.{ .key = "handoff_on_resume", .value = "false" }} });
+    try testing.expect(!try handoff_on_resume(gpa, &stack));
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .global, "handoff_on_resume", "1"),
     );
 }
 
@@ -2501,4 +2545,22 @@ test "settings layers: context.notice parses and merges across layers" {
         .main,
     );
     try testing.expectEqual(@as(u64, 25_000), role.notice);
+}
+
+test "settings layers: summarize_model key defaults to catalog cheap model and merges" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const entry = table.find("summarize_model") orelse return error.MissingKey;
+    try testing.expectEqual(table.Kind.model, entry.kind);
+    try testing.expectEqualStrings("\"anthropic/claude-haiku-5-5\"", entry.default);
+    var stack = empty_stack();
+    const def = try merge(arena, &stack, "summarize_model");
+    try testing.expectEqualStrings("\"anthropic/claude-haiku-5-5\"", def.value.?);
+    stack.set(.global, .{ .members = &.{.{
+        .key = "summarize_model",
+        .value = "\"anthropic/claude-haiku-4-5\"",
+    }} });
+    const over = try merge(arena, &stack, "summarize_model");
+    try testing.expectEqualStrings("\"anthropic/claude-haiku-4-5\"", over.value.?);
 }
