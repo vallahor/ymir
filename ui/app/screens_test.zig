@@ -2897,6 +2897,53 @@ test "app Diff pixels: the sideways bar does not cover the text of the last row"
     }
     try testing.expect(last_bottom > bar.y - 40);
 }
+
+test "app Diff pixels: collapsed rows draw no horizontal bar while a wide opened line draws one" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    const wide: [300]u8 = @splat('n');
+    const wide_patch = "@@ -1,2 +1,2 @@\n top\n-old\n+START" ++ wide ++ "\n";
+    const short_patch = "@@ -1,1 +1,1 @@\n-a\n+b\n";
+    try app.diff.load_ordered(&.{
+        .{ .path = "a.zig", .add = 1, .del = 1, .patch = wide_patch },
+        .{ .path = "b.zig", .add = 1, .del = 1, .patch = short_patch },
+        .{ .path = "c.zig", .add = 1, .del = 1, .patch = wide_patch },
+        .{ .path = "d.zig", .add = 1, .del = 1, .patch = short_patch },
+        .{ .path = "e.zig", .add = 1, .del = 1, .patch = wide_patch },
+        .{ .path = "f.zig", .add = 1, .del = 1, .patch = short_patch },
+    }, "feat", "main");
+    app.diff.wrap = false;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    // Open file 0 and hover its wide line so bar_file activates, then collapse all 6 files.
+    _ = try t.settle(ctx, &app);
+    try t.move_to(ctx, "diff_line_2");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(thumb_drawn(&t));
+    for (0..app.diff.count) |i| app.diff.files[i].open = false;
+    const list_center = (try box_of(ctx, "diff_list")).center();
+    try t.push(.{ .motion = .{ .position = list_center } });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!thumb_drawn(&t));
+    try testing.expect(ctx.find_tag("diff_hbar") == null);
+    // Opening a file with only short lines still draws no horizontal bar.
+    app.diff.files[1].open = true;
+    _ = try t.settle(ctx, &app);
+    try t.move_to(ctx, "diff_line_3");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!thumb_drawn(&t));
+    // Opening a file with a wide line draws the horizontal bar.
+    app.diff.files[0].open = true;
+    _ = try t.settle(ctx, &app);
+    try t.move_to(ctx, "diff_line_2");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(thumb_drawn(&t));
+    try testing.expect(ctx.find_tag("diff_hbar") != null);
+}
+
 test "app right pane: wheel over the diff does not move the timeline" {
     var app: App = undefined;
     try frame_app(&app);

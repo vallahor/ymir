@@ -427,3 +427,16 @@ test "kit settings: Toggle with empty label outside a titled SettingsRow fails t
     try expect_equal(@import("command.zig").Semantic.toggle, wrap.semantic);
     try std.testing.expectEqualStrings("Wrap", probe.ctx.event_text(wrap.label));
 }
+
+test "kit settings: PageColumn draws a vertical thumb when taller than viewport" {
+    var probe: Probe = try .init(.pixels(.{ .width = 600, .height = 220 }, 1));
+    defer probe.deinit();
+    var screen: Screen = .{ .rows = 12 };
+    try probe.settle(&screen);
+    try std.testing.expect(std.mem.find(u8, probe.testing.recorded(), " tag=vbar_thumb\n") != null);
+    const page_box = try probe.rect("page");
+    const thumb_box = try probe.rect("vbar_thumb");
+    try std.testing.expect(thumb_box.x >= page_box.x);
+    try std.testing.expect(thumb_box.x + thumb_box.width <= page_box.x + page_box.width);
+    try std.testing.expect(thumb_box.height > 0 and thumb_box.height < page_box.height);
+}
