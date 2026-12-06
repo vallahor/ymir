@@ -428,6 +428,7 @@ fn owner_helper_call(
         .wait => coordination.wait_helper(arena, args_json, stop),
         .query => coordination.query(arena, args_json),
         .changes => coordination.changes_call(arena, args_json),
+        .handoff => coordination.handoff_call(arena, args_json),
         .db => db_read.db(
             coordination.coordinator.query_place(),
             coordination.io,
@@ -2954,6 +2955,14 @@ fn changes_call(
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
     return coordination.coordinator.call(arena, .changes, args_json);
+}
+
+fn handoff_call(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    return coordination.coordinator.call(arena, .handoff, args_json);
 }
 
 /// The entry of a main session, which has no run row: me() in the session, and the parent()
@@ -21419,4 +21428,225 @@ test "orch-flow rework: B2d investigate deliver with no file change and no check
     );
     try testing.expect(!res.failed);
     try testing.expect(std.mem.find(u8, res.text, "investigate: confirmed") != null);
+}
+
+test "runner coordination: handoff{} enforces role, ownership, ancestor, args and pins help" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 5000 };
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    var main_coord: Coordination = undefined;
+    try main_coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_ho", .session = "s_ho", .cwd = "", .role = .main },
+    });
+    defer main_coord.deinit();
+
+    var child: run_module.Run = .{
+        .id = "yw_h_child",
+        .parent = "sup:s_ho",
+        .task = "Direct child task",
+        .role = .worker,
+        .kind = .fix,
+        .state = .done,
+        .cause = .done,
+        .created_ms = 1000,
+    };
+    try db_module.run_put(main_coord.db, gpa, &child, "s_ho", null);
+
+    var orch: run_module.Run = .{
+        .id = "yw_h_orch",
+        .parent = "sup:s_ho",
+        .task = "Orchestrator lane",
+        .role = .orchestrator,
+        .kind = .code,
+        .state = .running,
+        .created_ms = 1100,
+    };
+    try db_module.run_put(main_coord.db, gpa, &orch, "s_ho", null);
+
+    var grand: run_module.Run = .{
+        .id = "yw_h_grand",
+        .parent = "yw_h_orch",
+        .task = "Grandchild task",
+        .role = .worker,
+        .kind = .code,
+        .state = .died,
+        .cause = .step_limit,
+        .created_ms = 1200,
+    };
+    try db_module.run_put(main_coord.db, gpa, &grand, "s_ho", null);
+
+    var other: run_module.Run = .{
+        .id = "yw_h_other",
+        .parent = "sup:s_other",
+        .task = "Other session secret task",
+        .role = .worker,
+        .kind = .code,
+        .state = .done,
+        .created_ms = 1300,
+    };
+    try db_module.run_put(main_coord.db, gpa, &other, "s_other", null);
+
+    // Main succeeds on direct child and grandchild; refuses other session and missing of.
+    const r_child = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .handoff,
+        "{\"of\":\"yw_h_child\"}",
+        &stop,
+    );
+    try testing.expect(!r_child.failed);
+    try testing.expectEqualStrings(
+        "[handoff yw_h_child]\n" ++
+            "Goal:\n" ++
+            "  Direct child task\n" ++
+            "Role: worker (fix)\n" ++
+            "State: done (done)",
+        r_child.text,
+    );
+
+    const r_grand = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .handoff,
+        "{\"of\":\"yw_h_grand\"}",
+        &stop,
+    );
+    try testing.expect(!r_grand.failed);
+    try testing.expectEqualStrings(
+        "[handoff yw_h_grand]\n" ++
+            "Goal:\n" ++
+            "  Grandchild task\n" ++
+            "Role: worker (code)\n" ++
+            "State: died (step_limit)",
+        r_grand.text,
+    );
+
+    const r_other = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .handoff,
+        "{\"of\":\"yw_h_other\"}",
+        &stop,
+    );
+    try testing.expect(r_other.failed);
+    try testing.expectEqualStrings(
+        "handoff: yw_h_other is not a run you own or command.",
+        r_other.text,
+    );
+
+    const r_empty = try Coordination.helper_call(&main_coord, arena, .handoff, "{}", &stop);
+    try testing.expect(r_empty.failed);
+    try testing.expectEqualStrings(
+        "handoff: of is required: handoff{of=\"<run id>\"}",
+        r_empty.text,
+    );
+
+    // Oracle succeeds on source session's run and refuses other session's run.
+    var oracle_coord: Coordination = undefined;
+    try oracle_coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_ho", .session = "s_ora", .cwd = "", .role = .oracle },
+    });
+    defer oracle_coord.deinit();
+    const r_ora_ok = try Coordination.helper_call(
+        &oracle_coord,
+        arena,
+        .handoff,
+        "{\"of\":\"yw_h_child\"}",
+        &stop,
+    );
+    try testing.expect(!r_ora_ok.failed);
+    try testing.expectEqualStrings(r_child.text, r_ora_ok.text);
+
+    const r_ora_deny = try Coordination.helper_call(
+        &oracle_coord,
+        arena,
+        .handoff,
+        "{\"of\":\"yw_h_other\"}",
+        &stop,
+    );
+    try testing.expect(r_ora_deny.failed);
+    try testing.expectEqualStrings(
+        "handoff: yw_h_other is not a run you own or command.",
+        r_ora_deny.text,
+    );
+
+    // Orchestrator succeeds on its own descendant and itself; refuses sibling worker.
+    var orch_coord: Coordination = undefined;
+    try orch_coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "yw_h_orch", .session = "s_ho", .cwd = "", .role = .orchestrator },
+    });
+    defer orch_coord.deinit();
+    const r_orch_ok = try Coordination.helper_call(
+        &orch_coord,
+        arena,
+        .handoff,
+        "{\"of\":\"yw_h_grand\"}",
+        &stop,
+    );
+    try testing.expect(!r_orch_ok.failed);
+    try testing.expectEqualStrings(r_grand.text, r_orch_ok.text);
+
+    const r_orch_sib = try Coordination.helper_call(
+        &orch_coord,
+        arena,
+        .handoff,
+        "{\"of\":\"yw_h_child\"}",
+        &stop,
+    );
+    try testing.expect(r_orch_sib.failed);
+    try testing.expectEqualStrings(
+        "handoff: yw_h_child is not a run you own or command.",
+        r_orch_sib.text,
+    );
+
+    // Worker and reviewer roles are refused with the pinned role text.
+    var worker_coord: Coordination = undefined;
+    try worker_coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "yw_h_child", .session = "s_ho", .cwd = "", .role = .worker },
+    });
+    defer worker_coord.deinit();
+    const r_worker = try Coordination.helper_call(
+        &worker_coord,
+        arena,
+        .handoff,
+        "{\"of\":\"yw_h_child\"}",
+        &stop,
+    );
+    try testing.expect(r_worker.failed);
+    try testing.expectEqualStrings(
+        "handoff: only main, oracle or an orchestrator may build a handoff packet.",
+        r_worker.text,
+    );
+
+    // Pin help/contract string for handoff{}.
+    const help_module = @import("../codemode/help.zig");
+    try testing.expectEqualStrings(
+        "handoff{of:string} -> {run, text}: builds a deterministic resume packet " ++
+            "for run `of` from stored db and git state, with no model call. Allowed for main, " ++
+            "oracle and orchestrators that own or are an ancestor of `of`.",
+        help_module.SIGNATURES.get("handoff").?,
+    );
 }

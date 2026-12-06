@@ -18,6 +18,9 @@ const branch_ledger = @import("branch_ledger.zig");
 const red_green = @import("red_green.zig");
 const look = @import("look.zig");
 const risk_review = @import("risk_review.zig");
+const query_module = @import("query.zig");
+const actor_module = @import("actor.zig");
+const Caller = @import("tools.zig").Caller;
 
 /// Maximum bytes kept for a single clipped line.
 pub const LINE_BYTES_MAX: usize = 200;
@@ -176,6 +179,132 @@ pub const Packet = struct {
 pub const RenderError = error{ OutOfMemory, WriteFailed };
 pub const CollectError = db_module.Error || store.OpenError || journal.Error;
 
+pub const REFUSED_ROLE =
+    "handoff: only main, oracle or an orchestrator may build a handoff packet.";
+pub const REFUSED_OF_REQUIRED = "handoff: of is required: handoff{of=\"<run id>\"}";
+pub const REFUSED_NOT_OWNED_FMT = "handoff: {s} is not a run you own or command.";
+
+/// Arguments for the `handoff{of=RUN}` coordination verb.
+pub const Args = struct {
+    of: []const u8 = "",
+};
+
+/// Context supplied by `Coordinator` for `handoff{of=RUN}`.
+pub const Place = struct {
+    project: sqlite.Db,
+    planner: ?sqlite.Db = null,
+    caller: Caller,
+    io: ?Io = null,
+    query: query_module.Place,
+};
+
+/// Result returned by `handoff{of=RUN}`.
+pub const Result = struct {
+    text: []const u8,
+    details_json: []const u8 = "",
+    failed: bool = false,
+};
+
+/// Executes `handoff{of=RUN}` after checking caller role and owner/ancestor admission.
+pub fn run(place: Place, arena: Allocator, args: Args) CollectError!Result {
+    switch (place.caller.role) {
+        .main, .oracle, .orchestrator => {},
+        .worker, .reviewer, .specialist, .consultant, .workflow => return .{
+            .text = REFUSED_ROLE,
+            .failed = true,
+        },
+    }
+    const target = std.mem.trim(u8, args.of, " \t\r\n");
+    if (target.len == 0) return .{
+        .text = REFUSED_OF_REQUIRED,
+        .failed = true,
+    };
+    if (!try caller_owns_or_ancestor(place.project, place.caller, target)) {
+        return .{
+            .text = try arena.print(REFUSED_NOT_OWNED_FMT, .{target}),
+            .failed = true,
+        };
+    }
+    const session_db_path = try query_module.session_path(place.query, arena, target);
+    const packet = (try collect(.{
+        .project = place.project,
+        .planner = place.planner,
+        .io = place.io,
+        .session_db_path = session_db_path,
+    }, arena, target)) orelse return .{
+        .text = try arena.print(REFUSED_NOT_OWNED_FMT, .{target}),
+        .failed = true,
+    };
+    const rendered = try render(arena, &packet);
+    const details = try std.json.Stringify.valueAlloc(arena, .{
+        .run = target,
+        .text = rendered,
+    }, .{});
+    return .{
+        .text = rendered,
+        .details_json = details,
+    };
+}
+
+fn caller_owns_or_ancestor(
+    project: sqlite.Db,
+    caller: Caller,
+    target: []const u8,
+) sqlite.Error!bool {
+    switch (caller.role) {
+        .main, .oracle => {
+            const bare = if (std.mem.startsWith(u8, caller.id, "sup:"))
+                caller.id["sup:".len..]
+            else
+                caller.session;
+            var stmt = try project.prepare(
+                \\WITH RECURSIVE chain(id, parent, supervisor, session, depth) AS (
+                \\  SELECT id, parent, supervisor, session, 0 FROM run WHERE id = ?1
+                \\  UNION ALL
+                \\  SELECT r.id, r.parent, r.supervisor, r.session, c.depth + 1
+                \\  FROM run r JOIN chain c ON r.id = c.parent
+                \\  WHERE c.depth < ?5
+                \\)
+                \\SELECT 1 FROM chain
+                \\WHERE (?2 <> '' AND (parent = ?2 OR supervisor = ?2))
+                \\   OR (?3 <> '' AND (parent = ?3 OR supervisor = ?3 OR session = ?3))
+                \\   OR (?4 <> '' AND (parent = ?4 OR supervisor = ?4 OR session = ?4))
+                \\LIMIT 1
+            );
+            defer stmt.finalize();
+            try stmt.bind_text(1, target);
+            try stmt.bind_text(2, caller.id);
+            try stmt.bind_text(3, bare);
+            try stmt.bind_text(4, caller.session);
+            try stmt.bind_int(5, actor_module.DEPTH_MAX);
+            return stmt.step();
+        },
+        .orchestrator => {
+            if (std.mem.eql(u8, target, caller.id)) {
+                var self_stmt = try project.prepare("SELECT 1 FROM run WHERE id = ?1 LIMIT 1");
+                defer self_stmt.finalize();
+                try self_stmt.bind_text(1, target);
+                return self_stmt.step();
+            }
+            var stmt = try project.prepare(
+                \\WITH RECURSIVE chain(parent, depth) AS (
+                \\  SELECT parent, 1 FROM run WHERE id = ?1
+                \\  UNION ALL
+                \\  SELECT r.parent, c.depth + 1 FROM run r JOIN chain c ON r.id = c.parent
+                \\  WHERE c.depth < ?3
+                \\)
+                \\SELECT 1 FROM chain WHERE parent = ?2 LIMIT 1
+            );
+            defer stmt.finalize();
+            try stmt.bind_text(1, target);
+            try stmt.bind_text(2, caller.id);
+            try stmt.bind_int(3, actor_module.DEPTH_MAX);
+            return stmt.step();
+        },
+        .worker, .reviewer, .specialist, .consultant, .workflow => return false,
+    }
+}
+
 /// Data handles supplied to `collect` to fill a `Packet` for one run.
 pub const CollectPlace = struct {
     project: sqlite.Db,
@@ -201,25 +330,25 @@ pub fn collect(
     arena: Allocator,
     run_id: []const u8,
 ) CollectError!?Packet {
-    const run = (try db_module.run_get(place.project, arena, run_id)) orelse return null;
+    const row = (try db_module.run_get(place.project, arena, run_id)) orelse return null;
     var packet: Packet = .{
-        .run_id = run.id,
-        .task = run.task,
-        .brief = task_tail(run.task),
-        .role = run.role,
-        .kind = run.kind,
-        .state = run.state,
-        .end_cause = run.cause,
-        .end_error = run.@"error",
+        .run_id = row.id,
+        .task = row.task,
+        .brief = task_tail(row.task),
+        .role = row.role,
+        .kind = row.kind,
+        .state = row.state,
+        .end_cause = row.cause,
+        .end_error = row.@"error",
     };
 
-    try collect_plan_step(place, arena, &run, &packet);
-    try collect_typed_result(place.project, arena, run.id, &packet);
-    try collect_journal(place.project, arena, run.id, &packet);
-    try collect_git(place.io, arena, &run, &packet);
-    try collect_last_checks(place.project, arena, run.id, &packet);
-    try collect_unread_mail(place.project, arena, run.id, &packet);
-    try collect_children_and_residue(place, arena, &run, &packet);
+    try collect_plan_step(place, arena, &row, &packet);
+    try collect_typed_result(place.project, arena, row.id, &packet);
+    try collect_journal(place.project, arena, row.id, &packet);
+    try collect_git(place.io, arena, &row, &packet);
+    try collect_last_checks(place.project, arena, row.id, &packet);
+    try collect_unread_mail(place.project, arena, row.id, &packet);
+    try collect_children_and_residue(place, arena, &row, &packet);
     try collect_messages(place, arena, &packet);
     return packet;
 }
@@ -233,17 +362,17 @@ fn task_tail(task: []const u8) []const u8 {
 fn collect_plan_step(
     place: CollectPlace,
     arena: Allocator,
-    run: *const run_module.Run,
+    row: *const run_module.Run,
     packet: *Packet,
 ) error{OutOfMemory}!void {
     const plan_db = place.planner orelse return;
-    if (run.plan <= 0 or run.step == 0) return;
-    const plan = (planner.load(plan_db, arena, run.plan) catch |err| switch (err) {
+    if (row.plan <= 0 or row.step == 0) return;
+    const plan = (planner.load(plan_db, arena, row.plan) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     }) orelse return;
-    if (run.step > plan.steps.len) return;
-    const step = plan.steps[run.step - 1];
+    if (row.step > plan.steps.len) return;
+    const step = plan.steps[row.step - 1];
     if (step.brief.len > 0) {
         packet.brief = step.brief;
     } else if (step.summary.len > 0 and packet.brief.len == 0) {
@@ -416,20 +545,20 @@ fn collect_journal(
 fn collect_git(
     io_opt: ?Io,
     arena: Allocator,
-    run: *const run_module.Run,
+    row: *const run_module.Run,
     packet: *Packet,
 ) error{OutOfMemory}!void {
     const io = io_opt orelse return;
-    const dir = if (run.wt_path.len > 0 and resume_note.path_exists(io, run.wt_path))
-        run.wt_path
+    const dir = if (row.wt_path.len > 0 and resume_note.path_exists(io, row.wt_path))
+        row.wt_path
     else
-        run.cwd;
+        row.cwd;
     const info = (try resume_note.worktree_read(
         arena,
         io,
         dir,
-        run.wt_branch,
-        run.wt_base,
+        row.wt_branch,
+        row.wt_base,
         UNCOMMITTED_MAX,
     )) orelse return;
     packet.git = .{
