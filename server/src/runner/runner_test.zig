@@ -10355,3 +10355,249 @@ test "runner: session/items serves the page before a cursor and refuses a bad li
         lines,
     );
 }
+
+fn open_test_planner(
+    arena: std.mem.Allocator,
+    state_root: []const u8,
+) !@import("../store/store.zig").Db {
+    const store = @import("../store/store.zig");
+    const path = try std.fs.path.joinZ(arena, &.{ state_root, "planner.db" });
+    var refusal: store.Refusal = .{};
+    return try store.open(.planner, path, .read_write, &refusal);
+}
+
+test "user request S2 A1: host prompt captures user message as verbatim said row" {
+    const backlog = @import("../workers/backlog.zig");
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var opts = fixture.options(fixture.root, null);
+    opts.state_root = fixture.root;
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, opts);
+    defer runner.close();
+
+    const msg = "  Keep   leading spaces\nand newline verbatim  ";
+    var line: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer line.deinit();
+    try line.writer.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":" ++
+            "{\"session\":\"s_1\",\"input\":{\"text\":",
+    );
+    try codec.write_string(&line.writer, msg);
+    try line.writer.writeAll("}}}");
+    try runner.handle_line(line.written());
+
+    // Captured immediately before stepping the turn / model call, with no helper call.
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var db = try open_test_planner(arena, fixture.root);
+    defer db.close();
+    const items = try backlog.list(db, arena, runner.backlog_project(), .all, backlog.LIST_MAX);
+    try testing.expectEqual(@as(usize, 1), items.len);
+    try testing.expectEqual(backlog.Kind.said, items[0].kind);
+    try testing.expectEqual(backlog.State.open, items[0].state);
+    try testing.expectEqualStrings(msg, items[0].text);
+    try testing.expectEqualStrings("s_1", items[0].session);
+    try testing.expectEqualStrings("", items[0].run);
+}
+
+test "user request S2 A2: user steer during a turn is captured as a said row" {
+    const backlog = @import("../workers/backlog.zig");
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var opts = fixture.options(fixture.root, null);
+    opts.state_root = fixture.root;
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, opts);
+    defer runner.close();
+
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":" ++
+        "{\"session\":\"s_1\",\"input\":{\"text\":\"first prompt\"}}}");
+    try testing.expect(runner.busy());
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\"," ++
+        "\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"mid-turn steer correction\"}," ++
+        "\"mode\":\"steer\"}}");
+    try run_turn(&runner);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var db = try open_test_planner(arena, fixture.root);
+    defer db.close();
+    const items = try backlog.list(db, arena, runner.backlog_project(), .all, backlog.LIST_MAX);
+    try testing.expectEqual(@as(usize, 2), items.len);
+    // backlog.list returns newest first.
+    try testing.expectEqual(backlog.Kind.said, items[0].kind);
+    try testing.expectEqualStrings("mid-turn steer correction", items[0].text);
+    try testing.expectEqual(backlog.Kind.said, items[1].kind);
+    try testing.expectEqualStrings("first prompt", items[1].text);
+}
+
+test "user request S2 A3: worker session user message lands with worker run and session" {
+    const backlog = @import("../workers/backlog.zig");
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var opts = fixture.options(fixture.root, null);
+    opts.session = "yw_child_42";
+    opts.worker = true;
+    opts.state_root = fixture.root;
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, opts);
+    defer runner.close();
+
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":" ++
+        "{\"session\":\"yw_child_42\",\"input\":{\"text\":\"worker direct user note\"}}}");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var db = try open_test_planner(arena, fixture.root);
+    defer db.close();
+    const items = try backlog.list(db, arena, runner.backlog_project(), .all, backlog.LIST_MAX);
+    try testing.expectEqual(@as(usize, 1), items.len);
+    try testing.expectEqual(backlog.Kind.said, items[0].kind);
+    try testing.expectEqualStrings("worker direct user note", items[0].text);
+    try testing.expectEqualStrings("yw_child_42", items[0].session);
+    try testing.expectEqualStrings("yw_child_42", items[0].run);
+}
+
+test "user request S2 A5: main session restart prompt holds ledger block after runner kill" {
+    const backlog = @import("../workers/backlog.zig");
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var opts = fixture.options(fixture.root, null);
+    opts.state_root = fixture.root;
+
+    // Runner 1 receives a user message and dies mid-turn (simulated runner kill).
+    {
+        var r1 = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, opts);
+        defer r1.close();
+        try r1.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":" ++
+            "{\"session\":\"s_1\",\"input\":{\"text\":\"Do not lose this across kill\"}}}");
+        try testing.expect(r1.busy());
+    }
+
+    // Runner 2 restarts on the same session.db and state_root.
+    var fake2: FakeAgent = .init(testing.allocator);
+    defer fake2.deinit();
+    var opts2 = fixture.options(fixture.root, null);
+    opts2.agent = fake2.agent();
+    opts2.state_root = fixture.root;
+    var r2 = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, opts2);
+    defer r2.close();
+
+    try r2.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":" ++
+        "{\"session\":\"s_1\",\"input\":{\"text\":\"Continue after kill\"}}}");
+    try run_turn(&r2);
+
+    // FakeAgent echoes the prompt it received into last_text.
+    try testing.expect(std.mem.find(u8, r2.last_text.items, backlog.BLOCK_HEAD) != null);
+    try testing.expect(
+        std.mem.find(u8, r2.last_text.items, "Do not lose this across kill") != null,
+    );
+    try testing.expect(std.mem.find(u8, r2.last_text.items, "Continue after kill") != null);
+}
+
+test "user request S2 A6: reopen db keeps >4KiB said row whole while block line is cut" {
+    const backlog = @import("../workers/backlog.zig");
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var opts = fixture.options(fixture.root, null);
+    opts.state_root = fixture.root;
+
+    const long_len = 5000;
+    const long_msg = try testing.allocator.alloc(u8, long_len);
+    defer testing.allocator.free(long_msg);
+    @memset(long_msg, 'x');
+    @memcpy(long_msg[0..12], "START_MARKER");
+    @memcpy(long_msg[long_len - 10 ..], "END_MARKER");
+
+    var project_key: []u8 = &.{};
+    defer testing.allocator.free(project_key);
+    {
+        var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, opts);
+        defer runner.close();
+        project_key = try testing.allocator.dupe(u8, runner.backlog_project());
+
+        var line: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer line.deinit();
+        try line.writer.writeAll(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":" ++
+                "{\"session\":\"s_1\",\"input\":{\"text\":",
+        );
+        try codec.write_string(&line.writer, long_msg);
+        try line.writer.writeAll("}}}");
+        try runner.handle_line(line.written());
+    }
+
+    // Reopen planner.db fresh and verify full >4KiB verbatim row + bounded block line.
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var db = try open_test_planner(arena, fixture.root);
+    defer db.close();
+    const items = try backlog.list(db, arena, project_key, .all, backlog.LIST_MAX);
+    try testing.expectEqual(@as(usize, 1), items.len);
+    try testing.expectEqual(@as(usize, long_len), items[0].text.len);
+    try testing.expectEqualStrings(long_msg, items[0].text);
+
+    const block = try backlog.block_lines(db, arena, project_key);
+    try testing.expect(std.mem.startsWith(u8, block, backlog.BLOCK_HEAD));
+    try testing.expect(block.len <= backlog.BLOCK_BYTES_MAX);
+    var lines_it = std.mem.splitScalar(u8, block, '\n');
+    _ = lines_it.next(); // head
+    const item_line = lines_it.next() orelse return error.TestUnexpectedResult;
+    try testing.expect(item_line.len <= backlog.BLOCK_LINE_BYTES_MAX);
+    try testing.expect(std.mem.endsWith(u8, item_line, "…"));
+    try testing.expect(std.mem.find(u8, item_line, "START_MARKER") != null);
+    try testing.expect(std.mem.find(u8, item_line, "END_MARKER") == null);
+}
+
+test "user request S2 A7: ymir-made user rows are not captured as said" {
+    const backlog = @import("../workers/backlog.zig");
+    const worker_db = @import("../workers/db.zig");
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var opts = fixture.options(fixture.root, null);
+    opts.state_root = fixture.root;
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, opts);
+    defer runner.close();
+
+    // 1. Agent-authored task prompt (worker start) -> NOT captured.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"agent task prompt\"}," ++
+        "\"author\":{\"id\":\"agent\",\"name\":\"\",\"via\":\"agent\"}}}");
+    try run_turn(&runner);
+
+    // 2. Inter-session message -> NOT captured.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"parent session msg\"}," ++
+        "\"author\":{\"id\":\"s_parent\",\"name\":\"\",\"via\":\"session:s_parent\"}}}");
+    try run_turn(&runner);
+
+    // 3. Mail delivered as user turn -> NOT captured.
+    runner.mail_hold = false;
+    _ = try worker_db.mail_send(runner.project_db, .{
+        .event_kind = .notice,
+        .sender = "ymir",
+        .recipient = "sup:s_1",
+        .text = "[ymir_worker completed] done",
+    }, T0);
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try runner.mail_watch();
+    try testing.expect(runner.busy());
+    try run_turn(&runner);
+
+    // 4. Real user-authored message -> captured.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":" ++
+        "{\"session\":\"s_1\",\"input\":{\"text\":\"only real user text\"}}}");
+    try run_turn(&runner);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var db = try open_test_planner(arena, fixture.root);
+    defer db.close();
+    const items = try backlog.list(db, arena, runner.backlog_project(), .all, backlog.LIST_MAX);
+    try testing.expectEqual(@as(usize, 1), items.len);
+    try testing.expectEqual(backlog.Kind.said, items[0].kind);
+    try testing.expectEqualStrings("only real user text", items[0].text);
+}

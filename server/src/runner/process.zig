@@ -1813,8 +1813,14 @@ pub fn run(
             antigravity_driver.close();
             codex_driver.close();
         }
+        const ledger = if (run_row.resume_text.len > 0)
+            try runner.ledger_block(arena)
+        else
+            "";
         const note = if (run_row.resume_text.len > 0 and run_row.note.len > 0)
-            try resume_note.text(arena, io, &run_row, log)
+            try resume_note.text(arena, io, &run_row, log, ledger)
+        else if (run_row.resume_text.len > 0)
+            ledger
         else
             "";
         if (coordinated) try coordination.restore_saved_wait(&run_row);
@@ -9075,7 +9081,7 @@ fn expect_worker_resume_request(kind: enum { crash, report }, expected: []const 
         .report => .{ .turn_ended = .{ .run = 0, .end = .{ .done = "Done." } } },
     }, 1_001, &effects);
     const row = actor.get(0);
-    const note = if (row.note.len > 0) try resume_note.text(arena, io, row, .none) else "";
+    const note = if (row.note.len > 0) try resume_note.text(arena, io, row, .none, "") else "";
     const resume_prompt = try worker_prompt(arena, root, row.*, note);
 
     const replies = [_]fake.Reply{.{ .script = .{ .text = "resumed" } }};
@@ -17495,4 +17501,146 @@ test "runner process: backend driver wired with ledger carries open requests in 
         child.sent.items,
         "Carry this request through backend driver",
     ) != null);
+}
+
+test "user request S2 A4: user message with no helper call appears in next fold note ledger" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const backlog = @import("../workers/backlog.zig");
+    const agent_fold = @import("../agent/fold.zig");
+    const backend_fold = @import("../backend/fold.zig");
+    var clock_state: @import("../clock.zig").FakeClock = .{};
+    const clock = clock_state.clock();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try arena.print("{s}/project.db", .{root});
+    const planner_db = try arena.print("{s}/planner.db", .{root});
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock, .{
+        .project_db = try arena.dupeSentinel(u8, project_db, 0),
+        .planner_db = try arena.dupeSentinel(u8, planner_db, 0),
+        .caller = .{ .id = "s_fold_s2", .session = "s_fold_s2", .cwd = root, .role = .main },
+    });
+    defer coord.deinit();
+
+    var note_sources: NoteSources = .{
+        .project_hints = .{ .io = io, .root = root },
+        .lesson_hints = .init(gpa, io, clock, null, root),
+        .workers = .init(gpa, io, clock, coord.db, coord.planner_db, "s_fold_s2"),
+    };
+    defer note_sources.deinit();
+
+    var fake: @import("agent.zig").FakeAgent = .init(gpa);
+    defer fake.deinit();
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var runner = try Runner.open(gpa, io, &discard.writer, .{
+        .root = root,
+        .session = "s_fold_s2",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = fake.agent(),
+        .clock = clock,
+        .lock_wait_ms = 0,
+        .state_root = root,
+    });
+    defer runner.close();
+
+    try attach_backlog_project(arena, &coord, &note_sources, &.{}, runner.backlog_project());
+
+    // User sends a message with NO helper call.
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":" ++
+            "{\"session\":\"s_fold_s2\",\"input\":{\"text\":\"Fold must keep this verbatim\"}}}",
+    );
+
+    const sources = note_sources.sources();
+    const ledger = try sources.vtable.fold_ledger(sources.context, arena);
+    const native_note = try agent_fold.note_text(arena, .{
+        .body = "## Goal\nContinue work.",
+        .ledger = ledger,
+    });
+    try std.testing.expect(std.mem.find(u8, native_note, backlog.BLOCK_HEAD) != null);
+    try std.testing.expect(
+        std.mem.find(u8, native_note, "Fold must keep this verbatim") != null,
+    );
+
+    const backend_note = try backend_fold.build_handoff(
+        arena,
+        "## Goal\nContinue work.",
+        &.{},
+        backend_fold.DEFAULT_KEEP_TOKENS,
+        ledger,
+    );
+    try std.testing.expect(std.mem.find(u8, backend_note, backlog.BLOCK_HEAD) != null);
+    try std.testing.expect(
+        std.mem.find(u8, backend_note, "Fold must keep this verbatim") != null,
+    );
+}
+
+test "user request S2 A5: worker resume note and restart prompt hold ledger block after kill" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Actor = @import("../workers/actor.zig");
+    const backlog = @import("../workers/backlog.zig");
+    var clock_state: @import("../clock.zig").FakeClock = .{};
+    const clock = clock_state.clock();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var fake: @import("agent.zig").FakeAgent = .init(gpa);
+    defer fake.deinit();
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var runner = try Runner.open(gpa, io, &discard.writer, .{
+        .root = root,
+        .session = "yw_crash_1",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = fake.agent(),
+        .clock = clock,
+        .lock_wait_ms = 0,
+        .worker = true,
+        .state_root = root,
+    });
+    defer runner.close();
+
+    // User sends a message before worker runner kill (no helper call).
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":" ++
+            "{\"session\":\"yw_crash_1\",\"input\":{\"text\":\"Keep worker request on resume\"}}}",
+    );
+
+    // Actor records crash exit and prepares resume_text + note head.
+    var actor: Actor = .init(arena, .{});
+    defer actor.deinit();
+    var effects: Actor.Effects = .{};
+    var run_row: WorkerRun = .{};
+    try run_row.set(arena, "id", "yw_crash_1");
+    try run_row.set(arena, "task", "original worker task");
+    try actor.receive(.{ .admit = run_row }, 1_000, &effects);
+    effects = .{};
+    try actor.receive(.{ .exited = .{ .run = 0, .code = 9 } }, 1_001, &effects);
+    const row = actor.get(0);
+
+    const ledger = try runner.ledger_block(arena);
+    const note = try resume_note.text(arena, io, row, .none, ledger);
+    const prompt_text = try worker_prompt(arena, root, row.*, note);
+    try std.testing.expect(std.mem.find(u8, note, backlog.BLOCK_HEAD) != null);
+    try std.testing.expect(
+        std.mem.find(u8, note, "Keep worker request on resume") != null,
+    );
+    try std.testing.expect(std.mem.find(u8, prompt_text, backlog.BLOCK_HEAD) != null);
+    try std.testing.expect(
+        std.mem.find(u8, prompt_text, "Keep worker request on resume") != null,
+    );
 }

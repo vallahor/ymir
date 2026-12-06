@@ -228,7 +228,7 @@ pub fn add(db: Db, project: []const u8, new: New, now_ms: i64) Error!Result(i64)
     const trimmed = std.mem.trim(u8, new.text, " \t\r\n");
     if (trimmed.len == 0) return .{ .refused = .empty_text };
     const stored_text = if (is_request_kind(new.kind)) new.text else trimmed;
-    if (stored_text.len > TEXT_BYTES_MAX or
+    if ((new.kind != .said and stored_text.len > TEXT_BYTES_MAX) or
         new.source.len > REF_BYTES_MAX or
         new.run.len > REF_BYTES_MAX or
         new.session.len > REF_BYTES_MAX or
