@@ -2645,7 +2645,7 @@ test "workers actor: orchestrator continues once at step limit; a second in a ro
 
     // An orchestrator (supervisor on this base) stays live and resumes automatically once.
     const o = try f.admit("yw_orch", "sup:s1", .{});
-    f.actor.get(o).role = .supervisor;
+    f.actor.get(o).role = .orchestrator;
     try f.send(.{ .turn_ended = .{ .run = o, .end = .{ .failed = .{
         .cause = .step_limit,
         .@"error" = "the turn reached its step limit",

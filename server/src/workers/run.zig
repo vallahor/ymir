@@ -1075,7 +1075,7 @@ pub const Run = struct {
 
     /// Whether this run commands children as an orchestrator.
     pub fn is_orchestrator(run: *const Run) bool {
-        return run.role == .supervisor;
+        return run.role == .orchestrator;
     }
 
     /// Frees every owned string.
