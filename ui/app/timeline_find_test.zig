@@ -748,3 +748,44 @@ test "selection: toolbar aligns icon buttons symmetrically at narrow and wide wi
         try t.expectApproxEqAbs(b1.x - (b0.x + b0.width), b2.x - (b1.x + b1.width), 0.5);
     }
 }
+
+test "selection: Reply and Reply with voice continue on the same line without a line break" {
+    const rows =
+        \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"explain"}},
+        \\{"id":"a","kind":"agent_message","status":"completed","data":{"text":"Alpha beta gamma"}}
+    ;
+    var s: Screen = undefined;
+    try s.init(.pixels(.{ .width = 1400, .height = 560 }, 1), prefix ++ rows ++ "]}");
+    defer s.deinit();
+
+    // Empty composer: Reply inserts the cite chip and subsequent typing stays on the same line.
+    try select_agent_span(&s, "Alpha beta gamma", 2, 60);
+    try s.click("selection_reply");
+    try t.expectEqual(.composer, s.app.focus);
+    try t.expect(std.mem.findScalar(u8, s.app.composer.text(), '\n') == null);
+    const chip_id = s.ctx.find_tag("chip") orelse return error.MissingChip;
+    const chip = s.ctx.box_of(chip_id) orelse return error.MissingChip;
+    const caret_before = (s.ctx.extras.caret orelse return error.MissingCaret).box;
+    const chip_mid = chip.y + chip.height / 2;
+    try t.expectApproxEqAbs(chip_mid, caret_before.y + caret_before.height / 2, 0.5);
+    try t.expect(caret_before.x > chip.x + chip.width);
+
+    try s.renderer.write_text("follow up");
+    try s.frame();
+    try s.frame();
+    try t.expect(std.mem.findScalar(u8, s.app.composer.text(), '\n') == null);
+    const caret_after = (s.ctx.extras.caret orelse return error.MissingCaret).box;
+    try t.expectApproxEqAbs(chip_mid, caret_after.y + caret_after.height / 2, 0.5);
+    try t.expect(caret_after.x > caret_before.x);
+
+    // Reply with voice also appends on the same line without a newline.
+    s.app.composer.voice = .idle;
+    s.app.focus = .timeline;
+    try s.frame();
+    try select_agent_span(&s, "Alpha beta gamma", 2, 60);
+    try s.click("selection_reply_voice");
+    try t.expectEqual(.composer, s.app.focus);
+    try t.expect(std.mem.findScalar(u8, s.app.composer.text(), '\n') == null);
+    const caret_voice = (s.ctx.extras.caret orelse return error.MissingCaret).box;
+    try t.expectApproxEqAbs(chip_mid, caret_voice.y + caret_voice.height / 2, 0.5);
+}
