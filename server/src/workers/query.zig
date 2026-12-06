@@ -964,6 +964,7 @@ fn has_field(where: std.json.ObjectMap, field: Field) bool {
 }
 
 fn defaults(builder: *Builder, out: *Writer, where: std.json.ObjectMap) BuildError!void {
+    if (builder.project_unlocked) return;
     const caller = builder.caller;
     const arena = builder.arena;
     switch (builder.from) {
@@ -1097,7 +1098,10 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
         }),
     }
     var tail: Writer.Allocating = .init(arena);
-    const condition_text = try scope(builder.from, "t", arena);
+    const condition_text = if (builder.from == .kv and builder.cross_read)
+        "t.key IN (SELECT key FROM temp.ymir_kv_ok)"
+    else
+        try scope(builder.from, "t", arena);
     try tail.writer.print(" WHERE {s}", .{condition_text orelse "1"});
     if (builder.cross_read and (builder.from == .session_settings or builder.from == .settings)) {
         try tail.writer.writeAll(" AND lower(t.\"key\") NOT IN ('env', 'secrets')");
@@ -1513,6 +1517,30 @@ fn read(
     if (builder.cross_read and !in_txn) {
         try db.exec("BEGIN");
     }
+    if (builder.from == .kv and builder.cross_read) {
+        if (builder.project_unlocked) {
+            try populate_kv_ok(
+                db,
+                arena,
+                "main",
+                "SELECT id FROM temp.ymir_unlocked UNION " ++
+                    "SELECT id FROM main.run WHERE supervisor IN " ++
+                    "(SELECT id FROM temp.ymir_unlocked)",
+                &.{},
+            );
+        } else {
+            try populate_kv_ok(
+                db,
+                arena,
+                "main",
+                "WITH root(id) AS (SELECT " ++ (comptime tree_root_sql("main")) ++
+                    ") SELECT id FROM root UNION SELECT 'sup:'||id FROM root " ++
+                    "UNION SELECT id FROM main.run WHERE supervisor IN root " ++
+                    "UNION SELECT ?1 UNION SELECT ?2",
+                &.{ builder.caller.id, builder.caller.session },
+            );
+        }
+    }
     var statement = db.prepare(sql) catch |err| {
         if (builder.from == .messages and err == error.Sqlite and
             std.mem.eql(u8, db.error_message(), "no such table: conversation.agent_message"))
@@ -1606,14 +1634,36 @@ fn run_projects(
         try resolver.projects(arena)
     else blk: {
         const root = peer_root(place);
+        const raw_id = if (place.project_id.len > 0)
+            place.project_id
+        else
+            peer.project_name(root);
+        const raw_name = peer.project_name(root);
         const one = try arena.alloc(peer.ProjectRow, 1);
-        one[0] = .{
-            .id = if (place.project_id.len > 0) place.project_id else peer.project_name(root),
-            .root = root,
-            .name = peer.project_name(root),
-            .sessions = 0,
-            .locked = false,
-        };
+        if (place.io) |io| {
+            var known = peer.load_target_secrets(io, arena, .{
+                .root = root,
+                .global = place.global_settings,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => @import("../agent/secret_mask.zig").Known{},
+            };
+            one[0] = .{
+                .id = try peer.mask_text(arena, raw_id, &known),
+                .root = try peer.mask_text(arena, root, &known),
+                .name = try peer.mask_text(arena, raw_name, &known),
+                .sessions = 0,
+                .locked = false,
+            };
+        } else {
+            one[0] = .{
+                .id = raw_id,
+                .root = root,
+                .name = raw_name,
+                .sessions = 0,
+                .locked = false,
+            };
+        }
         break :blk one;
     };
     builder.scope_text = "projects on this machine";
@@ -1708,13 +1758,117 @@ fn query_temp_sessions(
         try ins.bind_text(1, row.id);
         if (row.title) |t| try ins.bind_text(2, t) else try ins.bind_null(2);
         try ins.bind_text(3, row.project);
-        if (row.status) |s| try ins.bind_text(4, s) else try ins.bind_null(4);
+        if (row.status) |s| try ins.bind_text(4, @tagName(s)) else try ins.bind_null(4);
         if (row.updated) |u| try ins.bind_int(5, u) else try ins.bind_null(5);
         try ins.bind_int(6, @intFromBool(row.locked));
         _ = try ins.step();
         ins.reset();
     }
     return read_sql(db, builder, sql, limit);
+}
+
+/// Parsed key kind at the `kv` db edge for cross-session and cross-project filtering.
+/// Unknown key kinds are excluded on cross reads.
+pub const KvKey = union(enum) {
+    request: []const u8,
+    read: []const u8,
+    oracle_handler: []const u8,
+    fwd: i64,
+    route: i64,
+    unknown,
+};
+
+pub fn parse_kv_key(key: []const u8) KvKey {
+    if (std.mem.startsWith(u8, key, "request:")) {
+        const rest = key["request:".len..];
+        const tab = std.mem.indexOfScalar(u8, rest, '\t') orelse return .unknown;
+        if (tab == 0) return .unknown;
+        return .{ .request = rest[0..tab] };
+    }
+    if (std.mem.startsWith(u8, key, "read:")) {
+        const owner = key["read:".len..];
+        if (owner.len == 0) return .unknown;
+        return .{ .read = owner };
+    }
+    if (std.mem.startsWith(u8, key, "oracle_handler:")) {
+        const owner = key["oracle_handler:".len..];
+        if (owner.len == 0) return .unknown;
+        return .{ .oracle_handler = owner };
+    }
+    if (std.mem.startsWith(u8, key, "fwd:")) {
+        const id = std.fmt.parseInt(i64, key["fwd:".len..], 10) catch return .unknown;
+        return .{ .fwd = id };
+    }
+    if (std.mem.startsWith(u8, key, "route:")) {
+        const id = std.fmt.parseInt(i64, key["route:".len..], 10) catch return .unknown;
+        return .{ .route = id };
+    }
+    return .unknown;
+}
+
+/// Populates `temp.ymir_kv_ok(key TEXT PRIMARY KEY)` with only those `kv` keys from
+/// `source_schema` whose owning session/run is in the allowed `scope_query` set.
+pub fn populate_kv_ok(
+    db: sqlite.Db,
+    arena: Allocator,
+    source_schema: []const u8,
+    scope_query: []const u8,
+    scope_args: []const []const u8,
+) ReadError!void {
+    try db.exec(
+        "CREATE TEMP TABLE IF NOT EXISTS ymir_kv_ok(key TEXT PRIMARY KEY); " ++
+            "DELETE FROM temp.ymir_kv_ok",
+    );
+    var scope_ids: std.StringHashMapUnmanaged(void) = .empty;
+    {
+        var st = try db.prepare(scope_query);
+        defer st.finalize();
+        for (scope_args, 1..) |arg, idx| {
+            try st.bind_text(@intCast(idx), arg);
+        }
+        while (try st.step()) {
+            const id = st.column_text(0);
+            if (id.len > 0) try scope_ids.put(arena, try arena.dupe(u8, id), {});
+        }
+    }
+    const kv_sql = try arena.print("SELECT key FROM {s}.kv", .{source_schema});
+    var kv_stmt = db.prepare(kv_sql) catch |err| switch (err) {
+        error.Sqlite => return,
+        else => return err,
+    };
+    defer kv_stmt.finalize();
+
+    const mail_sql = try arena.print(
+        "SELECT sender, recipient FROM {s}.mail WHERE id = ?1 LIMIT 1",
+        .{source_schema},
+    );
+    var mail_stmt: ?sqlite.Statement = db.prepare(mail_sql) catch null;
+    defer if (mail_stmt) |*ms| ms.finalize();
+
+    var ins = try db.prepare("INSERT OR IGNORE INTO temp.ymir_kv_ok VALUES (?1)");
+    defer ins.finalize();
+
+    while (try kv_stmt.step()) {
+        const key = kv_stmt.column_text(0);
+        const allowed = switch (parse_kv_key(key)) {
+            .request, .read, .oracle_handler => |owner| scope_ids.contains(owner),
+            .fwd, .route => |mail_id| blk: {
+                const ms = if (mail_stmt) |*s| s else break :blk false;
+                ms.reset();
+                try ms.bind_int(1, mail_id);
+                if (!try ms.step()) break :blk false;
+                const sender = ms.column_text(0);
+                const recipient = ms.column_text(1);
+                break :blk scope_ids.contains(sender) and scope_ids.contains(recipient);
+            },
+            .unknown => false,
+        };
+        if (allowed) {
+            try ins.bind_text(1, key);
+            _ = try ins.step();
+            ins.reset();
+        }
+    }
 }
 
 pub const NO_SESSION = "db: this agent keeps no session.db (a jsonl session); " ++
@@ -1919,7 +2073,8 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
                     switch (decision) {
                         .locked => |layer| return locked_refusal(arena, target_id, layer),
                         .ask => return locked_refusal(arena, target_id, .session),
-                        .allow => {},
+                        .allow => if (resolved.session.len == 0)
+                            return locked_refusal(arena, target_id, .session),
                     }
                     if (!same_project) {
                         const proj_path = try std.fs.path.join(

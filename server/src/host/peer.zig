@@ -9,6 +9,7 @@ const Host = host.Host;
 const session_index = @import("session_index.zig");
 const workers = @import("workers.zig");
 const peer = @import("../policy/peer.zig");
+const secret_mask = @import("../agent/secret_mask.zig");
 const project_module = @import("../platform/project.zig");
 const paths = @import("../platform/paths.zig");
 const session_module = @import("../session/session.zig");
@@ -121,32 +122,49 @@ fn is_subpath(parent: []const u8, child: []const u8) bool {
     return std.fs.path.isSep(c[p.len]);
 }
 
+const OwnerError = error{
+    OutOfMemory,
+    NotFound,
+    OwnerUnknown,
+    DbError,
+};
+
+const ProjectHit = union(enum) {
+    session: []const u8,
+    owner_unknown,
+};
+
 /// Checks if `id` (a session id or run id) belongs to project `root`, returning its owning
-/// session id when found, or null if absent.
+/// session id when found, `.owner_unknown` when a run exists without a resolvable owner
+/// (so callers fail closed as locked), or null if absent.
 fn find_in_project(
     h: *const Host,
     arena: Allocator,
     root: []const u8,
     id: []const u8,
-) Allocator.Error!?[]const u8 {
+) Allocator.Error!?ProjectHit {
     if (!Query.valid_id(id)) return null;
     const local = try std.fs.path.join(arena, &.{ root, ".ymir", "local" });
 
     // 1. Direct session folder: `<root>/.ymir/local/sessions/<id>/session.db`
     const sess_path = try std.fs.path.join(arena, &.{ local, "sessions", id, "session.db" });
     if (std.Io.Dir.cwd().access(h.io, sess_path, .{})) |_| {
-        return id;
+        return .{ .session = id };
     } else |_| {}
 
-    // 2. Run folder or run row in project.db
+    // 2. Run folder or run row in project.db: never treat a run id as its own session.
     const run_path = try std.fs.path.join(arena, &.{ local, "runs", id, "session.db" });
     const has_run_file = if (std.Io.Dir.cwd().access(h.io, run_path, .{})) |_| true else |_| false;
-    const owner = try run_owner_session(arena, local, id);
-    if (owner.len > 0) return owner;
-    if (has_run_file) return id;
+    if (run_owner_session(arena, local, id)) |owner| {
+        return .{ .session = owner };
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.OwnerUnknown => return .owner_unknown,
+        error.NotFound, error.DbError => if (has_run_file) return .owner_unknown,
+    }
 
     // 3. Session index row in project.db (for sessions that may not have written session.db yet)
-    if (try session_in_index(arena, local, id)) return id;
+    if (try session_in_index(arena, local, id)) return .{ .session = id };
     return null;
 }
 
@@ -154,19 +172,20 @@ fn run_owner_session(
     arena: Allocator,
     local: []const u8,
     run_id: []const u8,
-) Allocator.Error![]const u8 {
+) OwnerError![]const u8 {
     const db_path = try std.fs.path.join(arena, &.{ local, "project.db" });
     const path_z = try arena.dupeSentinel(u8, db_path, 0);
-    var db = sqlite.Db.open(path_z, .read_only) catch return "";
+    var db = sqlite.Db.open(path_z, .read_only) catch return error.DbError;
     defer db.close();
-    db.busy_timeout(500) catch return "";
+    db.busy_timeout(500) catch return error.DbError;
 
-    var stmt = db.prepare("SELECT supervisor FROM run WHERE id = ?1 LIMIT 1") catch return "";
+    var stmt = db.prepare("SELECT supervisor FROM run WHERE id = ?1 LIMIT 1") catch
+        return error.DbError;
     defer stmt.finalize();
-    stmt.bind_text(1, run_id) catch return "";
-    if (!(stmt.step() catch return "")) return "";
+    stmt.bind_text(1, run_id) catch return error.DbError;
+    if (!(stmt.step() catch return error.DbError)) return error.NotFound;
     const sup = stmt.column_text(0);
-    if (sup.len == 0) return "";
+    if (sup.len == 0) return error.OwnerUnknown;
     if (std.mem.startsWith(u8, sup, "sup:")) return try arena.dupe(u8, sup["sup:".len..]);
     return try arena.dupe(u8, sup);
 }
@@ -210,14 +229,17 @@ pub fn resolve(
                 .session = "",
             };
         }
-        const session = (try find_in_project(h, arena, entry.root, id)) orelse {
+        const hit = (try find_in_project(h, arena, entry.root, id)) orelse {
             return .{ .status = .not_found };
         };
         return .{
             .status = .ok,
             .project = entry.id,
             .root = entry.root,
-            .session = session,
+            .session = switch (hit) {
+                .session => |s| s,
+                .owner_unknown => "",
+            },
         };
     }
 
@@ -225,11 +247,14 @@ pub fn resolve(
 
     var matches: std.ArrayList(peer.Match) = .empty;
     for (h.projects.items) |entry| {
-        if (try find_in_project(h, arena, entry.root, id)) |session| {
+        if (try find_in_project(h, arena, entry.root, id)) |hit| {
             try matches.append(arena, .{
                 .project = entry.id,
                 .root = entry.root,
-                .session = session,
+                .session = switch (hit) {
+                    .session => |s| s,
+                    .owner_unknown => "",
+                },
             });
         }
     }
@@ -273,10 +298,17 @@ pub fn list_projects(
             break :blk decision == .locked;
         };
 
-        try rows.append(arena, .{
-            .id = entry.id,
+        var known = peer.load_target_secrets(h.io, arena, .{
             .root = entry.root,
-            .name = peer.project_name(entry.root),
+            .global = global,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => secret_mask.Known{},
+        };
+        try rows.append(arena, .{
+            .id = try peer.mask_text(arena, entry.id, &known),
+            .root = try peer.mask_text(arena, entry.root, &known),
+            .name = try peer.mask_text(arena, peer.project_name(entry.root), &known),
             .sessions = @intCast(page.rows.len),
             .locked = locked,
         });
@@ -309,6 +341,14 @@ pub fn list_sessions(
             if (want != idx) continue;
         }
         const page = discover_project_sessions(h, arena, idx, entry.root);
+        var known = peer.load_target_secrets(h.io, arena, .{
+            .root = entry.root,
+            .global = global,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => secret_mask.Known{},
+        };
+        const masked_project = try peer.mask_text(arena, entry.id, &known);
 
         for (page.rows) |row| {
             const decision = peer.peer_access(
@@ -318,23 +358,24 @@ pub fn list_sessions(
                 .{ .root = entry.root, .session = row.id, .global = global },
                 .read,
             ) catch peer.Decision{ .locked = .session };
+            const masked_id = try peer.mask_text(arena, row.id, &known);
 
             if (decision == .locked) {
                 // R9: locked session shows id and locked=true only (no title, status or updated).
                 try rows.append(arena, .{
-                    .id = row.id,
+                    .id = masked_id,
                     .title = null,
-                    .project = entry.id,
+                    .project = masked_project,
                     .status = null,
                     .updated = null,
                     .locked = true,
                 });
             } else {
                 try rows.append(arena, .{
-                    .id = row.id,
-                    .title = row.title,
-                    .project = entry.id,
-                    .status = @tagName(session_index.status_of(h, row.id)),
+                    .id = masked_id,
+                    .title = try peer.mask_text(arena, row.title, &known),
+                    .project = masked_project,
+                    .status = session_index.status_of(h, row.id),
                     .updated = row.last_active,
                     .locked = false,
                 });
@@ -1197,4 +1238,207 @@ test "peer: S2-6 R9 query from projects and sessions hides locked session title"
     try testing.expect(std.mem.find(u8, sess_all.text, "s_b1") != null);
     try testing.expect(std.mem.find(u8, sess_all.text, "s_b_locked") != null);
     try testing.expect(std.mem.find(u8, sess_all.text, "Secret locked title") == null);
+}
+
+fn open_proj_b_db(f: *TwoProjectFixture, arena: Allocator) !sqlite.Db {
+    const db_path = try std.fs.path.join(arena, &.{ f.root_b, ".ymir", "local", "project.db" });
+    return sqlite.Db.open(try arena.dupeSentinel(u8, db_path, 0), .read_write_create);
+}
+
+test "peer: S2-B1 orphan run folder fails closed (cross and same-project)" {
+    var f: TwoProjectFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.memory.allocator();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const want_locked =
+        "transcript: that session is locked by its session settings (cross_read); " ++
+        "another session cannot read it";
+
+    try f.tmp.dir.createDirPath(testing.io, "home/proj_b/.ymir/local/runs/yw_gone");
+    const pb = try std.fs.path.join(
+        arena,
+        &.{ f.root_b, ".ymir", "local", "runs", "yw_gone", "session.db" },
+    );
+    try TwoProjectFixture.make_session_db(arena, pb, "yw_gone", "LOCKED-WORKER-CONTENT", false);
+
+    // Cross-project orphan run folder must fail closed with S1 text.
+    const tr = try db_read.transcript(
+        f.place_a(),
+        testing.io,
+        arena,
+        "{\"id\":\"yw_gone\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(tr.failed);
+    try testing.expectEqualStrings(want_locked, tr.text);
+    try testing.expect(std.mem.find(u8, tr.text, "LOCKED-WORKER-CONTENT") == null);
+
+    // Cross-project query{of=} on orphan run folder must also fail closed.
+    const q = try TwoProjectFixture.run_query(
+        f.place_a(),
+        arena,
+        "{\"from\":\"messages\",\"of\":\"yw_gone\"}",
+    );
+    try testing.expect(q.failed);
+    try testing.expect(std.mem.find(u8, q.text, "session settings (cross_read)") != null);
+    try testing.expect(std.mem.find(u8, q.text, "LOCKED-WORKER-CONTENT") == null);
+
+    // Same-project orphan in A: with resolver (S2 route) must match S1 route without resolver.
+    try f.tmp.dir.createDirPath(testing.io, "home/proj_a/.ymir/local/runs/yw_gone_a");
+    const pa = try std.fs.path.join(
+        arena,
+        &.{ f.root_a, ".ymir", "local", "runs", "yw_gone_a", "session.db" },
+    );
+    try TwoProjectFixture.make_session_db(arena, pa, "yw_gone_a", "ORPHAN-A-CONTENT", false);
+
+    const with_r = try db_read.transcript(
+        f.place_a(),
+        testing.io,
+        arena,
+        "{\"id\":\"yw_gone_a\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(with_r.failed);
+    try testing.expectEqualStrings(want_locked, with_r.text);
+    try testing.expect(std.mem.find(u8, with_r.text, "ORPHAN-A-CONTENT") == null);
+
+    var no_r = f.place_a();
+    no_r.peer_resolver = null;
+    const without = try db_read.transcript(
+        no_r,
+        testing.io,
+        arena,
+        "{\"id\":\"yw_gone_a\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(without.failed);
+    try testing.expectEqualStrings(want_locked, without.text);
+}
+
+test "peer: S2-B2 kv rows of locked session and unknown keys excluded in project= and of=" {
+    var f: TwoProjectFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.memory.allocator();
+    const stop: std.atomic.Value(bool) = .init(false);
+    {
+        var b = try open_proj_b_db(&f, arena);
+        defer b.close();
+        try b.exec(
+            "INSERT INTO kv (key, value) VALUES " ++
+                "('request:sup:s_b_locked\tr1\t', 'LOCKED-REQUEST-RESULT'), " ++
+                "('request:sup:s_b1\tr2\t', 'OPEN-REQUEST-RESULT'), " ++
+                "('fwd:2', 'LOCKED-FWD-TEXT'), " ++
+                "('unknown_misc', 'UNKNOWN-KV-TEXT')",
+        );
+    }
+
+    // Cross-project query{from="kv", project="p_proj_b"}.
+    const q = try TwoProjectFixture.run_query(
+        f.place_a(),
+        arena,
+        "{\"from\":\"kv\",\"project\":\"p_proj_b\"}",
+    );
+    try testing.expect(!q.failed);
+    try testing.expect(std.mem.find(u8, q.text, "OPEN-REQUEST-RESULT") != null);
+    try testing.expect(std.mem.find(u8, q.text, "LOCKED-REQUEST-RESULT") == null);
+    try testing.expect(std.mem.find(u8, q.text, "LOCKED-FWD-TEXT") == null);
+    try testing.expect(std.mem.find(u8, q.text, "UNKNOWN-KV-TEXT") == null);
+
+    // Cross-project db{name="project", project="p_proj_b", sql="SELECT key, value FROM kv"}.
+    const d = try db_read.db(
+        f.place_a(),
+        testing.io,
+        arena,
+        "{\"name\":\"project\",\"project\":\"p_proj_b\"," ++
+            "\"sql\":\"SELECT key, value FROM kv\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!d.failed);
+    try testing.expect(std.mem.find(u8, d.text, "OPEN-REQUEST-RESULT") != null);
+    try testing.expect(std.mem.find(u8, d.text, "LOCKED-REQUEST-RESULT") == null);
+    try testing.expect(std.mem.find(u8, d.text, "LOCKED-FWD-TEXT") == null);
+    try testing.expect(std.mem.find(u8, d.text, "UNKNOWN-KV-TEXT") == null);
+
+    // Cross-session of= route (S1 & cross-project).
+    const q_of = try TwoProjectFixture.run_query(
+        f.place_a(),
+        arena,
+        "{\"from\":\"kv\",\"of\":\"s_b1\"}",
+    );
+    try testing.expect(!q_of.failed);
+    try testing.expect(std.mem.find(u8, q_of.text, "OPEN-REQUEST-RESULT") != null);
+    try testing.expect(std.mem.find(u8, q_of.text, "LOCKED-REQUEST-RESULT") == null);
+    try testing.expect(std.mem.find(u8, q_of.text, "LOCKED-FWD-TEXT") == null);
+    try testing.expect(std.mem.find(u8, q_of.text, "UNKNOWN-KV-TEXT") == null);
+}
+
+test "peer: S2-B3 target secrets are masked in from=sessions and from=projects" {
+    var f: TwoProjectFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.memory.allocator();
+    try f.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "home/proj_b/.ymir/local/settings.json",
+        .data = "{\"secrets\":{\"K\":\"zebra-title-secret-42\",\"P\":\"home/proj_b\"}}",
+    });
+    {
+        var b = try open_proj_b_db(&f, arena);
+        defer b.close();
+        try session_index.add(b, .{
+            .id = "s_b2",
+            .title = "deploy with zebra-title-secret-42",
+            .at_ms = 2200,
+        });
+    }
+
+    const qs = try TwoProjectFixture.run_query(
+        f.place_a(),
+        arena,
+        "{\"from\":\"sessions\",\"project\":\"p_proj_b\"}",
+    );
+    try testing.expect(!qs.failed);
+    try testing.expect(std.mem.find(u8, qs.text, "s_b2") != null);
+    try testing.expect(std.mem.find(u8, qs.text, "zebra-title-secret-42") == null);
+    try testing.expect(std.mem.find(u8, qs.details_json, "zebra-title-secret-42") == null);
+
+    const qp = try TwoProjectFixture.run_query(
+        f.place_a(),
+        arena,
+        "{\"from\":\"projects\"}",
+    );
+    try testing.expect(!qp.failed);
+    try testing.expect(std.mem.find(u8, qp.text, "home/proj_b") == null);
+    try testing.expect(std.mem.find(u8, qp.details_json, "home/proj_b") == null);
+}
+
+test "peer: S2-note query project= does not apply caller mail defaults" {
+    var f: TwoProjectFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.memory.allocator();
+    {
+        var b = try open_proj_b_db(&f, arena);
+        defer b.close();
+        try b.exec(
+            "INSERT INTO mail (at, sender, recipient, text) " ++
+                "VALUES (100, 'sup:s_b1', 'yw_b1', 'HELLO-FROM-B')",
+        );
+    }
+    const q = try TwoProjectFixture.run_query(
+        f.place_a(),
+        arena,
+        "{\"from\":\"mail\",\"project\":\"p_proj_b\",\"select\":[\"sender\",\"text\"]}",
+    );
+    try testing.expect(!q.failed);
+    try testing.expect(std.mem.find(u8, q.text, "HELLO-FROM-B") != null);
 }

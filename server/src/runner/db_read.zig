@@ -376,7 +376,7 @@ fn admit_session_with_project(
                 switch (decision) {
                     .locked => |layer| return .{ .locked = layer },
                     .ask => return .{ .locked = .session },
-                    .allow => {},
+                    .allow => if (resolved.session.len == 0) return .{ .locked = .session },
                 }
                 const path = (try session_file_in_local(io, arena, target_local, id)) orelse
                     return error.NoConversation;
@@ -632,8 +632,7 @@ const CROSS_PROJECT_RULES: []const Rule = &.{
     .{ .name = "mail", .predicate = "sender" ++ IN_TREE ++ " OR recipient" ++ IN_TREE },
     .{ .name = "lesson" },
     .{ .name = "setting", .predicate = "lower(key) NOT IN ('env', 'secrets')" },
-    .{ .name = "kv", .predicate = "instr(key,'yw_')=0 OR EXISTS (" ++
-        "SELECT 1 FROM temp.ymir_scope s WHERE substr(s.id,1,3)='yw_' AND instr(key,s.id)>0)" },
+    .{ .name = "kv", .predicate = "key IN (SELECT key FROM temp.ymir_kv_ok)" },
 };
 const PLANNER_RULES: []const Rule = &.{
     .{ .name = "plan", .predicate = "id" ++ IN_PLAN },
@@ -748,6 +747,18 @@ fn snapshot_cross_project(
         try Query.attach(connection, "ATTACH DATABASE ? AS source", planner_path);
         try connection.exec(snapshot_plans(.source));
     }
+    if (target.kind == .project) {
+        Query.populate_kv_ok(
+            connection,
+            arena,
+            "project",
+            "SELECT id FROM temp.ymir_scope",
+            &.{},
+        ) catch |err| return switch (err) {
+            error.OutOfMemory, error.WriteFailed => error.OutOfMemory,
+            else => error.Sqlite,
+        };
+    }
     const database: SourceSchema = if (target.kind == .planner) .source else .project;
     try copy_tables_with_rules(
         connection,
@@ -759,7 +770,7 @@ fn snapshot_cross_project(
     );
     if (target.kind == .planner) try connection.exec("DETACH DATABASE source");
     try connection.exec("DETACH DATABASE project; DROP TABLE temp.ymir_scope; " ++
-        "DROP TABLE temp.ymir_plans");
+        "DROP TABLE temp.ymir_plans; DROP TABLE IF EXISTS temp.ymir_kv_ok");
 }
 
 fn copy_tables(

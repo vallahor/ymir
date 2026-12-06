@@ -7,6 +7,7 @@ const table = @import("../settings/table.zig");
 const layers = @import("../settings/layers.zig");
 const files = @import("../settings/files.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
+const protocol = @import("../wire/protocol.zig");
 const Result = @import("../codemode/catalog.zig").Result;
 
 pub const Want = enum { read, ask, message, start };
@@ -77,7 +78,7 @@ pub const SessionRow = struct {
     id: []const u8,
     title: ?[]const u8 = null,
     project: []const u8,
-    status: ?[]const u8 = null,
+    status: ?protocol.SessionStatus = null,
     updated: ?i64 = null,
     locked: bool = false,
 };
@@ -254,15 +255,15 @@ fn files_of(arena: Allocator, target: Target) Allocator.Error!files.Files {
     return out;
 }
 
-/// Masks `result.text` and `result.details_json` with the target project's `secrets` setting
-/// (R3). Fails safe: loads target local settings with `trusted = true` so target secrets are
-/// never missed on a cross read.
-pub fn mask_target_result(
+/// Loads the target project's `secrets` setting into a sorted `secret_mask.Known` (R3).
+/// Fails safe: loads all target local layers (`.trusted = null`) so target secrets are never
+/// missed on a cross read.
+pub fn load_target_secrets(
     io: std.Io,
     arena: Allocator,
     target: Target,
-    result: *Result,
-) Error!void {
+) Error!secret_mask.Known {
+    var known: secret_mask.Known = .{};
     const target_files = try files_of(arena, target);
     const loaded = try files.load(
         arena,
@@ -272,11 +273,33 @@ pub fn mask_target_result(
         .{ .trusted = null },
     );
     const setting = try layers.merge(arena, &loaded.stack, @tagName(table.Key.secrets));
-    const json = setting.value orelse return;
-    var known: secret_mask.Known = .{};
+    const json = setting.value orelse return known;
     try known.add_setting(arena, arena, json);
-    if (known.items.items.len == 0) return;
     known.sort();
+    return known;
+}
+
+/// Masks a single text value with `known` when non-empty.
+pub fn mask_text(
+    arena: Allocator,
+    text: []const u8,
+    known: *secret_mask.Known,
+) Allocator.Error![]const u8 {
+    if (known.items.items.len == 0 or text.len == 0) return text;
+    return (try secret_mask.mask(arena, text, known)).text;
+}
+
+/// Masks `result.text` and `result.details_json` with the target project's `secrets` setting
+/// (R3). Fails safe: loads all target local layers (`.trusted = null`) so target secrets are
+/// never missed on a cross read.
+pub fn mask_target_result(
+    io: std.Io,
+    arena: Allocator,
+    target: Target,
+    result: *Result,
+) Error!void {
+    var known = try load_target_secrets(io, arena, target);
+    if (known.items.items.len == 0) return;
     result.text = (try secret_mask.mask(arena, result.text, &known)).text;
     if (result.details_json.len > 0) {
         result.details_json = (try secret_mask.mask_json(arena, result.details_json, &known)).text;
