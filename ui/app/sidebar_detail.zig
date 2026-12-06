@@ -221,7 +221,7 @@ pub fn draw(
             sidebar_mod.fit_text(ctx, .mono, now.detail, detail_room, &detail_fit_buf)
         else
             "",
-        .now_detail_color = if (now.net_failed) .danger else .muted,
+        .now_detail_color = .muted,
         .status_tip = tip.buffered(),
         .count_tip = if (detail.count_tip_note.len > 0) std.mem.print(
             &count_tip_buf,

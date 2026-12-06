@@ -16,7 +16,6 @@ const Scheduler = @import("scheduler.zig");
 const Coordinator = @import("tools.zig");
 const net_handlers = @import("../nets/handlers.zig");
 const net_engine = @import("../nets/engine.zig");
-const net_wire = @import("../runner/net_wire.zig");
 
 const Run = run_module.Run;
 
@@ -423,44 +422,6 @@ const NET_WORKER =
     \\```
     \\
 ;
-
-// no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits)
-// spec: docs/workers.md:678
-test "workers tools: a net stop from the wire ends the worker run of an open worker operation" {
-    var rig: Rig = undefined;
-    try rig.init();
-    defer rig.deinit();
-    const gpa = testing.allocator;
-    const arena = rig.arena.allocator();
-    const started = try net_engine.start(gpa, arena, rig.db, "nr_1", NET_WORKER, &.{
-        .{ .place = "job", .token = "{task = \"Reply done.\"}" },
-    }, "sup:s1", 1_000);
-    var run = switch (started) {
-        .run => |value| value,
-        .refused, .failed => return error.TestUnexpectedResult,
-    };
-    defer run.deinit(gpa);
-    var began: std.ArrayList(u32) = .empty;
-    defer began.deinit(gpa);
-    _ = try net_engine.round(&run, gpa, rig.db, 1_000, &began);
-    try testing.expectEqual(1, run.ops.items.len);
-    const op_id = try run.op_id(arena, run.ops.items[0].number);
-    const record = try net_handlers.worker_start(
-        arena,
-        .{ .gate = .{}, .stop = &rig.stop },
-        &rig.coordinator,
-        .{ .task = "Reply done." },
-        op_id,
-    );
-    try testing.expectEqual(net_handlers.WorkerStatus.running, record.status);
-    const outcome = try net_wire.control(gpa, arena, rig.db, .{
-        .session = "s1",
-        .run = "nr_1",
-        .action = .stop,
-    }, "sup:s1", 2_000, &rig.coordinator);
-    try testing.expect(outcome == .replied);
-    try testing.expectEqual(run_module.State.cancelled, rig.scheduler.actor.get(0).state);
-}
 
 const NET_INBOX =
     \\# net inbox

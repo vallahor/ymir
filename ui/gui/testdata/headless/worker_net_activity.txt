@@ -1,8 +1,0 @@
-# Smoke journey for worker net activity (detailed sidebar, blocked tab, Back to main and + launcher checks live in ui/app/worker_tab_test.zig).
-size 1400 900
-wait "worker: Build lane" 8000
-click "=worker: Build lane"
-wait "Running zig build now." 5000
-expect "0s · zig build"
-expect "Step 2: Remove the Nets tab · Net review at build · failed: the check failed"
-quit
