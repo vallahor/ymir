@@ -175,6 +175,7 @@ pub const HeldBy = enum(u8) {
     global,
     session,
     tree,
+    supervisor,
     limit,
     user,
     lock,
@@ -985,27 +986,48 @@ pub fn worker_role_icon(role: WorkerRole, specialty: WorkerSpecialty) Icon {
     };
 }
 
-/// Build the worker role / specialty / agent metadata label shown on hover cards and tabs.
+/// Build the worker role / specialty metadata label shown on hover cards and tabs.
 pub fn worker_metadata_label(snapshot: Snapshot, buffer: *[METADATA_BYTES_MAX]u8) []const u8 {
-    if (snapshot.role == .unknown) {
-        return if (snapshot.agent.len > 0) snapshot.agent else "Worker";
-    }
-    var len: usize = 0;
-    const parts = [_][]const u8{
-        snapshot.role.tag(),
-        snapshot.specialty.tag(),
-        snapshot.agent,
+    const is_review = snapshot.specialty == .review or
+        (snapshot.role == .unknown and WorkerSpecialty.parse(snapshot.agent) == .review);
+    const effective_role = if (snapshot.role != .unknown)
+        snapshot.role
+    else
+        WorkerRole.parse(snapshot.agent);
+
+    const role_label: []const u8 = switch (effective_role) {
+        .supervisor => "Supervisor",
+        .oracle => "Oracle",
+        .worker => if (is_review) "Reviewer" else "Worker",
+        .unknown => if (is_review)
+            "Reviewer"
+        else if (snapshot.agent.len > 0)
+            snapshot.agent
+        else
+            "Worker",
     };
-    for (parts) |part| {
-        if (part.len == 0) continue;
-        if (len > 0) {
-            if (len + " · ".len > buffer.len) break;
-            @memcpy(buffer[len..][0.." · ".len], " · ");
-            len += " · ".len;
-        }
-        const take = @min(part.len, buffer.len - len);
-        @memcpy(buffer[len..][0..take], part[0..take]);
-        len += take;
+
+    const specialty_tag: []const u8 = switch (snapshot.specialty) {
+        .unknown => "",
+        .review => if (effective_role == .worker or effective_role == .unknown)
+            ""
+        else
+            snapshot.specialty.tag(),
+        .scout, .researcher, .planner => snapshot.specialty.tag(),
+    };
+
+    if (specialty_tag.len == 0) return role_label;
+
+    var len: usize = 0;
+    const take_role = @min(role_label.len, buffer.len);
+    @memcpy(buffer[0..take_role], role_label[0..take_role]);
+    len += take_role;
+    if (len + " · ".len <= buffer.len) {
+        @memcpy(buffer[len..][0.." · ".len], " · ");
+        len += " · ".len;
+        const take_spec = @min(specialty_tag.len, buffer.len - len);
+        @memcpy(buffer[len..][0..take_spec], specialty_tag[0..take_spec]);
+        len += take_spec;
     }
     return buffer[0..len];
 }
@@ -1377,6 +1399,48 @@ test "worker role icon: each role has its own shape" {
     try testing.expectEqual(Icon.square, worker_role_icon(.worker, .scout));
     try testing.expectEqual(Icon.circle, worker_role_icon(.worker, .review));
     try testing.expectEqual(Icon.triangle, worker_role_icon(.oracle, .unknown));
+}
+
+test "worker metadata label: display role once and specialty only when informative" {
+    var buf: [METADATA_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings("Worker", worker_metadata_label(.{
+        .role = .worker,
+        .agent = "worker",
+    }, &buf));
+    try testing.expectEqualStrings("Supervisor", worker_metadata_label(.{
+        .role = .supervisor,
+        .agent = "supervisor",
+    }, &buf));
+    try testing.expectEqualStrings("Reviewer", worker_metadata_label(.{
+        .role = .worker,
+        .specialty = .review,
+        .agent = "reviewer",
+    }, &buf));
+    try testing.expectEqualStrings("Oracle", worker_metadata_label(.{
+        .role = .oracle,
+        .agent = "oracle",
+    }, &buf));
+    try testing.expectEqualStrings("Worker · scout", worker_metadata_label(.{
+        .role = .worker,
+        .specialty = .scout,
+        .agent = "worker",
+    }, &buf));
+    try testing.expectEqualStrings("Worker", worker_metadata_label(.{
+        .role = .unknown,
+        .agent = "worker",
+    }, &buf));
+    try testing.expectEqualStrings("Supervisor", worker_metadata_label(.{
+        .role = .unknown,
+        .agent = "supervisor",
+    }, &buf));
+    try testing.expectEqualStrings("Reviewer", worker_metadata_label(.{
+        .role = .unknown,
+        .agent = "reviewer",
+    }, &buf));
+    try testing.expectEqualStrings("Worker", worker_metadata_label(.{
+        .role = .unknown,
+        .agent = "",
+    }, &buf));
 }
 
 test "derived display title: normalizes codes, reviews, long names and fallbacks" {
