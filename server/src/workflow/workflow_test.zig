@@ -1,0 +1,875 @@
+//! W1 tests (design section 7): journal, replay, suspend, wake, divergence, budget,
+//! host auto-resume, resume by name, live name uniqueness, and purge retention.
+
+const std = @import("std");
+const testing = std.testing;
+const clock_module = @import("../clock.zig");
+const workers_db = @import("../workers/db.zig");
+const run_module = @import("../workers/run.zig");
+const Scheduler = @import("../workers/scheduler.zig");
+const lifetime = @import("../workers/lifetime.zig");
+const requests = @import("../workers/requests.zig");
+const Coordinator = @import("../workers/tools.zig");
+const journal = @import("journal.zig");
+const runtime = @import("runtime.zig");
+
+const Run = run_module.Run;
+
+const FakeRunners = struct {
+    spawned: std.ArrayList([]u8) = .empty,
+    killed: std.ArrayList([]u8) = .empty,
+
+    fn deinit(self: *FakeRunners) void {
+        for (self.spawned.items) |id| testing.allocator.free(id);
+        self.spawned.deinit(testing.allocator);
+        for (self.killed.items) |id| testing.allocator.free(id);
+        self.killed.deinit(testing.allocator);
+    }
+
+    const VTABLE: Scheduler.Runners.VTable = .{
+        .spawn = on_spawn,
+        .kill = on_kill,
+    };
+
+    fn runners(self: *FakeRunners) Scheduler.Runners {
+        return .{ .context = self, .vtable = &VTABLE };
+    }
+
+    fn on_spawn(ctx: *anyopaque, run: *const Run) void {
+        const self: *FakeRunners = @ptrCast(@alignCast(ctx));
+        const copy = testing.allocator.dupe(u8, run.id) catch return;
+        self.spawned.append(testing.allocator, copy) catch testing.allocator.free(copy);
+    }
+
+    fn on_kill(ctx: *anyopaque, run: *const Run) void {
+        const self: *FakeRunners = @ptrCast(@alignCast(ctx));
+        const copy = testing.allocator.dupe(u8, run.id) catch return;
+        self.killed.append(testing.allocator, copy) catch testing.allocator.free(copy);
+    }
+};
+
+const FakePreparer = struct {
+    fn preparer(self: *FakePreparer) Scheduler.Preparer {
+        return .{ .context = self, .begin_fn = on_begin };
+    }
+    fn on_begin(_: *anyopaque, _: u32, _: *const Run) void {}
+};
+
+const Rig = struct {
+    t: workers_db.TestDb,
+    fake_clock: clock_module.FakeClock = .{ .wall = 10_000 },
+    runners: FakeRunners = .{},
+    preparer: FakePreparer = .{},
+
+    fn init() !Rig {
+        return .{ .t = try workers_db.TestDb.init() };
+    }
+
+    fn deinit(rig: *Rig) void {
+        rig.runners.deinit();
+        rig.t.deinit();
+    }
+
+    fn scheduler(rig: *Rig, slots_max: u32) Scheduler {
+        return .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+            .config = .{ .slots_max = slots_max, .session_slots_max = slots_max },
+            .runners = rig.runners.runners(),
+            .preparer = rig.preparer.preparer(),
+        });
+    }
+};
+
+fn make_workflow(
+    id: []const u8,
+    parent: []const u8,
+    name: []const u8,
+    code: []const u8,
+) !Run {
+    const gpa = testing.allocator;
+    var r: Run = .{
+        .role = .workflow,
+        .worktree = false,
+    };
+    errdefer r.deinit(gpa);
+    try r.set(gpa, "id", id);
+    try r.set(gpa, "parent", parent);
+    try r.set(gpa, "task", "workflow");
+    try r.set(gpa, "workflow_name", name);
+    try r.set(gpa, "workflow_code", code);
+    return r;
+}
+
+test "workflow run: Run encodes and decodes role=.workflow and workflow fields" {
+    const gpa = testing.allocator;
+    var r = try make_workflow("yw_wf000000000001", "session:s1", "deploy", "return 'ok'");
+    defer r.deinit(gpa);
+    try r.set(gpa, "workflow_path", "workflows/deploy.lua");
+    try r.set(gpa, "workflow_args", "{\"env\":\"prod\"}");
+    const encoded = try r.encode(gpa);
+    defer gpa.free(encoded);
+    try testing.expect(std.mem.find(u8, encoded, "\"role\":\"workflow\"") != null);
+    var back = try Run.decode(gpa, encoded);
+    defer back.deinit(gpa);
+    try testing.expectEqual(run_module.Role.workflow, back.role);
+    try testing.expectEqualStrings("return 'ok'", back.workflow_code);
+    try testing.expectEqualStrings("workflows/deploy.lua", back.workflow_path);
+    try testing.expectEqualStrings("deploy", back.workflow_name);
+    try testing.expectEqualStrings("{\"env\":\"prod\"}", back.workflow_args);
+}
+
+test "workflow W1.1: replay after restart skips done steps and retries cut step" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_00000000000000aa";
+    // Pre-populate journal: step 1 (start) is done, step 2 (check) was cut while running.
+    const s1 = try journal.journal_begin(
+        rig.t.db,
+        owner,
+        .start,
+        "{\"task\":\"slice A\"}",
+        10_000,
+    );
+    try testing.expectEqual(@as(u32, 1), s1.n);
+    var child_buf: [19]u8 = undefined;
+    const child_id = run_module.request_run_id(&child_buf, owner, "wf.1.1");
+    try journal.journal_child(rig.t.db, s1, child_id);
+    const s1_res = try std.fmt.allocPrint(gpa, "{{\"run\":\"{s}\"}}", .{child_id});
+    defer gpa.free(s1_res);
+    try journal.journal_end(rig.t.db, s1, .{ .done = s1_res }, 10_001);
+
+    const s2 = try journal.journal_begin(
+        rig.t.db,
+        owner,
+        .check,
+        "{\"paths\":[\"a.zig\"]}",
+        10_002,
+    );
+    try testing.expectEqual(@as(u32, 2), s2.n);
+
+    // Replay with a pluggable check verb and a child counter.
+    const State = struct {
+        starts: u32 = 0,
+        checks: u32 = 0,
+        fn start_child(
+            ctx: *anyopaque,
+            _: std.mem.Allocator,
+            spec: runtime.ChildSpec,
+        ) runtime.CallbackError!runtime.StartResult {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            st.starts += 1;
+            return .{ .ok = spec.id };
+        }
+        fn lookup_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!?runtime.ChildStatus {
+            return null;
+        }
+        fn list_children(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.ChildStatus {
+            return &.{};
+        }
+        fn read_mail(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.MailItem {
+            return &.{};
+        }
+        fn run_check(
+            ctx: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) runtime.CallbackError!journal.Outcome {
+            const st: *@This() = @ptrCast(@alignCast(ctx.?));
+            st.checks += 1;
+            return .{ .done = "{\"ok\":true}" };
+        }
+    };
+    var st: State = .{};
+    const verbs = [_]runtime.VerbHandler{.{
+        .verb = .check,
+        .name = "check",
+        .call = State.run_check,
+        .ctx = &st,
+    }};
+    var res = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code =
+        \\local a = subagent.start{task="slice A"}
+        \\local c = check{paths={"a.zig"}}
+        \\return a.run .. ":" .. tostring(c.ok)
+        ,
+        .now_ms = 10_050,
+        .callbacks = .{
+            .ctx = &st,
+            .start_child = State.start_child,
+            .lookup_child = State.lookup_child,
+            .list_children = State.list_children,
+            .read_mail = State.read_mail,
+        },
+        .verbs = &verbs,
+    });
+    defer res.deinit(gpa);
+
+    try testing.expectEqual(@as(u32, 0), st.starts);
+    try testing.expectEqual(@as(u32, 1), st.checks);
+    switch (res) {
+        .done => |text| {
+            const want = try std.fmt.allocPrint(gpa, "{s}:true", .{child_id});
+            defer gpa.free(want);
+            try testing.expectEqualStrings(want, text);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const steps = try journal.journal_load(rig.t.db, arena.allocator(), owner);
+    try testing.expectEqual(@as(usize, 2), steps.len);
+    try testing.expectEqual(@as(u32, 2), steps[1].attempt);
+    try testing.expectEqual(journal.State.done, steps[1].state);
+}
+
+test "workflow W1.2: idempotent child start finds existing child when row write was lost" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000002";
+    var child_buf: [19]u8 = undefined;
+    const expected_child = run_module.request_run_id(&child_buf, owner, "wf.1.1");
+
+    // Pre-create the child run (simulating a crash after child admission, before journal write).
+    var pre: Run = .{};
+    try pre.set(gpa, "id", expected_child);
+    try pre.set(gpa, "parent", owner);
+    try pre.set(gpa, "task", "slice A");
+    _ = try s.start(pre);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+
+    // Now start the workflow that calls subagent.start{task="slice A"} and returns its id.
+    const wf = try make_workflow(
+        owner,
+        "session:s1",
+        "idem",
+        "local a = subagent.start{task=\"slice A\", scout_skip=\"workflow test\"}\nreturn a.run",
+    );
+    const idx = try s.start(wf);
+    const run = s.actor.get(idx);
+    try testing.expectEqual(run_module.State.done, run.state);
+    try testing.expectEqualStrings(expected_child, run.result);
+    // Child count stayed 1 (no duplicate runner spawned).
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+}
+
+test "workflow W1.3: waiting workflow holds no process and sibling takes the slot" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    // Only 1 worker slot total!
+    var s = rig.scheduler(1);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const wf = try make_workflow(
+        "yw_0000000000000003",
+        "session:s1",
+        "sleeper",
+        "sleep{ms=5000}\nreturn 'awake'",
+    );
+    const wf_idx = try s.start(wf);
+    // Workflow runs in host (no runner process) and suspends on timer.
+    try testing.expectEqual(@as(usize, 0), rig.runners.spawned.items.len);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(run_module.WaitKind.timer, s.actor.get(wf_idx).wait_kind);
+
+    // Sibling worker takes the single slot immediately.
+    var sib: Run = .{};
+    try sib.set(gpa, "id", "yw_000000000000003b");
+    try sib.set(gpa, "parent", "session:s1");
+    try sib.set(gpa, "task", "sibling work");
+    const sib_idx = try s.start(sib);
+    try testing.expectEqual(run_module.State.running, s.actor.get(sib_idx).state);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+}
+
+test "workflow W1.4: wake on child end replays workflow and returns child result" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    const wf = try make_workflow(
+        "yw_0000000000000004",
+        "session:s1",
+        "waiter",
+        \\local a = subagent.start{task="do work", scout_skip="workflow test"}
+        \\local w = wait{runs={a.run}}
+        \\return w.runs[1].state .. ":" .. w.runs[1].result
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+    const child_id = rig.runners.spawned.items[0];
+    const child_idx = s.actor.find(child_id).?;
+
+    // Finish the child run.
+    try s.send(.{ .turn_ended = .{ .run = child_idx, .end = .{ .done = "all green" } } });
+    // Workflow should have woken, replayed, and completed with child's result.
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("done:all green", s.actor.get(wf_idx).result);
+}
+
+test "workflow W1.5: replay divergence ends run failed with exact divergence text" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    const owner = "yw_0000000000000005";
+    const s1 = try journal.journal_begin(rig.t.db, owner, .sleep, "{\"ms\":100}", 10_000);
+    try journal.journal_end(rig.t.db, s1, .{ .done = "{\"ok\":true}" }, 10_100);
+
+    // Program now calls subagent.start at step 1 instead of sleep.
+    const wf = try make_workflow(
+        owner,
+        "session:s1",
+        "diverge",
+        "local a = subagent.start{task=\"other\"}\nreturn a.run",
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings(
+        "workflow: the replay diverged at step 1: " ++
+            "the journal has sleep and the program called start",
+        s.actor.get(wf_idx).@"error",
+    );
+}
+
+test "workflow W1.6: tools.bash is unknown global and busy loop hits budget text" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    const wf_tools = try make_workflow(
+        "yw_000000000000006a",
+        "session:s1",
+        "no-tools",
+        "return tools.bash{command='echo hi'}",
+    );
+    const idx1 = try s.start(wf_tools);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(idx1).state);
+    try testing.expect(std.mem.find(u8, s.actor.get(idx1).@"error", "tools") != null);
+
+    const wf_loop = try make_workflow(
+        "yw_000000000000006b",
+        "session:s1",
+        "busy-loop",
+        "local x = 0; while true do x = x + 1 end",
+    );
+    const idx2 = try s.start(wf_loop);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(idx2).state);
+    try testing.expectEqualStrings(runtime.BUDGET_TEXT, s.actor.get(idx2).@"error");
+}
+
+test "workflow W1.7: host auto-resume wakes workflow at recover after offline end" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000007";
+    var child_id_owned: []u8 = undefined;
+    {
+        var s1 = rig.scheduler(4);
+        defer s1.deinit();
+        const wf = try make_workflow(
+            owner,
+            "session:s1",
+            "auto-resume",
+            \\local a = subagent.start{task="work", scout_skip="workflow test"}
+            \\local w = wait{runs={a.run}}
+            \\return w.runs[1].result
+            ,
+        );
+        const wf_idx = try s1.start(wf);
+        try testing.expectEqual(run_module.State.sleeping, s1.actor.get(wf_idx).state);
+        child_id_owned = try gpa.dupe(u8, rig.runners.spawned.items[0]);
+    }
+    defer gpa.free(child_id_owned);
+
+    // Simulate child ending in db while host was down.
+    var child = (try workers_db.run_get(rig.t.db, gpa, child_id_owned)).?;
+    defer child.deinit(gpa);
+    child.state = .done;
+    child.told = true;
+    try child.set(gpa, "result", "finished offline");
+    try workers_db.run_put(rig.t.db, gpa, &child, "s1", "finished offline");
+
+    // New scheduler recovers from db: sleeping workflow must auto-resume and finish!
+    var s2 = rig.scheduler(4);
+    defer s2.deinit();
+    _ = try s2.recover();
+    const wf_idx = s2.actor.find(owner).?;
+    try testing.expectEqual(run_module.State.done, s2.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("finished offline", s2.actor.get(wf_idx).result);
+}
+
+test "workflow W1.8: workflow resume by name reruns failed workflow from its journal" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    // Workflow fails on first run unless mail has arrived, or we fail it via a child or error.
+    // Here: step 1 starts a child (journaled done), then checks state.mail{}; if empty, errors!
+    const wf = try make_workflow(
+        "yw_0000000000000008",
+        "session:s1",
+        "resumable",
+        \\local a = subagent.start{task="step1", scout_skip="workflow test"}
+        \\local m = state.mail{}
+        \\if #m == 0 then error("waiting for go") end
+        \\return a.run .. ":" .. m[1].text
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+
+    // Deliver mail so the resumed replay succeeds, and resume by name.
+    _ = try workers_db.mail_send(rig.t.db, .{
+        .event_kind = .message,
+        .sender = "session:s1",
+        .recipient = "yw_0000000000000008",
+        .text = "go",
+    }, 10_100);
+    var ref_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer ref_arena.deinit();
+    const found = (try s.find_workflow_ref(ref_arena.allocator(), "session:s1", "resumable")).?;
+    try testing.expectEqual(wf_idx, found);
+    try s.send(.{ .@"resume" = .{ .run = found, .text = "retry" } });
+
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    // Child was NOT started a second time (replayed from journal).
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+    const want = try std.fmt.allocPrint(gpa, "{s}:go", .{rig.runners.spawned.items[0]});
+    defer gpa.free(want);
+    try testing.expectEqualStrings(want, s.actor.get(wf_idx).result);
+}
+
+test "workflow W1.9: name is unique among live workflows" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    const wf1 = try make_workflow(
+        "yw_000000000000009a",
+        "session:s1",
+        "release",
+        "sleep{ms=60000}\nreturn 'ok'",
+    );
+    _ = try s.start(wf1);
+
+    const wf2 = try make_workflow(
+        "yw_000000000000009b",
+        "session:s1",
+        "release",
+        "return 'second'",
+    );
+    try testing.expectError(error.LimitRefused, s.start(wf2));
+    try testing.expect(std.mem.find(u8, s.refused(), "release") != null);
+}
+
+test "workflow W1.10: purge keeps children of a live workflow run" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const wf = try make_workflow(
+        "yw_0000000000000010",
+        "session:s1",
+        "keeper",
+        \\local a = subagent.start{task="child1", scout_skip="workflow test"}
+        \\local w = wait{runs={a.run}}
+        \\sleep{ms=60000}
+        \\return w.runs[1].result
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    const child_id = rig.runners.spawned.items[0];
+    const child_idx = s.actor.find(child_id).?;
+
+    // End the child; workflow wakes, replays wait, then sleeps on timer (still live!).
+    try s.send(.{ .turn_ended = .{ .run = child_idx, .end = .{ .done = "done1" } } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(run_module.WaitKind.timer, s.actor.get(wf_idx).wait_kind);
+
+    // Mark the child's end notice as read and advance time past GRACE_MS.
+    try rig.t.db.exec("UPDATE mail SET read = 1, delivered = 10000");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const out = try lifetime.purge(rig.t.db, arena.allocator(), &s.actor, .{
+        .scope = .live,
+        .dry = false,
+        .now_ms = 10_000 + lifetime.GRACE_MS + 10_000,
+    });
+    try testing.expectEqual(@as(u32, 0), out.whole);
+    const still_there = try workers_db.run_get(rig.t.db, gpa, child_id);
+    try testing.expect(still_there != null);
+    if (still_there) |c| {
+        var mut = c;
+        mut.deinit(gpa);
+    }
+}
+
+test "workflow W1.11: requests.serve resolves workflow resume by name and returns run id" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000011";
+    const wf = try make_workflow(
+        owner,
+        "session:s1",
+        "by-name-req",
+        \\local m = state.mail{}
+        \\if #m == 0 then error("not yet") end
+        \\return m[1].text
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+
+    _ = try workers_db.mail_send(rig.t.db, .{
+        .event_kind = .message,
+        .sender = "session:s1",
+        .recipient = owner,
+        .text = "proceed",
+    }, 10_200);
+
+    const seq = try requests.send(
+        rig.t.db,
+        gpa,
+        "session:s1",
+        .{ .kind = .@"resume", .id = "by-name-req", .text = "resume" },
+        10_300,
+    );
+    const key = try workers_db.control_key(gpa, seq);
+    defer gpa.free(key);
+    _ = try requests.serve(&s);
+    const reply_raw = (try workers_db.reply_row_take(rig.t.db, gpa, key)).?;
+    defer gpa.free(reply_raw);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const reply = try requests.parse_reply(arena.allocator(), reply_raw);
+    try testing.expect(reply.ok);
+    try testing.expectEqualStrings(owner, reply.id);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("proceed", s.actor.get(wf_idx).result);
+}
+
+test "workflow W1.12: policy chain copies to children and start route checks apply" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const deny_policy =
+        \\{"rules":[{"deny":"exec rm"}]}
+    ;
+    var wf = try make_workflow(
+        "yw_0000000000000012",
+        "sup:s1",
+        "policy-wf",
+        \\local a = subagent.start{task="slice A", scout_skip="workflow test"}
+        \\return a.run
+        ,
+    );
+    try wf.set(gpa, "policy", deny_policy);
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+    const child_id = rig.runners.spawned.items[0];
+    const child_idx = s.actor.find(child_id).?;
+    const child_policy = s.actor.get(child_idx).policy;
+    try testing.expect(std.mem.find(u8, child_policy, "\"deny\"") != null);
+    try testing.expect(std.mem.find(u8, child_policy, "exec rm") != null);
+
+    // Invalid model is refused by the shared start route check.
+    const bad_wf = try make_workflow(
+        "yw_000000000000012b",
+        "sup:s1",
+        "bad-model-wf",
+        \\local a = subagent.start{task="slice B", model="not-a-model", scout_skip="workflow test"}
+        \\return a.run
+        ,
+    );
+    const bad_idx = try s.start(bad_wf);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(bad_idx).state);
+    try testing.expect(std.mem.find(u8, s.actor.get(bad_idx).@"error", "provider/id") != null);
+}
+
+test "workflow W1.13: native workflow tool enforces may_start role gate" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+
+    const CatalogResult = @import("../codemode/catalog.zig").Result;
+    const Stub = struct {
+        fn req(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: requests.Request,
+        ) Coordinator.RequestError!requests.Reply {
+            return .{ .ok = true };
+        }
+        fn wf_fn(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) std.mem.Allocator.Error!CatalogResult {
+            return .{ .text = "should not run" };
+        }
+    };
+    var dummy: u8 = 0;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+
+    inline for (.{
+        .{ run_module.Role.consultant, "start refused: a consultant starts no workers" },
+        .{
+            run_module.Role.oracle,
+            "start refused: an oracle only answers the workers' calls; " ++
+                "the main session starts workers",
+        },
+    }) |case| {
+        var coord: Coordinator = .{
+            .db = rig.t.db,
+            .planner_db = rig.t.db,
+            .control = .{
+                .context = &dummy,
+                .request_fn = Stub.req,
+                .workflow_fn = Stub.wf_fn,
+            },
+            .clock = rig.fake_clock.clock(),
+            .caller = .{ .id = "yw_caller", .session = "s1", .cwd = ".", .role = case[0] },
+            .seed = 1,
+        };
+        const run_res = try coord.call(
+            arena.allocator(),
+            .workflow,
+            "{\"action\":\"run\",\"code\":\"return 1\"}",
+        );
+        try testing.expect(run_res.failed);
+        try testing.expectEqualStrings(case[1], run_res.text);
+
+        const res_res = try coord.call(
+            arena.allocator(),
+            .workflow,
+            "{\"action\":\"resume\",\"ref\":\"wf1\"}",
+        );
+        try testing.expect(res_res.failed);
+        try testing.expectEqualStrings(case[1], res_res.text);
+    }
+}
+
+test "workflow W1.14: resume rejects another session's workflow by name and by id" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_0000000000000014";
+    const wf = try make_workflow(
+        owner,
+        "sup:s1",
+        "secret-wf",
+        "error('stopped')",
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+
+    // Another session tries to resume by name and by id.
+    for ([_][]const u8{ "secret-wf", owner }) |ref| {
+        const seq = try requests.send(
+            rig.t.db,
+            gpa,
+            "sup:s2",
+            .{ .kind = .@"resume", .id = ref, .text = "hijack" },
+            10_500,
+        );
+        const key = try workers_db.control_key(gpa, seq);
+        defer gpa.free(key);
+        _ = try requests.serve(&s);
+        const reply_raw = (try workers_db.reply_row_take(rig.t.db, gpa, key)).?;
+        defer gpa.free(reply_raw);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const reply = try requests.parse_reply(arena.allocator(), reply_raw);
+        try testing.expect(!reply.ok);
+        try testing.expectEqualStrings("no such run", reply.@"error");
+        try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+    }
+}
+
+test "workflow W1.15: wait accepts only the workflow's own children" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    // Start a foreign worker owned by another session.
+    var foreign: Run = .{ .role = .worker, .kind = .code };
+    try foreign.set(gpa, "id", "yw_00000000000000f1");
+    try foreign.set(gpa, "parent", "sup:other");
+    try foreign.set(gpa, "task", "foreign task");
+    try foreign.set(gpa, "cwd", ".");
+    _ = try s.start(foreign);
+
+    const wf = try make_workflow(
+        "yw_0000000000000015",
+        "sup:s1",
+        "wait-foreign",
+        \\local w = wait{runs={"yw_00000000000000f1"}}
+        \\return w
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+    try testing.expect(std.mem.find(u8, s.actor.get(wf_idx).@"error", "not a child") != null);
+}
+
+test "workflow W1.16: workflow globals exclude store, string.dump, and coroutine" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    const wf = try make_workflow(
+        "yw_0000000000000016",
+        "sup:s1",
+        "closed-globals",
+        \\assert(store == nil, "store must be nil")
+        \\assert(coroutine == nil, "coroutine must be nil")
+        \\assert(string.dump == nil, "string.dump must be nil")
+        \\assert(debug == nil, "debug must be nil")
+        \\assert(load == nil, "load must be nil")
+        \\return "closed"
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("closed", s.actor.get(wf_idx).result);
+}
+
+test "workflow W2: simple.lua example reaches done in rig" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const code = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        "examples/workflows/simple.lua",
+        gpa,
+        .limited(run_module.WORKFLOW_CODE_MAX),
+    );
+    defer gpa.free(code);
+
+    const wf = try make_workflow("yw_0000000000000201", "sup:s1", "ex-simple", code);
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+
+    const child_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+    try s.send(.{ .turn_ended = .{ .run = child_idx, .end = .{ .done = "patch ready" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("patch ready", s.actor.get(wf_idx).result);
+}
+
+test "workflow W2: review_loop.lua example reaches done with rework on changes" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const code = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        "examples/workflows/review_loop.lua",
+        gpa,
+        .limited(run_module.WORKFLOW_CODE_MAX),
+    );
+    defer gpa.free(code);
+
+    const wf = try make_workflow("yw_0000000000000202", "sup:s1", "ex-review", code);
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+
+    // 1. Coder finishes -> reviewer starts.
+    const coder_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+    try s.send(.{ .turn_ended = .{ .run = coder_idx, .end = .{ .done = "v1 code" } } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+
+    // 2. Reviewer requests changes -> rework child starts.
+    const rev_idx = s.actor.find(rig.runners.spawned.items[1]).?;
+    try s.send(.{ .turn_ended = .{ .run = rev_idx, .end = .{ .done = "changes: add test" } } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 3), rig.runners.spawned.items.len);
+
+    // 3. Rework child finishes -> workflow done with reworked result.
+    const fix_idx = s.actor.find(rig.runners.spawned.items[2]).?;
+    try s.send(.{ .turn_ended = .{ .run = fix_idx, .end = .{ .done = "v2 fixed" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("v2 fixed", s.actor.get(wf_idx).result);
+}
+
+test "workflow W2: parallel_lanes.lua example reaches done in rig" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const code = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        "examples/workflows/parallel_lanes.lua",
+        gpa,
+        .limited(run_module.WORKFLOW_CODE_MAX),
+    );
+    defer gpa.free(code);
+
+    const wf = try make_workflow("yw_0000000000000203", "sup:s1", "ex-parallel", code);
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+
+    const a_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+    const b_idx = s.actor.find(rig.runners.spawned.items[1]).?;
+    try s.send(.{ .turn_ended = .{ .run = a_idx, .end = .{ .done = "lane A ok" } } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try s.send(.{ .turn_ended = .{ .run = b_idx, .end = .{ .done = "lane B ok" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("lane A ok; lane B ok", s.actor.get(wf_idx).result);
+}

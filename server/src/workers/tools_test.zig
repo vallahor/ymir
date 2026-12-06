@@ -20,6 +20,7 @@ const Run = run_module.Run;
 /// The host-process control: a request goes straight to the scheduler.
 const DirectControl = struct {
     scheduler: *Scheduler,
+    caller: ?*const []const u8 = null,
     /// How a running consultant ends when the caller waits. Null keeps it running.
     end: ?@import("actor.zig").TurnEnd = .{ .done = "" },
     advance_clock: ?*clock_module.FakeClock = null,
@@ -76,7 +77,8 @@ const DirectControl = struct {
         req: requests.Request,
     ) Coordinator.RequestError!requests.Reply {
         const direct: *DirectControl = @ptrCast(@alignCast(context));
-        const call = try requests.send(direct.scheduler.db, arena, "test", req, 1);
+        const sender = if (direct.caller) |p| p.* else "test";
+        const call = try requests.send(direct.scheduler.db, arena, sender, req, 1);
         _ = try requests.serve(direct.scheduler);
         var reply = (try db_module.reply_take(
             direct.scheduler.db,
@@ -157,7 +159,7 @@ const Rig = struct {
             } },
             .preparer = .{ .context = &rig.context, .begin_fn = NoRunners.begin },
         });
-        rig.direct = .{ .scheduler = &rig.scheduler };
+        rig.direct = .{ .scheduler = &rig.scheduler, .caller = &rig.coordinator.caller.id };
         rig.coordinator = .{
             .db = rig.db,
             .planner_db = rig.planner_db,
@@ -3631,5 +3633,93 @@ test "orch-role b5: specialty=review reads back role and real prompt role" {
     try testing.expectEqualStrings(
         "1:yw_old_rev:reviewer",
         std.mem.trim(u8, q_rev.text, " \t\r\n"),
+    );
+}
+
+test "orch-result: step_task names required done fields per kind and keeps code unchanged" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+
+    const plan_id = (try planner.create(
+        rig.planner_db,
+        rig.coordinator.caller.cwd,
+        rig.coordinator.caller.session,
+        "typed plan",
+        "",
+        &.{
+            .{ .title = "code step", .kind = .code },
+            .{ .title = "fix step", .kind = .fix },
+            .{ .title = "inv step", .kind = .investigate },
+            .{ .title = "des step", .kind = .design },
+            .{ .title = "rev step", .kind = .review },
+        },
+        1000,
+    )).ok;
+    rig.coordinator.caller.plan = plan_id;
+
+    const code_res = try rig.go(
+        "return start{task='do code', kind='code', step=1, scout_skip='no files'}",
+    );
+    try testing.expect(!code_res.failed);
+    const code_run = rig.scheduler.actor.get(0);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            code_run.task,
+            "End your work with done{status, summary, checks} in",
+        ) != null,
+    );
+
+    const fix_res = try rig.go(
+        "return start{task='do fix', kind='fix', step=2, scout_skip='no files'}",
+    );
+    try testing.expect(!fix_res.failed);
+    const fix_run = rig.scheduler.actor.get(1);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            fix_run.task,
+            "End your work with done{status, summary, checks, cause, red_green} in",
+        ) != null,
+    );
+
+    const inv_res = try rig.go(
+        "return start{task='do inv', kind='investigate', step=3, scout_skip='no files'}",
+    );
+    try testing.expect(!inv_res.failed);
+    const inv_run = rig.scheduler.actor.get(2);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            inv_run.task,
+            "End your work with done{status, summary, answer} in",
+        ) != null,
+    );
+
+    const des_res = try rig.go(
+        "return start{task='do des', kind='design', step=4, scout_skip='no files'}",
+    );
+    try testing.expect(!des_res.failed);
+    const des_run = rig.scheduler.actor.get(3);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            des_run.task,
+            "End your work with done{status, summary, doc_path, slices} in",
+        ) != null,
+    );
+
+    const rev_res = try rig.go(
+        "return start{task='do rev', kind='review', step=5, scout_skip='no files'}",
+    );
+    try testing.expect(!rev_res.failed);
+    const rev_run = rig.scheduler.actor.get(4);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            rev_run.task,
+            "End your work with done{status, summary, verdict} in",
+        ) != null,
     );
 }
