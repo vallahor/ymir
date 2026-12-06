@@ -9,16 +9,16 @@ const Allocator = std.mem.Allocator;
 /// The helpers a hint names, in this order: the closest names and the full list of a name
 /// that is near none. A fixed text list: it is what the model reads, not the helper table.
 pub const HELPERS = [_][]const u8{
-    "text",         "print",    "store",     "load",            "around",
-    "outline",      "region",   "refs",      "where",           "claim",
-    "check",        "tests",    "headless",  "steps",           "gate",
-    "git",          "git_data", "stacks",    "tail",            "wait_for",
-    "procs",        "search",   "wait_mail", "wait_workers",    "plan_create",
-    "worker_start", "decision", "step_done", "me",              "parent",
-    "children",     "siblings", "workers",   "worker_activity", "brief_of",
-    "report",       "db",       "query",     "transcript",      "read_all",
-    "read_json",    "jsonl",    "lines",     "replace_all",     "edit_files",
-    "signature",    "outcome",  "await",     "fmt",
+    "text",     "print",     "store",           "load",         "around",
+    "outline",  "region",    "refs",            "where",        "claim",
+    "check",    "tests",     "headless",        "steps",        "gate",
+    "git",      "git_data",  "stacks",          "tail",         "wait_for",
+    "procs",    "search",    "wait_mail",       "wait_workers", "plan_create",
+    "decision", "step_done", "me",              "parent",       "children",
+    "siblings", "workers",   "worker_activity", "brief_of",     "report",
+    "db",       "query",     "transcript",      "read_all",     "read_json",
+    "jsonl",    "lines",     "replace_all",     "edit_files",   "signature",
+    "outcome",  "await",     "fmt",
 };
 
 /// The longest name the edit distance compares; a longer one is near no name.
@@ -278,7 +278,6 @@ pub fn hint_for(
             "worker",
             "msg",
             "plan_create",
-            "worker_start",
             "wait_workers",
             "step_done",
             "wait_mail",
@@ -1034,7 +1033,7 @@ test "codemode hint: an unknown global with no near name lists the helpers in a 
         "there is no zzqqxxyyww: the helpers are text, print, store, load, around, outline, " ++
             "region, refs, where, claim, check, tests, headless, steps, gate, git, git_data, " ++
             "stacks, tail, wait_for, procs, search, wait_mail, wait_workers, plan_create, " ++
-            "worker_start, decision, step_done, me, parent, children, siblings, workers, " ++
+            "decision, step_done, me, parent, children, siblings, workers, " ++
             "worker_activity, brief_of, report, db, query, transcript, read_all, read_json, " ++
             "jsonl, lines, replace_all, edit_files, signature, outcome, await, fmt; " ++
             "tools.NAME{...} calls a tool (ALL_TOOLS lists them).",

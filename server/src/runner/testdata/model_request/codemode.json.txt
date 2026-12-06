@@ -111,82 +111,80 @@ mes first: explore only gaps or changed files.\n  Scout: text(tools.scout{path=\
 {id=\"h\",op=\"occurrences\",pattern=\"retry\"},{id=\"b\",op=\"body\",from=\"h\"},{id=\"d\",op=\
 "definition\",symbol=\"send\"}},view=\"full\"}) -- 1-8 queries; from= uses an earlier query's hi
 ts; ops: orient files symbols body occurrences references definition; literal pattern. Cite its 
-rows (path:line); do not reread. By id: scout{recall=\"s3-ab\"} reprints; start scout={{clone=\"
-s3-ab\"}} hands it on.\n  Structure: tools.read{path=\"src/a.c\",outline=true}, then symbols={\"
-A\",\"B\"}; tools.read{path=\"src\",symbol=\"main\",callers=true}; refs{name=\"old_name\",path=\
-"src\"} for uses with enclosing definitions; region{path=\"src/a.c\",line=12}; where{text=\"no s
-uch file\",path=\"src\"}.\n  Search: tools.grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}; str
-uctured items have path,line,col,text,symbol,kind; expand=\"definition\" adds def={name,kind,fir
-st,last}. tools.ls{path=\"src\"}; tools.find{path=\"src\",pattern=\"*.c\"} (skips hidden and ign
-ored folders).\n  Repo: git{base?, rev?, range?, paths?, names?, log?, show=\"REV:PATH\", blame=
-{path,from?,to?}} returns text; hunks=true: patches; no stat/diff/patch/staged fields (index: to
-ols.bash{command=\"git diff --cached\"}). dir=\"/path/to/worktree\" switches repositories. lesso
-ns{about?, file?, symbol?, topic?, limit?} returns text; lesson{topic, title?, symptom, cause, f
-ix, cites?}; tools.skill{load|select|drop|deselect=\"name\"}.\n  Symbol history: git{history={pa
-th, symbol, n?}} traces a definition from HEAD.\n  Ymir's own data (runs, events, mail, messages
-, plans, steps, criteria, entries, lessons, settings): query{from=\"runs\", where={state=\"faile
-d\"}, select={\"id\",\"plan.title\",\"error\"}, limit=5} -> {rows,count,more,text}, no SQL, no s
-chema lookup; contract(\"query\"): fields. db{}: other databases.\n\nExamples:\nEdit and check: 
-local p=\"src/a.c\"; claim{paths={p}}; tools.edit{path=p,edits={{oldText=\"a = 1\",newText=\"a =
- 2\"},{oldText=\"a = 2\",newText=\"a = 3\"}}}; local ok,report=check{paths={p}}; text(report); i
-f not ok then return end; text(tools.bash{command=\"<test>\"})\nSmall projection: local r=tools.
-grep({pattern=\"main\",path=\"src\"},{structured=true}); text(pick(r,{\"path\",\"line\"}))\n\nRe
-factor: text(edit_files{glob=\"src/**/*.c\",steps={{find=[=[\\bold_name\\b]=],with=\"new_name\",
-regex=true,kinds={\"code\"}},{insert=\"#include <new.h>\",after=\"^[#]include \",last=true}}})\n
-\nRepo state: text(git{})\n\nShell to codemode (bash stays for builds, git commit/merge and proj
-ect scripts):\n  cat/sed/head -> tools.read{path=\"src/a.c\",offset=10,limit=31}; wc -l -> tools
-.read({path=\"src/a.c\",limit=1},{structured=true}).total\n  tail/log waits -> tail{path=\"run.l
-og\",n=30,match=\"ERROR\"}; wait_for{path=\"run.log\",match=\"EXIT\",seconds=120}; processes -> 
-procs{match=\"X\"}. match is literal unless regex=true. Prefer an owned job when a producer can 
-fail.\n  Background command -> local j=tools.bash({command=\"sleep 9; make\",background=true},{s
-tructured=true}).job; ...; local r=tools.bash({job=j,wait=120},{structured=true}) (r.state, r.ex
-it, r.tail). Foreground bash defaults to 120 s; set timeout=N for longer work.\n  Build/test cha
-in -> steps{{\"build\",\"make\"},{\"test\",\"make test\"}}; project tests -> tests{packages={\"p
-kg\"}} (inspect ok, failures, leaks and log).\n  Check, fmt, tests -> steps{filters={\"name\"}, 
-base?=\"main\"} (stops on first failure; pass checks=\"from_run\" or checks=r to done{}).\n  sql
-ite3 -> db{name=\"F\",sql=\"SELECT ...\"}.rows; session messages -> transcript{id=\"ID\"}; jq ->
- read_json(\"f.json\"), jsonl(\"f.jsonl\"), json.decode(s).\n  Bulk -> review preview paths/coun
-ts; use expect=N justified by scope, not copied from total, instead of dry=true. Claims files; m
-ismatch stops before writes.\n\nLua:\n  Strings: regex, backslashes and multi-line text go in lo
-ng brackets, as in [=[a\\.b]=]; text containing ]=] needs [==[...]==]. re.find/match/gmatch/gsub
- take regex (RE2-like: \\d \\w \\b (?:...); no lookaround or backreferences); string.* take Lua 
-patterns (%d %w %s); fmt is string.format. No io, os, require or setmetatable. Also string.lines
-(s), json.encode, store(key,value), load(key).\n  Lua, not JS/Python/Go: not x, a ~= b, if c the
-n ... elseif d then ... end, for _,v in ipairs(t) do ... end, for l in string.lines(s) do (one v
-alue per line), x = x + 1 (no +=), #t is a length, .. joins text (+ is only for numbers; tostrin
-g(v) for a boolean or nil), nil (no null), no continue (goto next ... ::next::), local a, b = f(
-). A field of a result goes inside the call: text(f(x).text), never text(f(x)).text.\nHelpers (\
-"-> a, b\": several values, not a table): pick, read_lines, around, outline, region, refs, where
-, check, claim, git, git_data, search, stacks, replace_all, tail, wait_for, procs; me(), parent(
-), children(), siblings(); db (read-only SELECT: project, session, planner, a session or run id)
-, transcript{id}.\nFor isolated implementation, use start{} in its managed worktree; no manual g
-it worktree add.\nBrief: base, scope, dependencies, limits, acceptance checks and report. For a 
-multi-slice goal, main starts a supervisor with start{agent=\"supervisor\", ...} and passes the 
-goal, cloned scout id and known facts; the supervisor plans, splits slices, briefs workers, revi
-ews and integrates.\nPass the code you read in the brief to spare a reread.\ntext(start{task=[=[
-<goal, scope, check, report>\nEvidence: <path:lines: what they show>\nFirst script: <next call>]
-=],name=\"<2-5 words>\",scout={{clone=\"<scout id>\"}}})\nNo scout id: scout={{path=\"<file or f
-older>\"}}, or name the files in the task: start runs their scout. scout_skip=\"<why>\" only for
- a task with no checkout source.\nUse pushed mail; work or end turn. Wait only on explicit user 
-wait or a blocking dependency with no useful work left; no polling. Verify acceptance, review an
-d integration before closing a step.\nCoordination (implicit run, plan, step, parent; a refusal 
-names the fix): plan{title,steps={{title,kind?,accept?,needs?,task?,scout_skip?}}} creates and s
-tarts the tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. subagent.code|fix|in
-vestigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> {run,role,text} (inline=true: s
-tage checklist + schema, starts nothing); subagent.list|status|msg|cancel|wait. Alias: start{tas
-k,kind?,agent?,step?,of?,scout|scout_skip}.\nworkflow.run|resume|patch (signature(\"workflow\"))
-.\ndone{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (ne
-ver closes a step). deliver{verb,status,summary,checks?,result?}: main/oracle ends an inline sta
-ge.\nclose{step,checks=\"claimed\"|{{n=1,pass=true},...}}: the owner closes a step (a check per 
-criterion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.\nmsg{to?=parent,t
-ext,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}.
- wait{ids?|mail=true}.\nReads: query{from=\"steps\"|\"runs\"|\"mail\"|...}. Also consult{questio
-n,handoff}, decisions, ask_user; checkpoint and rewind act after the script.\nOutcomes: every ca
-ll and helper takes expect=\"ok\" (default), \"fail\" or \"any\". A failure the script does not 
-read (r.ok, r.exit, check's ok) stops the run before the next call with effects; reads still run
-. expect=\"fail\" or \"any\" gives a raising call's error as its value. A call with always=true 
-runs even after a stop (a restore).","parameters":{"type":"object","properties":{"code":{"type":
-"string","description":"Lua 5.4 code. Write regex, backslashes and multi-line text in long brack
-ets: [=[usage\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"required":["code"]},"stric
-t":false}],"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_conte
-nt"],"prompt_cache_key":"s_a6684da9e6e5d848","reasoning":{"summary":"auto"}}
+rows (path:line); do not reread. By id: scout{recall=\"s3-ab\"} reprints; subagent.code{..., sco
+ut={{clone=\"s3-ab\"}}} hands it on.\n  Structure: tools.read{path=\"src/a.c\",outline=true}, th
+en symbols={\"A\",\"B\"}; tools.read{path=\"src\",symbol=\"main\",callers=true}; refs{name=\"old
+_name\",path=\"src\"} for uses with enclosing definitions; region{path=\"src/a.c\",line=12}; whe
+re{text=\"no such file\",path=\"src\"}.\n  Search: tools.grep{pattern=\"main\",path=\"src\",glob
+=\"*.c\"}; structured items have path,line,col,text,symbol,kind; expand=\"definition\" adds def=
+{name,kind,first,last}. tools.ls{path=\"src\"}; tools.find{path=\"src\",pattern=\"*.c\"} (skips 
+hidden and ignored folders).\n  Repo: git{base?, rev?, range?, paths?, names?, log?, show=\"REV:
+PATH\", blame={path,from?,to?}} returns text; hunks=true: patches; no stat/diff/patch/staged fie
+lds (index: tools.bash{command=\"git diff --cached\"}). dir=\"/path/to/worktree\" switches repos
+itories. lessons{about?, file?, symbol?, topic?, limit?} returns text; lesson{topic, title?, sym
+ptom, cause, fix, cites?}; tools.skill{load|select|drop|deselect=\"name\"}.\n  Symbol history: g
+it{history={path, symbol, n?}} traces a definition from HEAD.\n  Ymir's own data (runs, events, 
+mail, messages, plans, steps, criteria, entries, lessons, settings): query{from=\"runs\", where=
+{state=\"failed\"}, select={\"id\",\"plan.title\",\"error\"}, limit=5} -> {rows,count,more,text}
+, no SQL, no schema lookup; contract(\"query\"): fields. db{}: other databases.\n\nExamples:\nEd
+it and check: local p=\"src/a.c\"; claim{paths={p}}; tools.edit{path=p,edits={{oldText=\"a = 1\"
+,newText=\"a = 2\"},{oldText=\"a = 2\",newText=\"a = 3\"}}}; local ok,report=check{paths={p}}; t
+ext(report); if not ok then return end; text(tools.bash{command=\"<test>\"})\nSmall projection: 
+local r=tools.grep({pattern=\"main\",path=\"src\"},{structured=true}); text(pick(r,{\"path\",\"l
+ine\"}))\n\nRefactor: text(edit_files{glob=\"src/**/*.c\",steps={{find=[=[\\bold_name\\b]=],with
+=\"new_name\",regex=true,kinds={\"code\"}},{insert=\"#include <new.h>\",after=\"^[#]include \",l
+ast=true}}})\n\nRepo state: text(git{})\n\nShell to codemode (bash stays for builds, git commit/
+merge and project scripts):\n  cat/sed/head -> tools.read{path=\"src/a.c\",offset=10,limit=31}; 
+wc -l -> tools.read({path=\"src/a.c\",limit=1},{structured=true}).total\n  tail/log waits -> tai
+l{path=\"run.log\",n=30,match=\"ERROR\"}; wait_for{path=\"run.log\",match=\"EXIT\",seconds=120};
+ processes -> procs{match=\"X\"}. match is literal unless regex=true. Prefer an owned job when a
+ producer can fail.\n  Background command -> local j=tools.bash({command=\"sleep 9; make\",backg
+round=true},{structured=true}).job; ...; local r=tools.bash({job=j,wait=120},{structured=true}) 
+(r.state, r.exit, r.tail). Foreground bash defaults to 120 s; set timeout=N for longer work.\n  
+Build/test chain -> steps{{\"build\",\"make\"},{\"test\",\"make test\"}}; project tests -> tests
+{packages={\"pkg\"}} (inspect ok, failures, leaks and log).\n  Check, fmt, tests -> steps{filter
+s={\"name\"}, base?=\"main\"} (stops on first failure; pass checks=\"from_run\" or checks=r to d
+one{}).\n  sqlite3 -> db{name=\"F\",sql=\"SELECT ...\"}.rows; session messages -> transcript{id=
+\"ID\"}; jq -> read_json(\"f.json\"), jsonl(\"f.jsonl\"), json.decode(s).\n  Bulk -> review prev
+iew paths/counts; use expect=N justified by scope, not copied from total, instead of dry=true. C
+laims files; mismatch stops before writes.\n\nLua:\n  Strings: regex, backslashes and multi-line
+ text go in long brackets, as in [=[a\\.b]=]; text containing ]=] needs [==[...]==]. re.find/mat
+ch/gmatch/gsub take regex (RE2-like: \\d \\w \\b (?:...); no lookaround or backreferences); stri
+ng.* take Lua patterns (%d %w %s); fmt is string.format. No io, os, require or setmetatable. Als
+o string.lines(s), json.encode, store(key,value), load(key).\n  Lua, not JS/Python/Go: not x, a 
+~= b, if c then ... elseif d then ... end, for _,v in ipairs(t) do ... end, for l in string.line
+s(s) do (one value per line), x = x + 1 (no +=), #t is a length, .. joins text (+ is only for nu
+mbers; tostring(v) for a boolean or nil), nil (no null), no continue (goto next ... ::next::), l
+ocal a, b = f(). A field of a result goes inside the call: text(f(x).text), never text(f(x)).tex
+t.\nHelpers (\"-> a, b\": several values, not a table): pick, read_lines, around, outline, regio
+n, refs, where, check, claim, git, git_data, search, stacks, replace_all, tail, wait_for, procs;
+ me(), parent(), children(), siblings(); db (read-only SELECT: project, session, planner, a sess
+ion or run id), transcript{id}.\nFor isolated implementation, use subagent.code{} in its managed
+ worktree; no manual git worktree add.\nBrief: base, scope, dependencies, limits, acceptance che
+cks and report.\nPass the code you read in the brief to spare a reread.\ntext(subagent.code{task
+=[=[<goal, scope, check, report>\nEvidence: <path:lines: what they show>\nFirst script: <next ca
+ll>]=],name=\"<2-5 words>\",scout={{clone=\"<scout id>\"}}})\nNo scout id: scout={{path=\"<file 
+or folder>\"}}, or name the files in the task: subagent runs their scout. scout_skip=\"<why>\" o
+nly for a task with no checkout source.\nUse pushed mail; work or end turn. Wait only on explici
+t user wait or a blocking dependency with no useful work left; no polling. Verify acceptance, re
+view and integration before closing a step.\nCoordination (implicit run, plan, step, parent; a r
+efusal names the fix): plan{title,steps={{title,kind?,accept?,needs?,task?,scout_skip?}}} create
+s and starts the tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. subagent.code
+|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> {run,role,text} (inline=
+true: stage checklist + schema, starts nothing); subagent.list|status|msg|cancel|wait.\nworkflow
+.run|resume|patch (signature(\"workflow\")).\ndone{status=pass|issues|blocked,summary,checks={{c
+md,exit}|{n,pass}}}: your own work ends (never closes a step). deliver{verb,status,summary,check
+s?,result?}: main/oracle ends an inline stage.\nclose{step,checks=\"claimed\"|{{n=1,pass=true},.
+..}}: the owner closes a step (a check per criterion). review{verdict=approve|changes,text,step?
+}. Another plan: plan=ID.\nmsg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: res
+umes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}.\nReads: query{from=\"steps\"|\
+"runs\"|\"mail\"|...}. Also consult{question,handoff}, decisions, ask_user; checkpoint and rewin
+d act after the script.\nOutcomes: every call and helper takes expect=\"ok\" (default), \"fail\"
+ or \"any\". A failure the script does not read (r.ok, r.exit, check's ok) stops the run before 
+the next call with effects; reads still run. expect=\"fail\" or \"any\" gives a raising call's e
+rror as its value. A call with always=true runs even after a stop (a restore).","parameters":{"t
+ype":"object","properties":{"code":{"type":"string","description":"Lua 5.4 code. Write regex, ba
+ckslashes and multi-line text in long brackets: [=[usage\\.input]=]. If the text has ]=], use [=
+=[ and ]==]."}},"required":["code"]},"strict":false}],"tool_choice":"auto","parallel_tool_calls"
+:true,"include":["reasoning.encrypted_content"],"prompt_cache_key":"s_a6684da9e6e5d848","reasoni
+ng":{"summary":"auto"}}

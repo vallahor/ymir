@@ -87,12 +87,7 @@ wait_scope: ?catalog_module.WaitScope = null,
 policy: ?policy_layers.ChainSource = null,
 
 pub const Name = enum {
-    start,
-    worker_start,
     subagent,
-    subagent_worker,
-    subagent_reviewer,
-    subagent_specialist,
     plan,
     close,
     review,
@@ -323,52 +318,7 @@ const MSG_DESCRIPTION =
 /// refuses a missing required field
 /// before the call (codemode/tool_fields.zig). An unlisted tool serves the helper of its name.
 pub const TOOLS = [_]Tool{
-    .{
-        .name = "start",
-        .listed = false,
-        .description = "Start a worker run.",
-        .schema_json = schema_of(Coordinator.StartArgs),
-        .effect = .agents,
-        .fields = &START_FIELDS,
-        .strict = true,
-    },
-    .{
-        .name = "worker_start",
-        .listed = false,
-        .description = "Start a worker run (the agent tool form of start).",
-        .schema_json = schema_of(Coordinator.StartArgs),
-        .effect = .agents,
-        .fields = &START_FIELDS,
-        .strict = true,
-    },
     subagent.SUBAGENT_TOOL,
-    .{
-        .name = subagent.SUBAGENT_WORKER_TOOL.name,
-        .listed = false,
-        .description = subagent.SUBAGENT_WORKER_TOOL.description,
-        .schema_json = subagent.SUBAGENT_WORKER_TOOL.schema_json,
-        .effect = .agents,
-        .fields = subagent.SUBAGENT_WORKER_TOOL.fields,
-        .strict = true,
-    },
-    .{
-        .name = subagent.SUBAGENT_REVIEWER_TOOL.name,
-        .listed = false,
-        .description = subagent.SUBAGENT_REVIEWER_TOOL.description,
-        .schema_json = subagent.SUBAGENT_REVIEWER_TOOL.schema_json,
-        .effect = .agents,
-        .fields = subagent.SUBAGENT_REVIEWER_TOOL.fields,
-        .strict = true,
-    },
-    .{
-        .name = subagent.SUBAGENT_SPECIALIST_TOOL.name,
-        .listed = false,
-        .description = subagent.SUBAGENT_SPECIALIST_TOOL.description,
-        .schema_json = subagent.SUBAGENT_SPECIALIST_TOOL.schema_json,
-        .effect = .agents,
-        .fields = subagent.SUBAGENT_SPECIALIST_TOOL.fields,
-        .strict = true,
-    },
     .{
         .name = "plan",
         .description = PLAN_DESCRIPTION,
@@ -855,43 +805,6 @@ pub fn call(
     name: Name,
     args_json: []const u8,
 ) Allocator.Error!Result {
-    const start_fields = @import("../codemode/start_fields.zig");
-    const form: ?start_fields.Form = switch (name) {
-        .start => .start,
-        .worker_start => .worker_start,
-        .subagent,
-        .subagent_worker,
-        .subagent_reviewer,
-        .subagent_specialist,
-        .plan,
-        .close,
-        .review,
-        .msg,
-        .wait,
-        .query,
-        .changes,
-        .handoff,
-        .consult,
-        .approval,
-        .claim,
-        .decisions,
-        .worker,
-        .ask_user,
-        .db_query,
-        .search_index,
-        .lesson_store,
-        .proc_stack,
-        .worker_look,
-        .coord,
-        .read_link,
-        .workflow,
-        => null,
-    };
-    if (form) |start_form| {
-        if (try start_fields.unknown(arena, start_form, args_json)) |refusal| {
-            return .{ .text = refusal, .failed = true };
-        }
-    }
     return coordinator.dispatch(arena, name, args_json) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Refused => .{ .text = coordinator.last_refusal, .failed = true },
@@ -939,11 +852,7 @@ fn dispatch(
 ) CallError!Result {
     if (route_call(name)) |call_kind| try coordinator.may_call(arena, call_kind);
     return switch (name) {
-        .start, .worker_start => coordinator.start(arena, try parse(StartArgs, arena, args_json)),
         .subagent => coordinator.subagent_start(arena, null, args_json),
-        .subagent_worker => coordinator.subagent_start(arena, .worker, args_json),
-        .subagent_reviewer => coordinator.subagent_start(arena, .reviewer, args_json),
-        .subagent_specialist => coordinator.subagent_start(arena, .specialist, args_json),
         .plan => if (try plan_payload.check(arena, PLAN_SCHEMA, args_json)) |problem|
             coordinator.refuse(arena, "{s}", .{problem})
         else
@@ -1054,12 +963,7 @@ fn route_call(name: Name) ?route_module.CoordCall {
         .approval => .approval,
         .decisions => .decision,
         .worker => .worker,
-        .start,
-        .worker_start,
         .subagent,
-        .subagent_worker,
-        .subagent_reviewer,
-        .subagent_specialist,
         .query,
         .changes,
         .claim,
@@ -1478,7 +1382,7 @@ pub fn new_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
 
 pub const EFFORT_ERROR = "worker: effort must be adaptive, off, low, medium, high or xhigh";
 pub const KIND_ERROR = "worker: kind must be one of: " ++ run_module.TaskKind.NAMES;
-pub const AGENT_ERROR = "worker: agent must be worker or supervisor";
+
 const Thinking = @import("../agent/thinking.zig").Level;
 const RouteThinking = enum(u8) { unset = 255, _ };
 
@@ -1522,20 +1426,8 @@ fn start_kind(value: ?[]const u8) error{BadKind}!?run_module.TaskKind {
     return run_module.TaskKind.parse(raw) catch return error.BadKind;
 }
 
-const LegacyAgentAlias = enum { worker, supervisor };
-
-fn start_agent(value: []const u8) error{BadAgent}!?run_module.Role {
-    if (value.len == 0) return null;
-    const alias = std.meta.stringToEnum(LegacyAgentAlias, value) orelse return error.BadAgent;
-    return switch (alias) {
-        .worker => .worker,
-        .supervisor => .orchestrator,
-    };
-}
-
 fn resolve_role(
     subagent_role: ?run_module.SubagentRole,
-    explicit_agent: ?run_module.Role,
     declared_role: ?run_module.Role,
     of: []const u8,
     explicit_kind: ?run_module.TaskKind,
@@ -1547,11 +1439,6 @@ fn resolve_role(
         return r;
     }
     if (of.len != 0) {
-        // As on main, of= with agent or role worker is a review of that run.
-        if (explicit_agent) |r| switch (r) {
-            .reviewer, .worker => {},
-            else => return error.OfRequiresReviewer,
-        };
         if (declared_role) |r| switch (r) {
             .reviewer, .worker => {},
             else => return error.OfRequiresReviewer,
@@ -1563,17 +1450,13 @@ fn resolve_role(
         step_kind == .review or step_kind == .eval or
         step_kind == .summarize)
     {
-        if (explicit_agent) |r| if (r != .worker) return error.OfRequiresReviewer;
         if (declared_role) |r| if (r != .worker) return error.OfRequiresReviewer;
         return .reviewer;
     }
     if (declared_role) |r| {
         if (r != .worker) return r;
     }
-    if (explicit_agent) |r| {
-        if (r != .worker) return r;
-    }
-    return declared_role orelse explicit_agent orelse .worker;
+    return declared_role orelse .worker;
 }
 
 fn resolve_task_kind(
@@ -1692,10 +1575,7 @@ fn start_with_options(
         .text = KIND_ERROR,
         .failed = true,
     };
-    const explicit_agent = start_agent(args.agent) catch return .{
-        .text = AGENT_ERROR,
-        .failed = true,
-    };
+
     const declared = try start_metadata(arena, args.metadata) orelse return .{
         .text = "worker: bad worker metadata or JSON",
         .failed = true,
@@ -1744,7 +1624,6 @@ fn start_with_options(
     const sub_role = if (options) |extra| extra.subagent_role else null;
     const role = resolve_role(
         sub_role,
-        explicit_agent,
         declared.role,
         args.of,
         explicit_kind,
@@ -4586,15 +4465,11 @@ pub const CoordCatalog = struct {
         const wait_index = @backingInt(Name.wait);
         comptime std.debug.assert(std.mem.eql(u8, TOOLS[wait_index].name, @tagName(Name.wait)));
         coordination_tools[wait_index].listed = coordinator.worker_caller();
-        const form = subagent.tool_form_for_provider("");
         const subagent_index = @backingInt(Name.subagent);
-        const sub_worker_index = @backingInt(Name.subagent_worker);
-        const sub_reviewer_index = @backingInt(Name.subagent_reviewer);
-        const sub_specialist_index = @backingInt(Name.subagent_specialist);
-        coordination_tools[subagent_index].listed = form == .single;
-        coordination_tools[sub_worker_index].listed = form == .per_role;
-        coordination_tools[sub_reviewer_index].listed = form == .per_role;
-        coordination_tools[sub_specialist_index].listed = form == .per_role;
+        comptime std.debug.assert(
+            std.mem.eql(u8, TOOLS[subagent_index].name, @tagName(Name.subagent)),
+        );
+        coordination_tools[subagent_index].listed = true;
         var out: CoordCatalog = .{
             .gpa = gpa,
             .inner = inner,

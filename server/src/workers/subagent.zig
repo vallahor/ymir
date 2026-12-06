@@ -1,5 +1,5 @@
 //! Subagent contract: codemode verb helpers (`subagent.*`) and the native provider tool
-//! translation layer (`subagent{role=...}` or `subagent_<role>{...}`).
+//! translation layer (`subagent{role=...}`).
 //!
 //! Both forms decode through one shared function into `run.Role` and `run.TaskKind`.
 
@@ -26,8 +26,6 @@ pub const Verb = enum {
     eval,
     summarize,
     specialist,
-    worker,
-    reviewer,
     list,
     status,
     msg,
@@ -37,8 +35,8 @@ pub const Verb = enum {
     /// One enum switch deriving the canonical `Role` from a start verb; null for management verbs.
     pub fn start_role(verb: Verb) ?SubagentRole {
         return switch (verb) {
-            .code, .fix, .investigate, .design, .docs, .worker => .worker,
-            .review, .eval, .summarize, .reviewer => .reviewer,
+            .code, .fix, .investigate, .design, .docs => .worker,
+            .review, .eval, .summarize => .reviewer,
             .specialist => .specialist,
             .list, .status, .msg, .cancel, .wait => null,
         };
@@ -52,27 +50,13 @@ pub const Verb = enum {
             .investigate => .investigate,
             .design => .design,
             .docs => .docs,
-            .review, .reviewer => .review,
+            .review => .review,
             .eval => .eval,
             .summarize => .summarize,
-            .worker, .specialist, .list, .status, .msg, .cancel, .wait => null,
+            .specialist, .list, .status, .msg, .cancel, .wait => null,
         };
     }
 };
-
-/// Native provider tool shape for subagent starts.
-pub const ToolForm = enum {
-    /// One tool `subagent` with required `role` enum (`worker`, `reviewer`, `specialist`).
-    single,
-    /// One tool per subagent role: `subagent_worker`, `subagent_reviewer`, `subagent_specialist`.
-    per_role,
-};
-
-/// Selects the native provider tool form. Defaults to `.single` for every provider.
-pub fn tool_form_for_provider(provider: []const u8) ToolForm {
-    _ = provider;
-    return .single;
-}
 
 /// Known specialist profile names. Empty until the profile store lands.
 pub const KNOWN_SPECIALISTS: []const []const u8 = &.{};
@@ -81,24 +65,6 @@ pub const SUBAGENT_FIELDS = [_][]const u8{
     "role",       "kind",    "name",   "specialist", "task",  "of",
     "step",       "model",   "effort", "worktree",   "group", "scout",
     "scout_skip", "lessons", "policy", "metadata",
-};
-
-pub const WORKER_ROLE_FIELDS = [_][]const u8{
-    "kind",     "name",  "task",  "step",       "model",   "effort",
-    "worktree", "group", "scout", "scout_skip", "lessons", "policy",
-    "metadata",
-};
-
-pub const REVIEWER_ROLE_FIELDS = [_][]const u8{
-    "of",       "name",  "task",  "step",       "model",   "effort",
-    "worktree", "group", "scout", "scout_skip", "lessons", "policy",
-    "metadata",
-};
-
-pub const SPECIALIST_ROLE_FIELDS = [_][]const u8{
-    "name",     "specialist", "task",  "step",       "model",   "effort",
-    "worktree", "group",      "scout", "scout_skip", "lessons", "policy",
-    "metadata",
 };
 
 const COMMON_PROPS =
@@ -131,23 +97,6 @@ pub const SINGLE_SCHEMA =
     "\"specialist\":{\"description\":\"specialist profile name\",\"type\":\"string\"}," ++
     COMMON_PROPS ++ "}}";
 
-pub const WORKER_SCHEMA =
-    "{\"type\":\"object\",\"required\":[\"task\"],\"properties\":{" ++
-    "\"kind\":{\"description\":\"task kind\"," ++
-    "\"enum\":[\"code\",\"fix\",\"investigate\",\"design\",\"docs\",\"integrate\"]," ++
-    "\"type\":\"string\"}," ++
-    COMMON_PROPS ++ "}}";
-
-pub const REVIEWER_SCHEMA =
-    "{\"type\":\"object\",\"required\":[\"of\",\"task\"],\"properties\":{" ++
-    "\"of\":{\"description\":\"run id to review\",\"type\":\"string\"}," ++
-    COMMON_PROPS ++ "}}";
-
-pub const SPECIALIST_SCHEMA =
-    "{\"type\":\"object\",\"required\":[\"name\",\"task\"],\"properties\":{" ++
-    "\"specialist\":{\"description\":\"specialist profile name\",\"type\":\"string\"}," ++
-    COMMON_PROPS ++ "}}";
-
 pub const SUBAGENT_TOOL: Tool = .{
     .name = "subagent",
     .description = "Start a subagent run with an explicit role (worker, reviewer, or specialist).",
@@ -157,45 +106,10 @@ pub const SUBAGENT_TOOL: Tool = .{
     .strict = true,
 };
 
-pub const SUBAGENT_WORKER_TOOL: Tool = .{
-    .name = "subagent_worker",
-    .description = "Start a worker subagent run.",
-    .schema_json = WORKER_SCHEMA,
-    .effect = .agents,
-    .fields = &WORKER_ROLE_FIELDS,
-    .strict = true,
-};
-
-pub const SUBAGENT_REVIEWER_TOOL: Tool = .{
-    .name = "subagent_reviewer",
-    .description = "Start a reviewer subagent run (requires of=<run id>).",
-    .schema_json = REVIEWER_SCHEMA,
-    .effect = .agents,
-    .fields = &REVIEWER_ROLE_FIELDS,
-    .strict = true,
-};
-
-pub const SUBAGENT_SPECIALIST_TOOL: Tool = .{
-    .name = "subagent_specialist",
-    .description = "Start a specialist subagent run from a named profile.",
-    .schema_json = SPECIALIST_SCHEMA,
-    .effect = .agents,
-    .fields = &SPECIALIST_ROLE_FIELDS,
-    .strict = true,
-};
-
 const SINGLE_TOOLS = [_]Tool{SUBAGENT_TOOL};
-const PER_ROLE_TOOLS = [_]Tool{
-    SUBAGENT_WORKER_TOOL,
-    SUBAGENT_REVIEWER_TOOL,
-    SUBAGENT_SPECIALIST_TOOL,
-};
 
-pub fn tool_specs(form: ToolForm) []const Tool {
-    return switch (form) {
-        .single => &SINGLE_TOOLS,
-        .per_role => &PER_ROLE_TOOLS,
-    };
+pub fn tool_specs() []const Tool {
+    return &SINGLE_TOOLS;
 }
 
 pub const InlineStage = struct {
@@ -220,14 +134,17 @@ pub const Decoded = union(enum) {
 pub const ROLE_ERROR = "subagent: role must be one of " ++ SubagentRole.NAMES;
 pub const KIND_WORKER_ONLY_ERROR = "subagent: kind is only valid for role worker";
 pub const KIND_FIXED_ERROR =
-    "subagent: kind is already set by this verb; use subagent.worker{kind=...} to pick a kind";
+    "subagent: the verb sets the kind; call subagent.<kind>{} " ++
+    "(code, fix, investigate, design, docs, integrate).";
 pub const KIND_REVIEW_ERROR =
-    "subagent: use role reviewer (or subagent.review{of=...}) for reviews";
+    "subagent: use subagent.review{of=...} for reviews";
 pub const KIND_EVAL_ERROR =
-    "subagent: use role reviewer (or subagent.eval{of=...}) for eval";
+    "subagent: use subagent.eval{of=...} for eval";
 pub const KIND_SUMMARIZE_ERROR =
-    "subagent: use role reviewer (or subagent.summarize{of=...}) for summarize";
+    "subagent: use subagent.summarize{of=...} for summarize";
 pub const REVIEWER_OF_REQUIRED_ERROR = "subagent: reviewer requires of=<run id>";
+pub const OF_REVIEWER_ONLY_ERROR =
+    "subagent: of= is only for reviewer calls (use subagent.review{of=...}, eval, or summarize).";
 pub const EVAL_OF_REQUIRED_ERROR = "subagent: eval requires of=<run id>";
 pub const SUMMARIZE_OF_REQUIRED_ERROR = "subagent: summarize requires of=<run id>";
 pub const AGENT_SUMMARIZE_OF_ERROR =
@@ -400,38 +317,55 @@ pub fn decode_start(
         break :blk SubagentRole.parse(given.string) catch return .{ .refused = ROLE_ERROR };
     };
 
-    // 2. Validate kind: worker role only, and refused when the verb fixes the kind.
+    // 2. Validate kind: worker kinds for worker role, reviewer kinds for reviewer role.
     var resolved_kind: ?TaskKind = fixed_kind;
     if (obj.get("kind")) |given_kind| {
         if (given_kind != .null) {
-            if (sub_role != .worker) return .{ .refused = KIND_WORKER_ONLY_ERROR };
+            if (sub_role == .specialist) return .{ .refused = KIND_WORKER_ONLY_ERROR };
             if (fixed_kind != null) return .{ .refused = KIND_FIXED_ERROR };
             if (given_kind != .string) return .{ .refused = "subagent: kind must be a string" };
             const k = TaskKind.parse(given_kind.string) catch return .{ .refused = try arena.print(
                 "subagent: kind must be one of {s}",
                 .{TaskKind.NAMES},
             ) };
-            if (k == .review) return .{ .refused = KIND_REVIEW_ERROR };
-            if (k == .eval) return .{ .refused = KIND_EVAL_ERROR };
-            if (k == .summarize) return .{ .refused = KIND_SUMMARIZE_ERROR };
-            resolved_kind = k;
+            if (sub_role == .reviewer) {
+                switch (k) {
+                    .review, .eval, .summarize => resolved_kind = k,
+                    else => return .{ .refused = KIND_WORKER_ONLY_ERROR },
+                }
+            } else {
+                if (k == .review) return .{ .refused = KIND_REVIEW_ERROR };
+                if (k == .eval) return .{ .refused = KIND_EVAL_ERROR };
+                if (k == .summarize) return .{ .refused = KIND_SUMMARIZE_ERROR };
+                resolved_kind = k;
+            }
         }
     }
 
-    // 3. Validate reviewer requires of=.
+    // 3. Validate reviewer requires of= (unless agent.summarize passes scope=).
     var of_text: []const u8 = "";
     if (obj.get("of")) |of_val| {
         if (of_val == .string) of_text = std.mem.trim(u8, of_val.string, " \t\r\n");
     }
+    var has_scope = false;
+    if (obj.get("scope")) |scope_val| {
+        if (scope_val == .string and std.mem.trim(u8, scope_val.string, " \t\r\n").len > 0) {
+            has_scope = true;
+        }
+    }
     if (sub_role == .reviewer) {
-        const of_err = if (fixed_kind == .eval)
+        const of_err = if (fixed_kind == .eval or resolved_kind == .eval)
             EVAL_OF_REQUIRED_ERROR
-        else if (fixed_kind == .summarize)
+        else if (fixed_kind == .summarize or resolved_kind == .summarize)
             SUMMARIZE_OF_REQUIRED_ERROR
         else
             REVIEWER_OF_REQUIRED_ERROR;
-        if (of_text.len == 0) return .{ .refused = of_err };
+        if (of_text.len == 0 and !(resolved_kind == .summarize and has_scope)) {
+            return .{ .refused = of_err };
+        }
         if (resolved_kind == null) resolved_kind = .review;
+    } else if (of_text.len > 0) {
+        return .{ .refused = OF_REVIEWER_ONLY_ERROR };
     }
 
     // 4. Inline stage contract: starts nothing, returns checklist + pass schema.
@@ -565,9 +499,7 @@ test "subagent verbs derive role via one enum switch" {
     try testing.expectEqual(@as(?SubagentRole, .worker), Verb.investigate.start_role());
     try testing.expectEqual(@as(?SubagentRole, .worker), Verb.design.start_role());
     try testing.expectEqual(@as(?SubagentRole, .worker), Verb.docs.start_role());
-    try testing.expectEqual(@as(?SubagentRole, .worker), Verb.worker.start_role());
     try testing.expectEqual(@as(?SubagentRole, .reviewer), Verb.review.start_role());
-    try testing.expectEqual(@as(?SubagentRole, .reviewer), Verb.reviewer.start_role());
     try testing.expectEqual(@as(?SubagentRole, .specialist), Verb.specialist.start_role());
     try testing.expectEqual(@as(?SubagentRole, null), Verb.list.start_role());
     try testing.expectEqual(@as(?SubagentRole, null), Verb.status.start_role());
@@ -576,19 +508,14 @@ test "subagent verbs derive role via one enum switch" {
     try testing.expectEqual(@as(?SubagentRole, null), Verb.wait.start_role());
 }
 
-test "subagent tool names match ^[a-zA-Z0-9_-]+$ and default form is single" {
-    try testing.expectEqual(ToolForm.single, tool_form_for_provider("anthropic"));
-    try testing.expectEqual(ToolForm.single, tool_form_for_provider("openai"));
-    try testing.expectEqual(ToolForm.single, tool_form_for_provider("google"));
-    for ([_]ToolForm{ .single, .per_role }) |form| {
-        const specs = tool_specs(form);
-        try testing.expect(specs.len > 0);
-        for (specs) |spec| {
-            try testing.expect(spec.name.len > 0);
-            for (spec.name) |c| {
-                const ok = std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
-                try testing.expect(ok);
-            }
+test "subagent tool names match ^[a-zA-Z0-9_-]+$" {
+    const specs = tool_specs();
+    try testing.expectEqual(@as(usize, 1), specs.len);
+    for (specs) |spec| {
+        try testing.expect(spec.name.len > 0);
+        for (spec.name) |c| {
+            const ok = std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
+            try testing.expect(ok);
         }
     }
 }
@@ -853,6 +780,26 @@ test "orch-verbs summarize: rework inline=true refused for summarize" {
             "subagent: inline=true is not supported for summarize",
             msg,
         ),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+}
+
+test "subagent: decode_start rejects of= on worker and specialist roles" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    switch (try decode_start(arena, .worker, .code, "{\"task\":\"x\",\"of\":\"w1\"}")) {
+        .refused => |msg| try testing.expect(std.mem.find(u8, msg, "of=") != null),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+    switch (try decode_start(
+        arena,
+        .specialist,
+        null,
+        "{\"name\":\"sec\",\"task\":\"x\",\"of\":\"w1\"}",
+    )) {
+        .refused => |msg| try testing.expect(std.mem.find(u8, msg, "of=") != null),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
 }

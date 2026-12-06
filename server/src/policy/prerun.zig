@@ -18,6 +18,7 @@ const audit = @import("audit.zig");
 const action = @import("action.zig");
 const section = @import("section.zig");
 const Document = @import("../wire/document.zig");
+const subagent_module = @import("../workers/subagent.zig");
 const Policy = check_module.Policy;
 
 pub const Error = std.mem.Allocator.Error;
@@ -69,19 +70,44 @@ pub fn literal_calls_from(
                 error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
             };
         if (!literal) continue;
+        var args_json = json.written();
+        if (callee.injected_role) |role| {
+            var parsed = std.json.parseFromSliceLeaky(
+                std.json.Value,
+                arena,
+                args_json,
+                .{},
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            if (parsed != .object) continue;
+            if (parsed.object.get("inline")) |inline_val| {
+                if (inline_val == .bool and inline_val.bool) continue;
+            }
+            try parsed.object.put(arena, "role", .{ .string = role });
+            args_json = try std.json.Stringify.valueAlloc(arena, parsed, .{});
+        }
         try out.append(arena, .{
             .name = callee.name,
             .native = callee.native,
-            .args = json.written(),
+            .args = args_json,
             .line = node.line,
         });
     }
     return out.items;
 }
 
-pub const Callee = struct { name: []const u8, native: bool };
+pub const Callee = struct {
+    name: []const u8,
+    native: bool,
+    injected_role: ?[]const u8 = null,
+};
 
-/// `tools.NAME` or a global helper `NAME`.
+const TableKind = enum { tools, subagent, agent };
+const AgentVerb = enum { summarize };
+
+/// `tools.NAME`, `subagent.<start-verb>`, `agent.summarize`, or a global helper `NAME`.
 pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
     const node = ast.full(id);
     switch (node.kind) {
@@ -89,9 +115,33 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
         .index => {
             if (node.v == 0) return null;
             const table = ast.full(node.a);
-            if (table.kind != .global or
-                !std.mem.eql(u8, ast.name_text(table.name), "tools")) return null;
-            return .{ .name = ast.str_text(@intCast(node.v)), .native = true };
+            if (table.kind != .global) return null;
+            const table_kind = std.meta.stringToEnum(
+                TableKind,
+                ast.name_text(table.name),
+            ) orelse return null;
+            const field = ast.str_text(@intCast(node.v));
+            return switch (table_kind) {
+                .tools => .{ .name = field, .native = true },
+                .subagent => blk: {
+                    const verb = std.meta.stringToEnum(subagent_module.Verb, field) orelse
+                        return null;
+                    const role = verb.start_role() orelse return null;
+                    break :blk .{
+                        .name = "subagent",
+                        .native = false,
+                        .injected_role = @tagName(role),
+                    };
+                },
+                .agent => blk: {
+                    _ = std.meta.stringToEnum(AgentVerb, field) orelse return null;
+                    break :blk .{
+                        .name = "subagent",
+                        .native = false,
+                        .injected_role = "reviewer",
+                    };
+                },
+            };
         },
         else => return null,
     }
@@ -200,13 +250,12 @@ fn concat_text(
 
 /// Helpers that make no policy action of their own; the rest map to a tool.
 const HELPER_TOOLS = std.StaticStringMap([]const u8).initComptime(.{
-    .{ "start", "start" },
+    .{ "subagent", "subagent" },
     .{ "plan", "plan" },
     .{ "close", "close" },
     .{ "review", "review" },
     .{ "msg", "msg" },
     .{ "worker", "worker" },
-    .{ "worker_start", "worker_start" },
     .{ "consult", "consult" },
     .{ "done", "done" },
     .{ "report", "report" },
@@ -772,4 +821,31 @@ test "policy_prerun: every refused call and every deny rule of a chain" {
         @as(usize, 1),
         std.mem.count(u8, result.text, "rule \"deny exec rm *\""),
     );
+}
+
+test "policy_prerun: subagent.code and agent.summarize refuse before earlier write" {
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    const source =
+        \\tools.write{path="a.txt", content="b"}
+        \\subagent.code{task="x", scout_skip="none"}
+        \\agent.summarize{of="session"}
+        \\subagent.code{task="inline", inline=true}
+    ;
+    try testing.expect(try parser.parse(source, .{}));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const calls = try literal_calls(arena.allocator(), &parser.ast);
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"spawn worker *\"},{\"deny\":\"spawn reviewer *\"}]}"},
+        .{ .workspace = "/p" },
+    );
+    defer policy.deinit();
+    const result =
+        try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
+    try testing.expectEqual(@as(usize, 2), result.refused.len);
+    try testing.expect(std.mem.find(u8, result.text, "deny spawn worker *") != null);
+    try testing.expect(std.mem.find(u8, result.text, "deny spawn reviewer *") != null);
 }

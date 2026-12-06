@@ -161,7 +161,7 @@ pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
     .delegate = "If you delegate steps of this plan: one script starts the workers of the steps " ++
         "that can run now, and the turn can end after it; each report arrives as mail, so a " ++
         "status call or a wait returns nothing new. A failed start stops the script before " ++
-        "the next one. Next time the plan goes in the same script: worker_start takes the id " ++
+        "the next one. Next time the plan goes in the same script: subagent.code takes the id " ++
         "plan_create returns.",
     .tests = "If you will change %s: its tests are in %s. One call reads them with your next " ++
         "reads; read alone later, they cost a round. Reads change nothing.",
@@ -547,7 +547,7 @@ pub fn hint(
                 &.{ guide.scout_id, scope },
             ) catch return error.OutOfMemory;
             out.writer.writeAll(
-                "\nworker_start{task=[=[<goal, scope, check, report>]=], scout={{clone=",
+                "\nsubagent.code{task=[=[<goal, scope, check, report>]=], scout={{clone=",
             ) catch return error.OutOfMemory;
             quote(&out.writer, guide.scout_id) catch return error.OutOfMemory;
             out.writer.writeAll("}}}") catch return error.OutOfMemory;
@@ -676,7 +676,7 @@ fn hint_delegate(guide: *Guide, arena: Allocator, context: Context, calls: []con
     for (calls) |call| {
         const tool = tool_of(call) orelse continue;
         switch (tool) {
-            .worker_start => return "",
+            .subagent => return "",
             .plan, .worker, .plan_create => {},
             else => continue,
         }
@@ -706,7 +706,8 @@ fn hint_delegate(guide: *Guide, arena: Allocator, context: Context, calls: []con
         if (array_of(step, "needs").len > 0) continue;
         if (count == STEPS_MAX) break;
         w.print(
-            "\ntext(worker_start{{task=[=[<the brief of step {d}>]=], plan={d}, step={d}, scout={{",
+            "\ntext(subagent.code{{task=[=[<the brief of step {d}>]=], " ++
+                "plan={d}, step={d}, scout={{",
             .{ number, plan, number },
         ) catch return error.OutOfMemory;
         w.writeByte('{') catch return error.OutOfMemory;
@@ -1258,7 +1259,20 @@ fn eql(a: []const u8, b: []const u8) bool {
 
 /// The tools whose calls the hints read. The calls of other tools (helpers, MCP and plugin
 /// tools) are read by none.
-const Tool = enum { read, write, edit, bash, grep, scout, lsp, worker, plan, codemode, plan_create, worker_start };
+const Tool = enum {
+    read,
+    write,
+    edit,
+    bash,
+    grep,
+    scout,
+    lsp,
+    worker,
+    plan,
+    codemode,
+    plan_create,
+    subagent,
+};
 
 /// The tool of a call; null for a tool that no hint reads.
 fn tool_of(call: Call) ?Tool {
@@ -2098,7 +2112,7 @@ test "guide: a plan create result gives the plan id to the delegation hint" {
     }};
     try testing.expectEqualStrings(
         PREFIX ++ (comptime TEXT.get(.delegate)) ++
-            "\ntext(worker_start{task=[=[<the brief of step 1>]=], plan=1, " ++
+            "\ntext(subagent.code{task=[=[<the brief of step 1>]=], plan=1, " ++
             "step=1, scout={{path=\"<the folder step 1 changes>\"}}})",
         try run_batch(&guide, &arena, context, &calls),
     );
@@ -2348,7 +2362,7 @@ test "guide hint reference clone" {
     const expected = "This start passes no code evidence, so the worker begins from the brief " ++
         "only. s1-ab (src) is already in this session: a clone hands it to the next worker " ++
         "without a rerun. Limit: a clone is the stored result; the worker sees which files " ++
-        "changed since.\nworker_start{task=[=[<goal, scope, check, report>]=], " ++
+        "changed since.\nsubagent.code{task=[=[<goal, scope, check, report>]=], " ++
         "scout={{clone=\"s1-ab\"}}}";
     try testing.expectEqualStrings(expected, try hint_batch(&a, &arena, HINT_CONTEXT, &.{skip}));
     try testing.expect(!has(try hint_batch(&a, &arena, HINT_CONTEXT, &.{skip}), "clone="));
@@ -2385,13 +2399,13 @@ test "guide hint reference delegate" {
         "one script starts the workers of the steps " ++
         "that can run now, and the turn can end after it; each report arrives as mail, so a " ++
         "status call or a wait returns nothing new. A failed start stops the script before " ++
-        "the next one. Next time the plan goes in the same script: worker_start takes the id " ++
+        "the next one. Next time the plan goes in the same script: subagent.code takes the id " ++
         "plan_create returns.";
     try testing.expectEqualStrings(
         prefix ++
-            "\ntext(worker_start{task=[=[<the brief of step 1>]=], plan=912, step=1, " ++
+            "\ntext(subagent.code{task=[=[<the brief of step 1>]=], plan=912, step=1, " ++
             "scout={{path=\"<the folder step 1 changes>\"}}})" ++
-            "\ntext(worker_start{task=[=[<the brief of step 3>]=], plan=912, step=3, " ++
+            "\ntext(subagent.code{task=[=[<the brief of step 3>]=], plan=912, step=3, " ++
             "scout={{path=\"<the folder step 3 changes>\"}}})",
         try hint_batch(&a, &arena, context, &.{create}),
     );

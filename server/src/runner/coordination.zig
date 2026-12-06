@@ -427,8 +427,7 @@ fn owner_helper_call(
     return switch (helper) {
         .claim => coordination.claim(arena, args_json),
         .msg => coordination.msg(arena, args_json),
-        .start => coordination.start(arena, args_json),
-        .worker_start => coordination.worker_start(arena, args_json),
+        .subagent => coordination.subagent(arena, args_json),
         .plan_create, .decision, .step_done => coordination.plan_action(arena, helper, args_json),
         .wait_workers => coordination.wait_workers(arena, args_json, stop),
         .plan => coordination.plan(arena, args_json),
@@ -646,7 +645,7 @@ fn coord_tool(
         .failed = true,
     }) {
         .plan => .plan,
-        .start => .start,
+        .start => .subagent,
         .close => .close,
         .review => .review,
         .msg => .msg,
@@ -1169,6 +1168,7 @@ const ForwardArgs = union(enum) {
 
     fn name(args: ForwardArgs) Coordinator.Name {
         return switch (args) {
+            .start => .subagent,
             .plan_create, .plan_step, .plan_show => .plan,
             inline else => |_, tag| @field(Coordinator.Name, @tagName(tag)),
         };
@@ -1189,6 +1189,7 @@ fn forward(
         ),
         inline else => |payload| try std.json.Stringify.valueAlloc(arena, payload, .{}),
     };
+    if (args == .start) return coordination.coordinator.worker_start(arena, json, .{});
     return coordination.coordinator.call(arena, args.name(), json);
 }
 
@@ -1472,7 +1473,7 @@ fn subagent_start_refusal(
     const refusal = route.check(role, call) orelse return null;
     switch (refusal) {
         .subagent_starts_nothing => {},
-        .not_in_role, .consultant_starts_nothing, .oracle_starts_nothing => return null,
+        .not_in_role, .removed, .consultant_starts_nothing, .oracle_starts_nothing => return null,
     }
     const words = try route.text(arena, refusal, .{ .role = role, .call = call });
     return .{ .text = words, .failed = true };
@@ -1572,6 +1573,49 @@ fn run_facts(
     };
 }
 
+/// subagent.*{...}: routes through `Coordinator.subagent_start` (preserving `role` and
+/// `specialist` validation and `of=` checks).
+fn subagent(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    var forwarded = args_json;
+    const parsed_opt = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        if (args_json.len == 0) "{}" else args_json,
+        .{},
+    ) catch null;
+    if (parsed_opt) |parsed_val| {
+        if (parsed_val == .object) {
+            var obj = parsed_val.object;
+            const step_num: i64 = if (obj.get("step")) |v| switch (v) {
+                .integer => |n| n,
+                else => 0,
+            } else 0;
+            const plan_num: i64 = if (obj.get("plan")) |v| switch (v) {
+                .integer => |n| n,
+                else => 0,
+            } else 0;
+            if (step_num != 0) {
+                coordination.use_plan(plan_num) catch |err| return failed(arena, "subagent", err);
+            }
+            if (obj.swapRemove("plan")) {
+                forwarded = try std.json.Stringify.valueAlloc(
+                    arena,
+                    std.json.Value{ .object = obj },
+                    .{},
+                );
+            }
+        }
+    }
+    const result = try coordination.coordinator.call(arena, .subagent, forwarded);
+    if (result.failed) return result;
+    const started = try read_details(Started, arena, result.details_json) orelse return result;
+    return with_text(arena, result, .{ .started = .{ .run = started.run, .text = result.text } });
+}
+
 /// start{task, kind?, step?, of?, scout or scout_skip, name?, ...}: starts a worker run; a
 /// missing or unusable name is inferred (workers/worker_name.zig). details: {run, text}.
 fn start(
@@ -1584,8 +1628,8 @@ fn start(
         return .{ .text = refusal, .failed = true };
     }
     const fields = parse_args(std.json.Value, arena, args_json) catch |err|
-        return bad_args(arena, .start, err);
-    if (fields != .object) return bad_args(arena, .start, error.UnexpectedToken);
+        return bad_args(arena, .subagent, err);
+    if (fields != .object) return bad_args(arena, .subagent, error.UnexpectedToken);
     if (coordination.coordinator.caller.role == .consultant) return .{
         .text = "worker start: a consultant starts and commands no workers",
         .failed = true,
@@ -1602,7 +1646,7 @@ fn start(
     const args = std.json.parseFromValueLeaky(StartArgs, arena, fields, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
-    }) catch |err| return bad_args(arena, .start, err);
+    }) catch |err| return bad_args(arena, .subagent, err);
     const task = args.task orelse return task_required;
     if (args.step != 0)
         coordination.use_plan(args.plan) catch |err| return failed(arena, "start", err);
@@ -1681,7 +1725,7 @@ fn worker_start(
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
     var args = parse_args(std.json.Value, arena, args_json) catch |err|
-        return bad_args(arena, .worker_start, err);
+        return bad_args(arena, .worker, err);
     if (args != .object) return .{ .text = "worker: the arguments are not JSON", .failed = true };
     const object = &args.object;
     if (object.get("effort")) |effort| {
@@ -6890,7 +6934,7 @@ test "runner coordination: a refused start is a failed nested coord call" {
     };
     const stop: std.atomic.Value(bool) = .init(false);
     var capture: CoordCapture = .{};
-    const source = "start{task=\"Q7CHILDTASK: answer with done\", model=\"bad\", " ++
+    const source = "subagent.code{task=\"Q7CHILDTASK: answer with done\", model=\"bad\", " ++
         "scout_skip=\"probe: no source investigation needed\"}";
     const result = try codemode.run(gpa, memory.allocator(), catalog_under_test, source, .{
         .stop = &stop,
@@ -6947,20 +6991,41 @@ fn coordination_script_text_in(
     return result.text;
 }
 
+test "runner coordination: subagent.code rejects of= and subagent.specialist preserves role" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // (a) subagent.code{..., of="w1"} must be refused at subagent_start, never start a reviewer.
+    const spoof = try coordination_script_text(testing.allocator, arena,
+        \\local ok, err = pcall(subagent.code, {task="x", scout_skip="none", of="w1"})
+        \\assert(not ok, "expected refusal")
+        \\return tostring(err)
+    );
+    try testing.expect(std.mem.find(u8, spoof, "of= is only for reviewer") != null);
+
+    // (b) subagent.specialist{...} must preserve subagent_role=.specialist and specialist name.
+    const spec = try coordination_script_text(testing.allocator, arena,
+        \\local ok, err = pcall(subagent.specialist, {name="sec", task="x", scout_skip="none"})
+        \\assert(not ok, "expected refusal")
+        \\return tostring(err)
+    );
+    try testing.expect(std.mem.find(u8, spec, "unknown specialist") != null);
+    try testing.expect(std.mem.find(u8, spec, "sec") != null);
+}
+
 test "runner coordination: start refuses removed net fields with generic start refusal" {
-    const fields = "task, kind, agent, step, plan, of, scout, scout_skip, name, model, " ++
-        "effort, worktree, lessons";
     try expect_coordination_refusal(
         .main,
-        \\return select(2, pcall(start, {net = "# x\n## Places\n- a\n"}))
+        \\return select(2, pcall(subagent.code, {task = "x", net = "# x\n## Places\n- a\n"}))
     ,
-        "start: unknown field net; task is required; fields: " ++ fields,
+        "subagent refused: bad arguments (UnknownField)",
     );
     try expect_coordination_refusal(
         .main,
-        \\return select(2, pcall(start, {net_strategy = "lane"}))
+        \\return select(2, pcall(subagent.code, {task = "x", net_strategy = "lane"}))
     ,
-        "start: unknown field net_strategy; task is required; fields: " ++ fields,
+        "subagent refused: bad arguments (UnknownField)",
     );
     try expect_coordination_refusal(
         .main,
@@ -7030,10 +7095,8 @@ test "runner coordination: reference plan_create takes a string step" {
 
 test "runner coordination: reference start with no name checks the task type" {
     try expect_coordination_refusal(.main,
-        \\return select(2, pcall(start, {task = {}}))
-    , "start refused: bad arguments (UnexpectedToken); start{task, kind?, agent?, step?, " ++
-        "of?, scout or " ++
-        "scout_skip, name?, model?, effort?, worktree?, policy?, lessons?}");
+        \\return select(2, pcall(subagent.code, {task = {}}))
+    , "subagent refused: bad arguments (UnexpectedToken)");
 }
 
 test "runner coordination: reference review checks the verdict before its type" {
@@ -7045,18 +7108,18 @@ test "runner coordination: reference review checks the verdict before its type" 
 
 test "runner coordination: reference worker type refusal quotes a text token kind" {
     try expect_coordination_refusal(.main,
-        \\return select(2, pcall(worker_start, {task = "parity task", priority = "x"}))
+        \\return select(2, pcall(tools.worker, {action = "start", task = "parity task", priority = "x"}))
     , "worker: a field has the wrong type (Unsupported_Type_Error{id = int, token = " ++
-        "Token{pos = Pos{offset = 29, line = 1, column = 30}, kind = \"String\", text = " ++
+        "Token{pos = Pos{offset = 46, line = 1, column = 47}, kind = \"String\", text = " ++
         "\"\\\"x\\\"\"}, field = \"priority\"}): id, of, name, model and task take text; " ++
         "plan and step take numbers");
 }
 
 test "runner coordination: reference worker type refusal quotes a brace token kind" {
     try expect_coordination_refusal(.main,
-        \\return select(2, pcall(worker_start, {task = {}}))
+        \\return select(2, pcall(tools.worker, {action = "start", task = {}}))
     , "worker: a field has the wrong type (Unsupported_Type_Error{id = string, token = " ++
-        "Token{pos = Pos{offset = 25, line = 1, column = 26}, kind = \"Open_Brace\", text = " ++
+        "Token{pos = Pos{offset = 42, line = 1, column = 43}, kind = \"Open_Brace\", text = " ++
         "\"{\"}, field = \"task\"}): id, of, name, model and task take text; " ++
         "plan and step take numbers");
 }
@@ -7118,14 +7181,16 @@ test "runner coordination: effort alone does not select a model change" {
 // no reference test: git grep -n 'lessons is only valid' a0301b53d -- '*_test.odin'
 test "runner coordination: worker lessons argument refusals" {
     try expect_coordination_refusal(.main,
-        \\return select(2, pcall(start, {task='x', name='x', scout_skip='known', lessons='  '}))
+        \\return select(2, pcall(tools.worker, {action='start', task='x', name='x',
+        \\  scout_skip='known', lessons='  '}))
     , "worker: lessons must be a nonempty about-query string");
     try expect_coordination_refusal(.main,
-        \\return select(2, pcall(start, {task='x', name='x', scout_skip='known', lessons=1}))
+        \\return select(2, pcall(tools.worker, {action='start', task='x', name='x',
+        \\  scout_skip='known', lessons=1}))
     , "worker: lessons must be a nonempty about-query string");
     try expect_coordination_refusal(.main,
-        \\return select(2, pcall(start, {task='x', name='x', scout_skip='known',
-        \\  lessons=string.rep('x', 513)}))
+        \\return select(2, pcall(tools.worker, {action='start', task='x', name='x',
+        \\  scout_skip='known', lessons=string.rep('x', 513)}))
     , "worker: lessons is at most 512 bytes");
     try expect_coordination_refusal(.main,
         \\return select(2, pcall(tools.worker, {action='status', id='absent', lessons='x'}))
@@ -11401,7 +11466,7 @@ test "worker model: accepts openai-chatgpt models that start accepts" {
     const bad_start = try Coordination.helper_call(
         &coordination,
         arena,
-        .start,
+        .subagent,
         "{\"task\":\"work\",\"name\":\"check\",\"model\":\"bad\",\"scout_skip\":\"none\"}",
         &stop,
     );
@@ -12546,7 +12611,8 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "return start({task='t', name='late', scout_skip='no files'}, {expect=\"fail\"})",
+        "return tools.subagent({role='worker', task='t', name='late', scout_skip='no files'}, " ++
+            "{expect=\"fail\"})",
         .{ .stop = &stop },
     );
     try testing.expect(std.mem.find(u8, lost.text, "NoReply") != null);
@@ -12564,7 +12630,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "return start{task=\"build it\", name=\"builder\", effort='max', " ++
+        "return subagent.code{task=\"build it\", name=\"builder\", effort='max', " ++
             "scout_skip='no files', " ++
             "policy={rules={{deny=\"exec git push *\"}}}}",
         .{
@@ -12577,7 +12643,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "return start{task='bad',name='invalid',effort=2}",
+        "return subagent.code{task='bad',name='invalid',effort=2}",
         .{ .stop = &stop, .coordination = coordination.helpers() },
     );
     try testing.expect(invalid.failed);
@@ -12590,7 +12656,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "return start{task='default',name='default worker',scout_skip='no files'}",
+        "return subagent.code{task='default',name='default worker',scout_skip='no files'}",
         .{ .stop = &stop, .coordination = coordination.helpers() },
     );
     try testing.expect(!default.failed);
@@ -12600,8 +12666,8 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "local id = worker_start{task='lead', name='lead', agent='supervisor', " ++
-            "scout_skip='no files'}; return id",
+        "local id = tools.worker{action='start', task='lead', name='lead', " ++
+            "metadata={version=1, role='orchestrator'}, scout_skip='no files'}; return id",
         .{ .stop = &stop, .coordination = coordination.helpers() },
     );
     try testing.expect(!supervisor.failed);
@@ -12625,7 +12691,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         capture.args[0..capture.args_len],
         .{},
     );
-    try testing.expectEqualStrings("start", (issued.object.get("verb") orelse
+    try testing.expectEqualStrings("subagent", (issued.object.get("verb") orelse
         return error.MissingVerb).string);
     const receipt = try arena.allocator().print(
         "Started {s} (subagent, worker) in /p, with no worktree of its own. " ++

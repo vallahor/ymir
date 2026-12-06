@@ -21,6 +21,7 @@ const value = @import("../lua/value.zig");
 const hint_module = @import("hint.zig");
 const regex_call = @import("../regex/call.zig");
 const harness_catalog = @import("../harness/catalog.zig");
+const route = @import("../workers/route.zig");
 
 /// The end of the check's error: nothing ran.
 pub const PRE_CHECK_NOTE = "no code ran: the check before the run found it";
@@ -271,10 +272,16 @@ const Reach = struct {
 
 /// NAME in `tools.NAME` (a constant key on the global tools), else null.
 pub fn tools_field(tree: *const Ast, id: NodeId) ?[]const u8 {
+    return global_field(tree, id, "tools");
+}
+
+/// FIELD in `<global_name>.FIELD` (a constant key on a global table), else null.
+fn global_field(tree: *const Ast, id: NodeId, global_name: []const u8) ?[]const u8 {
     const node = tree.full(id);
     if (node.kind != .index or node.v == 0) return null;
     const table = tree.full(node.a);
-    if (table.kind != .global or !std.mem.eql(u8, tree.name_text(table.name), "tools")) return null;
+    if (table.kind != .global or
+        !std.mem.eql(u8, tree.name_text(table.name), global_name)) return null;
     return tree.str_text(@intCast(node.v));
 }
 
@@ -296,6 +303,12 @@ fn call_problem(
         const name = tree.name_text(callee.name);
         if (defined.has(name)) return null;
         if (value.raw_get_str(reach.objects, reach.globals, name).kind != .nil) return null;
+        if (route.RemovedCall.parse_global(name)) |removed| {
+            return try arena.print(
+                "[string \"codemode\"]:{d}: {s}",
+                .{ node.line, try route.text(arena, .removed, .{ .removed = removed }) },
+            );
+        }
         return try arena.print(
             "[string \"codemode\"]:{d}: attempt to call a nil value (global '{s}')",
             .{ node.line, name },
@@ -310,12 +323,29 @@ fn call_problem(
         if (unprefixed(name)) |base| {
             if (is_tool(base, reach.tool_names)) return null;
         }
+        const bare = unprefixed(name) orelse name;
+        if (route.RemovedCall.parse_global(bare)) |removed| {
+            return try arena.print(
+                "[string \"codemode\"]:{d}: {s}",
+                .{ node.line, try route.text(arena, .removed, .{ .removed = removed }) },
+            );
+        }
         // tools.ymir_plan: the run raises the refusal that names the new tool.
-        if (harness_catalog.new_name(unprefixed(name) orelse name) != null) return null;
+        if (harness_catalog.new_name(bare) != null) return null;
         return try arena.print(
             "[string \"codemode\"]:{d}: attempt to call a nil value (field '{s}')",
             .{ node.line, name },
         );
+    }
+    if (global_field(tree, node.a, "subagent")) |field| {
+        if (!defined.has("subagent")) {
+            if (route.RemovedCall.parse_subagent_field(field)) |removed| {
+                return try arena.print(
+                    "[string \"codemode\"]:{d}: {s}",
+                    .{ node.line, try route.text(arena, .removed, .{ .removed = removed }) },
+                );
+            }
+        }
     }
     return re_problem(arena, tree, node, defined);
 }

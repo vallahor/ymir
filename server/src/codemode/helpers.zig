@@ -75,7 +75,7 @@ pub const Helper = enum {
     wait_mail,
     // coordination (the Coordination interface)
     wait,
-    start,
+    subagent,
     plan,
     close,
     review,
@@ -94,7 +94,6 @@ pub const Helper = enum {
     workers,
     worker_activity,
     brief_of,
-    worker_start,
     plan_create,
     decision,
     step_done,
@@ -116,7 +115,6 @@ pub const Helper = enum {
 /// The coordination helpers: each calls `Coordination.call`.
 pub const COORDINATION = [_]Helper{
     .wait,
-    .start,
     .plan,
     .close,
     .review,
@@ -135,7 +133,6 @@ pub const COORDINATION = [_]Helper{
     .workers,
     .worker_activity,
     .brief_of,
-    .worker_start,
     .plan_create,
     .decision,
     .step_done,
@@ -447,15 +444,10 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = "wait_mail{seconds?, call?} or wait_mail(seconds)",
         .returns = "mail text, or nil and the text after the time",
     },
-    // The scheduler also takes the caller's policy override.
-    .start = .{
-        .fields = &(@import("start_fields.zig").FIELDS ++
-            [_][]const u8{"policy"}),
-        .usage = "start" ++
-            "{task, kind?, agent?, step?, of?, scout or scout_skip, name?, model?, " ++
-            "effort?, worktree?, policy?, lessons?}",
-        .returns = "{run, text}",
-        .hidden = &.{ "goal", "accept", "checks", "since", "scope", "audience" },
+    .subagent = .{
+        .fields = null,
+        .usage = "subagent.<verb>{task, ...}",
+        .returns = "{run, role, text}",
     },
     .plan = .{
         .fields = &.{
@@ -521,16 +513,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = WORKERS_HELP,
         .returns = "rows, text",
     },
-    .worker_start = .{
-        .fields = &.{
-            "task",                "kind",     "name",     "model",      "effort",
-            "plan",                "step",     "worktree", "of",         "agent",
-            "group",               "strategy", "priority", "restart",    "display_title",
-            "display_description", "metadata", "scout",    "scout_skip", "lessons",
-        },
-        .usage = "worker_start{task, scout or scout_skip, ...}",
-        .returns = "run id, text",
-    },
+
     .plan_create = .{
         .fields = &.{ "title", "steps", "summary" },
         .usage = "plan_create{title, steps, summary?}",
@@ -801,7 +784,7 @@ const FIELD_TEXT = blk: {
         const fields = SPECS.get(helper).fields orelse continue;
         var text: []const u8 = "";
         for (fields, 0..) |field, i| text = text ++ (if (i > 0) ", " else "") ++ field;
-        texts.set(helper, if (helper == .start) @import("start_fields.zig").TEXT else text);
+        texts.set(helper, text);
     }
     const final = texts;
     break :blk final;
@@ -935,7 +918,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .outcome = null,
     .wait_mail = null,
     .wait = null,
-    .start = null,
+    .subagent = null,
     .plan = null,
     .close = null,
     .review = null,
@@ -954,7 +937,6 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .workers = null,
     .worker_activity = null,
     .brief_of = null,
-    .worker_start = null,
     .plan_create = null,
     .decision = null,
     .step_done = null,
@@ -1159,14 +1141,14 @@ fn lua_workflow_action(
 
 /// The helpers that `tools.NAME` also names when no tool has the name.
 const TOOL_ALIASES = [_][]const u8{
-    "lessons",         "lesson",       "steps",        "gate",      "pick",        "read_lines",
-    "plan_create",     "worker_start", "wait_workers", "step_done", "decision",    "wait_mail",
-    "claim",           "check",        "around",       "outline",   "region",      "refs",
-    "where",           "read_all",     "read_json",    "jsonl",     "replace_all", "edit_files",
-    "search",          "me",           "parent",       "children",  "siblings",    "workers",
-    "worker_activity", "brief_of",     "report",       "db",        "query",       "changes",
-    "handoff",         "transcript",   "tests",        "headless",  "git",         "git_data",
-    "stacks",          "tail",         "wait_for",     "procs",     "store",       "load",
+    "lessons",     "lesson",       "steps",     "gate",        "pick",       "read_lines",
+    "plan_create", "wait_workers", "step_done", "decision",    "wait_mail",  "claim",
+    "check",       "around",       "outline",   "region",      "refs",       "where",
+    "read_all",    "read_json",    "jsonl",     "replace_all", "edit_files", "search",
+    "me",          "parent",       "children",  "siblings",    "workers",    "worker_activity",
+    "brief_of",    "report",       "db",        "query",       "changes",    "handoff",
+    "transcript",  "tests",        "headless",  "git",         "git_data",   "stacks",
+    "tail",        "wait_for",     "procs",     "store",       "load",
 };
 
 /// TOOL_CATALOG's strict: the coordination tools whose schema lists every field.
@@ -1414,7 +1396,6 @@ const Required = struct { field: []const u8, choice: []const u8 = "" };
 fn required_of(ev: *Eval, helper: Helper, t: TableId) []const Required {
     return switch (helper) {
         .read_lines => &.{ .{ .field = "path" }, .{ .field = "lines" } },
-        .start => &.{.{ .field = "task" }},
         .review => &.{.{ .field = "verdict" }},
         .msg => &.{.{ .field = "text" }},
         .query => &.{.{ .field = "from" }},
@@ -1506,24 +1487,12 @@ fn reference_coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFai
             .fields = ACCEPTED.get(helper),
             .field_text = FIELD_TEXT.get(helper),
             .required = switch (helper) {
-                .worker_start => &.{.{ .field = "task" }},
                 .plan_create => &.{ .{ .field = "title" }, .{ .field = "steps" } },
                 .step_done => &.{.{ .field = "step" }},
                 else => unreachable,
             },
         },
     };
-    if (helper == .worker_start and is_table(ev, given)) {
-        if (get(ev, given.u.t, "explore").kind != .nil) {
-            return eval.throw(ev, "worker_start: explore has been removed; use scout");
-        }
-        for ([_][]const u8{ "budget", "release", "report", "max_cost", "max_minutes" }) |key| {
-            if (get(ev, given.u.t, key).kind != .nil) return eval.throw(ev, try ev.arena.print(
-                "worker_start: {s} has been removed; worker budget controls are no longer supported",
-                .{key},
-            ));
-        }
-    }
     const input = if (helper == .step_done) switch (given.kind) {
         .int, .float, .string => try one_coordination_field(ev, "step", given),
         else => given,
@@ -1640,7 +1609,12 @@ pub fn rows_without_null(ev: *Eval, details: TableId) LuaFailure!void {
 pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!Value {
     assert(is_coordination(helper));
     switch (helper) {
-        .brief_of, .worker_activity, .plan_create, .worker_start, .decision, .step_done => return reference_coordination_fields(ev, helper, given),
+        .brief_of,
+        .worker_activity,
+        .plan_create,
+        .decision,
+        .step_done,
+        => return reference_coordination_fields(ev, helper, given),
         else => {},
     }
     if (helper == .db) switch (given.kind) {

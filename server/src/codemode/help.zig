@@ -55,7 +55,7 @@ pub const SCOUT_QUERY_GUIDE =
     "t_id and targets[].id. Inspect queries[].status, coverage, partial and more (nex" ++
     "t is an offset); no_match with partial=true is not absence. focus is removed. Ev" ++
     "ery readable result starts with its id: recall=\"s3-ab\" reprints it without rer" ++
-    "un and names files changed since; worker_start scout={{clone=\"s3-ab\"}} hands i" ++
+    "un and names files changed since; subagent.code{..., scout={{clone=\"s3-ab\"}}} hands i" ++
     "t to a worker without rerun. See docs/design/project-explore.md.";
 
 pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
@@ -67,17 +67,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "(each start has its own result). plan{step:integer, state?, brief?} -> {text}: " ++
         "changes a step (state=\"done\" is refused: close{}). plan{} -> {text}: shows it. " ++
         "plan=ID: another plan." },
-    .{ "start", "start{task:string, " ++
-        "kind?:\"code\"|\"fix\"|\"review\"|\"investigate\"|\"design\"|\"docs\"|\"integrate\", " ++
-        "agent?:\"worker\"|\"supervisor\" (alias), " ++
-        "step?:integer, of?:string, scout?|scout_skip?:string, plan?, " ++
-        "name?:string (2-5 words), model?, effort?, " ++
-        "worktree?:boolean, lessons?} -> {run:string, role:string, text}: alias for subagent " ++
-        "start (kind=\"review\" -> reviewer, agent=\"supervisor\" -> orchestrator); " ++
-        "a refusal raises." },
     .{ "subagent", "subagent.code{} | .fix{} | .investigate{} | .design{} | .docs{} | " ++
-        ".review{of=} | .eval{of=} | .summarize{of=, since?} | .specialist{name=} | " ++
-        ".worker{kind=} | .reviewer{of=} -> {run:string, role:string, text}: starts a " ++
+        ".review{of=} | .eval{of=} | .summarize{of=, since?} | .specialist{name=} -> " ++
+        "{run:string, role:string, text}: starts a " ++
         "subagent with role derived from the verb " ++
         "(inline=true returns the stage checklist and pass schema without starting). " ++
         "Management: subagent.list{}, .status{id}, .msg{}, .cancel{id}, .wait{}." },
@@ -171,17 +163,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "who?:string})[], summary?:string} -> 2 values, not a table: local plan_id, out = " ++
         "plan_create{...}. plan_id:integer (the plan number), out:string (its outline). " ++
         "Failure raises." },
-    .{ "worker_start", "worker_start{task:string, " ++
-        "kind?:\"code\"|\"fix\"|\"review\"|\"investigate\"|\"design\"|\"docs\"|\"integrate\", " ++
-        "name?, model?, " ++
-        "effort?:\"off\"|\"minimal\"|\"low\"|\"medium\"|\"high\"|\"xhigh\" (wins over a model :suffix), " ++
-        "plan?:integer, step?:integer, worktree?:boolean, of?, " ++
-        "agent?:\"worker\"|\"supervisor\", metadata?, " ++
-        "scout_skip?:string (nonempty justification for a task with no checkout source; " ++
-        "refused when the task names checkout files. With neither scout nor scout_skip, start " ++
-        "runs the scout of the files the task names; a task that names none needs one of the " ++
-        "two), " ++
-        "scout?:{{path?,paths?,queries?,run?,view?,pattern?,symbol?,mode?,depth?,offset?,limit?,json?,watch?}|{path,text}} (1..4 explicit scopes, 8 KiB input, 24 KiB framed handoff; queries run only in receiver checkout; pass selected scout to supervisors too), lessons?:string (lessons about-query, ≤512 bytes; the receiver adds its top 3 to its first notice as data; does not replace scout/scout_skip), ...} -> 2 values, not a table: local id, out = worker_start{...}. id:string (the run id), out:string. A failed start raises. No skills field: inherit only user-selected skills as dormant authorization; metadata or a brief cannot authorize new skills. In a git checkout it gets its own worktree (branch ymir/<id>) unless worktree=false or of= (a reviewer works in your tree)." },
+
     .{ "decision", "decision{what:string, why:string, evidence:string (commit sha, file:line, doc path, " ++
         "bench row or URL), result?:string, step?:integer, plan?:integer} -> 2 values, not a " ++
         "table: local id, out = decision{...}. id:integer, out:string. decision{id=N, " ++
@@ -731,15 +713,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{"pid"},
         },
     } } },
-    .{ "start", Arguments{ .variants = &.{
-        .{
-            .fields = &.{
-                "task",       "kind", "agent", "step",   "plan",     "of",      "scout",
-                "scout_skip", "name", "model", "effort", "worktree", "lessons",
-            },
-            .required = &.{"task"},
-        },
-    } } },
+
     .{ "step_done", Arguments{ .variants = &.{
         .{
             .fields = &.{ "step", "plan", "brief", "checks" },
@@ -818,18 +792,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{},
         },
     } } },
-    .{ "worker_start", Arguments{ .variants = &.{
-        .{
-            .fields = &.{
-                "task",     "kind",    "name",          "model",
-                "effort",   "plan",    "step",          "worktree",
-                "of",       "agent",   "group",         "strategy",
-                "priority", "restart", "display_title", "display_description",
-                "metadata", "scout",   "scout_skip",    "lessons",
-            },
-            .required = &.{"task"},
-        },
-    } } },
+
     .{ "workers", Arguments{ .variants = &.{
         .{
             .fields = &.{ "ids", "id", "state", "match", "plan", "step", "merged", "has_worktree", "has_branch", "older_than", "tree", "orphans", "leftovers" },
@@ -980,12 +943,7 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         \\    {"mode":"map","optional":["phase","reason","next","since","verdict","verdict_by","report","result"],"required":["id","state","status","text"],"shape":"map","when":"always"}
         \\]
     },
-    .{
-        "worker_start",
-        \\[
-        \\    {"mode":"values","shape":"values","values":[{"name":"id","type":"string"},{"name":"text","type":"string"}],"when":"always"}
-        \\]
-    },
+
     .{
         "workflow",
         "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"text\"]," ++

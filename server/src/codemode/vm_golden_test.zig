@@ -249,7 +249,7 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
             .{ .text = "step done", .details_json = "{\"ended\":true,\"next_step\":2,\"plan\":7}" }
         else
             .{ .text = "plan P7: t\n  1. s · open" },
-        .start => .{
+        .subagent => .{
             .text = "started yw_new",
             .details_json = "{\"run\":\"yw_new\",\"text\":\"started yw_new\"}",
         },

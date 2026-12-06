@@ -174,15 +174,10 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
     }
     var taken: std.ArrayList([]const u8) = .empty;
     var ignored: std.ArrayList([]const u8) = .empty;
-    const StartTool = enum { start, worker_start };
-    const starting = std.meta.stringToEnum(StartTool, name) != null;
-    const lenient = intent_tool != .plan and !starting;
+    const lenient = intent_tool != .plan;
     try check_fields(ev.arena, &fields, schema, lenient, &problems, &taken, &ignored);
     if (t) |table| try apply(ev, table, &original, &fields);
-    const list = if (starting)
-        @import("start_fields.zig").TEXT
-    else
-        try std.mem.join(ev.arena, ", ", schema.names);
+    const list = try std.mem.join(ev.arena, ", ", schema.names);
     if (problems.items.len > 0) {
         return eval.throw(
             ev,

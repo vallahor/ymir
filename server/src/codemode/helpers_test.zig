@@ -2203,31 +2203,7 @@ test "codemode helpers: fmt, signature and contract" {
             \\As data (fields, required ones, return modes): contract("headless").
             ,
         },
-        .{
-            .source = "return signature('worker_start')",
-            .text = "worker_start{task:string, kind?:\"code\"|\"fix\"|\"review\"|" ++
-                "\"investigate\"|" ++
-                "\"design\"|\"docs\"|\"integrate\", name?, model?, effort?:\"off\"|\"minimal\"|" ++
-                "\"low\"|\"medium\"|\"high\"|\"xhigh\" (wins over a model :suffix), " ++
-                "plan?:integer, step?:integer, worktree?:boolean, of?, " ++
-                "agent?:\"worker\"|\"supervisor\", metadata?, " ++
-                "scout_skip?:string (nonempty justification for a task with no checkout " ++
-                "source; refused when the task names checkout files. With neither scout nor " ++
-                "scout_skip, start runs the scout of the files the task names; a task that " ++
-                "names none needs one of the two), scout?:{{path?,paths?,queries?,run?," ++
-                "view?,pattern?,symbol?,mode?,depth?,offset?,limit?,json?,watch?}|{path," ++
-                "text}} (1..4 explicit scopes, 8 KiB input, 24 KiB framed handoff; queries " ++
-                "run only in receiver checkout; pass selected scout to supervisors too), " ++
-                "lessons?:string (lessons about-query, ≤512 bytes; the receiver adds its " ++
-                "top 3 to its first notice as data; does not replace scout/scout_skip), " ++
-                "...} -> 2 values, not a table: local id, out = worker_start{...}. " ++
-                "id:string (the run id), out:string. A failed start raises. No skills field: " ++
-                "inherit only user-selected skills as dormant authorization; metadata or a " ++
-                "brief cannot authorize new skills. In a git checkout it gets its own " ++
-                "worktree (branch ymir/<id>) unless worktree=false or of= (a reviewer works " ++
-                "in your tree)." ++
-                "\nAs data (fields, required ones, return modes): contract(\"worker_start\").",
-        },
+
         .{
             .source = "return signature('await')",
             .text = "await is gone: call tools directly; independent calls already run in parallel.",
@@ -2948,7 +2924,6 @@ test "codemode helpers: workers help matches the reference" {
 test "codemode helpers: the coordination helpers bind through the interface passed in" {
     const names = [_][]const u8{
         "wait",
-        "start",
         "plan",
         "close",
         "review",
@@ -2967,7 +2942,6 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "workers",
         "worker_activity",
         "brief_of",
-        "worker_start",
         "plan_create",
         "decision",
         "step_done",
@@ -2995,11 +2969,9 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         const helper = helpers.helper_of(name).?;
         const args = switch (helper) {
             .db => "{schema=true}",
-            .start => "{task='build it'}",
             .review => "{verdict='approve'}",
             .query => "{from='runs'}",
             .brief_of, .worker => "{id='w0'}",
-            .worker_start => "{task='build it'}",
             .plan_create => "{title='parity',steps={'one'}}",
             .decision => "{what='x',why='x',evidence='x'}",
             .step_done => "{step=1}",
@@ -3056,21 +3028,21 @@ test "codemode helpers: the coordination helpers bind through the interface pass
             std.mem.find(u8, tools_fake.calls.items, "msg {\"text\":\"hi\",\"to\":\"w1\"}") != null,
         );
     }
-    // start{} takes the name a start without a step needs.
+    // subagent.code{} routes through coordination helper .subagent with kind="code" and role="worker".
     const named = try codemode.run(
         testing.allocator,
         arena,
         fake.catalog(),
         "return " ++
-            "start{task='build it', name='builder', model='m/x', worktree=false, " ++
+            "subagent.code{task='build it', name='builder', model='m/x', worktree=false, " ++
             "lessons='off'}.run",
         .{ .stop = &stop, .coordination = desk.coordination() },
     );
     try testing.expect(std.mem.find(u8, named.text, "unknown field") == null);
     try testing.expectEqualStrings(
-        "start " ++
-            "{\"lessons\":\"off\",\"model\":\"m/x\",\"name\":\"builder\",\"task\":\"build " ++
-            "it\",\"worktree\":false}",
+        "subagent " ++
+            "{\"lessons\":\"off\",\"model\":\"m/x\",\"name\":\"builder\"," ++
+            "\"task\":\"build it\",\"worktree\":false,\"kind\":\"code\",\"role\":\"worker\"}",
         desk.seen,
     );
     // workflow.run and workflow.resume route through coordination helper .workflow.
@@ -6956,7 +6928,7 @@ test "bash: denied dir gives the same policy refusal whether it exists or not" {
     try testing.expectEqualStrings(r_steps_exists.text, r_steps_bg_absent.text);
 }
 
-test "start contract: names agent with worker and supervisor" {
+test "start contract: start and worker_start are removed from help" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6966,20 +6938,20 @@ test "start contract: names agent with worker and supervisor" {
         testing.allocator,
         arena,
         cat.catalog(),
-        "return contract('start')",
+        "return select(2, pcall(contract, 'start'))",
         .{ .stop = &stop },
     );
     try testing.expect(!c.failed);
-    try testing.expect(std.mem.find(u8, c.text, "agent?") != null);
+    try testing.expect(std.mem.find(u8, c.text, "unknown tool: start") != null);
     const s = try codemode.run(
         testing.allocator,
         arena,
         cat.catalog(),
-        "return signature('start')",
+        "return select(2, pcall(signature, 'worker_start'))",
         .{ .stop = &stop },
     );
     try testing.expect(!s.failed);
-    try testing.expect(std.mem.find(u8, s.text, "agent?:\"worker\"|\"supervisor\"") != null);
+    try testing.expect(std.mem.find(u8, s.text, "unknown tool: worker_start") != null);
 }
 
 test "orch-flow: subagent inline=true returns stage contract and starts nothing" {
@@ -7166,8 +7138,8 @@ test "codemode helpers: summarize signature and contract pinned" {
     try testing.expect(!sub_sig.failed);
     try testing.expectEqualStrings(
         "subagent.code{} | .fix{} | .investigate{} | .design{} | .docs{} | " ++
-            ".review{of=} | .eval{of=} | .summarize{of=, since?} | .specialist{name=} | " ++
-            ".worker{kind=} | .reviewer{of=} -> {run:string, role:string, text}: starts a " ++
+            ".review{of=} | .eval{of=} | .summarize{of=, since?} | .specialist{name=} -> " ++
+            "{run:string, role:string, text}: starts a " ++
             "subagent with role derived from the verb " ++
             "(inline=true returns the stage checklist and pass schema without starting). " ++
             "Management: subagent.list{}, .status{id}, .msg{}, .cancel{id}, .wait{}.",
