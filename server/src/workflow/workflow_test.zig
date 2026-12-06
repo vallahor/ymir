@@ -640,6 +640,28 @@ test "workflow W1.12: policy chain copies to children and start route checks app
     try testing.expect(std.mem.find(u8, s.actor.get(bad_idx).@"error", "provider/id") != null);
 }
 
+test "workflow W1.12b: empty workflow policy does not produce a fail-closed child policy" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    const wf = try make_workflow(
+        "yw_000000000000012c",
+        "sup:s1",
+        "empty-policy-wf",
+        \\local a = subagent.start{task="slice C", scout_skip="workflow test"}
+        \\return a.run
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+    const child_id = rig.runners.spawned.items[0];
+    const child_idx = s.actor.find(child_id).?;
+    try testing.expectEqualStrings("", s.actor.get(child_idx).policy);
+}
+
 test "workflow W1.13: native workflow tool enforces may_start role gate" {
     var rig = try Rig.init();
     defer rig.deinit();

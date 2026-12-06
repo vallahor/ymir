@@ -7055,12 +7055,20 @@ test "workflow W2 help and contract: signature and contract golden" {
     try testing.expect(!sig.failed);
     const expected_sig =
         "workflow.run{code:string | path:string, name?:string, args?:any} -> " ++
-        "{run:string, text:string}; workflow.resume{ref:string} -> {run:string, text:string}." ++
+        "{run:string, text:string}; workflow.resume{ref:string} -> {run:string, text:string}; " ++
+        "workflow.patch{run:string, code:string} -> {run:string, text:string}." ++
         "\nAs data (fields, required ones, return modes): contract(\"workflow\")." ++
         "\n\nBindings: args, subagent.start{task, kind?, name?, model?, worktree?, group?, " ++
-        "of?, scout?, scout_skip?}, wait{runs?}, sleep{ms}, state.mail{}." ++
+        "of?, scout?, scout_skip?}, wait{runs?}, sleep{ms}, decide{question, options?}, " ++
+        "state.mail{}." ++
         "\nReplay rule: a program must call the same steps in the same order; " ++
         "reads of state are not steps." ++
+        "\nTips: pass long briefs in args={...} (avoid nested brackets in code); set " ++
+        "worktree=false to edit the current checkout; pass scout={{paths={...}}} when " ++
+        "tasks name checkout source (caller scout ids do not cross into a workflow; " ++
+        "scout_skip is refused for source tasks); start and wait in one script with " ++
+        "local w = workflow.run{...}; " ++
+        "text(wait{ids={w.run}})." ++
         "\nExamples (also under examples/workflows/):\n" ++
         \\-- simple (examples/workflows/simple.lua):
         \\local c = subagent.start{

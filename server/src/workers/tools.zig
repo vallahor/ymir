@@ -4503,9 +4503,13 @@ pub fn worker_chain(
     diagnostics: *policy_layers.ChainDiagnostics,
 ) policy_layers.ChainError![]const u8 {
     if (coordinator.policy) |source| return source.chain(arena, own, diagnostics);
+    const caller_policy: ?[]const u8 = if (coordinator.caller.policy.len > 0)
+        coordinator.caller.policy
+    else
+        null;
     const policy = try policy_layers.Policy.load(
         arena,
-        &.{ null, null, null, null, coordinator.caller.policy },
+        &.{ null, null, null, null, caller_policy },
         .{},
     );
     return policy_layers.worker_chain(arena, &policy, own, diagnostics);
