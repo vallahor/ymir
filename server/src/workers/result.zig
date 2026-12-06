@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const run_module = @import("run.zig");
 const branch_ledger = @import("branch_ledger.zig");
+const link_module = @import("link.zig");
 
 pub const TaskKind = run_module.TaskKind;
 pub const Verdict = branch_ledger.Verdict;
@@ -411,6 +412,230 @@ pub fn close_done_hint(kind: TaskKind) []const u8 {
     };
 }
 
+/// Caller verb for shared pass validation and refusal prefixes (`done{}` vs `deliver{}`).
+pub const ReportVerb = enum {
+    report,
+    deliver,
+
+    pub fn prefix(self: ReportVerb) []const u8 {
+        return switch (self) {
+            .report => "report{}",
+            .deliver => "deliver{}",
+        };
+    }
+
+    pub fn call_name(self: ReportVerb) []const u8 {
+        return switch (self) {
+            .report => "done",
+            .deliver => "deliver",
+        };
+    }
+};
+
+/// Result of checking a design `doc_path` against the checkout.
+pub const DesignDocStatus = enum { ok, outside, missing };
+
+/// Fields required at `status="pass"` and optional fields for one `TaskKind`.
+pub const PassSchema = struct {
+    required_at_pass: []const []const u8,
+    optional: []const []const u8,
+};
+
+pub fn pass_schema(kind: TaskKind) PassSchema {
+    return switch (kind) {
+        .code, .integrate => .{
+            .required_at_pass = &.{"checks"},
+            .optional = &.{ "summary", "red_green", "text_changes", "not_checked", "issues" },
+        },
+        .fix => .{
+            .required_at_pass = &.{ "cause", "red_green", "checks" },
+            .optional = &.{
+                "summary", "red_green_verify", "text_changes", "not_checked", "issues",
+            },
+        },
+        .investigate => .{
+            .required_at_pass = &.{"answer"},
+            .optional = &.{ "summary", "findings", "open_questions", "checks" },
+        },
+        .design => .{
+            .required_at_pass = &.{ "doc_path", "slices" },
+            .optional = &.{ "summary", "decisions_needed", "checks" },
+        },
+        .docs => .{
+            .required_at_pass = &.{"checks"},
+            .optional = &.{ "summary", "not_checked", "issues" },
+        },
+        .review => .{
+            .required_at_pass = &.{"verdict"},
+            .optional = &.{ "summary", "blockers", "notes", "checks" },
+        },
+        .eval => .{
+            .required_at_pass = &.{ "verdict", "criteria" },
+            .optional = &.{ "summary", "rework", "checks" },
+        },
+    };
+}
+
+/// Short deliver{} call hint for inline stage contracts.
+pub fn deliver_hint(kind: TaskKind) []const u8 {
+    return switch (kind) {
+        .code => "deliver{verb=\"code\", status=\"pass\", summary=\"...\", " ++
+            "checks={{cmd=\"...\", exit=0}}}",
+        .integrate => "deliver{verb=\"integrate\", status=\"pass\", summary=\"...\", " ++
+            "checks={{cmd=\"...\", exit=0}}}",
+        .fix => "deliver{verb=\"fix\", status=\"pass\", summary=\"...\", " ++
+            "result={cause=\"...\", red_green={\"pkg.test\"}}, checks={{cmd=\"...\", exit=0}}}",
+        .investigate => "deliver{verb=\"investigate\", status=\"pass\", summary=\"...\", " ++
+            "result={answer=\"...\", findings={{path=\"...\", line=1, claim=\"...\", " ++
+            "evidence=\"...\"}}}}",
+        .design => "deliver{verb=\"design\", status=\"pass\", summary=\"...\", " ++
+            "result={doc_path=\"docs/x.md\", slices={{title=\"...\", accept=\"...\", " ++
+            "files={\"...\"}}}}}",
+        .docs => "deliver{verb=\"docs\", status=\"pass\", summary=\"...\", " ++
+            "checks={{cmd=\"...\", exit=0}}}",
+        .review => "deliver{verb=\"review\", status=\"pass\", summary=\"...\", " ++
+            "result={verdict=\"approve\"|\"changes\"}}",
+        .eval => "deliver{verb=\"eval\", status=\"pass\", summary=\"...\", " ++
+            "result={verdict=\"pass\"|\"fail\", criteria={{text=\"...\", verdict=\"pass\", " ++
+            "evidence={cmd=\"...\"}}}}}",
+    };
+}
+
+/// Shared pass-time validator for both subagent `done{}`/`report{}` and inline `deliver{}`.
+pub fn validate_pass(
+    arena: Allocator,
+    verb: ReportVerb,
+    typed: Result,
+    design_doc: DesignDocStatus,
+) Allocator.Error!?[]const u8 {
+    const pfx = verb.prefix();
+    const call = verb.call_name();
+    return switch (typed) {
+        .code, .integrate, .docs => null,
+        .fix => |v| blk: {
+            if (v.cause.len == 0) break :blk try arena.print(
+                "{s}: a fix pass needs cause=\"...\" explaining the root cause. " ++
+                    "Form: {s}{{status=\"pass\", summary=\"...\", cause=\"...\", " ++
+                    "red_green={{\"pkg.test\"}}, checks=...}}",
+                .{ pfx, call },
+            );
+            var has_verified = false;
+            for (v.tests) |t| {
+                if (t.green) {
+                    has_verified = true;
+                    break;
+                }
+            }
+            if (!has_verified) break :blk try arena.print(
+                "{s}: a fix pass needs at least one verified red_green test " ++
+                    "(red before the fix, green at HEAD; run it red then green or pass " ++
+                    "red_green_verify=true). Form: {s}{{status=\"pass\", summary=\"...\", " ++
+                    "cause=\"...\", red_green={{\"pkg.test\"}}, checks=...}}",
+                .{ pfx, call },
+            );
+            break :blk null;
+        },
+        .investigate => |v| if (v.answer.len == 0)
+            try arena.print(
+                "{s}: an investigate pass needs answer=\"...\". Form: {s}{{status=\"pass\", " ++
+                    "summary=\"...\", answer=\"...\", findings={{{{path=\"...\", line=1, " ++
+                    "claim=\"...\", evidence=\"...\"}}}}, open_questions={{\"...\"}}}}",
+                .{ pfx, call },
+            )
+        else
+            null,
+        .design => |v| blk: {
+            const form = try arena.print(
+                "{s}{{status=\"pass\", summary=\"...\", doc_path=\"docs/x.md\", " ++
+                    "slices={{{{title=\"...\", accept=\"...\", files={{\"...\"}}}}}}}}",
+                .{call},
+            );
+            if (v.doc_path.len == 0) break :blk try arena.print(
+                "{s}: a design pass needs doc_path=\"...\" (a file that exists in the " ++
+                    "checkout). Form: {s}",
+                .{ pfx, form },
+            );
+            switch (design_doc) {
+                .ok => {},
+                .outside => break :blk try arena.print(
+                    "{s}: design doc_path must be a relative path inside the checkout. Form: {s}",
+                    .{ pfx, form },
+                ),
+                .missing => break :blk try arena.print(
+                    "{s}: design doc_path {s} does not exist in the checkout. Form: {s}",
+                    .{ pfx, try link_module.quote_alloc(arena, v.doc_path), form },
+                ),
+            }
+            if (v.slices.len == 0) break :blk try arena.print(
+                "{s}: a design pass needs at least one slice in " ++
+                    "slices={{{{title=\"...\", accept=\"...\", files={{\"...\"}}}}}}. Form: {s}",
+                .{ pfx, form },
+            );
+            break :blk null;
+        },
+        .review => |v| if (v.verdict == null)
+            try arena.print(
+                "{s}: a review pass needs a verdict (\"approve\" or \"changes\") from " ++
+                    "review{{}} or verdict=\"approve\"|\"changes\". Form: {s}{{status=\"pass\", " ++
+                    "summary=\"...\", verdict=\"approve\"|\"changes\", " ++
+                    "blockers={{{{path=\"...\", line=1, why=\"...\"}}}}, " ++
+                    "notes={{{{text=\"...\", owner=\"...\"}}}}}}",
+                .{ pfx, call },
+            )
+        else
+            null,
+        .eval => |v| blk: {
+            const verdict = v.verdict orelse break :blk try arena.print(
+                "{s}: an eval pass needs verdict=\"pass\" or \"fail\". Form: " ++
+                    "{s}{{status=\"pass\", summary=\"...\", verdict=\"pass\"|\"fail\", " ++
+                    "criteria={{{{text=\"...\", verdict=\"pass\", evidence={{cmd=\"...\"}}}}}}}}",
+                .{ pfx, call },
+            );
+            for (v.criteria, 1..) |c, k| {
+                if (c.verdict == .pass and c.evidence == null) {
+                    break :blk try arena.print(
+                        "{s}: eval criterion {d} has verdict \"pass\" without evidence; " ++
+                            "give evidence={{cmd=\"...\"}} or {{path=\"...\", line=N}}.",
+                        .{ pfx, k },
+                    );
+                }
+                if (verdict == .pass and c.verdict != .pass) {
+                    break :blk try arena.print(
+                        "{s}: eval verdict \"pass\" requires every criterion to pass " ++
+                            "(criterion {d} is \"{t}\").",
+                        .{ pfx, k, c.verdict },
+                    );
+                }
+                if (c.verdict == .fail and !has_rework_for(v.rework, k, c.text)) {
+                    break :blk try arena.print(
+                        "{s}: eval criterion {d} failed without a rework entry; " ++
+                            "add rework={{{{criterion=..., hint=\"...\"}}}}.",
+                        .{ pfx, k },
+                    );
+                }
+            }
+            break :blk null;
+        },
+    };
+}
+
+fn has_rework_for(
+    rework: []const EvalRework,
+    index_1: usize,
+    criterion_text: []const u8,
+) bool {
+    var num_buf: [24]u8 = undefined;
+    const num_str = std.fmt.bufPrint(&num_buf, "{d}", .{index_1}) catch "";
+    for (rework) |entry| {
+        if (entry.hint.len == 0) continue;
+        if (criterion_text.len > 0 and std.mem.eql(u8, entry.criterion, criterion_text)) {
+            return true;
+        }
+        if (num_str.len > 0 and std.mem.eql(u8, entry.criterion, num_str)) return true;
+    }
+    return false;
+}
+
 const testing = std.testing;
 
 test "workers result: encode and decode round-trip for every task kind" {
@@ -632,4 +857,50 @@ test "orch-verbs eval: result eval round-trip, line segment, and done hints" {
             "criteria={{text=\"...\", verdict=\"pass\", evidence={cmd=\"...\"}}}}",
         close_done_hint(kind),
     );
+}
+
+test "orch-flow: pass_schema and validate_pass share rules for report and deliver" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Schema required fields for every kind.
+    try testing.expectEqual(@as(usize, 3), pass_schema(.fix).required_at_pass.len);
+    try testing.expectEqualStrings("cause", pass_schema(.fix).required_at_pass[0]);
+    try testing.expectEqualStrings("red_green", pass_schema(.fix).required_at_pass[1]);
+    try testing.expectEqualStrings("checks", pass_schema(.fix).required_at_pass[2]);
+    try testing.expectEqualStrings("answer", pass_schema(.investigate).required_at_pass[0]);
+    try testing.expectEqualStrings("doc_path", pass_schema(.design).required_at_pass[0]);
+    try testing.expectEqualStrings("verdict", pass_schema(.review).required_at_pass[0]);
+    try testing.expectEqualStrings("criteria", pass_schema(.eval).required_at_pass[1]);
+
+    // Shared validator pins both report{} and deliver{} refusal prefixes.
+    const fix_no_red: Result = .{ .fix = .{ .cause = "off by one" } };
+    try testing.expectEqualStrings(
+        "report{}: a fix pass needs at least one verified red_green test " ++
+            "(red before the fix, green at HEAD; run it red then green or pass " ++
+            "red_green_verify=true). Form: done{status=\"pass\", summary=\"...\", " ++
+            "cause=\"...\", red_green={\"pkg.test\"}, checks=...}",
+        (try validate_pass(arena, .report, fix_no_red, .ok)).?,
+    );
+    try testing.expectEqualStrings(
+        "deliver{}: a fix pass needs at least one verified red_green test " ++
+            "(red before the fix, green at HEAD; run it red then green or pass " ++
+            "red_green_verify=true). Form: deliver{status=\"pass\", summary=\"...\", " ++
+            "cause=\"...\", red_green={\"pkg.test\"}, checks=...}",
+        (try validate_pass(arena, .deliver, fix_no_red, .ok)).?,
+    );
+
+    const inv_empty: Result = .{ .investigate = .{} };
+    try testing.expect(std.mem.startsWith(
+        u8,
+        (try validate_pass(arena, .deliver, inv_empty, .ok)).?,
+        "deliver{}: an investigate pass needs answer=",
+    ));
+    const des_out: Result = .{ .design = .{ .doc_path = "../x.md" } };
+    try testing.expect(std.mem.startsWith(
+        u8,
+        (try validate_pass(arena, .deliver, des_out, .outside)).?,
+        "deliver{}: design doc_path must be a relative path",
+    ));
 }
