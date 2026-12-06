@@ -101,8 +101,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "or no ids -> wait_mail{}'s mail text, or nil and the text." },
     .{ "changes", "changes{since?:cursor|ms, limit?:integer (max 50)} -> " ++
         "{items, cursor, cut, text}: commits, ended child runs, mail and checks in your " ++
-        "subtree since your cursor, oldest first. since= overrides the stored cursor " ++
-        "(\"<at>:<kind>:<id>\" or ms integer). When cut=true, call changes{} again to continue." },
+        "subtree since your cursor, oldest first. Default calls advance the stored cursor " ++
+        "when returned; since= (\"<at>:<kind>:<id>\" or ms integer) peeks and replays a " ++
+        "page without saving the cursor. When cut=true, call changes{} again to continue." },
     .{ "claim", "claim{paths:string[], priority?:integer} -> true; a busy path raises its \"busy: " ++
         "...\" line, so the edit after it never runs." },
     .{ "await", "await is gone: call tools directly; independent calls already run in parallel." },

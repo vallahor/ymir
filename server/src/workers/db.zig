@@ -286,6 +286,43 @@ pub fn changes_cursor_set(
     _ = try statement.step();
 }
 
+/// First-seen timestamp (ms) for `(reader, sha)` in changes{}, or null when unseen.
+pub fn changes_seen_get(
+    db: Db,
+    reader: []const u8,
+    sha: []const u8,
+) (Error || store.OpenError)!?i64 {
+    var refusal: store.Refusal = .{};
+    try store.ensure(db, store.schema.in_place.changes_seen, &refusal);
+    var statement = try db.prepare(
+        "SELECT first_seen_ms FROM changes_seen WHERE reader = ?1 AND sha = ?2",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, reader);
+    try statement.bind_text(2, sha);
+    if (!try statement.step()) return null;
+    return statement.column_int(0);
+}
+
+/// Records that `reader` has seen commit `sha` at `first_seen_ms` (keeps first sight).
+pub fn changes_seen_put(
+    db: Db,
+    reader: []const u8,
+    sha: []const u8,
+    first_seen_ms: i64,
+) (Error || store.OpenError)!void {
+    var refusal: store.Refusal = .{};
+    try store.ensure(db, store.schema.in_place.changes_seen, &refusal);
+    var statement = try db.prepare(
+        "INSERT OR IGNORE INTO changes_seen (reader, sha, first_seen_ms) VALUES (?1, ?2, ?3)",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, reader);
+    try statement.bind_text(2, sha);
+    try statement.bind_int(3, first_seen_ms);
+    _ = try statement.step();
+}
+
 /// Keeps `answer` as the run's full last answer; the row must exist.
 pub fn run_answer_put(db: Db, id: []const u8, answer: []const u8) Error!void {
     var statement = try db.prepare("UPDATE run SET answer = ?2 WHERE id = ?1");

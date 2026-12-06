@@ -19806,8 +19806,9 @@ test "runner coordination: changes{} returns subtree items, pins help and advanc
     try testing.expectEqualStrings(
         "changes{since?:cursor|ms, limit?:integer (max 50)} -> {items, cursor, cut, text}: " ++
             "commits, ended child runs, mail and checks in your subtree since your cursor, " ++
-            "oldest first. since= overrides the stored cursor (\"<at>:<kind>:<id>\" or ms " ++
-            "integer). When cut=true, call changes{} again to continue.",
+            "oldest first. Default calls advance the stored cursor when returned; since= " ++
+            "(\"<at>:<kind>:<id>\" or ms integer) peeks and replays a page without saving the " ++
+            "cursor. When cut=true, call changes{} again to continue.",
         help_module.SIGNATURES.get("changes").?,
     );
 }
