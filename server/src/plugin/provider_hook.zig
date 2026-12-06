@@ -10,7 +10,43 @@ const codec = @import("../wire/codec.zig");
 pub const Entry = enum(u32) { _ };
 pub const Owner = struct { entry: Entry, generation: u32 };
 pub const Phase = enum { request, response, models_request, models_response };
-pub const Error = Allocator.Error || error{ProviderHookRefused};
+/// Why the host or the mapping refused a hook call. Only `busy` is transient: another plugin
+/// call held the host for the whole lock wait.
+pub const Refusal = enum {
+    busy,
+    stale_generation,
+    inactive,
+    revoked,
+    wrong_hook,
+    plugin_error,
+    too_large,
+    mismatch,
+};
+/// One error per `Refusal`: the reason crosses each error return to the caller.
+pub const Refused = error{
+    HookBusy,
+    HookStaleGeneration,
+    HookInactive,
+    HookRevoked,
+    HookWrongHook,
+    HookPluginError,
+    HookTooLarge,
+    HookMismatch,
+};
+pub const Error = Allocator.Error || Refused;
+
+pub fn refusal(err: Refused) Refusal {
+    return switch (err) {
+        error.HookBusy => .busy,
+        error.HookStaleGeneration => .stale_generation,
+        error.HookInactive => .inactive,
+        error.HookRevoked => .revoked,
+        error.HookWrongHook => .wrong_hook,
+        error.HookPluginError => .plugin_error,
+        error.HookTooLarge => .too_large,
+        error.HookMismatch => .mismatch,
+    };
+}
 /// `RequestTooLarge`: the built body or the hook's body is over `invoke.REQUEST_BODY_BYTES_MAX`.
 pub const RequestError = Error || error{RequestTooLarge};
 
@@ -39,7 +75,7 @@ pub const Link = struct {
         phase: Phase,
         input: []const u8,
     ) Error![]const u8 {
-        if (input.len > payload_of(phase).bytes_max()) return error.ProviderHookRefused;
+        if (input.len > payload_of(phase).bytes_max()) return error.HookTooLarge;
         return link.invoke_fn(link.context, arena, link.owner, phase, input);
     }
 };
@@ -52,7 +88,7 @@ pub fn request(link: Link, arena: Allocator, built: wire.Built) RequestError!wir
     const result = try link.call(arena, .request, input);
     const mapped = switch (try wire.parse_request(arena, result)) {
         .request => |value| value,
-        .failed => return error.ProviderHookRefused,
+        .failed => return error.HookMismatch,
     };
     if (mapped.body.len > invoke.REQUEST_BODY_BYTES_MAX) return error.RequestTooLarge;
     return mapped;
@@ -76,7 +112,7 @@ pub fn response(
     blocks: []types.Block,
     tools: []const types.ToolSchema,
 ) Error!void {
-    if (blocks.len > BLOCKS_MAX or tools.len > TOOLS_MAX) return error.ProviderHookRefused;
+    if (blocks.len > BLOCKS_MAX or tools.len > TOOLS_MAX) return error.HookTooLarge;
     const input = try response_input(arena, blocks, tools);
     const result = try link.call(arena, .response, input);
     const Message = struct { role: Role, content: []const Content };
@@ -84,24 +120,24 @@ pub fn response(
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return error.ProviderHookRefused,
+        else => return error.HookMismatch,
     };
-    if (mapped.content.len != blocks.len) return error.ProviderHookRefused;
+    if (mapped.content.len != blocks.len) return error.HookMismatch;
     for (blocks, mapped.content) |*block, content| switch (block.*) {
-        .text => if (content.type != .text) return error.ProviderHookRefused,
+        .text => if (content.type != .text) return error.HookMismatch,
         .thinking, .redacted_thinking => if (content.type != .thinking)
-            return error.ProviderHookRefused,
+            return error.HookMismatch,
         .tool_call => |*tool| {
-            if (content.type != .toolCall) return error.ProviderHookRefused;
-            if (!std.mem.eql(u8, content.id, tool.id)) return error.ProviderHookRefused;
+            if (content.type != .toolCall) return error.HookMismatch;
+            if (!std.mem.eql(u8, content.id, tool.id)) return error.HookMismatch;
             if (std.mem.eql(u8, content.name, tool.name)) continue;
             for (tools) |offered| {
                 if (!std.mem.eql(u8, offered.name, content.name)) continue;
                 tool.name = offered.name;
                 break;
-            } else return error.ProviderHookRefused;
+            } else return error.HookMismatch;
         },
-        .tool_result, .image, .skill_text => return error.ProviderHookRefused,
+        .tool_result, .image, .skill_text => return error.HookMismatch,
     };
 }
 
@@ -112,7 +148,7 @@ fn response_input(
 ) Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     write_response(&out.writer, blocks, tools) catch return error.OutOfMemory;
-    if (out.written().len > payload_of(.response).bytes_max()) return error.ProviderHookRefused;
+    if (out.written().len > payload_of(.response).bytes_max()) return error.HookTooLarge;
     return out.written();
 }
 

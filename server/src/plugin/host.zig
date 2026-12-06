@@ -1004,6 +1004,36 @@ pub fn provider_link(host: *Host, index: usize) provider_hook.Link {
     };
 }
 
+/// A provider hook waits this long behind another plugin call, then it is `busy`.
+const HOOK_LOCK_WAIT_MS = 30_000;
+/// Availability and usage reads run for a model list or a status line: they wait less.
+const QUERY_LOCK_WAIT_MS = 500;
+
+/// `Io.Mutex.lockUncancelable` with a deadline: a stuck plugin call cannot hold a caller
+/// forever. A cancel in the wait stays armed for the next cancelation point.
+fn lock_within(host: *Host, wait_ms: u32) error{Timeout}!void {
+    const mutex = &host.mutex;
+    if (mutex.tryLock()) return;
+    const deadline: Io.Clock.Timestamp = .fromNow(host.io, .{
+        .raw = .fromMilliseconds(wait_ms),
+        .clock = .awake,
+    });
+    while (mutex.state.swap(.contended, .acquire) != .unlocked) {
+        if (deadline.durationFromNow(host.io).raw.nanoseconds <= 0) return error.Timeout;
+        host.io.futexWaitTimeout(Io.Mutex.State, &mutex.state.raw, .contended, .{
+            .deadline = deadline,
+        }) catch |err| switch (err) {
+            error.Canceled => {
+                // The wait may have taken the wake of an unlock: pass it on, or a thread
+                // parked in `lockUncancelable` can sleep forever.
+                host.io.futexWake(Io.Mutex.State, &mutex.state.raw, 1);
+                host.io.recancel();
+                return error.Timeout;
+            },
+        };
+    }
+}
+
 fn invoke_provider(
     context: *anyopaque,
     arena: Allocator,
@@ -1012,21 +1042,26 @@ fn invoke_provider(
     input: []const u8,
 ) provider_hook.Error![]const u8 {
     const host: *Host = @ptrCast(@alignCast(context));
-    if (!host.mutex.tryLock()) return error.ProviderHookRefused;
+    // The model phases run on the runner thread for a model list: they wait less.
+    const wait_ms: u32 = switch (phase) {
+        .request, .response => HOOK_LOCK_WAIT_MS,
+        .models_request, .models_response => QUERY_LOCK_WAIT_MS,
+    };
+    host.lock_within(wait_ms) catch return error.HookBusy;
     defer host.mutex.unlock(host.io);
-    const entry = host.provider_entry(owner) orelse return error.ProviderHookRefused;
+    const entry = host.provider_entry(owner) orelse return error.HookStaleGeneration;
     const provider = entry.descriptor.provider;
-    const active = host.active_index(entry.plugin) orelse return error.ProviderHookRefused;
-    if (host.revoked.isSet(active)) return error.ProviderHookRefused;
+    const active = host.active_index(entry.plugin) orelse return error.HookInactive;
+    if (host.revoked.isSet(active)) return error.HookRevoked;
     const operation = switch (phase) {
         .request, .response => operation: {
             if (provider.hook != .response or provider.wire == .custom)
-                return error.ProviderHookRefused;
+                return error.HookWrongHook;
             break :operation @tagName(phase);
         },
         .models_request, .models_response => operation: {
             if (provider.models_origin == null or host.active[active].runtime != .native)
-                return error.ProviderHookRefused;
+                return error.HookWrongHook;
             break :operation if (phase == .models_request) "models.request" else "models.response";
         },
     };
@@ -1034,13 +1069,13 @@ fn invoke_provider(
     const payload = provider_hook.payload_of(phase);
     const plugin = host.active[active].as_plugin();
     const outcome = try plugin.invoke_payload(arena, name, input, payload);
-    if (outcome.is_error or outcome.text.len > payload.bytes_max())
-        return error.ProviderHookRefused;
+    if (outcome.is_error) return error.HookPluginError;
+    if (outcome.text.len > payload.bytes_max()) return error.HookTooLarge;
     return outcome.text;
 }
 
 pub fn provider_available(host: *Host, owner: provider_hook.Owner) bool {
-    if (!host.mutex.tryLock()) return false;
+    host.lock_within(QUERY_LOCK_WAIT_MS) catch return false;
     defer host.mutex.unlock(host.io);
     const entry = host.provider_entry(owner) orelse return false;
     const active = host.active_index(entry.plugin) orelse return false;
@@ -1073,14 +1108,14 @@ pub const USAGE_PATH_BYTES_MAX = 2048;
 const UsagePhase = enum { request, response };
 const UsageOperation = struct { provider: descriptor_module.Provider, native: Plugin };
 
-/// Do not wait behind a tool or a reload. A published override does not fall back to the
-/// built-in account even when it is revoked or does not support usage.
+/// Wait at most `QUERY_LOCK_WAIT_MS` behind a tool or a reload. A published override does not
+/// fall back to the built-in account even when it is revoked or does not support usage.
 pub fn usage_source(
     host: *Host,
     id: []const u8,
     credentials: UsageCredentials,
 ) UsageSource {
-    if (!host.mutex.tryLock()) return .blocked;
+    host.lock_within(QUERY_LOCK_WAIT_MS) catch return .blocked;
     defer host.mutex.unlock(host.io);
     for (host.registry.entries, 0..) |entry, index| {
         if (entry.descriptor != .provider) continue;
@@ -1104,7 +1139,7 @@ pub fn construct_usage(
     owner: UsageOwner,
     credentials: UsageCredentials,
 ) UsageError!UsageRequest {
-    if (!host.mutex.tryLock()) return error.Unavailable;
+    host.lock_within(QUERY_LOCK_WAIT_MS) catch return error.Unavailable;
     defer host.mutex.unlock(host.io);
     const operation = host.usage_operation(owner) orelse return error.Unavailable;
     const credential = usage_credential(operation.provider, credentials) orelse
@@ -1143,7 +1178,7 @@ pub fn map_usage(
     owner: UsageOwner,
     input: []const u8,
 ) UsageError![]const u8 {
-    if (!host.mutex.tryLock()) return error.Unavailable;
+    host.lock_within(QUERY_LOCK_WAIT_MS) catch return error.Unavailable;
     defer host.mutex.unlock(host.io);
     const operation = host.usage_operation(owner) orelse return error.Unavailable;
     return invoke_usage(arena, operation, .response, input);
@@ -2629,14 +2664,8 @@ const ProviderTest = struct {
     }
 };
 
-test "plugin host: a native request hook maps a body over 1 MiB and refuses one over 32 MiB" {
-    try skip_on_windows();
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    var host = try fixture.host("/p");
-    defer host.deinit();
-    const arena = fixture.arena();
+/// Activates the native `ProviderTest` plugin and publishes its provider `big` as entry 0.
+fn publish_provider_test(host: *Host, arena: Allocator) !void {
     {
         const packages = try host.gpa.alloc(Package, 1);
         errdefer host.gpa.free(packages);
@@ -2664,6 +2693,61 @@ test "plugin host: a native request hook maps a body over 1 MiB and refuses one 
             .hook = .response,
         } }},
     }}, null);
+}
+
+test "plugin host: a provider hook waits for another plugin call and is not refused" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try publish_provider_test(&host, fixture.arena());
+    const Caller = struct {
+        host: *Host,
+        arena: Allocator,
+        result: provider_hook.RequestError!@import("custom_wire.zig").Request = undefined,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(caller: *@This()) void {
+            caller.result = provider_hook.request(caller.host.provider_link(0), caller.arena, .{
+                .url = "https://x/v1/messages",
+                .headers = &.{},
+                .body = "{}",
+                .model = "m",
+                .credential = "k",
+            });
+            caller.done.store(true, .release);
+        }
+    };
+    // Another plugin call holds the host while the hook call starts.
+    host.mutex.lockUncancelable(host.io);
+    var caller: Caller = .{ .host = &host, .arena = fixture.arena() };
+    const thread = try std.Thread.spawn(.{}, Caller.run, .{&caller});
+    // Let go when the hook call waits on the lock (`contended`) or has returned without it.
+    // A futex wait here gets no wake: the waiter's swap to `contended` wakes nobody.
+    const spins_max: u64 = 1 << 34;
+    var spins: u64 = 0;
+    while (host.mutex.state.load(.acquire) == .locked_once and !caller.done.load(.acquire)) {
+        spins += 1;
+        if (spins == spins_max) break;
+        std.atomic.spinLoopHint();
+    }
+    host.mutex.unlock(host.io);
+    thread.join();
+    const mapped = try caller.result;
+    try testing.expectEqualStrings(ProviderTest.MARK ++ "}", mapped.body);
+}
+
+test "plugin host: a native request hook maps a body over 1 MiB and refuses one over 32 MiB" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    const arena = fixture.arena();
+    try publish_provider_test(&host, arena);
     const link = host.provider_link(0);
     const limit = Plugin.REQUEST_BODY_BYTES_MAX;
     var built: @import("custom_wire.zig").Built = .{
@@ -2712,7 +2796,7 @@ test "plugin host: a response hook gets an answer over 1 MiB" {
             input: []const u8,
         ) provider_hook.Error![]const u8 {
             const fake: *@This() = @ptrCast(@alignCast(context));
-            if (phase != .response) return error.ProviderHookRefused;
+            if (phase != .response) return error.HookWrongHook;
             fake.input_bytes = input.len;
             return "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\"}]}";
         }

@@ -14,7 +14,7 @@ const PATH_BYTES_MAX = 2048;
 const ID_BYTES_MAX = 256;
 const NAME_BYTES_MAX = 256;
 const Version = enum(u8) { first = 1 };
-const Error = hook.Error;
+const Error = hook.Error || error{CatalogUnavailable};
 
 pub fn read(
     arena: Allocator,
@@ -23,19 +23,19 @@ pub fn read(
     provider: descriptor.Provider,
     credential: []const u8,
 ) Error![]const descriptor.Model {
-    const origin = provider.models_origin orelse return error.ProviderHookRefused;
+    const origin = provider.models_origin orelse return error.HookWrongHook;
     if (credential.len > 0) service.check_credential(credential) catch
-        return error.ProviderHookRefused;
+        return error.HookMismatch;
     const input = try link.call(arena, .models_request, "{\"version\":1}");
     const Request = struct { method: enum { GET }, path: []const u8 };
-    if (input.len > 2 * PATH_BYTES_MAX + 128) return error.ProviderHookRefused;
+    if (input.len > 2 * PATH_BYTES_MAX + 128) return error.HookTooLarge;
     const request = std.json.parseFromSliceLeaky(Request, arena, input, .{}) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return error.ProviderHookRefused,
+            else => return error.HookMismatch,
         };
-    if (request.path.len > PATH_BYTES_MAX) return error.ProviderHookRefused;
-    service.check_path(request.path) catch return error.ProviderHookRefused;
+    if (request.path.len > PATH_BYTES_MAX) return error.HookTooLarge;
+    service.check_path(request.path) catch return error.HookMismatch;
     var headers: [4]service.Header = undefined;
     const subscription = provider.credential_strategy == .@"claude-subscription";
     const api_key = provider.wire == .anthropic and !subscription;
@@ -76,14 +76,12 @@ pub fn read(
         .usage_body_bytes_max = BODY_BYTES_MAX,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Setup,
-        error.Transport,
-        error.Timeout,
-        error.Limit,
-        => return error.ProviderHookRefused,
+        error.Setup, error.Transport, error.Timeout => return error.CatalogUnavailable,
+        error.Limit => return error.HookTooLarge,
     };
-    if (received.status != 200 or received.body.len > BODY_BYTES_MAX or
-        !std.unicode.utf8ValidateSlice(received.body)) return error.ProviderHookRefused;
+    if (received.body.len > BODY_BYTES_MAX) return error.HookTooLarge;
+    if (received.status != 200 or !std.unicode.utf8ValidateSlice(received.body))
+        return error.CatalogUnavailable;
     const reply = try std.json.Stringify.valueAlloc(arena, .{
         .version = @backingInt(Version.first),
         .status = received.status,
@@ -97,16 +95,16 @@ fn parse(arena: Allocator, input: []const u8) Error![]const descriptor.Model {
     const result = std.json.parseFromSliceLeaky(Result, arena, input, .{}) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return error.ProviderHookRefused,
+            else => return error.HookMismatch,
         };
     if (result.version != @backingInt(Version.first) or result.models.len > descriptor.MODELS_MAX)
-        return error.ProviderHookRefused;
+        return error.HookMismatch;
     for (result.models, 0..) |*row, index| {
         if (!valid_text(row.id, ID_BYTES_MAX) or !valid_text(row.name, NAME_BYTES_MAX))
-            return error.ProviderHookRefused;
-        if (std.mem.findAny(u8, row.id, " \t") != null) return error.ProviderHookRefused;
+            return error.HookMismatch;
+        if (std.mem.findAny(u8, row.id, " \t") != null) return error.HookMismatch;
         for (result.models[0..index]) |prior| {
-            if (std.mem.eql(u8, prior.id, row.id)) return error.ProviderHookRefused;
+            if (std.mem.eql(u8, prior.id, row.id)) return error.HookMismatch;
         }
     }
     return result.models;
@@ -168,7 +166,7 @@ pub const Cache = struct {
             const fresh = read(memory.allocator(), link, transport, provider, secret) catch |err|
                 switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.ProviderHookRefused => {
+                    else => {
                         slot.due_ms = now +| RETRY_MS;
                         return;
                     },
@@ -249,22 +247,22 @@ fn fake_invoke(
     owner: hook.Owner,
     phase: hook.Phase,
     input: []const u8,
-) Error![]const u8 {
+) hook.Error![]const u8 {
     _ = context;
     _ = owner;
     switch (phase) {
         .models_request => return "{\"method\":\"GET\",\"path\":\"/backend-api/codex/models\"}",
         .models_response => {},
-        .request, .response => return error.ProviderHookRefused,
+        .request, .response => return error.HookWrongHook,
     }
     const Reply = struct { version: u8, status: u16, body: []const u8 };
     const reply = std.json.parseFromSliceLeaky(Reply, arena, input, .{}) catch
-        return error.ProviderHookRefused;
+        return error.HookMismatch;
     const Row = struct { slug: []const u8, display_name: []const u8 };
     const List = struct { models: []const Row };
     const list = std.json.parseFromSliceLeaky(List, arena, reply.body, .{
         .ignore_unknown_fields = true,
-    }) catch return error.ProviderHookRefused;
+    }) catch return error.HookMismatch;
     const rows = try arena.alloc(descriptor.Model, list.models.len);
     for (rows, list.models) |*out, row| {
         out.* = .{ .id = row.slug, .name = row.display_name, .window = 0 };
@@ -316,5 +314,5 @@ test "provider catalog: a model list over 1 MiB is refused" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var fake: FakeTransport = .{ .body = try codex_list(arena, (1 << 20) + 1) };
-    try std.testing.expectError(error.ProviderHookRefused, read_fake(arena, &fake));
+    try std.testing.expectError(error.HookTooLarge, read_fake(arena, &fake));
 }
