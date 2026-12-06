@@ -5886,6 +5886,7 @@ test "reviewer policy B1: declared check requires exact argv" {
     try tmp.dir.writeFile(io, .{
         .sub_path = "repo/.ymir/checks.json",
         .data = "{\"runners\":[{\"id\":\"tests\",\"run\":[\"printf\",\"PASS\",\"-f={names}\"]," ++
+            "\"format\":\"lines\"},{\"id\":\"lint\",\"run\":[\"printf\",\"CHECK\",\"{file}\"]," ++
             "\"format\":\"lines\"}],\"gate\":[\"printf gate-ok\"]}",
     });
     const root = try std.fs.path.join(arena, &.{ base, "repo" });
@@ -5923,8 +5924,13 @@ test "reviewer policy B1: declared check requires exact argv" {
         \\return tools.bash{command = "printf PASS -f=foo"}
     );
     try testing.expect(!r_ph.is_error);
+    const r_bare = try run_session_cm(arena, tools, &stop,
+        \\return tools.bash{command = "printf CHECK src/a.zig"}
+    );
+    try testing.expect(!r_bare.is_error);
 
-    // Negative: extra words, compounds, env/wrappers, paths, and bad placeholder words fail.
+    // Negative: extra words, compounds, env/wrappers, paths, shell expansions, globs,
+    // option-like bare placeholders, and bad placeholder words fail.
     const denied_cmds = [_][]const u8{
         "printf gate-ok extra",
         "printf gate-ok; rm x",
@@ -5935,6 +5941,14 @@ test "reviewer policy B1: declared check requires exact argv" {
         "env printf gate-ok",
         "./printf gate-ok",
         "printf PASS --bad=foo",
+        "printf PASS -f=x${IFS}extra",
+        "printf PASS -f=$X",
+        "printf PASS -f=*",
+        "printf PASS -f=a?b",
+        "printf PASS -f=[a]",
+        "printf PASS -f=a{b,c}",
+        "printf PASS -f=~root",
+        "printf CHECK -fplugin=x",
     };
     for (denied_cmds) |cmd| {
         const script = try arena.print(

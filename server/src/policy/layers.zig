@@ -396,7 +396,12 @@ pub const Policy = struct {
         return descendant(path, policy.roots.scratch);
     }
 
+    fn has_shell_expansion(word: []const u8) bool {
+        return std.mem.findAny(u8, word, "$`*?[]{}~") != null;
+    }
+
     fn pattern_word_matches(actual: []const u8, expected: []const u8) bool {
+        if (has_shell_expansion(actual)) return false;
         const open = std.mem.findScalar(u8, expected, '{');
         const close = std.mem.findScalarLast(u8, expected, '}');
         if (open == null and close == null) return std.mem.eql(u8, actual, expected);
@@ -407,7 +412,8 @@ pub const Policy = struct {
         const suffix = expected[end + 1 ..];
         if (std.mem.findScalar(u8, prefix, '}') != null) return false;
         if (std.mem.findScalar(u8, suffix, '{') != null) return false;
-        if (prefix.len == 0 and suffix.len == 0) return actual.len > 0;
+        if (prefix.len == 0 and (actual.len == 0 or actual[0] == '-')) return false;
+        if (prefix.len == 0 and suffix.len == 0) return true;
         return actual.len >= prefix.len + suffix.len and
             std.mem.startsWith(u8, actual, prefix) and
             std.mem.endsWith(u8, actual, suffix);
@@ -415,6 +421,7 @@ pub const Policy = struct {
 
     fn reviewer_check_allowed(policy: *const Policy, argv: []const []const u8) bool {
         if (policy.reviewer_checks.len == 0 or argv.len == 0) return false;
+        if (has_shell_expansion(argv[0])) return false;
         if (std.mem.findScalar(u8, argv[0], '/') != null) return false;
         if (Program.of(argv[0]) == .git) return false;
         for (policy.reviewer_checks) |pattern| {
