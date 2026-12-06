@@ -63,6 +63,8 @@ counter: u64 = 0,
 ring: ?*const fn (who: []const u8) void = null,
 /// The text of the last refusal, in the arena of that call.
 last_refusal: []const u8 = "",
+/// Project key for planner.db backlog/request rows; empty falls back to root/cwd.
+backlog_project: []const u8 = "",
 skills: ?*@import("../runner/skill_session.zig") = null,
 workers_thinking: std.atomic.Value(RouteThinking) = .init(.unset),
 /// The model of the Workers' reviewer route (`YMIR_WORKERS`); empty: none.
@@ -3841,6 +3843,7 @@ pub fn query_place(coordinator: Coordinator) query_module.Place {
         .tree = coordinator.tree,
         .peer_resolver = coordinator.peer_resolver,
         .project_id = coordinator.project_id,
+        .backlog_project = coordinator.backlog_project,
     };
 }
 

@@ -307,6 +307,8 @@ pub const Config = struct {
     sandbox_enabled: bool = false,
     fold_at_tokens: u64 = 0,
     fold_keep_tokens: u64 = FoldController.DEFAULT_KEEP_TOKENS,
+    /// Optional host-written open user requests ledger source for fold/resume handoffs.
+    ledger: ?FoldController.LedgerSource = null,
     default_model: []const u8 = "",
     /// The model catalog folder (`model_catalog.catalogs_dir`); "": the seed rows only.
     catalogs_dir: []const u8 = "",
@@ -637,6 +639,7 @@ pub fn prepare(self: *BackendDriver) Allocator.Error!void {
     self.fold_ctrl = FoldController.init(self.gpa, &self.session, .{
         .at_tokens = self.config.fold_at_tokens,
         .keep_tokens = self.config.fold_keep_tokens,
+        .ledger = self.config.ledger,
     });
     if (self.config.default_model.len > 0) {
         try self.selected_model.appendSlice(self.gpa, self.config.default_model);
@@ -2843,6 +2846,13 @@ fn prepare_handoff_from_log_locked(self: *BackendDriver) Allocator.Error!void {
         try out.appendSlice(arena, "]: ");
         try out.appendSlice(arena, entry.text);
         try out.appendSlice(arena, "\n\n");
+    }
+    if (self.config.ledger) |src| {
+        const ledger = try src.read_fn(src.context, arena);
+        if (ledger.len > 0) {
+            try out.appendSlice(arena, ledger);
+            try out.appendSlice(arena, "\n\n");
+        }
     }
     try self.session.set_pending_handoff(out.items);
 }

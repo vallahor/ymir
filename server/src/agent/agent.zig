@@ -3058,10 +3058,13 @@ fn fold_run(
     const no_regions = try fold_regions.regions_cut(arena, try fold.skill_lines_cut(arena, body));
     const no_recovery = try fold_scout.cut(arena, no_regions);
     const kept = (try fold_outline.outline_cut(arena, no_recovery)).rest;
+    const no_ledger = try fold.ledger_cut(arena, (try fold.codemode_cut(arena, kept)).rest);
     const sources = native.notes;
+    const ledger = try sources.vtable.fold_ledger(sources.context, arena);
     const anchored = try fold.note_text(arena, .{
-        .body = (try fold.codemode_cut(arena, kept)).rest,
+        .body = no_ledger,
         .anchor = sources.vtable.fold_anchor(sources.context),
+        .ledger = ledger,
         .scout = scout,
         .outline = (try secret_mask.replace(arena, outline, native.config.secrets)).text,
         .digest = digest,

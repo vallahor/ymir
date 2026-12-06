@@ -1450,6 +1450,10 @@ pub fn run(
 
     const catalogs_dir = try catalogs_dir_of(arena, init.environ_map, layout.root);
     models.catalogs_dir = catalogs_dir;
+    const backend_ledger: ?@import("../backend/fold.zig").LedgerSource = if (coordinated)
+        note_sources.ledger_source()
+    else
+        null;
     var claude_driver = BackendDriver.init(gpa, io, system_clock.clock(), .{
         .product = .@"claude-code",
         .cwd = launch,
@@ -1467,6 +1471,7 @@ pub fn run(
         .sandbox_enabled = session_tools.harness.admission.setting.?.procs_switch().on(),
         .fold_at_tokens = context.at,
         .fold_keep_tokens = context.keep,
+        .ledger = backend_ledger,
         .default_model = claude_default_model,
         .catalogs_dir = catalogs_dir,
         .thinking_level = thinking_name,
@@ -1491,6 +1496,7 @@ pub fn run(
         .sandbox_enabled = session_tools.harness.admission.setting.?.procs_switch().on(),
         .fold_at_tokens = context.at,
         .fold_keep_tokens = context.keep,
+        .ledger = backend_ledger,
         .default_model = antigravity_default_model,
         .thinking_level = thinking_name,
         .start_refusal = claude_refusal,
@@ -1514,6 +1520,7 @@ pub fn run(
         .sandbox_enabled = session_tools.harness.admission.setting.?.procs_switch().on(),
         .fold_at_tokens = context.at,
         .fold_keep_tokens = context.keep,
+        .ledger = backend_ledger,
         .default_model = codex_default_model,
         .thinking_level = thinking_name,
         .start_refusal = claude_refusal,
@@ -1689,7 +1696,13 @@ pub fn run(
     }
     // The backlog's project key: the runner's, so the wire methods and the agent see one list.
     if (coordinated) {
-        coordination.backlog_project = try arena.dupe(u8, runner.backlog_project());
+        try attach_backlog_project(
+            arena,
+            &coordination,
+            &note_sources,
+            &.{ &claude_driver, &antigravity_driver, &codex_driver },
+            runner.backlog_project(),
+        );
         runner.net_runtime = &session_catalog.codemode.net;
     }
     gate.db = runner.writer.db;
@@ -17227,4 +17240,259 @@ test "runner: codex-oauth with no env token takes the Codex CLI login and lists 
     models.clear_provider_catalogs();
     _ = try models.model_rows(arena, .session);
     try testing.expectEqual(reads_before_revoke, fake_codex.reads);
+}
+
+fn attach_backlog_project(
+    arena: std.mem.Allocator,
+    coordination: *Coordination,
+    note_sources: *NoteSources,
+    drivers: []const *BackendDriver,
+    project: []const u8,
+) std.mem.Allocator.Error!void {
+    const duped = try arena.dupe(u8, project);
+    coordination.backlog_project = duped;
+    if (note_sources.workers) |*workers| {
+        workers.backlog_project = duped;
+    }
+    const ledger = note_sources.ledger_source();
+    for (drivers) |driver| {
+        driver.config.ledger = ledger;
+    }
+}
+
+test "runner process: backlog project wired after runner open reaches native fold ledger" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const backlog = @import("../workers/backlog.zig");
+    const session_module = @import("../backend/root.zig").session;
+    var clock_state: @import("../clock.zig").FakeClock = .{};
+    const clock = clock_state.clock();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try arena.print("{s}/project.db", .{root});
+    const planner_db = try arena.print("{s}/planner.db", .{root});
+
+    // Real setup order: 1. Open coordination (backlog_project is still "").
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock, .{
+        .project_db = try arena.dupeSentinel(u8, project_db, 0),
+        .planner_db = try arena.dupeSentinel(u8, planner_db, 0),
+        .caller = .{ .id = "s_wiring", .session = "s_wiring", .cwd = root, .role = .main },
+    });
+    defer coord.deinit();
+
+    // 2. Initialize NoteSources before Runner opens (mirrors lines 1214-1224).
+    var note_sources: NoteSources = .{
+        .project_hints = .{ .io = io, .root = root },
+        .lesson_hints = .init(gpa, io, clock, null, root),
+        .workers = .init(gpa, io, clock, coord.db, coord.planner_db, "s_wiring"),
+    };
+    defer note_sources.deinit();
+    note_sources.workers.?.backlog_project = coord.backlog_project;
+
+    // 3. Initialize BackendDriver before Runner opens (mirrors lines 1454-1523).
+    const CaptureChild = struct {
+        gpa: std.mem.Allocator,
+        sent: std.ArrayList(u8) = .empty,
+        fn start_fn(
+            _: *anyopaque,
+            _: session_module.ChildStartOptions,
+        ) session_module.ChildStartResult {
+            return .ok;
+        }
+        fn write_fn(ctx: *anyopaque, line: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sent.appendSlice(self.gpa, line) catch return false;
+            self.sent.append(self.gpa, '\n') catch return false;
+            return true;
+        }
+        fn stop_fn(_: *anyopaque) void {}
+    };
+    var child: CaptureChild = .{ .gpa = gpa };
+    defer child.sent.deinit(gpa);
+    var agy_driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .antigravity,
+        .cwd = root,
+        .session_id = "s_wiring",
+        .notes = note_sources.sources(),
+        .test_child_ops = .{
+            .ctx = &child,
+            .start_fn = CaptureChild.start_fn,
+            .write_line_fn = CaptureChild.write_fn,
+            .stop_fn = CaptureChild.stop_fn,
+        },
+    });
+    defer agy_driver.deinit();
+
+    // 4. Open Runner so runner.backlog_project() is known, then wire backlog project.
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var runner = try Runner.open(gpa, io, &discard.writer, .{
+        .root = root,
+        .session = "s_wiring",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = agy_driver.agent(),
+        .clock = clock,
+        .lock_wait_ms = 0,
+        .backend = .antigravity,
+    });
+    defer runner.close();
+
+    try attach_backlog_project(
+        arena,
+        &coord,
+        &note_sources,
+        &.{&agy_driver},
+        runner.backlog_project(),
+    );
+
+    // 5. Add an open user request under the runner's real backlog project key.
+    _ = try backlog.add(coord.planner_db, runner.backlog_project(), .{
+        .kind = .request,
+        .text = "Ship the red-green ledger fix verbatim",
+        .actor = .model,
+    }, 100);
+
+    // 6. Native fold ledger must carry the verbatim request.
+    const sources = note_sources.sources();
+    const native_ledger = try sources.vtable.fold_ledger(sources.context, arena);
+    try std.testing.expect(std.mem.find(
+        u8,
+        native_ledger,
+        "Open user requests (verbatim, from the project db):\n" ++
+            "#1 [open]: Ship the red-green ledger fix verbatim",
+    ) != null);
+}
+
+test "runner process: backend driver wired with ledger carries open requests in handoff and fold" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const backlog = @import("../workers/backlog.zig");
+    const session_module = @import("../backend/root.zig").session;
+    var clock_state: @import("../clock.zig").FakeClock = .{};
+    const clock = clock_state.clock();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try arena.print("{s}/project.db", .{root});
+    const planner_db = try arena.print("{s}/planner.db", .{root});
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock, .{
+        .project_db = try arena.dupeSentinel(u8, project_db, 0),
+        .planner_db = try arena.dupeSentinel(u8, planner_db, 0),
+        .caller = .{ .id = "s_drv", .session = "s_drv", .cwd = root, .role = .main },
+    });
+    defer coord.deinit();
+
+    var note_sources: NoteSources = .{
+        .project_hints = .{ .io = io, .root = root },
+        .lesson_hints = .init(gpa, io, clock, null, root),
+        .workers = .init(gpa, io, clock, coord.db, coord.planner_db, "s_drv"),
+    };
+    defer note_sources.deinit();
+
+    const CaptureChild = struct {
+        gpa: std.mem.Allocator,
+        sent: std.ArrayList(u8) = .empty,
+        fn start_fn(
+            _: *anyopaque,
+            _: session_module.ChildStartOptions,
+        ) session_module.ChildStartResult {
+            return .ok;
+        }
+        fn write_fn(ctx: *anyopaque, line: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sent.appendSlice(self.gpa, line) catch return false;
+            self.sent.append(self.gpa, '\n') catch return false;
+            return true;
+        }
+        fn stop_fn(_: *anyopaque) void {}
+    };
+    var child: CaptureChild = .{ .gpa = gpa };
+    defer child.sent.deinit(gpa);
+    var agy_driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .antigravity,
+        .cwd = root,
+        .session_id = "s_drv",
+        .notes = note_sources.sources(),
+        .test_child_ops = .{
+            .ctx = &child,
+            .start_fn = CaptureChild.start_fn,
+            .write_line_fn = CaptureChild.write_fn,
+            .stop_fn = CaptureChild.stop_fn,
+        },
+    });
+    defer agy_driver.deinit();
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var runner = try Runner.open(gpa, io, &discard.writer, .{
+        .root = root,
+        .session = "s_drv",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = agy_driver.agent(),
+        .clock = clock,
+        .lock_wait_ms = 0,
+        .backend = .antigravity,
+    });
+    defer runner.close();
+
+    try attach_backlog_project(
+        arena,
+        &coord,
+        &note_sources,
+        &.{&agy_driver},
+        runner.backlog_project(),
+    );
+
+    _ = try backlog.add(coord.planner_db, runner.backlog_project(), .{
+        .kind = .request,
+        .text = "Carry this request through backend driver",
+        .actor = .model,
+    }, 100);
+
+    var log_refusal: store.Refusal = .{};
+    try store.ensure(
+        runner.writer.db,
+        @import("../store/schema.zig").in_place.agent_message,
+        &log_refusal,
+    );
+    try runner.writer.db.exec(
+        "INSERT INTO agent_message (at, data) VALUES " ++
+            "(1, '{\"role\":\"user\",\"content\":\"prior turn\"}')",
+    );
+    var message_log: MessageLog = .{ .db = runner.writer.db };
+    agy_driver.set_log(message_log.log());
+    try agy_driver.open();
+    try agy_driver.feed_line(
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}
+    );
+    try agy_driver.feed_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"agy-w\"," ++
+            "\"models\":{\"currentModelId\":\"gemini-4-neon\"}}}",
+    );
+
+    try std.testing.expect(agy_driver.fold_ctrl.config.ledger != null);
+
+    try agy_driver.agent().prompt(.{ .text = "continue work" });
+    try std.testing.expect(std.mem.find(
+        u8,
+        child.sent.items,
+        "Open user requests (verbatim, from the project db):",
+    ) != null);
+    try std.testing.expect(std.mem.find(
+        u8,
+        child.sent.items,
+        "Carry this request through backend driver",
+    ) != null);
 }

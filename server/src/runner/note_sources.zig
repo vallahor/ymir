@@ -17,6 +17,8 @@ const Clock = @import("../clock.zig").Clock;
 const FocusState = @import("../agent/focus.zig");
 const SESSION_PREFIX = @import("../workers/actor.zig").SESSION_PREFIX;
 const worker_wire = @import("../workers/wire.zig");
+const backlog = @import("../workers/backlog.zig");
+const FoldController = @import("../backend/fold.zig");
 const notice = @import("../agent/notice.zig");
 
 project_hints: project_notes.Source,
@@ -96,6 +98,8 @@ pub const Workers = struct {
     planner_db: sqlite.Db,
     push: Push,
     wait_order: bool = false,
+    /// The project key for `planner_db` backlog/request rows; empty: no ledger block.
+    backlog_project: []const u8 = "",
     /// The bell wait of the run's coordination; null: the sleep wait sleeps in slices.
     wake: ?Wake = null,
 
@@ -142,6 +146,7 @@ const VTABLE: notes.Sources.VTable = .{
     .take_steers = take_steers,
     .take_mail = take_mail,
     .fold_anchor = fold_anchor,
+    .fold_ledger = fold_ledger,
     .folded = folded,
     .sleep_wait = sleep_wait,
 };
@@ -154,6 +159,10 @@ pub fn deinit(note_sources: *NoteSources) void {
 
 pub fn sources(note_sources: *NoteSources) notes.Sources {
     return .{ .context = note_sources, .vtable = &VTABLE };
+}
+
+pub fn ledger_source(note_sources: *NoteSources) FoldController.LedgerSource {
+    return .{ .context = note_sources, .read_fn = fold_ledger };
 }
 
 fn from(context: *anyopaque) *NoteSources {
@@ -365,6 +374,16 @@ fn after_head(text: []const u8) []const u8 {
 fn fold_anchor(context: *anyopaque) []const u8 {
     const focus = if (from(context).focus) |*focus| focus else return "";
     return focus.state.anchor;
+}
+
+fn fold_ledger(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
+    const workers = if (from(context).workers) |*workers| workers else return "";
+    if (workers.backlog_project.len == 0) return "";
+    return backlog.block_lines(workers.planner_db, arena, workers.backlog_project) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => "",
+        };
 }
 
 fn folded(context: *anyopaque) void {
