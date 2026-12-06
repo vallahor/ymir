@@ -453,7 +453,9 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .hidden = &.{"place"},
     },
     .query = .{
-        .fields = &.{ "from", "where", "select", "order", "limit", "count", "group", "of" },
+        .fields = &.{
+            "from", "where", "select", "order", "limit", "count", "group", "of", "project",
+        },
         .usage = "query{from, where?, select?, limit?}",
         .returns = "{rows, count, more, text}",
     },
@@ -462,12 +464,12 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .children = .{ .fields = &.{}, .usage = "children()", .returns = "the child runs" },
     .siblings = .{ .fields = &.{}, .usage = "siblings()", .returns = "the sibling runs" },
     .db = .{
-        .fields = &.{ "name", "sql", "args", "limit", "schema" },
+        .fields = &.{ "name", "sql", "args", "limit", "schema", "project" },
         .usage = "db{name?, sql}",
         .returns = "{rows, columns, text}",
     },
     .transcript = .{
-        .fields = &.{ "id", "role", "tool", "grep", "from", "last", "limit" },
+        .fields = &.{ "id", "role", "tool", "grep", "from", "last", "limit", "project" },
         .usage = "transcript{id}",
         .returns = "{messages, text}",
     },

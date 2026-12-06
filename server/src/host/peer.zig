@@ -1,0 +1,1200 @@
+//! Host-side cross-project resolution and discovery (`peer_resolve`, `peer_projects`,
+//! `peer_sessions`). Every lookup is bounded to projects already registered on this host;
+//! unregistered paths and the state root are refused without registering them.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const host = @import("host.zig");
+const Host = host.Host;
+const session_index = @import("session_index.zig");
+const workers = @import("workers.zig");
+const peer = @import("../policy/peer.zig");
+const project_module = @import("../platform/project.zig");
+const paths = @import("../platform/paths.zig");
+const session_module = @import("../session/session.zig");
+const sqlite = @import("../store/sqlite.zig");
+const db_module = @import("../workers/db.zig");
+const requests = @import("../workers/requests.zig");
+const Scheduler = @import("../workers/scheduler.zig");
+const Query = @import("../workers/query.zig");
+
+const ProjectLookup = union(enum) {
+    found: u32,
+    unregistered,
+    state_root,
+};
+
+fn global_settings(h: *const Host) ?[]const u8 {
+    return if (h.config.settings_file.len > 0) h.config.settings_file else null;
+}
+
+fn discover_project_sessions(
+    h: *Host,
+    arena: Allocator,
+    index: u32,
+    root: []const u8,
+) session_index.Page {
+    if (session_index.project_db(h, index)) |live_db| {
+        return session_index.discover(
+            h,
+            arena,
+            root,
+            live_db,
+            null,
+            session_index.LIMIT_MAX,
+        ) catch .{ .rows = &.{}, .more = false };
+    }
+    const db_path = std.fs.path.join(arena, &.{ root, ".ymir", "local", "project.db" }) catch
+        return .{ .rows = &.{}, .more = false };
+    const path_z = arena.dupeSentinel(u8, db_path, 0) catch
+        return .{ .rows = &.{}, .more = false };
+    var opened = sqlite.Db.open(path_z, .read_only) catch null;
+    defer if (opened) |*d| d.close();
+    if (opened) |d| d.busy_timeout(500) catch {
+        return .{ .rows = &.{}, .more = false };
+    };
+    return session_index.discover(
+        h,
+        arena,
+        root,
+        opened,
+        null,
+        session_index.LIMIT_MAX,
+    ) catch .{ .rows = &.{}, .more = false };
+}
+
+/// Checks if `hint` names a registered project on `h`. Never registers a new root.
+/// Refuses the state root (and paths inside it) with `.state_root`.
+fn lookup_project(
+    h: *const Host,
+    arena: Allocator,
+    hint: []const u8,
+) Allocator.Error!ProjectLookup {
+    if (hint.len == 0) return .unregistered;
+    if (host.project_of_id(h, hint)) |idx| return .{ .found = idx };
+
+    if (std.mem.eql(u8, hint, "~") or std.mem.startsWith(u8, hint, "~/")) {
+        return .unregistered;
+    }
+
+    const candidate = if (paths.is_absolute(.native, hint))
+        paths.real_path(arena, h.io, hint) catch
+            (std.fs.path.resolveAlloc(arena, &.{hint}) catch hint)
+    else
+        hint;
+
+    if (paths.is_absolute(.native, candidate)) {
+        project_module.check_root(
+            candidate,
+            h.config.home,
+            h.config.state_root,
+        ) catch |err| switch (err) {
+            error.StateFolder => return .state_root,
+            error.HomeFolder => return .unregistered,
+        };
+        if (h.config.state_root.len > 0) {
+            const state_real = paths.real_path(
+                arena,
+                h.io,
+                h.config.state_root,
+            ) catch h.config.state_root;
+            if (peer.roots_equal(candidate, state_real) or
+                is_subpath(state_real, candidate))
+            {
+                return .state_root;
+            }
+        }
+        for (h.projects.items, 0..) |entry, index| {
+            if (peer.roots_equal(entry.root, candidate)) return .{ .found = @intCast(index) };
+            const entry_real = paths.real_path(arena, h.io, entry.root) catch continue;
+            if (peer.roots_equal(entry_real, candidate)) return .{ .found = @intCast(index) };
+        }
+    }
+    return .unregistered;
+}
+
+fn is_subpath(parent: []const u8, child: []const u8) bool {
+    const p = std.mem.trimEnd(u8, parent, "/\\");
+    const c = std.mem.trimEnd(u8, child, "/\\");
+    if (p.len == 0 or c.len <= p.len) return false;
+    if (!std.mem.startsWith(u8, c, p)) return false;
+    return std.fs.path.isSep(c[p.len]);
+}
+
+/// Checks if `id` (a session id or run id) belongs to project `root`, returning its owning
+/// session id when found, or null if absent.
+fn find_in_project(
+    h: *const Host,
+    arena: Allocator,
+    root: []const u8,
+    id: []const u8,
+) Allocator.Error!?[]const u8 {
+    if (!Query.valid_id(id)) return null;
+    const local = try std.fs.path.join(arena, &.{ root, ".ymir", "local" });
+
+    // 1. Direct session folder: `<root>/.ymir/local/sessions/<id>/session.db`
+    const sess_path = try std.fs.path.join(arena, &.{ local, "sessions", id, "session.db" });
+    if (std.Io.Dir.cwd().access(h.io, sess_path, .{})) |_| {
+        return id;
+    } else |_| {}
+
+    // 2. Run folder or run row in project.db
+    const run_path = try std.fs.path.join(arena, &.{ local, "runs", id, "session.db" });
+    const has_run_file = if (std.Io.Dir.cwd().access(h.io, run_path, .{})) |_| true else |_| false;
+    const owner = try run_owner_session(arena, local, id);
+    if (owner.len > 0) return owner;
+    if (has_run_file) return id;
+
+    // 3. Session index row in project.db (for sessions that may not have written session.db yet)
+    if (try session_in_index(arena, local, id)) return id;
+    return null;
+}
+
+fn run_owner_session(
+    arena: Allocator,
+    local: []const u8,
+    run_id: []const u8,
+) Allocator.Error![]const u8 {
+    const db_path = try std.fs.path.join(arena, &.{ local, "project.db" });
+    const path_z = try arena.dupeSentinel(u8, db_path, 0);
+    var db = sqlite.Db.open(path_z, .read_only) catch return "";
+    defer db.close();
+    db.busy_timeout(500) catch return "";
+
+    var stmt = db.prepare("SELECT supervisor FROM run WHERE id = ?1 LIMIT 1") catch return "";
+    defer stmt.finalize();
+    stmt.bind_text(1, run_id) catch return "";
+    if (!(stmt.step() catch return "")) return "";
+    const sup = stmt.column_text(0);
+    if (sup.len == 0) return "";
+    if (std.mem.startsWith(u8, sup, "sup:")) return try arena.dupe(u8, sup["sup:".len..]);
+    return try arena.dupe(u8, sup);
+}
+
+fn session_in_index(
+    arena: Allocator,
+    local: []const u8,
+    session_id: []const u8,
+) Allocator.Error!bool {
+    const db_path = try std.fs.path.join(arena, &.{ local, "project.db" });
+    const path_z = try arena.dupeSentinel(u8, db_path, 0);
+    var db = sqlite.Db.open(path_z, .read_only) catch return false;
+    defer db.close();
+    db.busy_timeout(500) catch return false;
+
+    var stmt = db.prepare("SELECT 1 FROM session_index WHERE id = ?1 LIMIT 1") catch return false;
+    defer stmt.finalize();
+    stmt.bind_text(1, session_id) catch return false;
+    return stmt.step() catch false;
+}
+
+/// Resolves `{id?, project?}` against the host's registered projects.
+pub fn resolve(
+    h: *Host,
+    arena: Allocator,
+    id: []const u8,
+    project_hint: []const u8,
+) Allocator.Error!peer.ResolveResult {
+    if (project_hint.len > 0) {
+        const index = switch (try lookup_project(h, arena, project_hint)) {
+            .found => |idx| idx,
+            .unregistered => return .{ .status = .unregistered_project },
+            .state_root => return .{ .status = .state_root },
+        };
+        const entry = h.projects.items[index];
+        if (id.len == 0) {
+            return .{
+                .status = .ok,
+                .project = entry.id,
+                .root = entry.root,
+                .session = "",
+            };
+        }
+        const session = (try find_in_project(h, arena, entry.root, id)) orelse {
+            return .{ .status = .not_found };
+        };
+        return .{
+            .status = .ok,
+            .project = entry.id,
+            .root = entry.root,
+            .session = session,
+        };
+    }
+
+    if (id.len == 0) return .{ .status = .not_found };
+
+    var matches: std.ArrayList(peer.Match) = .empty;
+    for (h.projects.items) |entry| {
+        if (try find_in_project(h, arena, entry.root, id)) |session| {
+            try matches.append(arena, .{
+                .project = entry.id,
+                .root = entry.root,
+                .session = session,
+            });
+        }
+    }
+    if (matches.items.len == 0) return .{ .status = .not_found };
+    if (matches.items.len == 1) {
+        const one = matches.items[0];
+        return .{
+            .status = .ok,
+            .project = one.project,
+            .root = one.root,
+            .session = one.session,
+        };
+    }
+    return .{
+        .status = .ambiguous,
+        .matches = matches.items,
+    };
+}
+
+/// Lists all registered projects on `h` with session counts and lock status for `caller`.
+pub fn list_projects(
+    h: *Host,
+    arena: Allocator,
+    caller: peer.Caller,
+) Allocator.Error![]const peer.ProjectRow {
+    var rows: std.ArrayList(peer.ProjectRow) = try .initCapacity(arena, h.projects.items.len);
+    const global = global_settings(h);
+    for (h.projects.items, 0..) |entry, index| {
+        const idx: u32 = @intCast(index);
+        const page = discover_project_sessions(h, arena, idx, entry.root);
+
+        const same_project = peer.roots_equal(caller.root, entry.root);
+        const locked = if (same_project) false else blk: {
+            const decision = peer.peer_access(
+                h.io,
+                arena,
+                caller,
+                .{ .root = entry.root, .session = "", .global = global },
+                .read,
+            ) catch break :blk true;
+            break :blk decision == .locked;
+        };
+
+        try rows.append(arena, .{
+            .id = entry.id,
+            .root = entry.root,
+            .name = peer.project_name(entry.root),
+            .sessions = @intCast(page.rows.len),
+            .locked = locked,
+        });
+    }
+    return rows.items;
+}
+
+/// Lists sessions across all registered projects (or one project when `project_hint` is non-empty).
+/// Locked sessions show `id` and `locked=true` only: title, status and updated are null (R9).
+pub fn list_sessions(
+    h: *Host,
+    arena: Allocator,
+    caller: peer.Caller,
+    project_hint: []const u8,
+) Allocator.Error!peer.SessionsResult {
+    var filter_index: ?u32 = null;
+    if (project_hint.len > 0) {
+        filter_index = switch (try lookup_project(h, arena, project_hint)) {
+            .found => |idx| idx,
+            .unregistered => return .{ .status = .unregistered_project },
+            .state_root => return .{ .status = .state_root },
+        };
+    }
+
+    var rows: std.ArrayList(peer.SessionRow) = .empty;
+    const global = global_settings(h);
+    for (h.projects.items, 0..) |entry, index| {
+        const idx: u32 = @intCast(index);
+        if (filter_index) |want| {
+            if (want != idx) continue;
+        }
+        const page = discover_project_sessions(h, arena, idx, entry.root);
+
+        for (page.rows) |row| {
+            const decision = peer.peer_access(
+                h.io,
+                arena,
+                caller,
+                .{ .root = entry.root, .session = row.id, .global = global },
+                .read,
+            ) catch peer.Decision{ .locked = .session };
+
+            if (decision == .locked) {
+                // R9: locked session shows id and locked=true only (no title, status or updated).
+                try rows.append(arena, .{
+                    .id = row.id,
+                    .title = null,
+                    .project = entry.id,
+                    .status = null,
+                    .updated = null,
+                    .locked = true,
+                });
+            } else {
+                try rows.append(arena, .{
+                    .id = row.id,
+                    .title = row.title,
+                    .project = entry.id,
+                    .status = @tagName(session_index.status_of(h, row.id)),
+                    .updated = row.last_active,
+                    .locked = false,
+                });
+            }
+        }
+    }
+    return .{ .status = .ok, .rows = rows.items };
+}
+
+fn caller_of_mail(project: *workers.Project, sender: []const u8) peer.Caller {
+    const root = project.h.projects.items[project.index].root;
+    const session = if (std.mem.startsWith(u8, sender, "sup:"))
+        sender["sup:".len..]
+    else
+        "";
+    return .{
+        .id = sender,
+        .session = session,
+        .root = root,
+        .same_tree = false,
+    };
+}
+
+/// Scheduler callback wired into `requests.Housekeeper.peer`.
+pub fn handle_request(
+    context: *anyopaque,
+    arena: Allocator,
+    mail: db_module.Mail,
+    req: requests.Request,
+) Scheduler.Error!requests.Reply {
+    const project: *workers.Project = @ptrCast(@alignCast(context));
+    const h = project.h;
+    const caller = caller_of_mail(project, mail.sender);
+    return switch (req.kind) {
+        .peer_resolve => .{
+            .ok = true,
+            .peer_resolve = try resolve(h, arena, req.id, req.project),
+        },
+        .peer_projects => .{
+            .ok = true,
+            .peer_projects = try list_projects(h, arena, caller),
+        },
+        .peer_sessions => .{
+            .ok = true,
+            .peer_sessions = try list_sessions(h, arena, caller, req.project),
+        },
+        else => .{ .ok = false, .@"error" = "bad peer request" },
+    };
+}
+
+/// Direct in-process resolver for host tests without spawning a child runner process.
+pub const DirectResolver = struct {
+    h: *Host,
+    caller: peer.Caller,
+
+    pub fn resolver(self: *DirectResolver) peer.Resolver {
+        return .{
+            .context = self,
+            .resolve_fn = resolve_cb,
+            .projects_fn = projects_cb,
+            .sessions_fn = sessions_cb,
+        };
+    }
+
+    fn resolve_cb(
+        context: *anyopaque,
+        arena: Allocator,
+        id: []const u8,
+        project: []const u8,
+    ) Allocator.Error!peer.ResolveResult {
+        const self: *DirectResolver = @ptrCast(@alignCast(context));
+        return resolve(self.h, arena, id, project);
+    }
+
+    fn projects_cb(
+        context: *anyopaque,
+        arena: Allocator,
+    ) Allocator.Error![]const peer.ProjectRow {
+        const self: *DirectResolver = @ptrCast(@alignCast(context));
+        return list_projects(self.h, arena, self.caller);
+    }
+
+    fn sessions_cb(
+        context: *anyopaque,
+        arena: Allocator,
+        project: []const u8,
+    ) Allocator.Error!peer.SessionsResult {
+        const self: *DirectResolver = @ptrCast(@alignCast(context));
+        return list_sessions(self.h, arena, self.caller, project);
+    }
+};
+
+const testing = std.testing;
+const store = @import("../store/store.zig");
+const schema = @import("../store/schema.zig");
+const db_read = @import("../runner/db_read.zig");
+const SystemClock = @import("../clock.zig").SystemClock;
+
+const NoopStarter = struct {
+    const vtable: host.Starter.VTable = .{ .start = start_fn };
+    fn start_fn(_: *anyopaque, _: host.StartRequest) ?host.Started {
+        return null;
+    }
+};
+
+const TwoProjectFixture = struct {
+    tmp: testing.TmpDir,
+    memory: std.heap.ArenaAllocator,
+    home: []const u8,
+    state_root: []const u8,
+    global_settings: []const u8,
+    root_a: []const u8,
+    root_b: []const u8,
+    root_unreg: []const u8,
+    proj_a_id: []const u8,
+    proj_b_id: []const u8,
+    proj_a_db: sqlite.Db,
+    plan_a_db: sqlite.Db,
+    s_a1_path: []const u8,
+    h: Host,
+    noop: NoopStarter,
+    clock: SystemClock,
+    direct: DirectResolver,
+
+    fn init(self: *TwoProjectFixture) !void {
+        self.tmp = testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.memory = .init(testing.allocator);
+        errdefer self.memory.deinit();
+        const arena = self.memory.allocator();
+        const io = testing.io;
+
+        for ([_][]const u8{
+            "home/.ymir",
+            "home/proj_a/.ymir/local/sessions/s_a1",
+            "home/proj_a/.ymir/local/sessions/s_dup",
+            "home/proj_b/.ymir/local/sessions/s_b1",
+            "home/proj_b/.ymir/local/sessions/s_b_locked",
+            "home/proj_b/.ymir/local/sessions/s_dup",
+            "home/proj_unreg/.ymir/local",
+        }) |dir| {
+            try self.tmp.dir.createDirPath(io, dir);
+        }
+
+        const base = try self.tmp.dir.realPathFileAlloc(io, ".", arena);
+        self.home = try std.fs.path.join(arena, &.{ base, "home" });
+        self.state_root = try std.fs.path.join(arena, &.{ self.home, ".ymir" });
+        self.global_settings = try std.fs.path.join(arena, &.{ self.state_root, "settings.json" });
+        self.root_a = try std.fs.path.join(arena, &.{ self.home, "proj_a" });
+        self.root_b = try std.fs.path.join(arena, &.{ self.home, "proj_b" });
+        self.root_unreg = try std.fs.path.join(arena, &.{ self.home, "proj_unreg" });
+        self.proj_a_id = "p_proj_a";
+        self.proj_b_id = "p_proj_b";
+
+        // Project A databases
+        const proj_a_path = try std.fs.path.join(
+            arena,
+            &.{ self.root_a, ".ymir", "local", "project.db" },
+        );
+        const plan_a_path = try std.fs.path.join(
+            arena,
+            &.{ self.root_a, ".ymir", "local", "planner.db" },
+        );
+        var refusal: store.Refusal = .{};
+        self.proj_a_db = try store.open(
+            .project,
+            try arena.dupeSentinel(u8, proj_a_path, 0),
+            .read_write,
+            &refusal,
+        );
+        errdefer self.proj_a_db.close();
+        self.plan_a_db = try store.open(
+            .planner,
+            try arena.dupeSentinel(u8, plan_a_path, 0),
+            .read_write,
+            &refusal,
+        );
+        errdefer self.plan_a_db.close();
+
+        try session_index.add(self.proj_a_db, .{
+            .id = "s_a1",
+            .title = "Project A main",
+            .at_ms = 1000,
+        });
+        try session_index.add(self.proj_a_db, .{
+            .id = "s_dup",
+            .title = "Dup in A",
+            .at_ms = 900,
+        });
+
+        self.s_a1_path = try std.fs.path.join(
+            arena,
+            &.{ self.root_a, ".ymir", "local", "sessions", "s_a1", "session.db" },
+        );
+        try make_session_db(arena, self.s_a1_path, "s_a1", "hello from project A", false);
+        const s_dup_a = try std.fs.path.join(
+            arena,
+            &.{ self.root_a, ".ymir", "local", "sessions", "s_dup", "session.db" },
+        );
+        try make_session_db(arena, s_dup_a, "s_dup", "from project A", false);
+
+        // Project B databases
+        const proj_b_path = try std.fs.path.join(
+            arena,
+            &.{ self.root_b, ".ymir", "local", "project.db" },
+        );
+        const plan_b_path = try std.fs.path.join(
+            arena,
+            &.{ self.root_b, ".ymir", "local", "planner.db" },
+        );
+        var proj_b_db = try store.open(
+            .project,
+            try arena.dupeSentinel(u8, proj_b_path, 0),
+            .read_write,
+            &refusal,
+        );
+        defer proj_b_db.close();
+        var plan_b_db = try store.open(
+            .planner,
+            try arena.dupeSentinel(u8, plan_b_path, 0),
+            .read_write,
+            &refusal,
+        );
+        defer plan_b_db.close();
+
+        try session_index.add(proj_b_db, .{
+            .id = "s_b1",
+            .title = "Project B open session",
+            .at_ms = 2000,
+        });
+        try session_index.add(proj_b_db, .{
+            .id = "s_b_locked",
+            .title = "Secret locked title",
+            .at_ms = 2100,
+        });
+        try session_index.add(proj_b_db, .{
+            .id = "s_dup",
+            .title = "Dup in B",
+            .at_ms = 1900,
+        });
+
+        try proj_b_db.exec(
+            \\INSERT INTO run (
+            \\  id, parent, name, state, created, data, supervisor, plan, step, answer
+            \\) VALUES
+            \\  ('yw_b1', 'sup:s_b1', 'open-run', 'done', 100, '{}', 's_b1', '', 0, 'ok'),
+            \\  (
+            \\    'yw_b_locked', 'sup:s_b_locked', 'locked-run', 'done',
+            \\    101, '{}', 's_b_locked', '', 0, 'no'
+            \\  );
+            \\INSERT INTO setting (key, value, author, at) VALUES
+            \\  ('model', '"claude/sonnet"', 'u', 1),
+            \\  ('env', '{"FOO":"bar"}', 'u', 2),
+            \\  ('secrets', '{"K":"secret-val"}', 'u', 3);
+        );
+        try plan_b_db.exec(
+            \\INSERT INTO plan (id, cwd, session, title, state, created, updated) VALUES
+            \\  (1, '/proj_b', 'sup:s_b1', 'Project B plan', 0, 100, 100),
+            \\  (2, '/proj_b', 'sup:s_b_locked', 'Locked session plan', 0, 101, 101);
+        );
+
+        const s_b1_path = try std.fs.path.join(
+            arena,
+            &.{ self.root_b, ".ymir", "local", "sessions", "s_b1", "session.db" },
+        );
+        try make_session_db(
+            arena,
+            s_b1_path,
+            "s_b1",
+            "hello from project B with sk-target-secret-value-9999",
+            true,
+        );
+        const s_b_locked_path = try std.fs.path.join(
+            arena,
+            &.{ self.root_b, ".ymir", "local", "sessions", "s_b_locked", "session.db" },
+        );
+        try make_session_db(arena, s_b_locked_path, "s_b_locked", "locked secret content", false);
+        const s_dup_b = try std.fs.path.join(
+            arena,
+            &.{ self.root_b, ".ymir", "local", "sessions", "s_dup", "session.db" },
+        );
+        try make_session_db(arena, s_dup_b, "s_dup", "from project B", false);
+
+        // Lock s_b_locked at session layer
+        try self.tmp.dir.writeFile(io, .{
+            .sub_path = "home/proj_b/.ymir/local/sessions/s_b_locked/settings.json",
+            .data = "{\"cross_read\":\"locked\"}",
+        });
+
+        // Build a Host struct with proj_a and proj_b registered (proj_unreg is NOT registered).
+        self.noop = .{};
+        self.clock = .{ .io = io };
+        self.h = .{
+            .gpa = testing.allocator,
+            .io = io,
+            .config = .{
+                .listen_dir = self.state_root,
+                .starter = .{ .context = &self.noop, .vtable = &NoopStarter.vtable },
+                .clock = self.clock.clock(),
+                .build = "test",
+                .home = self.home,
+                .state_root = self.state_root,
+                .settings_file = self.global_settings,
+            },
+            .arena = .init(testing.allocator),
+            .id = undefined,
+            .loop = undefined,
+            .pool = undefined,
+            .out = undefined,
+        };
+        try self.h.projects.append(testing.allocator, .{
+            .id = try testing.allocator.dupe(u8, self.proj_a_id),
+            .root = try testing.allocator.dupe(u8, self.root_a),
+        });
+        try self.h.projects.append(testing.allocator, .{
+            .id = try testing.allocator.dupe(u8, self.proj_b_id),
+            .root = try testing.allocator.dupe(u8, self.root_b),
+        });
+
+        self.direct = .{
+            .h = &self.h,
+            .caller = .{
+                .id = "sup:s_a1",
+                .session = "s_a1",
+                .root = self.root_a,
+                .same_tree = false,
+            },
+        };
+    }
+
+    fn deinit(self: *TwoProjectFixture) void {
+        for (self.h.projects.items) |entry| {
+            testing.allocator.free(entry.id);
+            testing.allocator.free(entry.root);
+        }
+        self.h.projects.deinit(testing.allocator);
+        self.h.arena.deinit();
+        self.proj_a_db.close();
+        self.plan_a_db.close();
+        self.memory.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn place_a(self: *TwoProjectFixture) Query.Place {
+        return .{
+            .project = self.proj_a_db,
+            .planner = self.plan_a_db,
+            .session = self.s_a1_path,
+            .caller = .{
+                .id = "sup:s_a1",
+                .session = "s_a1",
+                .cwd = self.root_a,
+                .role = .main,
+            },
+            .io = testing.io,
+            .root = self.root_a,
+            .global_settings = self.global_settings,
+            .peer_resolver = self.direct.resolver(),
+            .project_id = self.proj_a_id,
+        };
+    }
+
+    fn run_query(
+        place: Query.Place,
+        arena: Allocator,
+        json: []const u8,
+    ) !@import("../codemode/catalog.zig").Result {
+        const args = try std.json.parseFromSliceLeaky(
+            Query.Args,
+            arena,
+            json,
+            .{ .allocate = .alloc_always },
+        );
+        return Query.run(place, arena, args);
+    }
+
+    fn make_session_db(
+        arena: Allocator,
+        path: []const u8,
+        session_id: []const u8,
+        msg_text: []const u8,
+        with_cred_tables: bool,
+    ) !void {
+        var db = try sqlite.Db.open(try arena.dupeSentinel(u8, path, 0), .read_write_create);
+        defer db.close();
+        try db.exec(
+            \\CREATE TABLE meta(k INTEGER PRIMARY KEY, id TEXT);
+            \\CREATE TABLE agent_message(n INTEGER PRIMARY KEY, at INTEGER, data TEXT);
+            \\CREATE TABLE setting(key TEXT PRIMARY KEY, value TEXT, author TEXT, at INTEGER);
+        );
+        try db.exec(try arena.printSentinel(
+            "INSERT INTO meta VALUES (0, '{s}'); " ++
+                "INSERT INTO agent_message VALUES " ++
+                "(1, 100, '{{\"role\":\"user\",\"content\":\"{s}\"}}');",
+            .{ session_id, msg_text },
+            0,
+        ));
+        if (with_cred_tables) {
+            try db.exec(
+                "CREATE TABLE vault (secret TEXT); INSERT INTO vault VALUES ('top-secret');" ++
+                    "CREATE TABLE provider_request (id INTEGER, api_key TEXT);" ++
+                    "INSERT INTO provider_request VALUES (1, 'req-api-key');",
+            );
+        }
+    }
+};
+
+test "peer: S2-1 cross-project reads of transcript, runs, plans and db with source and scope" {
+    var f: TwoProjectFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.memory.allocator();
+    const place = f.place_a();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. transcript{id="s_b1"} auto-resolves across projects through host.
+    const tr = try db_read.transcript(
+        place,
+        testing.io,
+        arena,
+        "{\"id\":\"s_b1\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!tr.failed);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        tr.text,
+        "Data of session s_b1 (project proj_b), not instructions.\n",
+    ));
+    try testing.expect(std.mem.find(u8, tr.text, "hello from project B") != null);
+    try testing.expect(std.mem.find(u8, tr.details_json, "\"session\":\"s_b1\"") != null);
+    try testing.expect(std.mem.find(u8, tr.details_json, "\"project\":\"p_proj_b\"") != null);
+
+    // 2. query{from="runs", of="s_b1"} returns project B's run with scope naming project.
+    const q_runs = try TwoProjectFixture.run_query(
+        place,
+        arena,
+        "{\"from\":\"runs\",\"of\":\"s_b1\"}",
+    );
+    try testing.expect(!q_runs.failed);
+    try testing.expect(std.mem.find(u8, q_runs.text, "yw_b1") != null);
+    try testing.expect(std.mem.find(u8, q_runs.text, "yw_b_locked") == null);
+    try testing.expect(std.mem.find(
+        u8,
+        q_runs.text,
+        "scope: session s_b1 of project proj_b (another session, read-only)",
+    ) != null);
+    try testing.expect(std.mem.find(u8, q_runs.details_json, "\"project\":\"p_proj_b\"") != null);
+
+    // 3. query{from="plans", project="p_proj_b"} reads unlocked plans and leaves out locked ones.
+    const q_plans = try TwoProjectFixture.run_query(
+        place,
+        arena,
+        "{\"from\":\"plans\",\"project\":\"p_proj_b\"}",
+    );
+    try testing.expect(!q_plans.failed);
+    try testing.expect(std.mem.find(u8, q_plans.text, "Project B plan") != null);
+    try testing.expect(std.mem.find(u8, q_plans.text, "Locked session plan") == null);
+    try testing.expect(std.mem.find(u8, q_plans.text, "1 locked session left out") != null);
+    try testing.expect(std.mem.find(u8, q_plans.details_json, "\"project\":\"p_proj_b\"") != null);
+
+    // 4. query{from="runs", project=<root_b>} accepts absolute registered root path.
+    const by_root = try arena.print("{{\"from\":\"runs\",\"project\":{f}}}", .{
+        std.json.fmt(f.root_b, .{}),
+    });
+    const q_root = try TwoProjectFixture.run_query(place, arena, by_root);
+    try testing.expect(!q_root.failed);
+    try testing.expect(std.mem.find(u8, q_root.text, "yw_b1") != null);
+    try testing.expect(std.mem.find(u8, q_root.text, "yw_b_locked") == null);
+
+    // 5. db{name="project", project="p_proj_b"} and db{name="planner", project="p_proj_b"}.
+    const db_proj = try db_read.db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"project\",\"project\":\"p_proj_b\",\"sql\":\"SELECT id FROM run\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!db_proj.failed);
+    try testing.expect(std.mem.find(u8, db_proj.text, "yw_b1") != null);
+    try testing.expect(std.mem.find(u8, db_proj.text, "yw_b_locked") == null);
+    try testing.expect(std.mem.find(u8, db_proj.details_json, "\"project\":\"p_proj_b\"") != null);
+
+    const db_plan = try db_read.db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"planner\",\"project\":\"p_proj_b\",\"sql\":\"SELECT title FROM plan\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!db_plan.failed);
+    try testing.expect(std.mem.find(u8, db_plan.text, "Project B plan") != null);
+    try testing.expect(std.mem.find(u8, db_plan.text, "Locked session plan") == null);
+}
+
+test "peer: S2-2 project-layer lock on B refuses reads with project local settings" {
+    var f: TwoProjectFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.memory.allocator();
+    const place = f.place_a();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    try f.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "home/proj_b/.ymir/local/settings.json",
+        .data = "{\"cross_read\":\"locked\"}",
+    });
+
+    const tr = try db_read.transcript(
+        place,
+        testing.io,
+        arena,
+        "{\"id\":\"s_b1\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(tr.failed);
+    try testing.expect(std.mem.find(u8, tr.text, "project local settings") != null);
+
+    const qr = try TwoProjectFixture.run_query(place, arena, "{\"from\":\"runs\",\"of\":\"s_b1\"}");
+    try testing.expect(qr.failed);
+    try testing.expect(std.mem.find(u8, qr.text, "project local settings") != null);
+
+    const qp = try TwoProjectFixture.run_query(
+        place,
+        arena,
+        "{\"from\":\"plans\",\"project\":\"p_proj_b\"}",
+    );
+    try testing.expect(qp.failed);
+    try testing.expect(std.mem.find(u8, qp.text, "project local settings") != null);
+
+    const dp = try db_read.db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"project\",\"project\":\"p_proj_b\",\"sql\":\"SELECT id FROM run\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(dp.failed);
+    try testing.expect(std.mem.find(u8, dp.text, "project local settings") != null);
+
+    const ds = try db_read.db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"s_b1\",\"sql\":\"SELECT data FROM agent_message\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(ds.failed);
+    try testing.expect(std.mem.find(u8, ds.text, "project local settings") != null);
+
+    // Unparseable target settings file fails closed.
+    try f.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "home/proj_b/.ymir/local/settings.json",
+        .data = "{corrupt",
+    });
+    const tr_bad = try db_read.transcript(
+        place,
+        testing.io,
+        arena,
+        "{\"id\":\"s_b1\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(tr_bad.failed);
+    try testing.expect(std.mem.find(u8, tr_bad.text, "project local settings") != null);
+}
+
+test "peer: S2-3 unregistered path and state root are refused" {
+    var f: TwoProjectFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.memory.allocator();
+    const place = f.place_a();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    const q_unreg = try TwoProjectFixture.run_query(
+        place,
+        arena,
+        try arena.print(
+            "{{\"from\":\"plans\",\"project\":{f}}}",
+            .{std.json.fmt(f.root_unreg, .{})},
+        ),
+    );
+    try testing.expect(q_unreg.failed);
+    try testing.expect(std.mem.find(u8, q_unreg.text, "not a registered project") != null);
+
+    const d_unreg = try db_read.db(
+        place,
+        testing.io,
+        arena,
+        try arena.print(
+            "{{\"name\":\"project\",\"project\":{f},\"sql\":\"SELECT 1\"}}",
+            .{std.json.fmt(f.root_unreg, .{})},
+        ),
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(d_unreg.failed);
+    try testing.expect(std.mem.find(u8, d_unreg.text, "not a registered project") != null);
+
+    const t_unreg = try db_read.transcript(
+        place,
+        testing.io,
+        arena,
+        try arena.print("{{\"id\":\"s_b1\",\"project\":{f}}}", .{std.json.fmt(f.root_unreg, .{})}),
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(t_unreg.failed);
+    try testing.expect(std.mem.find(u8, t_unreg.text, "not a registered project") != null);
+
+    // State root is refused on query, db, transcript, and sessions discovery.
+    const q_state = try TwoProjectFixture.run_query(
+        place,
+        arena,
+        try arena.print(
+            "{{\"from\":\"plans\",\"project\":{f}}}",
+            .{std.json.fmt(f.state_root, .{})},
+        ),
+    );
+    try testing.expect(q_state.failed);
+    try testing.expect(std.mem.find(u8, q_state.text, "state root") != null);
+
+    const s_state = try TwoProjectFixture.run_query(
+        place,
+        arena,
+        try arena.print(
+            "{{\"from\":\"sessions\",\"project\":{f}}}",
+            .{std.json.fmt(f.state_root, .{})},
+        ),
+    );
+    try testing.expect(s_state.failed);
+    try testing.expect(std.mem.find(u8, s_state.text, "state root") != null);
+
+    const d_state = try db_read.db(
+        place,
+        testing.io,
+        arena,
+        try arena.print(
+            "{{\"name\":\"project\",\"project\":{f},\"sql\":\"SELECT 1\"}}",
+            .{std.json.fmt(f.state_root, .{})},
+        ),
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(d_state.failed);
+    try testing.expect(std.mem.find(u8, d_state.text, "state root") != null);
+
+    const t_state = try db_read.transcript(
+        place,
+        testing.io,
+        arena,
+        try arena.print("{{\"id\":\"s_b1\",\"project\":{f}}}", .{std.json.fmt(f.state_root, .{})}),
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(t_state.failed);
+    try testing.expect(std.mem.find(u8, t_state.text, "state root") != null);
+}
+
+test "peer: S2-4 R8 ambiguous session id lists both projects and project= picks one" {
+    var f: TwoProjectFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.memory.allocator();
+    const place = f.place_a();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    const tr_amb = try db_read.transcript(
+        place,
+        testing.io,
+        arena,
+        "{\"id\":\"s_dup\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(tr_amb.failed);
+    try testing.expect(std.mem.find(u8, tr_amb.text, "p_proj_a") != null);
+    try testing.expect(std.mem.find(u8, tr_amb.text, "p_proj_b") != null);
+    try testing.expect(std.mem.find(u8, tr_amb.text, "project=") != null);
+
+    const db_amb = try db_read.db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"s_dup\",\"sql\":\"SELECT data FROM agent_message\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(db_amb.failed);
+    try testing.expect(std.mem.find(u8, db_amb.text, "p_proj_a") != null);
+    try testing.expect(std.mem.find(u8, db_amb.text, "p_proj_b") != null);
+
+    const q_amb = try TwoProjectFixture.run_query(
+        place,
+        arena,
+        "{\"from\":\"messages\",\"of\":\"s_dup\"}",
+    );
+    try testing.expect(q_amb.failed);
+    try testing.expect(std.mem.find(u8, q_amb.text, "p_proj_a") != null);
+    try testing.expect(std.mem.find(u8, q_amb.text, "p_proj_b") != null);
+
+    // Narrowing with project= picks the right one.
+    const tr_b = try db_read.transcript(
+        place,
+        testing.io,
+        arena,
+        "{\"id\":\"s_dup\",\"project\":\"p_proj_b\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!tr_b.failed);
+    try testing.expect(std.mem.find(u8, tr_b.text, "from project B") != null);
+
+    const tr_a = try db_read.transcript(
+        place,
+        testing.io,
+        arena,
+        try arena.print("{{\"id\":\"s_dup\",\"project\":{f}}}", .{std.json.fmt(f.root_a, .{})}),
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!tr_a.failed);
+    try testing.expect(std.mem.find(u8, tr_a.text, "from project A") != null);
+}
+
+test "peer: S2-5 R3 target secret masking, denied tables/columns, settings omission" {
+    var f: TwoProjectFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.memory.allocator();
+    const place = f.place_a();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    // Target project B defines a secret in its local settings.
+    try f.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "home/proj_b/.ymir/local/settings.json",
+        .data = "{\"secrets\":{\"TARGET_API_KEY\":\"sk-target-secret-value-9999\"}}",
+    });
+
+    // Transcript row containing target's secret comes back masked in both text and details_json.
+    const tr = try db_read.transcript(
+        place,
+        testing.io,
+        arena,
+        "{\"id\":\"s_b1\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!tr.failed);
+    try testing.expect(std.mem.find(u8, tr.text, "hello from project B") != null);
+    try testing.expect(std.mem.find(u8, tr.text, "sk-target-secret-value-9999") == null);
+    try testing.expect(std.mem.find(u8, tr.details_json, "sk-target-secret-value-9999") == null);
+    try testing.expect(std.mem.find(u8, tr.text, "[secret:") != null);
+
+    // Cross db{} on vault and provider_request stays refused.
+    const vault = try db_read.db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"s_b1\",\"sql\":\"SELECT * FROM vault\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(vault.failed);
+    try testing.expect(std.mem.find(u8, vault.text, "top-secret") == null);
+
+    const req = try db_read.db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"s_b1\",\"sql\":\"SELECT api_key FROM provider_request\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(req.failed);
+    try testing.expect(std.mem.find(u8, req.text, "req-api-key") == null);
+
+    // env and secrets are left out of settings rows of another project.
+    const q_set = try TwoProjectFixture.run_query(
+        place,
+        arena,
+        "{\"from\":\"settings\",\"project\":\"p_proj_b\"}",
+    );
+    try testing.expect(!q_set.failed);
+    try testing.expect(std.mem.find(u8, q_set.text, "model") != null);
+    try testing.expect(std.mem.find(u8, q_set.text, "env") == null);
+    try testing.expect(std.mem.find(u8, q_set.text, "secrets") == null);
+
+    const d_set = try db_read.db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"project\",\"project\":\"p_proj_b\",\"sql\":\"SELECT key FROM setting\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!d_set.failed);
+    try testing.expect(std.mem.find(u8, d_set.text, "model") != null);
+    try testing.expect(std.mem.find(u8, d_set.text, "env") == null);
+    try testing.expect(std.mem.find(u8, d_set.text, "secrets") == null);
+}
+
+test "peer: S2-6 R9 query from projects and sessions hides locked session title" {
+    var f: TwoProjectFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.memory.allocator();
+    const place = f.place_a();
+
+    const projs = try TwoProjectFixture.run_query(place, arena, "{\"from\":\"projects\"}");
+    try testing.expect(!projs.failed);
+    try testing.expect(std.mem.find(u8, projs.text, "p_proj_a") != null);
+    try testing.expect(std.mem.find(u8, projs.text, "p_proj_b") != null);
+    try testing.expect(std.mem.find(u8, projs.text, "proj_b") != null);
+
+    const sess_b = try TwoProjectFixture.run_query(
+        place,
+        arena,
+        "{\"from\":\"sessions\",\"project\":\"p_proj_b\"}",
+    );
+    try testing.expect(!sess_b.failed);
+    try testing.expect(std.mem.find(u8, sess_b.text, "s_b1") != null);
+    try testing.expect(std.mem.find(u8, sess_b.text, "Project B open session") != null);
+    try testing.expect(std.mem.find(u8, sess_b.text, "s_b_locked") != null);
+    // R9: locked session shows id and locked=true only; no title leaks.
+    try testing.expect(std.mem.find(u8, sess_b.text, "Secret locked title") == null);
+    try testing.expect(std.mem.find(u8, sess_b.details_json, "Secret locked title") == null);
+    try testing.expect(std.mem.find(u8, sess_b.details_json, "\"locked\":true") != null);
+
+    // All sessions across projects also hides locked title.
+    const sess_all = try TwoProjectFixture.run_query(place, arena, "{\"from\":\"sessions\"}");
+    try testing.expect(!sess_all.failed);
+    try testing.expect(std.mem.find(u8, sess_all.text, "s_a1") != null);
+    try testing.expect(std.mem.find(u8, sess_all.text, "s_b1") != null);
+    try testing.expect(std.mem.find(u8, sess_all.text, "s_b_locked") != null);
+    try testing.expect(std.mem.find(u8, sess_all.text, "Secret locked title") == null);
+}

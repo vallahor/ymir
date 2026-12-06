@@ -249,7 +249,7 @@ const ListError = TitleError || std.Io.Dir.OpenError || std.Io.Dir.Iterator.Erro
     error{TooManySessions};
 
 /// Older sessions have no index row. Read their head and title without writing either file.
-fn discover(
+pub fn discover(
     h: *Host,
     arena: std.mem.Allocator,
     root: []const u8,
@@ -404,7 +404,7 @@ comptime {
 }
 
 /// The project.db of project `index` while its workers are open; null: missing or closed.
-fn project_db(h: *Host, index: u32) ?Db {
+pub fn project_db(h: *Host, index: u32) ?Db {
     if (index >= h.workers.len) return null;
     const project = &h.workers[index];
     if (!project.open) return null;
@@ -508,7 +508,7 @@ fn event_title(h: *Host, line: []const u8) ?[]const u8 {
 }
 
 /// `running` while a turn of the session's live runner is open, else `idle`.
-fn status_of(h: *Host, session: []const u8) protocol.SessionStatus {
+pub fn status_of(h: *Host, session: []const u8) protocol.SessionStatus {
     const slot = runners.runner_of(h, session) orelse return .idle;
     return if (h.runners[slot].turn_open) .running else .idle;
 }

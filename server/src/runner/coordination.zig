@@ -41,6 +41,7 @@ const limits_module = @import("../workers/limits.zig");
 const red_green_run = @import("red_green_run.zig");
 const housekeeping = @import("../workers/housekeeping.zig");
 const worker_query = @import("../workers/query.zig");
+const peer = @import("../policy/peer.zig");
 const settings_layers = @import("../settings/layers.zig");
 const agent_module = @import("agent.zig");
 const policy_check = @import("../policy/check.zig");
@@ -177,6 +178,12 @@ pub fn open(
             .global_settings = options.global_settings,
             .tree = options.tree,
             .io = io,
+            .peer_resolver = .{
+                .context = coordination,
+                .resolve_fn = peer_resolve_cb,
+                .projects_fn = peer_projects_cb,
+                .sessions_fn = peer_sessions_cb,
+            },
             .control = .{
                 .context = coordination,
                 .request_fn = request,
@@ -7702,6 +7709,67 @@ fn request(
         return error.NoReply;
     defer reply.deinit(arena);
     return requests.parse_reply(arena, try arena.dupe(u8, reply.text));
+}
+
+fn has_host_bell(coordination: *Coordination) bool {
+    var ports_buffer: [HOST_PORTS_MAX]u16 = undefined;
+    const ports = db_module.bell_ports(
+        coordination.db,
+        requests.SCHEDULER_BELL,
+        &ports_buffer,
+    ) catch return false;
+    return ports.len > 0;
+}
+
+fn peer_resolve_cb(
+    context: *anyopaque,
+    arena: Allocator,
+    id: []const u8,
+    project: []const u8,
+) Allocator.Error!peer.ResolveResult {
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    if (!has_host_bell(coordination)) return .{ .status = .not_found };
+    const reply = request(coordination, arena, .{
+        .kind = .peer_resolve,
+        .id = id,
+        .project = project,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .status = .not_found },
+    };
+    return reply.peer_resolve orelse .{ .status = .not_found };
+}
+
+fn peer_projects_cb(
+    context: *anyopaque,
+    arena: Allocator,
+) Allocator.Error![]const peer.ProjectRow {
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    if (!has_host_bell(coordination)) return &.{};
+    const reply = request(coordination, arena, .{
+        .kind = .peer_projects,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    };
+    return reply.peer_projects orelse &.{};
+}
+
+fn peer_sessions_cb(
+    context: *anyopaque,
+    arena: Allocator,
+    project: []const u8,
+) Allocator.Error!peer.SessionsResult {
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    if (!has_host_bell(coordination)) return .{ .status = .ok, .rows = &.{} };
+    const reply = request(coordination, arena, .{
+        .kind = .peer_sessions,
+        .project = project,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .status = .not_found },
+    };
+    return reply.peer_sessions orelse .{ .status = .not_found };
 }
 
 fn own_pid() i64 {
