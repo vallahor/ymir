@@ -5891,6 +5891,148 @@ test "codemode helpers: steps lane check runs check, fmt, filtered tests and sto
     }
 }
 
+test "codemode helpers: steps lane derives filters from plan command when none given" {
+    // skip: requires POSIX /bin/sh (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.createDirPath(io, "repo/src");
+    try tmp.dir.createDirPath(io, "repo/.ymir");
+    try tmp.dir.createDirPath(io, "logs");
+    const repo = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    const logs = try tmp.dir.realPathFileAlloc(io, "logs", arena);
+
+    const build_zig =
+        \\const std = @import("std");
+        \\
+        \\pub fn build(b: *std.Build) void {
+        \\    const target = b.standardTargetOptions(.{});
+        \\    const filters = b.option([]const []const u8, "filter", "test filters") orelse &.{};
+        \\    const mod = b.createModule(.{
+        \\        .root_source_file = b.path("src/lib.zig"),
+        \\        .target = target,
+        \\    });
+        \\    const check_test = b.addTest(.{ .root_module = mod });
+        \\    b.step("check", "check").dependOn(&check_test.step);
+        \\    const t = b.addTest(.{ .root_module = mod, .filters = filters });
+        \\    const run = b.addRunArtifact(t);
+        \\    b.step("test", "test").dependOn(&run.step);
+        \\}
+        \\
+    ;
+    const lib_zig =
+        \\const std = @import("std");
+        \\
+        \\test "pass_one" {
+        \\    try std.testing.expectEqual(@as(u32, 2), 1 + 1);
+        \\}
+        \\
+        \\test "pass_contract" {
+        \\    try std.testing.expectEqual(@as(u32, 4), 2 + 2);
+        \\}
+        \\
+        \\test "fail_two" {
+        \\    try std.testing.expectEqual(@as(u32, 3), 1 + 1);
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/build.zig", .data = build_zig });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/lib.zig", .data = lib_zig });
+    try fixture_git(arena, repo, &.{ "init", "-q", "-b", "main" });
+    try fixture_git(arena, repo, &.{ "add", "." });
+    try fixture_git(arena, repo, &.{
+        "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--no-gpg-sign", "-qm", "base",
+    });
+    try fixture_git(arena, repo, &.{ "checkout", "-q", "-b", "lane" });
+
+    // Configure a fake plan command that substitutes {base} and emits filters + contracts JSON.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/checks.json",
+        .data = "{\"runners\":[{\"id\":\"check\",\"run\":[\"sh\",\"-c\",\"echo check-ok\"]}]," ++
+            "\"plan\":[\"sh\",\"-c\"," ++
+            "\"test \\\"$1\\\" = \\\"main\\\" && printf " ++
+            "'{\\\"filters\\\":[\\\"pass_one\\\"]," ++
+            "\\\"contracts\\\":[\\\"pass_contract\\\"]}\\n'\"," ++
+            "\"plan\",\"{base}\"]}\n",
+    });
+
+    var shell: ShellFixtureCatalog = .{ .arena = arena, .cwd = repo };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const checks_path = try std.fs.path.join(arena, &.{ repo, ".ymir", "checks.json" });
+    const opts: codemode.Options = .{
+        .stop = &stop,
+        .root = repo,
+        .log_dir = logs,
+        .checks = .{ .io = io, .files = &.{checks_path} },
+    };
+
+    // 1. steps{base="main"} with no filters derives filters and contracts from the plan command.
+    {
+        const res = try codemode.run(testing.allocator, arena, shell.catalog(),
+            \\local r = steps{base="main"}
+            \\assert(r.ok == true)
+            \\assert(#r.steps == 3)
+            \\assert(r.steps[3].command:find("-Dfilter=pass_one", 1, true) ~= nil)
+            \\assert(r.steps[3].command:find("-Dfilter=pass_contract", 1, true) ~= nil)
+            \\assert(r.filters_source == "plan")
+            \\assert(#r.filters == 2)
+            \\assert(r.filters[1] == "pass_one" and r.filters[2] == "pass_contract")
+            \\assert(r.text:find("from the plan: pass_one, pass_contract", 1, true) ~= nil)
+            \\return "derived_ok"
+        , opts);
+        errdefer std.debug.print("plan case 1: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqualStrings("derived_ok", res.text);
+    }
+
+    // 2. Explicit filters skip the plan command and keep today's result shape.
+    {
+        const res = try codemode.run(testing.allocator, arena, shell.catalog(),
+            \\local r = steps{filters={"pass_one"}, base="main"}
+            \\assert(r.ok == true)
+            \\assert(r.filters == nil and r.filters_source == nil)
+            \\assert(r.text:find("from the plan:", 1, true) == nil)
+            \\assert(r.steps[3].command:find("-Dfilter=pass_one", 1, true) ~= nil)
+            \\assert(r.steps[3].command:find("-Dfilter=pass_contract", 1, true) == nil)
+            \\return "explicit_ok"
+        , opts);
+        errdefer std.debug.print("plan case 2: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqualStrings("explicit_ok", res.text);
+    }
+
+    // 3. Plan command failure fails the tests step cleanly without losing check/fmt results.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/checks.json",
+        .data =
+        \\{
+        \\  "runners": [{"id": "check", "run": ["sh", "-c", "echo check-ok"]}],
+        \\  "plan": ["sh", "-c", "echo plan-boom >&2; exit 2"]
+        \\}
+        \\
+        ,
+    });
+    {
+        const res = try codemode.run(testing.allocator, arena, shell.catalog(),
+            \\local r = steps{base="main"}
+            \\assert(r.ok == false)
+            \\assert(r.failed == "tests")
+            \\assert(#r.steps == 3)
+            \\assert(r.steps[1].ok == true and r.steps[2].ok == true and r.steps[3].ok == false)
+            \\assert(r.text:find("plan", 1, true) ~= nil)
+            \\return "plan_fail_ok"
+        , opts);
+        errdefer std.debug.print("plan case 3: {s}\n", .{res.text});
+        try testing.expect(!res.failed);
+        try testing.expectEqualStrings("plan_fail_ok", res.text);
+    }
+}
+
 const StepsPolicyCatalog = struct {
     arena: Allocator,
     commands: std.ArrayList([]const u8) = .empty,

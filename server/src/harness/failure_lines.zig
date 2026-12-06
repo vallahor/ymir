@@ -17,6 +17,12 @@ pub const Block = struct {
     failed_tests: u32,
 };
 
+/// A `path:line` source location parsed from a compiler diagnostic or stack frame.
+pub const FileLine = struct {
+    path: []const u8,
+    line: u32,
+};
+
 const LocKind = enum { err, note };
 
 const LocMatch = struct {
@@ -240,6 +246,44 @@ fn leading_digits(s: []const u8) usize {
     return i;
 }
 
+/// Extracts a leading `path:line[:col]: ...` or Odin `path(line:col) ...` location.
+pub fn parse_file_line(trimmed: []const u8) ?FileLine {
+    if (std.mem.findScalar(u8, trimmed, '(')) |paren| {
+        if (paren > 0 and pathish(trimmed[0..paren])) {
+            const after_open = trimmed[paren + 1 ..];
+            const line_len = leading_digits(after_open);
+            if (line_len > 0 and line_len < after_open.len and after_open[line_len] == ':') {
+                const after_colon = after_open[line_len + 1 ..];
+                const col_len = leading_digits(after_colon);
+                const rest = after_colon[col_len..];
+                if (col_len > 0 and std.mem.startsWith(u8, rest, ") ")) {
+                    const line_num = std.fmt.parseInt(u32, after_open[0..line_len], 10) catch
+                        return null;
+                    if (line_num == 0) return null;
+                    return .{ .path = trimmed[0..paren], .line = line_num };
+                }
+            }
+        }
+    }
+
+    const search_from: usize = if (trimmed.len >= 2 and
+        std.ascii.isAlphabetic(trimmed[0]) and trimmed[1] == ':') 2 else 0;
+    const c1 = std.mem.findScalarPos(u8, trimmed, search_from, ':') orelse return null;
+    if (c1 == 0 or !pathish(trimmed[0..c1])) return null;
+    const after_c1 = trimmed[c1 + 1 ..];
+    const line_len = leading_digits(after_c1);
+    if (line_len == 0) return null;
+    var pos = c1 + 1 + line_len;
+    if (pos < trimmed.len and trimmed[pos] == ':') {
+        const col_len = leading_digits(trimmed[pos + 1 ..]);
+        if (col_len > 0) pos += 1 + col_len;
+    }
+    if (pos < trimmed.len and !std.mem.startsWith(u8, trimmed[pos..], ": ")) return null;
+    const line_num = std.fmt.parseInt(u32, after_c1[0..line_len], 10) catch return null;
+    if (line_num == 0) return null;
+    return .{ .path = trimmed[0..c1], .line = line_num };
+}
+
 /// Parses `path:line[:col]: (error|fatal error|note): msg` and Odin `path(line:col) Error: msg`.
 fn parse_loc_kind(trimmed: []const u8) ?LocMatch {
     // Odin: `path(line:col) Error: msg`
@@ -360,4 +404,21 @@ test "failure_lines: caps output at FAILURE_LINES_MAX" {
     const block = try parse_block(arena, buf.items);
     try testing.expectEqual(@as(u32, 60), block.errors);
     try testing.expectEqual(FAILURE_LINES_MAX, block.lines.len);
+}
+
+test "failure_lines: parse_file_line extracts compiler and stack trace locations" {
+    const comp = parse_file_line("server/src/a.zig:42:17: error: bad type").?;
+    try testing.expectEqualStrings("server/src/a.zig", comp.path);
+    try testing.expectEqual(@as(u32, 42), comp.line);
+
+    const trace = parse_file_line("src/foo.zig:10:5: 0x1004 in test.bar (test)").?;
+    try testing.expectEqualStrings("src/foo.zig", trace.path);
+    try testing.expectEqual(@as(u32, 10), trace.line);
+
+    const plain = parse_file_line("src/foo.zig:7").?;
+    try testing.expectEqualStrings("src/foo.zig", plain.path);
+    try testing.expectEqual(@as(u32, 7), plain.line);
+
+    try testing.expectEqual(@as(?FileLine, null), parse_file_line("Build Summary: 0/1"));
+    try testing.expectEqual(@as(?FileLine, null), parse_file_line("src/foo.zig:0: error: x"));
 }
