@@ -553,6 +553,21 @@ pub const in_place = struct {
         .name = "run_live",
         .sql = "CREATE INDEX run_live ON run (supervisor, created, id) WHERE " ++ RUN_LIVE_WHERE,
     };
+    /// project.db: the branch ledger (workers/branch_ledger.zig).
+    pub const branch: Object = .{ .name = "branch", .sql =
+        \\CREATE TABLE branch (run TEXT PRIMARY KEY, branch TEXT NOT NULL,
+        \\ tip TEXT NOT NULL DEFAULT '', ahead INTEGER NOT NULL DEFAULT 0,
+        \\ disposition TEXT NOT NULL CHECK(disposition IN
+        \\ ('merge_pending','merged','held_for_user','rejected','superseded')),
+        \\ by TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL,
+        \\ bundle TEXT NOT NULL DEFAULT '',
+        \\ verdict TEXT CHECK(verdict IS NULL OR verdict IN ('approve','changes')),
+        \\ verdict_run TEXT NOT NULL DEFAULT '', verdict_text TEXT NOT NULL DEFAULT '',
+        \\ reason TEXT NOT NULL DEFAULT '')
+    };
+    pub const branch_disposition: Object = .{ .name = "branch_disposition", .sql =
+        \\CREATE INDEX branch_disposition ON branch (disposition, at)
+    };
     /// project.db: the search index; only when SQLite has FTS5.
     pub const search_fts: Object = .{ .name = "search_fts", .sql =
         \\CREATE VIRTUAL TABLE search_fts USING fts5(title, body, terms, path, tokenize='unicode61 remove_diacritics 2', prefix='2 3')

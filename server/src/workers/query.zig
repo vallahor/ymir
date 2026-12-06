@@ -74,6 +74,7 @@ const From = enum {
     checks,
     projects,
     sessions,
+    branches,
 };
 const Field = enum {
     id,
@@ -152,6 +153,14 @@ const Field = enum {
     sessions,
     locked,
     project,
+    tip,
+    ahead,
+    disposition,
+    by,
+    bundle,
+    verdict_run,
+    verdict_text,
+    reason,
 };
 const entities = std.EnumArray(From, Entity).init(.{
     .runs = .{
@@ -309,6 +318,30 @@ const entities = std.EnumArray(From, Entity).init(.{
         .fields = &.{ .{ .name = .key, .kind = .text }, .{ .name = .value, .kind = .text } },
         .shown = &.{ .key, .value },
         .order = .{ .field = .key },
+    },
+    .branches = .{
+        .database = .project,
+        .table = "branch",
+        .fields = &.{
+            .{ .name = .run, .kind = .text },
+            .{ .name = .branch, .kind = .text },
+            .{ .name = .tip, .kind = .text },
+            .{ .name = .ahead, .kind = .integer },
+            .{ .name = .disposition, .kind = .text },
+            .{ .name = .by, .kind = .text },
+            .{ .name = .at, .kind = .integer },
+            .{ .name = .bundle, .kind = .text },
+            .{ .name = .verdict, .kind = .text },
+            .{ .name = .verdict_run, .kind = .text },
+            .{ .name = .verdict_text, .kind = .text },
+            .{ .name = .reason, .kind = .text },
+        },
+        .shown = &.{ .run, .branch, .ahead, .disposition, .verdict },
+        .order = .{ .field = .at, .descending = true },
+        .relations = &.{
+            .{ .name = .run, .target = .runs },
+            .{ .name = .verdict_run, .target = .runs },
+        },
     },
     .lessons = .{
         .database = .project,
@@ -573,7 +606,7 @@ fn scope(from: From, alias: []const u8, arena: Allocator) Allocator.Error!?[]con
         ),
         .kv => try arena.print("(instr({s}.key,'yw_')=0 OR EXISTS (SELECT 1 FROM tree " ++
             "WHERE substr(tree.id,1,3)='yw_' AND instr({s}.key,tree.id)>0))", .{ alias, alias }),
-        .messages, .session_settings, .settings, .lessons, .projects, .sessions => null,
+        .messages, .session_settings, .settings, .lessons, .projects, .sessions, .branches => null,
     };
 }
 
@@ -1020,6 +1053,7 @@ fn defaults(builder: *Builder, out: *Writer, where: std.json.ObjectMap) BuildErr
         .checks,
         .projects,
         .sessions,
+        .branches,
         => {},
     }
 }
@@ -1097,6 +1131,7 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
         .checks,
         .projects,
         .sessions,
+        .branches,
         => try sql.writer.print(" FROM {s}.\"{s}\" AS t", .{
             database_name(entity.database), entity.table,
         }),
@@ -1561,6 +1596,8 @@ fn read(
         }
         const empty_definition = switch (builder.from) {
             .lessons => "id,topic,title,symptom,cause,fix,paths,created,updated,verified_commit",
+            .branches => "run,branch,tip,ahead,disposition,by,at,bundle," ++
+                "verdict,verdict_run,verdict_text,reason",
             .reports, .checks => "run,at,data",
             .runs,
             .events,
@@ -3015,7 +3052,9 @@ test "query map: scope: each scoped entity's condition comes first in WHERE; a j
             .cwd = "/p",
         }, 0);
         switch (from) {
-            .settings, .lessons, .messages, .session_settings, .projects, .sessions => {
+            .settings, .lessons, .messages, .session_settings, .projects, .sessions,
+            .branches,
+            => {
                 try testing.expect(try scope(from, "t", arena) == null);
                 try testing.expect(std.mem.find(u8, built.sql, " WHERE 1 ORDER BY") != null);
             },
