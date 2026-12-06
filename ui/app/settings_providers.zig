@@ -227,7 +227,7 @@ pub const Providers = struct {
     /// Add-account inputs inside the Claude Subscription form.
     account_label_bytes: [settings_pool.ID_BYTES_MAX]u8 = @splat(0),
     account_label_len: u32 = 0,
-    account_token_bytes: [settings_pool.SECRET_BYTES_MAX]u8 = @splat(0),
+    account_token_bytes: [settings_pool.SECRET_BYTES_MAX + 1]u8 = @splat(0),
     account_token_len: u32 = 0,
     account_field_ids: [2]ymui.Id = @splat(.none),
 
@@ -274,6 +274,14 @@ pub const Providers = struct {
         providers.account_label_len = 0;
         @memset(&providers.account_token_bytes, 0);
         providers.account_token_len = 0;
+    }
+
+    /// Wipes in-memory secret buffers when Settings closes.
+    pub fn clear_secrets(providers: *Providers) void {
+        providers.clear_key();
+        providers.clear_account_fields();
+        providers.pool.clear_slot_secret();
+        if (!providers.pool.asked) providers.pool.clear_pending_secret();
     }
 
     fn clear_editor(providers: *Providers) void {

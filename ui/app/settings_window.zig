@@ -2300,3 +2300,19 @@ test "settings nav: open_page_row flashes target row for SET_FLASH_MS" {
     try std.testing.expect(!win.is_flashing("Fallback model", 1500));
     try std.testing.expect(!win.is_flashing("Default model", 1000 + SET_FLASH_MS));
 }
+
+test "settings window: closing Settings wipes token buffers" {
+    var palette: Palette = .{};
+    const fake_tok = "sk-ant-oat-fake-secret";
+    @memcpy(palette.providers.account_token_bytes[0..fake_tok.len], fake_tok);
+    palette.providers.account_token_len = fake_tok.len;
+    @memcpy(palette.providers.pool.slot_secret_bytes[0..fake_tok.len], fake_tok);
+    palette.providers.pool.slot_secret_len = fake_tok.len;
+
+    palette.close();
+
+    try std.testing.expectEqual(@as(u32, 0), palette.providers.account_token_len);
+    for (palette.providers.account_token_bytes) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    try std.testing.expectEqual(@as(u32, 0), palette.providers.pool.slot_secret_len);
+    for (palette.providers.pool.slot_secret_bytes) |b| try std.testing.expectEqual(@as(u8, 0), b);
+}
