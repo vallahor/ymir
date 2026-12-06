@@ -69,11 +69,17 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "plan=ID: another plan." },
     .{ "start", "start{task:string, " ++
         "kind?:\"code\"|\"fix\"|\"review\"|\"investigate\"|\"design\"|\"docs\"|\"integrate\", " ++
-        "agent?:\"worker\"|\"supervisor\", " ++
+        "role?:\"worker\"|\"reviewer\"|\"specialist\"|\"orchestrator\", " ++
+        "agent?:\"worker\"|\"supervisor\" (alias), " ++
         "step?:integer, of?:string, scout?|scout_skip?:string, plan?, " ++
         "name?:string (2-5 words), model?, effort?, " ++
-        "worktree?:boolean, lessons?} -> {run:string, text}: starts a worker or supervisor " ++
-        "(tools.worker start); a refusal raises." },
+        "worktree?:boolean, lessons?} -> {run:string, role:string, text}: alias for subagent " ++
+        "start (kind=\"review\" -> reviewer, agent=\"supervisor\" -> orchestrator); " ++
+        "a refusal raises." },
+    .{ "subagent", "subagent.code{} | .fix{} | .investigate{} | .design{} | .docs{} | " ++
+        ".review{of=} | .specialist{name=} | .worker{kind=} | .reviewer{of=} -> " ++
+        "{run:string, role:string, text}: starts a subagent with role derived from the verb. " ++
+        "Management: subagent.list{}, .status{id}, .msg{}, .cancel{id}, .wait{}." },
     .{ "done", "done{status:\"pass\"|\"issues\"|\"blocked\", summary:string, checks?:({cmd, exit}|{n, " ++
         "pass, note?})[], issues?, not_checked?, red_green?} -> {..., line}: your own work " ++
         "ends (report{}); it never closes a step." },

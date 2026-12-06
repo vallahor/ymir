@@ -375,7 +375,7 @@ fn end_text_write(
     const code: i64 = if (event.status == .failed) 1 else event.exit;
     try w.print(
         "[ymir_worker {s}] **{t}** (runId `{s}`, exit {d})",
-        .{ head, run.agent, event.run, code },
+        .{ head, run.role, event.run, code },
     );
     if (run.name.len != 0) try w.print(" {s}", .{run.name});
     if (run.state != .done and
@@ -488,7 +488,7 @@ pub fn nudge_text(
         "report_nudge\n" ++
         "Its turn ended without report{{}}; the host asked it once to call report{{}}. Next: " ++
         "wait for its end (it comes next), or steer or cancel it.\n\nLast text:\n{s}", .{
-        run.agent,
+        run.role,
         run.id,
         name_space,
         run.name,
@@ -500,11 +500,11 @@ pub fn nudge_text(
 pub fn down_text(gpa: std.mem.Allocator, run: *const Run) error{OutOfMemory}![]u8 {
     if (run.@"error".len == 0) return gpa.print(
         "[ymir down] {s} ({t}) ended: {t}",
-        .{ run.id, run.agent, run.state },
+        .{ run.id, run.role, run.state },
     );
     return gpa.print(
         "[ymir down] {s} ({t}) ended: {t} — {s}",
-        .{ run.id, run.agent, run.state, run.@"error" },
+        .{ run.id, run.role, run.state, run.@"error" },
     );
 }
 
@@ -903,7 +903,7 @@ pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
     var gated = run;
     // A reviewer is a read-only leaf: the run under review keeps its review at any level.
     const level = scheduler.actor.level_under(run.parent);
-    if (run.agent != .reviewer and level > actor_module.NEST_MAX) {
+    if (run.role != .reviewer and level > actor_module.NEST_MAX) {
         const text = std.mem.print(
             &scheduler.refused_buffer,
             "workers nest at most {d} levels: {s} is at level {d}",
@@ -1397,7 +1397,7 @@ fn plan_facts(scheduler: *Scheduler, arena: std.mem.Allocator, run: *const Run) 
         std.log.warn("workers: the plan progress of {s} was not read: {t}", .{ run.id, err });
         break :text "";
     };
-    if (run.agent == .reviewer or run.of.len > 0) {
+    if (run.role == .reviewer or run.of.len > 0) {
         const verdict = planner.review_verdict(db, run.id) catch |err| verdict: {
             std.log.warn("workers: the verdict of {s} was not read: {t}", .{ run.id, err });
             break :verdict null;
@@ -1456,7 +1456,7 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
     // A consultant's answer is its caller's tool result: the notice is read history, and
     // the ring still ends the caller's wait. A risk reviewer's answer is its parent's
     // verdict, which goes in the parent's own end notice.
-    const read = run.agent == .consultant or risk_review.is_reviewer(run);
+    const read = run.role == .consultant or risk_review.is_reviewer(run);
     const urgent = !read and try end_urgent(gpa, run);
     const watchers = try db_module.monitors_of(scheduler.db, gpa, run.id);
     defer {
@@ -2872,7 +2872,7 @@ test "workers scheduler limits: supervisors use own budget and never wait on wor
     const w1 = try s.start(try new_run("yw_w1", "sup:a", false));
     const w2 = try s.start(try new_run("yw_w2", "sup:a", false));
     var sup1_run = try new_run("yw_s1", "sup:a", false);
-    sup1_run.role = .supervisor;
+    sup1_run.role = .orchestrator;
     const s1 = try s.start(sup1_run);
     const w3 = try s.start(try new_run("yw_w3", "sup:a", false));
     try s.send(.tick);
@@ -2885,7 +2885,7 @@ test "workers scheduler limits: supervisors use own budget and never wait on wor
     // Supervisors have their own cap separate from worker slots.
     s.actor.config.supervisor_slots_max = 1;
     var sup2_run = try new_run("yw_s2", "sup:b", false);
-    sup2_run.role = .supervisor;
+    sup2_run.role = .orchestrator;
     const s2 = try s.start(sup2_run);
     try s.send(.tick);
     try testing.expectEqual(run_module.State.queued, s.actor.get(s2).state);
@@ -3039,7 +3039,7 @@ test "supervisor stall A1: reviewer end keeps the verdict from the plan" {
     defer scheduler.deinit();
     scheduler.options.state_root = root;
     var run = try new_run("yw_r", "sup:s1", false);
-    run.agent = .reviewer;
+    run.role = .reviewer;
     const reviewer = try scheduler.start(run);
     try scheduler.send(.{ .turn_ended = .{ .run = reviewer, .end = .{ .done = "Approved" } } });
     const mail = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 2);

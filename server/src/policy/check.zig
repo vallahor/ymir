@@ -47,7 +47,7 @@ pub const Call = struct {
 pub const RunFacts = struct {
     /// The run's own id: a child's name resolves to it.
     id: []const u8,
-    agent: run_module.Agent,
+    role: run_module.Role,
     /// Empty: the run has no model of its own.
     model: []const u8,
     worktree: bool,
@@ -617,7 +617,7 @@ fn run_spawn(
         return spawn_action(arena, "worker", caller_model, false);
     };
     const run_model = given(model) orelse given(run.model) orelse try runs.caller_model(arena);
-    return spawn_action(arena, @tagName(run.agent), run_model, run.worktree);
+    return spawn_action(arena, @tagName(run.role), run_model, run.worktree);
 }
 
 fn spawn_action(
@@ -3873,7 +3873,7 @@ test "coordination actions: coord gives the actions of the helper its verb names
     const rows = [_]RunFacts{
         .{
             .id = "yw_r",
-            .agent = .reviewer,
+            .role = .reviewer,
             .model = "p/claude-opus-4",
             .worktree = true,
             .state = .done,
@@ -3881,7 +3881,7 @@ test "coordination actions: coord gives the actions of the helper its verb names
         },
         .{
             .id = "yw_live",
-            .agent = .worker,
+            .role = .worker,
             .model = "p/claude-opus-4",
             .worktree = false,
             .state = .running,
@@ -4043,7 +4043,7 @@ test "coordination actions: a coord deny is the deny of the helper its verb name
     const rows = [_]RunFacts{
         .{
             .id = "yw_r",
-            .agent = .reviewer,
+            .role = .reviewer,
             .model = "p/claude-opus-4",
             .worktree = true,
             .state = .done,
@@ -4051,7 +4051,7 @@ test "coordination actions: a coord deny is the deny of the helper its verb name
         },
         .{
             .id = "yw_live",
-            .agent = .worker,
+            .role = .worker,
             .model = "p/claude-opus-4",
             .worktree = false,
             .state = .running,
@@ -4098,7 +4098,7 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
     const fixed: FixedRuns = .{ .model = "p/caller-model", .rows = &.{
         .{
             .id = "yw_r",
-            .agent = .reviewer,
+            .role = .reviewer,
             .model = "p/claude-opus-4",
             .worktree = true,
             .state = .done,
@@ -4106,7 +4106,7 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
         },
         .{
             .id = "yw_s",
-            .agent = .worker,
+            .role = .worker,
             .model = "p/claude-sonnet-4",
             .worktree = false,
             .state = .done,
@@ -4114,7 +4114,7 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
         },
         .{
             .id = "yw_live",
-            .agent = .worker,
+            .role = .worker,
             .model = "p/claude-opus-4",
             .worktree = false,
             .state = .running,
@@ -4122,7 +4122,7 @@ test "coordination actions: a resume is a spawn of the run's own agent, model an
         },
         .{
             .id = "yw_other",
-            .agent = .worker,
+            .role = .worker,
             .model = "p/claude-opus-4",
             .worktree = false,
             .state = .done,

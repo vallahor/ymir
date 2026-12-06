@@ -1438,7 +1438,7 @@ fn running_in(actor: *Actor, session: []const u8) u32 {
     var count: u32 = 0;
     for (0..actor.entries.items.len) |i| {
         const run = actor.get(@intCast(i));
-        if (run.state != .running or run.role == .supervisor) continue;
+        if (run.state != .running or run.role == .orchestrator) continue;
         if (std.mem.eql(u8, actor.session_of(@intCast(i)), session)) count += 1;
     }
     return count;
@@ -1455,7 +1455,7 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
     var running_supervisors: u32 = 0;
     for (actor.entries.items) |entry| {
         if (entry.run.state != .running) continue;
-        if (entry.run.role == .supervisor) {
+        if (entry.run.role == .orchestrator) {
             running_supervisors += 1;
         } else {
             running_workers += 1;
@@ -1475,7 +1475,7 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         }
         const session = actor.session_of(index);
         // The limit that holds the run, and its value: the status text names both.
-        const hold: struct { run_module.Held, u32 } = if (run.role == .supervisor)
+        const hold: struct { run_module.Held, u32 } = if (run.role == .orchestrator)
             (if (running_supervisors >= actor.config.supervisor_slots_max)
                 .{ .supervisor, actor.config.supervisor_slots_max }
             else
@@ -1525,7 +1525,7 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         entry.idle_notice_sent = false;
         entry.tick_ms = now_ms;
         run.attempts += 1;
-        if (run.role == .supervisor) {
+        if (run.role == .orchestrator) {
             running_supervisors += 1;
         } else {
             running_workers += 1;

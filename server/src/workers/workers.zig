@@ -1,6 +1,7 @@
 //! Workers: runs, the scheduler actor, mail and calls, claims, and plans with acceptance.
 
 pub const run = @import("run.zig");
+pub const subagent = @import("subagent.zig");
 pub const Actor = @import("actor.zig");
 pub const db = @import("db.zig");
 pub const Bus = @import("bus.zig");
@@ -28,6 +29,7 @@ pub const info = @import("info.zig");
 pub const typed_wait_harness = @import("typed_wait_harness.zig");
 
 test {
+    _ = subagent;
     _ = Bus;
     _ = pin;
     _ = Prep;

@@ -178,7 +178,7 @@ const entities = std.EnumArray(From, Entity).init(.{
             .{ .name = .step, .kind = .integer },
             .{ .name = .task, .kind = .text, .column = "data", .path = "$.task" },
             .{ .name = .model, .kind = .text, .column = "data", .path = "$.model" },
-            .{ .name = .agent, .kind = .text, .column = "data", .path = "$.agent" },
+            .{ .name = .agent, .kind = .text, .column = "data", .path = "$.role" },
             .{ .name = .cost, .kind = .real, .column = "data", .path = "$.cost" },
             .{ .name = .cost_reported, .kind = .real },
             .{ .name = .cost_estimate, .kind = .real },
@@ -2355,7 +2355,7 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
 fn worker_caller(caller: Caller) bool {
     return switch (caller.role) {
         .main, .oracle => false,
-        .worker, .reviewer, .consultant => true,
+        .orchestrator, .worker, .reviewer, .specialist, .consultant => true,
     };
 }
 
