@@ -2572,3 +2572,305 @@ test "workflow WF-5: dry_replay succeeds on inline pragma workflow with zero sid
     const steps = try journal.journal_load(rig.t.db, arena.allocator(), owner);
     try testing.expectEqual(@as(usize, 0), steps.len);
 }
+
+test "workflow WF-6: inline_local 2-stage delivery refuses bad verb or foreign caller" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const wf_id = "yw_0000000000000601";
+    const parent = "session:s1";
+    var wf = try make_workflow(
+        wf_id,
+        parent,
+        "wf6-inline-local",
+        \\local s1 = subagent.start{kind="code", task="implement feature"}
+        \\local s2 = subagent.start{kind="review", task="review " .. s1.patch}
+        \\return s1.patch .. ":" .. s2.verdict
+        ,
+    );
+    wf.exec_mode = .inline_local;
+    const wf_idx = try s.start(wf);
+
+    // Stage 1 yields inline without spawning any child run.
+    try testing.expectEqual(@as(usize, 0), rig.runners.spawned.items.len);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(?u32, 1), s.actor.get(wf_idx).inline_stage_seq);
+    try testing.expectEqual(
+        @as(?run_module.TaskKind, .code),
+        s.actor.get(wf_idx).inline_stage_verb,
+    );
+    try testing.expect(s.actor.get(wf_idx).inline_stage_key.len > 0);
+    const st1 = s.active_inline_stage(wf_id) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 1), st1.step_seq);
+    try testing.expectEqual(run_module.TaskKind.code, st1.kind);
+    try testing.expectEqualStrings("implement feature", st1.task);
+
+    // Tick and mail must never prematurely wake a sleeping inline-stage workflow.
+    rig.fake_clock.wall += 60_000;
+    try s.send(.tick);
+    try s.send(.{ .mail = .{ .run = wf_idx, .sender = parent, .reply_to = 0 } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(?u32, 1), s.actor.get(wf_idx).inline_stage_seq);
+
+    // Refuses missing workflow, foreign caller, and wrong verb; stage 1 stays open.
+    try testing.expectError(
+        error.NotFound,
+        s.deliver_inline_stage("yw_missing000000000", parent, .code, .{ .done = "{}" }, 11_000),
+    );
+    try testing.expectError(
+        error.NotOwner,
+        s.deliver_inline_stage(wf_id, "yw_foreign000000000", .code, .{ .done = "{}" }, 11_000),
+    );
+    try testing.expectError(
+        error.VerbMismatch,
+        s.deliver_inline_stage(wf_id, parent, .review, .{ .done = "{}" }, 11_000),
+    );
+    try testing.expectEqual(@as(?u32, 1), s.actor.get(wf_idx).inline_stage_seq);
+
+    // Deliver stage 1 -> deterministically advances to stage 2 with stage 1 result in Lua.
+    var r1 = try s.deliver_inline_stage(
+        wf_id,
+        parent,
+        .code,
+        .{ .done = "{\"patch\":\"p1\"}" },
+        11_000,
+    );
+    defer r1.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 0), rig.runners.spawned.items.len);
+    const st2 = switch (r1) {
+        .stage => |st| st,
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(u32, 2), st2.step_seq);
+    try testing.expectEqual(run_module.TaskKind.review, st2.kind);
+    try testing.expectEqualStrings("review p1", st2.task);
+    try testing.expectEqual(@as(?u32, 2), s.actor.get(wf_idx).inline_stage_seq);
+    try testing.expectEqual(
+        @as(?run_module.TaskKind, .review),
+        s.actor.get(wf_idx).inline_stage_verb,
+    );
+
+    // Deliver stage 2 -> completes workflow .done with combined result.
+    var r2 = try s.deliver_inline_stage(
+        wf_id,
+        parent,
+        .review,
+        .{ .done = "{\"verdict\":\"approved\"}" },
+        12_000,
+    );
+    defer r2.deinit(gpa);
+
+    switch (r2) {
+        .done => |out| try testing.expectEqualStrings("p1:approved", out),
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("p1:approved", s.actor.get(wf_idx).result);
+    try testing.expectEqual(@as(?u32, null), s.actor.get(wf_idx).inline_stage_seq);
+    try testing.expectEqual(@as(?run_module.TaskKind, null), s.actor.get(wf_idx).inline_stage_verb);
+    try testing.expectEqualStrings("", s.actor.get(wf_idx).inline_stage_key);
+    try testing.expect(s.active_inline_stage(wf_id) == null);
+
+    // Delivering after completion is refused.
+    try testing.expectError(
+        error.WorkflowNotLive,
+        s.deliver_inline_stage(wf_id, parent, .review, .{ .done = "{}" }, 13_000),
+    );
+}
+
+test "workflow WF-6: inline_local pragma and inline=false escape spawns child" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const wf_id = "yw_0000000000000602";
+    const parent = "session:s1";
+    // Leave exec_mode at default .subagents; pragma activates inline mode.
+    const wf = try make_workflow(
+        wf_id,
+        parent,
+        "wf6-pragma-escape",
+        \\--- inline=true
+        \\local s1 = subagent.start{kind="code", task="inline step 1"}
+        \\local child = subagent.start{
+        \\  kind="review",
+        \\  task="spawned review for " .. s1.tag,
+        \\  inline=false,
+        \\  scout_skip="workflow test",
+        \\}
+        \\local w = wait{ids={child.run}}
+        \\return s1.tag .. ":" .. w.runs[1].result
+        ,
+    );
+    const wf_idx = try s.start(wf);
+
+    // Stage 1 yields inline with zero spawned child runs.
+    try testing.expectEqual(@as(usize, 0), rig.runners.spawned.items.len);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(?u32, 1), s.actor.get(wf_idx).inline_stage_seq);
+    try testing.expectEqual(
+        @as(?run_module.TaskKind, .code),
+        s.actor.get(wf_idx).inline_stage_verb,
+    );
+
+    // Deliver stage 1 -> stage 2 uses inline=false, spawns a real child, returns .waiting.
+    var r1 = try s.deliver_inline_stage(
+        wf_id,
+        parent,
+        .code,
+        .{ .done = "{\"tag\":\"t1\"}" },
+        11_000,
+    );
+    defer r1.deinit(gpa);
+
+    try testing.expectEqual(Scheduler.InlineDeliverResult.waiting, r1);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(?u32, null), s.actor.get(wf_idx).inline_stage_seq);
+    try testing.expect(s.active_inline_stage(wf_id) == null);
+
+    // Finish the spawned child -> workflow wakes and completes .done.
+    const child_id = rig.runners.spawned.items[0];
+    const child_idx = s.actor.find(child_id).?;
+    try s.send(.{ .turn_ended = .{ .run = child_idx, .end = .{ .done = "child-ok" } } });
+
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("t1:child-ok", s.actor.get(wf_idx).result);
+}
+
+test "workflow WF-6: Run JSON roundtrip preserves exec_mode and active inline stage" {
+    const gpa = testing.allocator;
+
+    var original: Run = .{
+        .role = .workflow,
+        .exec_mode = .inline_background,
+        .inline_stage_seq = 3,
+        .inline_stage_verb = .review,
+    };
+    defer original.deinit(gpa);
+    try original.set(gpa, "id", "yw_0000000000000603");
+    try original.set(gpa, "inline_stage_key", "3:review:check");
+
+    const encoded = try original.encode(gpa);
+    defer gpa.free(encoded);
+
+    var decoded = try Run.decode(gpa, encoded);
+    defer decoded.deinit(gpa);
+
+    try testing.expectEqual(run_module.ExecMode.inline_background, decoded.exec_mode);
+    try testing.expectEqual(@as(?u32, 3), decoded.inline_stage_seq);
+    try testing.expectEqual(@as(?run_module.TaskKind, .review), decoded.inline_stage_verb);
+    try testing.expectEqualStrings("3:review:check", decoded.inline_stage_key);
+
+    // Legacy row missing new fields decodes cleanly to backward-compatible defaults.
+    var legacy = try Run.decode(gpa, "{\"id\":\"yw_legacy000000001\"}");
+    defer legacy.deinit(gpa);
+
+    try testing.expectEqual(run_module.ExecMode.subagents, legacy.exec_mode);
+    try testing.expectEqual(@as(?u32, null), legacy.inline_stage_seq);
+    try testing.expectEqual(@as(?run_module.TaskKind, null), legacy.inline_stage_verb);
+    try testing.expectEqualStrings("", legacy.inline_stage_key);
+}
+
+test "workflow WF-6: inline_background binds 1 solo actor and completes via mail" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const wf_id = "yw_0000000000000604";
+    const parent = "session:s1";
+    var wf = try make_workflow(
+        wf_id,
+        parent,
+        "wf6-inline-bg",
+        \\local s1 = subagent.start{kind="code", task="bg code stage"}
+        \\local s2 = subagent.start{kind="review", task="bg review " .. s1.out}
+        \\return s1.out .. "+" .. s2.verdict
+        ,
+    );
+    wf.exec_mode = .inline_background;
+    const wf_idx = try s.start(wf);
+
+    // Exactly 1 solo actor is bound and spawned (no per-stage subagents).
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+    const solo_id = s.inline_solo_actor(wf_id) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(rig.runners.spawned.items[0], solo_id);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(?u32, 1), s.actor.get(wf_idx).inline_stage_seq);
+
+    // Foreign caller is refused even in inline_background mode.
+    try testing.expectError(
+        error.NotOwner,
+        s.deliver_inline_stage(wf_id, "yw_foreign000000000", .code, .{ .done = "{}" }, 11_000),
+    );
+
+    // Solo actor delivers stage 1 -> stage 2 dispatched to same solo actor, zero extra spawns.
+    var r1 = try s.deliver_inline_stage(
+        wf_id,
+        solo_id,
+        .code,
+        .{ .done = "{\"out\":\"c1\"}" },
+        11_000,
+    );
+    defer r1.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+    const st2 = switch (r1) {
+        .stage => |st| st,
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(u32, 2), st2.step_seq);
+    try testing.expectEqual(run_module.TaskKind.review, st2.kind);
+    try testing.expectEqualStrings("bg review c1", st2.task);
+
+    // Solo actor received stage 2 dispatch mail.
+    {
+        var stmt = try rig.t.db.prepare(
+            "SELECT count(*) FROM mail WHERE recipient = ?1 AND sender = ?2",
+        );
+        defer stmt.finalize();
+        try stmt.bind_text(1, solo_id);
+        try stmt.bind_text(2, wf_id);
+        try testing.expect(try stmt.step());
+        try testing.expect(stmt.column_int(0) >= 1);
+    }
+
+    // Solo actor delivers stage 2 -> workflow finishes .done and parent receives completion mail.
+    var r2 = try s.deliver_inline_stage(
+        wf_id,
+        solo_id,
+        .review,
+        .{ .done = "{\"verdict\":\"pass\"}" },
+        12_000,
+    );
+    defer r2.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+    switch (r2) {
+        .done => |out| try testing.expectEqualStrings("c1+pass", out),
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("c1+pass", s.actor.get(wf_idx).result);
+
+    // Parent received completion mail (child_end notice).
+    {
+        var stmt = try rig.t.db.prepare(
+            "SELECT text FROM mail WHERE recipient = ?1 ORDER BY id DESC LIMIT 1",
+        );
+        defer stmt.finalize();
+        try stmt.bind_text(1, parent);
+        try testing.expect(try stmt.step());
+        const mail_text = stmt.column_text(0);
+        try testing.expect(std.mem.indexOf(u8, mail_text, wf_id) != null);
+        try testing.expect(std.mem.indexOf(u8, mail_text, "c1+pass") != null);
+    }
+}

@@ -712,6 +712,15 @@ pub const TaskKind = enum {
     }
 };
 
+/// Execution mode for a workflow run.
+pub const ExecMode = enum {
+    subagents,
+    inline_local,
+    inline_background,
+
+    pub const jsonParse = RowTagParser(ExecMode, .subagents).parse;
+};
+
 /// Subagent roles that a subagent start call can express.
 pub const SubagentRole = enum {
     worker,
@@ -1076,6 +1085,14 @@ pub const Run = struct {
     workflow_name: []const u8 = "",
     /// Durable workflow arguments as JSON (empty: none).
     workflow_args: []const u8 = "",
+    /// Execution mode for a workflow run (`role == .workflow`).
+    exec_mode: ExecMode = .subagents,
+    /// Active yielded inline stage journal sequence number (`null` when none).
+    inline_stage_seq: ?u32 = null,
+    /// Active yielded inline stage task kind (`null` when none).
+    inline_stage_verb: ?TaskKind = null,
+    /// Active yielded inline stage step key (empty when none).
+    inline_stage_key: []const u8 = "",
 
     const INFO = @typeInfo(Run).@"struct";
 
