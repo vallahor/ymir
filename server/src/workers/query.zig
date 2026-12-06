@@ -4,6 +4,7 @@ const sqlite = @import("../store/sqlite.zig");
 const Result = @import("../codemode/catalog.zig").Result;
 const Caller = @import("tools.zig").Caller;
 const planner = @import("planner.zig");
+const run_module = @import("run.zig");
 const backlog = @import("backlog.zig");
 const branch_ledger = @import("branch_ledger.zig");
 const created_paths = @import("created_paths.zig");
@@ -26,6 +27,7 @@ const Coded = enum {
     backlog_state,
     review_verdict,
     created_kind,
+    end_cause,
 
     fn names(coded: Coded) []const [:0]const u8 {
         return switch (coded) {
@@ -37,12 +39,13 @@ const Coded = enum {
             .backlog_state => @typeInfo(backlog.State).@"enum".field_names,
             .review_verdict => @typeInfo(branch_ledger.Verdict).@"enum".field_names,
             .created_kind => @typeInfo(created_paths.Kind).@"enum".field_names,
+            .end_cause => @typeInfo(run_module.EndCause).@"enum".field_names,
         };
     }
 
     fn is_text(coded: Coded) bool {
         return switch (coded) {
-            .backlog_kind, .backlog_state, .review_verdict, .created_kind => true,
+            .backlog_kind, .backlog_state, .review_verdict, .created_kind, .end_cause => true,
             .plan_state, .step_state, .entry_kind, .entry_verdict => false,
         };
     }
@@ -206,6 +209,13 @@ const entities = std.EnumArray(From, Entity).init(.{
             .{ .name = .id, .kind = .text },
             .{ .name = .name, .kind = .text },
             .{ .name = .state, .kind = .text },
+            .{
+                .name = .cause,
+                .kind = .text,
+                .column = "data",
+                .path = "$.cause",
+                .coded = .end_cause,
+            },
             .{ .name = .parent, .kind = .text },
             .{ .name = .supervisor, .kind = .text },
             .{ .name = .created, .kind = .integer },
@@ -3122,7 +3132,8 @@ const BAD = [_][2][]const u8{
         "settings, session_settings, kv, lessons, plans, steps, criteria, entries" },
     .{ "{\"from\":\"run\"}", "query: unknown entity run; entities: runs, events," },
     .{ "{\"from\":\"runs\",\"select\":[\"id\",\"cots\"]}", "query: unknown field cots in runs; " ++
-        "fields: id, name, state, parent, supervisor, created, ended, plan, step, task, model, " ++
+        "fields: id, name, state, cause, parent, supervisor, created, ended, plan, step, task, " ++
+        "model, " ++
         "agent, cost, cost_reported, cost_estimate, input, output, error, branch, worktree, " ++
         "answer; relations: plan.<field of plans>, parent.<field of runs>" },
     .{ "{\"from\":\"kv\",\"where\":{\"nope\":1}}", "query: unknown field nope in kv; " ++
@@ -3510,4 +3521,53 @@ test "query: runs exposes cost_reported and cost_estimate with null for unpriced
         rows_json,
         "{\"id\":\"yw_unk\",\"cost\":0,\"cost_reported\":0,\"cost_estimate\":null}",
     ) != null);
+}
+
+test "query: runs filters by cause and refuses an unknown cause name" {
+    var fixture: TestPlace = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.project.exec(
+        \\DROP TABLE run;
+        \\CREATE TABLE run (id TEXT PRIMARY KEY, parent TEXT NOT NULL,
+        \\ name TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
+        \\ created INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0,
+        \\ data TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', metadata TEXT,
+        \\ session TEXT NOT NULL DEFAULT '', supervisor TEXT NOT NULL DEFAULT '',
+        \\ plan TEXT NOT NULL DEFAULT '', step INTEGER NOT NULL DEFAULT 0);
+        \\INSERT INTO run (id, parent, state, created, data, supervisor)
+        \\ VALUES ('yw_q', 'sup:s1', 'failed', 1, '{"cause":"quota"}', 's1'),
+        \\        ('yw_d', 'sup:s1', 'done', 2, '{"cause":"done"}', 's1');
+    );
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const ok_args = try std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        "{\"from\":\"runs\",\"select\":[\"id\",\"cause\"],\"where\":{\"cause\":\"quota\"}}",
+        .{},
+    );
+    const ok = try run(fixture.place(.{ .id = "s1", .session = "s1", .cwd = "" }), arena, ok_args);
+    try testing.expect(!ok.failed);
+    try testing.expect(
+        std.mem.find(u8, ok.details_json, "{\"id\":\"yw_q\",\"cause\":\"quota\"}") != null,
+    );
+    try testing.expect(std.mem.find(u8, ok.details_json, "yw_d") == null);
+
+    const bad_args = try std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        "{\"from\":\"runs\",\"where\":{\"cause\":\"nope\"}}",
+        .{},
+    );
+    const bad = try run(
+        fixture.place(.{ .id = "s1", .session = "s1", .cwd = "" }),
+        arena,
+        bad_args,
+    );
+    try testing.expect(bad.failed);
+    try testing.expect(std.mem.find(u8, bad.text, "query: runs.cause is one of ") != null);
+    try testing.expect(std.mem.find(u8, bad.text, "quota") != null);
+    try testing.expect(std.mem.find(u8, bad.text, "got text \"nope\"") != null);
 }

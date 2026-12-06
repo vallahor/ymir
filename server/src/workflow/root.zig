@@ -5,7 +5,7 @@ pub const runtime = @import("runtime.zig");
 pub const cleanup = @import("cleanup.zig");
 
 /// Actions accepted by the `workflow` coordination tool and codemode helpers.
-pub const WorkflowAction = enum { run, @"resume" };
+pub const WorkflowAction = enum { run, @"resume", patch };
 
 test {
     _ = journal;
