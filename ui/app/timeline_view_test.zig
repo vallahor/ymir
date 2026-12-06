@@ -6308,3 +6308,184 @@ test "timeline vbar: wrapped text stays clear of the vertical scrollbar" {
         try testing.expect(saw_text);
     }
 }
+
+test "scroll-nest: tool output scrollbar excludes footer and clears content and timeline vbar" {
+    var out_lines: std.ArrayList(u8) = .empty;
+    defer out_lines.deinit(gpa);
+    for (1..41) |n| {
+        if (n > 1) try out_lines.append(gpa, '\n');
+        try out_lines.print(gpa, "line {d:0>2}: ", .{n});
+        for (0..60) |_| try out_lines.appendSlice(gpa, "ab ");
+    }
+    for ([_][2]f32{ .{ 1, 1 }, .{ 1, 2 }, .{ 2, 2 } }) |cfg| {
+        const scale = cfg[0];
+        const density = cfg[1];
+        var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+        defer f.deinit();
+        f.renderer.deinit();
+        var frame_metrics = ymui.metrics.Metrics.pixels(
+            .{ .width = 1000 * scale, .height = 460 * scale },
+            scale,
+        );
+        frame_metrics.density = density;
+        f.renderer = .init(gpa, frame_metrics);
+        f.lines = 23;
+        const arena = f.arena.allocator();
+        var items: std.ArrayList(u8) = .empty;
+        for (0..2) |m| {
+            if (m > 0) try items.append(arena, ',');
+            try items.print(
+                arena,
+                "{{\"id\":\"u{d}\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+                    "\"data\":{{\"text\":\"message {d}\"}}}}",
+                .{ m, m },
+            );
+        }
+        try items.print(
+            arena,
+            ",{{\"id\":\"t\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+                "\"data\":{{\"tool\":\"codemode\"," ++
+                "\"args\":{{\"code\":\"local a = 1\\ntext(a)\"}}," ++
+                "\"output\":{f},\"x-ymir/call_id\":\"c1\"}}}}",
+            .{std.json.fmt(out_lines.items, .{})},
+        );
+        for (0..16) |m| {
+            try items.print(
+                arena,
+                ",{{\"id\":\"after{d}\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+                    "\"data\":{{\"text\":\"after {d}\"}}}}",
+                .{ m, m },
+            );
+        }
+        const json = try arena.print("{{\"snapshot_seq\":1," ++
+            "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+            "\"items\":[{s}]}}", .{items.items});
+        try f.load(json);
+        _ = try f.frame();
+        _ = try f.frame();
+        const list_box = try tag_box(&f, "timeline");
+        // Wheel in the outer pane margin so it always scrolls the timeline, never tool_output.
+        const list_margin: ymui.metrics.Point = .{
+            .x = 4 * scale,
+            .y = list_box.y + list_box.height / 2,
+        };
+        // Scroll to the top so the tool group is visible, open it, then scroll to its output.
+        try f.renderer.push(.{ .wheel = .{
+            .position = list_margin,
+            .delta = .{ .x = 0, .y = -60 },
+        } });
+        _ = try f.frame();
+        _ = try f.frame();
+        try open_group(&f);
+        f.view.set_open(2, true);
+        _ = try f.frame();
+        _ = try f.frame();
+        var down_step: usize = 0;
+        while (down_step < 40) : (down_step += 1) {
+            if (f.ctx.find_tag("tool_output") != null and
+                f.ctx.find_tag("output_wrap") != null) break;
+            try f.renderer.push(.{ .wheel = .{
+                .position = list_margin,
+                .delta = .{ .x = 0, .y = 2 },
+            } });
+            _ = try f.frame();
+            _ = try f.frame();
+        }
+        _ = try f.frame();
+        _ = try f.frame();
+        try f.renderer.move_to(f.ctx, "tool_output");
+        _ = try f.frame();
+        _ = try f.frame();
+
+        const out_box = try tag_box(&f, "tool_output");
+        const vbar_box = try tag_box(&f, "vbar_thumb");
+        const out_vbar = try tag_box(&f, "output_vbar");
+        const wrap_box = try tag_box(&f, "output_wrap");
+        const all_box = try tag_box(&f, "output_all");
+        const copy_box = try tag_box(&f, "output_copy");
+        const vbar_grab_left = vbar_box.x - 3 * scale;
+
+        // 1. Output scrollbar and timeline scrollbar never share x.
+        try testing.expect(out_box.x + out_box.width <= vbar_grab_left);
+        try testing.expect(out_vbar.x + out_vbar.width < vbar_grab_left);
+        // 2. Footer controls stay clear of the timeline scrollbar and below output_vbar.
+        try testing.expect(wrap_box.x + wrap_box.width <= vbar_grab_left);
+        try testing.expect(all_box.x + all_box.width <= vbar_grab_left);
+        try testing.expect(copy_box.x + copy_box.width <= vbar_grab_left);
+        try testing.expect(out_vbar.y >= out_box.y);
+        try testing.expect(out_vbar.y + out_vbar.height <= out_box.y + out_box.height);
+        try testing.expect(out_vbar.y + out_vbar.height <= wrap_box.y);
+
+        // 3. Unwrapped output text is clipped to the left of output_vbar.
+        var clip_stack: [16]f32 = undefined;
+        var clip_depth: usize = 0;
+        var saw_out_text = false;
+        for (f.ctx.commands.items) |cmd| {
+            switch (cmd.kind) {
+                .scissor_start => {
+                    const right = cmd.box.x + cmd.box.width;
+                    clip_stack[clip_depth] = if (clip_depth > 0)
+                        @min(clip_stack[clip_depth - 1], right)
+                    else
+                        right;
+                    clip_depth += 1;
+                },
+                .scissor_end => clip_depth -|= 1,
+                .text => {
+                    if (cmd.box.y < out_box.y or cmd.box.y >= out_box.y + out_box.height) continue;
+                    saw_out_text = true;
+                    const visible_right = if (clip_depth > 0)
+                        @min(cmd.box.x + cmd.box.width, clip_stack[clip_depth - 1])
+                    else
+                        cmd.box.x + cmd.box.width;
+                    try testing.expect(visible_right <= out_vbar.x);
+                },
+                else => {},
+            }
+        }
+        try testing.expect(saw_out_text);
+
+        // 4. Wrapped output text wraps to the left of output_vbar.
+        try click(&f, wrap_box.center());
+        _ = try f.frame();
+        _ = try f.frame();
+        try f.renderer.move_to(f.ctx, "tool_output");
+        _ = try f.frame();
+        _ = try f.frame();
+        const w_out = try tag_box(&f, "tool_output");
+        const w_out_vbar = try tag_box(&f, "output_vbar");
+        var saw_wrapped = false;
+        for (f.ctx.commands.items) |cmd| {
+            if (cmd.kind != .text) continue;
+            if (cmd.box.y < w_out.y or cmd.box.y >= w_out.y + w_out.height) continue;
+            saw_wrapped = true;
+            try testing.expect(cmd.box.x + cmd.box.width <= w_out_vbar.x);
+        }
+        try testing.expect(saw_wrapped);
+
+        // 5. Partial tool output (1 visible line above footer): output_vbar stays inside card.
+        var step: usize = 0;
+        while (step < 40) : (step += 1) {
+            const cur = try tag_box(&f, "tool_output");
+            if (cur.height <= 32 * scale) break;
+            try f.renderer.push(.{ .wheel = .{
+                .position = list_margin,
+                .delta = .{ .x = 0, .y = 1 },
+            } });
+            _ = try f.frame();
+            _ = try f.frame();
+        }
+        const short_out = try tag_box(&f, "tool_output");
+        try testing.expect(short_out.height <= 32 * scale);
+        try f.renderer.move_to(f.ctx, "tool_output");
+        _ = try f.frame();
+        _ = try f.frame();
+        if (f.ctx.find_tag("output_vbar")) |id| {
+            const short_vbar = f.ctx.box_of(id) orelse return error.BoxNotFound;
+            const short_wrap = try tag_box(&f, "output_wrap");
+            try testing.expect(short_vbar.y >= short_out.y);
+            try testing.expect(short_vbar.y + short_vbar.height <= short_out.y + short_out.height);
+            try testing.expect(short_vbar.y + short_vbar.height <= short_wrap.y);
+        }
+    }
+}
