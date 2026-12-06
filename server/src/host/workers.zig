@@ -279,7 +279,6 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
     );
     serve(project);
     start_pending(h);
-    host.net_driver.on_project_open(h, index);
     return true;
 }
 
@@ -543,7 +542,6 @@ pub fn on_bell(h: *Host) void {
         if (project.open) serve(project);
     }
     start_pending(h);
-    host.net_driver.on_poke(h);
 }
 
 /// The slice: timers and wait timeouts end, waiting preparations start, and the rows are
@@ -562,7 +560,6 @@ pub fn on_slice(h: *Host) void {
         purge_ended(project);
     }
     start_pending(h);
-    host.net_driver.on_poke(h);
     arm_slice(h);
 }
 
@@ -789,7 +786,6 @@ fn open_plugins(h: *Host, project: *Project, root: []const u8) void {
 fn publish_update(context: *anyopaque, run: *const Run, session: []const u8) void {
     const project: *Project = @ptrCast(@alignCast(context));
     const h = project.h;
-    if (run.state.terminal()) host.net_driver.on_worker_terminal(h, project.index);
     if (session.len == 0) return;
     var arena_state: std.heap.ArenaAllocator = .init(h.gpa);
     defer arena_state.deinit();

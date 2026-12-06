@@ -19,7 +19,6 @@ const Policy = @import("../policy/layers.zig").Policy;
 const limit_module = @import("../workers/limit.zig");
 const Procs = @import("../harness/procs.zig");
 const Searcher = @import("../search/backends.zig");
-const nets = @import("../nets/root.zig");
 const codec = @import("../wire/codec.zig");
 const test_options = @import("test_options");
 

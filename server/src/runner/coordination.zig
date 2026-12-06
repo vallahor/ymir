@@ -56,7 +56,6 @@ const look_module = @import("../workers/look.zig");
 const link_module = @import("../workers/link.zig");
 const resume_note = @import("../workers/resume_note.zig");
 const focus_age_text = @import("../agent/focus.zig").age_text;
-const nets = @import("../nets/root.zig");
 
 gpa: Allocator,
 io: std.Io,
@@ -687,14 +686,6 @@ fn look_result(
     const given = input.object.get("id") orelse std.json.Value.null;
     const id = if (given == .string) given.string else "";
     if (id.len == 0) return .{ .text = "worker_look result: which worker (id)?", .failed = true };
-    if (std.mem.startsWith(u8, id, Coordinator.NET_PREFIX)) {
-        const found_id = coordination.resolve_run_id(arena, id) catch |err|
-            return failed(arena, "worker", err);
-        if (found_id) |run_id| {
-            if (try coordination.admit_peer_run(arena, run_id)) |denied| return denied;
-        }
-        return refused(arena, "worker: no worker {s}", .{id});
-    }
     const found = coordination.run_state(arena, id) catch |err| return failed(arena, "worker", err);
     if (found.state == null) return refused(arena, "worker: no worker {s}", .{id});
     if (try coordination.admit_peer_run(arena, found.id)) |denied| return denied;
@@ -854,8 +845,6 @@ const MsgArgs = struct {
     direct: bool = false,
     /// A repeat with the same request id sends nothing (docs/workers.md, decision 11).
     request_id: []const u8 = "",
-    /// The inbox place of a net run; `to` is "net_<run>" (docs/workers.md, "Inbox").
-    place: []const u8 = "",
 };
 
 fn native_msg(
@@ -937,17 +926,6 @@ fn msg(
         .text = "msg: the text is empty",
         .failed = true,
     };
-    // A net run is no run of the workers: the coordinator puts the token, and the host's
-    // bell wakes its net driver.
-    if (args.place.len > 0 or std.mem.startsWith(u8, args.to, "net_nr_")) {
-        const put = try coordination.coordinator.helper_msg(arena, .{
-            .to = args.to,
-            .text = args.text.string,
-            .place = args.place,
-        });
-        if (!put.failed) coordination.ring_of(requests.SCHEDULER_BELL);
-        return put;
-    }
     if (args.reply == 0) {
         const given = if (args.to.len != 0) args.to else "supervisor";
         args.to = (coordination.msg_recipient(arena, given) catch |err|
@@ -1516,7 +1494,6 @@ fn start(
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
     const start_fields = @import("../codemode/start_fields.zig");
-    if (try coordination.start_net(arena, args_json)) |result| return result;
     if (try start_fields.unknown(arena, .coordination, args_json)) |refusal| {
         return .{ .text = refusal, .failed = true };
     }
@@ -1565,58 +1542,6 @@ fn start(
     if (result.failed) return result;
     const started = try read_details(Started, arena, result.details_json) orelse return result;
     return with_text(arena, result, .{ .started = .{ .run = started.run, .text = result.text } });
-}
-
-/// start{net=<markdown>, tokens?}: a net run under the caller (docs/workers.md, "Nets"); the
-/// bell wakes the host's net driver. null: the arguments give no net.
-fn start_net(
-    coordination: *Coordination,
-    arena: Allocator,
-    args_json: []const u8,
-) Allocator.Error!?catalog_module.Result {
-    const fields = parse_args(std.json.Value, arena, args_json) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    if (fields != .object) return null;
-    const net = fields.object.get("net");
-    const strategy = fields.object.get("net_strategy");
-    if (net == null and strategy == null) return null;
-    switch (coordination.coordinator.caller.role) {
-        .consultant => return .{
-            .text = "worker start: a consultant starts and commands no workers",
-            .failed = true,
-        },
-        .reviewer => return .{ .text = REVIEWER_STARTS, .failed = true },
-        .oracle => return .{
-            .text = "worker start: an oracle only answers the workers' calls; " ++
-                "the main session starts workers",
-            .failed = true,
-        },
-        .main, .orchestrator, .worker, .specialist => {},
-    }
-    const start_fields = @import("../codemode/start_fields.zig");
-    const form: start_fields.NetForm = if (net != null) .net else .net_strategy;
-    if (try start_fields.net_problem(arena, form, fields.object.keys())) |problem| {
-        return .{ .text = problem, .failed = true };
-    }
-    const tokens = fields.object.get("tokens") orelse .null;
-    const result = switch (form) {
-        .net => if (net.? == .string)
-            try coordination.coordinator.net_start(arena, net.?.string, tokens)
-        else
-            return .{ .text = "start: net is the markdown text of a net", .failed = true },
-        .net_strategy => try coordination.coordinator.net_strategy_start(
-            arena,
-            strategy.?,
-            tokens,
-        ),
-    };
-    if (result.failed) return result;
-    coordination.ring_of(requests.SCHEDULER_BELL);
-    const started = try read_details(Started, arena, result.details_json) orelse return result;
-    const details: ForwardDetails = .{ .started = .{ .run = started.run, .text = result.text } };
-    return try with_text(arena, result, details);
 }
 
 const LESSONS_ABOUT_BYTES_MAX = @import("../lessons/store.zig").ABOUT_MAX;
@@ -2687,48 +2612,6 @@ fn wait_helper(
         };
         // After mail woke a wait, the later runs give their status without a wait.
         const view: WorkerView = if (outcome.event == null) .wait else .status;
-        if (std.mem.startsWith(u8, id, Coordinator.NET_PREFIX)) {
-            const until_ms = if (view == .wait) deadline orelse admitted_ms +| wait_ms else 0;
-            const net = coordination.wait_net(arena, id, until_ms, stop) catch |err|
-                switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return .{
-                        .text = try arena.print("wait failed: {t}", .{err}),
-                        .failed = true,
-                    },
-                };
-            const state = switch (net) {
-                .steered => return .{ .text = STEER_NOTE, .failed = true },
-                .missing => return .{
-                    .text = try arena.print("worker: no net run {s}", .{
-                        id[Coordinator.NET_PREFIX.len..],
-                    }),
-                    .failed = true,
-                },
-                .found => |state| state,
-            };
-            const receipt = try coordination.coordinator.net_worker(arena, id, false);
-            if (receipt.failed) return receipt;
-            const end = net_ended(state);
-            if (end) any_ended = true;
-            const shown = if (end) receipt.text else try arena.print(
-                "{s}\n\nNo end after {d} s: you get a message when it ends.",
-                .{ receipt.text, @divTrunc(wait_ms, 1000) },
-            );
-            const word: []const u8 = if (end) "ended" else "timeout";
-            if (index > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
-            std.json.Stringify.value(id, .{}, &out.writer) catch return error.OutOfMemory;
-            out.writer.writeByte(':') catch return error.OutOfMemory;
-            std.json.Stringify.value(.{
-                .id = id,
-                .state = word,
-                .status = word,
-                .net_state = @tagName(state),
-                .text = shown,
-            }, .{}, &out.writer) catch return error.OutOfMemory;
-            text.writer.print("{s}\n", .{shown}) catch return error.OutOfMemory;
-            continue;
-        }
         const ended = if (view == .status)
             coordination.run_state(arena, id) catch |err| return failed(arena, "wait", err)
         else
@@ -3040,16 +2923,6 @@ fn read_worker_look(
     const caller = coordination.coordinator.caller.id;
     const columns = "SELECT data, answer FROM run ";
     const all = args.id.len == 0;
-    if (!all and std.mem.startsWith(u8, args.id, Coordinator.NET_PREFIX)) {
-        const found_id = try coordination.resolve_run_id(arena, args.id);
-        if (found_id) |run_id| {
-            if (try coordination.admit_peer_run(arena, run_id)) |denied| return denied;
-        }
-        return .{
-            .text = try arena.print("worker: no worker {s}", .{args.id}),
-            .failed = true,
-        };
-    }
     var statement = try coordination.db.prepare(if (all)
         columns ++ "WHERE parent = ?1 AND state IN ('running', 'sleeping') " ++
             "ORDER BY created, id LIMIT ?2"
@@ -4019,19 +3892,6 @@ fn worker(
         .text = "worker cancel: a consultant starts and commands no workers",
         .failed = true,
     };
-    // A net run is an actor too: status and cancel take its "net_<run>" address.
-    if (std.mem.startsWith(u8, id, Coordinator.NET_PREFIX)) {
-        if (!args.cancel) {
-            const found_id = coordination.resolve_run_id(arena, id) catch |err|
-                return failed(arena, "worker", err);
-            if (found_id) |run_id| {
-                if (try coordination.admit_peer_run(arena, run_id)) |denied| return denied;
-            }
-        }
-        const result = try coordination.coordinator.net_worker(arena, id, args.cancel);
-        if (args.cancel and !result.failed) coordination.ring_of(requests.SCHEDULER_BELL);
-        return result;
-    }
     const worker_name = @import("../workers/worker_name.zig");
     const new_name: ?[]const u8 = if (args.cancel or act_model) null else if (args.name) |given|
         try worker_name.standard(arena, given) orelse return .{
@@ -5539,164 +5399,27 @@ fn coordination_script_text_in(
     return result.text;
 }
 
-const NET_RUN_SCRIPT = NET_INBOX_TEXT ++
-    \\local function t(v) if type(v) == "table" then return v.text end return v end
-    \\local r = start{net = net, tokens = {job = {"first"}}}
-    \\local out = {t(r), t(worker{id = r.run}), t(worker{id = r.run, cancel = true}),
-    \\  t(worker{id = r.run}), select(2, pcall(worker, {id = r.run, cancel = true})),
-    \\  select(2, pcall(worker, {id = "net_nr_none"}))}
-    \\local text = table.concat(out, "\n--\n")
-    \\return (text:gsub(r.run:sub(5), "RUN"):gsub("digest=%x+", "digest=D"))
-;
-
-/// A script prefix: `net` holds the text of a net with one inbox place.
-const NET_INBOX_TEXT = "local net = [[\n" ++ NET_INBOX_MD ++ "]]\n";
-
-/// The markdown text of a net with one inbox place.
-const NET_INBOX_MD =
-    \\# net inbox
-    \\
-    \\## Purpose
-    \\
-    \\Take jobs by message.
-    \\
-    \\## Places
-    \\
-    \\| place | capacity | note |
-    \\|---|---|---|
-    \\| job | 1 | a job |
-    \\| done | - | - |
-    \\
-    \\## Inbox
-    \\
-    \\| place | note |
-    \\|---|---|
-    \\| job | the job text |
-    \\
-    \\## Transitions
-    \\
-    \\| transition | in | out | handler | note |
-    \\|---|---|---|---|---|
-    \\| finish | job | done | lua | - |
-    \\
-;
-
-// no reference test: a named net strategy is new (docs/workers.md, "Strategies")
-test "runner coordination: net_strategy starts a project net and refuses bad names and tokens" {
-    const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(testing.io, ".ymir/nets");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/nets/inbox.md", .data = NET_INBOX_MD });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/nets/other.md", .data = "x" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/nets/Not a name.md", .data = "x" });
-    var memory: std.heap.ArenaAllocator = .init(gpa);
-    defer memory.deinit();
-    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", memory.allocator());
-    const text = try coordination_script_text_in(gpa, memory.allocator(), root,
-        \\local function t(v) if type(v) == "table" then return v.text end return v end
-        \\local r = start{net_strategy = "inbox", tokens = {job = {"first"}}}
-        \\local out = {t(r), t(worker{id = r.run}),
-        \\  select(2, pcall(start, {net_strategy = "nope"})),
-        \\  select(2, pcall(start, {net_strategy = "../inbox"})),
-        \\  select(2, pcall(start, {net_strategy = 1})),
-        \\  select(2, pcall(start, {net_strategy = "inbox", tokens = {job = "a"}})),
-        \\  select(2, pcall(start, {net_strategy = "inbox", task = "t"}))}
-        \\local text = table.concat(out, "\n--\n")
-        \\return (text:gsub(r.run:sub(5), "RUN"):gsub("digest=%x+", "digest=D"))
+test "runner coordination: start refuses removed net fields with generic start refusal" {
+    const fields = "task, kind, agent, step, plan, of, scout, scout_skip, name, model, " ++
+        "effort, worktree, lessons";
+    try expect_coordination_refusal(
+        .main,
+        \\return select(2, pcall(start, {net = "# x\n## Places\n- a\n"}))
+    ,
+        "start: unknown field net; task is required; fields: " ++ fields,
     );
-    const bad_name = "start: net_strategy is a name of a-z, 0-9, _ and -, at most 64 bytes: " ++
-        "start{net_strategy=\"lane\"}";
-    try testing.expectEqualStrings(
-        "Started net_RUN; its end comes as mail. worker{id=\"net_RUN\"}: status; " ++
-            "cancel=true: stop.\n" ++
-            "net RUN (inbox) state=running digest=D places={job=1, done=0} open=0" ++
-            "\n--\n" ++
-            "net RUN (inbox) state=running digest=D places={job=1, done=0} open=0" ++
-            "\n--\n" ++
-            "start: no net strategy \"nope\"; known: inbox, other" ++
-            "\n--\n" ++ bad_name ++ "\n--\n" ++ bad_name ++ "\n--\n" ++
-            "start: tokens is a table of place names, each a list of strings, numbers or " ++
-            "booleans: tokens={job={\"first\"}}" ++
-            "\n--\n" ++
-            "start: unknown field task; fields: net_strategy, tokens",
-        text,
-    );
-    try expect_coordination_refusal(.main,
+    try expect_coordination_refusal(
+        .main,
         \\return select(2, pcall(start, {net_strategy = "lane"}))
-    , "start: no net strategy \"lane\"; known: none; a project strategy is " ++
-        ".ymir/nets/NAME.md");
-}
-
-// no reference test: a net run as an actor is new (docs/workers.md, "Nets")
-test "runner coordination: a net run starts under the caller, shows status and cancels" {
-    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer memory.deinit();
-    const text = try coordination_script_text(
-        testing.allocator,
-        memory.allocator(),
-        NET_RUN_SCRIPT,
+    ,
+        "start: unknown field net_strategy; task is required; fields: " ++ fields,
     );
-    try testing.expectEqualStrings(
-        "Started net_RUN; its end comes as mail. worker{id=\"net_RUN\"}: status; " ++
-            "cancel=true: stop.\n" ++
-            "net RUN (inbox) state=running digest=D places={job=1, done=0} open=0" ++
-            "\n--\n" ++
-            "net RUN (inbox) state=running digest=D places={job=1, done=0} open=0" ++
-            "\n--\n" ++
-            "Done: cancel net_RUN." ++
-            "\n--\n" ++
-            "net RUN (inbox) state=stopped digest=D places={job=1, done=0} open=0" ++
-            "\n--\n" ++
-            "worker cancel: the net run RUN is stopped; nothing to cancel" ++
-            "\n--\n" ++
-            "worker: no net run nr_none",
-        text,
+    try expect_coordination_refusal(
+        .main,
+        \\return select(2, pcall(msg, {to = "w1", place = "done", text = "hi"}))
+    ,
+        "msg: unknown field place; fields: to, text, call, reply, urgent",
     );
-}
-
-// no reference test: a wait on a net run is new (docs/workers.md, "Start, msg, wait and plan")
-test "runner coordination: wait on a net run gives its end, a timeout or no run" {
-    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer memory.deinit();
-    const script = NET_INBOX_TEXT ++
-        \\local r = start{net = net, tokens = {job = {"first"}}}
-        \\local first = wait{ids = {r.run}, seconds = 0}[r.run]
-        \\worker{id = r.run, cancel = true}
-        \\local second = wait{ids = {r.run}}[r.run]
-        \\local out = {first.id, first.state, first.status, first.net_state, first.text,
-        \\  second.state, second.net_state, second.text,
-        \\  select(2, pcall(wait, {ids = {"net_nr_none"}}))}
-        \\local text = table.concat(out, "\n--\n")
-        \\return (text:gsub(r.run:sub(5), "RUN"):gsub("digest=%x+", "digest=D"))
-    ;
-    const text = try coordination_script_text(testing.allocator, memory.allocator(), script);
-    try testing.expectEqualStrings(
-        "net_RUN\n--\ntimeout\n--\ntimeout\n--\nrunning\n--\n" ++
-            "net RUN (inbox) state=running digest=D places={job=1, done=0} open=0" ++
-            "\n\nNo end after 0 s: you get a message when it ends." ++
-            "\n--\nended\n--\nstopped\n--\n" ++
-            "net RUN (inbox) state=stopped digest=D places={job=1, done=0} open=0" ++
-            "\n--\n" ++
-            "worker: no net run nr_none",
-        text,
-    );
-}
-
-test "runner coordination: a net start refuses worker fields, a bad net and bad tokens" {
-    try expect_coordination_refusal(.main,
-        \\return select(2, pcall(start, {net = "x", task = "t"}))
-    , "start: unknown field task; fields: net, tokens");
-    try expect_coordination_refusal(.main,
-        \\return select(2, pcall(start, {net = 1}))
-    , "start: net is the markdown text of a net");
-    try expect_coordination_refusal(.main,
-        \\return select(2, pcall(start, {net = "x", tokens = {job = "a"}}))
-    , "start: tokens is a table of place names, each a list of strings, numbers or " ++
-        "booleans: tokens={job={\"first\"}}");
-    try expect_coordination_refusal(.reviewer,
-        \\return select(2, pcall(start, {net = "x"}))
-    , "start refused: a reviewer starts no workers; it reviews and reports");
 }
 
 fn expect_coordination_refusal(
@@ -5762,8 +5485,7 @@ test "runner coordination: reference start with no name checks the task type" {
         \\return select(2, pcall(start, {task = {}}))
     , "start refused: bad arguments (UnexpectedToken); start{task, kind?, agent?, step?, " ++
         "of?, scout or " ++
-        "scout_skip, name?, model?, effort?, worktree?, policy?, lessons?} or start{net, " ++
-        "tokens?} or start{net_strategy, tokens?} (a net run)");
+        "scout_skip, name?, model?, effort?, worktree?, policy?, lessons?}");
 }
 
 test "runner coordination: reference review checks the verdict before its type" {
@@ -7382,11 +7104,6 @@ fn resolve_run_id(
     arena: Allocator,
     name: []const u8,
 ) db_module.Error!?[]const u8 {
-    if (std.mem.startsWith(u8, name, Coordinator.NET_PREFIX)) {
-        const place = coordination.coordinator.query_place();
-        if ((try worker_query.net_owner(place, arena, name)) == null) return null;
-        return name;
-    }
     var statement = try coordination.db.prepare("SELECT id FROM run WHERE id = ?1 OR " ++
         "(name = ?1 AND parent = ?2) ORDER BY id = ?1 DESC, created DESC LIMIT 1");
     defer statement.finalize();
@@ -7767,49 +7484,6 @@ fn poll_run_wait(
         return try coordination.run_state(arena, waiting.name);
     }
     return null;
-}
-
-/// What a wait on a net run found: its state at its end or at the deadline, no such run,
-/// or a steer message that ends the wait.
-const NetWait = union(enum) { found: nets.store.RunState, missing, steered };
-
-/// The polls of one net wait at most: a bell ring can end a slice early, so the deadline
-/// alone does not bound the loop.
-const NET_WAIT_POLLS_MAX: u32 = 4 * (24 * 3600 * 1000 / WAIT_SLICE_MS);
-
-/// A failed, stopped or ended net run fires nothing more: its owner got the end notice.
-fn net_ended(state: nets.store.RunState) bool {
-    return switch (state) {
-        .failed, .stopped, .ended => true,
-        .running, .paused => false,
-    };
-}
-
-/// Waits until net run `address` ("net_<run>") ends, `until_ms` (wall clock) passes, the
-/// codemode run stops or a steer message comes. The host's net driver moves the run; the
-/// state is read again each slice.
-fn wait_net(
-    coordination: *Coordination,
-    arena: Allocator,
-    address: []const u8,
-    until_ms: i64,
-    stop: *const std.atomic.Value(bool),
-) (FailError || nets.store.Error)!NetWait {
-    std.debug.assert(std.mem.startsWith(u8, address, Coordinator.NET_PREFIX));
-    var scratch: std.heap.ArenaAllocator = .init(arena);
-    defer scratch.deinit();
-    var state: nets.store.RunState = .running;
-    for (0..NET_WAIT_POLLS_MAX) |_| {
-        _ = scratch.reset(.retain_capacity);
-        state = try coordination.coordinator.net_state(scratch.allocator(), address) orelse
-            return .missing;
-        if (net_ended(state)) return .{ .found = state };
-        if (try coordination.steer_pending()) return .steered;
-        const left = until_ms -| coordination.clock.wall_ms();
-        if (left <= 0 or stop.load(.acquire)) return .{ .found = state };
-        _ = coordination.bell.wait(coordination.io, @min(left, WAIT_SLICE_MS));
-    }
-    return .{ .found = state };
 }
 
 fn wait_notice(arena: Allocator, row: *const db_module.Mail) Allocator.Error![]const u8 {
@@ -15217,340 +14891,6 @@ test "peer: S1 wait refuses a run of a locked session and allows an open session
     try testing.expect(std.mem.find(u8, unlocked_wait.text, "secret-locked-answer") != null);
 }
 
-test "peer: S1 net run wait and worker refuse a locked session and allow an open session" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var memory: std.heap.ArenaAllocator = .init(gpa);
-    defer memory.deinit();
-    const arena = memory.allocator();
-
-    for ([_][]const u8{
-        "repo/.ymir/local/sessions/s_one",
-        "repo/.ymir/local/sessions/s_two",
-        "repo/.ymir/local/sessions/s_three",
-        "global",
-    }) |rel| try tmp.dir.createDirPath(io, rel);
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "repo/.ymir/local/sessions/s_two/settings.json",
-        .data = "{\"cross_read\":\"locked\"}",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "global/settings.json",
-        .data = "{}",
-    });
-
-    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const root = try std.fs.path.join(arena, &.{ base, "repo" });
-    const project_db = try std.fs.path.joinZ(arena, &.{ root, ".ymir", "local", "project.db" });
-    const planner_db = try std.fs.path.joinZ(arena, &.{ root, ".ymir", "local", "planner.db" });
-    const global_file = try std.fs.path.join(arena, &.{ base, "global", "settings.json" });
-
-    var time: clock_module.FakeClock = .{};
-    var coordination: Coordination = undefined;
-    try coordination.open(gpa, io, time.clock(), .{
-        .project_db = project_db,
-        .planner_db = planner_db,
-        .caller = .{ .id = "sup:s_one", .session = "s_one", .cwd = root },
-        .root = root,
-        .global_settings = global_file,
-    });
-    defer coordination.deinit();
-
-    try db_module.run_put(coordination.db, gpa, &.{
-        .id = "yw_two",
-        .parent = "sup:s_two",
-        .state = .done,
-    }, "s_two", "worker-of-locked-session");
-    try db_module.run_put(coordination.db, gpa, &.{
-        .id = "yw_three",
-        .parent = "sup:s_three",
-        .state = .done,
-    }, "s_three", "worker-of-open-session");
-
-    const seed = struct {
-        fn start_stopped(
-            db: sqlite.Db,
-            alloc: Allocator,
-            run_id: []const u8,
-            owner: []const u8,
-        ) !void {
-            const started = try nets.engine.start(
-                alloc,
-                alloc,
-                db,
-                run_id,
-                NET_INBOX_MD,
-                &.{.{ .place = "job", .token = "\"secret-job\"" }},
-                owner,
-                100,
-            );
-            var run = switch (started) {
-                .run => |r| r,
-                else => return error.TestUnexpectedResult,
-            };
-            defer run.deinit(alloc);
-            _ = try nets.engine.control(&run, alloc, db, .stop, owner, 200);
-        }
-    }.start_stopped;
-
-    try seed(coordination.db, arena, "nr_two", "sup:s_two");
-    try seed(coordination.db, arena, "nr_wtwo", "yw_two");
-    try seed(coordination.db, arena, "nr_three", "sup:s_three");
-    try seed(coordination.db, arena, "nr_one", "sup:s_one");
-
-    var stop: std.atomic.Value(bool) = .init(false);
-    const lock_two = "worker: net_nr_two is locked by its session settings (cross_read); " ++
-        "another session cannot read it";
-    const lock_wtwo = "worker: net_nr_wtwo is locked by its session settings (cross_read); " ++
-        "another session cannot read it";
-
-    const locked_wait = try coordination.wait_helper(
-        arena,
-        "{\"ids\":[\"net_nr_two\"],\"seconds\":0}",
-        &stop,
-    );
-    try testing.expect(locked_wait.failed);
-    try testing.expectEqualStrings(lock_two, locked_wait.text);
-    try testing.expect(std.mem.find(u8, locked_wait.text, "state=stopped") == null);
-
-    coordination.coordinator.wait_scope = .{
-        .targets = &.{"net_nr_two"},
-        .deadline_ms = null,
-        .active_until_ms = null,
-    };
-    const scoped_wait = try coordination.wait_helper(
-        arena,
-        "{\"ids\":[\"yw_three\"],\"seconds\":0}",
-        &stop,
-    );
-    coordination.coordinator.wait_scope = null;
-    try testing.expect(scoped_wait.failed);
-    try testing.expectEqualStrings(lock_two, scoped_wait.text);
-
-    const locked_status = try coordination.worker(
-        arena,
-        "{\"id\":\"net_nr_two\"}",
-    );
-    try testing.expect(locked_status.failed);
-    try testing.expectEqualStrings(lock_two, locked_status.text);
-    try testing.expect(std.mem.find(u8, locked_status.text, "state=stopped") == null);
-
-    const direct_net = try coordination.coordinator.net_worker(arena, "net_nr_two", false);
-    try testing.expect(direct_net.failed);
-    try testing.expectEqualStrings(lock_two, direct_net.text);
-
-    for ([_][]const u8{
-        "{\"action\":\"result\",\"id\":\"net_nr_two\"}",
-        "{\"action\":\"brief\",\"id\":\"net_nr_two\"}",
-        "{\"action\":\"activity\",\"id\":\"net_nr_two\"}",
-    }) |args| {
-        const looked = try coordination.coordinator.call(arena, .worker_look, args);
-        try testing.expect(looked.failed);
-        try testing.expectEqualStrings(lock_two, looked.text);
-    }
-
-    // A net run owned by a worker of the locked session resolves to the same locked session.
-    const w_wait = try coordination.wait_helper(
-        arena,
-        "{\"ids\":[\"net_nr_wtwo\"],\"seconds\":0}",
-        &stop,
-    );
-    try testing.expect(w_wait.failed);
-    try testing.expectEqualStrings(lock_wtwo, w_wait.text);
-
-    const w_status = try coordination.worker(arena, "{\"id\":\"net_nr_wtwo\"}");
-    try testing.expect(w_status.failed);
-    try testing.expectEqualStrings(lock_wtwo, w_status.text);
-
-    // An open session's net run and own session's net run still read and wait.
-    const open_wait = try coordination.wait_helper(
-        arena,
-        "{\"ids\":[\"net_nr_three\"],\"seconds\":0}",
-        &stop,
-    );
-    try testing.expect(!open_wait.failed);
-    try testing.expect(
-        std.mem.find(u8, open_wait.text, "net nr_three (inbox) state=stopped") != null,
-    );
-
-    const open_status = try coordination.worker(arena, "{\"id\":\"net_nr_three\"}");
-    try testing.expect(!open_status.failed);
-    try testing.expect(
-        std.mem.find(u8, open_status.text, "net nr_three (inbox) state=stopped") != null,
-    );
-
-    const own_status = try coordination.worker(arena, "{\"id\":\"net_nr_one\"}");
-    try testing.expect(!own_status.failed);
-    try testing.expect(
-        std.mem.find(u8, own_status.text, "net nr_one (inbox) state=stopped") != null,
-    );
-
-    const missing = try coordination.worker(arena, "{\"id\":\"net_nr_none\"}");
-    try testing.expect(missing.failed);
-    try testing.expectEqualStrings("worker: no net run nr_none", missing.text);
-
-    try tmp.dir.deleteFile(io, "repo/.ymir/local/sessions/s_two/settings.json");
-    const unlocked_wait = try coordination.wait_helper(
-        arena,
-        "{\"ids\":[\"net_nr_two\"],\"seconds\":0}",
-        &stop,
-    );
-    try testing.expect(!unlocked_wait.failed);
-    try testing.expect(
-        std.mem.find(u8, unlocked_wait.text, "net nr_two (inbox) state=stopped") != null,
-    );
-}
-
-test "peer: S1 msg to net run refuses a locked session without leaking state or inbox places" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "repo/.ymir/local/sessions/s_two");
-    try tmp.dir.createDirPath(io, "repo/.ymir/local/sessions/s_three");
-    try tmp.dir.createDirPath(io, "global");
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "repo/.ymir/local/sessions/s_two/settings.json",
-        .data = "{\"cross_read\":false}",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "global/settings.json",
-        .data = "{}",
-    });
-
-    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const root = try std.fs.path.join(arena, &.{ base, "repo" });
-    const project_db = try std.fs.path.joinZ(arena, &.{ root, ".ymir", "local", "project.db" });
-    const planner_db = try std.fs.path.joinZ(arena, &.{ root, ".ymir", "local", "planner.db" });
-    const global_file = try std.fs.path.join(arena, &.{ base, "global", "settings.json" });
-
-    var time: clock_module.FakeClock = .{};
-    var coordination: Coordination = undefined;
-    try coordination.open(gpa, io, time.clock(), .{
-        .project_db = project_db,
-        .planner_db = planner_db,
-        .caller = .{ .id = "sup:s_one", .session = "s_one", .cwd = root },
-        .root = root,
-        .global_settings = global_file,
-    });
-    defer coordination.deinit();
-
-    try db_module.run_put(coordination.db, gpa, &.{
-        .id = "yw_two",
-        .parent = "sup:s_two",
-        .state = .done,
-    }, "s_two", "worker-of-locked-session");
-
-    const seed = struct {
-        fn start_net(
-            db: sqlite.Db,
-            alloc: Allocator,
-            run_id: []const u8,
-            owner: []const u8,
-            stop_it: bool,
-        ) !void {
-            const started = try nets.engine.start(
-                alloc,
-                alloc,
-                db,
-                run_id,
-                NET_INBOX_MD,
-                &.{},
-                owner,
-                100,
-            );
-            var run = switch (started) {
-                .run => |r| r,
-                else => return error.TestUnexpectedResult,
-            };
-            defer run.deinit(alloc);
-            if (stop_it) _ = try nets.engine.control(&run, alloc, db, .stop, owner, 200);
-        }
-    }.start_net;
-
-    try seed(coordination.db, arena, "nr_live_two", "sup:s_two", false);
-    try seed(coordination.db, arena, "nr_two", "sup:s_two", true);
-    try seed(coordination.db, arena, "nr_wtwo", "yw_two", false);
-    try seed(coordination.db, arena, "nr_three", "sup:s_three", false);
-    try seed(coordination.db, arena, "nr_one", "sup:s_one", false);
-
-    const lock_live = "worker: net_nr_live_two is locked by its session settings (cross_read); " ++
-        "another session cannot read it";
-    const lock_stopped = "worker: net_nr_two is locked by its session settings (cross_read); " ++
-        "another session cannot read it";
-    const lock_wtwo = "worker: net_nr_wtwo is locked by its session settings (cross_read); " ++
-        "another session cannot read it";
-
-    // Probing a bogus place on a live locked net must not leak its inbox places.
-    const probe_inbox = try coordination.msg(
-        arena,
-        "{\"to\":\"net_nr_live_two\",\"place\":\"bogus\",\"text\":\"probe\"}",
-    );
-    try testing.expect(probe_inbox.failed);
-    try testing.expectEqualStrings(lock_live, probe_inbox.text);
-    try testing.expect(std.mem.find(u8, probe_inbox.text, "inbox places") == null);
-
-    // Sending to a real inbox place on a live locked net must not put a token.
-    const send_locked = try coordination.msg(
-        arena,
-        "{\"to\":\"net_nr_live_two\",\"place\":\"job\",\"text\":\"inject\"}",
-    );
-    try testing.expect(send_locked.failed);
-    try testing.expectEqualStrings(lock_live, send_locked.text);
-
-    // Probing a stopped locked net must not leak its stopped state.
-    const probe_stopped = try coordination.msg(
-        arena,
-        "{\"to\":\"net_nr_two\",\"place\":\"job\",\"text\":\"probe\"}",
-    );
-    try testing.expect(probe_stopped.failed);
-    try testing.expectEqualStrings(lock_stopped, probe_stopped.text);
-    try testing.expect(std.mem.find(u8, probe_stopped.text, "is stopped") == null);
-
-    // Worker-owned net run of the locked session resolves to the same locked session.
-    const probe_worker = try coordination.msg(
-        arena,
-        "{\"to\":\"net_nr_wtwo\",\"place\":\"bogus\",\"text\":\"probe\"}",
-    );
-    try testing.expect(probe_worker.failed);
-    try testing.expectEqualStrings(lock_wtwo, probe_worker.text);
-
-    // Unknown net run keeps its existing refusal.
-    const missing = try coordination.msg(
-        arena,
-        "{\"to\":\"net_nr_none\",\"place\":\"job\",\"text\":\"hi\"}",
-    );
-    try testing.expect(missing.failed);
-    try testing.expectEqualStrings("msg: no net run nr_none", missing.text);
-
-    // Open peer session and own session net runs still accept messages.
-    const open_put = try coordination.msg(
-        arena,
-        "{\"to\":\"net_nr_three\",\"place\":\"job\",\"text\":\"ok\"}",
-    );
-    try testing.expect(!open_put.failed);
-
-    const own_put = try coordination.msg(
-        arena,
-        "{\"to\":\"net_nr_one\",\"place\":\"job\",\"text\":\"ok\"}",
-    );
-    try testing.expect(!own_put.failed);
-
-    // Unlocking s_two allows messaging nr_live_two.
-    try tmp.dir.deleteFile(io, "repo/.ymir/local/sessions/s_two/settings.json");
-    const unlocked_put = try coordination.msg(
-        arena,
-        "{\"to\":\"net_nr_live_two\",\"place\":\"job\",\"text\":\"ok\"}",
-    );
-    try testing.expect(!unlocked_put.failed);
-}
-
 test "KEEP-S6: review{verdict, text, run=ID} without a plan writes branch verdict" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -16696,108 +16036,6 @@ test "ORCH-S1(b): msg to parent and main aliases" {
     try testing.expect(ses_parent.failed);
     const ses_main = try coordination.msg(alloc, "{\"to\":\"main\",\"text\":\"nope\"}");
     try testing.expect(ses_main.failed);
-}
-
-test "ORCH-S1(c): worker handles net_helper ids and cancel ends net without Constraint" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var time: clock_module.FakeClock = .{};
-    var coordination: Coordination = undefined;
-    try coordination.open(gpa, io, time.clock(), .{
-        .project_db = ":memory:",
-        .planner_db = ":memory:",
-        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" },
-    });
-    defer coordination.deinit();
-
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    // 1. A net run whose DB id already has the "net_" prefix (as net{start} creates).
-    const net_md =
-        \\# net demo
-        \\
-        \\## Purpose
-        \\
-        \\Run one worker.
-        \\
-        \\## Places
-        \\
-        \\| place | capacity | note |
-        \\|---|---|---|
-        \\| job | 1 | a job |
-        \\| done | - | - |
-        \\
-        \\## Transitions
-        \\
-        \\| transition | in | out | handler | note |
-        \\|---|---|---|---|---|
-        \\| work | job | done | worker | - |
-        \\
-        \\## Code
-        \\
-        \\```lua work.run
-        \\return { task = tok.job }
-        \\```
-        \\
-    ;
-    var started_net = switch (try nets.engine.start(
-        gpa,
-        alloc,
-        coordination.db,
-        "net_0123456789abcdef",
-        net_md,
-        &.{.{ .place = "job", .token = "\"x\"" }},
-        "sup:s_1",
-        100,
-    )) {
-        .run => |r| r,
-        else => return error.TestUnexpectedResult,
-    };
-    defer started_net.deinit(gpa);
-
-    // worker{id=<net_helper id>} status succeeds (no "net_net_" or missing run).
-    const status = try coordination.worker(alloc, "{\"id\":\"net_0123456789abcdef\"}");
-    try testing.expect(!status.failed);
-
-    // worker{action="cancel"} ends the net cleanly even if a concurrent event advances seq.
-    const RaceHook = struct {
-        db: db_module.Db,
-        run_id: []const u8,
-        fn request_fn(
-            context: *anyopaque,
-            a: Allocator,
-            req: requests.Request,
-        ) Coordinator.RequestError!requests.Reply {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            if (req.kind == .cancel) {
-                // Simulate the host net_driver appending an event during cancel_open_workers.
-                var r = nets.engine.recover(a, self.db, self.run_id) catch
-                    return .{ .ok = true };
-                defer r.deinit(a);
-                _ = nets.engine.control(&r, a, self.db, .pause, "driver", 101) catch
-                    return .{ .ok = true };
-            }
-            return .{ .ok = true };
-        }
-    };
-    var hook: RaceHook = .{ .db = coordination.db, .run_id = "net_0123456789abcdef" };
-    // Fire one round so there is an open worker op to cancel.
-    var began: std.ArrayList(u32) = .empty;
-    defer began.deinit(gpa);
-    _ = try nets.engine.round(&started_net, gpa, coordination.db, 100, &began);
-    coordination.coordinator.control.context = @ptrCast(&hook);
-    coordination.coordinator.control.request_fn = RaceHook.request_fn;
-
-    const cancelled = try native_worker(
-        @ptrCast(&coordination),
-        alloc,
-        "{\"action\":\"cancel\",\"id\":\"net_0123456789abcdef\"}",
-    );
-    try testing.expect(!cancelled.failed);
-    const after = (try nets.store.get_run(coordination.db, alloc, "net_0123456789abcdef")).?;
-    try testing.expectEqual(nets.store.RunState.stopped, after.state);
 }
 
 test "ORCH-S1(d): worker action=start accepts kind and effort like start" {
