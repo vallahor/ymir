@@ -1790,8 +1790,9 @@ pub fn check_mail(scheduler: *Scheduler) Error!void {
         if (run.state != .sleeping) continue;
         const reply_to: i64 = switch (run.wait_kind) {
             .message => 0,
+            .children => if (run.wait_any_child) 0 else continue,
             .reply => std.fmt.parseInt(i64, run.wait_arg, 10) catch continue,
-            .none, .worker, .children, .timer, .typed, .paused, .limit => continue,
+            .none, .worker, .timer, .typed, .paused, .limit => continue,
         };
         const sender_filter = if (run.wait_kind == .message) run.wait_arg else "";
         const sender = (try db_module.mail_pending(
@@ -2542,6 +2543,7 @@ fn try_failover(
             run.state = .queued;
             run.retry_at = 0;
             run.wait_kind = .none;
+            run.wait_any_child = false;
             run.wait_until = 0;
             scheduler.actor.entries.items[index].spoke = false;
             scheduler.actor.entries.items[index].tick_ms = 0;
@@ -5475,4 +5477,52 @@ test "workers scheduler: child end mail names cause and deterministic next step"
             try testing.expect(std.mem.find(u8, notice, "\nNext: ") == null);
         }
     }
+}
+
+test "workers scheduler: auto-sleeping parent wakes on first child end mail or incoming mail" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+
+    var p_run = try new_run("yw_p", "sup:s1", false);
+    p_run.role = .orchestrator;
+    p_run.report = .none;
+    const p = try s.start(p_run);
+    const c1 = try s.start(try new_run("yw_c1", "yw_p", false));
+    const c2 = try s.start(try new_run("yw_c2", "yw_p", false));
+
+    // Parent ends plain-text turn with no report while 2 children are live -> sleeps silently.
+    try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .done = "tracking" } } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(p).state);
+    try testing.expectEqual(run_module.State.sleeping, try row_state(rig.t.db, "yw_p"));
+    var buf: [256]u8 = undefined;
+    try testing.expect((try db_module.mail_pending(rig.t.db, &buf, "sup:s1", "", 0)) == null);
+
+    // First of 2 children finishes -> delivers end mail to parent and wakes parent immediately.
+    s.actor.get(c1).report = .pass;
+    try s.send(.{ .turn_ended = .{ .run = c1, .end = .{ .done = "c1 ok" } } });
+    try testing.expectEqual(run_module.State.running, s.actor.get(p).state);
+    try testing.expectEqual(run_module.State.running, s.actor.get(c2).state);
+    const child_mail = try db_module.mail_pending(rig.t.db, &buf, "yw_p", "", 0);
+    try testing.expect(child_mail != null);
+    // Mark that mail read before testing incoming mail wake.
+    const taken = try db_module.mail_take(rig.t.db, testing.allocator, "yw_p", 10);
+    defer {
+        for (taken) |*row| row.deinit(testing.allocator);
+        testing.allocator.free(taken);
+    }
+
+    // Parent ends plain-text turn again while c2 is still live -> sleeps, then wakes on mail.
+    try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .done = "still tracking" } } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(p).state);
+    try s.check_mail();
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(p).state);
+    _ = try db_module.mail_send(
+        rig.t.db,
+        .{ .event_kind = .message, .sender = "main", .recipient = "yw_p", .text = "status?" },
+        10,
+    );
+    try s.check_mail();
+    try testing.expectEqual(run_module.State.running, s.actor.get(p).state);
 }
