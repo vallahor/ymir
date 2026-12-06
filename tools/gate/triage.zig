@@ -28,8 +28,18 @@ pub const LEAKS_PER_STEP_MAX: usize = 20;
 pub const LOCATIONS_PER_STEP_MAX: usize = 24;
 /// Most git blame runs per triage invocation.
 pub const BLAMES_MAX: usize = 24;
-/// Most recent first-parent merges listed per failing file.
-pub const MERGES_PER_FILE_MAX: usize = 8;
+/// Most first-parent merges scanned per failing file before filtering.
+pub const MERGES_PER_FILE_MAX: usize = 24;
+/// Most recent-merge lanes shown from the recent-merge rule.
+pub const RECENT_MERGES_MAX: usize = 3;
+/// Most differing words extracted per expectEqualStrings failure block.
+pub const DIFF_WORDS_MAX: usize = 6;
+/// Most differing-word queries kept per step log.
+pub const TEXT_QUERIES_MAX: usize = 12;
+/// Most pickaxe commits inspected per differing word.
+pub const TEXT_PICKAXE_COMMITS_MAX: usize = 20;
+/// Most foxtrot "Merge branch 'main' into ..." hops unwrapped when finding a lane merge.
+pub const FOXTROT_HOPS_MAX: usize = 8;
 /// Default first-parent commit window when no green/* tag is an ancestor of REV.
 pub const RANGE_COMMITS_MAX: usize = 20;
 /// Most steps parsed from summary.txt.
@@ -70,6 +80,31 @@ pub const MergeEntry = struct {
     merge_commit: []const u8,
     merge_subject: []const u8,
     lane: []const u8,
+};
+
+pub const TextChangeKind = enum {
+    added,
+    removed,
+
+    pub fn label(self: TextChangeKind) []const u8 {
+        return switch (self) {
+            .added => "added",
+            .removed => "removed",
+        };
+    }
+};
+
+pub const TextCause = struct {
+    word: []const u8,
+    change: TextChangeKind,
+    path: []const u8,
+    commit: ?[]const u8 = null,
+    author: ?[]const u8 = null,
+    summary: ?[]const u8 = null,
+    merge_commit: ?[]const u8 = null,
+    merge_subject: ?[]const u8 = null,
+    lane: []const u8 = LANE_UNBLAMED,
+    step: []const u8 = "",
 };
 
 pub const FieldCause = struct {
@@ -116,6 +151,7 @@ pub const StepReport = struct {
     leaks_total: usize = 0,
     locations: []const LocationReport = &.{},
     locations_total: usize = 0,
+    text_causes: []const TextCause = &.{},
     field_causes: []const FieldCause = &.{},
 };
 
@@ -133,6 +169,7 @@ pub const LaneGroup = struct {
     lane: []const u8,
     merge_commit: ?[]const u8,
     merge_subject: ?[]const u8,
+    text_causes: []const TextCause = &.{},
     causes: []const FieldCause = &.{},
     recent_files: []const FileMergeHit = &.{},
     locations: []const LaneLocation,
@@ -376,9 +413,25 @@ pub fn triage_dir(
             try loc_reports.append(arena, report);
         }
 
+        var text_causes: std.ArrayList(TextCause) = .empty;
         var field_causes: std.ArrayList(FieldCause) = .empty;
         if (repo) |r| {
             const range_spec = if (range) |rg| rg.spec else resolved_rev;
+            for (parsed.text_queries) |q| {
+                const cause = try lookup_text_cause(
+                    arena,
+                    io,
+                    r,
+                    range_spec,
+                    resolved_rev,
+                    q,
+                    entry.name,
+                    &merge_cache,
+                );
+                if (cause) |c| {
+                    try text_causes.append(arena, c);
+                }
+            }
             for (parsed.field_queries) |q| {
                 const cause = try lookup_field_removal(
                     arena,
@@ -409,6 +462,7 @@ pub fn triage_dir(
             .leaks_total = parsed.leaks_total,
             .locations = loc_reports.items,
             .locations_total = parsed.locations_total,
+            .text_causes = text_causes.items,
             .field_causes = field_causes.items,
         });
     }
@@ -588,6 +642,11 @@ const FieldQuery = struct {
     is_member: bool,
 };
 
+const TextQuery = struct {
+    word: []const u8,
+    change: TextChangeKind,
+};
+
 const ParsedStepLog = struct {
     failing_tests: []const []const u8,
     failing_tests_total: usize,
@@ -597,6 +656,7 @@ const ParsedStepLog = struct {
     leaks_total: usize,
     locations: []const failure_lines.FileLine,
     locations_total: usize,
+    text_queries: []const TextQuery,
     field_queries: []const FieldQuery,
 };
 
@@ -696,6 +756,8 @@ fn parse_step_log(
         }
     }
 
+    const text_queries = try parse_expect_diff_queries(arena, text);
+
     return .{
         .failing_tests = failing_tests.items,
         .failing_tests_total = failing_tests_total,
@@ -705,8 +767,187 @@ fn parse_step_log(
         .leaks_total = leaks_total,
         .locations = locations.items,
         .locations_total = locations_total,
+        .text_queries = text_queries,
         .field_queries = field_queries.items,
     };
+}
+
+fn is_word_char(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+fn strip_indent_prefix(line: []const u8, max_indent: usize) []const u8 {
+    const no_cr = std.mem.trimEnd(u8, line, "\r");
+    var i: usize = 0;
+    const lim = @min(no_cr.len, max_indent);
+    while (i < lim and (no_cr[i] == ' ' or no_cr[i] == '\t')) : (i += 1) {}
+    return no_cr[i..];
+}
+
+fn span_contains_word(span: []const u8, target: []const u8) bool {
+    var i: usize = 0;
+    while (i < span.len) {
+        if (!is_word_char(span[i])) {
+            i += 1;
+            continue;
+        }
+        const start = i;
+        while (i < span.len and is_word_char(span[i])) : (i += 1) {}
+        if (std.mem.eql(u8, span[start..i], target)) return true;
+    }
+    return false;
+}
+
+fn append_span_words(
+    arena: Allocator,
+    span: []const u8,
+    other_span: []const u8,
+    change: TextChangeKind,
+    block_count: *usize,
+    out: *std.ArrayList(TextQuery),
+    seen: *std.StringHashMapUnmanaged(void),
+) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < span.len and block_count.* < DIFF_WORDS_MAX and out.items.len < TEXT_QUERIES_MAX) {
+        if (!is_word_char(span[i])) {
+            i += 1;
+            continue;
+        }
+        const start = i;
+        while (i < span.len and is_word_char(span[i])) : (i += 1) {}
+        const word = span[start..i];
+        if (word.len < 3) continue;
+        if (span_contains_word(other_span, word)) continue;
+        const key = try arena.print("{s}\x00{s}", .{ change.label(), word });
+        if (seen.contains(key)) continue;
+        try seen.put(arena, key, {});
+        try out.append(arena, .{ .word = word, .change = change });
+        block_count.* += 1;
+    }
+}
+
+fn extract_diff_words(
+    arena: Allocator,
+    expected: []const u8,
+    found: []const u8,
+    caret_col: ?usize,
+    out: *std.ArrayList(TextQuery),
+    seen: *std.StringHashMapUnmanaged(void),
+) Allocator.Error!void {
+    var prefix: usize = 0;
+    const min_len = @min(expected.len, found.len);
+    while (prefix < min_len and expected[prefix] == found[prefix]) : (prefix += 1) {}
+    if (caret_col) |col| {
+        if (col < prefix) prefix = col;
+    }
+
+    var e_end: usize = expected.len;
+    var f_end: usize = found.len;
+    while (e_end > prefix and f_end > prefix and expected[e_end - 1] == found[f_end - 1]) {
+        e_end -= 1;
+        f_end -= 1;
+    }
+
+    if (prefix > 0 and is_word_char(expected[prefix - 1]) and
+        ((prefix < expected.len and is_word_char(expected[prefix])) or
+            (prefix < found.len and is_word_char(found[prefix]))))
+    {
+        while (prefix > 0 and is_word_char(expected[prefix - 1])) : (prefix -= 1) {}
+    }
+    if (e_end > prefix and is_word_char(expected[e_end - 1]) and
+        e_end < expected.len and is_word_char(expected[e_end]))
+    {
+        while (e_end < expected.len and is_word_char(expected[e_end])) : (e_end += 1) {}
+    }
+    if (f_end > prefix and is_word_char(found[f_end - 1]) and
+        f_end < found.len and is_word_char(found[f_end]))
+    {
+        while (f_end < found.len and is_word_char(found[f_end])) : (f_end += 1) {}
+    }
+
+    const expected_span = expected[prefix..e_end];
+    const found_span = found[prefix..f_end];
+    var block_count: usize = 0;
+    try append_span_words(arena, found_span, expected_span, .added, &block_count, out, seen);
+    try append_span_words(arena, expected_span, found_span, .removed, &block_count, out, seen);
+}
+
+fn parse_expect_diff_queries(
+    arena: Allocator,
+    text: []const u8,
+) Allocator.Error![]const TextQuery {
+    const State = enum {
+        idle,
+        expect_expected_header,
+        expect_expected_line,
+        expect_expected_caret,
+        expect_found_header,
+        expect_found_line,
+    };
+
+    var out: std.ArrayList(TextQuery) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var state: State = .idle;
+    var indent_len: usize = 0;
+    var expected_line: []const u8 = "";
+    var caret_col: ?usize = null;
+
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var scanned: usize = 0;
+    while (it.next()) |raw| {
+        if (scanned >= SCAN_LINES_MAX or out.items.len >= TEXT_QUERIES_MAX) break;
+        scanned += 1;
+        const no_cr = std.mem.trimEnd(u8, raw, "\r");
+        const trimmed = std.mem.trim(u8, no_cr, " \t");
+
+        switch (state) {
+            .idle => {
+                if (std.mem.startsWith(u8, trimmed, "First difference occurs on line ")) {
+                    indent_len = no_cr.len - std.mem.trimStart(u8, no_cr, " \t").len;
+                    expected_line = "";
+                    caret_col = null;
+                    state = .expect_expected_header;
+                }
+            },
+            .expect_expected_header => {
+                if (std.mem.eql(u8, trimmed, "expected:")) {
+                    state = .expect_expected_line;
+                } else {
+                    state = .idle;
+                }
+            },
+            .expect_expected_line => {
+                expected_line = strip_indent_prefix(no_cr, indent_len);
+                state = .expect_expected_caret;
+            },
+            .expect_expected_caret => {
+                if (std.mem.eql(u8, trimmed, "found:")) {
+                    state = .expect_found_line;
+                } else {
+                    const stripped = strip_indent_prefix(no_cr, indent_len);
+                    if (std.mem.findScalar(u8, stripped, '^')) |col| {
+                        caret_col = col;
+                        state = .expect_found_header;
+                    } else {
+                        state = .idle;
+                    }
+                }
+            },
+            .expect_found_header => {
+                if (std.mem.eql(u8, trimmed, "found:")) {
+                    state = .expect_found_line;
+                } else {
+                    state = .idle;
+                }
+            },
+            .expect_found_line => {
+                const found_line = strip_indent_prefix(no_cr, indent_len);
+                try extract_diff_words(arena, expected_line, found_line, caret_col, &out, &seen);
+                state = .idle;
+            },
+        }
+    }
+    return out.items;
 }
 
 fn parse_file_line_or_zero(trimmed: []const u8) ?failure_lines.FileLine {
@@ -1022,10 +1263,12 @@ fn lookup_file_merges(
     var out: std.ArrayList(MergeEntry) = .empty;
     var it = std.mem.splitScalar(u8, r.stdout, '\n');
     while (it.next()) |raw| {
+        if (out.items.len >= RECENT_MERGES_MAX) break;
         const line = std.mem.trim(u8, raw, "\r");
         if (line.len == 0) continue;
         const sha, const subject = std.mem.cutScalar(u8, line, '\t') orelse continue;
         if (sha.len < 8) continue;
+        if (is_main_into_lane_merge(subject)) continue;
         const lane = try parse_lane_from_merge_subject(arena, sha, subject);
         try out.append(arena, .{
             .merge_commit = sha,
@@ -1034,6 +1277,10 @@ fn lookup_file_merges(
         });
     }
     return out.items;
+}
+
+fn is_main_into_lane_merge(subject: []const u8) bool {
+    return std.mem.startsWith(u8, subject, "Merge branch 'main' into ");
 }
 
 fn parse_commit_line(stdout: []const u8) ?PorcelainBlame {
@@ -1130,6 +1377,212 @@ fn is_ident(s: []const u8) bool {
     return true;
 }
 
+fn is_excluded_text_path(path: []const u8) bool {
+    return std.mem.endsWith(u8, path, "_test.zig") or
+        std.mem.startsWith(u8, path, "testdata/") or
+        std.mem.find(u8, path, "/testdata/") != null;
+}
+
+fn is_json_path(path: []const u8) bool {
+    return std.mem.endsWith(u8, path, ".json");
+}
+
+fn is_literal_word_boundary(c: u8) bool {
+    return !is_word_char(c) and c != '-';
+}
+
+fn slice_has_whole_word(haystack: []const u8, word: []const u8) bool {
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, haystack, pos, word)) |idx| {
+        const before_ok = idx == 0 or is_literal_word_boundary(haystack[idx - 1]);
+        const after_idx = idx + word.len;
+        const after_ok = after_idx >= haystack.len or is_literal_word_boundary(haystack[after_idx]);
+        if (before_ok and after_ok) return true;
+        pos = idx + 1;
+    }
+    return false;
+}
+
+fn line_has_word_in_literal(line: []const u8, word: []const u8, is_json: bool) bool {
+    if (!is_json) {
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (std.mem.startsWith(u8, trimmed, "\\\\")) {
+            return slice_has_whole_word(trimmed[2..], word);
+        }
+    }
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        if (!is_json and i + 1 < line.len and line[i] == '/' and line[i + 1] == '/') break;
+        if (line[i] != '"') continue;
+        const start = i + 1;
+        i = start;
+        while (i < line.len) : (i += 1) {
+            if (line[i] == '\\' and i + 1 < line.len) {
+                i += 1;
+                continue;
+            }
+            if (line[i] == '"') break;
+        }
+        const literal = line[start..@min(i, line.len)];
+        if (slice_has_whole_word(literal, word)) return true;
+    }
+    return false;
+}
+
+fn line_has_schema_key(line: []const u8, word: []const u8, is_json: bool) bool {
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, line, pos, word)) |idx| {
+        const after = idx + word.len;
+        if (is_json) {
+            if (idx >= 1 and line[idx - 1] == '"' and
+                after + 1 < line.len and line[after] == '"' and line[after + 1] == ':')
+            {
+                return true;
+            }
+        } else {
+            if (idx >= 2 and line[idx - 2] == '\\' and line[idx - 1] == '"' and
+                after + 2 < line.len and line[after] == '\\' and line[after + 1] == '"' and
+                line[after + 2] == ':')
+            {
+                return true;
+            }
+            if (idx >= 1 and line[idx - 1] == '"' and
+                after + 1 < line.len and line[after] == '"' and line[after + 1] == ':')
+            {
+                return true;
+            }
+        }
+        pos = idx + 1;
+    }
+    return false;
+}
+
+fn find_text_change_in_diff(
+    diff_text: []const u8,
+    word: []const u8,
+    change: TextChangeKind,
+) ?[]const u8 {
+    var current_path: ?[]const u8 = null;
+    var fallback_path: ?[]const u8 = null;
+    var it = std.mem.splitScalar(u8, diff_text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.startsWith(u8, line, "diff --git a/")) {
+            current_path = null;
+            if (std.mem.find(u8, line, " b/")) |pos| {
+                current_path = line[pos + " b/".len ..];
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "+++ b/")) {
+            current_path = line["+++ b/".len..];
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "+++ ") or std.mem.startsWith(u8, line, "--- ")) {
+            continue;
+        }
+        const path = current_path orelse continue;
+        if (is_excluded_text_path(path)) continue;
+        const matches_prefix = switch (change) {
+            .added => line.len > 0 and line[0] == '+',
+            .removed => line.len > 0 and line[0] == '-',
+        };
+        if (!matches_prefix) continue;
+        const content = line[1..];
+        const is_json = is_json_path(path);
+        if (line_has_word_in_literal(content, word, is_json)) {
+            if (line_has_schema_key(content, word, is_json)) {
+                return path;
+            }
+            if (fallback_path == null) {
+                fallback_path = path;
+            }
+        }
+    }
+    return fallback_path;
+}
+
+fn lookup_text_cause(
+    arena: Allocator,
+    io: Io,
+    repo: []const u8,
+    range_spec: []const u8,
+    rev: []const u8,
+    query: TextQuery,
+    step_name: []const u8,
+    merge_cache: *std.StringHashMapUnmanaged(MergeLookup),
+) Allocator.Error!?TextCause {
+    if (query.word.len < 3) return null;
+    const limit_arg = try arena.print("{d}", .{TEXT_PICKAXE_COMMITS_MAX});
+    const pickaxe = try arena.print("-S{s}", .{query.word});
+    const r = try common.run(arena, io, &.{
+        "git",
+        "-C",
+        repo,
+        "log",
+        "-n",
+        limit_arg,
+        "--format=%H%x09%an%x09%s",
+        pickaxe,
+        range_spec,
+        "--",
+        "server/",
+        "shared/",
+        "ui/",
+        "tools/",
+        ":(exclude)*_test.zig",
+        ":(exclude)*testdata/*",
+    }, .{ .timeout_seconds = GIT_TIMEOUT_SECONDS });
+    if (!r.ok()) return null;
+
+    var it = std.mem.splitScalar(u8, r.stdout, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, "\r");
+        if (line.len == 0) continue;
+        const parsed = parse_commit_line(line) orelse continue;
+        const show = try common.run(arena, io, &.{
+            "git",
+            "-C",
+            repo,
+            "show",
+            "--format=",
+            "--unified=0",
+            parsed.commit,
+            "--",
+            "server/",
+            "shared/",
+            "ui/",
+            "tools/",
+            ":(exclude)*_test.zig",
+            ":(exclude)*testdata/*",
+        }, .{ .timeout_seconds = GIT_TIMEOUT_SECONDS });
+        if (!show.ok()) continue;
+        const hit_path = find_text_change_in_diff(show.stdout, query.word, query.change) orelse
+            continue;
+        const merge_info = try cached_merge_commit(
+            arena,
+            io,
+            repo,
+            parsed.commit,
+            rev,
+            merge_cache,
+        );
+        return .{
+            .word = query.word,
+            .change = query.change,
+            .path = hit_path,
+            .commit = parsed.commit,
+            .author = parsed.author,
+            .summary = parsed.summary,
+            .merge_commit = merge_info.merge_commit,
+            .merge_subject = merge_info.merge_subject,
+            .lane = merge_info.lane,
+            .step = step_name,
+        };
+    }
+    return null;
+}
+
 fn lookup_field_removal(
     arena: Allocator,
     io: Io,
@@ -1221,56 +1674,74 @@ fn lookup_merge_commit(
     commit: []const u8,
     rev: []const u8,
 ) Allocator.Error!MergeLookup {
-    const range = try arena.print("{s}..{s}", .{ commit, rev });
-    const r = try common.run(arena, io, &.{
-        "git",
-        "-C",
-        repo,
-        "log",
-        "--ancestry-path",
-        "--merges",
-        "--reverse",
-        "--format=%H%x09%s",
-        range,
-    }, .{ .timeout_seconds = GIT_TIMEOUT_SECONDS });
-    if (!r.ok()) {
-        return .{ .merge_commit = null, .merge_subject = null, .lane = LANE_MAIN_DIRECT };
-    }
-
-    const fp = try common.run(arena, io, &.{
-        "git", "-C", repo, "rev-list", "--first-parent", "--merges", range,
-    }, .{ .timeout_seconds = GIT_TIMEOUT_SECONDS });
-    if (!fp.ok()) {
-        return .{ .merge_commit = null, .merge_subject = null, .lane = LANE_MAIN_DIRECT };
-    }
-
-    var first_parent_set: std.StringHashMapUnmanaged(void) = .empty;
-    var fp_it = std.mem.splitScalar(u8, fp.stdout, '\n');
-    while (fp_it.next()) |raw| {
-        const sha = std.mem.trim(u8, raw, "\r \t");
-        if (sha.len > 0) try first_parent_set.put(arena, sha, {});
-    }
-
-    var it = std.mem.splitScalar(u8, r.stdout, '\n');
-    while (it.next()) |raw| {
-        const line = std.mem.trim(u8, raw, "\r");
-        if (line.len == 0) continue;
-        const merge_sha, const subject = std.mem.cutScalar(u8, line, '\t') orelse continue;
-        if (!first_parent_set.contains(merge_sha)) continue;
-        // Verify commit was NOT already on the first parent before this merge.
-        const first_parent = try arena.print("{s}^1", .{merge_sha});
-        const anc = try common.run(arena, io, &.{
-            "git", "-C", repo, "merge-base", "--is-ancestor", commit, first_parent,
+    var current_rev = rev;
+    var hop: usize = 0;
+    while (hop < FOXTROT_HOPS_MAX) : (hop += 1) {
+        const range = try arena.print("{s}..{s}", .{ commit, current_rev });
+        const r = try common.run(arena, io, &.{
+            "git",
+            "-C",
+            repo,
+            "log",
+            "--ancestry-path",
+            "--merges",
+            "--reverse",
+            "--format=%H%x09%s",
+            range,
         }, .{ .timeout_seconds = GIT_TIMEOUT_SECONDS });
-        if (anc.ok()) {
+        if (!r.ok()) {
             return .{ .merge_commit = null, .merge_subject = null, .lane = LANE_MAIN_DIRECT };
         }
-        const lane = try parse_lane_from_merge_subject(arena, merge_sha, subject);
-        return .{
-            .merge_commit = merge_sha,
-            .merge_subject = subject,
-            .lane = lane,
-        };
+
+        const fp = try common.run(arena, io, &.{
+            "git", "-C", repo, "rev-list", "--first-parent", "--merges", range,
+        }, .{ .timeout_seconds = GIT_TIMEOUT_SECONDS });
+        if (!fp.ok()) {
+            return .{ .merge_commit = null, .merge_subject = null, .lane = LANE_MAIN_DIRECT };
+        }
+
+        var first_parent_set: std.StringHashMapUnmanaged(void) = .empty;
+        var fp_it = std.mem.splitScalar(u8, fp.stdout, '\n');
+        while (fp_it.next()) |raw| {
+            const sha = std.mem.trim(u8, raw, "\r \t");
+            if (sha.len > 0) try first_parent_set.put(arena, sha, {});
+        }
+
+        var unwrapped = false;
+        var it = std.mem.splitScalar(u8, r.stdout, '\n');
+        while (it.next()) |raw| {
+            const line = std.mem.trim(u8, raw, "\r");
+            if (line.len == 0) continue;
+            const merge_sha, const subject = std.mem.cutScalar(u8, line, '\t') orelse continue;
+            if (!first_parent_set.contains(merge_sha)) continue;
+            // Verify commit was NOT already on the first parent before this merge.
+            const first_parent = try arena.print("{s}^1", .{merge_sha});
+            const anc = try common.run(arena, io, &.{
+                "git", "-C", repo, "merge-base", "--is-ancestor", commit, first_parent,
+            }, .{ .timeout_seconds = GIT_TIMEOUT_SECONDS });
+            if (anc.ok()) {
+                return .{
+                    .merge_commit = null,
+                    .merge_subject = null,
+                    .lane = LANE_MAIN_DIRECT,
+                };
+            }
+            if (is_main_into_lane_merge(subject)) {
+                const second_parent = try arena.print("{s}^2", .{merge_sha});
+                if (try git_rev_parse(arena, io, repo, second_parent)) |main_tip| {
+                    current_rev = main_tip;
+                    unwrapped = true;
+                    break;
+                }
+            }
+            const lane = try parse_lane_from_merge_subject(arena, merge_sha, subject);
+            return .{
+                .merge_commit = merge_sha,
+                .merge_subject = subject,
+                .lane = lane,
+            };
+        }
+        if (!unwrapped) break;
     }
     return .{ .merge_commit = null, .merge_subject = null, .lane = LANE_MAIN_DIRECT };
 }
@@ -1291,7 +1762,18 @@ pub fn parse_lane_from_merge_subject(
         return name;
     }
     if (extract_single_quoted_after(subject, "Merge remote-tracking branch '")) |name| return name;
-    if (extract_single_quoted_after(subject, "Merge commit '")) |name| return name;
+    if (extract_single_quoted_after(subject, "Merge commit '")) |name| {
+        if (is_hex_sha(name)) {
+            if (std.mem.find(u8, subject, " into ")) |pos| {
+                const rest = subject[pos + " into ".len ..];
+                const tok = if (std.mem.findScalar(u8, rest, ' ')) |sp| rest[0..sp] else rest;
+                if (tok.len > 0 and !std.mem.eql(u8, tok, "main")) return tok;
+            }
+            const short_len = @min(merge_sha.len, 8);
+            return try arena.print("merge {s}", .{merge_sha[0..short_len]});
+        }
+        return name;
+    }
     if (std.mem.startsWith(u8, subject, "Merge commit ")) {
         const rest = subject["Merge commit ".len..];
         const tok = if (std.mem.findScalar(u8, rest, ' ')) |sp| rest[0..sp] else rest;
@@ -1308,6 +1790,14 @@ pub fn parse_lane_from_merge_subject(
     return try arena.print("merge {s}", .{merge_sha[0..short_len]});
 }
 
+fn is_hex_sha(s: []const u8) bool {
+    if (s.len < 32) return false;
+    for (s) |c| {
+        if (!std.ascii.isHex(c)) return false;
+    }
+    return true;
+}
+
 fn extract_single_quoted_after(subject: []const u8, prefix: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, subject, prefix)) return null;
     const rest = subject[prefix.len..];
@@ -1320,10 +1810,12 @@ const GroupBuilder = struct {
     merge_commit: ?[]const u8,
     merge_subject: ?[]const u8,
     order: usize,
+    text_causes: std.ArrayList(TextCause) = .empty,
     causes: std.ArrayList(FieldCause) = .empty,
     recent_files: std.ArrayList(FileMergeHit) = .empty,
     seen_recent: std.StringHashMapUnmanaged(void) = .empty,
     locations: std.ArrayList(LaneLocation) = .empty,
+    seen_locations: std.StringHashMapUnmanaged(void) = .empty,
 };
 
 fn get_or_add_group(
@@ -1353,10 +1845,10 @@ fn get_or_add_group(
 }
 
 fn group_tier(g: GroupBuilder) u8 {
-    if (g.causes.items.len > 0) return 0;
-    if (g.recent_files.items.len > 0) return 1;
-    if (g.merge_commit != null) return 2;
-    if (std.mem.eql(u8, g.lane, LANE_MAIN_DIRECT)) return 3;
+    if (g.text_causes.items.len > 0) return 0;
+    if (g.causes.items.len > 0) return 1;
+    if (g.locations.items.len > 0 and !std.mem.eql(u8, g.lane, LANE_UNBLAMED)) return 2;
+    if (g.recent_files.items.len > 0) return 3;
     return 4;
 }
 
@@ -1364,10 +1856,37 @@ fn group_less_than(_: void, a: GroupBuilder, b: GroupBuilder) bool {
     const ta = group_tier(a);
     const tb = group_tier(b);
     if (ta != tb) return ta < tb;
-    if (ta <= 1) {
-        const sa = a.causes.items.len * 4 + a.recent_files.items.len + a.locations.items.len;
-        const sb = b.causes.items.len * 4 + b.recent_files.items.len + b.locations.items.len;
-        if (sa != sb) return sa > sb;
+    switch (ta) {
+        0 => {
+            if (a.text_causes.items.len != b.text_causes.items.len) {
+                return a.text_causes.items.len > b.text_causes.items.len;
+            }
+            if (a.seen_locations.count() != b.seen_locations.count()) {
+                return a.seen_locations.count() > b.seen_locations.count();
+            }
+        },
+        1 => {
+            if (a.causes.items.len != b.causes.items.len) {
+                return a.causes.items.len > b.causes.items.len;
+            }
+            if (a.seen_locations.count() != b.seen_locations.count()) {
+                return a.seen_locations.count() > b.seen_locations.count();
+            }
+        },
+        2 => {
+            const da = a.seen_locations.count();
+            const db = b.seen_locations.count();
+            if (da != db) return da > db;
+            const a_merged = a.merge_commit != null;
+            const b_merged = b.merge_commit != null;
+            if (a_merged != b_merged) return a_merged;
+        },
+        3 => {
+            if (a.recent_files.items.len != b.recent_files.items.len) {
+                return a.recent_files.items.len > b.recent_files.items.len;
+            }
+        },
+        else => {},
     }
     return a.order < b.order;
 }
@@ -1380,6 +1899,17 @@ fn group_by_lane(
     var index_by_lane: std.StringHashMapUnmanaged(usize) = .empty;
 
     for (steps) |step| {
+        for (step.text_causes) |tc| {
+            const g_idx = try get_or_add_group(
+                arena,
+                &groups,
+                &index_by_lane,
+                tc.lane,
+                tc.merge_commit,
+                tc.merge_subject,
+            );
+            try groups.items[g_idx].text_causes.append(arena, tc);
+        }
         for (step.field_causes) |cause| {
             const g_idx = try get_or_add_group(
                 arena,
@@ -1418,6 +1948,8 @@ fn group_by_lane(
                 loc.merge_commit,
                 loc.merge_subject,
             );
+            const lkey = try arena.print("{s}\x00{s}:{d}", .{ step.name, loc.path, loc.line });
+            try groups.items[g_idx].seen_locations.put(arena, lkey, {});
             try groups.items[g_idx].locations.append(arena, .{
                 .path = loc.path,
                 .line = loc.line,
@@ -1433,11 +1965,18 @@ fn group_by_lane(
     std.mem.sort(GroupBuilder, groups.items, {}, group_less_than);
 
     var out: std.ArrayList(LaneGroup) = .empty;
+    var recent_lanes_shown: usize = 0;
     for (groups.items) |g| {
+        const tier = group_tier(g);
+        if (tier == 3) {
+            if (recent_lanes_shown >= RECENT_MERGES_MAX) continue;
+            recent_lanes_shown += 1;
+        }
         try out.append(arena, .{
             .lane = g.lane,
             .merge_commit = g.merge_commit,
             .merge_subject = g.merge_subject,
+            .text_causes = g.text_causes.items,
             .causes = g.causes.items,
             .recent_files = g.recent_files.items,
             .locations = g.locations.items,
@@ -1496,6 +2035,19 @@ fn format_triage_txt(arena: Allocator, report: TriageReport) Allocator.Error![]c
                     short_sha(mc),
                     lane.merge_subject orelse "",
                 }) catch return error.OutOfMemory;
+            }
+            for (lane.text_causes) |tc| {
+                if (tc.commit) |c| {
+                    w.print("  cause: text '{s}' {s} in {s} -> {s} ({s}): {s} [{s}]\n", .{
+                        tc.word,
+                        tc.change.label(),
+                        tc.path,
+                        short_sha(c),
+                        tc.author orelse "",
+                        tc.summary orelse "",
+                        tc.step,
+                    }) catch return error.OutOfMemory;
+                }
             }
             for (lane.causes) |cause| {
                 if (cause.commit) |c| {
@@ -1576,8 +2128,33 @@ fn format_triage_txt(arena: Allocator, report: TriageReport) Allocator.Error![]c
             }
             try write_cut_note(w, step.errors.len, total);
         }
-        if (step.field_causes.len > 0) {
-            w.print("causes ({d}):\n", .{step.field_causes.len}) catch return error.OutOfMemory;
+        const total_causes = step.text_causes.len + step.field_causes.len;
+        if (total_causes > 0) {
+            w.print("causes ({d}):\n", .{total_causes}) catch return error.OutOfMemory;
+            for (step.text_causes) |tc| {
+                if (tc.commit) |c| {
+                    if (tc.merge_commit) |mc| {
+                        w.print("  text '{s}' {s} in {s} -> {s} {s} | merge {s} ({s})\n", .{
+                            tc.word,
+                            tc.change.label(),
+                            tc.path,
+                            short_sha(c),
+                            tc.summary orelse "",
+                            short_sha(mc),
+                            tc.lane,
+                        }) catch return error.OutOfMemory;
+                    } else {
+                        w.print("  text '{s}' {s} in {s} -> {s} {s} ({s})\n", .{
+                            tc.word,
+                            tc.change.label(),
+                            tc.path,
+                            short_sha(c),
+                            tc.summary orelse "",
+                            tc.lane,
+                        }) catch return error.OutOfMemory;
+                    }
+                }
+            }
             for (step.field_causes) |cause| {
                 if (cause.commit) |c| {
                     if (cause.merge_commit) |mc| {
@@ -1881,6 +2458,14 @@ test "triage: lane name extraction and summary parsing" {
         ),
     );
     try std.testing.expectEqualStrings(
+        "ymir/yw_d7677f4975e094f2",
+        try parse_lane_from_merge_subject(
+            arena,
+            "553dce8c",
+            "Merge commit 'a5527b5e66e8496aebba02d9467058248b19ebb3' into ymir/yw_d7677f4975e094f2",
+        ),
+    );
+    try std.testing.expectEqualStrings(
         "merge 12345678",
         try parse_lane_from_merge_subject(arena, "1234567890abcdef", "Custom merge message"),
     );
@@ -1956,7 +2541,7 @@ test "triage: passing summary and missing log stay valid" {
     try std.testing.expect(std.mem.find(u8, miss_txt, "log missing") != null);
 }
 
-test "triage: recent merge touching failing test file ranks above old line blame" {
+test "triage: direct line blame ranks above recent-merge-only lane that touched file" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2051,9 +2636,9 @@ test "triage: recent merge touching failing test file ranks above old line blame
     )).?;
     const lane_pos = std.mem.find(u8, txt, "lane: ymir/lane-count") orelse
         return error.TestUnexpectedResult;
-    if (std.mem.find(u8, txt, "lane: main (direct)")) |main_pos| {
-        try std.testing.expect(lane_pos < main_pos);
-    }
+    const main_pos = std.mem.find(u8, txt, "lane: main (direct)") orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expect(main_pos < lane_pos);
     try std.testing.expect(std.mem.find(u8, txt, merge_sha[0..8]) != null);
 
     const json_bytes = (try common.read_or_null(
@@ -2064,8 +2649,9 @@ test "triage: recent merge touching failing test file ranks above old line blame
     )).?;
     const parsed = try std.json.parseFromSlice(std.json.Value, arena, json_bytes, .{});
     const lanes = parsed.value.object.get("lanes").?.array.items;
-    try std.testing.expect(lanes.len >= 1);
-    try std.testing.expectEqualStrings("ymir/lane-count", lanes[0].object.get("lane").?.string);
+    try std.testing.expect(lanes.len >= 2);
+    try std.testing.expectEqualStrings(LANE_MAIN_DIRECT, lanes[0].object.get("lane").?.string);
+    try std.testing.expectEqualStrings("ymir/lane-count", lanes[1].object.get("lane").?.string);
 }
 
 test "triage: deleted doc and missing heading at line 0 name the merge and use failures label" {
@@ -2284,4 +2870,395 @@ test "triage: cut lists print N more not shown with total" {
     )).?;
     try std.testing.expect(std.mem.find(u8, txt, "failures (45):") != null);
     try std.testing.expect(std.mem.find(u8, txt, "5 more not shown") != null);
+}
+
+test "triage: expectEqualStrings diff blames schema literal commit merge first" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try common.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const repo = try common.join(arena, &.{ root, "repo" });
+    const gate_dir = try common.join(arena, &.{ root, "gate-eeee5555" });
+    const workers_dir = try common.join(arena, &.{ repo, "server", "src", "workers" });
+    const runner_dir = try common.join(arena, &.{ repo, "server", "src", "runner" });
+
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, workers_dir);
+    try cwd.createDirPath(io, runner_dir);
+    try cwd.createDirPath(io, gate_dir);
+
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "init", "-b", "main" });
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "config", "user.name", "Test User" });
+    _ = try run_git_checked(arena, io, repo, &.{
+        "git", "config", "user.email", "test@example.com",
+    });
+
+    const schema_path = try common.join(arena, &.{ workers_dir, "tools.zig" });
+    const test_path = try common.join(arena, &.{ runner_dir, "process.zig" });
+    try cwd.writeFile(io, .{
+        .sub_path = schema_path,
+        .data = "pub const WORKER_SCHEMA =\n" ++
+            "    \"{\\\"properties\\\":{\\\"action\\\":{},\\\"agent\\\":{}," ++
+            "\\\"discard\\\":{}}}\";\n",
+    });
+    try cwd.writeFile(io, .{
+        .sub_path = test_path,
+        .data = "// header\n" ++
+            "const expected = \"fields: action, agent, discard\";\n" ++
+            "// footer\n",
+    });
+    _ = try run_git_checked(arena, io, repo, &.{
+        "git", "add", "server/src/workers/tools.zig", "server/src/runner/process.zig",
+    });
+    _ = try run_git_checked(arena, io, repo, &.{
+        "git", "commit", "-m", "Initial schema and test",
+    });
+    const green_sha = try run_git_checked(arena, io, repo, &.{ "git", "rev-parse", "HEAD" });
+    const green_tag = try arena.print("green/{s}", .{green_sha});
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "tag", green_tag });
+
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "checkout", "-b", "refs/lanes/det1" });
+    try cwd.writeFile(io, .{
+        .sub_path = schema_path,
+        .data = "pub const WORKER_SCHEMA =\n" ++
+            "    \"{\\\"properties\\\":{\\\"action\\\":{},\\\"agent\\\":{}," ++
+            "\\\"base\\\":{\\\"type\\\":\\\"string\\\"},\\\"discard\\\":{}}}\";\n",
+    });
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "add", "server/src/workers/tools.zig" });
+    _ = try run_git_checked(arena, io, repo, &.{
+        "git", "commit", "-m", "Add base field to worker schema",
+    });
+    const schema_sha = try run_git_checked(arena, io, repo, &.{ "git", "rev-parse", "HEAD" });
+
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "checkout", "main" });
+    _ = try run_git_checked(arena, io, repo, &.{
+        "git",                                    "merge", "--no-ff", "refs/lanes/det1", "-m",
+        "Merge commit refs/lanes/det1 into main",
+    });
+    const det1_merge = try run_git_checked(arena, io, repo, &.{ "git", "rev-parse", "HEAD" });
+
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "checkout", "-b", "refs/lanes/noise" });
+    try cwd.writeFile(io, .{
+        .sub_path = test_path,
+        .data = "// header updated\n" ++
+            "const expected = \"fields: action, agent, discard\";\n" ++
+            "// footer\n",
+    });
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "add", "server/src/runner/process.zig" });
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "commit", "-m", "Touch process header" });
+
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "checkout", "main" });
+    _ = try run_git_checked(arena, io, repo, &.{
+        "git",                                     "merge", "--no-ff", "refs/lanes/noise", "-m",
+        "Merge commit refs/lanes/noise into main",
+    });
+    const head_sha = try run_git_checked(arena, io, repo, &.{ "git", "rev-parse", "HEAD" });
+
+    try cwd.writeFile(io, .{
+        .sub_path = try common.join(arena, &.{ gate_dir, "summary.txt" }),
+        .data = "test exit 1\nDONE\n",
+    });
+    try cwd.writeFile(io, .{
+        .sub_path = try common.join(arena, &.{ gate_dir, "test.log" }),
+        .data = "error: 'runner process: worker fields' failed:\n" ++
+            "       ======================================\n" ++
+            "       First difference occurs on line 1:\n" ++
+            "       expected:\n" ++
+            "       fields: action, agent, discard\n" ++
+            "                              ^ ('\\x64')\n" ++
+            "       found:\n" ++
+            "       fields: action, agent, base, discard\n" ++
+            "                              ^ ('\\x62')\n" ++
+            "       server/src/runner/process.zig:2:5: 0x100 in test.worker_fields (test)\n",
+    });
+
+    try triage_dir(arena, io, .{
+        .out_dir = gate_dir,
+        .repo = repo,
+        .rev = head_sha,
+    });
+
+    const txt = (try common.read_or_null(
+        arena,
+        io,
+        cwd,
+        try common.join(arena, &.{ gate_dir, "triage.txt" }),
+    )).?;
+    const det1_pos = std.mem.find(u8, txt, "lane: refs/lanes/det1") orelse
+        return error.TestUnexpectedResult;
+    const noise_pos = std.mem.find(u8, txt, "lane: refs/lanes/noise") orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expect(det1_pos < noise_pos);
+    try std.testing.expect(std.mem.find(
+        u8,
+        txt,
+        "cause: text 'base' added in server/src/workers/tools.zig -> ",
+    ) != null);
+    try std.testing.expect(std.mem.find(u8, txt, schema_sha[0..8]) != null);
+    try std.testing.expect(std.mem.find(u8, txt, det1_merge[0..8]) != null);
+}
+
+test "triage: extract_diff_words handles insertion, removal, replacement, short words and cap" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Insertion
+    {
+        var out: std.ArrayList(TextQuery) = .empty;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        try extract_diff_words(
+            arena,
+            "fields: action, agent, discard",
+            "fields: action, agent, base, discard",
+            23,
+            &out,
+            &seen,
+        );
+        try std.testing.expectEqual(@as(usize, 1), out.items.len);
+        try std.testing.expectEqualStrings("base", out.items[0].word);
+        try std.testing.expectEqual(TextChangeKind.added, out.items[0].change);
+    }
+
+    // Removal
+    {
+        var out: std.ArrayList(TextQuery) = .empty;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        try extract_diff_words(
+            arena,
+            "fields: action, legacy, discard",
+            "fields: action, discard",
+            16,
+            &out,
+            &seen,
+        );
+        try std.testing.expectEqual(@as(usize, 1), out.items.len);
+        try std.testing.expectEqualStrings("legacy", out.items[0].word);
+        try std.testing.expectEqual(TextChangeKind.removed, out.items[0].change);
+    }
+
+    // Replacement with shared prefix/suffix inside word
+    {
+        var out: std.ArrayList(TextQuery) = .empty;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        try extract_diff_words(
+            arena,
+            "mode: old_field ok",
+            "mode: new_field ok",
+            6,
+            &out,
+            &seen,
+        );
+        try std.testing.expectEqual(@as(usize, 2), out.items.len);
+        try std.testing.expectEqualStrings("new_field", out.items[0].word);
+        try std.testing.expectEqual(TextChangeKind.added, out.items[0].change);
+        try std.testing.expectEqualStrings("old_field", out.items[1].word);
+        try std.testing.expectEqual(TextChangeKind.removed, out.items[1].change);
+    }
+
+    // Short (<3 byte) words skipped and DIFF_WORDS_MAX enforced
+    {
+        var out: std.ArrayList(TextQuery) = .empty;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        try extract_diff_words(
+            arena,
+            "head tail",
+            "head a bb one two three four five six seven eight tail",
+            5,
+            &out,
+            &seen,
+        );
+        try std.testing.expectEqual(DIFF_WORDS_MAX, out.items.len);
+        try std.testing.expectEqualStrings("one", out.items[0].word);
+    }
+}
+
+test "triage: recent merges skip main-into-lane merges and cap at RECENT_MERGES_MAX" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try common.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const repo = try common.join(arena, &.{ root, "repo" });
+    const gate_dir = try common.join(arena, &.{ root, "gate-ffff6666" });
+    const src_dir = try common.join(arena, &.{ repo, "server", "src" });
+
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, src_dir);
+    try cwd.createDirPath(io, gate_dir);
+
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "init", "-b", "main" });
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "config", "user.name", "Test User" });
+    _ = try run_git_checked(arena, io, repo, &.{
+        "git", "config", "user.email", "test@example.com",
+    });
+
+    const target_path = try common.join(arena, &.{ src_dir, "a.zig" });
+    try cwd.writeFile(io, .{ .sub_path = target_path, .data = "const v = 0;\n" });
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "add", "server/src/a.zig" });
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "commit", "-m", "Base" });
+    const green_sha = try run_git_checked(arena, io, repo, &.{ "git", "rev-parse", "HEAD" });
+    const green_tag = try arena.print("green/{s}", .{green_sha});
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "tag", green_tag });
+
+    // Create 4 real lane merges + 1 "Merge branch 'main' into ..." merge touching server/src/a.zig.
+    const lanes = [_][]const u8{
+        "refs/lanes/l1",
+        "refs/lanes/l2",
+        "refs/lanes/l3",
+        "refs/lanes/l4",
+    };
+    for (lanes, 0..) |lane, idx| {
+        _ = try run_git_checked(arena, io, repo, &.{ "git", "checkout", "-b", lane });
+        try cwd.writeFile(io, .{
+            .sub_path = target_path,
+            .data = try arena.print("const v = {d};\n", .{idx + 1}),
+        });
+        _ = try run_git_checked(arena, io, repo, &.{ "git", "add", "server/src/a.zig" });
+        _ = try run_git_checked(arena, io, repo, &.{ "git", "commit", "-m", lane });
+        _ = try run_git_checked(arena, io, repo, &.{ "git", "checkout", "main" });
+        const msg = try arena.print("Merge commit {s} into main", .{lane});
+        _ = try run_git_checked(arena, io, repo, &.{ "git", "merge", "--no-ff", lane, "-m", msg });
+    }
+
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "checkout", "-b", "ymir/yw_main_sync" });
+    try cwd.writeFile(io, .{ .sub_path = target_path, .data = "const v = 99;\n" });
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "add", "server/src/a.zig" });
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "commit", "-m", "Sync branch" });
+    _ = try run_git_checked(arena, io, repo, &.{ "git", "checkout", "main" });
+    _ = try run_git_checked(arena, io, repo, &.{
+        "git",
+        "merge",
+        "--no-ff",
+        "ymir/yw_main_sync",
+        "-m",
+        "Merge branch 'main' into ymir/yw_main_sync",
+    });
+    const head_sha = try run_git_checked(arena, io, repo, &.{ "git", "rev-parse", "HEAD" });
+
+    const range_spec = try arena.print("{s}..{s}", .{ green_tag, head_sha });
+    const merges = try lookup_file_merges(arena, io, repo, range_spec, "server/src/a.zig");
+    try std.testing.expectEqual(RECENT_MERGES_MAX, merges.len);
+    for (merges) |m| {
+        try std.testing.expect(!std.mem.eql(u8, m.lane, "ymir/yw_main_sync"));
+    }
+    try std.testing.expectEqualStrings("refs/lanes/l4", merges[0].lane);
+    try std.testing.expectEqualStrings("refs/lanes/l3", merges[1].lane);
+    try std.testing.expectEqualStrings("refs/lanes/l2", merges[2].lane);
+}
+
+test "triage: lane ranking orders text, field, blamed item count, then recent-merge-only" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const touched_only: []const MergeEntry = &.{
+        .{
+            .merge_commit = "1111111111111111",
+            .merge_subject = "Merge commit refs/lanes/touched into main",
+            .lane = "refs/lanes/touched",
+        },
+    };
+    const steps: []const StepReport = &.{
+        .{
+            .name = "test",
+            .status = "exit 1",
+            .status_kind = .exited,
+            .locations = &.{
+                .{
+                    .path = "server/src/a_test.zig",
+                    .line = 10,
+                    .commit = "2222222222222222",
+                    .author = "Alice",
+                    .summary = "One blamed item",
+                    .merge_commit = "aaaa111111111111",
+                    .merge_subject = "Merge commit refs/lanes/one_item into main",
+                    .lane = "refs/lanes/one_item",
+                    .recent_merges = touched_only,
+                },
+            },
+            .text_causes = &.{
+                .{
+                    .word = "base",
+                    .change = .added,
+                    .path = "server/src/schema.zig",
+                    .commit = "5555555555555555",
+                    .author = "Eve",
+                    .summary = "Add base",
+                    .merge_commit = "eeee555555555555",
+                    .merge_subject = "Merge commit refs/lanes/text_cause into main",
+                    .lane = "refs/lanes/text_cause",
+                    .step = "test",
+                },
+            },
+            .field_causes = &.{
+                .{
+                    .field = "legacy",
+                    .struct_path = "server/src/run.zig",
+                    .commit = "4444444444444444",
+                    .author = "Dan",
+                    .summary = "Remove legacy",
+                    .merge_commit = "dddd444444444444",
+                    .merge_subject = "Merge commit refs/lanes/field_cause into main",
+                    .lane = "refs/lanes/field_cause",
+                    .step = "test",
+                },
+            },
+        },
+        .{
+            .name = "doc_check",
+            .status = "exit 1",
+            .status_kind = .exited,
+            .locations = &.{
+                .{
+                    .path = "docs/one.md",
+                    .line = 0,
+                    .reason = "deleted",
+                    .commit = "3333333333333333",
+                    .author = "Bob",
+                    .summary = "Remove docs",
+                    .merge_commit = "bbbb333333333333",
+                    .merge_subject = "Merge commit refs/lanes/three_items into main",
+                    .lane = "refs/lanes/three_items",
+                },
+                .{
+                    .path = "docs/two.md",
+                    .line = 0,
+                    .reason = "changed in range",
+                    .commit = "3333333333333333",
+                    .author = "Bob",
+                    .summary = "Remove docs",
+                    .merge_commit = "bbbb333333333333",
+                    .merge_subject = "Merge commit refs/lanes/three_items into main",
+                    .lane = "refs/lanes/three_items",
+                },
+                .{
+                    .path = "docs/three.md",
+                    .line = 0,
+                    .reason = "deleted",
+                    .commit = "3333333333333333",
+                    .author = "Bob",
+                    .summary = "Remove docs",
+                    .merge_commit = "bbbb333333333333",
+                    .merge_subject = "Merge commit refs/lanes/three_items into main",
+                    .lane = "refs/lanes/three_items",
+                },
+            },
+        },
+    };
+
+    const lanes = try group_by_lane(arena, steps);
+    try std.testing.expectEqual(@as(usize, 5), lanes.len);
+    try std.testing.expectEqualStrings("refs/lanes/text_cause", lanes[0].lane);
+    try std.testing.expectEqualStrings("refs/lanes/field_cause", lanes[1].lane);
+    try std.testing.expectEqualStrings("refs/lanes/three_items", lanes[2].lane);
+    try std.testing.expectEqualStrings("refs/lanes/one_item", lanes[3].lane);
+    try std.testing.expectEqualStrings("refs/lanes/touched", lanes[4].lane);
 }
