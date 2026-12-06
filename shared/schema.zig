@@ -594,6 +594,24 @@ pub const in_place = struct {
     pub const created_path_run: Object = .{ .name = "created_path_run", .sql =
         \\CREATE INDEX created_path_run ON created_path (run, removed_at)
     };
+    /// project.db: durable workflow step journal (server/src/workflow/journal.zig).
+    pub const workflow_step: Object = .{ .name = "workflow_step", .sql =
+        \\CREATE TABLE workflow_step (
+        \\ run TEXT NOT NULL,
+        \\ n INTEGER NOT NULL,
+        \\ verb TEXT NOT NULL,
+        \\ args_hash TEXT NOT NULL,
+        \\ input TEXT NOT NULL,
+        \\ state TEXT NOT NULL CHECK(state IN ('pending','running','done','failed')),
+        \\ child TEXT NOT NULL DEFAULT '',
+        \\ result TEXT,
+        \\ cause TEXT NOT NULL DEFAULT '',
+        \\ log TEXT NOT NULL DEFAULT '',
+        \\ attempt INTEGER NOT NULL DEFAULT 1,
+        \\ created INTEGER NOT NULL,
+        \\ ended INTEGER NOT NULL DEFAULT 0,
+        \\ PRIMARY KEY (run, n)) WITHOUT ROWID
+    };
     /// project.db: the search index; only when SQLite has FTS5.
     pub const search_fts: Object = .{ .name = "search_fts", .sql =
         \\CREATE VIRTUAL TABLE search_fts USING fts5(title, body, terms, path, tokenize='unicode61 remove_diacritics 2', prefix='2 3')

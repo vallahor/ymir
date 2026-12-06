@@ -33,9 +33,12 @@ A run goes when all of these hold (`server/src/workers/lifetime.zig`, `select_sq
    never loses an ancestor. The rule needs no walk of the tree.
 5. No end notice of another run waits unread at it (a typed `child_end` notice, or a notice from the
    host from before the typed mail).
-6. No open operation of a live net-run worker (`running`, `paused`, `failed`) names it: the run that a `worker`
-   operation starts, and each run id in the arguments of an open operation (a `wait` lists its runs
-   there). The purge reads them from the net log, at most `NET_OPS_MAX`; with more, no run goes.
+6. Its parent ended (`PARENT_ENDED`, and `parent_live` for a parent the actor holds): an orchestrator
+   that is still live keeps its ended children queryable. A parent that is a session has no run row, so
+   this rule does not hold a session's direct children.
+7. It ended at least `retention_days` ago (`RETENTION_EXPIRED`; setting `retention_days`, default 30):
+   the evidence of every ended run stays for that time. A run that is not resolved (rule 3) still loses
+   its events, requests and report units in the partial tier before that.
 
 The host runs `purge` (`Scope.live`) every `CHECK_MS` from its slice (`purge_ended` in
 `server/src/host/workers.zig`), except while a delete job holds the rows it selected. The check finds

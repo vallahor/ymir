@@ -1219,7 +1219,7 @@ fn requeue(actor: *Actor, index: u32) void {
 }
 
 /// The run goes on in a new runner; its prompt says what woke it.
-fn wake(actor: *Actor, index: u32, why: Wake, out: *Effects) Error!void {
+pub fn wake(actor: *Actor, index: u32, why: Wake, out: *Effects) Error!void {
     const run = actor.get(index);
     const text = try why.text(actor.gpa);
     defer actor.gpa.free(text);
