@@ -58,6 +58,7 @@ pub const Note = struct {
 pub const Code = struct {
     commit: []const u8 = "",
     files: []const []const u8 = &.{},
+    files_cut: bool = false,
     tests: []const Test = &.{},
     checks: []const Check = &.{},
     text_changes: []const TextChange = &.{},
@@ -69,6 +70,7 @@ pub const Integrate = Code;
 pub const Fix = struct {
     commit: []const u8 = "",
     files: []const []const u8 = &.{},
+    files_cut: bool = false,
     tests: []const Test = &.{},
     checks: []const Check = &.{},
     text_changes: []const TextChange = &.{},
@@ -90,6 +92,7 @@ pub const Design = struct {
 
 pub const Docs = struct {
     files: []const []const u8 = &.{},
+    files_cut: bool = false,
     checks: []const Check = &.{},
 };
 
@@ -307,6 +310,7 @@ test "workers result: encode and decode round-trip for every task kind" {
         .{ .code = .{
             .commit = "abc12345",
             .files = &.{"server/src/a.zig"},
+            .files_cut = true,
             .tests = &.{.{ .name = "a.test", .red_log = "failed then passed", .green = true }},
             .checks = &.{.{ .cmd = "zig build check", .exit = 0 }},
             .text_changes = &.{.{ .old = "old msg", .new = "new msg" }},

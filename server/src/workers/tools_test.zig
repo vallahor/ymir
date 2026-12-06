@@ -3928,6 +3928,7 @@ test "orch-result: step_task names required done fields per kind and keeps code 
             .{ .title = "fix step", .kind = .fix },
             .{ .title = "inv step", .kind = .investigate },
             .{ .title = "des step", .kind = .design },
+            .{ .title = "rev step", .kind = .review },
         },
         1000,
     )).ok;
@@ -3982,6 +3983,19 @@ test "orch-result: step_task names required done fields per kind and keeps code 
             u8,
             des_run.task,
             "End your work with done{status, summary, doc_path, slices} in",
+        ) != null,
+    );
+
+    const rev_res = try rig.go(
+        "return start{task='do rev', kind='review', step=5, scout_skip='no files'}",
+    );
+    try testing.expect(!rev_res.failed);
+    const rev_run = rig.scheduler.actor.get(4);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            rev_run.task,
+            "End your work with done{status, summary, verdict} in",
         ) != null,
     );
 }

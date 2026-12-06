@@ -2269,7 +2269,7 @@ fn close(
     const id = coordination.coordinator.caller.plan;
     if (id == 0) return NO_OPEN_PLAN;
     if (coordination.own_step(id, n) catch |err| return failed(arena, "close", err)) {
-        const task_kind = coordination.caller_task_kind(arena);
+        const task_kind = try coordination.caller_task_kind(arena);
         return .{ .text = try arena.print(
             "close: step {d} is your own work; its owner closes it. End your work with {s}.",
             .{ n, result_module.close_done_hint(task_kind) },
@@ -4489,7 +4489,7 @@ fn done(
     };
     const task_kind: run_module.TaskKind = if (caller_run) |row| row.kind else .code;
     const review_of: []const u8 = if (caller_run) |row| row.of else "";
-    const typed_result = switch (try coordination.build_typed_result(
+    const built = switch (try coordination.build_typed_result(
         arena,
         task_kind,
         status,
@@ -4503,6 +4503,7 @@ fn done(
         .ok => |value| value,
         .why => |why| return .{ .text = why, .failed = true },
     };
+    const typed_result = built.result;
     const line = try result_line(
         arena,
         status,
@@ -4559,7 +4560,11 @@ fn done(
         coordination.report_end.store(.filed, .release);
     } else |err| std.log.warn("workers: the result of {s} was not saved: {t}", .{ me, err });
     // The model gets the saved result table, as the reference returns it.
-    return .{ .text = line, .details_json = data };
+    const reply_text = if (built.note.len > 0)
+        try std.mem.concat(arena, u8, &.{ line, built.note })
+    else
+        line;
+    return .{ .text = reply_text, .details_json = data };
 }
 
 /// Read the same attempt-scoped row that wait{} uses. These are the worker's claims,
@@ -4970,11 +4975,20 @@ fn result_texts(arena: Allocator, given: ?std.json.Value, name: []const u8) Allo
     return .{ .items = out.items };
 }
 
-const BuiltResult = union(enum) { ok: result_module.Result, why: []const u8 };
+const BuiltResult = union(enum) {
+    ok: struct { result: result_module.Result, note: []const u8 = "" },
+    why: []const u8,
+};
 
-fn caller_task_kind(coordination: *Coordination, arena: Allocator) run_module.TaskKind {
+fn caller_task_kind(
+    coordination: *Coordination,
+    arena: Allocator,
+) Allocator.Error!run_module.TaskKind {
     const id = coordination.coordinator.caller.id;
-    const row = db_module.run_get(coordination.db, arena, id) catch return .code;
+    const row = db_module.run_get(coordination.db, arena, id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .code,
+    };
     return if (row) |found| found.kind else .code;
 }
 
@@ -4992,15 +5006,18 @@ fn build_typed_result(
 ) Allocator.Error!BuiltResult {
     const commit = try clip(arena, facts.head);
     const files = facts.files[0..@min(facts.files.len, RESULT_LIST_MAX)];
+    const files_cut = facts.files_cut or facts.files.len > RESULT_LIST_MAX;
     const tests = try derive_tests(arena, evidence);
     const text_changes = switch (try result_text_changes(arena, args.text_changes)) {
         .ok => |items| items,
         .why => |why| return .{ .why = why },
     };
+    var note: []const u8 = "";
     const typed: result_module.Result = switch (kind) {
         .code => .{ .code = .{
             .commit = commit,
             .files = files,
+            .files_cut = files_cut,
             .tests = tests,
             .checks = checks,
             .text_changes = text_changes,
@@ -5009,6 +5026,7 @@ fn build_typed_result(
         .integrate => .{ .integrate = .{
             .commit = commit,
             .files = files,
+            .files_cut = files_cut,
             .tests = tests,
             .checks = checks,
             .text_changes = text_changes,
@@ -5017,6 +5035,7 @@ fn build_typed_result(
         .fix => .{ .fix = .{
             .commit = commit,
             .files = files,
+            .files_cut = files_cut,
             .tests = tests,
             .checks = checks,
             .text_changes = text_changes,
@@ -5065,6 +5084,7 @@ fn build_typed_result(
         },
         .docs => .{ .docs = .{
             .files = files,
+            .files_cut = files_cut,
             .checks = checks,
         } },
         .review => blk: {
@@ -5095,7 +5115,17 @@ fn build_typed_result(
                         .{try link_module.quote_alloc(arena, args.verdict)},
                     ),
                 };
-                if (verdict == null) verdict = parsed;
+                if (verdict) |recorded| {
+                    if (recorded != parsed) {
+                        note = try arena.print(
+                            " (note: done verdict \"{s}\" ignored; " ++
+                                "recorded review{{}} verdict is \"{s}\")",
+                            .{ @tagName(parsed), @tagName(recorded) },
+                        );
+                    }
+                } else {
+                    verdict = parsed;
+                }
             }
             break :blk .{ .review = .{
                 .verdict = verdict,
@@ -5110,7 +5140,7 @@ fn build_typed_result(
             return .{ .why = why };
         }
     }
-    return .{ .ok = typed };
+    return .{ .ok = .{ .result = typed, .note = note } };
 }
 
 fn validate_pass_result(
@@ -5124,9 +5154,17 @@ fn validate_pass_result(
             if (v.cause.len == 0) break :blk "report{}: a fix pass needs cause=\"...\" " ++
                 "explaining the root cause. Form: done{status=\"pass\", summary=\"...\", " ++
                 "cause=\"...\", red_green={\"pkg.test\"}, checks=...}";
-            if (v.tests.len == 0) break :blk "report{}: a fix pass needs at least one " ++
-                "red_green test (red_green={\"pkg.test\"}). Form: done{status=\"pass\", " ++
-                "summary=\"...\", cause=\"...\", red_green={\"pkg.test\"}, checks=...}";
+            var has_verified = false;
+            for (v.tests) |t| {
+                if (t.green) {
+                    has_verified = true;
+                    break;
+                }
+            }
+            if (!has_verified) break :blk "report{}: a fix pass needs at least one verified " ++
+                "red_green test (red before the fix, green at HEAD; run it red then green or " ++
+                "pass red_green_verify=true). Form: done{status=\"pass\", summary=\"...\", " ++
+                "cause=\"...\", red_green={\"pkg.test\"}, checks=...}";
             break :blk null;
         },
         .investigate => |v| if (v.answer.len == 0)
@@ -5140,11 +5178,14 @@ fn validate_pass_result(
                 "slices={{title=\"...\", accept=\"...\", files={\"...\"}}}}";
             if (v.doc_path.len == 0) break :blk "report{}: a design pass needs " ++
                 "doc_path=\"...\" (a file that exists in the checkout). Form: " ++ form;
-            if (!try coordination.design_doc_exists(arena, v.doc_path)) {
-                break :blk try arena.print(
+            switch (try coordination.design_doc_check(arena, v.doc_path)) {
+                .ok => {},
+                .outside => break :blk "report{}: design doc_path must be a relative path " ++
+                    "inside the checkout. Form: " ++ form,
+                .missing => break :blk try arena.print(
                     "report{{}}: design doc_path {s} does not exist in the checkout. Form: {s}",
                     .{ try link_module.quote_alloc(arena, v.doc_path), form },
-                );
+                ),
             }
             if (v.slices.len == 0) break :blk "report{}: a design pass needs at least one " ++
                 "slice in slices={{title=\"...\", accept=\"...\", files={\"...\"}}}. Form: " ++
@@ -5162,20 +5203,70 @@ fn validate_pass_result(
     };
 }
 
-fn design_doc_exists(
+const DesignDocCheck = enum { ok, missing, outside };
+
+fn design_doc_check(
     coordination: *Coordination,
     arena: Allocator,
     doc_path: []const u8,
-) Allocator.Error!bool {
+) Allocator.Error!DesignDocCheck {
+    // Reject absolute paths and lexical traversal out of the checkout before any stat.
+    if (std.fs.path.isAbsolute(doc_path)) return .outside;
+    var depth: usize = 0;
+    var it = std.mem.tokenizeAny(u8, doc_path, "/\\");
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            if (depth == 0) return .outside;
+            depth -= 1;
+            continue;
+        }
+        depth += 1;
+    }
+    if (depth == 0) return .missing;
     const checkout = try coordination.evidence_checkout(arena);
-    const full = if (std.fs.path.isAbsolute(doc_path))
-        doc_path
-    else if (checkout.path.len > 0)
-        try std.fs.path.join(arena, &.{ checkout.path, doc_path })
-    else
-        return false;
-    const stat = Io.Dir.cwd().statFile(coordination.io, full, .{}) catch return false;
-    return stat.kind == .file;
+    if (checkout.path.len == 0) return .missing;
+    const real_root = Io.Dir.cwd().realPathFileAlloc(
+        coordination.io,
+        checkout.path,
+        arena,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .missing,
+    };
+    const full = try std.fs.path.join(arena, &.{ checkout.path, doc_path });
+    const real_full = Io.Dir.cwd().realPathFileAlloc(
+        coordination.io,
+        full,
+        arena,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const len_opt: ?usize = Io.Dir.cwd().readLink(
+                coordination.io,
+                full,
+                &link_buf,
+            ) catch null;
+            if (len_opt) |n| {
+                const target = link_buf[0..n];
+                if (std.fs.path.isAbsolute(target) or
+                    std.mem.find(u8, target, "..") != null) return .outside;
+            }
+            return .missing;
+        },
+    };
+    if (!path_within_root(real_full, real_root)) return .outside;
+    const stat = Io.Dir.cwd().statFile(coordination.io, real_full, .{}) catch return .missing;
+    return if (stat.kind == .file) .ok else .missing;
+}
+
+fn path_within_root(path: []const u8, root: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, root)) return false;
+    if (path.len == root.len) return true;
+    const root_ends_sep = root.len > 0 and
+        (root[root.len - 1] == '/' or root[root.len - 1] == '\\');
+    return root_ends_sep or path[root.len] == '/' or path[root.len] == '\\';
 }
 
 fn derive_tests(
@@ -17596,6 +17687,26 @@ test "orch-result: done validates by task kind, stores typed result, and wait/st
         try testing.expect(no_rg.failed);
         try testing.expect(std.mem.find(u8, no_rg.text, "red_green") != null);
 
+        // Record a red run at an earlier state and a green run at current tree state.
+        const now_state = try red_green.tree_state(arena, io, tree);
+        try red_green.save(coord.db, arena, "yw_fix", 1000, .{
+            .kind = .tests,
+            .items = &.{"pkg"},
+            .names = &.{"pkg.t"},
+            .state = "00000000",
+            .ok = false,
+            .exit = 1,
+            .failed = &.{"pkg.t"},
+        });
+        try red_green.save(coord.db, arena, "yw_fix", 1001, .{
+            .kind = .tests,
+            .items = &.{"pkg"},
+            .names = &.{"pkg.t"},
+            .state = now_state,
+            .ok = true,
+            .exit = 0,
+            .passed = 1,
+        });
         const ok = try Coordination.helper_call(
             &coord,
             arena,
@@ -17855,6 +17966,629 @@ test "orch-result: close own-step refusal names required done fields per kind" {
         &stop,
     );
     try testing.expect(res.failed);
-    try testing.expect(std.mem.find(u8, res.text, "cause=\"...\"") != null);
-    try testing.expect(std.mem.find(u8, res.text, "red_green=") != null);
+    try testing.expectEqualStrings(
+        "close: step 1 is your own work; its owner closes it. End your work with " ++
+            "done{status=\"pass\", summary=\"...\", cause=\"...\", " ++
+            "red_green={\"pkg.test\"}, checks={{cmd=\"...\", exit=0}}}.",
+        res.text,
+    );
+}
+
+test "orch-result-b1: design doc_path refuses absolute, traversal, and symlink outside checkout" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const tree = try git_facts.test_repo(arena, io, &tmp);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/outside.md", .data = "secret\n" });
+    const outside_abs = try tmp.dir.realPathFileAlloc(io, "repo/outside.md", arena);
+    try tmp.dir.symLink(io, outside_abs, "repo/wt/escape.md", .{});
+
+    var project_buf: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &project_buf,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var clock: clock_module.FakeClock = .{ .wall = 1000 };
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, project_db, .read_write, &refusal);
+    defer db.close();
+
+    var run: run_module.Run = .{ .kind = .design, .role = .worker };
+    defer run.deinit(gpa);
+    try run.set(gpa, "id", "yw_des_b1");
+    try run.set(gpa, "parent", "sup:s_1");
+    try db_module.run_put(db, arena, &run, "s_1", null);
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_des_b1", .session = "s_1", .cwd = tree, .role = .worker },
+    });
+    defer coord.deinit();
+
+    const want = "report{}: design doc_path must be a relative path inside the checkout. " ++
+        "Form: done{status=\"pass\", summary=\"...\", doc_path=\"docs/x.md\", " ++
+        "slices={{title=\"...\", accept=\"...\", files={\"...\"}}}}";
+    var stop: std.atomic.Value(bool) = .init(false);
+    const bad_paths = [_][]const u8{ "/abs/outside", outside_abs, "../outside.md", "escape.md" };
+    for (bad_paths) |doc_path| {
+        const args = try std.json.Stringify.valueAlloc(arena, .{
+            .status = "pass",
+            .checks = &[_][]const u8{"make exit 0"},
+            .doc_path = doc_path,
+            .slices = &[_]struct { title: []const u8, accept: []const u8 }{
+                .{ .title = "s1", .accept = "ok" },
+            },
+        }, .{});
+        const res = try Coordination.helper_call(&coord, arena, .done, args, &stop);
+        try testing.expect(res.failed);
+        try testing.expectEqualStrings(want, res.text);
+    }
+}
+
+test "orch-result-b2: pin all new model-visible refusals, close hints, and verdict note" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const tree = try git_facts.test_repo(arena, io, &tmp);
+    try tmp.dir.createDirPath(io, "repo/wt/docs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/wt/docs/spec.md", .data = "# spec\n" });
+
+    var project_buf: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &project_buf,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var planner_buf: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &planner_buf,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var clock: clock_module.SystemClock = .init(io);
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    const specs = [_]struct { id: []const u8, kind: run_module.TaskKind, of: []const u8 = "" }{
+        .{ .id = "yw_b2_code", .kind = .code },
+        .{ .id = "yw_b2_fix", .kind = .fix },
+        .{ .id = "yw_b2_inv", .kind = .investigate },
+        .{ .id = "yw_b2_des", .kind = .design },
+        .{ .id = "yw_b2_rev", .kind = .review, .of = "yw_b2_code" },
+    };
+    for (specs) |spec| {
+        const draft: run_module.Run = draft: {
+            var run: run_module.Run = .{ .kind = spec.kind, .role = .worker };
+            errdefer run.deinit(gpa);
+            try run.set(gpa, "id", spec.id);
+            try run.set(gpa, "parent", "sup:s_b2");
+            try run.set(gpa, "task", "task");
+            if (spec.of.len > 0) try run.set(gpa, "of", spec.of);
+            break :draft run;
+        };
+        _ = try host.scheduler.start(draft);
+    }
+
+    var thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        thread.join();
+    }
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. fix: cause missing, verified red_green missing, text_changes item shape.
+    {
+        var coord: Coordination = undefined;
+        try coord.open(gpa, io, clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "yw_b2_fix", .session = "s_b2", .cwd = tree, .role = .worker },
+            .reply_timeout_ms = 10_000,
+        });
+        defer coord.deinit();
+        const no_cause = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"],\"red_green\":[\"pkg.t\"]}",
+            &stop,
+        );
+        try testing.expect(no_cause.failed);
+        try testing.expectEqualStrings(
+            "report{}: a fix pass needs cause=\"...\" explaining the root cause. " ++
+                "Form: done{status=\"pass\", summary=\"...\", cause=\"...\", " ++
+                "red_green={\"pkg.test\"}, checks=...}",
+            no_cause.text,
+        );
+
+        const no_rg = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"],\"cause\":\"off by one\"}",
+            &stop,
+        );
+        try testing.expect(no_rg.failed);
+        try testing.expectEqualStrings(
+            "report{}: a fix pass needs at least one verified red_green test " ++
+                "(red before the fix, green at HEAD; run it red then green or pass " ++
+                "red_green_verify=true). Form: done{status=\"pass\", summary=\"...\", " ++
+                "cause=\"...\", red_green={\"pkg.test\"}, checks=...}",
+            no_rg.text,
+        );
+
+        const bad_tc = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"issues\",\"text_changes\":[1]}",
+            &stop,
+        );
+        try testing.expect(bad_tc.failed);
+        try testing.expectEqualStrings(
+            "report{}: text_changes items are {old=\"...\", new=\"...\"}.",
+            bad_tc.text,
+        );
+    }
+
+    // 2. investigate: answer missing, list shape, list limit, findings item shape.
+    {
+        var coord: Coordination = undefined;
+        try coord.open(gpa, io, clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "yw_b2_inv", .session = "s_b2", .cwd = tree, .role = .worker },
+            .reply_timeout_ms = 10_000,
+        });
+        defer coord.deinit();
+        const no_ans = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"]}",
+            &stop,
+        );
+        try testing.expect(no_ans.failed);
+        try testing.expectEqualStrings(
+            "report{}: an investigate pass needs answer=\"...\". Form: done{status=\"pass\", " ++
+                "summary=\"...\", answer=\"...\", findings={{path=\"...\", line=1, " ++
+                "claim=\"...\", evidence=\"...\"}}, open_questions={\"...\"}}",
+            no_ans.text,
+        );
+
+        const bad_list = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"issues\",\"findings\":\"bad\"}",
+            &stop,
+        );
+        try testing.expect(bad_list.failed);
+        try testing.expectEqualStrings(
+            "report{}: findings is a list of tables.",
+            bad_list.text,
+        );
+
+        var many: [RESULT_LIST_MAX + 1]struct { path: []const u8 } = undefined;
+        for (&many) |*slot| slot.* = .{ .path = "a.zig" };
+        const many_args = try std.json.Stringify.valueAlloc(arena, .{
+            .status = "issues",
+            .findings = &many,
+        }, .{});
+        const over = try Coordination.helper_call(&coord, arena, .done, many_args, &stop);
+        try testing.expect(over.failed);
+        try testing.expectEqualStrings(
+            "report{}: findings has 65 items; at most 64.",
+            over.text,
+        );
+
+        const bad_item = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"issues\",\"findings\":[1]}",
+            &stop,
+        );
+        try testing.expect(bad_item.failed);
+        try testing.expectEqualStrings(
+            "report{}: findings items are {path=\"...\", line=1, claim=\"...\", " ++
+                "evidence=\"...\"}.",
+            bad_item.text,
+        );
+    }
+
+    // 3. design: doc_path missing, does not exist, slices missing, slices item shape.
+    {
+        var coord: Coordination = undefined;
+        try coord.open(gpa, io, clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "yw_b2_des", .session = "s_b2", .cwd = tree, .role = .worker },
+            .reply_timeout_ms = 10_000,
+        });
+        defer coord.deinit();
+        const form = "done{status=\"pass\", summary=\"...\", doc_path=\"docs/x.md\", " ++
+            "slices={{title=\"...\", accept=\"...\", files={\"...\"}}}}";
+        const no_doc = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"]," ++
+                "\"slices\":[{\"title\":\"s1\",\"accept\":\"ok\"}]}",
+            &stop,
+        );
+        try testing.expect(no_doc.failed);
+        try testing.expectEqualStrings(
+            "report{}: a design pass needs doc_path=\"...\" (a file that exists in the " ++
+                "checkout). Form: " ++ form,
+            no_doc.text,
+        );
+
+        const missing_doc = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"]," ++
+                "\"doc_path\":\"missing.md\"," ++
+                "\"slices\":[{\"title\":\"s1\",\"accept\":\"ok\"}]}",
+            &stop,
+        );
+        try testing.expect(missing_doc.failed);
+        try testing.expectEqualStrings(
+            "report{}: design doc_path \"missing.md\" does not exist in the checkout. Form: " ++
+                form,
+            missing_doc.text,
+        );
+
+        const no_slices = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"],\"doc_path\":\"docs/spec.md\"}",
+            &stop,
+        );
+        try testing.expect(no_slices.failed);
+        try testing.expectEqualStrings(
+            "report{}: a design pass needs at least one slice in " ++
+                "slices={{title=\"...\", accept=\"...\", files={\"...\"}}}. Form: " ++ form,
+            no_slices.text,
+        );
+
+        const bad_slice = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"issues\",\"slices\":[1]}",
+            &stop,
+        );
+        try testing.expect(bad_slice.failed);
+        try testing.expectEqualStrings(
+            "report{}: slices items are {title=\"...\", accept=\"...\", files={\"...\"}}.",
+            bad_slice.text,
+        );
+    }
+
+    // 4. review: verdict missing, invalid verdict, blockers/notes item shape, mismatch note.
+    {
+        var coord: Coordination = undefined;
+        try coord.open(gpa, io, clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "yw_b2_rev", .session = "s_b2", .cwd = tree, .role = .worker },
+            .reply_timeout_ms = 10_000,
+        });
+        defer coord.deinit();
+        const no_v = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"]}",
+            &stop,
+        );
+        try testing.expect(no_v.failed);
+        try testing.expectEqualStrings(
+            "report{}: a review pass needs a verdict (\"approve\" or \"changes\") from " ++
+                "review{} or verdict=\"approve\"|\"changes\". Form: done{status=\"pass\", " ++
+                "summary=\"...\", verdict=\"approve\"|\"changes\", " ++
+                "blockers={{path=\"...\", line=1, why=\"...\"}}, " ++
+                "notes={{text=\"...\", owner=\"...\"}}}",
+            no_v.text,
+        );
+
+        const bad_v = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"],\"verdict\":\"maybe\"}",
+            &stop,
+        );
+        try testing.expect(bad_v.failed);
+        try testing.expectEqualStrings(
+            "report{}: verdict \"maybe\" is not \"approve\" or \"changes\". " ++
+                "Form: done{status=\"pass\", summary=\"...\", verdict=\"approve\"|\"changes\"}",
+            bad_v.text,
+        );
+
+        const bad_blk = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"issues\",\"blockers\":[1]}",
+            &stop,
+        );
+        try testing.expect(bad_blk.failed);
+        try testing.expectEqualStrings(
+            "report{}: blockers items are {path=\"...\", line=1, why=\"...\"}.",
+            bad_blk.text,
+        );
+
+        const bad_note = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"issues\",\"notes\":[1]}",
+            &stop,
+        );
+        try testing.expect(bad_note.failed);
+        try testing.expectEqualStrings(
+            "report{}: notes items are {text=\"...\", owner=\"...\"}.",
+            bad_note.text,
+        );
+
+        try branch_ledger.record_run_end(
+            host.db,
+            "yw_b2_code",
+            "ymir/w",
+            "0123456789012345678901234567890123456789",
+            2,
+            1000,
+        );
+        _ = try branch_ledger.set_verdict(host.db, "yw_b2_code", .changes, "yw_b2_rev", "fix");
+        const mismatch = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"],\"verdict\":\"approve\"}",
+            &stop,
+        );
+        try testing.expect(!mismatch.failed);
+        try testing.expect(std.mem.endsWith(
+            u8,
+            mismatch.text,
+            " (note: done verdict \"approve\" ignored; recorded review{} verdict is \"changes\")",
+        ));
+    }
+
+    // 5. close{} own-step hints for fix, review, investigate, design.
+    {
+        const close_cases = [_]struct {
+            id: []const u8,
+            kind: run_module.TaskKind,
+            step: u32,
+            want: []const u8,
+        }{
+            .{
+                .id = "yw_b2_fix",
+                .kind = .fix,
+                .step = 1,
+                .want = "close: step 1 is your own work; its owner closes it. End your work " ++
+                    "with done{status=\"pass\", summary=\"...\", cause=\"...\", " ++
+                    "red_green={\"pkg.test\"}, checks={{cmd=\"...\", exit=0}}}.",
+            },
+            .{
+                .id = "yw_b2_rev",
+                .kind = .review,
+                .step = 2,
+                .want = "close: step 2 is your own work; its owner closes it. End your work " ++
+                    "with done{status=\"pass\", summary=\"...\", " ++
+                    "verdict=\"approve\"|\"changes\"}.",
+            },
+            .{
+                .id = "yw_b2_inv",
+                .kind = .investigate,
+                .step = 3,
+                .want = "close: step 3 is your own work; its owner closes it. End your work " ++
+                    "with done{status=\"pass\", summary=\"...\", answer=\"...\"}.",
+            },
+            .{
+                .id = "yw_b2_des",
+                .kind = .design,
+                .step = 4,
+                .want = "close: step 4 is your own work; its owner closes it. End your work " ++
+                    "with done{status=\"pass\", summary=\"...\", doc_path=\"...\", " ++
+                    "slices={{title=\"...\", accept=\"...\"}}}.",
+            },
+        };
+        var p_coord: Coordination = undefined;
+        try p_coord.open(gpa, io, clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "sup:s_b2", .session = "s_b2", .cwd = tree, .role = .main },
+        });
+        defer p_coord.deinit();
+        const plan_id = (try planner.create(p_coord.planner_db, tree, "s_b2", "p", "", &.{
+            .{ .title = "s1", .kind = .fix, .who = "yw_b2_fix" },
+            .{ .title = "s2", .kind = .review, .who = "yw_b2_rev" },
+            .{ .title = "s3", .kind = .investigate, .who = "yw_b2_inv" },
+            .{ .title = "s4", .kind = .design, .who = "yw_b2_des" },
+        }, 1000)).ok;
+        for (close_cases) |c| {
+            var step_run: run_module.Run = .{
+                .kind = c.kind,
+                .role = .worker,
+                .plan = plan_id,
+                .step = c.step,
+            };
+            defer step_run.deinit(gpa);
+            try step_run.set(gpa, "id", c.id);
+            try step_run.set(gpa, "parent", "sup:s_b2");
+            try db_module.run_put(p_coord.db, arena, &step_run, "s_b2", null);
+
+            var coord: Coordination = undefined;
+            try coord.open(gpa, io, clock.clock(), .{
+                .project_db = project_db,
+                .planner_db = planner_db,
+                .caller = .{
+                    .id = c.id,
+                    .session = "s_b2",
+                    .cwd = tree,
+                    .role = .worker,
+                    .plan = plan_id,
+                },
+            });
+            defer coord.deinit();
+            const args = try arena.print("{{\"step\":{d},\"checks\":\"claimed\"}}", .{c.step});
+            const res = try Coordination.helper_call(&coord, arena, .close, args, &stop);
+            try testing.expect(res.failed);
+            try testing.expectEqualStrings(c.want, res.text);
+        }
+    }
+}
+
+test "orch-result-b3: fix pass requires verified red_green evidence" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const tree = try evidence_repo(arena, &tmp);
+    const project_db = try arena.dupeSentinel(
+        u8,
+        try arena.print("{s}/../project.db", .{tree}),
+        0,
+    );
+    var clock: clock_module.SystemClock = .init(io);
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    const draft: run_module.Run = draft: {
+        var run: run_module.Run = .{ .kind = .fix, .role = .worker, .worktree = true };
+        errdefer run.deinit(gpa);
+        try run.set(gpa, "id", "yw_fix_b3");
+        try run.set(gpa, "parent", "sup:s_b3");
+        try run.set(gpa, "task", "Fix value.");
+        try run.set(gpa, "wt_path", tree);
+        try run.set(gpa, "wt_branch", "ymir/w1");
+        try run.set(gpa, "wt_base", "main");
+        break :draft run;
+    };
+    _ = try host.scheduler.start(draft);
+
+    var thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        thread.join();
+    }
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_fix_b3", .session = "s_b3", .cwd = tree, .role = .worker },
+        .reply_timeout_ms = 10_000,
+    });
+    defer coord.deinit();
+
+    const want = "report{}: a fix pass needs at least one verified red_green test " ++
+        "(red before the fix, green at HEAD; run it red then green or pass " ++
+        "red_green_verify=true). Form: done{status=\"pass\", summary=\"...\", " ++
+        "cause=\"...\", red_green={\"pkg.test\"}, checks=...}";
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // Negative 1: named test with no record and no runtime -> could_not_run -> refused.
+    const no_rec = try Coordination.helper_call(
+        &coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"checks\":[\"make exit 0\"]," ++
+            "\"cause\":\"off by one\",\"red_green\":[\"pk.missing\"]}",
+        &stop,
+    );
+    try testing.expect(no_rec.failed);
+    try testing.expectEqualStrings(want, no_rec.text);
+
+    // Wire red_green_runtime so base_run produces not_red_at_base and verified.
+    var shell: ReportHarness = undefined;
+    var catalog_under_test: ReportCatalog = undefined;
+    try test_report_catalog(&coord, arena, &tmp, tree, &shell, &catalog_under_test);
+    defer shell.deinit();
+    defer catalog_under_test.deinit();
+    const checks_path = try arena.print("{s}/.ymir/checks.json", .{tree});
+    shell.checks = .{ .io = io, .files = &.{checks_path} };
+    catalog_under_test.codemode.checks = shell.checks;
+
+    // Negative 2: pk.always passes at base -> not_red_at_base -> refused.
+    const not_red = try Coordination.helper_call(
+        &coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"checks\":[\"make exit 0\"]," ++
+            "\"cause\":\"off by one\",\"red_green\":[\"pk.always\"]}",
+        &stop,
+    );
+    try testing.expect(not_red.failed);
+    try testing.expectEqualStrings(want, not_red.text);
+
+    // Positive: pk.red fails at base and passes at head -> verified -> accepted.
+    const verified = try Coordination.helper_call(
+        &coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"checks\":[\"make exit 0\"]," ++
+            "\"cause\":\"off by one\",\"red_green\":[\"pk.red\"]}",
+        &stop,
+    );
+    try testing.expect(!verified.failed);
+    try testing.expect(std.mem.find(u8, verified.text, " · fix: off by one") != null);
 }

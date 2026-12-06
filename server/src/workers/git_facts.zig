@@ -38,6 +38,8 @@ pub const GitFacts = struct {
     diff_files: ?u32 = null,
     /// Bounded list of changed file paths.
     files: []const []const u8 = &.{},
+    /// True when changed file paths exceeded `FILES_MAX` and were clipped.
+    files_cut: bool = false,
 
     /// No commit since the base and no uncommitted file: a pass needs no checks.
     pub fn no_changes(facts: *const GitFacts) bool {
@@ -90,9 +92,15 @@ pub fn read(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!?GitFa
         var dirty: u32 = 0;
         while (lines.next()) |line| {
             dirty += 1;
-            if (std.mem.startsWith(u8, line, "?? ") and untracked.items.len < FILES_MAX) {
+            if (std.mem.startsWith(u8, line, "?? ")) {
                 const path = std.mem.trim(u8, line[3..], " \t\r");
-                if (path.len > 0) try untracked.append(arena, path);
+                if (path.len > 0) {
+                    if (untracked.items.len < FILES_MAX) {
+                        try untracked.append(arena, path);
+                    } else {
+                        facts.files_cut = true;
+                    }
+                }
             }
         }
         facts.dirty = dirty;
@@ -113,8 +121,12 @@ pub fn read(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!?GitFa
             const d = fields.next() orelse continue;
             const path = std.mem.trim(u8, fields.next() orelse continue, " \t\r");
             files +|= 1;
-            if (path.len > 0 and file_list.items.len < FILES_MAX) {
-                try file_list.append(arena, path);
+            if (path.len > 0) {
+                if (file_list.items.len < FILES_MAX) {
+                    try file_list.append(arena, path);
+                } else {
+                    facts.files_cut = true;
+                }
             }
             if (!std.mem.eql(u8, a, "-")) add +|= std.fmt.parseInt(u32, a, 10) catch 0;
             if (!std.mem.eql(u8, d, "-")) del +|= std.fmt.parseInt(u32, d, 10) catch 0;
@@ -124,7 +136,10 @@ pub fn read(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!?GitFa
         facts.diff_files = files;
     }
     for (untracked.items) |path| {
-        if (file_list.items.len >= FILES_MAX) break;
+        if (file_list.items.len >= FILES_MAX) {
+            facts.files_cut = true;
+            break;
+        }
         try file_list.append(arena, path);
     }
     facts.files = file_list.items;
@@ -197,6 +212,7 @@ test "git facts: a worktree with 2 commits and one uncommitted file; the main ch
     try testing.expectEqual(0, facts.behind.?);
     try testing.expectEqual(1, facts.dirty.?);
     try testing.expectEqual(3, facts.files.len);
+    try testing.expect(!facts.files_cut);
     try testing.expect(!facts.no_changes());
 
     // The main checkout is on the base: ahead and behind are unknown, so it is never "no changes".
@@ -212,6 +228,15 @@ test "git facts: a worktree with 2 commits and one uncommitted file; the main ch
     try testing.expectEqual(0, clean.ahead.?);
     try testing.expectEqual(0, clean.dirty.?);
     try testing.expect(clean.no_changes());
+
+    // More than FILES_MAX untracked files clips files and sets files_cut.
+    for (0..FILES_MAX + 2) |i| {
+        const sub = try arena.print("repo/wt/extra_{d:0>3}.txt", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = "x\n" });
+    }
+    const capped = (try read(arena, io, tree)) orelse return error.NoFacts;
+    try testing.expectEqual(FILES_MAX, capped.files.len);
+    try testing.expect(capped.files_cut);
 
     // No checkout: no facts.
     try testing.expectEqual(null, try read(arena, io, ""));
