@@ -33,6 +33,7 @@ const clip_utf8 = @import("status_push.zig").clip_utf8;
 const policy_layers = @import("../policy/layers.zig");
 const settings_layers = @import("../settings/layers.zig");
 const link = @import("link.zig");
+const result_module = @import("result.zig");
 const notes_module = @import("../agent/notes.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const status_push = @import("status_push.zig");
@@ -1662,7 +1663,7 @@ fn start_with_options(
             args.step,
         )
     else if (args.step != 0)
-        try coordinator.step_task(arena, args.task, id, step_plan, args.step)
+        try coordinator.step_task(arena, args.task, id, step_plan, args.step, task_kind)
     else
         args.task;
     const run: Run = .{
@@ -1718,6 +1719,7 @@ fn step_task(
     id: []const u8,
     plan_id: i64,
     n: u32,
+    kind: run_module.TaskKind,
 ) CallError![]const u8 {
     const current = (try planner.load(coordinator.planner_db, arena, plan_id)) orelse return task;
     if (n < 1 or n > current.steps.len) return task;
@@ -1730,12 +1732,13 @@ fn step_task(
         " (its criteria: after another agent checked them)"
     else
         " when your work and its checks pass (no criteria: no other agent's check is needed)";
+    const done_hint = result_module.step_done_hint(kind);
     out.writer.print("{s}\n\nYou work on step {d} of plan P{d}. End your work with " ++
-        "done{{status, summary, checks}} in codemode (status=\"blocked\" with the reason when " ++
+        "{s} in codemode (status=\"blocked\" with the reason when " ++
         "you cannot go on); the plan's owner closes the step with close{{step={d}}}{s}. Your " ++
         "final answer becomes the step's report: say what you did, the files and the gate " ++
         "there. Ask the worker of a step yours uses with msg{{to=...}}; plan{{plan={d}}} shows " ++
-        "the plan.\n", .{ task, n, plan_id, n, done_rule, plan_id }) catch
+        "the plan.\n", .{ task, n, plan_id, done_hint, n, done_rule, plan_id }) catch
         return error.OutOfMemory;
     planner.write_outline_of(&out.writer, current, n) catch return error.OutOfMemory;
     out.writer.writeByte('\n') catch return error.OutOfMemory;

@@ -35,6 +35,7 @@ const ask_card_module = @import("ask_card.zig");
 const backlog = @import("../workers/backlog.zig");
 const risk_review = @import("../workers/risk_review.zig");
 const git_facts = @import("../workers/git_facts.zig");
+const result_module = @import("../workers/result.zig");
 const branch_ledger = @import("../workers/branch_ledger.zig");
 const red_green = @import("../workers/red_green.zig");
 const Status = @import("../workers/status.zig");
@@ -83,6 +84,8 @@ agent: ?agent_module.Agent = null,
 red_green_runtime: ?red_green_run.Runtime = null,
 /// The project's db notes of db{}: the root is set only in a trusted tree.
 db_notes: db_read.Notes = .{},
+/// Latest verdict recorded by this run's review{} call, if any.
+last_review_verdict: ?Verdict = null,
 /// The harness's shells: stacks{} also reads a process in a running job's group. Null: none.
 /// Points into the harness, which is allocated once and outlives every call.
 shells: ?*Procs = null,
@@ -1149,6 +1152,7 @@ const ForwardDetails = union(enum) {
     started: struct { run: []const u8, text: []const u8 },
     plan: struct { plan: i64, starts: []const Coordinator.PlanStart, text: []const u8 },
     text: struct { text: []const u8 },
+    status: struct { text: []const u8, result: ?std.json.Value = null },
     closed: Closed,
     reviewed: struct { verdict: Verdict, text: []const u8 },
 };
@@ -2264,10 +2268,13 @@ fn close(
     coordination.use_plan(args.plan) catch |err| return failed(arena, "close", err);
     const id = coordination.coordinator.caller.plan;
     if (id == 0) return NO_OPEN_PLAN;
-    if (coordination.own_step(id, n) catch |err| return failed(arena, "close", err))
-        return .{ .text = try arena.print("close: step {d} is your own work; its owner closes " ++
-            "it. End your work with done{{status=\"pass\", summary=\"...\", " ++
-            "checks={{{{cmd=\"...\", exit=0}}}}}}.", .{n}), .failed = true };
+    if (coordination.own_step(id, n) catch |err| return failed(arena, "close", err)) {
+        const task_kind = coordination.caller_task_kind(arena);
+        return .{ .text = try arena.print(
+            "close: step {d} is your own work; its owner closes it. End your work with {s}.",
+            .{ n, result_module.close_done_hint(task_kind) },
+        ), .failed = true };
+    }
     var checks: std.ArrayList(CheckOut) = .empty;
     const loaded = planner.load(
         coordination.planner_db,
@@ -2428,6 +2435,7 @@ fn review(
                 .failed = true,
             };
         }
+        coordination.last_review_verdict = verdict;
         const summary = try arena.print("review {t} recorded on branch {s}", .{ verdict, run_id });
         return with_text(arena, .{ .text = summary }, .{ .reviewed = .{
             .verdict = verdict,
@@ -2444,6 +2452,7 @@ fn review(
         .plan = args.plan,
     } });
     if (result.failed) return result;
+    coordination.last_review_verdict = verdict;
     if (run_id.len > 0) {
         _ = branch_ledger.set_verdict(
             coordination.db,
@@ -4074,7 +4083,18 @@ fn worker(
     if (try coordination.admit_peer_run(arena, found.id)) |denied| return denied;
     const shown = coordination.worker_text(arena, &found, .status, 0, "", false) catch |err|
         return failed(arena, "worker", err);
-    return with_text(arena, .{ .text = shown.text }, .{ .text = .{ .text = shown.text } });
+    const result: ?std.json.Value = if (shown.ended) result: {
+        const data = db_module.result_get(coordination.db, arena, &found.run.?) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => break :result null,
+            } orelse break :result null;
+        break :result std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch null;
+    } else null;
+    return with_text(arena, .{ .text = shown.text }, .{ .status = .{
+        .text = shown.text,
+        .result = result,
+    } });
 }
 
 fn steer_worker(
@@ -4158,9 +4178,9 @@ const REPORT_FORM = "report{status=\"pass\"|\"issues\"|\"blocked\", summary=\"..
     "checks={{cmd=\"./test.sh\", exit=0}, ...} or {\"./test.sh exit 0\", ...}, issues={\"...\"}," ++
     " not_checked={\"...\"}}";
 /// checks, issues, not_checked: at most this many each.
-const RESULT_LIST_MAX = 64;
+const RESULT_LIST_MAX = result_module.LIST_MAX;
 /// Bytes of the summary and of each item; longer ones are cut.
-const RESULT_TEXT_MAX = 2000;
+const RESULT_TEXT_MAX = result_module.TEXT_MAX;
 /// The status words agents write.
 const STATUS_WORDS = std.StaticStringMap(run_module.Report).initComptime(.{
     .{ "pass", .pass },      .{ "done", .pass },       .{ "ok", .pass },
@@ -4180,16 +4200,25 @@ const STATUS_WORDS = std.StaticStringMap(run_module.Report).initComptime(.{
 const DoneArgs = struct {
     status: []const u8 = "",
     summary: []const u8 = "",
-    text: []const u8 =
-        "",
+    text: []const u8 = "",
     checks: ?std.json.Value = null,
-    issues: ?std.json.Value =
-        null,
+    issues: ?std.json.Value = null,
     not_checked: ?std.json.Value = null,
     red_green: ?std.json.Value = null,
     red_green_verify: bool = false,
+    text_changes: ?std.json.Value = null,
+    cause: []const u8 = "",
+    answer: []const u8 = "",
+    findings: ?std.json.Value = null,
+    open_questions: ?std.json.Value = null,
+    doc_path: []const u8 = "",
+    slices: ?std.json.Value = null,
+    decisions_needed: ?std.json.Value = null,
+    verdict: []const u8 = "",
+    blockers: ?std.json.Value = null,
+    notes: ?std.json.Value = null,
 };
-const ResultCheck = struct { cmd: []const u8, exit: i64 };
+const ResultCheck = result_module.Check;
 
 /// done{status, summary, checks?, issues?, not_checked?}: a worker run's result. The
 /// status goes to the host (the run's report); the result table comes back with its line.
@@ -4363,7 +4392,37 @@ fn done(
             });
     }
     const evidence = try coordination.report_evidence(arena, named, args.red_green_verify, stop);
-    const line = try result_line(arena, status, summary, checks.items, lists[0].len, git, evidence);
+    const facts: git_facts.GitFacts = git orelse .{};
+    const caller_run = db_module.run_get(coordination.db, arena, caller_id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    const task_kind: run_module.TaskKind = if (caller_run) |row| row.kind else .code;
+    const review_of: []const u8 = if (caller_run) |row| row.of else "";
+    const typed_result = switch (try coordination.build_typed_result(
+        arena,
+        task_kind,
+        status,
+        args,
+        facts,
+        checks.items,
+        lists[1],
+        evidence,
+        review_of,
+    )) {
+        .ok => |value| value,
+        .why => |why| return .{ .text = why, .failed = true },
+    };
+    const line = try result_line(
+        arena,
+        status,
+        summary,
+        checks.items,
+        lists[0].len,
+        git,
+        evidence,
+        typed_result,
+    );
     const risk = if (no_changes) "" else try coordination.risk_classify(arena, line, summary);
     const reply = request(coordination, arena, .{
         .kind = .report,
@@ -4386,7 +4445,6 @@ fn done(
     );
     // The result table that wait{} gives the parent once the run ended.
     const at_ms = coordination.clock.wall_ms();
-    const facts: git_facts.GitFacts = git orelse .{};
     const data = try std.json.Stringify.valueAlloc(arena, .{
         .status = @tagName(status),
         .summary = summary,
@@ -4402,6 +4460,8 @@ fn done(
         .at = at_ms,
         .line = line,
         .red_green = evidence,
+        .kind = @tagName(task_kind),
+        .result = typed_result,
     }, .{});
     const me = coordination.coordinator.caller.id;
     if (db_module.result_put(coordination.db, me, at_ms, data)) |_| {
@@ -4804,6 +4864,387 @@ fn result_texts(arena: Allocator, given: ?std.json.Value, name: []const u8) Allo
     return .{ .items = out.items };
 }
 
+const BuiltResult = union(enum) { ok: result_module.Result, why: []const u8 };
+
+fn caller_task_kind(coordination: *Coordination, arena: Allocator) run_module.TaskKind {
+    const id = coordination.coordinator.caller.id;
+    const row = db_module.run_get(coordination.db, arena, id) catch return .code;
+    return if (row) |found| found.kind else .code;
+}
+
+fn build_typed_result(
+    coordination: *Coordination,
+    arena: Allocator,
+    kind: run_module.TaskKind,
+    status: run_module.Report,
+    args: DoneArgs,
+    facts: git_facts.GitFacts,
+    checks: []const ResultCheck,
+    not_checked: []const []const u8,
+    evidence: []const red_green.Evidence,
+    review_of: []const u8,
+) Allocator.Error!BuiltResult {
+    const commit = try clip(arena, facts.head);
+    const files = facts.files[0..@min(facts.files.len, RESULT_LIST_MAX)];
+    const tests = try derive_tests(arena, evidence);
+    const text_changes = switch (try result_text_changes(arena, args.text_changes)) {
+        .ok => |items| items,
+        .why => |why| return .{ .why = why },
+    };
+    const typed: result_module.Result = switch (kind) {
+        .code => .{ .code = .{
+            .commit = commit,
+            .files = files,
+            .tests = tests,
+            .checks = checks,
+            .text_changes = text_changes,
+            .not_checked = not_checked,
+        } },
+        .integrate => .{ .integrate = .{
+            .commit = commit,
+            .files = files,
+            .tests = tests,
+            .checks = checks,
+            .text_changes = text_changes,
+            .not_checked = not_checked,
+        } },
+        .fix => .{ .fix = .{
+            .commit = commit,
+            .files = files,
+            .tests = tests,
+            .checks = checks,
+            .text_changes = text_changes,
+            .not_checked = not_checked,
+            .cause = try clip(arena, std.mem.trim(u8, args.cause, " \t\r\n")),
+        } },
+        .investigate => blk: {
+            const findings = switch (try result_findings(arena, args.findings)) {
+                .ok => |items| items,
+                .why => |why| return .{ .why = why },
+            };
+            const open_q = switch (try result_texts(arena, args.open_questions, "open_questions")) {
+                .items => |items| items,
+                .why => |why| return .{ .why = try arena.print(
+                    "{s} Form: {s}",
+                    .{ why, REPORT_FORM },
+                ) },
+            };
+            break :blk .{ .investigate = .{
+                .findings = findings,
+                .answer = try clip(arena, std.mem.trim(u8, args.answer, " \t\r\n")),
+                .open_questions = open_q,
+            } };
+        },
+        .design => blk: {
+            const slices = switch (try result_slices(arena, args.slices)) {
+                .ok => |items| items,
+                .why => |why| return .{ .why = why },
+            };
+            const decisions_needed = switch (try result_texts(
+                arena,
+                args.decisions_needed,
+                "decisions_needed",
+            )) {
+                .items => |items| items,
+                .why => |why| return .{ .why = try arena.print(
+                    "{s} Form: {s}",
+                    .{ why, REPORT_FORM },
+                ) },
+            };
+            break :blk .{ .design = .{
+                .doc_path = try clip(arena, std.mem.trim(u8, args.doc_path, " \t\r\n")),
+                .slices = slices,
+                .decisions_needed = decisions_needed,
+            } };
+        },
+        .docs => .{ .docs = .{
+            .files = files,
+            .checks = checks,
+        } },
+        .review => blk: {
+            const blockers = switch (try result_blockers(arena, args.blockers)) {
+                .ok => |items| items,
+                .why => |why| return .{ .why = why },
+            };
+            const review_notes = switch (try result_notes(arena, args.notes)) {
+                .ok => |items| items,
+                .why => |why| return .{ .why = why },
+            };
+            var verdict: ?result_module.Verdict = null;
+            if (coordination.verdict_of(arena, coordination.coordinator.caller.id, review_of)) |v| {
+                verdict = switch (v) {
+                    .approve => .approve,
+                    .changes => .changes,
+                    .none => null,
+                };
+            }
+            if (verdict == null) verdict = coordination.last_review_verdict;
+            const given_word = std.mem.trim(u8, args.verdict, " \t\r\n");
+            if (given_word.len > 0) {
+                const parsed = result_module.Verdict.parse(given_word) catch return .{
+                    .why = try arena.print(
+                        "report{{}}: verdict {s} is not \"approve\" or \"changes\". " ++
+                            "Form: done{{status=\"pass\", summary=\"...\", " ++
+                            "verdict=\"approve\"|\"changes\"}}",
+                        .{try link_module.quote_alloc(arena, args.verdict)},
+                    ),
+                };
+                if (verdict == null) verdict = parsed;
+            }
+            break :blk .{ .review = .{
+                .verdict = verdict,
+                .blockers = blockers,
+                .notes = review_notes,
+                .checks = checks,
+            } };
+        },
+    };
+    if (status == .pass) {
+        if (try coordination.validate_pass_result(arena, typed)) |why| {
+            return .{ .why = why };
+        }
+    }
+    return .{ .ok = typed };
+}
+
+fn validate_pass_result(
+    coordination: *Coordination,
+    arena: Allocator,
+    typed: result_module.Result,
+) Allocator.Error!?[]const u8 {
+    return switch (typed) {
+        .code, .integrate, .docs => null,
+        .fix => |v| blk: {
+            if (v.cause.len == 0) break :blk "report{}: a fix pass needs cause=\"...\" " ++
+                "explaining the root cause. Form: done{status=\"pass\", summary=\"...\", " ++
+                "cause=\"...\", red_green={\"pkg.test\"}, checks=...}";
+            if (v.tests.len == 0) break :blk "report{}: a fix pass needs at least one " ++
+                "red_green test (red_green={\"pkg.test\"}). Form: done{status=\"pass\", " ++
+                "summary=\"...\", cause=\"...\", red_green={\"pkg.test\"}, checks=...}";
+            break :blk null;
+        },
+        .investigate => |v| if (v.answer.len == 0)
+            "report{}: an investigate pass needs answer=\"...\". Form: done{status=\"pass\", " ++
+                "summary=\"...\", answer=\"...\", findings={{path=\"...\", line=1, " ++
+                "claim=\"...\", evidence=\"...\"}}, open_questions={\"...\"}}"
+        else
+            null,
+        .design => |v| blk: {
+            const form = "done{status=\"pass\", summary=\"...\", doc_path=\"docs/x.md\", " ++
+                "slices={{title=\"...\", accept=\"...\", files={\"...\"}}}}";
+            if (v.doc_path.len == 0) break :blk "report{}: a design pass needs " ++
+                "doc_path=\"...\" (a file that exists in the checkout). Form: " ++ form;
+            if (!try coordination.design_doc_exists(arena, v.doc_path)) {
+                break :blk try arena.print(
+                    "report{{}}: design doc_path {s} does not exist in the checkout. Form: {s}",
+                    .{ try link_module.quote_alloc(arena, v.doc_path), form },
+                );
+            }
+            if (v.slices.len == 0) break :blk "report{}: a design pass needs at least one " ++
+                "slice in slices={{title=\"...\", accept=\"...\", files={\"...\"}}}. Form: " ++
+                form;
+            break :blk null;
+        },
+        .review => |v| if (v.verdict == null)
+            "report{}: a review pass needs a verdict (\"approve\" or \"changes\") from " ++
+                "review{} or verdict=\"approve\"|\"changes\". Form: done{status=\"pass\", " ++
+                "summary=\"...\", verdict=\"approve\"|\"changes\", " ++
+                "blockers={{path=\"...\", line=1, why=\"...\"}}, " ++
+                "notes={{text=\"...\", owner=\"...\"}}}"
+        else
+            null,
+    };
+}
+
+fn design_doc_exists(
+    coordination: *Coordination,
+    arena: Allocator,
+    doc_path: []const u8,
+) Allocator.Error!bool {
+    const checkout = try coordination.evidence_checkout(arena);
+    const full = if (std.fs.path.isAbsolute(doc_path))
+        doc_path
+    else if (checkout.path.len > 0)
+        try std.fs.path.join(arena, &.{ checkout.path, doc_path })
+    else
+        return false;
+    const stat = Io.Dir.cwd().statFile(coordination.io, full, .{}) catch return false;
+    return stat.kind == .file;
+}
+
+fn derive_tests(
+    arena: Allocator,
+    evidence: []const red_green.Evidence,
+) Allocator.Error![]const result_module.Test {
+    const count = @min(evidence.len, RESULT_LIST_MAX);
+    if (count == 0) return &.{};
+    const out = try arena.alloc(result_module.Test, count);
+    for (evidence[0..count], out) |ev, *slot| {
+        slot.* = .{
+            .name = try clip(arena, ev.@"test"),
+            .red_log = try clip(arena, ev.detail),
+            .green = ev.verdict == .verified,
+        };
+    }
+    return out;
+}
+
+fn json_u32_field(value: ?std.json.Value) u32 {
+    const v = value orelse return 0;
+    return switch (v) {
+        .integer => |n| std.math.cast(u32, n) orelse 0,
+        .float => |f| if (f >= 0 and f <= std.math.maxInt(u32)) @intFromFloat(f) else 0,
+        else => 0,
+    };
+}
+
+fn ListOrWhy(comptime T: type) type {
+    return union(enum) { ok: []const T, why: []const u8 };
+}
+
+fn unpack_object_list(
+    arena: Allocator,
+    given: ?std.json.Value,
+    name: []const u8,
+) Allocator.Error!union(enum) { items: []const std.json.Value, why: []const u8 } {
+    const value = given orelse return .{ .items = &.{} };
+    const items = switch (value) {
+        .null => return .{ .items = &.{} },
+        .array => |list| list.items,
+        .object => |obj| if (obj.count() == 0) return .{ .items = &.{} } else return .{
+            .why = try arena.print("report{{}}: {s} is a list of tables.", .{name}),
+        },
+        else => return .{
+            .why = try arena.print("report{{}}: {s} is a list of tables.", .{name}),
+        },
+    };
+    if (items.len > RESULT_LIST_MAX) return .{
+        .why = try arena.print(
+            "report{{}}: {s} has {d} items; at most {d}.",
+            .{ name, items.len, RESULT_LIST_MAX },
+        ),
+    };
+    return .{ .items = items };
+}
+
+fn result_text_changes(
+    arena: Allocator,
+    given: ?std.json.Value,
+) Allocator.Error!ListOrWhy(result_module.TextChange) {
+    const items = switch (try unpack_object_list(arena, given, "text_changes")) {
+        .items => |list| list,
+        .why => |why| return .{ .why = why },
+    };
+    var out: std.ArrayList(result_module.TextChange) = .empty;
+    for (items) |item| {
+        if (item != .object) return .{
+            .why = "report{}: text_changes items are {old=\"...\", new=\"...\"}.",
+        };
+        const old = try clip(arena, std.mem.trim(u8, json_string(item.object.get("old")), " \t\r\n"));
+        const new = try clip(arena, std.mem.trim(u8, json_string(item.object.get("new")), " \t\r\n"));
+        if (old.len > 0 or new.len > 0) try out.append(arena, .{ .old = old, .new = new });
+    }
+    return .{ .ok = out.items };
+}
+
+fn result_findings(
+    arena: Allocator,
+    given: ?std.json.Value,
+) Allocator.Error!ListOrWhy(result_module.Finding) {
+    const items = switch (try unpack_object_list(arena, given, "findings")) {
+        .items => |list| list,
+        .why => |why| return .{ .why = why },
+    };
+    var out: std.ArrayList(result_module.Finding) = .empty;
+    for (items) |item| {
+        if (item != .object) return .{
+            .why = "report{}: findings items are {path=\"...\", line=1, claim=\"...\", " ++
+                "evidence=\"...\"}.",
+        };
+        const obj = item.object;
+        try out.append(arena, .{
+            .path = try clip(arena, std.mem.trim(u8, json_string(obj.get("path")), " \t\r\n")),
+            .line = json_u32_field(obj.get("line")),
+            .claim = try clip(arena, std.mem.trim(u8, json_string(obj.get("claim")), " \t\r\n")),
+            .evidence = try clip(
+                arena,
+                std.mem.trim(u8, json_string(obj.get("evidence")), " \t\r\n"),
+            ),
+        });
+    }
+    return .{ .ok = out.items };
+}
+
+fn result_slices(
+    arena: Allocator,
+    given: ?std.json.Value,
+) Allocator.Error!ListOrWhy(result_module.Slice) {
+    const items = switch (try unpack_object_list(arena, given, "slices")) {
+        .items => |list| list,
+        .why => |why| return .{ .why = why },
+    };
+    var out: std.ArrayList(result_module.Slice) = .empty;
+    for (items) |item| {
+        if (item != .object) return .{
+            .why = "report{}: slices items are {title=\"...\", accept=\"...\", files={\"...\"}}.",
+        };
+        const obj = item.object;
+        const files = switch (try result_texts(arena, obj.get("files"), "slices.files")) {
+            .items => |list| list,
+            .why => |why| return .{ .why = why },
+        };
+        const title = try clip(arena, std.mem.trim(u8, json_string(obj.get("title")), " \t\r\n"));
+        const accept = try clip(arena, std.mem.trim(u8, json_string(obj.get("accept")), " \t\r\n"));
+        try out.append(arena, .{ .title = title, .accept = accept, .files = files });
+    }
+    return .{ .ok = out.items };
+}
+
+fn result_blockers(
+    arena: Allocator,
+    given: ?std.json.Value,
+) Allocator.Error!ListOrWhy(result_module.Blocker) {
+    const items = switch (try unpack_object_list(arena, given, "blockers")) {
+        .items => |list| list,
+        .why => |why| return .{ .why = why },
+    };
+    var out: std.ArrayList(result_module.Blocker) = .empty;
+    for (items) |item| {
+        if (item != .object) return .{
+            .why = "report{}: blockers items are {path=\"...\", line=1, why=\"...\"}.",
+        };
+        const obj = item.object;
+        try out.append(arena, .{
+            .path = try clip(arena, std.mem.trim(u8, json_string(obj.get("path")), " \t\r\n")),
+            .line = json_u32_field(obj.get("line")),
+            .why = try clip(arena, std.mem.trim(u8, json_string(obj.get("why")), " \t\r\n")),
+        });
+    }
+    return .{ .ok = out.items };
+}
+
+fn result_notes(
+    arena: Allocator,
+    given: ?std.json.Value,
+) Allocator.Error!ListOrWhy(result_module.Note) {
+    const items = switch (try unpack_object_list(arena, given, "notes")) {
+        .items => |list| list,
+        .why => |why| return .{ .why = why },
+    };
+    var out: std.ArrayList(result_module.Note) = .empty;
+    for (items) |item| {
+        if (item != .object) return .{
+            .why = "report{}: notes items are {text=\"...\", owner=\"...\"}.",
+        };
+        const obj = item.object;
+        try out.append(arena, .{
+            .text = try clip(arena, std.mem.trim(u8, json_string(obj.get("text")), " \t\r\n")),
+            .owner = try clip(arena, std.mem.trim(u8, json_string(obj.get("owner")), " \t\r\n")),
+        });
+    }
+    return .{ .ok = out.items };
+}
+
 /// The one line of a result: "pass · 3f2a1b0c · 1 check ok", "issues · 3f2a1b0c · 2
 /// checks, 1 failed · 1 issue · uncommitted", "blocked · the reason". The commit and
 /// "uncommitted" come from the git facts of the checkout.
@@ -4815,6 +5256,7 @@ fn result_line(
     issues: usize,
     git: ?git_facts.GitFacts,
     evidence: []const red_green.Evidence,
+    typed_result: result_module.Result,
 ) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
@@ -4842,6 +5284,7 @@ fn result_line(
     const dirty = if (git) |facts| facts.dirty orelse 0 else 0;
     if (dirty > 0) w.writeAll(" · uncommitted") catch return error.OutOfMemory;
     red_green.write_result_line(w, evidence) catch return error.OutOfMemory;
+    result_module.write_line_segment(w, typed_result) catch return error.OutOfMemory;
     if (status == .blocked and summary.len > 0) {
         var first = summary[0 .. std.mem.findScalar(u8, summary, '\n') orelse summary.len];
         if (first.len > 120) {
@@ -10230,6 +10673,7 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
     const names = [_][]const u8{
         "status", "summary", "checks", "issues",     "not_checked", "sha",  "branch",
         "base",   "ahead",   "dirty",  "no_changes", "at",          "line", "red_green",
+        "kind",   "result",
     };
     try testing.expectEqual(names.len, fields.object.count());
     for (names, fields.object.keys()) |want_name, got_name| {
@@ -16585,4 +17029,403 @@ test "runner coordination: KEEP-SPOOF model backlog/request kind=said refused" {
         &stop,
     );
     try testing.expect(!triage.failed);
+}
+
+test "orch-result: done validates by task kind, stores typed result, and wait/status surface it" {
+    // skip: requires POSIX (not supported on Windows).
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tree = try git_facts.test_repo(arena, io, &tmp);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/wt/docs_design.md", .data = "# Design\n" });
+
+    var project_buffer: [256]u8 = undefined;
+    const tmp_dir = ".zig-cache/tmp/{s}/";
+    const sub = .{&tmp.sub_path};
+    const project_db = try std.mem.printSentinel(&project_buffer, tmp_dir ++ "project.db", sub, 0);
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(&planner_buffer, tmp_dir ++ "planner.db", sub, 0);
+    var system_clock: clock_module.SystemClock = .init(io);
+
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    const RunSpec = struct {
+        id: []const u8,
+        kind: run_module.TaskKind,
+        role: run_module.Role = .worker,
+        of: []const u8 = "",
+    };
+    const specs = [_]RunSpec{
+        .{ .id = "yw_code", .kind = .code },
+        .{ .id = "yw_fix", .kind = .fix },
+        .{ .id = "yw_inv", .kind = .investigate },
+        .{ .id = "yw_des", .kind = .design },
+        .{ .id = "yw_rev", .kind = .review, .role = .reviewer, .of = "yw_code" },
+        .{ .id = "yw_docs", .kind = .docs },
+        .{ .id = "yw_blk", .kind = .fix },
+    };
+    var handles: [specs.len]u32 = undefined;
+    for (specs, 0..) |spec, i| {
+        var run: run_module.Run = .{ .kind = spec.kind, .role = spec.role };
+        errdefer run.deinit(gpa);
+        try run.set(gpa, "id", spec.id);
+        try run.set(gpa, "parent", "sup:s_1");
+        try run.set(gpa, "task", "work");
+        try run.set(gpa, "wt_path", tree);
+        try run.set(gpa, "wt_base", "main");
+        if (spec.of.len > 0) try run.set(gpa, "of", spec.of);
+        handles[i] = try host.scheduler.start(run);
+    }
+
+    const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    var joined = false;
+    defer if (!joined) {
+        host.stop.store(true, .release);
+        thread.join();
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. code: lossless existing done{} call works, stores kind="code" and typed result.
+    {
+        var coord: Coordination = undefined;
+        try coord.open(gpa, io, system_clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "yw_code", .session = "s_1", .cwd = tree, .role = .worker },
+            .reply_timeout_ms = 10_000,
+        });
+        defer coord.deinit();
+        const res = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"]}",
+            &stop,
+        );
+        try testing.expect(!res.failed);
+        const parsed = try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            res.details_json,
+            .{},
+        );
+        try testing.expectEqualStrings("code", json_string(parsed.object.get("kind")));
+        const member_val = parsed.object.get("result") orelse return error.MissingResult;
+        const member_json = try std.json.Stringify.valueAlloc(arena, member_val, .{});
+        const decoded = try result_module.decode(arena, .code, member_json);
+        try testing.expect(decoded.code.commit.len == 40);
+        try testing.expect(decoded.code.files.len >= 3);
+        try testing.expectEqual(@as(usize, 1), decoded.code.checks.len);
+        // Code line stays unchanged (no " · code" segment).
+        try testing.expect(std.mem.find(u8, res.text, " · code") == null);
+    }
+
+    // 2. fix: pass refuses missing cause, refuses missing red_green, accepts both.
+    {
+        var coord: Coordination = undefined;
+        try coord.open(gpa, io, system_clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "yw_fix", .session = "s_1", .cwd = tree, .role = .worker },
+            .reply_timeout_ms = 10_000,
+        });
+        defer coord.deinit();
+        const no_cause = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"],\"red_green\":[\"pkg.t\"]}",
+            &stop,
+        );
+        try testing.expect(no_cause.failed);
+        try testing.expect(std.mem.find(u8, no_cause.text, "cause") != null);
+
+        const no_rg = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"],\"cause\":\"off by one\"}",
+            &stop,
+        );
+        try testing.expect(no_rg.failed);
+        try testing.expect(std.mem.find(u8, no_rg.text, "red_green") != null);
+
+        const ok = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"]," ++
+                "\"cause\":\"off by one\",\"red_green\":[\"pkg.t\"]}",
+            &stop,
+        );
+        try testing.expect(!ok.failed);
+        try testing.expect(std.mem.find(u8, ok.text, " · fix: off by one") != null);
+    }
+
+    // 3. investigate: pass refuses missing answer, accepts with answer + findings.
+    {
+        var coord: Coordination = undefined;
+        try coord.open(gpa, io, system_clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "yw_inv", .session = "s_1", .cwd = tree, .role = .worker },
+            .reply_timeout_ms = 10_000,
+        });
+        defer coord.deinit();
+        const missing = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"]}",
+            &stop,
+        );
+        try testing.expect(missing.failed);
+        try testing.expect(std.mem.find(u8, missing.text, "answer") != null);
+
+        const ok = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"]," ++
+                "\"answer\":\"lock held across io\"," ++
+                "\"findings\":[{\"path\":\"a.zig\",\"line\":7,\"claim\":\"blocks\"}]}",
+            &stop,
+        );
+        try testing.expect(!ok.failed);
+        try testing.expect(std.mem.find(u8, ok.text, " · investigate: lock held across io") != null);
+    }
+
+    // 4. design: pass refuses missing doc_path, non-existent doc_path, missing slices.
+    {
+        var coord: Coordination = undefined;
+        try coord.open(gpa, io, system_clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "yw_des", .session = "s_1", .cwd = tree, .role = .worker },
+            .reply_timeout_ms = 10_000,
+        });
+        defer coord.deinit();
+        const no_doc = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"]," ++
+                "\"slices\":[{\"title\":\"s1\",\"accept\":\"ok\"}]}",
+            &stop,
+        );
+        try testing.expect(no_doc.failed);
+        try testing.expect(std.mem.find(u8, no_doc.text, "doc_path") != null);
+
+        const bad_doc = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"]," ++
+                "\"doc_path\":\"missing.md\"," ++
+                "\"slices\":[{\"title\":\"s1\",\"accept\":\"ok\"}]}",
+            &stop,
+        );
+        try testing.expect(bad_doc.failed);
+        try testing.expect(std.mem.find(u8, bad_doc.text, "doc_path") != null);
+
+        const no_slices = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"]," ++
+                "\"doc_path\":\"docs_design.md\"}",
+            &stop,
+        );
+        try testing.expect(no_slices.failed);
+        try testing.expect(std.mem.find(u8, no_slices.text, "slices") != null);
+
+        const ok = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"]," ++
+                "\"doc_path\":\"docs_design.md\"," ++
+                "\"slices\":[{\"title\":\"s1\",\"accept\":\"ok\",\"files\":[\"a.zig\"]}]}",
+            &stop,
+        );
+        try testing.expect(!ok.failed);
+        try testing.expect(std.mem.find(u8, ok.text, " · design: docs_design.md, 1 slice") != null);
+    }
+
+    // 5. review: refuses missing verdict, else takes verdict from recorded review{} + blockers.
+    {
+        var coord: Coordination = undefined;
+        try coord.open(gpa, io, system_clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "yw_rev", .session = "s_1", .cwd = tree, .role = .reviewer },
+            .reply_timeout_ms = 10_000,
+        });
+        defer coord.deinit();
+        const no_v = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"]}",
+            &stop,
+        );
+        try testing.expect(no_v.failed);
+        try testing.expect(std.mem.find(u8, no_v.text, "verdict") != null);
+
+        // Record a branch verdict for yw_code by yw_rev.
+        try branch_ledger.record_run_end(
+            host.db,
+            "yw_code",
+            "ymir/w",
+            "0123456789012345678901234567890123456789",
+            2,
+            1000,
+        );
+        _ = try branch_ledger.set_verdict(host.db, "yw_code", .changes, "yw_rev", "fix bug");
+        const ok = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"pass\",\"checks\":[\"make exit 0\"]," ++
+                "\"blockers\":[{\"path\":\"a.zig\",\"line\":9,\"why\":\"race\"}]}",
+            &stop,
+        );
+        try testing.expect(!ok.failed);
+        try testing.expect(std.mem.find(u8, ok.text, " · review: changes, 1 blocker") != null);
+    }
+
+    // 6. blocked / issues refuse nothing new and still store the typed result.
+    {
+        var coord: Coordination = undefined;
+        try coord.open(gpa, io, system_clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "yw_blk", .session = "s_1", .cwd = tree, .role = .worker },
+            .reply_timeout_ms = 10_000,
+        });
+        defer coord.deinit();
+        const blk = try Coordination.helper_call(
+            &coord,
+            arena,
+            .done,
+            "{\"status\":\"blocked\",\"summary\":\"waiting on api\"}",
+            &stop,
+        );
+        try testing.expect(!blk.failed);
+        const parsed = try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            blk.details_json,
+            .{},
+        );
+        try testing.expectEqualStrings("fix", json_string(parsed.object.get("kind")));
+    }
+
+    // 7. End yw_fix and verify worker{id} (status) returns "result" in details and typed line.
+    host.stop.store(true, .release);
+    thread.join();
+    joined = true;
+    try host.scheduler.send(.{ .turn_ended = .{ .run = handles[1], .end = .{ .done = "fixed" } } });
+    var parent_coord: Coordination = undefined;
+    try parent_coord.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = tree, .role = .main },
+        .reply_timeout_ms = 10_000,
+    });
+    defer parent_coord.deinit();
+    const st = try Coordination.helper_call(
+        &parent_coord,
+        arena,
+        .worker,
+        "{\"id\":\"yw_fix\"}",
+        &stop,
+    );
+    try testing.expect(!st.failed);
+    try testing.expect(std.mem.find(u8, st.text, " · fix: off by one") != null);
+    const st_details = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        st.details_json,
+        .{},
+    );
+    const st_result = st_details.object.get("result") orelse return error.MissingStatusResult;
+    try testing.expectEqualStrings("fix", json_string(st_result.object.get("kind")));
+}
+
+test "orch-result: close own-step refusal names required done fields per kind" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &project_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &planner_buffer,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1000 };
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, fake_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "yw_fix_step", .session = "s_1", .cwd = "/p", .role = .worker },
+    });
+    defer coord.deinit();
+
+    const plan_id = (try planner.create(coord.planner_db, "/p", "s_1", "p", "", &.{
+        .{ .title = "fix bug", .kind = .fix, .who = "yw_fix_step" },
+    }, 1000)).ok;
+    coord.coordinator.caller.plan = plan_id;
+
+    var run: run_module.Run = .{ .kind = .fix, .role = .worker, .plan = plan_id, .step = 1 };
+    defer run.deinit(gpa);
+    try run.set(gpa, "id", "yw_fix_step");
+    try run.set(gpa, "parent", "sup:s_1");
+    try db_module.run_put(coord.db, arena, &run, "s_1", null);
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    const res = try Coordination.helper_call(
+        &coord,
+        arena,
+        .close,
+        "{\"step\":1,\"checks\":\"claimed\"}",
+        &stop,
+    );
+    try testing.expect(res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "cause=\"...\"") != null);
+    try testing.expect(std.mem.find(u8, res.text, "red_green=") != null);
 }

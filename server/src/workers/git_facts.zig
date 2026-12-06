@@ -13,6 +13,8 @@ const risk_review = @import("risk_review.zig");
 pub const NAME_MAX = 256;
 /// Hex digits of a commit id in a line.
 pub const SHORT_LEN = 8;
+/// Maximum changed file paths kept in `GitFacts.files`.
+pub const FILES_MAX = 64;
 
 pub const GitFacts = struct {
     /// The HEAD commit of the checkout.
@@ -34,6 +36,8 @@ pub const GitFacts = struct {
     diff_del: ?u32 = null,
     /// Changed files counted by `git diff --numstat`. Null: unknown.
     diff_files: ?u32 = null,
+    /// Bounded list of changed file paths.
+    files: []const []const u8 = &.{},
 
     /// No commit since the base and no uncommitted file: a pass needs no checks.
     pub fn no_changes(facts: *const GitFacts) bool {
@@ -79,13 +83,21 @@ pub fn read(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!?GitFa
             }
         }
     }
+    var untracked: std.ArrayList([]const u8) = .empty;
     if (try risk_review.git(arena, io, cwd, &.{ "status", "--porcelain" })) |status| {
         // The output is at most the git output limit: the count is bounded by it.
         var lines = std.mem.tokenizeAny(u8, status, "\r\n");
         var dirty: u32 = 0;
-        while (lines.next()) |_| dirty += 1;
+        while (lines.next()) |line| {
+            dirty += 1;
+            if (std.mem.startsWith(u8, line, "?? ") and untracked.items.len < FILES_MAX) {
+                const path = std.mem.trim(u8, line[3..], " \t\r");
+                if (path.len > 0) try untracked.append(arena, path);
+            }
+        }
         facts.dirty = dirty;
     }
+    var file_list: std.ArrayList([]const u8) = .empty;
     const numstat = if (diff_base.len > 0)
         try risk_review.git(arena, io, cwd, &.{ "diff", "--numstat", diff_base })
     else
@@ -99,8 +111,11 @@ pub fn read(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!?GitFa
             var fields = std.mem.splitScalar(u8, line, '\t');
             const a = fields.next() orelse continue;
             const d = fields.next() orelse continue;
-            _ = fields.next() orelse continue;
+            const path = std.mem.trim(u8, fields.next() orelse continue, " \t\r");
             files +|= 1;
+            if (path.len > 0 and file_list.items.len < FILES_MAX) {
+                try file_list.append(arena, path);
+            }
             if (!std.mem.eql(u8, a, "-")) add +|= std.fmt.parseInt(u32, a, 10) catch 0;
             if (!std.mem.eql(u8, d, "-")) del +|= std.fmt.parseInt(u32, d, 10) catch 0;
         }
@@ -108,6 +123,11 @@ pub fn read(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!?GitFa
         facts.diff_del = del;
         facts.diff_files = files;
     }
+    for (untracked.items) |path| {
+        if (file_list.items.len >= FILES_MAX) break;
+        try file_list.append(arena, path);
+    }
+    facts.files = file_list.items;
     return facts;
 }
 
@@ -176,6 +196,7 @@ test "git facts: a worktree with 2 commits and one uncommitted file; the main ch
     try testing.expectEqual(2, facts.ahead.?);
     try testing.expectEqual(0, facts.behind.?);
     try testing.expectEqual(1, facts.dirty.?);
+    try testing.expectEqual(3, facts.files.len);
     try testing.expect(!facts.no_changes());
 
     // The main checkout is on the base: ahead and behind are unknown, so it is never "no changes".

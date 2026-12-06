@@ -10,6 +10,7 @@ pub const planner = @import("planner.zig");
 pub const backlog = @import("backlog.zig");
 pub const risk_review = @import("risk_review.zig");
 pub const git_facts = @import("git_facts.zig");
+pub const result = @import("result.zig");
 pub const branch_ledger = @import("branch_ledger.zig");
 pub const Scheduler = @import("scheduler.zig");
 pub const requests = @import("requests.zig");
@@ -54,6 +55,7 @@ test {
     _ = backlog;
     _ = risk_review;
     _ = git_facts;
+    _ = result;
     _ = @import("progress.zig");
     _ = Bell;
     _ = run;
