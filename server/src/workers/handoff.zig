@@ -208,8 +208,8 @@ pub const Result = struct {
 /// Executes `handoff{of=RUN}` after checking caller role and owner/ancestor admission.
 pub fn run(place: Place, arena: Allocator, args: Args) CollectError!Result {
     switch (place.caller.role) {
-        .main, .oracle, .orchestrator => {},
-        .worker, .reviewer, .specialist, .consultant, .workflow => return .{
+        .main, .oracle, .orchestrator, .workflow => {},
+        .worker, .reviewer, .specialist, .consultant => return .{
             .text = REFUSED_ROLE,
             .failed = true,
         },
@@ -279,7 +279,7 @@ fn caller_owns_or_ancestor(
             try stmt.bind_int(5, actor_module.DEPTH_MAX);
             return stmt.step();
         },
-        .orchestrator => {
+        .orchestrator, .workflow => {
             if (std.mem.eql(u8, target, caller.id)) {
                 var self_stmt = try project.prepare("SELECT 1 FROM run WHERE id = ?1 LIMIT 1");
                 defer self_stmt.finalize();
@@ -301,7 +301,7 @@ fn caller_owns_or_ancestor(
             try stmt.bind_int(3, actor_module.DEPTH_MAX);
             return stmt.step();
         },
-        .worker, .reviewer, .specialist, .consultant, .workflow => return false,
+        .worker, .reviewer, .specialist, .consultant => return false,
     }
 }
 
