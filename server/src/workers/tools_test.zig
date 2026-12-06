@@ -3936,8 +3936,8 @@ test "orch-role b5: net start and specialty=review read back role and real promp
 
     // N1: query{from='runs', where={agent='reviewer'}} finds old rows with legacy agent=reviewer.
     try rig.db.exec(
-        "INSERT INTO run (id, name, state, parent, supervisor, created, ended, plan, step, data) " ++
-            "VALUES ('yw_old_rev', 'old rev', 'done', 'sup:s1', 'sup:s1', 1, 2, '', 0, " ++
+        "INSERT INTO run (id, name, state, parent, supervisor, created, ended, plan, step, " ++
+            "data) VALUES ('yw_old_rev', 'old rev', 'done', 'sup:s1', 'sup:s1', 1, 2, '', 0, " ++
             "'{\"id\":\"yw_old_rev\",\"agent\":\"reviewer\",\"role\":\"supervisor\"}')",
     );
     const q_rev = try rig.go(

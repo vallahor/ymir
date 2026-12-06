@@ -228,7 +228,7 @@ pub fn is_bash(tool: []const u8) bool {
 }
 
 const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
-    .{ "ask_user", .free },             .{ "skill", .free },            .{ "db_query", .free },
+    .{ "ask_user", .free },         .{ "skill", .free },           .{ "db_query", .free },
     .{
         "lesson_store",
         .free,
@@ -238,21 +238,21 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "lessons",
         .free,
     },
-    .{ "search_index", .free },         .{ "claim", .free },            .{ "store", .free },
-    .{ "load", .free },                 .{ "pick", .free },
+    .{ "search_index", .free },     .{ "claim", .free },           .{ "store", .free },
+    .{ "load", .free },             .{ "pick", .free },
     .{
         "json",
         .free,
     },
-    .{ "fmt", .free },                  .{ "text", .free },
+    .{ "fmt", .free },              .{ "text", .free },
     .{
         "tests",
         .free,
     },
-    .{ "gate", .free },                 .{ "steps", .free },            .{ "headless", .free },
-    .{ "test_run", .free },             .{ "query", .free },
+    .{ "gate", .free },             .{ "steps", .free },           .{ "headless", .free },
+    .{ "test_run", .free },         .{ "query", .free },
     // The outline receiver admits every candidate through the search read scope.
-               .{ "code_outline", .free },
+              .{ "code_outline", .free },
     // The checker asks the gate for each path, command and formatter write.
     .{ "check", .free },
     .{
@@ -264,23 +264,23 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "wait_for",
         .free,
     },
-    .{ "procs", .free },                .{ "me", .free },               .{ "parent", .free },
-    .{ "children", .free },             .{ "siblings", .free },
+    .{ "procs", .free },            .{ "me", .free },              .{ "parent", .free },
+    .{ "children", .free },         .{ "siblings", .free },
     .{
         "checkpoint",
         .free,
     },
-    .{ "rewind", .free },               .{ "decisions", .free },
+    .{ "rewind", .free },           .{ "decisions", .free },
     .{
         "lsp_status",
         .free,
     },
-    .{ "codemode", .free },             .{ "read", .read },
+    .{ "codemode", .free },         .{ "read", .read },
     .{
         "grep",
         .read,
     },
-    .{ "find", .read },                 .{ "ls", .read },               .{ "scout", .read },
+    .{ "find", .read },             .{ "ls", .read },              .{ "scout", .read },
     .{ "lsp", .read },
     .{
         "read_lines",
@@ -291,19 +291,19 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "region",
         .read,
     },
-    .{ "refs", .read },                 .{ "where", .read },            .{ "search", .read },
+    .{ "refs", .read },             .{ "where", .read },           .{ "search", .read },
     .{ "tail", .read },
     .{
         "read_all",
         .read,
     },
-    .{ "write", .write },               .{ "edit", .write },
+    .{ "write", .write },           .{ "edit", .write },
     .{
         "replace_all",
         .write,
     },
-    .{ "powershell", .powershell },     .{ "bash", .bash },             .{ "git", .git },
-    .{ "git_data", .git },              .{ "git_state", .git },         .{ "msg", .msg },
+    .{ "powershell", .powershell }, .{ "bash", .bash },            .{ "git", .git },
+    .{ "git_data", .git },          .{ "git_state", .git },        .{ "msg", .msg },
     .{ "plan", .plan },
     .{
         "close",
@@ -314,21 +314,32 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "decide",
         .plan_verb,
     },
-    .{ "done", .plan_verb },            .{ "report", .plan_verb },      .{ "step_done", .plan_verb },
+    .{ "done", .plan_verb },        .{ "report", .plan_verb },     .{ "step_done", .plan_verb },
     .{ "decision", .plan_verb },
     .{
         "plan_create",
         .plan_verb,
     },
-    .{ "worker", .worker },             .{ "start", .start },
+    .{ "worker", .worker },         .{ "start", .start },
     .{
         "worker_start",
         .start,
     },
-    .{ "subagent", .start },            .{ "subagent_worker", .start }, .{ "subagent_reviewer", .start },
-    .{ "subagent_specialist", .start }, .{ "consult", .consult },       .{ "approval", .free },
-    .{ "proc_stack", .free },           .{ "worker_look", .look },      .{ "reload_settings", .free },
-    .{ "read_link", .free },
+    .{ "subagent", .start },
+    .{
+        "subagent_worker",
+        .start,
+    },
+    .{
+        "subagent_reviewer",
+        .start,
+    },
+    .{
+        "subagent_specialist",
+        .start,
+    },
+    .{ "consult", .consult },       .{ "approval", .free },        .{ "proc_stack", .free },
+    .{ "worker_look", .look },      .{ "reload_settings", .free }, .{ "read_link", .free },
 });
 
 /// The actions of a call; or why the call is refused before any rule (an unknown tool,
@@ -4525,10 +4536,21 @@ test "orch-role b2: spawn action derives from decoded role and keeps supervisor 
     const rule_layers = [_]?[]const u8{
         "{\"rules\":[{\"deny\":\"spawn supervisor *\"}]}",
     };
-    var policy = try Policy.load(testing.allocator, &rule_layers, .{ .home = "/h", .workspace = "/p" });
+    var policy = try Policy.load(
+        testing.allocator,
+        &rule_layers,
+        .{ .home = "/h", .workspace = "/p" },
+    );
     defer policy.deinit();
     const rows = [_]RunFacts{
-        .{ .id = "yw_o", .role = .orchestrator, .model = "p/m1", .worktree = false, .state = .done, .child = true },
+        .{
+            .id = "yw_o",
+            .role = .orchestrator,
+            .model = "p/m1",
+            .worktree = false,
+            .state = .done,
+            .child = true,
+        },
     };
     const fixed: FixedRuns = .{
         .model = "main-model",
@@ -4551,7 +4573,11 @@ test "orch-role b2: spawn action derives from decoded role and keeps supervisor 
     const res_orch = try check(
         arena,
         &policy,
-        .{ .tool = "worker", .args = "{\"action\":\"resume\",\"id\":\"yw_o\"}", .runs = fixed.runs() },
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"resume\",\"id\":\"yw_o\"}",
+            .runs = fixed.runs(),
+        },
         .main,
         .{},
         .{},
@@ -4570,7 +4596,10 @@ test "orch-role b2: spawn action derives from decoded role and keeps supervisor 
         "reviewer model=main-model worktree=no",
         kind_rev.actions[0].target,
     );
-    try testing.expectEqualStrings("worker model=main-model worktree=no", kind_rev.actions[1].target);
+    try testing.expectEqualStrings(
+        "worker model=main-model worktree=no",
+        kind_rev.actions[1].target,
+    );
 }
 
 test "orch-role b2: a deny spawn worker rule still refuses every start main named worker" {
@@ -4580,10 +4609,21 @@ test "orch-role b2: a deny spawn worker rule still refuses every start main name
     const rule_layers = [_]?[]const u8{
         "{\"rules\":[{\"deny\":\"spawn worker *\"}]}",
     };
-    var policy = try Policy.load(testing.allocator, &rule_layers, .{ .home = "/h", .workspace = "/p" });
+    var policy = try Policy.load(
+        testing.allocator,
+        &rule_layers,
+        .{ .home = "/h", .workspace = "/p" },
+    );
     defer policy.deinit();
     const rows = [_]RunFacts{
-        .{ .id = "yw_o", .role = .orchestrator, .model = "p/m1", .worktree = false, .state = .done, .child = true },
+        .{
+            .id = "yw_o",
+            .role = .orchestrator,
+            .model = "p/m1",
+            .worktree = false,
+            .state = .done,
+            .child = true,
+        },
     };
     const fixed: FixedRuns = .{ .model = "main-model", .rows = &rows };
     const cases = [_]struct { tool: []const u8, args: []const u8 }{
@@ -4613,14 +4653,22 @@ test "orch-role b3: native subagent tools pass through policy gate" {
     const rule_layers = [_]?[]const u8{
         "{\"rules\":[{\"deny\":\"spawn reviewer *\"}]}",
     };
-    var policy = try Policy.load(testing.allocator, &rule_layers, .{ .home = "/h", .workspace = "/p" });
+    var policy = try Policy.load(
+        testing.allocator,
+        &rule_layers,
+        .{ .home = "/h", .workspace = "/p" },
+    );
     defer policy.deinit();
     const fixed: FixedRuns = .{ .model = "main-model", .worktree = true };
 
     const worker_out = try check(
         arena,
         &policy,
-        .{ .tool = "subagent", .args = "{\"role\":\"worker\",\"task\":\"x\"}", .runs = fixed.runs() },
+        .{
+            .tool = "subagent",
+            .args = "{\"role\":\"worker\",\"task\":\"x\"}",
+            .runs = fixed.runs(),
+        },
         .main,
         .{},
         .{},

@@ -744,7 +744,8 @@ const Reference = struct {
                 "CASE WHEN json_extract({s}, '$.agent') IN ('reviewer', 'consultant') " ++
                     "THEN json_extract({s}, '$.agent') " ++
                     "WHEN json_extract({s}, '$.role') = 'supervisor' THEN 'orchestrator' " ++
-                    "WHEN COALESCE(json_extract({s}, '$.role'), 'worker') IN ('unknown', 'worker') " ++
+                    "WHEN COALESCE(json_extract({s}, '$.role'), 'worker') " ++
+                    "IN ('unknown', 'worker') " ++
                     "AND json_extract({s}, '$.agent') IS NOT NULL THEN " ++
                     "CASE json_extract({s}, '$.agent') WHEN 'supervisor' THEN 'orchestrator' " ++
                     "ELSE json_extract({s}, '$.agent') END " ++

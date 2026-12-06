@@ -1390,8 +1390,14 @@ fn resolve_role(
     }
     if (of.len != 0) {
         // As on main, of= with agent or role worker is a review of that run.
-        if (explicit_agent) |r| if (r != .reviewer and r != .worker) return error.OfRequiresReviewer;
-        if (declared_role) |r| if (r != .reviewer and r != .worker) return error.OfRequiresReviewer;
+        if (explicit_agent) |r| switch (r) {
+            .reviewer, .worker => {},
+            else => return error.OfRequiresReviewer,
+        };
+        if (declared_role) |r| switch (r) {
+            .reviewer, .worker => {},
+            else => return error.OfRequiresReviewer,
+        };
         return .reviewer;
     }
     if (explicit_kind == .review or step_kind == .review) {
