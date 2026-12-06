@@ -161,6 +161,9 @@ pub const Policy = struct {
     /// The floor locks of the `sandbox_level` in force: a floor rule of another lock does not
     /// decide and is not lowered to the OS sandbox.
     floor_locks: sandbox_level.FloorLocks = .full,
+    /// Declared check/test command prefixes from checks.json allowed for `.reviewer` execs.
+    /// Owned by `arena_state`.
+    reviewer_checks: []const []const []const u8 = &.{},
 
     /// Reads the policy of each layer. `layers_json[i]` is the `policy` JSON text of
     /// `action.TEXT_LAYERS[i]` (global, project shared, project local, session, worker
@@ -222,6 +225,23 @@ pub const Policy = struct {
     pub fn deinit(policy: *Policy) void {
         policy.arena_state.deinit();
         policy.* = undefined;
+    }
+
+    /// Copies the project's declared test/check command prefixes into this policy's arena.
+    pub fn set_reviewer_checks(
+        policy: *Policy,
+        commands: []const []const []const u8,
+    ) std.mem.Allocator.Error!void {
+        const arena = policy.arena_state.allocator();
+        var list: std.ArrayList([]const []const u8) = .empty;
+        for (commands) |cmd| {
+            if (cmd.len == 0) continue;
+            if (Program.of(basename(cmd[0])) == .git) continue;
+            const words = try arena.alloc([]const u8, cmd.len);
+            for (cmd, words) |w, *dst| dst.* = try arena.dupe(u8, w);
+            try list.append(arena, words);
+        }
+        policy.reviewer_checks = list.items;
     }
 
     /// The rules of one layer.
@@ -372,6 +392,46 @@ pub const Policy = struct {
             (std.fs.path.isSep(root[root.len - 1]) or std.fs.path.isSep(path[root.len]));
     }
 
+    fn reviewer_temp_writable(policy: *const Policy, path: []const u8) bool {
+        return descendant(path, policy.roots.scratch);
+    }
+
+    fn pattern_word_matches(actual: []const u8, expected: []const u8) bool {
+        const open = std.mem.findScalar(u8, expected, '{');
+        const close = std.mem.findScalarLast(u8, expected, '}');
+        if (open == null and close == null) return std.mem.eql(u8, actual, expected);
+        const start = open orelse return false;
+        const end = close orelse return false;
+        if (end <= start) return false;
+        const prefix = expected[0..start];
+        const suffix = expected[end + 1 ..];
+        if (std.mem.findScalar(u8, prefix, '}') != null) return false;
+        if (std.mem.findScalar(u8, suffix, '{') != null) return false;
+        if (prefix.len == 0 and suffix.len == 0) return actual.len > 0;
+        return actual.len >= prefix.len + suffix.len and
+            std.mem.startsWith(u8, actual, prefix) and
+            std.mem.endsWith(u8, actual, suffix);
+    }
+
+    fn reviewer_check_allowed(policy: *const Policy, argv: []const []const u8) bool {
+        if (policy.reviewer_checks.len == 0 or argv.len == 0) return false;
+        if (std.mem.findScalar(u8, argv[0], '/') != null) return false;
+        if (Program.of(argv[0]) == .git) return false;
+        for (policy.reviewer_checks) |pattern| {
+            if (pattern.len != argv.len) continue;
+            if (!std.mem.eql(u8, argv[0], pattern[0])) continue;
+            var matched = true;
+            for (pattern[1..], argv[1..]) |expected, actual| {
+                if (!pattern_word_matches(actual, expected)) {
+                    matched = false;
+                    break;
+                }
+            }
+            if (matched) return true;
+        }
+        return false;
+    }
+
     fn worker_writable(policy: *const Policy, path: []const u8) bool {
         const scratch = policy.roots.scratch;
         if (descendant(path, scratch)) return true;
@@ -411,10 +471,31 @@ pub const Policy = struct {
                 };
                 return allow;
             },
-            .reviewer, .consultant => {
+            .reviewer => {
                 // A reviewer may ask a consultant, as the reference lets it.
                 const consultant = rules.words_match("consultant", subject.target);
-                if (subject.kind == .spawn and (policy.role == .consultant or !consultant)) return .{
+                if (subject.kind == .spawn and !consultant) return .{
+                    .decision = .deny,
+                    .layer = .role,
+                    .rule = "role reviewer",
+                    .why = "a reviewer or a consultant starts no agents",
+                };
+                if (subject.kind == .file_write and policy.reviewer_temp_writable(subject.target)) {
+                    return allow;
+                }
+                if (subject.kind == .exec and policy.reviewer_check_allowed(subject.simple_argv)) {
+                    return allow;
+                }
+                const denial = read_only_denial(subject) orelse return allow;
+                return .{
+                    .decision = .deny,
+                    .layer = .role,
+                    .rule = "role reviewer",
+                    .why = denial.why(),
+                };
+            },
+            .consultant => {
+                if (subject.kind == .spawn) return .{
                     .decision = .deny,
                     .layer = .role,
                     .rule = "role reviewer",

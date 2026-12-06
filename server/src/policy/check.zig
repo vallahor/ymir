@@ -1386,7 +1386,11 @@ fn bash_actions(
             try resolver.resolve(arena, item.target)
         else
             item.target;
-        try out.append(arena, .{ .kind = item.kind, .target = target });
+        try out.append(arena, .{
+            .kind = item.kind,
+            .target = target,
+            .simple_argv = item.simple_argv,
+        });
         if (item.kind == .file_write and in_git(target)) git_write = true;
     }
     if (git_write) return .{ .actions = out.items, .refusal = GIT_LOCK };
