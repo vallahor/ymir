@@ -408,7 +408,8 @@ test "store: tables made on first use keep the version and their text" {
         schema.in_place.run_live,           schema.in_place.branch,
         schema.in_place.branch_disposition, schema.in_place.review,
         schema.in_place.review_lane,        schema.in_place.branch_event,
-        schema.in_place.branch_event_run,
+        schema.in_place.branch_event_run,   schema.in_place.created_path,
+        schema.in_place.created_path_run,
     };
     for (objects) |object| {
         try ensure(db, object, &refusal);

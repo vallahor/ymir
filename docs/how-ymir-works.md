@@ -914,3 +914,41 @@ host's socket folder is `STATE/run/host` unless `--listen` names another one. Pr
 
 **Retention.** The server deletes no session history. A long session stays whole on disk; snapshots and the replay
 limits keep what one client reads at a time bounded.
+
+### Per-run created paths
+
+The `created_path` table in `ROOT/.ymir/local/project.db` (`shared/schema.zig`,
+`server/src/workers/created_paths.zig`) records each filesystem path and git branch that the engine creates
+for a worker run. The table is created on first use (`created_path` and its index `created_path_run`).
+
+Columns: `run` (worker run id), `kind` (closed enum), `path` (path or ref name), `created_at` (creation
+time in Unix milliseconds), and `removed_at` (Unix milliseconds when the engine removed it, or `NULL` while
+open). Rows are unique on `(run, kind, path)`. A path that already existed before the run, or whose creation
+failed, is not recorded.
+
+| Kind | Meaning |
+|---|---|
+| `worktree` | Git worktree checkout created for the run (`ROOT/.ymir/local/worktrees/<id>`). |
+| `branch` | Git branch created for the run (`ymir/<id>`). |
+| `run_folder` | Durable run folder (`ROOT/.ymir/local/runs/<id>` or a worktree run folder removed on evidence move). |
+| `run_out` | Writable worker run output folder (`ROOT/.ymir/local/runs/<id>/out`). |
+| `scratch` | Per-run scratch folder exported as `YMIR_SCRATCH` (`ROOT/.ymir/local/tmp/<id>`). |
+| `bundle` | Git bundle written before branch deletion (`ROOT/.ymir/local/runs/<id>/branch.bundle`). |
+
+**Path form.** Filesystem kinds (`worktree`, `run_folder`, `run_out`, `scratch`, `bundle`) store an absolute
+path rooted at the project root as opened (`ROOT`), without resolving symlinks on `ROOT` or on any child
+component. All filesystem kinds share the same `ROOT` prefix (runner sites that resolve `ROOT` for sandbox
+grants rebase the recorded path back to `ROOT`), so cleanup can relate `run_folder`, `run_out`, `scratch`,
+`worktree`, and `bundle` even when `ROOT` is a symlink. The `branch` kind stores the git branch name without
+the `refs/heads/` prefix (for example `ymir/<id>`).
+
+**Scratch removal.** The engine has no scratch-removal site yet: `scratch` folders stay on disk and their
+rows remain open (`removed_at IS NULL`) until the cleanup lane consumes `created_path` and removes them.
+
+**Read routes.** Supervisors and tools read the table through `query{from="created"}`
+(`server/src/workers/query.zig`), scoped to the caller's session tree like `runs`, with filters on `run`,
+`kind`, `removed` (boolean), and `removed_at`. Cleanup code reads open rows in Zig through
+`created_paths.list_open`.
+
+**Stability.** This format is append-only: new `kind` values may be added and new columns may be added,
+while existing kinds, columns, and path forms keep their meaning.

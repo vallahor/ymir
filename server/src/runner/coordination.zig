@@ -36,6 +36,7 @@ const backlog = @import("../workers/backlog.zig");
 const risk_review = @import("../workers/risk_review.zig");
 const git_facts = @import("../workers/git_facts.zig");
 const branch_ledger = @import("../workers/branch_ledger.zig");
+const created_paths = @import("../workers/created_paths.zig");
 const red_green = @import("../workers/red_green.zig");
 const Status = @import("../workers/status.zig");
 const limits_module = @import("../workers/limits.zig");
@@ -8551,7 +8552,22 @@ fn seed_context(context: *anyopaque, arena: Allocator, id: []const u8) Coordinat
     const coordination: *Coordination = @ptrCast(@alignCast(context));
     if (coordination.session_db.len == 0 or coordination.root.len == 0) return error.NoContext;
     const folder = try paths.run_file(arena, .native, coordination.root, .run, id);
+    const existed = if (std.Io.Dir.cwd().statFile(
+        coordination.io,
+        folder,
+        .{ .follow_symlinks = false },
+    )) |_| true else |_| false;
     try std.Io.Dir.cwd().createDirPath(coordination.io, folder);
+    if (!existed) {
+        created_paths.record_in_project(
+            coordination.io,
+            coordination.root,
+            id,
+            .run_folder,
+            folder,
+            coordination.clock.wall_ms(),
+        );
+    }
     const target = try arena.dupeSentinel(
         u8,
         try paths.join(arena, .native, &.{ folder, "session.db" }),
@@ -17514,4 +17530,58 @@ test "runner coordination: KEEP-A13 worker refused on branch prune delete" {
     const listed = try coord.branch_call(arena, "{\"prune\":true}");
     try testing.expect(!listed.failed);
     try testing.expect(std.mem.find(u8, listed.text, "yw_keep_w") != null);
+}
+
+test "runner coordination: seed_context records created run_folder and skips existing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const local_dir = try std.fs.path.join(arena, &.{ root, ".ymir/local" });
+    try Io.Dir.cwd().createDirPath(io, local_dir);
+    const db_path = try std.fs.path.joinZ(arena, &.{ local_dir, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ local_dir, "planner.db" });
+    const src_session = try std.fs.path.joinZ(arena, &.{ local_dir, "caller_session.db" });
+
+    var refusal: store.Refusal = .{};
+    var sched_db = try store.open(.project, db_path, .read_write, &refusal);
+    defer sched_db.close();
+    var p_db = try store.open(.planner, planner_path, .read_write, &refusal);
+    defer p_db.close();
+    var s_db = try store.open(.session, src_session, .read_write, &refusal);
+    try store.ensure(s_db, schema.in_place.agent_message, &refusal);
+    s_db.close();
+
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .session_db = src_session,
+        .root = root,
+        .caller = .{ .id = "sup:s_seed", .session = "s_seed", .cwd = root },
+    });
+    defer coord.deinit();
+
+    // 1. Fresh consult run folder is created by seed_context and recorded as open run_folder.
+    try seed_context(&coord, arena, "yw_seed_new");
+    const new_rows = try created_paths.list_open(sched_db, arena, "yw_seed_new");
+    try testing.expectEqual(@as(usize, 1), new_rows.len);
+    const expected = try paths.run_file(arena, .native, root, .run, "yw_seed_new");
+    try testing.expectEqual(created_paths.Kind.run_folder, new_rows[0].kind);
+    try testing.expectEqualStrings(expected, new_rows[0].path);
+    try testing.expectEqual(@as(?i64, null), new_rows[0].removed_at);
+
+    // 2. Pre-existing run folder is NOT recorded as created.
+    const pre_folder = try paths.run_file(arena, .native, root, .run, "yw_seed_pre");
+    try Io.Dir.cwd().createDirPath(io, pre_folder);
+    try seed_context(&coord, arena, "yw_seed_pre");
+    const pre_rows = try created_paths.list_open(sched_db, arena, "yw_seed_pre");
+    try testing.expectEqual(@as(usize, 0), pre_rows.len);
 }

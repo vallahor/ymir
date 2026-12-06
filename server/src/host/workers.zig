@@ -32,6 +32,7 @@ const housekeeping = @import("../workers/housekeeping.zig");
 const lifetime = @import("../workers/lifetime.zig");
 const branch_ledger = @import("../workers/branch_ledger.zig");
 const retention = @import("../workers/retention.zig");
+const created_paths = @import("../workers/created_paths.zig");
 const protocol = @import("../wire/protocol.zig");
 const codec = @import("../wire/codec.zig");
 const frame = @import("../wire/frame.zig");
@@ -1435,7 +1436,26 @@ fn start_options(
 ) !Child.Options {
     const root = h.projects.items[project.index].root;
     const run_folder = try paths.run_file(arena, .native, root, .run, run.id);
+    const run_folder_existed = if (std.Io.Dir.cwd().statFile(
+        h.io,
+        run_folder,
+        .{ .follow_symlinks = false },
+    )) |_| true else |_| false;
     try std.Io.Dir.cwd().createDirPath(h.io, run_folder);
+    if (!run_folder_existed) {
+        created_paths.record(
+            project.db,
+            run.id,
+            .run_folder,
+            run_folder,
+            project.scheduler.clock.wall_ms(),
+        ) catch |err| {
+            std.log.warn("workers: created_paths run_folder for {s} failed: {t}", .{
+                run.id,
+                err,
+            });
+        };
+    }
     const session_db = try paths.join(arena, .native, &.{ run_folder, "session.db" });
     const cwd = if (run.worktree and
         run.wt_path.len > 0) run.wt_path else if (run.cwd.len > 0) run.cwd else root;

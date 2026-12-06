@@ -11,6 +11,7 @@ const schema = @import("../store/schema.zig");
 const db_module = @import("db.zig");
 const prep_module = @import("prep.zig");
 const settings_table = @import("../settings/table.zig");
+const created_paths = @import("created_paths.zig");
 
 pub const Db = sqlite.Db;
 
@@ -288,7 +289,15 @@ pub fn mark_merged(db: Db, io: Io, run_id: []const u8, now_ms: i64) Error!bool {
     _ = try stmt.step();
     const updated = db.changes() > 0;
     if (updated) {
-        if (old_bundle) |path| delete_file_quiet(io, path);
+        if (old_bundle) |path| {
+            delete_file_quiet(io, path);
+            _ = created_paths.mark_removed(db, run_id, .bundle, path, now_ms) catch |err| {
+                std.log.warn("workers: created_paths bundle removal for {s} failed: {t}", .{
+                    run_id,
+                    err,
+                });
+            };
+        }
     }
     return updated;
 }
