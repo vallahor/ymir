@@ -3052,7 +3052,12 @@ test "query map: scope: each scoped entity's condition comes first in WHERE; a j
             .cwd = "/p",
         }, 0);
         switch (from) {
-            .settings, .lessons, .messages, .session_settings, .projects, .sessions,
+            .settings,
+            .lessons,
+            .messages,
+            .session_settings,
+            .projects,
+            .sessions,
             .branches,
             => {
                 try testing.expect(try scope(from, "t", arena) == null);
