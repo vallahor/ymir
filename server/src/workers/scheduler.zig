@@ -2712,7 +2712,9 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         skills: []const u8,
         model: []const u8,
 
-        fn map_err(err: Error) workflow_runtime.CallbackError {
+        const MapError = Error || branch_ledger.Error;
+
+        fn map_err(err: MapError) workflow_runtime.CallbackError {
             return if (err == error.OutOfMemory) error.OutOfMemory else error.Failed;
         }
 
@@ -2782,6 +2784,50 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             return .{ .ok = try arena.dupe(u8, spec.id) };
         }
 
+        fn build_child_status(
+            self: *const @This(),
+            arena: std.mem.Allocator,
+            r: *const run_module.Run,
+        ) workflow_runtime.CallbackError!workflow_runtime.ChildStatus {
+            const ledger_row = branch_ledger.get(
+                self.scheduler.db,
+                arena,
+                r.id,
+            ) catch |e| return map_err(e);
+            const ledger_branch = if (ledger_row) |row| row.branch else "";
+            const ledger_tip = if (ledger_row) |row| row.tip else "";
+            const ledger_verdict = if (ledger_row) |row| row.verdict else null;
+
+            const branch_src = if (r.wt_branch.len > 0) r.wt_branch else ledger_branch;
+            const head_src = if (ledger_tip.len > 0) ledger_tip else r.wt_tip;
+
+            const verdict: ?branch_ledger.Verdict = if (ledger_verdict) |v|
+                v
+            else blk: {
+                const lane = (branch_ledger.latest_lane_by(
+                    self.scheduler.db,
+                    arena,
+                    r.id,
+                ) catch |e| return map_err(e)) orelse break :blk null;
+                break :blk branch_ledger.latest_verdict_by(
+                    self.scheduler.db,
+                    lane,
+                    r.id,
+                ) catch |e| return map_err(e);
+            };
+
+            return .{
+                .id = try arena.dupe(u8, r.id),
+                .state = r.state,
+                .result = try arena.dupe(u8, r.result),
+                .@"error" = try arena.dupe(u8, r.@"error"),
+                .status = r.report,
+                .branch = try arena.dupe(u8, branch_src),
+                .head = try arena.dupe(u8, head_src),
+                .verdict = verdict,
+            };
+        }
+
         fn lookup_child(
             raw: *anyopaque,
             arena: std.mem.Allocator,
@@ -2791,12 +2837,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             if (self.scheduler.actor.find(id)) |ci| {
                 const r = self.scheduler.actor.get(ci);
                 if (!std.mem.eql(u8, r.parent, self.owner)) return null;
-                return .{
-                    .id = try arena.dupe(u8, r.id),
-                    .state = r.state,
-                    .result = try arena.dupe(u8, r.result),
-                    .@"error" = try arena.dupe(u8, r.@"error"),
-                };
+                return try self.build_child_status(arena, r);
             }
             const loaded = db_module.run_get(
                 self.scheduler.db,
@@ -2807,12 +2848,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 var r = found;
                 defer r.deinit(self.scheduler.gpa);
                 if (!std.mem.eql(u8, r.parent, self.owner)) return null;
-                return .{
-                    .id = try arena.dupe(u8, r.id),
-                    .state = r.state,
-                    .result = try arena.dupe(u8, r.result),
-                    .@"error" = try arena.dupe(u8, r.@"error"),
-                };
+                return try self.build_child_status(arena, &r);
             }
             return null;
         }
@@ -2825,12 +2861,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             var list: std.ArrayList(workflow_runtime.ChildStatus) = .empty;
             for (self.scheduler.actor.entries.items) |entry| {
                 if (!std.mem.eql(u8, entry.run.parent, self.owner)) continue;
-                try list.append(arena, .{
-                    .id = try arena.dupe(u8, entry.run.id),
-                    .state = entry.run.state,
-                    .result = try arena.dupe(u8, entry.run.result),
-                    .@"error" = try arena.dupe(u8, entry.run.@"error"),
-                });
+                try list.append(arena, try self.build_child_status(arena, &entry.run));
             }
             return list.items;
         }
