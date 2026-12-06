@@ -3821,10 +3821,16 @@ fn backlog_refused(
     item: i64,
 ) !void {
     return switch (refusal) {
-        .no_item => runner.reply_kind(id, .not_found, try arena.print("no backlog item #{d}; " ++
-            "x-ymir/backlog/list gives the items (state open, approved, rejected, done, blocked " ++
-            "or all)", .{item})),
-        .empty_text, .too_long => runner.reply_kind(id, .invalid_params, refusal.text()),
+        .no_item => runner.reply_kind(id, .not_found, try arena.print(
+            "no backlog item #{d}; x-ymir/backlog/list gives the items (state open, approved, " ++
+                "rejected, done, blocked, queued, in_lane, dropped or all)",
+            .{item},
+        )),
+        .empty_text, .too_long, .drop_requires_decision, .user_only => runner.reply_kind(
+            id,
+            .invalid_params,
+            refusal.text(),
+        ),
     };
 }
 
@@ -3896,6 +3902,11 @@ fn backlog_set(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mess
                 .kind = params.kind orelse .task,
                 .text = params.text,
                 .source = runner.session_id,
+                .run = params.run,
+                .rank = params.rank orelse 0,
+                .session = runner.session_id,
+                .decision = params.decision,
+                .actor = .user,
             };
             const added = backlog_module.add(db, project, new, now) catch |err|
                 return runner.backlog_failed(arena, message.id, err);
@@ -3908,6 +3919,17 @@ fn backlog_set(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mess
         .done => .{ .done = params.ref },
         .blocked => .{ .blocked = params.need },
         .open => .open,
+        .queued => .{ .queued = .{
+            .run = params.run,
+            .rank = params.rank,
+            .decision = params.decision,
+        } },
+        .in_lane => .{ .in_lane = .{
+            .run = params.run,
+            .rank = params.rank,
+            .decision = params.decision,
+        } },
+        .dropped => .{ .dropped = .{ .decision = params.decision, .actor = .user } },
     };
     const item_id = params.id orelse return runner.reply_path(
         message.id,

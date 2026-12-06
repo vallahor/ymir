@@ -1221,6 +1221,7 @@ pub fn run(
     );
     if (note_sources.workers) |*workers| {
         workers.wait_order = true;
+        workers.backlog_project = coordination.backlog_project;
         // A sleep-only bash wakes on the same bell as the codemode waits.
         const control = coordination.coordinator.control;
         if (control.wait_fn) |wait_fn| {

@@ -4,6 +4,7 @@ const sqlite = @import("../store/sqlite.zig");
 const Result = @import("../codemode/catalog.zig").Result;
 const Caller = @import("tools.zig").Caller;
 const planner = @import("planner.zig");
+const backlog = @import("backlog.zig");
 const quote_alloc = @import("link.zig").quote_alloc;
 const settings_layers = @import("../settings/layers.zig");
 const peer = @import("../policy/peer.zig");
@@ -19,6 +20,8 @@ const Coded = enum {
     step_state,
     entry_kind,
     entry_verdict,
+    backlog_kind,
+    backlog_state,
 
     fn names(coded: Coded) []const [:0]const u8 {
         return switch (coded) {
@@ -26,6 +29,15 @@ const Coded = enum {
             .step_state => @typeInfo(planner.StepState).@"enum".field_names,
             .entry_kind => @typeInfo(planner.EntryKind).@"enum".field_names,
             .entry_verdict => @typeInfo(planner.Verdict).@"enum".field_names,
+            .backlog_kind => @typeInfo(backlog.Kind).@"enum".field_names,
+            .backlog_state => @typeInfo(backlog.State).@"enum".field_names,
+        };
+    }
+
+    fn is_text(coded: Coded) bool {
+        return switch (coded) {
+            .backlog_kind, .backlog_state => true,
+            .plan_state, .step_state, .entry_kind, .entry_verdict => false,
         };
     }
 };
@@ -72,6 +84,8 @@ const From = enum {
     plan_sessions,
     reports,
     checks,
+    backlog,
+    requests,
 };
 const Field = enum {
     id,
@@ -144,6 +158,13 @@ const Field = enum {
     ok,
     exit,
     passed,
+    need,
+    done_ref,
+    source,
+    rank,
+    decision,
+    answer_ref,
+    answer_by,
 };
 const entities = std.EnumArray(From, Entity).init(.{
     .runs = .{
@@ -468,6 +489,54 @@ const entities = std.EnumArray(From, Entity).init(.{
         .shown = &.{ .run, .at, .kind, .ok, .exit },
         .order = .{ .field = .at, .descending = true },
     },
+    .backlog = .{
+        .database = .planner,
+        .table = "backlog",
+        .fields = &.{
+            .{ .name = .id, .kind = .integer },
+            .{ .name = .kind, .kind = .text, .coded = .backlog_kind },
+            .{ .name = .text, .kind = .text },
+            .{ .name = .state, .kind = .text, .coded = .backlog_state },
+            .{ .name = .run, .kind = .text },
+            .{ .name = .rank, .kind = .integer },
+            .{ .name = .session, .kind = .text },
+            .{ .name = .decision, .kind = .text },
+            .{ .name = .answer, .kind = .text },
+            .{ .name = .answer_ref, .kind = .text },
+            .{ .name = .answer_by, .kind = .text },
+            .{ .name = .need, .kind = .text },
+            .{ .name = .done_ref, .kind = .text },
+            .{ .name = .source, .kind = .text },
+            .{ .name = .created, .kind = .integer },
+            .{ .name = .updated, .kind = .integer },
+        },
+        .shown = &.{ .id, .kind, .state, .run, .text, .decision, .updated },
+        .order = .{ .field = .id },
+    },
+    .requests = .{
+        .database = .planner,
+        .table = "backlog",
+        .fields = &.{
+            .{ .name = .id, .kind = .integer },
+            .{ .name = .kind, .kind = .text, .coded = .backlog_kind },
+            .{ .name = .text, .kind = .text },
+            .{ .name = .state, .kind = .text, .coded = .backlog_state },
+            .{ .name = .run, .kind = .text },
+            .{ .name = .rank, .kind = .integer },
+            .{ .name = .session, .kind = .text },
+            .{ .name = .decision, .kind = .text },
+            .{ .name = .answer, .kind = .text },
+            .{ .name = .answer_ref, .kind = .text },
+            .{ .name = .answer_by, .kind = .text },
+            .{ .name = .need, .kind = .text },
+            .{ .name = .done_ref, .kind = .text },
+            .{ .name = .source, .kind = .text },
+            .{ .name = .created, .kind = .integer },
+            .{ .name = .updated, .kind = .integer },
+        },
+        .shown = &.{ .id, .kind, .state, .run, .text, .decision, .updated },
+        .order = .{ .field = .id },
+    },
 });
 pub const Args = struct {
     from: ?Value = null,
@@ -492,6 +561,8 @@ pub const Place = struct {
     global_settings: ?[]const u8 = null,
     /// Trust state of the project working tree.
     tree: settings_layers.Tree = .{ .trusted = null },
+    /// Project key for planner.db backlog/request rows; empty falls back to `peer_root`.
+    backlog_project: []const u8 = "",
 };
 
 const ROWS_MAX = 200;
@@ -531,7 +602,11 @@ fn scope(from: From, alias: []const u8, arena: Allocator) Allocator.Error!?[]con
         ),
         .kv => try arena.print("(instr({s}.key,'yw_')=0 OR EXISTS (SELECT 1 FROM tree " ++
             "WHERE substr(tree.id,1,3)='yw_' AND instr({s}.key,tree.id)>0))", .{ alias, alias }),
-        .messages, .session_settings, .settings, .lessons => null,
+        .messages, .session_settings, .settings, .lessons, .backlog => null,
+        .requests => try arena.print(
+            "{s}.kind IN ('request', 'said', 'constraint')",
+            .{alias},
+        ),
     };
 }
 
@@ -588,6 +663,7 @@ const Reference = struct {
             base;
         if (raw) return value;
         const coded = column.coded orelse return value;
+        if (coded.is_text()) return value;
         var out: Writer.Allocating = .init(arena);
         try out.writer.print("CASE {s}", .{value});
         for (coded.names(), 0..) |name, index| {
@@ -609,6 +685,7 @@ const Builder = struct {
     scope_text: []const u8 = "",
     cross_read: bool = false,
     cross_head: []const u8 = "",
+    backlog_project: []const u8 = "",
 
     fn invalid(builder: *Builder, message: []const u8) BuildError {
         builder.problem = message;
@@ -687,7 +764,10 @@ const Builder = struct {
         if (!is_like) if (column.coded) |coded| {
             if (value == .string) for (coded.names(), 0..) |name, index| {
                 if (std.mem.eql(u8, name, value.string)) {
-                    return builder.bind(.{ .integer = @intCast(index) });
+                    return builder.bind(if (coded.is_text())
+                        .{ .string = name }
+                    else
+                        .{ .integer = @intCast(index) });
                 }
             };
             const names = try builder.arena.alloc([]const u8, coded.names().len);
@@ -963,6 +1043,12 @@ fn defaults(builder: *Builder, out: *Writer, where: std.json.ObjectMap) BuildErr
                 builder.scope_text, caller.id,
             });
         },
+        .backlog, .requests => {
+            if (builder.backlog_project.len > 0) {
+                try out.writeAll(" AND t.project = ?");
+                try builder.bind(.{ .string = builder.backlog_project });
+            }
+        },
         .runs,
         .plans,
         .messages,
@@ -1037,6 +1123,8 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
         .decisions,
         .reports,
         .checks,
+        .backlog,
+        .requests,
         => try sql.writer.print(" FROM {s}.\"{s}\" AS t", .{
             database_name(entity.database), entity.table,
         }),
@@ -1105,6 +1193,14 @@ fn ordering(
         names.names[0] = "-count";
         names.len = 1;
     } else {
+        if (builder.from == .requests or builder.from == .backlog) {
+            try out.writeAll(
+                " ORDER BY CASE t.state WHEN 'open' THEN 0 WHEN 'queued' THEN 1 " ++
+                    "WHEN 'in_lane' THEN 2 WHEN 'approved' THEN 3 WHEN 'blocked' THEN 4 " ++
+                    "WHEN 'done' THEN 5 WHEN 'dropped' THEN 6 ELSE 7 END, t.rank DESC, t.id ASC",
+            );
+            return;
+        }
         const default = entities.get(builder.from).order;
         names.names[0] = try builder.arena.print("{s}{t}", .{
             if (default.descending) "-" else "", default.field,
@@ -1427,6 +1523,8 @@ fn read(place: Place, builder: *Builder, args: Args, sql: []const u8, limit: u32
             .decisions,
             .plan_runs,
             .plan_sessions,
+            .backlog,
+            .requests,
             => "",
         };
         const table = entities.get(builder.from).table;
@@ -1510,7 +1608,16 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
         .failed = true,
         .text = try arena.print("query: unknown entity {s}; entities: " ++ names, .{name}),
     };
-    var builder: Builder = .{ .arena = arena, .from = from, .caller = place.caller };
+    const backlog_project = if (place.backlog_project.len > 0)
+        place.backlog_project
+    else
+        peer_root(place);
+    var builder: Builder = .{
+        .arena = arena,
+        .from = from,
+        .caller = place.caller,
+        .backlog_project = if (from == .backlog or from == .requests) backlog_project else "",
+    };
     const cap = args.limit orelse Value{ .integer = 20 };
     if (cap != .integer or cap.integer < 1 or cap.integer > ROWS_MAX) return .{
         .failed = true,
@@ -1562,6 +1669,12 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
     } else if (entities.get(from).database == .session) builder.scope_text = "your session";
     if (!builder.cross_read) {
         caller_step(target_place, &builder) catch |err| return read_failure(arena, err);
+    }
+    if (from == .backlog or from == .requests) {
+        backlog.ensure(target_place.planner) catch |err| return .{
+            .failed = true,
+            .text = try arena.print("query: backlog table unavailable: {t}", .{err}),
+        };
     }
     const sql = build(&builder, args, limit) catch |err| switch (err) {
         error.InvalidQuery => return .{ .failed = true, .text = builder.problem },
@@ -2239,7 +2352,7 @@ test "query map: scope: each scoped entity's condition comes first in WHERE; a j
             .cwd = "/p",
         }, 0);
         switch (from) {
-            .settings, .lessons, .messages, .session_settings => {
+            .settings, .lessons, .messages, .session_settings, .backlog => {
                 try testing.expect(try scope(from, "t", arena) == null);
                 try testing.expect(std.mem.find(u8, built.sql, " WHERE 1 ORDER BY") != null);
             },

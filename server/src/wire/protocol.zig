@@ -1252,10 +1252,20 @@ pub const FilesUndoResult = struct {
     seq: i64,
 };
 
-/// `question`: it needs the user's answer; `task`: work to do.
-pub const BacklogKind = enum { question, task };
+/// `question`: it needs the user's answer; `task`: work to do; `request`/`said`/`constraint`:
+/// verbatim user requests, statements and constraints.
+pub const BacklogKind = enum { question, task, request, said, constraint };
 
-pub const BacklogState = enum { open, approved, rejected, done, blocked };
+pub const BacklogState = enum {
+    open,
+    approved,
+    rejected,
+    done,
+    blocked,
+    queued,
+    in_lane,
+    dropped,
+};
 
 /// Who set the answer: the user (a card, the list, a command) or a fold.
 pub const BacklogAnswerBy = enum { user, fold };
@@ -1279,14 +1289,34 @@ pub const BacklogItem = struct {
     done_ref: []const u8 = "",
     /// The session or run that added the item.
     source: []const u8 = "",
+    /// The worker run assigned to this item, if any.
+    run: []const u8 = "",
+    /// Optional priority rank (higher first).
+    rank: i64 = 0,
+    /// The session where the item was captured.
+    session: []const u8 = "",
+    /// The decision or user-message citation explaining a state change or drop.
+    decision: []const u8 = "",
     /// ms.
     created: i64,
     updated: i64,
-    pub const omit_empty = .{ "answer", "answer_ref", "need", "done_ref", "source" };
+    pub const omit_empty = .{
+        "answer", "answer_ref", "need", "done_ref", "source", "run", "session", "decision",
+    };
 };
 
 /// One state, or every item.
-pub const BacklogFilter = enum { open, approved, rejected, done, blocked, all };
+pub const BacklogFilter = enum {
+    open,
+    approved,
+    rejected,
+    done,
+    blocked,
+    queued,
+    in_lane,
+    dropped,
+    all,
+};
 
 pub const XBacklogListParams = struct {
     session: []const u8,
@@ -1782,10 +1812,10 @@ pub const XBacklogAnswerParams = struct {
     answer_ref: []const u8 = "",
 };
 
-pub const BacklogOp = enum { add, edit, done, blocked, open };
+pub const BacklogOp = enum { add, edit, done, blocked, open, queued, in_lane, dropped };
 
 /// add: `text` and `kind` (default task); edit: `id` and `text`; done: `id` and `ref`;
-/// blocked: `id` and `need`; open: `id` (the answer goes).
+/// blocked: `id` and `need`; open: `id` (the answer goes); queued/in_lane/dropped: `id`.
 pub const XBacklogSetParams = struct {
     session: []const u8,
     op: BacklogOp,
@@ -1794,6 +1824,9 @@ pub const XBacklogSetParams = struct {
     text: []const u8 = "",
     ref: []const u8 = "",
     need: []const u8 = "",
+    run: []const u8 = "",
+    rank: ?i64 = null,
+    decision: []const u8 = "",
 };
 
 pub const XBacklogItemResult = struct {
@@ -2853,7 +2886,7 @@ test "protocol: backlog changes are an x-ymir event that is not stored; an item 
     );
     try expect_json(
         "{\"id\":3,\"kind\":\"question\",\"text\":\"Use SQLite?\",\"state\":\"open\"," ++
-            "\"created\":1,\"updated\":2}",
+            "\"rank\":0,\"created\":1,\"updated\":2}",
         BacklogItem{
             .id = 3,
             .kind = .question,

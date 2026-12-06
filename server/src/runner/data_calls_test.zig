@@ -336,3 +336,199 @@ fn repeat(comptime text: []const u8, comptime count: u32) []const u8 {
     for (0..count) |_| out = out ++ text;
     return out;
 }
+
+test "user request: unknown state string is refused at the edge" {
+    try expect_calls(&.{
+        .{
+            .source = "return select(2, pcall(request, {text='Ship it', state='bogus'}))",
+            .text = "request: invalid state \"bogus\" " ++
+                "(use open, approved, rejected, done, blocked, queued, in_lane or dropped)",
+        },
+        .{
+            .source = "return select(2, pcall(query, {from='requests', where={state='bogus'}}))",
+            .text = "query: requests.state is one of open, approved, rejected, done, blocked, " ++
+                "queued, in_lane, dropped; got text \"bogus\"",
+        },
+        .{
+            .source = "return select(2, pcall(query, {from='backlog', where={state='bogus'}}))",
+            .text = "query: backlog.state is one of open, approved, rejected, done, blocked, " ++
+                "queued, in_lane, dropped; got text \"bogus\"",
+        },
+    });
+}
+
+test "user request: state change is persisted across a host restart" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var proj_buf: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &proj_buf,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var plan_buf: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &plan_buf,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var empty: u8 = 0;
+    const empty_tools: catalog_module.Catalog = .{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    };
+
+    // First host instance: add request, move it to in_lane with a run id, refuse drop without
+    // decision quoting a user message id.
+    {
+        var coord: Coordination = undefined;
+        try coord.open(gpa, testing.io, clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "s_1", .session = "s_1", .cwd = "/fresh", .role = .main },
+        });
+        defer coord.deinit();
+        coord.backlog_project = "proj_fresh";
+        const cat = try coord.catalog(empty_tools);
+        const opts: codemode.Options = .{ .stop = &stop, .coordination = coord.helpers() };
+        const add_res = try codemode.run(
+            gpa,
+            arena,
+            cat,
+            "local r = request{text='  keep verbatim  \\nline 2'}\n" ++
+                "local u = request{id=r.id, state='in_lane', run='yw_lane1'}\n" ++
+                "local ok, err = pcall(request, {id=r.id, state='dropped'})\n" ++
+                "assert(not ok, 'drop without decision must fail')\n" ++
+                "return u.state .. ':' .. u.run .. '|' .. err",
+            opts,
+        );
+        try testing.expect(std.mem.startsWith(u8, add_res.text, "in_lane:yw_lane1|request:"));
+    }
+
+    // Second host instance (after restart): state, run and verbatim text persist.
+    {
+        var coord: Coordination = undefined;
+        try coord.open(gpa, testing.io, clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "s_1", .session = "s_1", .cwd = "/fresh", .role = .main },
+        });
+        defer coord.deinit();
+        coord.backlog_project = "proj_fresh";
+        const cat = try coord.catalog(empty_tools);
+        const opts: codemode.Options = .{ .stop = &stop, .coordination = coord.helpers() };
+        const q_res = try codemode.run(
+            gpa,
+            arena,
+            cat,
+            "local r = query{from='requests'}\n" ++
+                "local b = query{from='backlog'}\n" ++
+                "return r.rows[1].state .. '|' .. r.rows[1].run .. '|' .. r.rows[1].text" ++
+                " .. '|' .. tostring(#b.rows)",
+            opts,
+        );
+        try testing.expectEqualStrings(
+            "in_lane|yw_lane1|  keep verbatim  \nline 2|1",
+            q_res.text,
+        );
+    }
+}
+
+test "user request: added before a fold appears verbatim in the fold summary" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var proj_buf: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &proj_buf,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var plan_buf: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &plan_buf,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var coord: Coordination = undefined;
+    try coord.open(gpa, testing.io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "s_fold", .session = "s_fold", .cwd = "/fresh_fold", .role = .main },
+    });
+    defer coord.deinit();
+    coord.backlog_project = "proj_fold";
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var empty: u8 = 0;
+    const empty_tools: catalog_module.Catalog = .{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    };
+    const cat = try coord.catalog(empty_tools);
+    var stop: std.atomic.Value(bool) = .init(false);
+    const opts: codemode.Options = .{ .stop = &stop, .coordination = coord.helpers() };
+
+    _ = try codemode.run(
+        gpa,
+        arena,
+        cat,
+        "local r1 = request{text='Never lose this user request'}\n" ++
+            "local r2 = request{text='Drop me', state='open'}\n" ++
+            "request{id=r2.id, state='dropped', decision='user canceled in msg_99'}",
+        opts,
+    );
+
+    const NoteSources = @import("note_sources.zig");
+    const agent_fold = @import("../agent/fold.zig");
+    const backend_fold = @import("../backend/fold.zig");
+    var note_sources: NoteSources = .{
+        .project_hints = .{ .io = testing.io, .root = "" },
+        .lesson_hints = .init(gpa, testing.io, clock.clock(), null, ""),
+        .workers = .init(gpa, testing.io, clock.clock(), coord.db, coord.planner_db, "s_fold"),
+    };
+    defer note_sources.deinit();
+    note_sources.workers.?.backlog_project = "proj_fold";
+
+    const sources = note_sources.sources();
+    const ledger = try sources.vtable.fold_ledger(sources.context, arena);
+    const native_note = try agent_fold.note_text(arena, .{
+        .body = "## Goal\nContinue work.",
+        .ledger = ledger,
+    });
+    try testing.expect(std.mem.find(
+        u8,
+        native_note,
+        "Open user requests (verbatim, from the project db):\n" ++
+            "#1 [open]: Never lose this user request",
+    ) != null);
+    try testing.expect(std.mem.find(u8, native_note, "Drop me") == null);
+
+    // Backend fold handoff also carries the verbatim ledger block.
+    const backend_note = try backend_fold.build_handoff(
+        arena,
+        "## Goal\nContinue work.",
+        &.{},
+        backend_fold.DEFAULT_KEEP_TOKENS,
+        ledger,
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        backend_note,
+        "Open user requests (verbatim, from the project db):\n" ++
+            "#1 [open]: Never lose this user request",
+    ) != null);
+}

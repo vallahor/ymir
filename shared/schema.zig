@@ -529,11 +529,17 @@ pub const in_place = struct {
     /// item's id is never given again.
     pub const backlog: Object = .{ .name = "backlog", .sql =
         \\CREATE TABLE backlog (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL,
-        \\ kind TEXT NOT NULL CHECK(kind IN ('question','task')), text TEXT NOT NULL CHECK(text!=''),
-        \\ state TEXT NOT NULL DEFAULT 'open' CHECK(state IN ('open','approved','rejected','done','blocked')),
+        \\ kind TEXT NOT NULL CHECK(kind IN ('question','task','request','said','constraint')),
+        \\ text TEXT NOT NULL CHECK(text!=''),
+        \\ state TEXT NOT NULL DEFAULT 'open'
+        \\ CHECK(state IN ('open','approved','rejected','done',
+        \\  'blocked','queued','in_lane','dropped')),
         \\ answer TEXT NOT NULL DEFAULT '', answer_ref TEXT NOT NULL DEFAULT '',
         \\ answer_by TEXT NOT NULL DEFAULT '' CHECK(answer_by IN ('','user','fold')),
-        \\ need TEXT NOT NULL DEFAULT '', done_ref TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '',
+        \\ need TEXT NOT NULL DEFAULT '', done_ref TEXT NOT NULL DEFAULT '',
+        \\ source TEXT NOT NULL DEFAULT '',
+        \\ run TEXT NOT NULL DEFAULT '', rank INTEGER NOT NULL DEFAULT 0,
+        \\ session TEXT NOT NULL DEFAULT '', decision TEXT NOT NULL DEFAULT '',
         \\ created INTEGER NOT NULL, updated INTEGER NOT NULL)
     };
     pub const backlog_project: Object = .{ .name = "backlog_project", .sql =
