@@ -73,7 +73,8 @@ return tok.gated.outcome ~= "ok" or tok.gated.dirty
 
 ## Notes
 
-Start: `net{start = "lane-gate-merge", tokens = {brief = {{task = T, gate = G}}}}`, where T is the
+Start: `start{net = TEXT, tokens = {brief = {{task = T, gate = G}}}}`
+(or `start{net_strategy = "lane-gate-merge", tokens = ...}`), where T is the
 task of the lane and G the gate command, for example "zig build test".
 
 The merge runs in the session workspace, which must be on main.

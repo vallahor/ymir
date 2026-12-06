@@ -6,7 +6,7 @@ on which tree**. If it cannot, return a refusal to the worker while there is sti
 the report. A valid report is not an approval, an approval is not a close, and a close is not
 permission to publish a commit.
 
-Ymir already gates calls with policy, confines processes with the sandbox and asks the user for permission. Workers have limit and risk-review hooks; nets have firing guards. Keep each decision with its present owner. Add one native Zig hook contract at these receivers, not another gate beside them. Give it three
+Ymir already gates calls with policy, confines processes with the sandbox and asks the user for permission. Model-run workers have limit and risk-review hooks; net-run workers have firing guards (workers and nets were separate until 2026-12-06; both now share the workers API). Keep each decision with its present owner. Add one native Zig hook contract at these receivers, not another gate beside them. Give it three
 inputs: a typed event, a versioned shape, and a restricted view of host facts. Return either
 the admitted value and its evidence, or a field-level refusal. Lua users can add constraints;
 they cannot create facts or grant access. No RDF store, inference service, new VM or prompt parser.

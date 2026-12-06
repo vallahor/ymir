@@ -75,7 +75,7 @@ namespace, not estimates that allocate the 15 min by number of tests. Counts inc
 |---|---:|---|
 | agent / runner | 449 / 19.5; 794 / 52.1 | Retry, turn ownership, policy dispatch, final provider request bytes. Keep production entry and refusal paths. |
 | codemode / harness | 451 / 6.0; 421 / 151.2 | VM results and visible tool text, file/process caps, cleanup. Runner's text goldens are charged to runner, not here. |
-| nets / workers | 59 / 2.3; 338 / 16.9 | Durable transitions, terminal status and no effects on refused restore/cleanup. Keep real git/ref and storage cases. |
+| net-run / model-run workers | 59 / 2.3; 338 / 16.9 | Durable transitions, terminal status and no effects on refused restore/cleanup. Keep real git/ref and storage cases. |
 | providers / plugin | 115 / 19.1; 222 / 3.5 | Stream chunk boundaries, errors, hook limits and ABI. Byte splits are a good pure exhaustive test, not 1 process per split. |
 | host / other server namespaces | 94 / 10.9; remainder unallocated | Real socket lifecycle matters at host; don't price SQLite, LSP, policy, sandbox etc. as zero for missing the list. |
 | goldens (included above, not a root) | ≥19.1 s provider splits; ≥6.8 s codemode text; pixel/record cost mixed into GUI/app | Keep exact strings/data and representation-specific assertions. Per-golden total unavailable. |
@@ -157,7 +157,7 @@ profiler attribution. Scripts in conformance/headless have no per-case clocks in
 * **Keep real regressions, even if consistently green now.** `b4aa5851` added “required model
   credits end a Claude worker without retry”; `edc64bf1` added “Claude subscription backs off
   after WriteFailed”; `32914a57` tested a runner acquiring a subscription slot *added by the CLI*.
-  Don't collapse these to a retry-count unit test. `81414c51` changed net-helper status tests
+  Don't collapse these to a retry-count unit test. `81414c51` changed internal net-helper status tests
   with bounded terminal tokens; `68b9a6ec` exercised the inbox example with failed handoff facts.
   A net status renderer test cannot substitute for the handler persisting the right token.
 * **Keep the exact final output; merge setup, not contracts.** Parser/VM table tests locate a
@@ -244,7 +244,7 @@ suite. A zero-match, cached wrong SHA, or skip for a required dependency is not 
 | `server/src/providers/{adapter,transport,types}.zig` | Provider stream/golden and agent retry/rotation; workers' terminal-state handling. Shared event schema also fans out to clients. |
 | `server/src/runner/process.zig`, `agent/`, `harness/`, `policy/`, `sandbox/` | Changed server tests plus native tool dispatch, receiver-body goldens, no-effect refusal, worker/one-shot trust. For shared admission logic use full server, not a `policy` title search. |
 | `server/src/codemode/`, `lua/`, `server/tests/{parity,script}/`, plugin ABI | Registry/VM/golden and runner text projection, Lua plugin tests; named corpus stem for a fixture, full corpus for VM/API/CLI semantics. Headers also select real plugin/doc_check. |
-| `server/src/nets/`, `workers/`, `docs/nets/examples/` | Net handler and codemode helper; run changed example through actual loader, worker retention/receiver coordination if touched. Changes to shared worker status also select GUI worker link/tab. |
+| `server/src/nets/`, `workers/`, `docs/orchestration/examples/` | Net handler and internal codemode helper; run changed example through actual loader, worker retention/receiver coordination if touched. Changes to shared worker status also select GUI worker link/tab. |
 | `ui/ymui/` or `ui/app/` | Kit → app frames → GUI/TUI consumers; e.g. queue change selects `queue controls`, queue frame goldens and headless queue journey. Visual geometry → tab paint and relevant visual targets. |
 | `ui/gui/headless_agent.zig`, `tools/gate/headless_fixture.zig`, `headless/lib/` | All scripts consuming changed events/builder/include; if dynamic or no index, full headless. Own `.txt` → named script; explicit real mode for `# real`. |
 | `shared/{store,sqlite,safe_root,pty}.zig`, `docs/api/schema-v1.json`, wire | Server and client readers + writers; `gui_state`, GUI store, HostConnection, TUI, affected tool/fixture roots and journey. Unknown fan-out → full gate. |

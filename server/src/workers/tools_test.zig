@@ -311,7 +311,7 @@ test "workers tools: a start with a request id starts once and returns the first
 
 // no reference test: git grep -n -i 'petri' a0301b53d -- src (0 hits: no nets in the reference)
 // spec: docs/workers.md:541 (a `worker` handler takes `task` and the optional `model` only)
-// spec: docs/nets/examples/lane-gate-merge.md:32 (`work.run` returns `{task = ...}`)
+// spec: docs/orchestration/examples/lane-gate-merge.md:32 (`work.run` returns `{task = ...}`)
 test "workers tools: a net worker handler starts a run with only task and model" {
     var rig: Rig = undefined;
     try rig.init();

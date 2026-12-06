@@ -621,7 +621,7 @@ test "nets markdown: tabs are allowed inside Lua blocks and Notes, and refusals 
 }
 
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
-test "nets markdown: all 6 docs/nets/examples/*.md files parse cleanly and round-trip" {
+test "nets markdown: all 6 docs/orchestration/examples/*.md files parse cleanly and round-trip" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -634,7 +634,7 @@ test "nets markdown: all 6 docs/nets/examples/*.md files parse cleanly and round
         "wait-ci-then-report.md",
     };
     for (examples) |name| {
-        const path = try std.fs.path.join(arena, &.{ "docs/nets/examples", name });
+        const path = try std.fs.path.join(arena, &.{ "docs/orchestration/examples", name });
         const source = try std.Io.Dir.cwd().readFileAlloc(
             testing.io,
             path,

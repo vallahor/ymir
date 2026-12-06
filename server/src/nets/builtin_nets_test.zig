@@ -1,5 +1,5 @@
 //! Parse, canonical round-trip, scenario and crash-recovery tests for the built-in
-//! orchestration nets (`docs/nets/lane.md` and `docs/nets/integrate.md`).
+//! orchestration nets (`docs/orchestration/lane.md` and `docs/orchestration/integrate.md`).
 const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -8,8 +8,8 @@ const handlers = @import("handlers.zig");
 const markdown = @import("markdown.zig");
 const store = @import("../store/store.zig");
 
-const LANE_PATH = "docs/nets/lane.md";
-const INTEGRATE_PATH = "docs/nets/integrate.md";
+const LANE_PATH = "docs/orchestration/lane.md";
+const INTEGRATE_PATH = "docs/orchestration/integrate.md";
 const START_MS: i64 = 1_000_000;
 const DRIVE_STEPS_MAX: u32 = 200;
 const EFFECTS_CAP: usize = 128;

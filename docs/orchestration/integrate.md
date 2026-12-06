@@ -480,8 +480,9 @@ return {blocked = {{
 
 ## Notes
 
-Start: `net{start = "integrate", tokens = {batch = {{batch = "B1", worktree = W,
-base = "ba3e7033", commits = {C1, C2}, known_flakes = {conformance = true}, flake_max = 2}}}}`.
+Start: `start{net_strategy = "integrate", tokens = {batch = {{batch = "B1", worktree = W,
+base = "ba3e7033", commits = {C1, C2}, known_flakes = {conformance = true}, flake_max = 2}}}}`
+(or `start{net = TEXT, tokens = ...}`).
 
 `preflight` enforces a linked worktree, a non-main branch, and a clean tree before any merge runs.
 `check_disk` enforces at least 14 GiB free before any gate step runs. Only steps listed in

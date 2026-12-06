@@ -1,35 +1,34 @@
-# Workers and nets
+# Workers
 
-This page is the contract of the work that runs apart from the model's turn: workers and durable
-nets. Both are actors under the session or worker that started them, and one API commands both:
-`start`, `worker`, `msg`, `wait` and `plan` (lesson 176, "Actors and nets share one API"). The
-host side of workers (the scheduler, slots, worktrees, cleanup, the oracle) is in
+This page is the contract of workers: every unit of work that runs apart from the caller's turn.
+A worker is either a **model run** or a **net run**. There are no nets outside workers, and one
+API commands both: `start`, `worker`, `msg`, `wait` and `plan`. There is no `net{}` helper for
+the model, and no separate Nets panel, tab or switch in the UI. The host side of workers (the
+scheduler, slots, worktrees, cleanup, the oracle) is in
 [how-ymir-works.md](how-ymir-works.md#7-workers-and-the-planner).
 
 ## Actors
 
-An actor is a unit of work with an address, a parent and an end.
+A worker is an actor with an address, a parent and an end. Its parent is the session
+(`sup:<session>`) or the worker that started it.
 
-- A **worker** is a run of the agent that another agent started. Its address is its run id
-  (`yw_...`). Its parent is the session (`sup:<session>`) or the worker that started it.
-- A **net run** is one start of a durable net. Its address is `net_<run>` (the run id is
-  `nr_<16 hex>`). Its owner is the session or worker that started it.
-- An actor ends once. Its parent gets one end notice as mail and does not poll for it.
-
-Workers think: each step that needs judgment is a model turn. Nets are the deterministic glue
-between them: a net waits, retries, joins and routes typed results without a model turn between
-firings. A net gives each step that needs judgment to a worker.
+- A **model run** (`yw_...`) is a worker running an agent turn loop. Each step that needs judgment
+  is a model turn.
+- A **net run** (`net_<run>`, where the run id is `nr_<16 hex>`) is a worker running a durable
+  strategy (a Petri net). It waits, retries, joins and routes typed results without a model turn
+  between firings, and delegates steps that need judgment to child model-run workers.
+- A worker ends once. Its parent gets one end notice as mail and does not poll for it.
 
 ## Start, msg, wait and plan
 
-| Call | A worker | A net run |
+| Call | Model run | Net run |
 |---|---|---|
 | start | `start{task, name?, model?, ...}` | `start{net = TEXT, tokens? = {PLACE = {TOKEN, ...}}}`, or `start{net_strategy = NAME, tokens?}` |
 | status | `worker{id = "yw_..."}` | `worker{id = "net_<run>"}` |
 | stop | `worker{id, cancel = true}` | `worker{id = "net_<run>", cancel = true}` |
 | message | `msg{to = ID, text}` | `msg{to = "net_<run>", place = INBOX, text}` (see "The inbox table") |
 | wait for the end | `wait{ids = {ID}}` | `wait{ids = {"net_<run>"}}`, or `wait{mail = true}` |
-| plan step | `plan{}` starts a step's worker | not yet: a net is not a plan step owner |
+| plan step | `plan{}` starts a step's worker | not yet: a net run is not a plan step owner |
 | rename | `worker{id, name}` | no |
 
 ### Worker names
@@ -77,47 +76,46 @@ steps; `server/src/workers/worker_name.zig`):
 | pause, resume | internal: the GUI and plugins; a later `worker{id, pause = true}` option |
 | step, drive | internal: the host's net driver and the engine tests |
 
-The `net{}` codemode helper still implements every control (see "The whole process"). It stays
-while tests and the built-in nets depend on it; the workers API is the route for the model.
+There is no `net{}` helper for the model. The workers API (`start`, `worker`, `msg`, `wait`) is
+the only model route. The internal `net{}` helper in `server/src/codemode/net_helper.zig` stays
+only for engine tests and the host's net driver.
 
 ## Strategies
 
-A strategy is a named net that a start can use instead of a net text.
+A strategy is a worker's named net that `start{net_strategy = NAME, tokens?}` runs instead of
+inline net text. A task kind picks a default strategy.
 
 - `strategy` already names the supervision strategy of a worker start (`one_for_all`,
-  `rest_for_one`). A net strategy gets its own field, `start{net_strategy = NAME, tokens?}`, so
-  the two never clash. It takes only the fields `net_strategy` and `tokens`:
+  `rest_for_one`). A worker's net strategy uses `start{net_strategy = NAME, tokens?}` so the two
+  never clash. It takes only the fields `net_strategy` and `tokens`:
   `start: unknown field task; fields: net_strategy, tokens`.
-- A name resolves in this order, the first hit wins: the session, the project (a saved net file or
-  a project.db row), a plugin, then the strategies baked into the binary. A name that the model or
-  the user made overrides a baked one with the same name.
-- Built: the project's net files. The strategy NAME is the file `WORK/.ymir/nets/NAME.md`, where
-  WORK is the caller's working folder; it starts as `start{net = TEXT}` with the same receipt and refusals.
-  The session, project.db, plugin and baked layers have no store yet.
+- Strategies are baked native in the binary and overridden by `project.db` rows or plugins. A name
+  resolves in this order, first hit wins: session, `project.db` row, plugin, then baked native.
+  There is no `.ymir/nets/` strategy folder; the legacy folder lookup
+  (`server/src/workers/tools.zig:NET_STRATEGY_FOLDER`) is being removed by slice `STRAT-STORE`.
 - A name is `a-z` first, then `a-z`, `0-9`, `_` and `-`, at most 64 bytes. Another name refuses
   with `start: net_strategy is a name of a-z, 0-9, _ and -, at most 64 bytes:
   start{net_strategy="lane"}`.
 - An unknown name refuses and lists the known names (at most 32, sorted):
-  `start: no net strategy "NAME"; known: a, b`, or
-  `known: none; a project strategy is .ymir/nets/NAME.md`.
+  `start: no net strategy "NAME"; known: a, b`.
 - Bad `tokens` refuse as for `start{net}`.
-- A later lookup can map a task kind to a default strategy (session, then project, then baked), or
-  point to a strategies skill. It runs before the baked names, so the order above stays valid.
-- Nothing is baked yet. The first baked strategies are the built-in nets
-  [lane](nets/lane.md) and [integrate](nets/integrate.md) (decision
+- A task-kind lookup maps a task kind to a default strategy (session, then project, then baked),
+  running before the baked names so the resolution order above stays valid.
+- The first baked strategies are the built-in worker strategies
+  [lane](orchestration/lane.md) and [integrate](orchestration/integrate.md) (decision
   `default-net-strategies-ship-native-in-the-binary-lua-or-nati.md`).
 
 ## Recovery and policy of workers
 
-- A worker survives a host restart: a running run is queued again (`host_restart`), and a sleeping
-  run stays asleep without a process. A net run is recovered by its engine (see "Durability and
-  recovery").
-- A worker meets the policy of its worker chain: a child is never wider than its parent. A net's
-  effects meet the policy of the session that owns the run (see "Policy").
+- A model-run worker survives a host restart: a running run is queued again (`host_restart`), and
+  a sleeping run stays asleep without a process. A net-run worker is recovered by its engine (see
+  "Durability and recovery").
+- A model-run worker meets the policy of its worker chain: a child is never wider than its parent.
+  A net-run worker's effects meet the policy of the session that owns the run (see "Policy").
 
 ## Nets
 
-A net is a small program that runs without the model. It is a Petri net: places hold tokens, and
+A net is the durable strategy format of a net-run worker. It is a Petri net: places hold tokens, and
 transitions move tokens from place to place. A transition can run one effect: a command, a check, a
 worker, a message, a question to the user, a wait or a timer. The server keeps the state of a net on
 a durable log. A net goes on after a crash and after a restart of the host.
@@ -354,7 +352,7 @@ Each net has exactly one canonical text. The printer writes it from the Lua tabl
 The parser accepts some text that is not canonical: extra spaces in a table cell, a column
 separator like `|:---|`, a limit row with its default value, extra blank lines between parts, a
 file with no LF at its end. It never accepts other headings, other
-columns, or the parts in another order. `net{check}` returns the canonical text. The store keeps
+columns, or the parts in another order. Validation returns the canonical text. The store keeps
 only canonical text, and the digest is the digest of the canonical text.
 
 ## Refusals
@@ -683,7 +681,7 @@ running turn. In a background drive, a policy `ask` decision currently settles t
 One driver works on a run at a time in a runner process. Each driver keeps its own copy of the
 run, and each commit needs the next `seq` (the `net_event` key). With two drivers, the later
 commit fails: no event is written twice, but that driver's settle is lost, and the next drive runs
-its effect again. So the background job, the loop drive and a script's `net{drive = RUN}` claim
+its effect again. So the background job, the loop drive and the internal driver claim
 the run first (`net_helper.claim_run`). The background job skips a run that a script drives, and
 the script drive of a run that the job holds fails with
 `net: run "<id>" has another drive now; drive it again later`. The loop drive waits for the job.
@@ -709,7 +707,7 @@ It never runs an effect a second time by itself.
 A start, a message or a question with a known request id adds nothing the second time. So a crash
 between the begin commit and the effect gives no lost effect and no double effect. For `bash` and
 `check`, the net decides what to do with `"interrupted"`: the example
-[retry-with-backoff](nets/examples/retry-with-backoff.md) runs the command again after a delay.
+[retry-with-backoff](orchestration/examples/retry-with-backoff.md) runs the command again after a delay.
 
 The tests of the engine kill it at each commit, end the effects in any order, recover in a new
 process and check the invariants of each example net at each commit. Each validator refusal has a
@@ -728,44 +726,45 @@ The model, the user and a plugin can edit the same run. A digest fences each edi
   firings. The marking and the open operations stay.
 - An edit cannot remove a place that holds tokens (`the place "NAME" holds N tokens`) or a
   transition with open operations (`the transition "NAME" has N open operations`).
-- An edit of a run does not change the net file in the project. A save of the run to the file is a
-  normal file write.
+- An edit of a run does not change any stored strategy definition.
 
 ## The whole process
 
 1. **Write.** Copy the nearest example and change it. Write the Markdown text, or the Lua table.
-2. **Validate.** `net{check = TEXT}` returns the canonical text and its digest, or the refusals with
-   their md lines. Nothing runs.
-3. **Start.** `start{net = TEXT, tokens = {PLACE = {TOKEN, ...}}}` (or
-   `net{start = TEXT or NAME, tokens = ...}`) validates the net, folds `init`, adds the start
-   tokens and returns the address `net_<run>` and the digest.
-4. **Watch.** `worker{id = "net_<run>"}` (or `net{status = RUN}`) returns the state, the token
-   count of each place, the open operations and the last error. `tokens[PLACE]` lists canonical Lua literals (strings), oldest
+2. **Validate.** `start{net = TEXT}` validates the net before starting and refuses with its md
+   lines if invalid; the GUI and plugins validate edits through `x-ymir/net/edit`.
+3. **Start.** `start{net = TEXT, tokens = {PLACE = {TOKEN, ...}}}` or
+   `start{net_strategy = NAME, tokens = ...}` validates the net, folds `init`, adds the start
+   tokens and returns the worker address `net_<run>` and the digest.
+4. **Watch.** `worker{id = "net_<run>"}` returns the state, the token count of each place, the
+   open operations and the last error. `tokens[PLACE]` lists canonical Lua literals (strings), oldest
    first, for places with no outgoing arc to a transition. Status text shows the same literals.
    The preview spends at most `token_bytes` bytes of literals across all places in table order;
-   it omits whole tokens and leaves the counts unchanged. The end notice comes without a poll.
-5. **Edit.** `net{edit = RUN, text = TEXT, base = DIGEST}` changes a run that is `running`,
-   `paused` or `failed`.
-6. **Pause, step, resume.** `pause` stops new firings. `step` fires one firing of the first enabled
-   transition of a paused run. `resume` goes on, and settles a failed `T.done` again.
-7. **Stop.** `worker{id = "net_<run>", cancel = true}` (or `stop`) ends the run: it cancels the
-   open operations (it ends a worker run, kills a command, withdraws a question) and settles each
-   with `outcome = "interrupted"`.
+   it omits whole tokens and leaves the counts unchanged. The end notice comes as mail without a
+   poll.
+5. **Edit.** The GUI and plugins change a `running`, `paused` or `failed` net-run worker through
+   `x-ymir/net/edit` with `base = DIGEST`.
+6. **Pause, step, resume.** The GUI and plugins control a net-run worker through
+   `x-ymir/net/control`: `pause` stops new firings, `step` fires one firing of the first enabled
+   transition of a paused run, and `resume` goes on and settles a failed `T.done` again.
+7. **Stop.** `worker{id = "net_<run>", cancel = true}` (or `x-ymir/net/control` with `stop` from
+   the GUI or a plugin) ends the run: it cancels the open operations (it ends a worker run, kills
+   a command, withdraws a question) and settles each with `outcome = "interrupted"`.
 8. **Recover.** The engine recovers each run when the host starts. Nobody calls it.
 
-The `net{}` helper (`server/src/codemode/net_helper.zig`) implements `check`, `start`, `status`,
-`edit`, `pause`, `resume`, `stop`, `step`, `drive`, and `list` with compact receipts. In the GUI,
-worker sidebar rows and worker tabs show the driving net's name, transition, state and failure
-reason on `WorkerInfo.net` (decision `nets-tab-removed-workers-show-net-state.md`).
+There is no `net{}` helper for the model; `server/src/codemode/net_helper.zig` is internal (tests
+and the host's net driver). In the GUI, net runs show in the worker views (sidebar row and worker
+tab carry the driving net's name, transition, state and failure reason on `WorkerInfo.net`;
+decision `nets-tab-removed-workers-show-net-state.md`). There is no Nets panel, tab or switch.
 
 | Operation | The model, in codemode | The user, in the GUI | A plugin |
 |---|---|---|---|
-| validate | yes | yes: the editor validates each change | yes |
-| start | yes | yes | yes |
-| status, watch | its runs and its workers' runs | each run of the project | its runs |
-| edit | its runs and its workers' runs | each run of the project | its runs |
-| pause, step, resume | its runs and its workers' runs | each run of the project | its runs |
-| stop | its runs and its workers' runs | each run of the project | its runs |
+| validate | via `start{net}` | yes: on edit (`x-ymir/net/edit`) | yes (`x-ymir/net/edit`) |
+| start | `start{net}` / `start{net_strategy}` | yes | yes |
+| status, watch | `worker{id}`, `wait{ids}` (its runs and its workers' runs) | each run of the project (`WorkerInfo.net`, `x-ymir/net/*`) | its runs (`x-ymir/net/*`) |
+| edit | no (GUI and plugins via `x-ymir/net/edit`) | each run of the project | its runs |
+| pause, step, resume | no (GUI and plugins via `x-ymir/net/control`) | each run of the project | its runs |
+| stop | `worker{id, cancel = true}` | each run of the project | its runs |
 | recover | no: the engine | no: the engine | no: the engine |
 
 ## Policy
@@ -798,17 +797,17 @@ call.
 
 Each example is a complete net in the canonical form. Copy the nearest one.
 
-- [pr-until-green](nets/examples/pr-until-green.md): watch the PR checks; a worker fixes each
+- [pr-until-green](orchestration/examples/pr-until-green.md): watch the PR checks; a worker fixes each
   failure, at most 3 times.
-- [pinned-verifier](nets/examples/pinned-verifier.md): check the three NW1 literals at a named
+- [pinned-verifier](orchestration/examples/pinned-verifier.md): check the three NW1 literals at a named
   commit without starting a reader worker. Keep semantic review on workers.
-- [inbox-lane](nets/examples/inbox-lane.md): check this inbox example at a worker’s clean commit.
-- [lane-gate-merge](nets/examples/lane-gate-merge.md): a worker lane, a gate on its commit, and a
+- [inbox-lane](orchestration/examples/inbox-lane.md): check this inbox example at a worker’s clean commit.
+- [lane-gate-merge](orchestration/examples/lane-gate-merge.md): a worker lane, a gate on its commit, and a
   merge of that commit only.
-- [bench-chain](nets/examples/bench-chain.md): one build, then N bench rounds, then one report.
-- [wait-ci-then-report](nets/examples/wait-ci-then-report.md): poll a CI run each minute, then
+- [bench-chain](orchestration/examples/bench-chain.md): one build, then N bench rounds, then one report.
+- [wait-ci-then-report](orchestration/examples/wait-ci-then-report.md): poll a CI run each minute, then
   report once.
-- [review-fan-out-fan-in](nets/examples/review-fan-out-fan-in.md): three reviews in parallel, then
+- [review-fan-out-fan-in](orchestration/examples/review-fan-out-fan-in.md): three reviews in parallel, then
   one verdict.
-- [retry-with-backoff](nets/examples/retry-with-backoff.md): run a command again after 10, 20, 40
+- [retry-with-backoff](orchestration/examples/retry-with-backoff.md): run a command again after 10, 20, 40
   and 80 seconds.

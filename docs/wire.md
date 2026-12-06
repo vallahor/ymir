@@ -286,9 +286,10 @@ Notes on the served methods:
   `started_ms`, `ended_ms`, `worktree`, `base`, `result`, `error` and `plan_summary`.
   Optional `running_tool` carries the current `call` (the first line, at most 120 bytes) and
   `since_ms` (Unix time in milliseconds). No running tool clears the previous call.
-  Optional `net` names the net whose worker operation started the run: `run`, `name`, `state` (as in
-  `x-ymir/net/list`), `transition` (the transition of the operation) and `reason` (the text of the
-  net's last failure, when `state` is `failed`). The host reads it from the net log in project.db.
+  Optional `net` names the net-run worker whose worker operation started this run: `run`, `name`,
+  `state` (as in `x-ymir/net/list`), `transition` (the transition of the operation) and `reason`
+  (the text of the net run's last failure, when `state` is `failed`). The host reads it from the
+  net log in project.db.
 - Tool call items (`item.started`, `item.completed` and snapshot `items`) include `started_ms`, `ended_ms`,
   `duration_ms` and `tool_verb` when known. Compaction items carry `tokens_before`, `tokens_after` and
   `x-ymir/reduction_kind` (`history_summary` or `tool_results`).
@@ -433,7 +434,7 @@ Notes on the served methods:
   most the last 4 key characters or `oauth`/`cli`) and never expose raw credentials. Test:
   `server/src/host/pool_settings.zig` "pool_settings: CRUD, safety cap, env import, and secret masking".
 
-- The `x-ymir/net/*` methods inspect, edit and control durable nets stored in project.db (see [workers.md](workers.md#nets)).
+- The `x-ymir/net/*` methods inspect, edit and control net-run workers stored in project.db for the GUI and plugins (see [workers.md](workers.md#nets)).
   `x-ymir/net/list` returns runs (`run`, `name`, `owner`, `state`, `started`, `updated`), newest updated first,
   optionally filtered by `state` (`limit` 100 by default, at most 500). `x-ymir/net/get` folds a run and returns its
   snapshot (`places` with tokens, `open` operations, `markdown`, `digest`, `seq`, `firings`, `error` and the last
@@ -491,7 +492,7 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `x-ymir/backlog.changed` | no | XBacklogChangedData: `change` (`added`, `answered`, `set`, `cleared`), `id` of the item, or `removed` of a clear |
 | `x-ymir/grammar.progress` | no | XGrammarProgressData: `id`, `state` (`running`, `installed`, `failed`), `note` (why it failed) of one grammar of an `x-ymir/grammars/install` |
 | `x-ymir/grammars.installed` | no | XGrammarsInstalledData: `installed` (ids), `failed` (`id`, `note` each) at the end of an `x-ymir/grammars/install` |
-| `x-ymir/net.updated` | yes | XNetUpdatedData: `run`, `name`, `kind`, `state`, `digest`, `net_seq`, `firings`, `error` when a durable net run changes |
+| `x-ymir/net.updated` | yes | XNetUpdatedData: `run`, `name`, `kind`, `state`, `digest`, `net_seq`, `firings`, `error` when a net-run worker changes |
 
 `files/history`, `files/undo`, the `x-ymir/backlog/*` methods, `x-ymir/files/find`, `x-ymir/fs/exists`,
 `x-ymir/backlog.changed`, the `x-ymir/grammars/*` methods, `x-ymir/grammar.progress`,
@@ -614,7 +615,7 @@ Names that start with `x-ymir/` are extensions of this server. A client that doe
 | `x-ymir/nested` | script tool call item data | the writes and edits of the script: `{calls: [{id, name, status: "ok"\|"error", arguments: {path}, details?: {patch}}], complete, omitted}`. `patch` is a unified line diff; a long one ends with a `\ patch cut` line. The field holds whole records up to 64 KiB; `omitted` counts the others. The details of a write or edit tool call carry `patch_coarse: true` only when the patch is coarse (the diff search stopped at its budget and the patch removes and adds the changed middle whole); `x-ymir/nested` does not copy it |
 | `x-ymir/custom` | item kind | an item of an extension |
 | `x-ymir/highlight` | item data (`item.started`, `item.completed`, snapshot items), `item.updated` data | the code spans of the item's texts, from the server's tree-sitter grammars (see "Code spans") |
-| `x-ymir/pty.output`, `x-ymir/oracle`, `x-ymir/grammar.notice`, `x-ymir/grammar.progress`, `x-ymir/grammars.installed`, `x-ymir/net.updated` | event types | terminal output, oracle progress, the grammar Install notice, grammar install progress and durable net updates |
+| `x-ymir/pty.output`, `x-ymir/oracle`, `x-ymir/grammar.notice`, `x-ymir/grammar.progress`, `x-ymir/grammars.installed`, `x-ymir/net.updated` | event types | terminal output, oracle progress, the grammar Install notice, grammar install progress and net-run worker updates |
 | `x-ymir/...` methods | method table | experimental methods; their shapes are not fixed in version 1. The table marks them for `capabilities.experimental`; the host does not check that flag yet |
 
 ### Tool output presentation

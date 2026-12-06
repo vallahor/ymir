@@ -60,7 +60,8 @@ return {text = (v.ok and "approve " or "changes ") .. v.head .. "\n" .. v.text}
 
 ## Notes
 
-Start: `net{start = "review-fan-out-fan-in", tokens = {change = {{head = "COMMIT"}}}}`.
+Start: `start{net = TEXT, tokens = {change = {{head = "COMMIT"}}}}`
+(or `start{net_strategy = "review-fan-out-fan-in", tokens = ...}`).
 
 The weight of found*3 must equal the number of sides in split.run. The three review firings are
 open at the same time; the limit open (default 8) allows it.

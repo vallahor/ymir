@@ -1,7 +1,7 @@
 # Worker lifetime
 
 User decision 2026-12-04 (lesson 194, "Workers are ephemeral"): a worker exists to do its task, then it
-goes. Like a net, it is not kept in project.db after its end.
+goes. Like a net-run worker, it is not kept in project.db after its end.
 
 ## Measured before the change (2026-12-04, main checkout, read-only SELECTs)
 
@@ -33,7 +33,7 @@ A run goes when all of these hold (`server/src/workers/lifetime.zig`, `select_sq
    never loses an ancestor. The rule needs no walk of the tree.
 5. No end notice of another run waits unread at it (a typed `child_end` notice, or a notice from the
    host from before the typed mail).
-6. No open operation of a live net (`running`, `paused`, `failed`) names it: the run that a `worker`
+6. No open operation of a live net-run worker (`running`, `paused`, `failed`) names it: the run that a `worker`
    operation starts, and each run id in the arguments of an open operation (a `wait` lists its runs
    there). The purge reads them from the net log, at most `NET_OPS_MAX`; with more, no run goes.
 
@@ -110,4 +110,4 @@ ago. An unread notice from before the typed mail that names the run in its text 
 with the `told` mark needs its delivered notice row, as in the automatic check. The automatic check
 never takes the old rows: they go only through the maintenance, after its dry run.
 
-Nets keep their own rules (`docs/nets.md`).
+Net-run workers keep their own durability rules ([docs/workers.md](../workers.md#durability-and-recovery)).
