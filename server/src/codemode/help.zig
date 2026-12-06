@@ -458,7 +458,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "commits={{hash,subject}}, note (the resume note the host wrote at its last stop), " ++
         "text}: what a fresh worker needs instead of another resume." },
     .{ "workflow", "workflow.run{code:string | path:string, name?:string, args?:any} -> " ++
-        "{run:string, text:string}; workflow.resume{ref:string} -> {run:string, text:string}." },
+        "{run:string, text:string}; workflow.resume{ref:string} -> {run:string, text:string}; " ++
+        "workflow.patch{run:string, code:string} -> {run:string, text:string}." },
     .{ "workflow.run", "workflow.run{code:string | path:string, name?:string, args?:any} -> " ++
         "{run:string, text:string}: starts a durable workflow from inline Lua (code) or a " ++
         "workspace file (path, read with the caller's read policy, 64 KiB cap)." },
@@ -1009,9 +1010,14 @@ pub const SCOUT_RECIPES =
 
 pub const WORKFLOW_GUIDE =
     "\n\nBindings: args, subagent.start{task, kind?, name?, model?, worktree?, group?, of?, " ++
-    "scout?, scout_skip?}, wait{runs?}, sleep{ms}, state.mail{}." ++
+    "scout?, scout_skip?}, wait{runs?}, sleep{ms}, decide{question, options?}, state.mail{}." ++
     "\nReplay rule: a program must call the same steps in the same order; " ++
     "reads of state are not steps." ++
+    "\nTips: pass long briefs in args={...} (avoid nested brackets in code); set " ++
+    "worktree=false to edit the current checkout; pass scout={{clone=ID}} or " ++
+    "scout={{paths={...}}} when tasks name checkout source (scout_skip is refused for " ++
+    "source tasks); start and wait in one script with local w = workflow.run{...}; " ++
+    "text(wait{ids={w.run}})." ++
     "\nExamples (also under examples/workflows/):" ++
     "\n-- simple (examples/workflows/simple.lua):\n" ++
     \\local c = subagent.start{
