@@ -2921,6 +2921,40 @@ test "codemode helpers: workers help matches the reference" {
     try testing.expectEqualStrings(try arena.print("{s}{s}", .{ expected, "\nAs data (fields, required ones, return modes): contract(\"workers\")." }), result.text);
 }
 
+test "codemode helpers: agent.status and agent.orchestrator bind through the interface" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var desk: Desk = .{ .arena = arena };
+    var fake: Fake = .{ .arena = arena };
+    // agent.status reads the subagent rows: one workers{} call, no start.
+    const status = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return agent.status{}",
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(!status.failed);
+    try testing.expectEqualStrings("workers {}", desk.seen);
+    try testing.expectEqualStrings("", fake.calls.items);
+    // agent.orchestrator is a subagent start with role orchestrator and the goal as the task.
+    const started = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return agent.orchestrator{goal='own it', accept={'done'}, scout_skip='no files'}",
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(!started.failed);
+    try testing.expectEqualStrings(
+        "subagent {\"scout_skip\":\"no files\"," ++
+            "\"task\":\"own it\\nAccept:\\n- done\",\"role\":\"orchestrator\"}",
+        desk.seen,
+    );
+}
+
 test "codemode helpers: the coordination helpers bind through the interface passed in" {
     const names = [_][]const u8{
         "wait",
@@ -7157,7 +7191,13 @@ test "codemode helpers: summarize signature and contract pinned" {
     try testing.expectEqualStrings(
         "agent.summarize{of:\"session\"|\"project\", since?:cursor|ms, " ++
             "audience?:\"user\"|\"agent\"} -> {run:string, role:string, text}: starts a " ++
-            "read-only summarize subagent on a cheap model.",
+            "read-only summarize subagent on a cheap model. " ++
+            "agent.orchestrator{goal:string, accept:string[], limits?:string, " ++
+            "scout|scout_skip} -> {run, text}: main only; starts an orchestrator that owns " ++
+            "the goal. agent.oracle{question:string, handoff?:string, " ++
+            "context?:\"handoff\"|\"full\", model?} -> string: a read-only consultant's " ++
+            "answer; blocks until it ends. agent.status{} -> 2 values: rows, text: workers{} " ++
+            "for your subagents; read only, starts nothing.",
         agent_sig.text,
     );
 }

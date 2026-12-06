@@ -75,7 +75,13 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "Management: subagent.list{}, .status{id}, .msg{}, .cancel{id}, .wait{}." },
     .{ "agent", "agent.summarize{of:\"session\"|\"project\", since?:cursor|ms, " ++
         "audience?:\"user\"|\"agent\"} -> {run:string, role:string, text}: starts a " ++
-        "read-only summarize subagent on a cheap model." },
+        "read-only summarize subagent on a cheap model. " ++
+        "agent.orchestrator{goal:string, accept:string[], limits?:string, scout|scout_skip} " ++
+        "-> {run, text}: main only; starts an orchestrator that owns the goal. " ++
+        "agent.oracle{question:string, handoff?:string, context?:\"handoff\"|\"full\", " ++
+        "model?} -> string: a read-only consultant's answer; blocks until it ends. " ++
+        "agent.status{} -> 2 values: rows, text: workers{} for your subagents; read only, " ++
+        "starts nothing." },
     .{ "done", "done{status:\"pass\"|\"issues\"|\"blocked\", summary:string, checks?:({cmd, exit}|{n, " ++
         "pass, note?})[], issues?, not_checked?, red_green?} -> {..., line}: your own work " ++
         "ends (report{}); it never closes a step." },

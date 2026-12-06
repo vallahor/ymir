@@ -68,14 +68,16 @@ pub const RemovedCall = enum {
     worker_start,
     subagent_worker,
     subagent_reviewer,
+    consult,
 
     /// Parse a bare global or `tools.<name>` removed call name.
     pub fn parse_global(name: []const u8) ?RemovedCall {
-        const Global = enum { start, worker_start };
+        const Global = enum { start, worker_start, consult };
         const matched = std.meta.stringToEnum(Global, name) orelse return null;
         return switch (matched) {
             .start => .start,
             .worker_start => .worker_start,
+            .consult => .consult,
         };
     }
 
@@ -98,6 +100,7 @@ pub const RemovedCall = enum {
             .subagent_worker => "subagent.worker{} is removed. Use subagent.<kind>{} " ++
                 "(code, fix, investigate, design, docs).",
             .subagent_reviewer => "subagent.reviewer{} is removed. Use subagent.review{of=...}.",
+            .consult => "consult{} is removed. Use agent.oracle{question=..., handoff=...}.",
         };
     }
 };
@@ -266,5 +269,9 @@ test "route: refusal texts" {
     try testing.expectEqualStrings(
         "subagent.reviewer{} is removed. Use subagent.review{of=...}.",
         try text(arena, .removed, .{ .removed = .subagent_reviewer }),
+    );
+    try testing.expectEqualStrings(
+        "consult{} is removed. Use agent.oracle{question=..., handoff=...}.",
+        try text(arena, .removed, .{ .removed = RemovedCall.parse_global("consult").? }),
     );
 }

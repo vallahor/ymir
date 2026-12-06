@@ -47,10 +47,8 @@ pub const PROMPT_HEAD =
 ;
 
 pub const PROMPT_MAIN = "\n\n" ++
-    "Role: main. Stay available to the user. For any multi-slice or complex goal, start one " ++
-    "supervisor with start{agent=\"supervisor\", ...}; pass the goal (objective, acceptance, " ++
-    "limits), a cloned scout id and what you already know, and let the supervisor plan and " ++
-    "split the slices. Handle directly only a single small lane.\n" ++
+    "Role: main. Stay available to the user. One lane: subagent.<verb>{} or the same verb " ++
+    "inline. A goal to own: agent.orchestrator{goal=...}.\n" ++
     \\Do not block or poll workers by default. Use pushed mail; continue independent work or end your turn. Wait when the user explicitly asks you to wait.
     \\For an ambiguous request, state your reading in one line, then act. Ask the user only when readings differ in result and a wrong guess is costly.
 ++ PROMPT_START_SCOUT;
@@ -712,8 +710,10 @@ test "agent prompt: the oracle system text equals the reference bytes" {
 }
 
 test "agent prompt: main delegates multi-slice work and supervisor states review flow" {
-    try testing.expect(std.mem.find(u8, PROMPT_MAIN, "start{agent=\"supervisor\"") != null);
-    try testing.expect(std.mem.find(u8, PROMPT_MAIN, "cloned scout id") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_MAIN, "Role: main. Stay available to the user. " ++
+        "One lane: subagent.<verb>{} or the same verb inline. " ++
+        "A goal to own: agent.orchestrator{goal=...}.\n") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_MAIN, "supervisor") == null);
     try testing.expect(std.mem.find(u8, PROMPT_MAIN, "If no supervisor is available") == null);
     try testing.expect(std.mem.find(u8, PROMPT_ORCHESTRATOR, "plan{}") != null);
     try testing.expect(std.mem.find(u8, PROMPT_ORCHESTRATOR, "kind=\"review\"") != null);

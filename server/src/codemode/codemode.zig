@@ -2063,7 +2063,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     try value.raw_set_str(&ev.o, ev.arena, table, "wait", wait);
     try value.raw_set_str(&ev.o, ev.arena, table, "read_mail", wait_any);
     try setup_subagent(ev, wait_any);
-    try setup_agent(ev);
+    try setup_agent(ev, helper_tools);
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
     ev.io.core.effects = .{ .context = ev, .vtable = &FILE_EFFECTS };
@@ -4673,12 +4673,25 @@ fn setup_subagent(ev: *Eval, wait_fn: Value) LuaFailure!void {
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "subagent", value.table_value(tbl));
 }
 
-fn setup_agent(ev: *Eval) LuaFailure!void {
+/// The `agent.*` calls. `helper_tools` holds every catalog tool, listed or not: agent.oracle is
+/// the unlisted consult tool, so it keeps the consult arguments, texts and gate.
+fn setup_agent(ev: *Eval, helper_tools: TableId) LuaFailure!void {
     const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
-    const f = try lib.builtin(ev, "summarize", lua_agent_summarize);
-    try value.raw_set_str(&ev.o, ev.arena, tbl, "summarize", f);
+    for (std.enums.values(AgentVerb)) |verb| {
+        const verb_name = @tagName(verb);
+        const fn_val: Value = switch (verb) {
+            .summarize => try lib.builtin(ev, verb_name, lua_agent_summarize),
+            .orchestrator => try lib.builtin(ev, verb_name, lua_agent_orchestrator),
+            .oracle => value.raw_get_str(&ev.o, helper_tools, "consult"),
+            // Read-only: the caller's subagents, as workers{} lists them.
+            .status => value.raw_get_str(&ev.o, ev.globals, "workers"),
+        };
+        try value.raw_set_str(&ev.o, ev.arena, tbl, verb_name, fn_val);
+    }
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "agent", value.table_value(tbl));
 }
+
+const AgentVerb = enum { summarize, orchestrator, oracle, status };
 
 fn payload_with_role(
     arena: Allocator,
@@ -4703,8 +4716,13 @@ fn call_subagent_start(
     specialist: []const u8,
     payload_json: []const u8,
 ) LuaFailure![]const Value {
-    const runner = runner_of(ev);
     const with_role = try payload_with_role(ev.arena, role, specialist, payload_json);
+    return call_subagent_payload(ev, with_role);
+}
+
+/// The subagent start of a payload that names its role: the gate, then the coordination call.
+fn call_subagent_payload(ev: *Eval, with_role: []const u8) LuaFailure![]const Value {
+    const runner = runner_of(ev);
     const link = runner.options.coordination;
     if (link != null) {
         if (try coordination_refusal(ev, .subagent, with_role)) |refused| {
@@ -4752,6 +4770,18 @@ fn lua_agent_summarize(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]c
         .refused => |why| eval.throw(ev, why),
         .inline_stage => eval.throw(ev, "agent.summarize: inline=true is not supported"),
         .ok => |dec| call_subagent_start(ev, dec.role, dec.specialist, dec.payload_json),
+    };
+}
+
+fn lua_agent_orchestrator(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const given = lib.arg(args, 0);
+    if (given.kind != .table) {
+        return eval.throw(ev, "agent.orchestrator: give a table of arguments");
+    }
+    const args_json = try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, given, 0)}));
+    return switch (try subagent_module.decode_agent_orchestrator(ev.arena, args_json)) {
+        .refused => |why| eval.throw(ev, why),
+        .ok => |payload| call_subagent_payload(ev, payload),
     };
 }
 

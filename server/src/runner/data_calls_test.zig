@@ -256,7 +256,7 @@ test "quote refusal: report quotes the status and the check command" {
 test "quote refusal: consult, msg and start quote the model, action and skill" {
     try expect_calls(&.{
         .{
-            .source = "return select(2, pcall(tools.consult, {question='q', model=" ++
+            .source = "return select(2, pcall(agent.oracle, {question='q', model=" ++
                 LUA_VALUE ++ "}))",
             .text = "consult: model: \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" is not " ++
                 "provider/id",

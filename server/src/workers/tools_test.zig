@@ -655,6 +655,88 @@ test "workers tools: start{} is removed pre-run without starting a child" {
     try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
 }
 
+test "workers tools: consult{} and tools.consult{} are removed pre-run and name agent.oracle" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const want = "consult{} is removed. Use agent.oracle{question=..., handoff=...}.";
+    for ([_][]const u8{
+        "subagent.code{task='x', scout_skip='no files'}\nreturn consult{question='q'}",
+        "subagent.code{task='x', scout_skip='no files'}\nreturn tools.consult{question='q'}",
+    }) |source| {
+        const removed = try rig.go(source);
+        try testing.expect(removed.failed);
+        try testing.expect(std.mem.find(u8, removed.text, want) != null);
+        // The earlier start did not run: the refusal comes before the script.
+        try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
+    }
+}
+
+test "workers tools: agent.orchestrator starts a run with role orchestrator" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const started = try rig.go(
+        "return agent.orchestrator{goal='own the slice', accept={'tests pass', 'docs updated'}, " ++
+            "limits='no gui', scout_skip='no files'}",
+    );
+    try testing.expect(!started.failed);
+    try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
+    const run = rig.scheduler.actor.get(0);
+    try testing.expectEqual(run_module.Role.orchestrator, run.role);
+    try testing.expectEqualStrings(
+        "own the slice\nAccept:\n- tests pass\n- docs updated\nLimits: no gui",
+        run.task,
+    );
+    // No accept: refused before any start.
+    const no_accept = try rig.go(
+        "return select(2, pcall(agent.orchestrator, {goal='x', scout_skip='no files'}))",
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        no_accept.text,
+        "agent.orchestrator: accept is required: agent.orchestrator{goal=\"...\", " ++
+            "accept={\"...\"}, scout_skip=\"...\"}",
+    ) != null);
+    // An empty accept item is refused too.
+    const empty_item = try rig.go(
+        "return select(2, pcall(agent.orchestrator, " ++
+            "{goal='x', accept={''}, scout_skip='no files'}))",
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        empty_item.text,
+        "agent.orchestrator: accept is required",
+    ) != null);
+    // No goal: refused before any start.
+    const no_goal = try rig.go(
+        "return select(2, pcall(agent.orchestrator, {scout_skip='no files'}))",
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        no_goal.text,
+        "agent.orchestrator: goal is required: agent.orchestrator{goal=\"...\", " ++
+            "scout_skip=\"...\"}",
+    ) != null);
+    try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
+}
+
+test "workers tools: agent.orchestrator from a caller other than main is refused" {
+    const want = "agent.orchestrator: only main starts an orchestrator";
+    for ([_]run_module.Role{ .orchestrator, .oracle, .worker, .consultant }) |role| {
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        rig.coordinator.caller.role = role;
+        const refused = try rig.go(
+            "return select(2, pcall(agent.orchestrator, " ++
+                "{goal='x', accept={'a'}, scout_skip='no files'}))",
+        );
+        try testing.expect(std.mem.find(u8, refused.text, want) != null);
+        try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
+    }
+}
+
 test "workers tools: the coordination tools are strict: a misspelt field is taken, a missing required one fails" {
     var rig: Rig = undefined;
     try rig.init();
@@ -713,36 +795,32 @@ test "workers tools: the coordination tools are strict: a misspelt field is take
     try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
 }
 
-test "workers tools: consult takes the reference arguments and refuses with the reference texts" {
+test "workers tools: agent.oracle takes the consult arguments and refuses with the consult texts" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    // The schema the model reads: the context values and the field descriptions.
-    const schema = try rig.go("for _, t in ipairs(TOOL_CATALOG) do if t.name == 'consult' then " ++
-        "local p = t.schema.properties return p.context.enum[1]..' '..p.context.enum[2]..' | '.." ++
-        "p.model.description..' | '..tostring(t.strict) end end");
-    try testing.expectEqualStrings(
-        "handoff full | provider/id[:thinking]; default: yours at thinking high | false",
-        schema.text,
-    );
+    // The consult tool is no longer in the catalog a script reads: agent.oracle calls it.
+    const listed = try rig.go("for _, t in ipairs(TOOL_CATALOG) do if t.name == 'consult' then " ++
+        "return 'listed' end end return 'unlisted'");
+    try testing.expectEqualStrings("unlisted", listed.text);
     // A missing question is an empty one.
-    const no_question = try rig.go("return tools.consult({handoff=\"x\", expect=\"fail\"})");
+    const no_question = try rig.go("return select(2, pcall(agent.oracle, {handoff=\"x\"}))");
     try testing.expectEqualStrings("consult: the question is empty", no_question.text);
     const bad_context = try rig.go(
-        "return tools.consult({question=\"q\", context=\"all\", expect=\"fail\"})",
+        "return select(2, pcall(agent.oracle, {question=\"q\", context=\"all\"}))",
     );
     try testing.expectEqualStrings(
         "consult: context is handoff or full, not \"all\"",
         bad_context.text,
     );
     const bad_model = try rig.go(
-        "return tools.consult({question=\"q\", model=\" opus \", expect=\"fail\"})",
+        "return select(2, pcall(agent.oracle, {question=\"q\", model=\" opus \"}))",
     );
     try testing.expectEqualStrings("consult: model: \"opus\" is not provider/id", bad_model.text);
     try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
     // An unknown field is ignored; a given model runs the consultant, trimmed.
     rig.direct.end = .{ .done = "Yes." };
-    const got = try rig.go("return tools.consult{question=\"q\", extra=1, model=\" a/b \"}");
+    const got = try rig.go("return agent.oracle{question=\"q\", extra=1, model=\" a/b \"}");
     try testing.expect(!got.failed);
     try testing.expect(std.mem.startsWith(u8, got.text, "Yes.\n\n[consultant "));
     try testing.expectEqualStrings("a/b", rig.scheduler.actor.get(0).model);
@@ -772,7 +850,7 @@ test "workers tools: worker and consult refuse the removed controls with the ref
         },
 
         .{
-            .source = "tools.consult{question='q', max_minutes=5}",
+            .source = "agent.oracle{question='q', max_minutes=5}",
             .text = "consult: max_minutes has been removed; consult budget controls are no " ++
                 "longer supported",
         },
@@ -815,15 +893,15 @@ test "workers tools: a native consult refuses the removed budget keys with the r
     try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
 }
 
-test "workers tools: consult starts a read-only consultant and returns its answer" {
+test "workers tools: agent.oracle starts a read-only consultant and returns its answer" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
     rig.direct.end = .{ .done = "Use the bell." };
-    const empty = try rig.go("return tools.consult({question=\" \", expect=\"fail\"})");
+    const empty = try rig.go("return select(2, pcall(agent.oracle, {question=\" \"}))");
     try testing.expect(std.mem.find(u8, empty.text, "the question is empty") != null);
     const got = try rig.go(
-        "return tools.consult{question=\"how do runners wake?\", handoff=\"see bell.zig\"}",
+        "return agent.oracle{question=\"how do runners wake?\", handoff=\"see bell.zig\"}",
     );
     try testing.expect(!got.failed);
     try testing.expect(std.mem.startsWith(u8, got.text, "Use the bell.\n\n[consultant "));
@@ -841,7 +919,7 @@ test "workers tools: consult starts a read-only consultant and returns its answe
     try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.db, "sup:s1"));
     // A consultant that ends without an answer is a failed consult.
     rig.direct.end = .{ .done = " \t\n" };
-    const none = try rig.go("return tools.consult({question=\"again?\", expect=\"fail\"})");
+    const none = try rig.go("return select(2, pcall(agent.oracle, {question=\"again?\"}))");
     try testing.expect(std.mem.find(u8, none.text, "ended done: it gave no answer") != null);
 }
 
@@ -923,7 +1001,7 @@ test "workers tools: a consultant and an oracle start no workers; an oracle's re
     try rig.init();
     defer rig.deinit();
     rig.coordinator.caller.role = .consultant;
-    const nested = try rig.go("return tools.consult({question=\"x\", expect=\"fail\"})");
+    const nested = try rig.go("return select(2, pcall(agent.oracle, {question=\"x\"}))");
     try testing.expect(std.mem.find(u8, nested.text, "no recursion") != null);
     const consultant_start = try rig.go(
         "return tools.subagent({role=\"worker\", task=\"x\", name=\"y\"}, {expect=\"fail\"})",
@@ -2756,9 +2834,10 @@ test "coordination tools: a script sees the reference names and flags; helpers k
         \\  table.concat(kinds, ' ')
     );
     try testing.expectEqualStrings(
-        "ask_user decisions worker msg claim plan consult\n" ++
+        // consult is unlisted: scripts reach it only as agent.oracle{}.
+        "ask_user decisions worker msg claim plan\n" ++
             "ask_user false false,decisions true false,worker true false,msg true false," ++
-            "claim true false,plan true false,consult false false\n" ++
+            "claim true false,plan true false\n" ++
             "start=nil close=nil review=nil query=function worker_start=function " ++
             "wait=function",
         got.text,
@@ -3475,7 +3554,8 @@ test "orch-role b1: of= refuses non-reviewer agent or metadata role" {
     const r2 = try rig.coordinator.worker_start(arena, try std.fmt.allocPrint(
         arena,
         "{{\"task\":\"rev\",\"of\":\"{s}\"," ++
-            "\"metadata\":{{\"version\":1,\"role\":\"supervisor\"}},\"scout_skip\":\"no files\"}}",
+            "\"metadata\":{{\"version\":1,\"role\":\"orchestrator\"}}," ++
+            "\"scout_skip\":\"no files\"}}",
         .{child_id},
     ), .{});
     try testing.expect(r2.failed);
