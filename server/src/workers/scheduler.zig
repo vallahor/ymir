@@ -411,6 +411,39 @@ fn end_text_event(
     return out.toOwnedSlice();
 }
 
+const CauseNext = union(enum) {
+    none,
+    text: []const u8,
+    resume_id,
+};
+
+const CAUSE_NEXT = std.EnumArray(run_module.EndCause, CauseNext).init(.{
+    .none = .none,
+    .done = .none,
+    .quota = .{ .text = "wait for the quota reset, then worker resume" },
+    .login = .{ .text = "log in to the provider, then worker resume" },
+    .overload = .resume_id,
+    .connection = .resume_id,
+    .provider = .resume_id,
+    .step_limit = .{ .text = "resume it to continue (worker resume)" },
+    .crash = .{
+        .text = "read its error; resume it once the cause is fixed, or do the task another way",
+    },
+    .host_restart = .resume_id,
+    .context_limit = .{ .text = "start a fresh worker from brief_of{id}" },
+    .tool = .{
+        .text = "read its error; resume it once the cause is fixed, or do the task another way",
+    },
+    .other = .{
+        .text = "read its error; resume it once the cause is fixed, or do the task another way",
+    },
+    .start = .{
+        .text = "read its error; resume it once the cause is fixed, or do the task another way",
+    },
+    .cancelled = .none,
+    .limit = .{ .text = "read the historical error; resume it if the task still applies" },
+});
+
 fn end_text_write(
     w: *std.Io.Writer,
     run: *const Run,
@@ -470,8 +503,19 @@ fn end_text_write(
     if (status.phase != .done) {
         try w.writeAll("\n\nStatus: ");
         try Status.write_text(w, run, status);
-        const next = Status.next(status.reason);
-        if (next.len != 0) try w.print("\nNext: {s}", .{next});
+        if (status.phase == .failed) {
+            switch (CAUSE_NEXT.get(run.cause)) {
+                .none => {},
+                .text => |next| try w.print("\nNext: {s}", .{next}),
+                .resume_id => try w.print(
+                    "\nNext: resume it: worker{{action=\"resume\", id=\"{s}\"}}",
+                    .{run.id},
+                ),
+            }
+        } else {
+            const next = Status.next(status.reason);
+            if (next.len != 0) try w.print("\nNext: {s}", .{next});
+        }
         lines = true;
     }
     if (evidence) |report| {
@@ -4681,8 +4725,8 @@ test "workers scheduler: recovered host loss tells the parent why the process is
             "\n\nIt was temporary: not restarted.\n" ++
             "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
             "subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
-            "Status: failed: host_restart\nNext: read its error; resume it once the cause " ++
-            "is fixed, or do the task another way\n\n",
+            "Status: failed: host_restart\n" ++
+            "Next: resume it: worker{action=\"resume\", id=\"yw_r\"}\n\n",
         mails[0].text,
     );
 }
@@ -5332,7 +5376,77 @@ test "workers scheduler: a step limit end notice names step_limit and not provid
     try testing.expect(std.mem.find(u8, notice, "· cause step_limit") != null);
     try testing.expect(std.mem.find(u8, notice, "Status: failed: step_limit") != null);
     try testing.expect(
-        std.mem.find(u8, notice, "Next: resume it to continue (worker resume)") != null,
+        std.mem.find(u8, notice, "Next: resume it to continue (worker resume)\n") != null,
     );
     try testing.expect(std.mem.find(u8, notice, "provider") == null);
+}
+
+test "workers scheduler: child end mail names cause and deterministic next step" {
+    const Case = struct {
+        cause: run_module.EndCause,
+        state: run_module.State = .failed,
+        next: ?[]const u8,
+    };
+    const read_err =
+        "read its error; resume it once the cause is fixed, or do the task another way";
+    const resume_c = "resume it: worker{action=\"resume\", id=\"yw_c\"}";
+    const cases = [_]Case{
+        .{ .cause = .quota, .next = "wait for the quota reset, then worker resume" },
+        .{ .cause = .login, .next = "log in to the provider, then worker resume" },
+        .{ .cause = .overload, .next = resume_c },
+        .{ .cause = .connection, .next = resume_c },
+        .{ .cause = .provider, .next = resume_c },
+        .{ .cause = .step_limit, .next = "resume it to continue (worker resume)" },
+        .{ .cause = .crash, .state = .died, .next = read_err },
+        .{ .cause = .host_restart, .state = .died, .next = resume_c },
+        .{ .cause = .context_limit, .next = "start a fresh worker from brief_of{id}" },
+        .{ .cause = .tool, .next = read_err },
+        .{ .cause = .other, .next = read_err },
+        .{ .cause = .start, .next = read_err },
+        .{ .cause = .cancelled, .state = .cancelled, .next = null },
+        .{
+            .cause = .limit,
+            .state = .cancelled,
+            .next = "read the historical error; resume it if the task still applies",
+        },
+    };
+    for (cases) |case| {
+        var run: Run = .{
+            .id = "yw_c",
+            .state = case.state,
+            .cause = case.cause,
+            .@"error" = "boom",
+        };
+        if (case.cause == .overload) {
+            run.retries.counts[@backingInt(run_module.EndCause.overload)] = 2;
+        }
+        const event = child_end_event(testing.allocator, &run);
+        const notice = try end_text_event(
+            testing.allocator,
+            &run,
+            event,
+            .{},
+            "",
+            "",
+            false,
+            .{},
+        );
+        defer testing.allocator.free(notice);
+        if (case.cause != .cancelled) {
+            const want_cause = try std.fmt.allocPrint(
+                testing.allocator,
+                " · cause {t}",
+                .{case.cause},
+            );
+            defer testing.allocator.free(want_cause);
+            try testing.expect(std.mem.find(u8, notice, want_cause) != null);
+        }
+        if (case.next) |want| {
+            const line = try std.fmt.allocPrint(testing.allocator, "\nNext: {s}\n", .{want});
+            defer testing.allocator.free(line);
+            try testing.expect(std.mem.find(u8, notice, line) != null);
+        } else {
+            try testing.expect(std.mem.find(u8, notice, "\nNext: ") == null);
+        }
+    }
 }
