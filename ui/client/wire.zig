@@ -1597,6 +1597,15 @@ pub const WorkerPlanSummary = struct {
 /// Thinking/effort level of a worker run on the wire.
 pub const WorkerEffort = enum { adaptive, off, low, medium, high, xhigh };
 
+/// The workflow progress of a workflow run on `WorkerInfo.workflow`.
+pub const WorkerWorkflow = struct {
+    name: []const u8 = "",
+    step: u32 = 0,
+    verb: []const u8 = "",
+    state: []const u8 = "",
+    reason: []const u8 = "",
+};
+
 /// One worker of `workers/list`, `worker.updated`, or a snapshot: its own session (the run id)
 /// and its run state plus optional S8 worker metadata, hierarchy, diff counts, timing and plan.
 pub const WorkerInfo = struct {
@@ -1634,6 +1643,7 @@ pub const WorkerInfo = struct {
     @"error": []const u8 = "",
     plan_summary: ?WorkerPlanSummary = null,
     running_tool: ?struct { call: []const u8, since_ms: i64 } = null,
+    workflow: ?WorkerWorkflow = null,
     /// The tokens of its last single model call: its context size. `usage` holds sums.
     context_tokens: i64 = 0,
 };

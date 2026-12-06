@@ -918,3 +918,48 @@ test "worker tab: wire effort shows next to model in status bar and sidebar card
     try T.expectEqualStrings("openai-chatgpt/gpt-6.2-astra", bg_meta.model.get());
     try T.expectEqualStrings("high", bg_meta.thinking.get());
 }
+
+test "worker tab: workflow line shows in sidebar and worker bar and drops empty parts" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
+    defer t.deinit();
+    try app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try app.set_current("root");
+
+    try update_from_json(
+        &app,
+        "{\"session\":\"w_wf\",\"name\":\"workflow: deploy\",\"state\":\"running\"," ++
+            "\"agent\":\"workflow\",\"role\":\"workflow\"," ++
+            "\"workflow\":{\"name\":\"deploy\",\"step\":4,\"verb\":\"check\"," ++
+            "\"state\":\"failed\",\"reason\":\"the check failed\"}}",
+    );
+    app.open_worker(0);
+    _ = try t.settle(ctx, &app);
+    const full_line = "Workflow deploy step 4 check · failed: the check failed";
+    try T.expect(try drawn_in(ctx, "worker_bar", full_line));
+    try T.expect(try drawn_prefix_in(ctx, "child_0_0", "Workflow deploy"));
+
+    // Empty reason drops ": REASON".
+    try update_from_json(
+        &app,
+        "{\"session\":\"w_wf\",\"name\":\"workflow: deploy\",\"state\":\"running\"," ++
+            "\"agent\":\"workflow\",\"role\":\"workflow\"," ++
+            "\"workflow\":{\"name\":\"deploy\",\"step\":2,\"verb\":\"code\"," ++
+            "\"state\":\"running\"}}",
+    );
+    _ = try t.settle(ctx, &app);
+    try T.expect(try drawn_in(ctx, "worker_bar", "Workflow deploy step 2 code · running"));
+
+    // Empty state and reason drops " · STATE: REASON".
+    try update_from_json(
+        &app,
+        "{\"session\":\"w_wf\",\"name\":\"workflow: deploy\",\"state\":\"queued\"," ++
+            "\"agent\":\"workflow\",\"role\":\"workflow\"," ++
+            "\"workflow\":{\"name\":\"deploy\",\"step\":1,\"verb\":\"code\"}}",
+    );
+    _ = try t.settle(ctx, &app);
+    try T.expect(try drawn_in(ctx, "worker_bar", "Workflow deploy step 1 code"));
+}
