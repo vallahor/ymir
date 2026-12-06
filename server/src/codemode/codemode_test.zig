@@ -5744,3 +5744,130 @@ test "remove: a missing folder is not listed" {
     try testing.expect(!r2.is_error);
     try testing.expectEqualStrings("nothing to remove", strip_trace(r2.text));
 }
+
+test "reviewer policy: read-only and declared checks pass, writes denied" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "repo/.ymir");
+    try tmp.dir.createDirPath(io, "scratch");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/README.md", .data = "hello\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/checks.json",
+        .data = "{\"runners\":[{\"id\":\"tests\",\"run\":[\"printf\",\"PASS\"]," ++
+            "\"format\":\"lines\"}],\"gate\":[\"printf gate-ok\"]}",
+    });
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const checks_path = try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" });
+    const scratch = try std.fs.path.join(arena, &.{ base, "scratch" });
+
+    // Reviewer: read-only + declared tests{}/bash work; file write and git write are denied.
+    {
+        var clock = SystemClock.init(io);
+        var policy = try TestPolicy.load(gpa, &.{
+            null, null, null, "{\"mode\":\"auto\"}",
+        }, .{ .workspace = root, .project = root, .scratch = scratch, .tmp = scratch });
+        policy.role = .reviewer;
+        var gate: PolicyGate = .init(gpa, io, policy, .worker, clock.clock());
+        defer gate.deinit();
+        gate.guide_on = false;
+        var harness: FileHarness = undefined;
+        var session: SessionCatalog = undefined;
+        var mcp_set: McpSet = undefined;
+        try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, &gate);
+        defer harness.deinit();
+        defer session.deinit();
+        harness.spill.dir = scratch;
+        session.codemode.log_dir = scratch;
+        session.codemode.checks.io = io;
+        session.codemode.checks.files = &.{checks_path};
+        try gate.load_reviewer_checks(&.{checks_path});
+        const tools = session.tools();
+        const stop: std.atomic.Value(bool) = .init(false);
+
+        const r_ro = try run_session_cm(arena, tools, &stop,
+            \\return tools.bash{command = "ls README.md"}
+        );
+        try testing.expect(!r_ro.is_error);
+
+        const r_tests = try run_session_cm(arena, tools, &stop,
+            \\local r = tests{}
+            \\return r.ok and "ok" or r.text
+        );
+        try testing.expect(!r_tests.is_error);
+        try testing.expectEqualStrings("ok", strip_trace(r_tests.text));
+
+        const r_declared = try run_session_cm(arena, tools, &stop,
+            \\return tools.bash{command = "printf gate-ok"}
+        );
+        try testing.expect(!r_declared.is_error);
+        try testing.expectEqualStrings("gate-ok", strip_trace(r_declared.text));
+
+        const tmp_note = try arena.print(
+            "return tools.write{{path = {f}, content = \"ok\"}}",
+            .{std.json.fmt(try std.fs.path.join(arena, &.{ scratch, "note.txt" }), .{})},
+        );
+        const r_tmp_write = try run_session_cm(arena, tools, &stop, tmp_note);
+        try testing.expect(!r_tmp_write.is_error);
+
+        const r_write = try run_session_cm(arena, tools, &stop,
+            \\local ok, err = pcall(tools.write, {path = "hacked.txt", content = "no"})
+            \\assert(not ok)
+            \\return tostring(err)
+        );
+        try testing.expect(!r_write.is_error);
+        try testing.expect(std.mem.find(u8, strip_trace(r_write.text), "Blocked") != null);
+
+        const r_git_w = try run_session_cm(arena, tools, &stop,
+            \\local ok, err = pcall(tools.bash, {command = "git commit --allow-empty -m no"})
+            \\assert(not ok)
+            \\return tostring(err)
+        );
+        try testing.expect(!r_git_w.is_error);
+        try testing.expect(std.mem.find(u8, strip_trace(r_git_w.text), "Blocked") != null);
+
+        const r_git_push = try run_session_cm(arena, tools, &stop,
+            \\local ok, err = pcall(tools.bash, {command = "git push origin main"})
+            \\assert(not ok)
+            \\return tostring(err)
+        );
+        try testing.expect(!r_git_push.is_error);
+        try testing.expect(std.mem.find(u8, strip_trace(r_git_push.text), "Blocked") != null);
+    }
+
+    // Consultant: stays read-only (declared test runner is still denied).
+    {
+        var clock = SystemClock.init(io);
+        var policy = try TestPolicy.load(gpa, &.{
+            null, null, null, "{\"mode\":\"auto\"}",
+        }, .{ .workspace = root, .project = root, .scratch = scratch });
+        policy.role = .consultant;
+        var gate: PolicyGate = .init(gpa, io, policy, .worker, clock.clock());
+        defer gate.deinit();
+        gate.guide_on = false;
+        var harness: FileHarness = undefined;
+        var session: SessionCatalog = undefined;
+        var mcp_set: McpSet = undefined;
+        try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, &gate);
+        defer harness.deinit();
+        defer session.deinit();
+        session.codemode.checks.io = io;
+        session.codemode.checks.files = &.{checks_path};
+        try gate.load_reviewer_checks(&.{checks_path});
+        const tools = session.tools();
+        const stop: std.atomic.Value(bool) = .init(false);
+
+        const r_c = try run_session_cm(arena, tools, &stop,
+            \\local ok, err = pcall(tools.bash, {command = "printf gate-ok"})
+            \\assert(not ok)
+            \\return tostring(err)
+        );
+        try testing.expect(!r_c.is_error);
+        try testing.expect(std.mem.find(u8, strip_trace(r_c.text), "Blocked") != null);
+    }
+}

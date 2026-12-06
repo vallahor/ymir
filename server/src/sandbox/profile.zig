@@ -635,6 +635,84 @@ fn level_trees(
     }
 }
 
+/// Project-ignored build output folders under a reviewer's read root that declared test
+/// and check runs may write to. Source trees and `.git` stay read-only.
+pub const ReviewerBuildDir = enum {
+    zig_cache,
+    zig_out,
+    target,
+    build,
+    _build,
+    pytest_cache,
+    mypy_cache,
+    ruff_cache,
+    cache,
+    gradle,
+    next,
+    dist,
+    out,
+
+    pub fn name(dir: ReviewerBuildDir) []const u8 {
+        return switch (dir) {
+            .zig_cache => ".zig-cache",
+            .zig_out => "zig-out",
+            .target => "target",
+            .build => "build",
+            ._build => "_build",
+            .pytest_cache => ".pytest_cache",
+            .mypy_cache => ".mypy_cache",
+            .ruff_cache => ".ruff_cache",
+            .cache => ".cache",
+            .gradle => ".gradle",
+            .next => ".next",
+            .dist => "dist",
+            .out => "out",
+        };
+    }
+};
+
+/// The writable trees of a reviewer whose read root is `cwd`: its temp/scratch folder and
+/// the project's standard build output folders (`ReviewerBuildDir`) under the read root.
+/// The read root itself and `.git` stay read-only.
+pub fn reviewer_trees(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    cwd: []const u8,
+    scratch: []const u8,
+) BuildError!Trees {
+    const top = try git_top(arena, io, cwd);
+    const main = if (top.common.len > 0 and
+        std.mem.eql(u8, std.fs.path.basename(top.common), ".git"))
+        std.fs.path.dirname(top.common) orelse top.root
+    else
+        top.root;
+    const state = try std.fs.path.join(arena, &.{ main, paths.STATE_FOLDER, "local" });
+    var write: std.ArrayList([]const u8) = .empty;
+    var rules: std.ArrayList(Rule) = .empty;
+    try rules.append(arena, .{ .path = state, .write = false });
+    if (!std.mem.eql(u8, top.root, main)) try rules.append(arena, .{
+        .path = try std.fs.path.join(arena, &.{ top.root, paths.STATE_FOLDER, "local" }),
+        .write = false,
+    });
+    if (scratch.len > 0) {
+        try write.append(arena, scratch);
+        try rules.append(arena, .{ .path = scratch, .write = true });
+    }
+    for (std.enums.values(ReviewerBuildDir)) |dir| {
+        const path = try std.fs.path.join(arena, &.{ top.root, dir.name() });
+        try write.append(arena, path);
+        try rules.append(arena, .{ .path = path, .write = true });
+    }
+    if (top.common.len > 0) {
+        try rules.append(arena, .{ .path = top.common, .write = false });
+    }
+    return .{
+        .write = write.items,
+        .rules = rules.items,
+        .others = "",
+    };
+}
+
 /// The trees of a session whose root is `cwd` (a project or one of its worktrees), with its
 /// scratch folder (empty: none). The git top of `cwd` and git's common dir are writable
 /// (commits from a worktree). ymir's state (`<main>/.ymir/local`) stays read-only, except the
@@ -1638,4 +1716,27 @@ test "sandbox profile: build resolves roots, adds git rules, lowers denials and 
         contains(profile.guarded, try std.fs.path.join(arena, &.{ real_root, ".git" })),
     );
     try testing.expect(contains(profile.guarded, real_root));
+}
+
+test "sandbox profile: reviewer_trees opens only scratch and build folders" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "repo/.zig-cache");
+    try tmp.dir.createDirPath(io, "repo/zig-out");
+    try tmp.dir.createDirPath(io, "scratch");
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const repo = try std.fs.path.join(arena, &.{ base, "repo" });
+    const scratch = try std.fs.path.join(arena, &.{ base, "scratch" });
+    const trees = try reviewer_trees(arena, io, repo, scratch);
+    try testing.expect(!contains(trees.write, repo));
+    try testing.expect(!contains(trees.write, try std.fs.path.join(arena, &.{ repo, ".git" })));
+    try testing.expect(contains(trees.write, scratch));
+    const zig_cache = try std.fs.path.join(arena, &.{ repo, ".zig-cache" });
+    try testing.expect(contains(trees.write, zig_cache));
+    try testing.expect(contains(trees.write, try std.fs.path.join(arena, &.{ repo, "zig-out" })));
 }

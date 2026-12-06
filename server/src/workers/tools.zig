@@ -1433,14 +1433,6 @@ fn start_with_options(
         if (given != .array or given.array.items.len == 0 or given.array.items.len > 4)
             return .{ .text = "worker: scout must contain 1..4 selected slices", .failed = true };
     };
-    const scout = try start_scout.prepare(
-        arena,
-        coordinator.scout,
-        args.scout,
-        args.scout_skip,
-        args.task,
-    );
-    if (scout.failed) return coordinator.refuse(arena, "worker: {s}", .{scout.text});
     // A name never refuses a start: an unusable one gives way to the step title or the task.
     var name = try worker_name.standard(arena, args.name) orelse "";
     var step_kind: ?run_module.TaskKind = null;
@@ -1448,6 +1440,39 @@ fn start_with_options(
         const message = try coordinator.check_start_step(arena, args.step, &name, &step_kind);
         if (message) |why| return coordinator.refuse(arena, "worker: not started: {s}", .{why});
     }
+    const agent: run_module.Agent = if (args.of.len != 0) .reviewer else .worker;
+    const task_kind = resolve_task_kind(
+        explicit_kind,
+        step_kind,
+        agent,
+        args.agent,
+        declared.specialty,
+        args.worktree,
+    );
+    const is_review = task_kind == .review or agent == .reviewer;
+    const target: ?Run = if (args.of.len != 0)
+        try db_module.run_get(coordinator.db, arena, args.of)
+    else
+        null;
+    const run_cwd: []const u8 = if (is_review) review_cwd: {
+        if (target) |of| {
+            if (of.wt_path.len > 0) break :review_cwd of.wt_path;
+            if (of.cwd.len > 0) break :review_cwd of.cwd;
+        }
+        break :review_cwd coordinator.caller.cwd;
+    } else coordinator.caller.cwd;
+    const scout = try start_scout.prepare_with(
+        arena,
+        coordinator.scout,
+        args.scout,
+        args.scout_skip,
+        args.task,
+        .{
+            .root = if (is_review) run_cwd else null,
+            .skip_policy = if (is_review) .allow_named_source else .refuse_named_source,
+        },
+    );
+    if (scout.failed) return coordinator.refuse(arena, "worker: {s}", .{scout.text});
     const named = try worker_name.resolve(arena, name, args.task);
     // The start's own policy: an object, or a string that holds one; any other value is none.
     const policy_text = if (args.policy) |value| switch (value) {
@@ -1477,19 +1502,10 @@ fn start_with_options(
             .{try link.quote_alloc(arena, args.model)},
         );
     }
-    const check_base = args.worktree orelse (args.of.len == 0);
+    const check_base = if (is_review) false else (args.worktree orelse (args.of.len == 0));
     const base = if (check_base) try coordinator.worktree_base(arena) else null;
     var buffer: [19]u8 = undefined;
     const id = if (request_run.len > 0) request_run else coordinator.new_id(&buffer);
-    const agent: run_module.Agent = if (args.of.len != 0) .reviewer else .worker;
-    const task_kind = resolve_task_kind(
-        explicit_kind,
-        step_kind,
-        agent,
-        args.agent,
-        declared.specialty,
-        args.worktree,
-    );
     const route = coordinator.workers_thinking.load(.acquire);
     const thinking: Thinking = explicit orelse if (route != .unset)
         @as(Thinking, @fromBackingInt(@backingInt(route)))
@@ -1499,17 +1515,16 @@ fn start_with_options(
         .medium;
     const inherited = if (coordinator.skills) |skills| try skills.inherited(arena) else "";
     const step_plan = if (args.step != 0) coordinator.caller.plan else 0;
-    const task = if (args.of.len != 0) reviewed: {
-        const target = try db_module.run_get(coordinator.db, arena, args.of);
-        break :reviewed try coordinator.reviewer_task(
+    const task = if (args.of.len != 0)
+        try coordinator.reviewer_task(
             arena,
             args.task,
             if (target) |of| of.plan else 0,
             if (target) |of| of.step else 0,
             step_plan,
             args.step,
-        );
-    } else if (args.step != 0)
+        )
+    else if (args.step != 0)
         try coordinator.step_task(arena, args.task, id, step_plan, args.step)
     else
         args.task;
@@ -1517,7 +1532,7 @@ fn start_with_options(
         .id = id,
         .parent = coordinator.caller.id,
         .name = named.text,
-        .cwd = coordinator.caller.cwd,
+        .cwd = run_cwd,
         .task = task,
         .lessons = args.lessons,
         .scout_seed = scout.text,
@@ -1526,7 +1541,7 @@ fn start_with_options(
         .thinking_from = if (explicit != null) .worker_start else .workers,
         .skills = inherited,
         .policy = chain,
-        .worktree = args.worktree orelse (base != null),
+        .worktree = if (is_review) false else (args.worktree orelse (base != null)),
         .worktree_base = base orelse "",
         .group = args.group,
         .strategy = if (options) |extra| extra.strategy else .one_for_all,

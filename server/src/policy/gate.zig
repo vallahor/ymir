@@ -24,6 +24,8 @@ const secrets_module = @import("../platform/secrets.zig");
 const Procs = @import("../harness/procs.zig");
 const bash_parse = @import("bash.zig");
 const rules_module = @import("rules.zig");
+const checks_config = @import("../codemode/checks_config.zig");
+const checks_lint = @import("../checks/config.zig");
 const WriteTarget = @import("../platform/write_target.zig").WriteTarget;
 
 const Policy = layers.Policy;
@@ -40,6 +42,8 @@ roots: Roots = .{},
 mode_override: ?layers.Mode = null,
 /// The worker chain's policy text that `swap_settings` keeps; null: none.
 chain: ?[]const u8 = null,
+/// Trusted checks.json files for reviewer declared-check allowlisting; owned by `grant_arena`.
+checks_files: []const []const u8 = &.{},
 session: check_module.Session,
 clock: Clock,
 /// The session database for the audit rows; null: no audit.
@@ -238,12 +242,92 @@ fn resolver_now(
 /// The policy of `stack` with the gate's roots, mode override and role; nothing in force
 /// changes. The caller owns it. `mode_written`: the `mode` setting comes before the
 /// override.
+/// Loads the project's declared test/check commands from trusted `files` into the active
+/// policy (when its role is `.reviewer`) and keeps `files` for subsequent policy rebuilds.
+pub fn load_reviewer_checks(
+    gate: *PolicyGate,
+    files: []const []const u8,
+) std.mem.Allocator.Error!void {
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    const arena = gate.grant_arena.allocator();
+    const copy = try arena.alloc([]const u8, files.len);
+    for (files, copy) |file, *dst| dst.* = try arena.dupe(u8, file);
+    gate.checks_files = copy;
+    if (gate.policy.role == .reviewer) {
+        try load_reviewer_checks_into(&gate.policy, gate.gpa, gate.io, gate.checks_files);
+    }
+}
+
+fn load_reviewer_checks_into(
+    policy: *Policy,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    files: []const []const u8,
+) std.mem.Allocator.Error!void {
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var prefixes: std.ArrayList([]const []const u8) = .empty;
+    const loaded = try checks_config.load(arena, io, files);
+    for (loaded.config.runners) |runner| {
+        try append_argv_prefix(arena, &prefixes, runner.run);
+    }
+    for (loaded.config.gate) |entry| {
+        if (std.meta.stringToEnum(checks_config.Kind, entry) != null) continue;
+        try append_shell_prefix(arena, &prefixes, entry);
+    }
+    const empty_languages: settings_languages.Table = .{};
+    const table: *const settings_languages.Table = if (policy.languages) |*lang|
+        lang
+    else
+        &empty_languages;
+    const checkers = try checks_lint.load(arena, io, table, files);
+    for (checkers) |checker| {
+        if (!checker.enabled) continue;
+        try append_argv_prefix(arena, &prefixes, checker.run);
+    }
+    try policy.set_reviewer_checks(prefixes.items);
+}
+
+fn append_argv_prefix(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList([]const []const u8),
+    argv: []const []const u8,
+) std.mem.Allocator.Error!void {
+    var static_words: std.ArrayList([]const u8) = .empty;
+    for (argv) |word| {
+        if (std.mem.findScalar(u8, word, '{') != null or
+            std.mem.findScalar(u8, word, '}') != null) break;
+        if (word.len > 0) try static_words.append(arena, word);
+    }
+    if (static_words.items.len == 0) return;
+    const runner: checks_config.Runner = .{ .id = "check", .run = static_words.items };
+    const joined = try checks_config.words(arena, &runner, &.{}, &.{});
+    try append_shell_prefix(arena, out, joined);
+}
+
+fn append_shell_prefix(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList([]const []const u8),
+    command: []const u8,
+) std.mem.Allocator.Error!void {
+    const parsed = try bash_parse.parse(arena, command, .{ .cwd = "/" });
+    for (parsed.actions) |act| {
+        if (act.kind != .exec) continue;
+        var words: std.ArrayList([]const u8) = .empty;
+        var iter = std.mem.tokenizeScalar(u8, act.target, ' ');
+        while (iter.next()) |word| try words.append(arena, word);
+        if (words.items.len > 0) try out.append(arena, words.items);
+    }
+}
+
 pub fn build(
     gate: *PolicyGate,
     stack: *const settings_layers.Stack,
     mode_written: bool,
 ) std.mem.Allocator.Error!Policy {
-    return load_settings(
+    var built = try load_settings(
         gate.gpa,
         stack,
         gate.roots,
@@ -251,6 +335,11 @@ pub fn build(
         gate.policy.role,
         gate.chain,
     );
+    errdefer built.deinit();
+    if (built.role == .reviewer and gate.checks_files.len > 0) {
+        try load_reviewer_checks_into(&built, gate.gpa, gate.io, gate.checks_files);
+    }
+    return built;
 }
 
 /// Puts `policy` in force at once and frees the old one. `mode_written`: the override of

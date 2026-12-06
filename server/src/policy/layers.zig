@@ -161,6 +161,9 @@ pub const Policy = struct {
     /// The floor locks of the `sandbox_level` in force: a floor rule of another lock does not
     /// decide and is not lowered to the OS sandbox.
     floor_locks: sandbox_level.FloorLocks = .full,
+    /// Declared check/test command prefixes from checks.json allowed for `.reviewer` execs.
+    /// Owned by `arena_state`.
+    reviewer_checks: []const []const []const u8 = &.{},
 
     /// Reads the policy of each layer. `layers_json[i]` is the `policy` JSON text of
     /// `action.TEXT_LAYERS[i]` (global, project shared, project local, session, worker
@@ -222,6 +225,23 @@ pub const Policy = struct {
     pub fn deinit(policy: *Policy) void {
         policy.arena_state.deinit();
         policy.* = undefined;
+    }
+
+    /// Copies the project's declared test/check command prefixes into this policy's arena.
+    pub fn set_reviewer_checks(
+        policy: *Policy,
+        commands: []const []const []const u8,
+    ) std.mem.Allocator.Error!void {
+        const arena = policy.arena_state.allocator();
+        var list: std.ArrayList([]const []const u8) = .empty;
+        for (commands) |cmd| {
+            if (cmd.len == 0) continue;
+            if (Program.of(basename(cmd[0])) == .git) continue;
+            const words = try arena.alloc([]const u8, cmd.len);
+            for (cmd, words) |w, *dst| dst.* = try arena.dupe(u8, w);
+            try list.append(arena, words);
+        }
+        policy.reviewer_checks = list.items;
     }
 
     /// The rules of one layer.
@@ -372,6 +392,37 @@ pub const Policy = struct {
             (std.fs.path.isSep(root[root.len - 1]) or std.fs.path.isSep(path[root.len]));
     }
 
+    fn reviewer_temp_writable(policy: *const Policy, path: []const u8) bool {
+        return descendant(path, policy.roots.scratch) or descendant(path, policy.roots.tmp);
+    }
+
+    fn reviewer_check_allowed(policy: *const Policy, target: []const u8) bool {
+        if (policy.reviewer_checks.len == 0) return false;
+        var first_iter = std.mem.tokenizeScalar(u8, target, ' ');
+        const first = first_iter.next() orelse return false;
+        const prog = basename(first);
+        if (Program.of(prog) == .git) return false;
+        for (policy.reviewer_checks) |prefix| {
+            if (prefix.len == 0) continue;
+            if (!std.mem.eql(u8, prog, basename(prefix[0]))) continue;
+            var iter = std.mem.tokenizeScalar(u8, target, ' ');
+            _ = iter.next();
+            var matched = true;
+            for (prefix[1..]) |expected| {
+                const actual = iter.next() orelse {
+                    matched = false;
+                    break;
+                };
+                if (!std.mem.eql(u8, actual, expected)) {
+                    matched = false;
+                    break;
+                }
+            }
+            if (matched) return true;
+        }
+        return false;
+    }
+
     fn worker_writable(policy: *const Policy, path: []const u8) bool {
         const scratch = policy.roots.scratch;
         if (descendant(path, scratch)) return true;
@@ -411,10 +462,31 @@ pub const Policy = struct {
                 };
                 return allow;
             },
-            .reviewer, .consultant => {
+            .reviewer => {
                 // A reviewer may ask a consultant, as the reference lets it.
                 const consultant = rules.words_match("consultant", subject.target);
-                if (subject.kind == .spawn and (policy.role == .consultant or !consultant)) return .{
+                if (subject.kind == .spawn and !consultant) return .{
+                    .decision = .deny,
+                    .layer = .role,
+                    .rule = "role reviewer",
+                    .why = "a reviewer or a consultant starts no agents",
+                };
+                if (subject.kind == .file_write and policy.reviewer_temp_writable(subject.target)) {
+                    return allow;
+                }
+                if (subject.kind == .exec and policy.reviewer_check_allowed(subject.target)) {
+                    return allow;
+                }
+                const denial = read_only_denial(subject) orelse return allow;
+                return .{
+                    .decision = .deny,
+                    .layer = .role,
+                    .rule = "role reviewer",
+                    .why = denial.why(),
+                };
+            },
+            .consultant => {
+                if (subject.kind == .spawn) return .{
                     .decision = .deny,
                     .layer = .role,
                     .rule = "role reviewer",
