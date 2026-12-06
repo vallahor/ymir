@@ -272,7 +272,7 @@ pub fn run_cleanup(
     var did_remove_br = false;
 
     if (wt_row) |wt| {
-        // Delete regenerable build folders inside the recorded worktree before `git worktree remove`.
+        // Delete regenerable build folders inside the recorded worktree before worktree remove.
         var wt_dir_buf: [prep_module.PATH_MAX + 32]u8 = undefined;
         if (cleanup_module.worktrees_of(&wt_dir_buf, project_root)) |worktrees_dir| {
             _ = artifacts.delete_regenerable(io, mem, worktrees_dir, wt.path) catch |err| {
