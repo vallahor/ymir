@@ -35,6 +35,9 @@ const planner = @import("planner.zig");
 const credential_pool = @import("../providers/credential_pool.zig");
 const thinking_module = @import("../agent/thinking.zig");
 const prices = @import("../spend/prices.zig");
+const workflow_runtime = @import("../workflow/runtime.zig");
+const Coordinator = @import("tools.zig");
+const requests_module = @import("requests.zig");
 
 const Actor = actor_module;
 const Msg = actor_module.Msg;
@@ -408,6 +411,39 @@ fn end_text_event(
     return out.toOwnedSlice();
 }
 
+const CauseNext = union(enum) {
+    none,
+    text: []const u8,
+    resume_id,
+};
+
+const CAUSE_NEXT = std.EnumArray(run_module.EndCause, CauseNext).init(.{
+    .none = .none,
+    .done = .none,
+    .quota = .{ .text = "wait for the quota reset, then worker resume" },
+    .login = .{ .text = "log in to the provider, then worker resume" },
+    .overload = .resume_id,
+    .connection = .resume_id,
+    .provider = .resume_id,
+    .step_limit = .{ .text = "resume it to continue (worker resume)" },
+    .crash = .{
+        .text = "read its error; resume it once the cause is fixed, or do the task another way",
+    },
+    .host_restart = .resume_id,
+    .context_limit = .{ .text = "start a fresh worker from brief_of{id}" },
+    .tool = .{
+        .text = "read its error; resume it once the cause is fixed, or do the task another way",
+    },
+    .other = .{
+        .text = "read its error; resume it once the cause is fixed, or do the task another way",
+    },
+    .start = .{
+        .text = "read its error; resume it once the cause is fixed, or do the task another way",
+    },
+    .cancelled = .none,
+    .limit = .{ .text = "read the historical error; resume it if the task still applies" },
+});
+
 fn end_text_write(
     w: *std.Io.Writer,
     run: *const Run,
@@ -467,8 +503,19 @@ fn end_text_write(
     if (status.phase != .done) {
         try w.writeAll("\n\nStatus: ");
         try Status.write_text(w, run, status);
-        const next = Status.next(status.reason);
-        if (next.len != 0) try w.print("\nNext: {s}", .{next});
+        if (status.phase == .failed) {
+            switch (CAUSE_NEXT.get(run.cause)) {
+                .none => {},
+                .text => |next| try w.print("\nNext: {s}", .{next}),
+                .resume_id => try w.print(
+                    "\nNext: resume it: worker{{action=\"resume\", id=\"{s}\"}}",
+                    .{run.id},
+                ),
+            }
+        } else {
+            const next = Status.next(status.reason);
+            if (next.len != 0) try w.print("\nNext: {s}", .{next});
+        }
         lines = true;
     }
     if (evidence) |report| {
@@ -966,6 +1013,18 @@ pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
         gated.deinit(scheduler.gpa);
         return error.LimitRefused;
     }
+    if (gated.role == .workflow and gated.workflow_name.len > 0) {
+        if (try scheduler.has_live_workflow_name(gated.workflow_name)) {
+            const text = std.mem.print(
+                &scheduler.refused_buffer,
+                "workflow name \"{s}\" is already live",
+                .{gated.workflow_name},
+            ) catch scheduler.refused_buffer[0..0];
+            scheduler.refused_len = @intCast(text.len);
+            gated.deinit(scheduler.gpa);
+            return error.LimitRefused;
+        }
+    }
     scheduler.start_gate(&gated) catch |err| {
         gated.deinit(scheduler.gpa);
         return err;
@@ -1168,9 +1227,16 @@ fn run_effect(scheduler: *Scheduler, effect: Effect, save_now: ?u32) Error!void 
                 entry.dirty = true;
                 return;
             }
+            if (entry.run.role == .workflow) {
+                scheduler.run_workflow(index);
+                return;
+            }
             scheduler.options.runners.spawn(scheduler.actor.get(index));
         },
-        .kill => |index| scheduler.options.runners.kill(scheduler.actor.get(index)),
+        .kill => |index| {
+            if (scheduler.actor.get(index).role == .workflow) return;
+            scheduler.options.runners.kill(scheduler.actor.get(index));
+        },
         .end_notice => |index| {
             scheduler.end_event(index);
             scheduler.record_branch_end(index);
@@ -1805,7 +1871,7 @@ pub const ModelChange = struct {
 };
 
 /// The request sender can command its descendants, but not a peer or another session's run.
-fn commands(
+pub fn commands(
     scheduler: *Scheduler,
     arena: std.mem.Allocator,
     sender: []const u8,
@@ -2542,6 +2608,500 @@ pub fn find_for_resume(scheduler: *Scheduler, id: []const u8) Error!?u32 {
     return index;
 }
 
+/// True when a live workflow run in memory or project.db already uses `name`.
+fn has_live_workflow_name(scheduler: *Scheduler, name: []const u8) Error!bool {
+    for (scheduler.actor.entries.items) |entry| {
+        if (entry.run.role == .workflow and entry.run.state.live() and
+            std.mem.eql(u8, entry.run.workflow_name, name))
+        {
+            return true;
+        }
+    }
+    var stmt = try scheduler.db.prepare(
+        "SELECT 1 FROM run WHERE state IN ('queued', 'running', 'sleeping') " ++
+            "AND json_extract(data, '$.role') = 'workflow' " ++
+            "AND json_extract(data, '$.workflow_name') = ?1 LIMIT 1",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, name);
+    return try stmt.step();
+}
+
+/// Resolves a workflow reference (run id or workflow name) among `sender`'s descendants.
+pub fn find_workflow_ref(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    sender: []const u8,
+    ref: []const u8,
+) Error!?u32 {
+    if (ref.len == 0 or sender.len == 0) return null;
+    const person = std.mem.eql(u8, sender, cleanup_module.PERSON);
+    if (scheduler.actor.find(ref)) |index| {
+        if (scheduler.actor.get(index).role == .workflow and
+            (person or try scheduler.commands(arena, sender, ref)))
+        {
+            return index;
+        }
+    }
+    // Search in-memory entries by workflow_name among sender's descendants (newest first).
+    var best: ?u32 = null;
+    var best_created: i64 = std.math.minInt(i64);
+    for (scheduler.actor.entries.items, 0..) |entry, i| {
+        if (entry.run.role != .workflow) continue;
+        if (!std.mem.eql(u8, entry.run.workflow_name, ref)) continue;
+        if (!person and !try scheduler.commands(arena, sender, entry.run.id)) continue;
+        if (best == null or entry.run.created_ms >= best_created) {
+            best = @intCast(i);
+            best_created = entry.run.created_ms;
+        }
+    }
+    if (best) |index| return index;
+
+    // Fallback to project.db by id or workflow_name (newest first, descendants of sender only).
+    var stmt = try scheduler.db.prepare(
+        "SELECT id, data FROM run WHERE json_extract(data, '$.role') = 'workflow' " ++
+            "AND (id = ?1 OR json_extract(data, '$.workflow_name') = ?1) " ++
+            "ORDER BY created DESC",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, ref);
+    while (try stmt.step()) {
+        const candidate_id = stmt.column_text(0);
+        if (!person and !try scheduler.commands(arena, sender, candidate_id)) continue;
+        if (scheduler.actor.find(candidate_id)) |existing| return existing;
+        if (scheduler.actor.entries.items.len >= actor_module.RUNS_MAX) return error.RunsFull;
+        var run = try Run.decode(scheduler.gpa, stmt.column_text(1));
+        errdefer run.deinit(scheduler.gpa);
+        const index: u32 = @intCast(scheduler.actor.entries.items.len);
+        try scheduler.actor.entries.append(scheduler.gpa, .{ .run = run, .saved = run.state });
+        return index;
+    }
+    return null;
+}
+
+/// Runs one replay turn of a workflow run in the host process and feeds `.turn_ended` back.
+fn run_workflow(scheduler: *Scheduler, index: u32) void {
+    const gpa = scheduler.gpa;
+    const owner = gpa.dupe(u8, scheduler.actor.get(index).id) catch return;
+    defer gpa.free(owner);
+    const parent = gpa.dupe(u8, scheduler.actor.get(index).parent) catch return;
+    defer gpa.free(parent);
+    const code = gpa.dupe(u8, scheduler.actor.get(index).workflow_code) catch return;
+    defer gpa.free(code);
+    const args_json = gpa.dupe(u8, scheduler.actor.get(index).workflow_args) catch return;
+    defer gpa.free(args_json);
+    const cwd = gpa.dupe(u8, scheduler.actor.get(index).cwd) catch return;
+    defer gpa.free(cwd);
+    const policy = gpa.dupe(u8, scheduler.actor.get(index).policy) catch return;
+    defer gpa.free(policy);
+    const skills = gpa.dupe(u8, scheduler.actor.get(index).skills) catch return;
+    defer gpa.free(skills);
+    const model = gpa.dupe(u8, scheduler.actor.get(index).model) catch return;
+    defer gpa.free(model);
+
+    const Ctx = struct {
+        scheduler: *Scheduler,
+        owner: []const u8,
+        parent: []const u8,
+        cwd: []const u8,
+        policy: []const u8,
+        skills: []const u8,
+        model: []const u8,
+
+        fn map_err(err: Error) workflow_runtime.CallbackError {
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.Failed;
+        }
+
+        fn direct_request(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            req: requests_module.Request,
+        ) Coordinator.RequestError!requests_module.Reply {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (req.kind != .start) return .{ .ok = false, .@"error" = "unsupported request" };
+            const run = req.run orelse return .{ .ok = false, .@"error" = "start needs a run" };
+            if (run.id.len == 0) return .{ .ok = false, .@"error" = "start needs a run id" };
+            if (self.scheduler.actor.find(run.id) != null) {
+                return .{ .ok = true, .id = run.id };
+            }
+            const owned = try run.clone(self.scheduler.gpa);
+            _ = self.scheduler.start(owned) catch |err| switch (err) {
+                error.LimitRefused => return .{
+                    .ok = false,
+                    .@"error" = try arena.dupe(u8, self.scheduler.refused()),
+                },
+                else => |e| return e,
+            };
+            return .{ .ok = true, .id = run.id };
+        }
+
+        fn workflow_model(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+        ) std.mem.Allocator.Error![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return arena.dupe(u8, self.model);
+        }
+
+        fn start_child(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            spec: workflow_runtime.ChildSpec,
+        ) workflow_runtime.CallbackError!workflow_runtime.StartResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            // Idempotent: if the deterministic request_run_id already exists, return it.
+            if (self.scheduler.actor.find(spec.id) != null) {
+                return .{ .ok = try arena.dupe(u8, spec.id) };
+            }
+            var coord: Coordinator = .{
+                .db = self.scheduler.db,
+                .planner_db = self.scheduler.db,
+                .io = self.scheduler.options.io,
+                .control = .{
+                    .context = self,
+                    .request_fn = direct_request,
+                    .start_model_fn = workflow_model,
+                },
+                .clock = self.scheduler.clock,
+                .caller = .{
+                    .id = self.owner,
+                    .session = "",
+                    .cwd = self.cwd,
+                    .policy = self.policy,
+                    .skills = self.skills,
+                    .role = .workflow,
+                },
+                .seed = 0,
+            };
+            const res = try coord.start_child_json(arena, spec.args_json, spec.request_id);
+            if (res.failed) return .{ .refused = res.text };
+            return .{ .ok = try arena.dupe(u8, spec.id) };
+        }
+
+        fn lookup_child(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            id: []const u8,
+        ) workflow_runtime.CallbackError!?workflow_runtime.ChildStatus {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.scheduler.actor.find(id)) |ci| {
+                const r = self.scheduler.actor.get(ci);
+                if (!std.mem.eql(u8, r.parent, self.owner)) return null;
+                return .{
+                    .id = try arena.dupe(u8, r.id),
+                    .state = r.state,
+                    .result = try arena.dupe(u8, r.result),
+                    .@"error" = try arena.dupe(u8, r.@"error"),
+                };
+            }
+            const loaded = db_module.run_get(
+                self.scheduler.db,
+                self.scheduler.gpa,
+                id,
+            ) catch |e| return map_err(e);
+            if (loaded) |found| {
+                var r = found;
+                defer r.deinit(self.scheduler.gpa);
+                if (!std.mem.eql(u8, r.parent, self.owner)) return null;
+                return .{
+                    .id = try arena.dupe(u8, r.id),
+                    .state = r.state,
+                    .result = try arena.dupe(u8, r.result),
+                    .@"error" = try arena.dupe(u8, r.@"error"),
+                };
+            }
+            return null;
+        }
+
+        fn list_children(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+        ) workflow_runtime.CallbackError![]const workflow_runtime.ChildStatus {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var list: std.ArrayList(workflow_runtime.ChildStatus) = .empty;
+            for (self.scheduler.actor.entries.items) |entry| {
+                if (!std.mem.eql(u8, entry.run.parent, self.owner)) continue;
+                try list.append(arena, .{
+                    .id = try arena.dupe(u8, entry.run.id),
+                    .state = entry.run.state,
+                    .result = try arena.dupe(u8, entry.run.result),
+                    .@"error" = try arena.dupe(u8, entry.run.@"error"),
+                });
+            }
+            return list.items;
+        }
+
+        fn read_mail(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+        ) workflow_runtime.CallbackError![]const workflow_runtime.MailItem {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var stmt = self.scheduler.db.prepare(
+                "SELECT id, sender, text, coalesce(kind, ''), coalesce(run, ''), at " ++
+                    "FROM mail WHERE recipient = ?1 ORDER BY id ASC LIMIT 256",
+            ) catch |e| return map_err(e);
+            defer stmt.finalize();
+            stmt.bind_text(1, self.owner) catch |e| return map_err(e);
+            var list: std.ArrayList(workflow_runtime.MailItem) = .empty;
+            while (stmt.step() catch |e| return map_err(e)) {
+                try list.append(arena, .{
+                    .id = stmt.column_int(0),
+                    .sender = try arena.dupe(u8, stmt.column_text(1)),
+                    .text = try arena.dupe(u8, stmt.column_text(2)),
+                    .kind = try arena.dupe(u8, stmt.column_text(3)),
+                    .run = try arena.dupe(u8, stmt.column_text(4)),
+                    .at = stmt.column_int(5),
+                });
+            }
+            return list.items;
+        }
+
+        fn send_decide(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            text: []const u8,
+        ) workflow_runtime.CallbackError!i64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const recipient = if (self.parent.len > 0) self.parent else cleanup_module.PERSON;
+            return db_module.mail_send(self.scheduler.db, .{
+                .event_kind = .call,
+                .priority = .interrupt,
+                .sender = self.owner,
+                .recipient = recipient,
+                .text = text,
+                .call = true,
+            }, self.scheduler.clock.wall_ms()) catch |e| return map_err(e);
+        }
+
+        fn lookup_reply(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            call_id: i64,
+        ) workflow_runtime.CallbackError!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const ans_id = (db_module.answer_of(self.scheduler.db, call_id) catch |e|
+                return map_err(e)) orelse return null;
+            var mail = (db_module.mail_get(self.scheduler.db, self.scheduler.gpa, ans_id) catch |e|
+                return map_err(e)) orelse return null;
+            defer mail.deinit(self.scheduler.gpa);
+            db_module.mail_mark(self.scheduler.db, ans_id) catch |e| return map_err(e);
+            return try arena.dupe(u8, mail.text);
+        }
+
+        fn find_call(
+            raw: *anyopaque,
+            text: []const u8,
+        ) workflow_runtime.CallbackError!?i64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var stmt = self.scheduler.db.prepare(
+                "SELECT id FROM mail WHERE sender = ?1 AND call = 1 AND text = ?2 " ++
+                    "ORDER BY id DESC LIMIT 1",
+            ) catch |e| return map_err(e);
+            defer stmt.finalize();
+            stmt.bind_text(1, self.owner) catch |e| return map_err(e);
+            stmt.bind_text(2, text) catch |e| return map_err(e);
+            if (!(stmt.step() catch |e| return map_err(e))) return null;
+            return stmt.column_int(0);
+        }
+    };
+
+    var ctx: Ctx = .{
+        .scheduler = scheduler,
+        .owner = owner,
+        .parent = parent,
+        .cwd = cwd,
+        .policy = policy,
+        .skills = skills,
+        .model = model,
+    };
+    var outcome = workflow_runtime.replay(gpa, .{
+        .db = scheduler.db,
+        .owner = owner,
+        .code = code,
+        .args_json = args_json,
+        .now_ms = scheduler.clock.wall_ms(),
+        .callbacks = .{
+            .ctx = &ctx,
+            .start_child = Ctx.start_child,
+            .lookup_child = Ctx.lookup_child,
+            .list_children = Ctx.list_children,
+            .read_mail = Ctx.read_mail,
+            .send_decide = Ctx.send_decide,
+            .lookup_reply = Ctx.lookup_reply,
+            .find_call = Ctx.find_call,
+        },
+    }) catch |err| {
+        var buf: [96]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "workflow replay failed: {t}",
+            .{err},
+        ) catch "workflow replay failed";
+        scheduler.send(.{ .turn_ended = .{
+            .run = index,
+            .end = .{ .failed = .{ .cause = .other, .@"error" = msg } },
+        } }) catch |send_err| {
+            std.log.warn("workers: workflow fail notice for {s} failed: {t}", .{ owner, send_err });
+        };
+        return;
+    };
+    defer outcome.deinit(gpa);
+
+    const end: actor_module.TurnEnd = switch (outcome) {
+        .done => |text| .{ .done = text },
+        .failed => |err_text| .{ .failed = .{ .cause = .other, .@"error" = err_text } },
+        .wait => |w| .{ .wait = .{ .kind = w.kind, .arg = w.arg, .until_ms = w.until_ms } },
+    };
+    scheduler.send(.{ .turn_ended = .{ .run = index, .end = end } }) catch |err| {
+        std.log.warn("workers: workflow turn_ended for {s} failed: {t}", .{ owner, err });
+    };
+}
+
+/// Wakes any recovered/adopted sleeping workflow whose waited condition already happened.
+fn wake_ready_workflows(scheduler: *Scheduler, effects: *Effects) Error!void {
+    for (scheduler.actor.entries.items, 0..) |entry, i| {
+        const run = &entry.run;
+        if (run.role != .workflow or run.state != .sleeping) continue;
+        const idx: u32 = @intCast(i);
+        switch (run.wait_kind) {
+            .worker => {
+                const live = if (scheduler.actor.find(run.wait_arg)) |other|
+                    scheduler.actor.get(other).state.live()
+                else
+                    false;
+                if (!live) {
+                    const arg_copy = try scheduler.gpa.dupe(u8, run.wait_arg);
+                    defer scheduler.gpa.free(arg_copy);
+                    try scheduler.actor.wake(idx, .{ .worker_ended = arg_copy }, effects);
+                }
+            },
+            .children => {
+                if (scheduler.actor.live_children(idx) == 0) {
+                    try scheduler.actor.wake(idx, .children_ended, effects);
+                }
+            },
+            .reply => {
+                if (std.fmt.parseInt(i64, run.wait_arg, 10)) |call_id| {
+                    if (try db_module.answer_of(scheduler.db, call_id) != null) {
+                        const arg_copy = try scheduler.gpa.dupe(u8, run.wait_arg);
+                        defer scheduler.gpa.free(arg_copy);
+                        try scheduler.actor.wake(idx, .{ .answer = arg_copy }, effects);
+                    }
+                } else |_| {}
+            },
+            else => {},
+        }
+    }
+}
+
+/// Validates `new_code` against the workflow's journal via a side-effect-free dry replay.
+/// On match, replaces `workflow_code`, persists it, and resumes the workflow; returns `null`.
+/// On mismatch or error, leaves the workflow unchanged and returns the refusal text.
+pub fn patch_workflow(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    index: u32,
+    new_code: []const u8,
+) Error!?[]const u8 {
+    const gpa = scheduler.gpa;
+    const run = scheduler.actor.get(index);
+    const owner = try gpa.dupe(u8, run.id);
+    defer gpa.free(owner);
+    const args_json = try gpa.dupe(u8, run.workflow_args);
+    defer gpa.free(args_json);
+
+    const DryCtx = struct {
+        scheduler: *Scheduler,
+        owner: []const u8,
+
+        fn no_start(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: workflow_runtime.ChildSpec,
+        ) workflow_runtime.CallbackError!workflow_runtime.StartResult {
+            return .{ .refused = "dry replay forbids effects" };
+        }
+        fn no_lookup(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) workflow_runtime.CallbackError!?workflow_runtime.ChildStatus {
+            return null;
+        }
+        fn no_list(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) workflow_runtime.CallbackError![]const workflow_runtime.ChildStatus {
+            return &.{};
+        }
+        fn read_mail(
+            raw: *anyopaque,
+            mail_arena: std.mem.Allocator,
+        ) workflow_runtime.CallbackError![]const workflow_runtime.MailItem {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var stmt = self.scheduler.db.prepare(
+                "SELECT id, sender, text, coalesce(kind, ''), coalesce(run, ''), at " ++
+                    "FROM mail WHERE recipient = ?1 ORDER BY id ASC LIMIT 256",
+            ) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.Failed;
+            defer stmt.finalize();
+            stmt.bind_text(1, self.owner) catch |e|
+                return if (e == error.OutOfMemory) error.OutOfMemory else error.Failed;
+            var list: std.ArrayList(workflow_runtime.MailItem) = .empty;
+            while (stmt.step() catch |e|
+                return if (e == error.OutOfMemory) error.OutOfMemory else error.Failed)
+            {
+                try list.append(mail_arena, .{
+                    .id = stmt.column_int(0),
+                    .sender = try mail_arena.dupe(u8, stmt.column_text(1)),
+                    .text = try mail_arena.dupe(u8, stmt.column_text(2)),
+                    .kind = try mail_arena.dupe(u8, stmt.column_text(3)),
+                    .run = try mail_arena.dupe(u8, stmt.column_text(4)),
+                    .at = stmt.column_int(5),
+                });
+            }
+            return list.items;
+        }
+    };
+
+    var ctx: DryCtx = .{ .scheduler = scheduler, .owner = owner };
+    var dry = try workflow_runtime.dry_replay(gpa, .{
+        .db = scheduler.db,
+        .owner = owner,
+        .code = new_code,
+        .args_json = args_json,
+        .now_ms = scheduler.clock.wall_ms(),
+        .callbacks = .{
+            .ctx = &ctx,
+            .start_child = DryCtx.no_start,
+            .lookup_child = DryCtx.no_lookup,
+            .list_children = DryCtx.no_list,
+            .read_mail = DryCtx.read_mail,
+        },
+    });
+    defer dry.deinit(gpa);
+
+    switch (dry) {
+        .refused => |why| return try arena.dupe(u8, why),
+        .ok => {},
+    }
+
+    const old_code = try gpa.dupe(u8, scheduler.actor.get(index).workflow_code);
+    defer gpa.free(old_code);
+
+    try scheduler.actor.get(index).set(gpa, "workflow_code", new_code);
+    scheduler.send(.{ .@"resume" = .{ .run = index, .text = "patch" } }) catch |err| {
+        scheduler.actor.get(index).set(gpa, "workflow_code", old_code) catch |restore_err| {
+            std.log.warn("workers: restore workflow_code failed: {t}", .{restore_err});
+        };
+        scheduler.persist(index) catch |persist_err| {
+            std.log.warn("workers: restore workflow_code persist failed: {t}", .{persist_err});
+        };
+        return err;
+    };
+    try scheduler.persist(index);
+    return null;
+}
+
 /// Adopts each live row (`queued`, `running`, `sleeping`) that no entry holds: an entry
 /// that was never loaded, or a row that another writer left live. Each adoption writes an
 /// `adopted` event. A running one has no process here: it exits with `LOST` (cause
@@ -2589,6 +3149,7 @@ pub fn adopt(scheduler: *Scheduler) Error!u32 {
     if (adopted == 0) return 0;
     // Queued runs take free slots; timers that passed end.
     var effects: Effects = .{};
+    try scheduler.wake_ready_workflows(&effects);
     try scheduler.actor.receive(.tick, now, &effects);
     try scheduler.run_effects(&effects, null);
     return adopted;
@@ -2637,6 +3198,7 @@ pub fn recover(scheduler: *Scheduler) Error!u32 {
         } });
     }
     var effects: Effects = .{};
+    try scheduler.wake_ready_workflows(&effects);
     try scheduler.actor.receive(.tick, scheduler.clock.wall_ms(), &effects);
     try scheduler.run_effects(&effects, null);
     assert(live_taken == live.len);
@@ -4163,8 +4725,8 @@ test "workers scheduler: recovered host loss tells the parent why the process is
             "\n\nIt was temporary: not restarted.\n" ++
             "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
             "subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
-            "Status: failed: host_restart\nNext: read its error; resume it once the cause " ++
-            "is fixed, or do the task another way\n\n",
+            "Status: failed: host_restart\n" ++
+            "Next: resume it: worker{action=\"resume\", id=\"yw_r\"}\n\n",
         mails[0].text,
     );
 }
@@ -4814,7 +5376,77 @@ test "workers scheduler: a step limit end notice names step_limit and not provid
     try testing.expect(std.mem.find(u8, notice, "· cause step_limit") != null);
     try testing.expect(std.mem.find(u8, notice, "Status: failed: step_limit") != null);
     try testing.expect(
-        std.mem.find(u8, notice, "Next: resume it to continue (worker resume)") != null,
+        std.mem.find(u8, notice, "Next: resume it to continue (worker resume)\n") != null,
     );
     try testing.expect(std.mem.find(u8, notice, "provider") == null);
+}
+
+test "workers scheduler: child end mail names cause and deterministic next step" {
+    const Case = struct {
+        cause: run_module.EndCause,
+        state: run_module.State = .failed,
+        next: ?[]const u8,
+    };
+    const read_err =
+        "read its error; resume it once the cause is fixed, or do the task another way";
+    const resume_c = "resume it: worker{action=\"resume\", id=\"yw_c\"}";
+    const cases = [_]Case{
+        .{ .cause = .quota, .next = "wait for the quota reset, then worker resume" },
+        .{ .cause = .login, .next = "log in to the provider, then worker resume" },
+        .{ .cause = .overload, .next = resume_c },
+        .{ .cause = .connection, .next = resume_c },
+        .{ .cause = .provider, .next = resume_c },
+        .{ .cause = .step_limit, .next = "resume it to continue (worker resume)" },
+        .{ .cause = .crash, .state = .died, .next = read_err },
+        .{ .cause = .host_restart, .state = .died, .next = resume_c },
+        .{ .cause = .context_limit, .next = "start a fresh worker from brief_of{id}" },
+        .{ .cause = .tool, .next = read_err },
+        .{ .cause = .other, .next = read_err },
+        .{ .cause = .start, .next = read_err },
+        .{ .cause = .cancelled, .state = .cancelled, .next = null },
+        .{
+            .cause = .limit,
+            .state = .cancelled,
+            .next = "read the historical error; resume it if the task still applies",
+        },
+    };
+    for (cases) |case| {
+        var run: Run = .{
+            .id = "yw_c",
+            .state = case.state,
+            .cause = case.cause,
+            .@"error" = "boom",
+        };
+        if (case.cause == .overload) {
+            run.retries.counts[@backingInt(run_module.EndCause.overload)] = 2;
+        }
+        const event = child_end_event(testing.allocator, &run);
+        const notice = try end_text_event(
+            testing.allocator,
+            &run,
+            event,
+            .{},
+            "",
+            "",
+            false,
+            .{},
+        );
+        defer testing.allocator.free(notice);
+        if (case.cause != .cancelled) {
+            const want_cause = try std.fmt.allocPrint(
+                testing.allocator,
+                " · cause {t}",
+                .{case.cause},
+            );
+            defer testing.allocator.free(want_cause);
+            try testing.expect(std.mem.find(u8, notice, want_cause) != null);
+        }
+        if (case.next) |want| {
+            const line = try std.fmt.allocPrint(testing.allocator, "\nNext: {s}\n", .{want});
+            defer testing.allocator.free(line);
+            try testing.expect(std.mem.find(u8, notice, line) != null);
+        } else {
+            try testing.expect(std.mem.find(u8, notice, "\nNext: ") == null);
+        }
+    }
 }

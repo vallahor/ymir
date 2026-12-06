@@ -577,6 +577,7 @@ pub const Role = enum {
     reviewer,
     specialist,
     consultant,
+    workflow,
 
     /// One table lookup for canonical names; unknown text is an error.
     pub fn parse(text: []const u8) error{UnknownRole}!Role {
@@ -594,6 +595,7 @@ pub const Role = enum {
             .{ "reviewer", .reviewer },
             .{ "specialist", .specialist },
             .{ "consultant", .consultant },
+            .{ "workflow", .workflow },
         });
         return Aliases.get(text) orelse error.UnknownRole;
     }
@@ -602,7 +604,7 @@ pub const Role = enum {
     pub fn is_subagent(role: Role) bool {
         return switch (role) {
             .worker, .reviewer, .specialist => true,
-            .main, .orchestrator, .oracle, .consultant => false,
+            .main, .orchestrator, .oracle, .consultant, .workflow => false,
         };
     }
 
@@ -612,7 +614,7 @@ pub const Role = enum {
         return switch (role) {
             .orchestrator => "supervisor",
             .main => "worker",
-            .worker, .reviewer, .specialist, .consultant, .oracle => @tagName(role),
+            .worker, .reviewer, .specialist, .consultant, .oracle, .workflow => @tagName(role),
         };
     }
 
@@ -622,7 +624,7 @@ pub const Role = enum {
             .main => .main,
             .orchestrator => .orchestrator,
             .oracle => .oracle,
-            .worker, .specialist, .consultant => .worker,
+            .worker, .specialist, .consultant, .workflow => .worker,
             .reviewer => .reviewer,
         };
     }
@@ -636,7 +638,7 @@ pub const Role = enum {
     pub fn policy_layer(role: Role) policy_layers.Role {
         return switch (role) {
             .main => .main,
-            .orchestrator, .worker, .specialist => .worker,
+            .orchestrator, .worker, .specialist, .workflow => .worker,
             .reviewer => .reviewer,
             .oracle, .consultant => .consultant,
         };
@@ -647,7 +649,7 @@ pub const Role = enum {
         return switch (role) {
             .reviewer => .reviewer,
             .worker, .orchestrator, .specialist => .worker,
-            .main, .oracle, .consultant => .off,
+            .main, .oracle, .consultant, .workflow => .off,
         };
     }
 
@@ -667,6 +669,7 @@ pub const Role = enum {
             .{ "reviewer", .reviewer },
             .{ "specialist", .specialist },
             .{ "consultant", .consultant },
+            .{ "workflow", .workflow },
         });
         return DbRoles.get(word) orelse error.UnknownRole;
     }
@@ -690,6 +693,7 @@ pub const TaskKind = enum {
     design,
     docs,
     integrate,
+    eval,
 
     /// The closed set of names, comma-separated, for refusal messages.
     pub const NAMES = names: {
@@ -747,6 +751,8 @@ pub fn parse(comptime E: type, text: []const u8) error{UnknownName}!E {
 pub const LESSONS_MAX = 512;
 /// The longest one-line result kept on the row.
 pub const RESULT_MAX = 300;
+/// The longest workflow program stored on a run row (64 KiB).
+pub const WORKFLOW_CODE_MAX = 64 * 1024;
 
 /// The security mode of a run's agent. In the row it is the `mode` setting word, and ""
 /// for `.default` (the session's mode, else auto), so rows written before the enum still
@@ -1018,6 +1024,8 @@ pub const Run = struct {
     held_extra: u32 = 0,
     /// The run this one reviews (a reviewer's target id); empty: none.
     of: []const u8 = "",
+    /// The of-run tip recorded when an eval run started; empty: none recorded.
+    of_tip: []const u8 = "",
     plan: i64 = 0,
     step: u32 = 0,
     cause: EndCause = .none,
@@ -1037,6 +1045,14 @@ pub const Run = struct {
     report_git: []const u8 = "",
     /// The current report line and red-green evidence (`red_green.Report` as JSON).
     report_red_green: []const u8 = "",
+    /// Durable workflow program text (role == .workflow, cap WORKFLOW_CODE_MAX).
+    workflow_code: []const u8 = "",
+    /// Durable workflow source path (empty for inline code).
+    workflow_path: []const u8 = "",
+    /// Stable workflow reference name, unique among live workflows of a project.
+    workflow_name: []const u8 = "",
+    /// Durable workflow arguments as JSON (empty: none).
+    workflow_args: []const u8 = "",
 
     const INFO = @typeInfo(Run).@"struct";
 
@@ -1300,7 +1316,7 @@ test "workers run: first line skips marks and blank lines, and cuts at a charact
 test "task kind: closed set parses at the edge and round-trips on Run" {
     const gpa = testing.allocator;
     try testing.expectEqualStrings(
-        "code, fix, review, investigate, design, docs, integrate",
+        "code, fix, review, investigate, design, docs, integrate, eval",
         TaskKind.NAMES,
     );
     for (std.enums.values(TaskKind)) |kind| {

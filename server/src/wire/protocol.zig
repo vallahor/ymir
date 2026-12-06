@@ -556,6 +556,17 @@ pub const WorkerPlanSummary = struct {
 /// Thinking/effort level of a worker run on the wire.
 pub const WorkerEffort = enum { adaptive, off, low, medium, high, xhigh };
 
+/// The workflow progress of a workflow run on `WorkerInfo.workflow`: its name and last
+/// `workflow_step` row.
+pub const WorkerWorkflow = struct {
+    name: []const u8 = "",
+    step: u32 = 0,
+    verb: []const u8 = "",
+    state: []const u8 = "",
+    reason: []const u8 = "",
+    pub const omit_empty = .{ "name", "step", "verb", "state", "reason" };
+};
+
 pub const WorkerInfo = struct {
     session: []const u8,
     state: []const u8,
@@ -590,6 +601,7 @@ pub const WorkerInfo = struct {
     @"error": []const u8 = "",
     plan_summary: ?WorkerPlanSummary = null,
     running_tool: ?struct { call: []const u8, since_ms: i64 } = null,
+    workflow: ?WorkerWorkflow = null,
     /// The tokens of its last single model call: its context size. `usage` holds sums.
     context_tokens: i64 = 0,
     pub const omit_empty = .{
@@ -2770,4 +2782,23 @@ test "protocol: WorkerInfo has no net member and round-trips without net" {
     try testing.expectEqualStrings("running", decoded.state);
     try testing.expectEqualStrings("build", decoded.task);
     try expect_json(json, decoded);
+}
+
+test "protocol: WorkerInfo round-trips with and without workflow" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expect(@hasField(WorkerInfo, "workflow"));
+    const without = "{\"session\":\"yw_1\",\"state\":\"running\"}";
+    const decoded_without = try codec.decode(WorkerInfo, arena, without, null);
+    try expect_json(without, decoded_without);
+
+    const with_wf =
+        "{\"session\":\"yw_wf\",\"state\":\"running\",\"agent\":\"workflow\"," ++
+        "\"role\":\"workflow\",\"workflow\":{\"name\":\"deploy\",\"step\":4," ++
+        "\"verb\":\"check\",\"state\":\"failed\",\"reason\":\"the check failed\"}}";
+    const decoded = try codec.decode(WorkerInfo, arena, with_wf, null);
+    try testing.expectEqualStrings("yw_wf", decoded.session);
+    try expect_json(with_wf, decoded);
 }

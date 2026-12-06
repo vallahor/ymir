@@ -52,6 +52,7 @@ pub const BranchInfo = struct {
     filters: []const []const u8,
     contracts: []const []const u8,
     review: verify_table.ReviewSummary,
+    extra_filters: []const verify_table.ExtraFilter,
 };
 
 pub const PairConflict = struct {
@@ -395,7 +396,21 @@ pub fn plan_branches(
         const merged_base = try git_is_ancestor(arena, io, gpa, repo, base_tip, tip);
         const changed = try git_changed_files(arena, io, gpa, repo, base, name);
         const base_mt = try git_merge_tree(arena, io, gpa, repo, base_tip, tip);
-        const vt = try verify_table.plan_for_paths(arena, &area_table, base, changed);
+        const extra_filters = try verify_table.detect_extra_filters_range(
+            arena,
+            gpa,
+            io,
+            repo,
+            base,
+            tip,
+        );
+        const vt = try verify_table.plan_for_paths(
+            arena,
+            &area_table,
+            base,
+            changed,
+            extra_filters,
+        );
         try branches.append(arena, .{
             .name = name,
             .tip = tip,
@@ -409,6 +424,7 @@ pub fn plan_branches(
             .filters = vt.filters,
             .contracts = vt.contracts,
             .review = vt.review,
+            .extra_filters = vt.extra_filters,
         });
     }
 
@@ -872,4 +888,103 @@ test "merge plan: holds branch conflicting with base and orders clean branches b
             try std.testing.expectEqualStrings("tools/base.zig", b.base_conflict_files[0]);
         }
     }
+}
+
+test "merge plan: step filters include DET-3 schema field-list and text-literal extra filters" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "repo" });
+    const workers_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "workers" });
+    const runner_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "runner" });
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, workers_dir);
+    try cwd.createDirPath(io, runner_dir);
+
+    try run_git_test(std.testing.allocator, io, repo, &.{ "git", "init", "-b", "main" });
+    try run_git_test(std.testing.allocator, io, repo, &.{ "git", "config", "user.name", "Test" });
+    try run_git_test(
+        std.testing.allocator,
+        io,
+        repo,
+        &.{ "git", "config", "user.email", "t@e.com" },
+    );
+
+    const tools_path = try std.fs.path.join(arena, &.{ workers_dir, "tools.zig" });
+    const runner_path = try std.fs.path.join(arena, &.{ runner_dir, "process.zig" });
+    try cwd.writeFile(io, .{
+        .sub_path = tools_path,
+        .data =
+        \\const WORKER_SCHEMA =
+        \\    "{\"properties\":{\"action\":{\"type\":\"string\"}," ++
+        \\    "\"agent\":{\"type\":\"string\"}," ++
+        \\    "\"discard\":{\"type\":\"boolean\"}," ++
+        \\    "\"task\":{\"type\":\"string\"}}}";
+        \\const ERR_TEXT = "start requires a valid task";
+        \\
+        ,
+    });
+    try cwd.writeFile(io, .{
+        .sub_path = runner_path,
+        .data =
+        \\const std = @import("std");
+        \\test "runner process: native worker reports field errors" {
+        \\    const fields = "fields: action, agent, discard, task";
+        \\    try std.testing.expect(fields.len > 0);
+        \\}
+        \\test "runner errors: start refusal golden" {
+        \\    const expected = "start requires a valid task";
+        \\    try std.testing.expect(expected.len > 0);
+        \\}
+        \\
+        ,
+    });
+    try run_git_test(std.testing.allocator, io, repo, &.{ "git", "add", "." });
+    try run_git_test(std.testing.allocator, io, repo, &.{ "git", "commit", "-m", "base" });
+
+    try run_git_test(
+        std.testing.allocator,
+        io,
+        repo,
+        &.{ "git", "checkout", "-b", "lane/schema-text", "main" },
+    );
+    try cwd.writeFile(io, .{
+        .sub_path = tools_path,
+        .data =
+        \\const WORKER_SCHEMA =
+        \\    "{\"properties\":{\"action\":{\"type\":\"string\"}," ++
+        \\    "\"agent\":{\"type\":\"string\"}," ++
+        \\    "\"base\":{\"type\":\"string\"}," ++
+        \\    "\"discard\":{\"type\":\"boolean\"}," ++
+        \\    "\"task\":{\"type\":\"string\"}}}";
+        \\const ERR_TEXT = "start requires a nonempty task";
+        \\
+        ,
+    });
+    try run_git_test(std.testing.allocator, io, repo, &.{ "git", "add", "." });
+    try run_git_test(std.testing.allocator, io, repo, &.{ "git", "commit", "-m", "schema+text" });
+    try run_git_test(std.testing.allocator, io, repo, &.{ "git", "checkout", "main" });
+
+    const plan = try plan_branches(
+        arena,
+        io,
+        std.testing.allocator,
+        repo,
+        "main",
+        &.{"lane/schema-text"},
+    );
+    try std.testing.expectEqual(@as(usize, 1), plan.order.len);
+    var saw_schema = false;
+    var saw_text = false;
+    for (plan.order[0].filters) |f| {
+        if (std.mem.eql(u8, f, "runner process")) saw_schema = true;
+        if (std.mem.eql(u8, f, "runner errors")) saw_text = true;
+    }
+    try std.testing.expect(saw_schema);
+    try std.testing.expect(saw_text);
+    try std.testing.expect(plan.branches[0].extra_filters.len >= 2);
 }

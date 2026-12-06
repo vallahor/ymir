@@ -12,6 +12,7 @@
 //! usage error.
 const std = @import("std");
 const impact = @import("test_impact.zig");
+const text_detect = @import("text_detect.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -166,12 +167,16 @@ pub const JsonArea = struct {
     contracts: []const []const u8,
 };
 
+pub const ExtraFilter = text_detect.ExtraFilter;
+pub const detect_extra_filters_range = text_detect.detect_extra_filters_range;
+
 pub const JsonPlan = struct {
     base: ?[]const u8 = null,
     areas: []const JsonArea,
     filters: []const []const u8,
     contracts: []const []const u8,
     review: ReviewSummary,
+    extra_filters: []const ExtraFilter = &.{},
 };
 
 const Flag = enum { @"--json" };
@@ -280,7 +285,8 @@ fn build_json_plan(
     base: ?[]const u8,
     areas: []const JsonArea,
     review: ReviewSummary,
-) !JsonPlan {
+    extra_filters: []const ExtraFilter,
+) Allocator.Error!JsonPlan {
     var all_filters: std.ArrayList([]const u8) = .empty;
     var seen_filters: std.StringHashMapUnmanaged(void) = .empty;
     var all_contracts: std.ArrayList([]const u8) = .empty;
@@ -289,12 +295,16 @@ fn build_json_plan(
         try append_unique(arena, &seen_filters, &all_filters, area.filters);
         try append_unique(arena, &seen_contracts, &all_contracts, area.contracts);
     }
+    for (extra_filters) |extra| {
+        try append_unique(arena, &seen_filters, &all_filters, &.{extra.filter});
+    }
     return .{
         .base = base,
         .areas = areas,
         .filters = all_filters.items,
         .contracts = all_contracts.items,
         .review = review,
+        .extra_filters = extra_filters,
     };
 }
 
@@ -304,8 +314,9 @@ fn write_json(
     base: ?[]const u8,
     areas: []const JsonArea,
     review: ReviewSummary,
+    extra_filters: []const ExtraFilter,
 ) !void {
-    const payload = try build_json_plan(arena, base, areas, review);
+    const payload = try build_json_plan(arena, base, areas, review, extra_filters);
     const encoded = try std.json.Stringify.valueAlloc(
         arena,
         payload,
@@ -445,6 +456,7 @@ pub fn plan_for_paths(
     table: *const AreaTable,
     base: ?[]const u8,
     paths: []const []const u8,
+    extra_filters: []const ExtraFilter,
 ) Allocator.Error!JsonPlan {
     var areas: std.ArrayList(JsonArea) = .empty;
     for (AREAS, 0..) |area, idx| {
@@ -452,7 +464,7 @@ pub fn plan_for_paths(
         try areas.append(arena, try make_json_area(arena, area, table.scans[idx]));
     }
     const review = try classify_paths(arena, paths);
-    return build_json_plan(arena, base, areas.items, review);
+    return build_json_plan(arena, base, areas.items, review, extra_filters);
 }
 
 fn write_area(init: std.process.Init, out: *Io.Writer, area: Area, scan: Scan) !void {
@@ -523,6 +535,10 @@ fn run(init: std.process.Init) !u8 {
         try classify_nul_names(arena, list)
     else
         .{ .required = false, .reasons = &.{} };
+    const extra_filters: []const ExtraFilter = if (opts.base) |ref|
+        try text_detect.detect_extra_filters(arena, init.gpa, init.io, null, ref)
+    else
+        &.{};
     var buffer: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writer(init.io, &buffer);
     const out = &stdout.interface;
@@ -551,6 +567,11 @@ fn run(init: std.process.Init) !u8 {
             var it = roots.iterator();
             while (it.next()) |root| try out.print(" zig build test_{t};", .{root});
             try out.print("\nor:        zig build test_impact -Dbase={s}\n", .{opts.base.?});
+            for (extra_filters) |extra| {
+                try out.print("extra:     -Dfilter=\"{s}\" ({s})\n", .{
+                    extra.filter, extra.reason,
+                });
+            }
             try write_review_text(out, review);
         }
     }
@@ -568,7 +589,7 @@ fn run(init: std.process.Init) !u8 {
         failed = true;
     }
     if (opts.format == .json and !failed) {
-        try write_json(arena, out, opts.base, json_areas.items, review);
+        try write_json(arena, out, opts.base, json_areas.items, review, extra_filters);
     }
     try out.flush();
     return @intFromBool(failed);
@@ -666,7 +687,7 @@ test "verify table: --json output prints areas, deduplicated filters, contracts 
     };
     const review = try classify_paths(arena, &.{"server/src/policy/rules.zig"});
     var out_buf: Io.Writer.Allocating = .init(arena);
-    try write_json(arena, &out_buf.writer, "main", &areas, review);
+    try write_json(arena, &out_buf.writer, "main", &areas, review, &.{});
     const line = std.mem.trimEnd(u8, out_buf.written(), "\n");
     try std.testing.expect(std.mem.findScalar(u8, line, '\n') == null);
 
@@ -735,4 +756,145 @@ test "verify table: review field classifies all six review classes and clean pat
     var clean_buf: Io.Writer.Allocating = .init(arena);
     try write_review_text(&clean_buf.writer, clean);
     try std.testing.expectEqualStrings("review: not required\n", clean_buf.written());
+}
+
+test "verify table: DET-1 schema field list and changed text literal add cross-file test filters" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "repo" });
+    const workers_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "workers" });
+    const runner_dir = try std.fs.path.join(arena, &.{ repo, "server", "src", "runner" });
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, workers_dir);
+    try cwd.createDirPath(io, runner_dir);
+
+    const git_cmds = [_][]const []const u8{
+        &.{ "git", "init", "-b", "main" },
+        &.{ "git", "config", "user.name", "Test" },
+        &.{ "git", "config", "user.email", "t@e.com" },
+    };
+    for (git_cmds) |cmd| {
+        gpa.free(try text_detect.run_git_in(gpa, io, repo, cmd, 4096));
+    }
+
+    const tools_path = try std.fs.path.join(arena, &.{ workers_dir, "tools.zig" });
+    const runner_path = try std.fs.path.join(arena, &.{ runner_dir, "process.zig" });
+    try cwd.writeFile(io, .{
+        .sub_path = tools_path,
+        .data =
+        \\const WORKER_SCHEMA =
+        \\    "{\"properties\":{\"action\":{\"type\":\"string\"}," ++
+        \\    "\"agent\":{\"type\":\"string\"}," ++
+        \\    "\"discard\":{\"type\":\"boolean\"}," ++
+        \\    "\"task\":{\"type\":\"string\"}}}";
+        \\const ERR_TEXT = "start requires a valid task";
+        \\
+        ,
+    });
+    try cwd.writeFile(io, .{
+        .sub_path = runner_path,
+        .data =
+        \\const std = @import("std");
+        \\test "runner process: native worker reports field errors" {
+        \\    const fields = "fields: action, agent, discard, task";
+        \\    try std.testing.expect(fields.len > 0);
+        \\}
+        \\test "runner errors: start refusal golden" {
+        \\    const expected = "start requires a valid task";
+        \\    try std.testing.expect(expected.len > 0);
+        \\}
+        \\
+        ,
+    });
+    gpa.free(try text_detect.run_git_in(gpa, io, repo, &.{ "git", "add", "." }, 4096));
+    gpa.free(try text_detect.run_git_in(gpa, io, repo, &.{ "git", "commit", "-m", "base" }, 4096));
+
+    // DET-1 style change: add `base` field to WORKER_SCHEMA and change ERR_TEXT.
+    try cwd.writeFile(io, .{
+        .sub_path = tools_path,
+        .data =
+        \\const WORKER_SCHEMA =
+        \\    "{\"properties\":{\"action\":{\"type\":\"string\"}," ++
+        \\    "\"agent\":{\"type\":\"string\"}," ++
+        \\    "\"base\":{\"type\":\"string\"}," ++
+        \\    "\"discard\":{\"type\":\"boolean\"}," ++
+        \\    "\"task\":{\"type\":\"string\"}}}";
+        \\const ERR_TEXT = "start requires a nonempty task";
+        \\
+        ,
+    });
+    const commit_cmds = [_][]const []const u8{
+        &.{ "git", "add", "." },
+        &.{ "git", "commit", "-m", "add base field" },
+    };
+    for (commit_cmds) |cmd| {
+        gpa.free(try text_detect.run_git_in(gpa, io, repo, cmd, 4096));
+    }
+
+    const extras = try text_detect.detect_extra_filters(arena, gpa, io, repo, "main~1");
+    var saw_schema = false;
+    var saw_text = false;
+    for (extras) |extra| {
+        if (std.mem.eql(u8, extra.filter, "runner process") and
+            std.mem.eql(u8, extra.reason, "prints the field list of WORKER_SCHEMA"))
+        {
+            saw_schema = true;
+        }
+        if (std.mem.eql(u8, extra.filter, "runner errors")) {
+            saw_text = true;
+        }
+    }
+    try std.testing.expect(saw_schema);
+    try std.testing.expect(saw_text);
+}
+
+test "verify table: field list matcher requires 3+ names in schema order" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var map: std.StringHashMapUnmanaged(usize) = .empty;
+    for ([_][]const u8{ "action", "agent", "discard", "task" }, 0..) |name, idx| {
+        try map.put(arena, name, idx);
+    }
+    try std.testing.expect(text_detect.line_holds_field_list("action, agent, discard", &map));
+    try std.testing.expect(
+        text_detect.line_holds_field_list("fields: action, x, agent, task", &map),
+    );
+    try std.testing.expect(!text_detect.line_holds_field_list("action, agent", &map));
+    try std.testing.expect(!text_detect.line_holds_field_list("task, discard, agent", &map));
+}
+
+test "verify table: --json includes extra_filters and merges them into filters" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const areas = [_]JsonArea{.{
+        .name = "workers",
+        .folder = "server/src/workers",
+        .tests = 2,
+        .filters = &.{"workers"},
+        .contracts = &.{},
+    }};
+    const extras = [_]text_detect.ExtraFilter{.{
+        .filter = "runner process",
+        .reason = "prints the field list of WORKER_SCHEMA",
+    }};
+    var out_buf: Io.Writer.Allocating = .init(arena);
+    const clean_review: ReviewSummary = .{ .required = false, .reasons = &.{} };
+    try write_json(arena, &out_buf.writer, "main", &areas, clean_review, &extras);
+    const line = std.mem.trimEnd(u8, out_buf.written(), "\n");
+    const parsed = try std.json.parseFromSliceLeaky(JsonPlan, arena, line, .{});
+    try std.testing.expectEqual(@as(usize, 2), parsed.filters.len);
+    try std.testing.expectEqualStrings("runner process", parsed.filters[1]);
+    try std.testing.expectEqual(@as(usize, 1), parsed.extra_filters.len);
+    try std.testing.expectEqualStrings(
+        "prints the field list of WORKER_SCHEMA",
+        parsed.extra_filters[0].reason,
+    );
 }

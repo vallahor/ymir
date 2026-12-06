@@ -73,6 +73,7 @@ const Builder = enum {
     worker_shared_diff_source,
     worker_stats,
     worker_plan_suite,
+    worker_workflow_activity,
     settings_quota_migrate,
 };
 
@@ -161,6 +162,7 @@ const USES = [_]Uses{
         "worker_own_plan_button", "worker_assigned_plan", "worker_truthful_progress",
         "microui_planner",        "worker_detail",        "worker_missing_cards",
     } },
+    .{ .builder = .worker_workflow_activity, .scripts = &.{"worker_workflow_activity"} },
     .{ .builder = .settings_quota_migrate, .scripts = &.{"settings_quota_migrate"} },
 };
 
@@ -260,11 +262,20 @@ const HostWorker = struct {
     @"error": []const u8 = "",
     plan_summary: ?HostWorkerPlanSummary = null,
     running_tool: ?HostWorkerRunningTool = null,
+    workflow: ?HostWorkerWorkflow = null,
 };
 
 const HostWorkerRunningTool = struct {
     call: []const u8,
     since_ms: i64,
+};
+
+const HostWorkerWorkflow = struct {
+    name: []const u8 = "",
+    step: u32 = 0,
+    verb: []const u8 = "",
+    state: []const u8 = "",
+    reason: []const u8 = "",
 };
 
 const HostSessionWorkers = struct {
@@ -2371,6 +2382,33 @@ const builders = struct {
             .title = "Worker plan A",
             .state = if (is_history) "dropped" else "open",
             .steps = if (is_popup) &p1_steps_popup else &p1_steps_basic,
+        });
+    }
+
+    fn worker_workflow_activity(fx: *Fixture, _: []const u8) Error!void {
+        try fx.session("wf_root", "2026-11-06T09:00:00.000Z", &.{
+            "user", "Check worker workflow activity",
+        });
+        try fx.set_args(&.{ "--session", "wf_root" });
+        try fx.add_worker("wf_root", .{
+            .session = "w_wf",
+            .state = "running",
+            .agent = "workflow",
+            .role = "workflow",
+            .activity = "tool",
+            .parent_id = "sup:wf_root",
+            .running_tool = .{ .call = "zig build", .since_ms = 1000 },
+            .workflow = .{
+                .name = "review",
+                .step = 4,
+                .verb = "check",
+                .state = "failed",
+                .reason = "the check failed",
+            },
+        });
+        try fx.add_worker_session("w_wf", "", "workflow: review", "", AT_NOV_04, &.{
+            "user",  "Run the review workflow",
+            "agent", "Running review workflow now.",
         });
     }
 
