@@ -112,8 +112,8 @@ pub fn from_run(
         .usage = usage_of(run.usage()),
         .name = run.name,
         .task = run.task,
-        .agent = @tagName(run.agent),
-        .role = if (run.role != .unknown) @tagName(run.role) else "",
+        .agent = @tagName(run.role),
+        .role = @tagName(run.role),
         .phase = @tagName(phase),
         .reason = @tagName(reason),
         .activity = if (run.activity != .unknown) @tagName(run.activity) else "",
@@ -267,8 +267,7 @@ test "workers info: from_run maps role, phase, reason, needs_you, paused, held, 
         .parent = "yw_parent",
         .name = "lexer",
         .task = "fix lexer",
-        .agent = .reviewer,
-        .role = .worker,
+        .role = .reviewer,
         .model = "anthropic/claude-sonnet-4-6",
         .state = .sleeping,
         .phase = .idle,
@@ -304,7 +303,7 @@ test "workers info: from_run maps role, phase, reason, needs_you, paused, held, 
     };
     const info = from_run(arena, &child_run, depth, summary);
     try testing.expectEqualStrings("yw_child", info.session);
-    try testing.expectEqualStrings("worker", info.role);
+    try testing.expectEqualStrings("reviewer", info.role);
     try testing.expectEqualStrings("reviewer", info.agent);
     try testing.expectEqualStrings("idle", info.phase);
     try testing.expectEqualStrings("paused", info.reason);

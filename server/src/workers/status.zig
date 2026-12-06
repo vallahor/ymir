@@ -72,6 +72,8 @@ pub const Reason = enum {
     host_restart,
     /// A limit plugin stopped it; `error` holds the reason.
     limit,
+    /// The turn reached its step limit.
+    step_limit,
     other,
 };
 
@@ -88,7 +90,7 @@ pub const Facts = struct {
 /// A run that should end with report{}: a plan step's worker, or a task that asks for it.
 /// A consultant answers its caller instead.
 pub fn report_expected(run: *const Run) bool {
-    if (run.agent == .consultant) return false;
+    if (run.role == .consultant) return false;
     return (run.plan > 0 and run.step > 0) or std.mem.find(u8, run.task, "report{") != null;
 }
 
@@ -251,6 +253,7 @@ pub fn next(reason: Reason) []const u8 {
             "reassign the work",
         .provider => "fix the provider (login, quota, network), then worker resume",
         .context_limit => "start a fresh worker from brief_of{id}",
+        .step_limit => "resume it to continue (worker resume)",
         .limit => "read the historical error; resume it if the task still applies",
         .crash, .start, .tool, .host_restart, .other => "read its error; resume it once the " ++
             "cause is fixed, or do the task another way",
@@ -281,6 +284,7 @@ pub fn failed_reason(run: *const Run) Reason {
         .cancelled => .cancelled,
         .host_restart => .host_restart,
         .limit => .limit,
+        .step_limit => .step_limit,
         .none, .done, .other => switch (run.state) {
             .cancelled => .cancelled,
             .died => .crash,
@@ -392,7 +396,7 @@ test "workers status: the status table" {
         }, .phase = .idle, .reason = .no_report },
         .{ .run = .{
             .state = .done,
-            .agent = .consultant,
+            .role = .consultant,
             .task = "report{",
         }, .phase = .done, .reason = .answered },
         .{ .run = .{ .state = .done }, .phase = .done, .reason = .answered },
@@ -414,6 +418,10 @@ test "workers status: the status table" {
             .state = .failed,
             .cause = .context_limit,
         }, .phase = .failed, .reason = .context_limit },
+        .{ .run = .{
+            .state = .failed,
+            .cause = .step_limit,
+        }, .phase = .failed, .reason = .step_limit },
         .{ .run = .{ .state = .failed, .cause = .start }, .phase = .failed, .reason = .start },
         .{ .run = .{ .state = .failed, .cause = .tool }, .phase = .failed, .reason = .tool },
         .{ .run = .{ .state = .died, .cause = .crash }, .phase = .failed, .reason = .crash },
@@ -515,6 +523,32 @@ test "workers status: the status text names the detail; next says what the paren
         "queued: retry_wait (overload)",
         "the host resumes it after a backoff; cancel it to stop",
     );
+}
+
+test "workers status: a step limit end is not a provider failure" {
+    const wire = @import("wire.zig");
+    const end: wire.End = .{
+        .status = .failed,
+        .text = "the turn reached its step limit",
+        .end_cause = .step_limit,
+    };
+    const cause = end.cause();
+    try testing.expectEqual(run_module.EndCause.step_limit, cause);
+    try expect_text(
+        .{ .state = .failed, .cause = cause },
+        .{},
+        "failed: step_limit",
+        "resume it to continue (worker resume)",
+    );
+    // Typed end_cause wins regardless of failure text; untyped text does not match step_limit.
+    const typed_other_text: wire.End = .{
+        .status = .failed,
+        .text = "provider error 503",
+        .end_cause = .step_limit,
+    };
+    try testing.expectEqual(run_module.EndCause.step_limit, typed_other_text.cause());
+    const untyped: wire.End = .{ .status = .failed, .text = "the turn reached its step limit" };
+    try testing.expectEqual(run_module.EndCause.provider, untyped.cause());
 }
 
 fn expect_text(run: Run, facts: Facts, text: []const u8, next_text: []const u8) !void {

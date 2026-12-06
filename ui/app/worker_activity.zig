@@ -25,13 +25,19 @@ pub const WorkerRole = enum(u8) {
     unknown,
     worker,
     supervisor,
+    orchestrator,
+    reviewer,
+    specialist,
     oracle,
 
     pub fn parse(raw: []const u8) WorkerRole {
         if (raw.len == 0) return .unknown;
         const map = std.StaticStringMap(WorkerRole).initComptime(.{
             .{ "worker", .worker },
-            .{ "supervisor", .supervisor },
+            .{ "supervisor", .orchestrator },
+            .{ "orchestrator", .orchestrator },
+            .{ "reviewer", .reviewer },
+            .{ "specialist", .specialist },
             .{ "oracle", .oracle },
         });
         return map.get(raw) orelse .unknown;
@@ -41,7 +47,9 @@ pub const WorkerRole = enum(u8) {
         return switch (role) {
             .unknown => "",
             .worker => "worker",
-            .supervisor => "supervisor",
+            .supervisor, .orchestrator => "orchestrator",
+            .reviewer => "reviewer",
+            .specialist => "specialist",
             .oracle => "oracle",
         };
     }
@@ -722,7 +730,7 @@ pub const DisplayTitleInput = struct {
 /// - Reviewers with a target derive `"review of <TARGET>"`, `"re-review of <TARGET>"`, or
 ///   `"review of <TARGET> · <topic>"` where `<TARGET>` is the target's lane code (else its
 ///   short name).
-/// - Empty names fall back to `plan_label`, else a role-specific title (`"Supervisor"`,
+/// - Empty names fall back to `plan_label`, else a role-specific title (`"Orchestrator"`,
 ///   `"Oracle"`, `"Reviewer"`, `"Unnamed worker"`).
 pub fn derived_display_title(
     input: DisplayTitleInput,
@@ -746,7 +754,9 @@ pub fn derived_display_title(
 
     return switch (input.role) {
         .oracle => "Oracle",
-        .supervisor => "Supervisor",
+        .supervisor, .orchestrator => "Orchestrator",
+        .reviewer => "Reviewer",
+        .specialist => "Specialist",
         .worker, .unknown => if (input.specialty == .review) "Reviewer" else "Unnamed worker",
     };
 }
@@ -956,9 +966,10 @@ fn clip_utf8_ellipsis(text: []const u8, limit: usize, out: []u8) []const u8 {
 /// `triangle`. The shape names the role; the status changes only its color.
 pub fn worker_role_icon(role: WorkerRole, specialty: WorkerSpecialty) Icon {
     return switch (role) {
-        .supervisor => .diamond,
+        .supervisor, .orchestrator => .diamond,
+        .reviewer => .circle,
         .oracle => .triangle,
-        .worker, .unknown => if (specialty == .review) .circle else .square,
+        .worker, .specialist, .unknown => if (specialty == .review) .circle else .square,
     };
 }
 
@@ -972,7 +983,9 @@ pub fn worker_metadata_label(snapshot: Snapshot, buffer: *[METADATA_BYTES_MAX]u8
         WorkerRole.parse(snapshot.agent);
 
     const role_label: []const u8 = switch (effective_role) {
-        .supervisor => "Supervisor",
+        .supervisor, .orchestrator => "Orchestrator",
+        .reviewer => "Reviewer",
+        .specialist => "Specialist",
         .oracle => "Oracle",
         .worker => if (is_review) "Reviewer" else "Worker",
         .unknown => if (is_review)
@@ -985,7 +998,9 @@ pub fn worker_metadata_label(snapshot: Snapshot, buffer: *[METADATA_BYTES_MAX]u8
 
     const specialty_tag: []const u8 = switch (snapshot.specialty) {
         .unknown => "",
-        .review => if (effective_role == .worker or effective_role == .unknown)
+        .review => if (effective_role == .worker or
+            effective_role == .reviewer or
+            effective_role == .unknown)
             ""
         else
             snapshot.specialty.tag(),
@@ -1383,7 +1398,7 @@ test "worker metadata label: display role once and specialty only when informati
         .role = .worker,
         .agent = "worker",
     }, &buf));
-    try testing.expectEqualStrings("Supervisor", worker_metadata_label(.{
+    try testing.expectEqualStrings("Orchestrator", worker_metadata_label(.{
         .role = .supervisor,
         .agent = "supervisor",
     }, &buf));
@@ -1405,7 +1420,7 @@ test "worker metadata label: display role once and specialty only when informati
         .role = .unknown,
         .agent = "worker",
     }, &buf));
-    try testing.expectEqualStrings("Supervisor", worker_metadata_label(.{
+    try testing.expectEqualStrings("Orchestrator", worker_metadata_label(.{
         .role = .unknown,
         .agent = "supervisor",
     }, &buf));
@@ -1518,7 +1533,7 @@ test "derived display title: normalizes codes, reviews, long names and fallbacks
     try testing.expect(long_out.len <= DISPLAY_TITLE_BUF_MAX);
 
     // Role-aware empty fallbacks and plan step fallback.
-    try testing.expectEqualStrings("Supervisor", derived_display_title(.{
+    try testing.expectEqualStrings("Orchestrator", derived_display_title(.{
         .role = .supervisor,
     }, &buf));
     try testing.expectEqualStrings("Oracle", derived_display_title(.{

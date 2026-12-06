@@ -3395,7 +3395,7 @@ test "session catalog: the codemode description of the main form equals the test
 
 test "session catalog: the codemode description of the supervisor form equals the main testdata" {
     try expect_described(
-        .{ .form = .supervisor, .tree_sitter = true },
+        .{ .form = .orchestrator, .tree_sitter = true },
         @embedFile("../codemode/testdata/description_main.txt"),
     );
 }
@@ -5750,7 +5750,7 @@ test "reference: settings file refreshes the prepared catalog for each role" {
     const settings_files = @import("../settings/files.zig");
     const settings_layers = @import("../settings/layers.zig");
     const io = testing.io;
-    for ([_]description.Form{ .main, .supervisor, .worker }) |form| {
+    for ([_]description.Form{ .main, .orchestrator, .worker }) |form| {
         var project: ReferenceProject = undefined;
         try project.init(.auto);
         defer project.deinit();

@@ -1701,7 +1701,7 @@ test "worker_tabs: delegates_follow_runs syncs metadata, status, diff and stats"
     var delegates = [_]DelegateRow{.{ .id = try RunId.from("yw_1"), .state = .running }};
     try testing.expect(delegates_follow_runs(&delegates, &tabs));
     try testing.expectEqual(State.done, delegates[0].state);
-    try testing.expectEqual(worker_activity.WorkerRole.worker, delegates[0].meta.role);
+    try testing.expectEqual(worker_activity.WorkerRole.reviewer, delegates[0].meta.role);
     try testing.expectEqual(worker_activity.WorkerSpecialty.review, delegates[0].meta.specialty);
     try testing.expectEqual(@as(i32, 12), delegates[0].meta.diff_add);
     try testing.expectEqual(@as(i64, 1000), delegates[0].meta.input);
@@ -1854,7 +1854,7 @@ test "worker_tabs: snapshot carries the wire agent for role metadata labels" {
     const sup_snap = sup_meta.snapshot(.running);
     try testing.expectEqualStrings("supervisor", sup_snap.agent);
     try testing.expectEqualStrings(
-        "Supervisor",
+        "Orchestrator",
         worker_activity.worker_metadata_label(sup_snap, &buf),
     );
 }
