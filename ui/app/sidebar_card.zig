@@ -237,7 +237,7 @@ pub fn worker_view(worker: Worker, buffers: *Buffers) View {
         .description_kind = summary_kind,
         .progress = worker.progress,
         .detail = worker.now.detail,
-        .detail_color = if (worker.now.net_failed) .danger else .muted,
+        .detail_color = .muted,
         .heading = heading,
         .body = body,
         .footer = footer,

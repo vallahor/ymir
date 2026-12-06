@@ -18,8 +18,6 @@ const Db = store_module.Db;
 const workers_db = @import("../workers/db.zig");
 const run_module = @import("../workers/run.zig");
 const credential_pool = @import("../providers/credential_pool.zig");
-const thinking_module = @import("../agent/thinking.zig");
-const protocol = @import("../wire/protocol.zig");
 const nets = @import("../nets/root.zig");
 const engine = nets.engine;
 const handlers = nets.handlers;
@@ -42,24 +40,6 @@ pub const RingSink = struct {
 
     pub fn ring(self: RingSink, project_index: u32, who: []const u8) void {
         self.ring_fn(self.context, project_index, who);
-    }
-};
-
-/// Broadcasts `x-ymir/net.updated` to subscribed clients when a net run advances.
-pub const UpdatedSink = struct {
-    context: *anyopaque,
-    updated_fn: *const fn (
-        context: *anyopaque,
-        project_index: u32,
-        data: *const protocol.XNetUpdatedData,
-    ) void,
-
-    pub fn notify(
-        self: UpdatedSink,
-        project_index: u32,
-        data: *const protocol.XNetUpdatedData,
-    ) void {
-        self.updated_fn(self.context, project_index, data);
     }
 };
 
@@ -116,7 +96,6 @@ pub const Driver = struct {
     clock: Clock,
     timer_token: Token,
     ring: ?RingSink = null,
-    updated: ?UpdatedSink = null,
     drive_runner: ?DriveRunnerSink = null,
     timer_id: ?Loop.TimerId = null,
     armed_deadline_ms: ?i64 = null,
@@ -322,7 +301,6 @@ pub const Driver = struct {
         const net_name: []const u8 = if (summary) |s| s.name else run.net.name;
 
         const initial_state = run.state;
-        const initial_seq = run.seq;
         var settled_total: u32 = 0;
         var attempted: std.ArrayList(u32) = .empty;
         defer attempted.deinit(self.gpa);
@@ -415,21 +393,6 @@ pub const Driver = struct {
         const was_active = initial_state == .running or initial_state == .paused;
         const now_finished = run.state == .ended or run.state == .failed;
         const finished = was_active and now_finished;
-        if (run.seq > initial_seq) {
-            if (self.updated) |sink| {
-                const ev: protocol.XNetUpdatedData = .{
-                    .run = run_id,
-                    .name = net_name,
-                    .kind = update_kind(run.state, settled_total > 0),
-                    .state = wire_state(run.state),
-                    .digest = &run.digest,
-                    .net_seq = run.seq,
-                    .firings = run.firings,
-                    .@"error" = run.failure,
-                };
-                sink.notify(project_index, &ev);
-            }
-        }
         if (finished and owner.len > 0) {
             self.notify_finished(
                 db,
@@ -747,7 +710,6 @@ pub fn init_host(h: *Host) Driver {
         host.token(.net_timer, 0, 0, 0),
         .{ .context = h, .ring_fn = host_ring },
     );
-    driver.updated = .{ .context = h, .updated_fn = host_net_updated };
     driver.drive_runner = .{ .context = h, .drive_fn = host_drive_runner };
     return driver;
 }
@@ -779,39 +741,9 @@ pub fn on_timer(h: *Host) void {
     drive_host(h, true);
 }
 
-/// High-level Net routing spec inputs (no raw API keys or credential slot IDs).
-pub const NetRoutingSpec = struct {
-    profile: []const u8 = "",
-    batch: []const u8 = "",
-    target_specs: []const []const u8 = &.{},
-    max_effort: ?thinking_module.Level = null,
-    clamp_effort: bool = false,
-};
-
-pub const RoutingIntentError = Allocator.Error || error{ InvalidPolicy, TooManyTargets };
-
-/// Parses a Net's high-level routing spec into a `NetRoutingIntent` for `resolve_routing`.
-pub fn routing_intent_from_spec(
-    arena: Allocator,
-    spec: NetRoutingSpec,
-) RoutingIntentError!credential_pool.NetRoutingIntent {
-    if (spec.target_specs.len > credential_pool.FAILOVER_TARGETS_MAX) {
-        return error.TooManyTargets;
-    }
-    const prefs = try arena.alloc(credential_pool.NetTargetPreference, spec.target_specs.len);
-    for (spec.target_specs, 0..) |raw, i| {
-        var pref = try credential_pool.parse_net_target_spec(raw);
-        if (pref.batch.len == 0) pref.batch = spec.batch;
-        prefs[i] = pref;
-    }
-    return .{
-        .profile = spec.profile,
-        .batch = spec.batch,
-        .preferred_targets = prefs,
-        .max_effort = spec.max_effort,
-        .clamp_effort = spec.clamp_effort,
-    };
-}
+pub const RoutingSpec = credential_pool.RoutingSpec;
+pub const RoutingIntentError = credential_pool.RoutingIntentError;
+pub const routing_intent_from_spec = credential_pool.routing_intent_from_spec;
 
 fn drive_host(h: *Host, from_timer: bool) void {
     const driver = if (h.net_driver) |*d| d else return;
@@ -887,15 +819,6 @@ fn host_ring(context: *anyopaque, project_index: u32, who: []const u8) void {
     }
 }
 
-fn host_net_updated(
-    context: *anyopaque,
-    project_index: u32,
-    data: *const protocol.XNetUpdatedData,
-) void {
-    const h: *Host = @ptrCast(@alignCast(context));
-    host.net_updated(h, project_index, data);
-}
-
 fn host_drive_runner(
     context: *anyopaque,
     project_index: u32,
@@ -934,26 +857,6 @@ fn has_open_runner_op(scratch: Allocator, db: Db, run: *const engine.Run, owner:
         }
     }
     return false;
-}
-
-fn wire_state(state: net_store.RunState) protocol.XNetRunState {
-    return switch (state) {
-        .running => .running,
-        .paused => .paused,
-        .failed => .failed,
-        .stopped => .stopped,
-        .ended => .ended,
-    };
-}
-
-fn update_kind(state: net_store.RunState, settled: bool) protocol.XNetEventKind {
-    return switch (state) {
-        .ended => .ended,
-        .failed => .failed,
-        .stopped => .stopped,
-        .paused => .paused,
-        .running => if (settled) .settled else .fired,
-    };
 }
 
 fn contains_u32(slice: []const u32, wanted: u32) bool {

@@ -4352,7 +4352,7 @@ pub const App = struct {
                 detail_room,
                 &detail_buf,
             );
-            const detail_color: ymui.command.ColorToken = if (now.net_failed) .danger else .muted;
+            const detail_color: ymui.command.ColorToken = .muted;
             try column.lower(
                 ctx,
                 div().at(@src()).tag("worker_bar_detail").w(.grow).pt(.xs)

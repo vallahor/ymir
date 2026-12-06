@@ -2526,42 +2526,6 @@ pub fn presence_changed(h: *Host, session: []const u8) void {
     }
 }
 
-/// Broadcasts `x-ymir/net.updated` (non-durable, no seq) to every client subscribed to a
-/// session of `project_index`, so open Nets panels refresh live on background driver progress.
-pub fn net_updated(
-    h: *Host,
-    project_index: u32,
-    data: *const protocol.XNetUpdatedData,
-) void {
-    for (h.clients, 0..) |*entry, index| {
-        if (!entry.live) continue;
-        const slot: u32 = @intCast(index);
-        for (entry.subs.items) |sub| {
-            if (!session_belongs_to_project(h, sub.session, project_index)) continue;
-            const w = h.begin();
-            (struct {
-                fn build(
-                    host: *Host,
-                    out: *std.Io.Writer,
-                    session: []const u8,
-                    update: *const protocol.XNetUpdatedData,
-                ) codec.EncodeError!void {
-                    try out.writeAll(EVENT_PREFIX ++ "{\"session\":");
-                    try quote(out, session);
-                    try out.writeAll(",\"type\":\"x-ymir/net.updated\",\"at\":");
-                    try write_at(host, out);
-                    try out.writeAll(",\"data\":");
-                    try codec.encode(out, update.*);
-                    try out.writeAll("}}");
-                }
-            }).build(h, w, sub.session, data) catch continue;
-            const line = h.gpa.dupe(u8, h.written()) catch continue;
-            defer h.gpa.free(line);
-            _ = queue_event(h, slot, sub.session, line, null);
-        }
-    }
-}
-
 fn session_belongs_to_project(h: *const Host, session: []const u8, project_index: u32) bool {
     for (h.runners) |entry| {
         if (entry.state == .free) continue;
