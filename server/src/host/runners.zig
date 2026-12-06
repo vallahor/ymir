@@ -667,11 +667,6 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
         if (seq) |durable| entry.observed = @max(entry.observed, durable);
         host.fan_out(h, entry.session, line, seq);
         if (kind) |known| host.session_index.on_event(h, slot, known, line);
-        if (kind == .@"turn.completed") {
-            host.net_driver.on_runner_idle(h, entry.session);
-        } else if (kind == .@"x-ymir/net.updated") {
-            host.net_driver.on_poke(h);
-        }
         return;
     }
     _ = h.arena.reset(.retain_capacity);
@@ -874,7 +869,6 @@ fn runner_ready(h: *Host, slot: u32) void {
         defer h.gpa.free(item.line);
         if (h.client(item.client) != null) host.handle(h, item.client, item.line);
     }
-    host.net_driver.on_runner_idle(h, entry.session);
 }
 
 fn take_backlog(entry: *Runner) std.ArrayList(Backlog) {
@@ -1054,24 +1048,6 @@ pub fn send_worker_update(h: *Host, slot: u32, data: *const protocol.WorkerUpdat
             try out.writeAll("}}");
         }
     }).build(w, data) catch return false;
-    if (h.written().len > frame.MESSAGE_BYTES_MAX) return false;
-    return send(h, slot, h.written());
-}
-
-/// Asks runner `slot` to drive open runner-scoped ops (`.bash`, `.check`) of durable net
-/// `run_id` through the session's policy, sandbox, and tool catalog.
-pub fn send_net_drive(h: *Host, slot: u32, run_id: []const u8) bool {
-    std.debug.assert(h.runners[slot].state == .live);
-    const w = h.begin();
-    (struct {
-        fn build(out: *std.Io.Writer, run: []const u8) codec.EncodeError!void {
-            const method = @tagName(HostNote.@"host/net.drive");
-            try out.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"" ++ method ++
-                "\",\"params\":{\"run\":");
-            try codec.encode(out, run);
-            try out.writeAll("}}");
-        }
-    }).build(w, run_id) catch return false;
     if (h.written().len > frame.MESSAGE_BYTES_MAX) return false;
     return send(h, slot, h.written());
 }

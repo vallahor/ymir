@@ -274,7 +274,6 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
     );
     serve(project);
     start_pending(h);
-    host.net_driver.on_project_open(h, index);
     return true;
 }
 
@@ -538,7 +537,6 @@ pub fn on_bell(h: *Host) void {
         if (project.open) serve(project);
     }
     start_pending(h);
-    host.net_driver.on_poke(h);
 }
 
 /// The slice: timers and wait timeouts end, waiting preparations start, and the rows are
@@ -557,7 +555,6 @@ pub fn on_slice(h: *Host) void {
         purge_ended(project);
     }
     start_pending(h);
-    host.net_driver.on_poke(h);
     arm_slice(h);
 }
 
@@ -773,20 +770,14 @@ fn open_plugins(h: *Host, project: *Project, root: []const u8) void {
 fn publish_update(context: *anyopaque, run: *const Run, session: []const u8) void {
     const project: *Project = @ptrCast(@alignCast(context));
     const h = project.h;
-    if (run.state.terminal()) host.net_driver.on_worker_terminal(h, project.index);
     if (session.len == 0) return;
     var arena_state: std.heap.ArenaAllocator = .init(h.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const depth = depth_in_actor(&project.scheduler.actor, run);
     const plan_summary = load_project_plan_summary(h, arena, run.plan, run.step);
-    const net_ops = worker_info.load_net_ops(arena, project.scheduler.db) catch |err| blk: {
-        std.log.warn("workers: the net log was not read for {s}: {t}", .{ run.id, err });
-        break :blk &.{};
-    };
-    const net = worker_info.net_of(net_ops, run.id);
     const data: protocol.WorkerUpdatedData =
-        worker_info.from_run(arena, run, depth, plan_summary, net);
+        worker_info.from_run(arena, run, depth, plan_summary);
     if (host.runners.runner_of(h, session)) |slot| if (h.runners[slot].ready) {
         if (host.runners.send_worker_update(h, slot, &data)) return;
         const why = "its runner did not take it";

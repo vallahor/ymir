@@ -171,19 +171,20 @@ older>\"}}, or name the files in the task: start runs their scout. scout_skip=\"
 wait or a blocking dependency with no useful work left; no polling. Verify acceptance, review an
 d integration before closing a step.\nCoordination (implicit run, plan, step, parent; a refusal 
 names the fix): plan{title,steps={{title,kind?,accept?,needs?,task?,scout_skip?}}} creates and s
-tarts the tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. start{task,kind?,age
-nt?=worker|supervisor,step?,of?,scout|scout_skip} -> {run,text}.\ndone{status=pass|issues|blocke
-d,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a step).\nclose{step,c
-hecks=\"claimed\"|{{n=1,pass=true},...}}: the owner closes a step (a check per criterion). revie
-w{verdict=approve|changes,text,step?}. Another plan: plan=ID.\nmsg{to?=parent,text,call?,reply?,
-urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=t
-rue}.\nReads: query{from=\"steps\"|\"runs\"|\"mail\"|...}. Also consult{question,handoff}, decis
-ions, ask_user; checkpoint and rewind act after the script.\nOutcomes: every call and helper tak
-es expect=\"ok\" (default), \"fail\" or \"any\". A failure the script does not read (r.ok, r.exi
-t, check's ok) stops the run before the next call with effects; reads still run. expect=\"fail\"
- or \"any\" gives a raising call's error as its value. A call with always=true runs even after a
- stop (a restore).","parameters":{"type":"object","properties":{"code":{"type":"string","descrip
-tion":"Lua 5.4 code. Write regex, backslashes and multi-line text in long brackets: [=[usage\\.i
-nput]=]. If the text has ]=], use [==[ and ]==]."}},"required":["code"]},"strict":false}],"tool_
-choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"prompt_cach
-e_key":"s_a6684da9e6e5d848","reasoning":{"summary":"auto"}}
+tarts the tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. subagent.code|fix|in
+vestigate|design|docs|review{of=}|specialist{name=} -> {run,role,text}; subagent.list|status|msg
+|cancel|wait. Alias: start{task,kind?,agent?,step?,of?,scout|scout_skip}.\ndone{status=pass|issu
+es|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a step).\nclo
+se{step,checks=\"claimed\"|{{n=1,pass=true},...}}: the owner closes a step (a check per criterio
+n). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.\nmsg{to?=parent,text,call
+?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{id
+s?|mail=true}.\nReads: query{from=\"steps\"|\"runs\"|\"mail\"|...}. Also consult{question,handof
+f}, decisions, ask_user; checkpoint and rewind act after the script.\nOutcomes: every call and h
+elper takes expect=\"ok\" (default), \"fail\" or \"any\". A failure the script does not read (r.
+ok, r.exit, check's ok) stops the run before the next call with effects; reads still run. expect
+=\"fail\" or \"any\" gives a raising call's error as its value. A call with always=true runs eve
+n after a stop (a restore).","parameters":{"type":"object","properties":{"code":{"type":"string"
+,"description":"Lua 5.4 code. Write regex, backslashes and multi-line text in long brackets: [=[
+usage\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"required":["code"]},"strict":false
+}],"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"pr
+ompt_cache_key":"s_a6684da9e6e5d848","reasoning":{"summary":"auto"}}

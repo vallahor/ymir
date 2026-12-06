@@ -237,7 +237,7 @@ pub fn worker_view(worker: Worker, buffers: *Buffers) View {
         .description_kind = summary_kind,
         .progress = worker.progress,
         .detail = worker.now.detail,
-        .detail_color = if (worker.now.net_failed) .danger else .muted,
+        .detail_color = .muted,
         .heading = heading,
         .body = body,
         .footer = footer,
@@ -926,7 +926,7 @@ test "sidebar_card: worker_view includes stats, activity, cleanup and age" {
             .cost_kind = .reported,
         },
     }, &bufs);
-    try testing.expectEqualStrings("Supervisor", running.kind);
+    try testing.expectEqualStrings("Orchestrator", running.kind);
     try testing.expectEqualStrings("parser · yw_1", running.identity);
     try testing.expectEqualStrings("Now", running.heading);
     try testing.expectEqualStrings("Thinking", running.body);
@@ -1008,7 +1008,7 @@ test "sidebar_card: real adapters give the reference card texts" {
         .snapshot = .{ .kind = .delegate, .state = .done, .agent = "supervisor" },
     };
     var v = worker_view(w, &bufs);
-    try testing.expectEqualStrings("Supervisor", v.kind);
+    try testing.expectEqualStrings("Orchestrator", v.kind);
     try testing.expectEqualStrings("", v.description);
     try testing.expectEqual(.none, v.description_kind);
     try testing.expectEqualStrings("Original result", v.body);

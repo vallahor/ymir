@@ -3148,7 +3148,7 @@ const CallerRuns = struct {
         if (!std.mem.eql(u8, name, "yw_r")) return null;
         return .{
             .id = "yw_r",
-            .agent = .worker,
+            .role = .worker,
             .model = "p/sonnet",
             .worktree = true,
             .state = .done,

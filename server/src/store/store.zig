@@ -888,3 +888,64 @@ test "store: project.db run cost columns migrate old cost to cost_reported" {
     try testing.expect(stmt.column_type(1) == .null);
     try testing.expectApproxEqAbs(@as(f64, 1.25), stmt.column_float(2), 1e-9);
 }
+
+test "store: project.db drops legacy net tables once and keeps run and mail rows" {
+    var dir: TestDir = .init();
+    defer dir.deinit();
+    const path = dir.path("project-legacy-nets.db");
+    {
+        var refusal: Refusal = .{};
+        var db = try open(.project, path, .read_write, &refusal);
+        defer db.close();
+        try db.exec(
+            \\CREATE TABLE net_run (id TEXT PRIMARY KEY, name TEXT NOT NULL, owner TEXT NOT NULL,
+            \\ state TEXT NOT NULL, started INTEGER NOT NULL, updated INTEGER NOT NULL);
+            \\CREATE TABLE net_event (run TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL,
+            \\ kind TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (run, seq)) WITHOUT ROWID;
+            \\CREATE TABLE net_claim (run TEXT PRIMARY KEY, holder TEXT NOT NULL,
+            \\ claimed INTEGER NOT NULL, expires INTEGER NOT NULL);
+            \\INSERT INTO net_run VALUES ('nr_1', 'lane', 's1', 'running', 1, 2);
+            \\INSERT INTO net_event VALUES ('nr_1', 1, 1, 'started', '{}');
+            \\INSERT INTO net_claim VALUES ('nr_1', 'host_1', 1, 100);
+            \\INSERT INTO run (id, parent, state, created, data)
+            \\ VALUES ('yw_keep', 'sup:s1', 'done', 10, '{"id":"yw_keep"}');
+            \\INSERT INTO mail (at, sender, recipient, text)
+            \\ VALUES (11, 'yw_keep', 's1', 'kept mail');
+        );
+    }
+    var refusal: Refusal = .{};
+    {
+        var db = try open(.project, path, .read_write, &refusal);
+        defer db.close();
+        for ([_][]const u8{ "net_run", "net_event", "net_claim" }) |table| {
+            var stmt = try db.prepare(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            );
+            defer stmt.finalize();
+            try stmt.bind_text(1, table);
+            try testing.expect(try stmt.step());
+            try testing.expectEqual(@as(i64, 0), stmt.column_int(0));
+        }
+        var run_stmt = try db.prepare("SELECT id FROM run WHERE id = 'yw_keep'");
+        defer run_stmt.finalize();
+        try testing.expect(try run_stmt.step());
+        try testing.expectEqualStrings("yw_keep", run_stmt.column_text(0));
+        var mail_stmt = try db.prepare("SELECT text FROM mail WHERE sender = 'yw_keep'");
+        defer mail_stmt.finalize();
+        try testing.expect(try mail_stmt.step());
+        try testing.expectEqualStrings("kept mail", mail_stmt.column_text(0));
+    }
+    // Second open is a no-op and keeps existing rows intact.
+    {
+        var db = try open(.project, path, .read_write, &refusal);
+        defer db.close();
+        var run_stmt = try db.prepare("SELECT count(*) FROM run WHERE id = 'yw_keep'");
+        defer run_stmt.finalize();
+        try testing.expect(try run_stmt.step());
+        try testing.expectEqual(@as(i64, 1), run_stmt.column_int(0));
+        var mail_stmt = try db.prepare("SELECT count(*) FROM mail WHERE sender = 'yw_keep'");
+        defer mail_stmt.finalize();
+        try testing.expect(try mail_stmt.step());
+        try testing.expectEqual(@as(i64, 1), mail_stmt.column_int(0));
+    }
+}

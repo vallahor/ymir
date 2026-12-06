@@ -205,7 +205,7 @@ const entities = std.EnumArray(From, Entity).init(.{
             .{ .name = .step, .kind = .integer },
             .{ .name = .task, .kind = .text, .column = "data", .path = "$.task" },
             .{ .name = .model, .kind = .text, .column = "data", .path = "$.model" },
-            .{ .name = .agent, .kind = .text, .column = "data", .path = "$.agent" },
+            .{ .name = .agent, .kind = .text, .column = "data", .path = "$.role" },
             .{ .name = .cost, .kind = .real, .column = "data", .path = "$.cost" },
             .{ .name = .cost_reported, .kind = .real },
             .{ .name = .cost_estimate, .kind = .real },
@@ -764,7 +764,20 @@ const Reference = struct {
         const base = try arena.print("{s}.\"{s}\"", .{
             ref.alias, column.column orelse @tagName(column.name),
         });
-        const value = if (column.path) |path|
+        const value = if (ref.owner == .runs and column.name == .agent)
+            try arena.print(
+                "CASE WHEN json_extract({s}, '$.agent') IN ('reviewer', 'consultant') " ++
+                    "THEN json_extract({s}, '$.agent') " ++
+                    "WHEN json_extract({s}, '$.role') = 'supervisor' THEN 'orchestrator' " ++
+                    "WHEN COALESCE(json_extract({s}, '$.role'), 'worker') " ++
+                    "IN ('unknown', 'worker') " ++
+                    "AND json_extract({s}, '$.agent') IS NOT NULL THEN " ++
+                    "CASE json_extract({s}, '$.agent') WHEN 'supervisor' THEN 'orchestrator' " ++
+                    "ELSE json_extract({s}, '$.agent') END " ++
+                    "ELSE COALESCE(json_extract({s}, '$.role'), 'worker') END",
+                .{ base, base, base, base, base, base, base, base },
+            )
+        else if (column.path) |path|
             try arena.print("json_extract({s}, '{s}')", .{ base, path })
         else if (column.cast_integer)
             try arena.print("CAST({s} AS INTEGER)", .{base})
@@ -1390,34 +1403,6 @@ pub fn tree_root_sql(comptime database: []const u8) []const u8 {
         ".run WHERE id=?1),''),?1) END";
 }
 
-const NET_PREFIX = "net_";
-
-fn net_run_table_exists(project: sqlite.Db) sqlite.Error!bool {
-    var table = try project.prepare(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='net_run'",
-    );
-    defer table.finalize();
-    return table.step();
-}
-
-/// The owning actor id of a net run (`net_<id>`), or null when `net_run` has no such row.
-pub fn net_owner(
-    place: Place,
-    arena: Allocator,
-    address: []const u8,
-) (sqlite.Error || Allocator.Error)!?[]const u8 {
-    if (!std.mem.startsWith(u8, address, NET_PREFIX)) return null;
-    if (!try net_run_table_exists(place.project)) return null;
-    var statement = try place.project.prepare(
-        "SELECT owner FROM main.net_run WHERE id=?1 OR id=?2 LIMIT 1",
-    );
-    defer statement.finalize();
-    try statement.bind_text(1, address[NET_PREFIX.len..]);
-    try statement.bind_text(2, address);
-    if (!try statement.step()) return null;
-    return try arena.dupe(u8, statement.column_text(0));
-}
-
 fn tree_id_actor(place: Place, actor: []const u8) sqlite.Error!bool {
     if (actor.len == 0) return false;
     if (std.mem.eql(u8, actor, place.caller.session)) return true;
@@ -1434,17 +1419,6 @@ fn tree_id_actor(place: Place, actor: []const u8) sqlite.Error!bool {
 }
 
 pub fn tree_id(place: Place, id: []const u8) sqlite.Error!bool {
-    if (std.mem.startsWith(u8, id, NET_PREFIX)) {
-        if (!try net_run_table_exists(place.project)) return false;
-        var statement = try place.project.prepare(
-            "SELECT owner FROM main.net_run WHERE id=?1 OR id=?2 LIMIT 1",
-        );
-        defer statement.finalize();
-        try statement.bind_text(1, id[NET_PREFIX.len..]);
-        try statement.bind_text(2, id);
-        if (!try statement.step()) return false;
-        return tree_id_actor(place, statement.column_text(0));
-    }
     return tree_id_actor(place, id);
 }
 
@@ -1516,10 +1490,6 @@ fn session_of_actor(place: Place, arena: Allocator, actor: []const u8) ReadError
 }
 
 pub fn session_of_id(place: Place, arena: Allocator, id: []const u8) ReadError![]const u8 {
-    if (std.mem.startsWith(u8, id, NET_PREFIX)) {
-        const owner = (try net_owner(place, arena, id)) orelse return "";
-        return session_of_actor(place, arena, owner);
-    }
     return session_of_actor(place, arena, id);
 }
 
@@ -2504,7 +2474,7 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
 fn worker_caller(caller: Caller) bool {
     return switch (caller.role) {
         .main, .oracle => false,
-        .worker, .reviewer, .consultant => true,
+        .orchestrator, .worker, .reviewer, .specialist, .consultant => true,
     };
 }
 

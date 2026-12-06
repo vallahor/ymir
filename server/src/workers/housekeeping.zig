@@ -811,11 +811,12 @@ fn caller_of(runs: Runs, sender: []const u8, cwd: []const u8) ?Caller {
     }
     const run = runs.items[runs.by_id.get(sender) orelse return null];
     const session = runs.root(sender) orelse return null;
-    return .{ .id = sender, .session = session, .cwd = if (cwd.len != 0) cwd else run.cwd, .role = switch (run.agent) {
-        .worker, .workflow => .worker,
-        .consultant => .consultant,
-        .reviewer => .reviewer,
-    } };
+    return .{
+        .id = sender,
+        .session = session,
+        .cwd = if (cwd.len != 0) cwd else run.cwd,
+        .role = run.role,
+    };
 }
 
 fn inode_at(io: Io, path: []const u8) ?Io.File.INode {

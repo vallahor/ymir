@@ -85,7 +85,7 @@ fn make_workflow(
 ) !Run {
     const gpa = testing.allocator;
     var r: Run = .{
-        .agent = .workflow,
+        .role = .workflow,
         .worktree = false,
     };
     errdefer r.deinit(gpa);
@@ -97,7 +97,7 @@ fn make_workflow(
     return r;
 }
 
-test "workflow run: Run encodes and decodes agent=.workflow and workflow fields" {
+test "workflow run: Run encodes and decodes role=.workflow and workflow fields" {
     const gpa = testing.allocator;
     var r = try make_workflow("yw_wf000000000001", "session:s1", "deploy", "return 'ok'");
     defer r.deinit(gpa);
@@ -105,10 +105,10 @@ test "workflow run: Run encodes and decodes agent=.workflow and workflow fields"
     try r.set(gpa, "workflow_args", "{\"env\":\"prod\"}");
     const encoded = try r.encode(gpa);
     defer gpa.free(encoded);
-    try testing.expect(std.mem.find(u8, encoded, "\"agent\":\"workflow\"") != null);
+    try testing.expect(std.mem.find(u8, encoded, "\"role\":\"workflow\"") != null);
     var back = try Run.decode(gpa, encoded);
     defer back.deinit(gpa);
-    try testing.expectEqual(run_module.Agent.workflow, back.agent);
+    try testing.expectEqual(run_module.Role.workflow, back.role);
     try testing.expectEqualStrings("return 'ok'", back.workflow_code);
     try testing.expectEqualStrings("workflows/deploy.lua", back.workflow_path);
     try testing.expectEqualStrings("deploy", back.workflow_name);
