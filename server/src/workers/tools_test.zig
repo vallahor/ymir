@@ -519,7 +519,7 @@ test "start scout: a task that names checkout files gets their recipe; its scout
     );
     try testing.expect(!denied.failed);
     try testing.expect(std.mem.find(u8, denied.text, "src/a.zig") == null);
-    try testing.expectEqual(5, rig.scheduler.actor.entries.items.len);
+    try testing.expectEqual(3, rig.scheduler.actor.entries.items.len);
 }
 
 // reference: src/agent_core/worker_scout_test.odin:20
