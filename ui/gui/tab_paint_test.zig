@@ -408,7 +408,13 @@ test "palette paint: search opens under the tabs and close and session rows rece
         const selected = try box(ctx, "palette_selected");
         try std.testing.expectEqual(28, selected.height);
         try std.testing.expectEqual(4, selected.x - palette.x);
-        try std.testing.expectEqual(4, palette.x + palette.width - selected.x - selected.width);
+        // The results scroll here: the rows end before the scrollbar's gutter.
+        try expect(ctx.find_tag("vbar_thumb") != null);
+        const gutter = ymui.scroll.VerticalBar.gutter_width(ctx);
+        try std.testing.expectEqual(
+            4 + gutter,
+            palette.x + palette.width - selected.x - selected.width,
+        );
         try expect(search.x + search.width < close.x);
         _ = try caption(ctx, search, "Search sessions (title or project) and actions");
         _ = try caption(ctx, palette, "Recent");
