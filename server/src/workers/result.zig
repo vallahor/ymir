@@ -285,7 +285,8 @@ pub fn step_done_hint(kind: TaskKind) []const u8 {
 /// Short done{} call hint for close{} own-step refusal. Code keeps its existing text.
 pub fn close_done_hint(kind: TaskKind) []const u8 {
     return switch (kind) {
-        .code, .integrate, .docs => "done{status=\"pass\", summary=\"...\", checks={{cmd=\"...\", exit=0}}}",
+        .code, .integrate, .docs => "done{status=\"pass\", summary=\"...\", " ++
+            "checks={{cmd=\"...\", exit=0}}}",
         .fix => "done{status=\"pass\", summary=\"...\", cause=\"...\", " ++
             "red_green={\"pkg.test\"}, checks={{cmd=\"...\", exit=0}}}",
         .review => "done{status=\"pass\", summary=\"...\", verdict=\"approve\"|\"changes\"}",

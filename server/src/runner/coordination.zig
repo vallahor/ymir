@@ -4479,7 +4479,11 @@ fn done(
     }
     const evidence = try coordination.report_evidence(arena, named, args.red_green_verify, stop);
     const facts: git_facts.GitFacts = git orelse .{};
-    const caller_run = db_module.run_get(coordination.db, arena, caller_id) catch |err| switch (err) {
+    const caller_run = db_module.run_get(
+        coordination.db,
+        arena,
+        caller_id,
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => null,
     };
@@ -5242,8 +5246,10 @@ fn result_text_changes(
         if (item != .object) return .{
             .why = "report{}: text_changes items are {old=\"...\", new=\"...\"}.",
         };
-        const old = try clip(arena, std.mem.trim(u8, json_string(item.object.get("old")), " \t\r\n"));
-        const new = try clip(arena, std.mem.trim(u8, json_string(item.object.get("new")), " \t\r\n"));
+        const raw_old = std.mem.trim(u8, json_string(item.object.get("old")), " \t\r\n");
+        const raw_new = std.mem.trim(u8, json_string(item.object.get("new")), " \t\r\n");
+        const old = try clip(arena, raw_old);
+        const new = try clip(arena, raw_new);
         if (old.len > 0 or new.len > 0) try out.append(arena, .{ .old = old, .new = new });
     }
     return .{ .ok = out.items };
@@ -17632,7 +17638,9 @@ test "orch-result: done validates by task kind, stores typed result, and wait/st
             &stop,
         );
         try testing.expect(!ok.failed);
-        try testing.expect(std.mem.find(u8, ok.text, " · investigate: lock held across io") != null);
+        try testing.expect(
+            std.mem.find(u8, ok.text, " · investigate: lock held across io") != null,
+        );
     }
 
     // 4. design: pass refuses missing doc_path, non-existent doc_path, missing slices.
@@ -17689,7 +17697,9 @@ test "orch-result: done validates by task kind, stores typed result, and wait/st
             &stop,
         );
         try testing.expect(!ok.failed);
-        try testing.expect(std.mem.find(u8, ok.text, " · design: docs_design.md, 1 slice") != null);
+        try testing.expect(
+            std.mem.find(u8, ok.text, " · design: docs_design.md, 1 slice") != null,
+        );
     }
 
     // 5. review: refuses missing verdict, else takes verdict from recorded review{} + blockers.

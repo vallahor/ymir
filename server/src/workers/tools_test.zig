@@ -3939,7 +3939,11 @@ test "orch-result: step_task names required done fields per kind and keeps code 
     try testing.expect(!code_res.failed);
     const code_run = rig.scheduler.actor.get(0);
     try testing.expect(
-        std.mem.find(u8, code_run.task, "End your work with done{status, summary, checks} in") != null,
+        std.mem.find(
+            u8,
+            code_run.task,
+            "End your work with done{status, summary, checks} in",
+        ) != null,
     );
 
     const fix_res = try rig.go(
