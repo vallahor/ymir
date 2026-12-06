@@ -180,8 +180,6 @@ pub const PruneOutcome = struct {
     remaining_bytes: u64 = 0,
     over_limit_non_prunable: bool = false,
     truncated: bool = false,
-    workflow_runs_pruned: u32 = 0,
-    workflow_steps_pruned: u32 = 0,
 };
 
 /// Closed set of branch review verdicts (written by S6).
@@ -530,26 +528,11 @@ pub fn list_bundles(db: Db, io: Io, arena: Allocator) Error![]const StoredBundle
     return rows.items;
 }
 
-/// Lists durable bundle prune events in chronological order, owned by `arena`.
-pub fn list_events(db: Db, arena: Allocator, run_id: ?[]const u8) Error![]const EventRow {
-    if (!try event_table_exists(db)) return &.{};
-    var stmt = if (run_id != null)
-        try db.prepare(
-            \\SELECT id, run, branch, tip, size, reason, at
-            \\ FROM branch_event WHERE run = ?1 ORDER BY at ASC, id ASC LIMIT ?2
-        )
-    else
-        try db.prepare(
-            \\SELECT id, run, branch, tip, size, reason, at
-            \\ FROM branch_event ORDER BY at ASC, id ASC LIMIT ?1
-        );
-    defer stmt.finalize();
-    if (run_id) |rid| {
-        try stmt.bind_text(1, rid);
-        try stmt.bind_int(2, PRUNE_SCAN_MAX);
-    } else {
-        try stmt.bind_int(1, PRUNE_SCAN_MAX);
-    }
+/// Sentinel `branch_event.branch` value for expired workflow journal rows.
+/// Excluded from `list_events` so git branch consumers never treat it as a branch name.
+pub const WORKFLOW_EVENT_BRANCH = "workflow_step";
+
+fn read_event_rows(stmt: *sqlite.Statement, arena: Allocator) Error![]const EventRow {
     var rows: std.ArrayList(EventRow) = .empty;
     while (try stmt.step()) {
         const size_raw = stmt.column_int(4);
@@ -565,6 +548,57 @@ pub fn list_events(db: Db, arena: Allocator, run_id: ?[]const u8) Error![]const 
         });
     }
     return rows.items;
+}
+
+/// Lists durable bundle prune events in chronological order, owned by `arena`.
+/// Excludes workflow journal expiry rows (`WORKFLOW_EVENT_BRANCH`).
+pub fn list_events(db: Db, arena: Allocator, run_id: ?[]const u8) Error![]const EventRow {
+    if (!try event_table_exists(db)) return &.{};
+    var stmt = if (run_id != null)
+        try db.prepare(
+            \\SELECT id, run, branch, tip, size, reason, at
+            \\ FROM branch_event WHERE run = ?1 AND branch <> 'workflow_step'
+            \\ ORDER BY at ASC, id ASC LIMIT ?2
+        )
+    else
+        try db.prepare(
+            \\SELECT id, run, branch, tip, size, reason, at
+            \\ FROM branch_event WHERE branch <> 'workflow_step'
+            \\ ORDER BY at ASC, id ASC LIMIT ?1
+        );
+    defer stmt.finalize();
+    if (run_id) |rid| {
+        try stmt.bind_text(1, rid);
+        try stmt.bind_int(2, PRUNE_SCAN_MAX);
+    } else {
+        try stmt.bind_int(1, PRUNE_SCAN_MAX);
+    }
+    return read_event_rows(&stmt, arena);
+}
+
+/// Lists workflow journal expiry events in chronological order, owned by `arena`.
+pub fn list_workflow_events(db: Db, arena: Allocator, run_id: ?[]const u8) Error![]const EventRow {
+    if (!try event_table_exists(db)) return &.{};
+    var stmt = if (run_id != null)
+        try db.prepare(
+            \\SELECT id, run, branch, tip, size, reason, at
+            \\ FROM branch_event WHERE run = ?1 AND branch = 'workflow_step'
+            \\ ORDER BY at ASC, id ASC LIMIT ?2
+        )
+    else
+        try db.prepare(
+            \\SELECT id, run, branch, tip, size, reason, at
+            \\ FROM branch_event WHERE branch = 'workflow_step'
+            \\ ORDER BY at ASC, id ASC LIMIT ?1
+        );
+    defer stmt.finalize();
+    if (run_id) |rid| {
+        try stmt.bind_text(1, rid);
+        try stmt.bind_int(2, PRUNE_SCAN_MAX);
+    } else {
+        try stmt.bind_int(1, PRUNE_SCAN_MAX);
+    }
+    return read_event_rows(&stmt, arena);
 }
 
 /// Prunes one stored bundle: clears `branch.bundle` and records `branch_event` in one
@@ -742,6 +776,18 @@ pub fn get(db: Db, arena: Allocator, run_id: []const u8) Error!?Row {
         .verdict_text = try arena.dupe(u8, stmt.column_text(10)),
         .reason = try arena.dupe(u8, stmt.column_text(11)),
     };
+}
+
+/// True when `run_id` has a branch row whose disposition is `held_for_user`.
+pub fn is_held(db: Db, run_id: []const u8) Error!bool {
+    if (run_id.len == 0) return false;
+    if (!try table_exists(db)) return false;
+    var stmt = try db.prepare(
+        \\SELECT 1 FROM branch WHERE run = ?1 AND disposition = 'held_for_user' LIMIT 1
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, run_id);
+    return try stmt.step();
 }
 
 /// True when `run_id` has a branch row whose disposition is not final

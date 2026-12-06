@@ -12,6 +12,9 @@ const requests = @import("../workers/requests.zig");
 const branch_ledger = @import("../workers/branch_ledger.zig");
 const created_paths = @import("../workers/created_paths.zig");
 const retention = @import("../workers/retention.zig");
+const lifetime = @import("../workers/lifetime.zig");
+const Actor = @import("../workers/actor.zig");
+const paths = @import("../platform/paths.zig");
 const journal = @import("journal.zig");
 const workflow_cleanup = @import("cleanup.zig");
 
@@ -439,10 +442,7 @@ test "workflow cleanup: a path not in created_path stays" {
     try init_git_repo(io, gpa, root);
 
     const child_id = "yw_child_scope001";
-    const recorded_scratch = try std.fs.path.join(
-        arena,
-        &.{ root, ".ymir", "local", "scratch", child_id },
-    );
+    const recorded_scratch = try paths.run_file(arena, .native, root, .scratch, child_id);
     const unrecorded_dir = try std.fs.path.join(
         arena,
         &.{ root, ".ymir", "local", "unrecorded_keep" },
@@ -576,6 +576,7 @@ test "workflow retention: expired workflow run loses journal rows at prune_pass,
     r_exp.ended_ms = at_40d;
     r_exp.told = true;
     try workers_db.run_put(db, gpa, &r_exp, "session:s1", null);
+    try insert_settled_notice(db, wf_expired, at_40d);
     const s1 = try journal.journal_begin(db, wf_expired, .start, "{\"task\":\"a\"}", at_40d);
     try journal.journal_end(db, s1, .{ .done = "{\"run\":\"yw_c1\"}" }, at_40d + 10);
     const s2 = try journal.journal_begin(db, wf_expired, .cleanup, "{\"run\":\"yw_c1\"}", at_40d);
@@ -589,6 +590,7 @@ test "workflow retention: expired workflow run loses journal rows at prune_pass,
     r_held.ended_ms = at_40d;
     r_held.told = true;
     try workers_db.run_put(db, gpa, &r_held, "session:s1", null);
+    try insert_settled_notice(db, wf_held, at_40d);
     const h1 = try journal.journal_begin(db, wf_held, .start, "{\"task\":\"b\"}", at_40d);
     try journal.journal_end(db, h1, .{ .done = "{\"run\":\"yw_c2\"}" }, at_40d + 10);
     try branch_ledger.record_run_end(db, wf_held, "ymir/wf_held", "sha_held", 1, at_40d);
@@ -613,9 +615,15 @@ test "workflow retention: expired workflow run loses journal rows at prune_pass,
     const r1 = try journal.journal_begin(db, wf_recent, .start, "{\"task\":\"c\"}", at_10d);
     try journal.journal_end(db, r1, .{ .done = "{\"run\":\"yw_c3\"}" }, at_10d + 10);
 
-    // Run prune_pass with default 30-day retention.
-    _ = try retention.prune_pass(db, io, root, arena, now_ms, .{
-        .max_age_ms = retention.max_age_ms_for(30),
+    // Run lifetime.purge with default 30-day retention.
+    var actor: Actor = .init(gpa, .{});
+    defer actor.deinit();
+    _ = try lifetime.purge(db, arena, &actor, .{
+        .scope = .legacy,
+        .dry = false,
+        .now_ms = now_ms,
+        .folders = .{ .io = io, .root = root },
+        .retention_days = 30,
     });
 
     // Expired workflow lost its journal rows; held and recent kept theirs.
@@ -653,6 +661,7 @@ test "workflow retention: prune event row lists removed workflow rows" {
     r.ended_ms = at_40d;
     r.told = true;
     try workers_db.run_put(db, gpa, &r, "session:s1", null);
+    try insert_settled_notice(db, wf_id, at_40d);
     const s1 = try journal.journal_begin(db, wf_id, .start, "{\"task\":\"a\"}", at_40d);
     try journal.journal_end(db, s1, .{ .done = "{\"run\":\"yw_c1\"}" }, at_40d + 10);
     const s2 = try journal.journal_begin(db, wf_id, .wait, "{}", at_40d);
@@ -660,15 +669,21 @@ test "workflow retention: prune event row lists removed workflow rows" {
     const s3 = try journal.journal_begin(db, wf_id, .cleanup, "{\"run\":\"yw_c1\"}", at_40d);
     try journal.journal_end(db, s3, .{ .done = "{\"ok\":true}" }, at_40d + 30);
 
-    _ = try retention.prune_pass(db, io, root, arena, now_ms, .{
-        .max_age_ms = retention.max_age_ms_for(30),
+    var actor: Actor = .init(gpa, .{});
+    defer actor.deinit();
+    _ = try lifetime.purge(db, arena, &actor, .{
+        .scope = .legacy,
+        .dry = false,
+        .now_ms = now_ms,
+        .folders = .{ .io = io, .root = root },
+        .retention_days = 30,
     });
 
-    const events = try branch_ledger.list_events(db, arena, wf_id);
+    const events = try branch_ledger.list_workflow_events(db, arena, wf_id);
     try testing.expectEqual(@as(usize, 1), events.len);
     try testing.expectEqualStrings(wf_id, events[0].run);
     try testing.expectEqual(branch_ledger.PruneReason.age, events[0].reason);
-    try testing.expectEqualStrings("workflow_step", events[0].branch);
+    try testing.expectEqualStrings(branch_ledger.WORKFLOW_EVENT_BRANCH, events[0].branch);
     try testing.expect(std.mem.find(u8, events[0].tip, "1:start") != null);
     try testing.expect(std.mem.find(u8, events[0].tip, "2:wait") != null);
     try testing.expect(std.mem.find(u8, events[0].tip, "3:cleanup") != null);
@@ -734,4 +749,567 @@ test "workflow cleanup: rebuild_worktree restores cleaned branch and worktree fr
     try testing.expect(try git_branch_exists(io, gpa, root, branch));
     const restored_file = try std.fs.path.join(arena, &.{ wt_path, "saved.txt" });
     try testing.expect(path_exists(io, restored_file));
+}
+
+fn insert_settled_notice(db: workers_db.Db, run_id: []const u8, at_ms: i64) !void {
+    var stmt = try db.prepare(
+        \\INSERT INTO mail (recipient, sender, run, kind, text, at, delivered, read, failed)
+        \\ VALUES ('session:s1', 'ymir', ?1, 'child_end', 'done', ?2, ?2, 1, '')
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, run_id);
+    try stmt.bind_int(2, at_ms);
+    _ = try stmt.step();
+}
+
+fn count_branch_events_raw(db: workers_db.Db, run_id: []const u8) !i64 {
+    var stmt = try db.prepare("SELECT count(*) FROM branch_event WHERE run = ?1");
+    defer stmt.finalize();
+    try stmt.bind_text(1, run_id);
+    if (!try stmt.step()) return 0;
+    return stmt.column_int(0);
+}
+
+test "workflow retention B1: workflow with child keeps journal and records no duplicate events" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const db = rig.t.db;
+    try branch_ledger.ensure(db);
+
+    const now_ms: i64 = 100 * std.time.ms_per_day;
+    const at_40d = now_ms - 40 * std.time.ms_per_day;
+    const at_5d = now_ms - 5 * std.time.ms_per_day;
+
+    const wf_id = "yw_wf_b1_0000001";
+    var wf = try make_workflow(wf_id, "session:s1", "b1-wf", root, "return 'ok'");
+    defer wf.deinit(gpa);
+    wf.state = .done;
+    wf.ended_ms = at_40d;
+    wf.told = true;
+    try workers_db.run_put(db, gpa, &wf, "session:s1", null);
+    const s1 = try journal.journal_begin(db, wf_id, .start, "{\"task\":\"a\"}", at_40d);
+    try journal.journal_end(db, s1, .{ .done = "{\"run\":\"yw_ch_b1_0000001\"}" }, at_40d + 10);
+
+    // Recent terminal child still in `run`: NO_CHILD must block deleting the parent
+    // and its journal.
+    var ch = try make_child("yw_ch_b1_0000001", wf_id, root, "", "", .done);
+    defer ch.deinit(gpa);
+    ch.ended_ms = at_5d;
+    ch.told = true;
+    try workers_db.run_put(db, gpa, &ch, "session:s1", null);
+
+    var actor: Actor = .init(gpa, .{});
+    defer actor.deinit();
+
+    // Run two purge passes (which also call retention.prune_pass).
+    for (0..2) |_| {
+        _ = try lifetime.purge(db, arena, &actor, .{
+            .scope = .legacy,
+            .dry = false,
+            .now_ms = now_ms,
+            .folders = .{ .io = io, .root = root },
+            .retention_days = 30,
+        });
+    }
+
+    // Parent run and its journal must remain intact; no branch_event rows recorded.
+    var loaded_wf = try workers_db.run_get(db, gpa, wf_id);
+    defer if (loaded_wf) |*r| r.deinit(gpa);
+    try testing.expect(loaded_wf != null);
+    const steps = try journal.journal_load(db, arena, wf_id);
+    try testing.expectEqual(@as(usize, 1), steps.len);
+    try testing.expectEqual(@as(i64, 0), try count_branch_events_raw(db, wf_id));
+}
+
+test "workflow retention B2: lifetime.purge expires unheld workflow with event and keeps held" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const db = rig.t.db;
+    try branch_ledger.ensure(db);
+
+    const now_ms: i64 = 100 * std.time.ms_per_day;
+    const at_40d = now_ms - 40 * std.time.ms_per_day;
+    const at_10d = now_ms - 10 * std.time.ms_per_day;
+
+    // 1. Expired unheld workflow run with settled child_end notice.
+    const wf_exp = "yw_wf_b2_exp0001";
+    var r_exp = try make_workflow(wf_exp, "session:s1", "b2-exp", root, "return 'ok'");
+    defer r_exp.deinit(gpa);
+    r_exp.state = .done;
+    r_exp.ended_ms = at_40d;
+    r_exp.told = true;
+    try workers_db.run_put(db, gpa, &r_exp, "session:s1", null);
+    const e1 = try journal.journal_begin(db, wf_exp, .start, "{\"task\":\"a\"}", at_40d);
+    try journal.journal_end(db, e1, .{ .done = "{\"run\":\"yw_c1\"}" }, at_40d + 10);
+    const e2 = try journal.journal_begin(db, wf_exp, .cleanup, "{\"run\":\"yw_c1\"}", at_40d);
+    try journal.journal_end(db, e2, .{ .done = "{\"ok\":true}" }, at_40d + 20);
+    var mail_exp = try db.prepare(
+        \\INSERT INTO mail (recipient, sender, run, kind, text, at, delivered, read, failed)
+        \\ VALUES ('session:s1', 'ymir', ?1, 'child_end', 'done', ?2, ?2, 1, '')
+    );
+    defer mail_exp.finalize();
+    try mail_exp.bind_text(1, wf_exp);
+    try mail_exp.bind_int(2, at_40d);
+    _ = try mail_exp.step();
+
+    // 2. Expired HELD workflow run (held_for_user in branch ledger).
+    const wf_held = "yw_wf_b2_held001";
+    var r_held = try make_workflow(wf_held, "session:s1", "b2-held", root, "return 'ok'");
+    defer r_held.deinit(gpa);
+    r_held.state = .done;
+    r_held.ended_ms = at_40d;
+    r_held.told = true;
+    try workers_db.run_put(db, gpa, &r_held, "session:s1", null);
+    const h1 = try journal.journal_begin(db, wf_held, .start, "{\"task\":\"b\"}", at_40d);
+    try journal.journal_end(db, h1, .{ .done = "{\"run\":\"yw_c2\"}" }, at_40d + 10);
+    try branch_ledger.record_run_end(db, wf_held, "ymir/wf_b2_held", "sha_b2", 1, at_40d);
+    try testing.expect(try branch_ledger.set_disposition(
+        db,
+        io,
+        wf_held,
+        .held_for_user,
+        "user",
+        "keep forever",
+        at_40d,
+    ));
+    var mail_held = try db.prepare(
+        \\INSERT INTO mail (recipient, sender, run, kind, text, at, delivered, read, failed)
+        \\ VALUES ('session:s1', 'ymir', ?1, 'child_end', 'done', ?2, ?2, 1, '')
+    );
+    defer mail_held.finalize();
+    try mail_held.bind_text(1, wf_held);
+    try mail_held.bind_int(2, at_40d);
+    _ = try mail_held.step();
+
+    // 3. Recent workflow run (10 days old).
+    const wf_rec = "yw_wf_b2_rec0001";
+    var r_rec = try make_workflow(wf_rec, "session:s1", "b2-rec", root, "return 'ok'");
+    defer r_rec.deinit(gpa);
+    r_rec.state = .done;
+    r_rec.ended_ms = at_10d;
+    r_rec.told = true;
+    try workers_db.run_put(db, gpa, &r_rec, "session:s1", null);
+    const k1 = try journal.journal_begin(db, wf_rec, .start, "{\"task\":\"c\"}", at_10d);
+    try journal.journal_end(db, k1, .{ .done = "{\"run\":\"yw_c3\"}" }, at_10d + 10);
+
+    var actor: Actor = .init(gpa, .{});
+    defer actor.deinit();
+
+    _ = try lifetime.purge(db, arena, &actor, .{
+        .scope = .live,
+        .dry = false,
+        .now_ms = now_ms,
+        .folders = .{ .io = io, .root = root },
+        .retention_days = 30,
+    });
+
+    // Expired unheld workflow went with its journal AND recorded one branch_event row.
+    var gone_exp = try workers_db.run_get(db, gpa, wf_exp);
+    defer if (gone_exp) |*r| r.deinit(gpa);
+    try testing.expect(gone_exp == null);
+    try testing.expectEqual(@as(usize, 0), (try journal.journal_load(db, arena, wf_exp)).len);
+    try testing.expectEqual(@as(i64, 1), try count_branch_events_raw(db, wf_exp));
+
+    // Held workflow kept its run row and journal, and recorded no event.
+    var kept_held = try workers_db.run_get(db, gpa, wf_held);
+    defer if (kept_held) |*r| r.deinit(gpa);
+    try testing.expect(kept_held != null);
+    try testing.expectEqual(@as(usize, 1), (try journal.journal_load(db, arena, wf_held)).len);
+    try testing.expectEqual(@as(i64, 0), try count_branch_events_raw(db, wf_held));
+
+    // Recent workflow kept its run row and journal.
+    var kept_rec = try workers_db.run_get(db, gpa, wf_rec);
+    defer if (kept_rec) |*r| r.deinit(gpa);
+    try testing.expect(kept_rec != null);
+    try testing.expectEqual(@as(usize, 1), (try journal.journal_load(db, arena, wf_rec)).len);
+}
+
+test "workflow cleanup B3: dirty rejected worktree is refused without data loss" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try init_git_repo(io, gpa, root);
+
+    const child_id = "yw_child_b3_0001";
+    const wt_path = try std.fs.path.join(
+        arena,
+        &.{ root, ".ymir", "local", "worktrees", child_id },
+    );
+    const branch = "ymir/yw_child_b3_0001";
+    try make_worktree_commit(io, gpa, root, wt_path, branch, "committed.txt", "ok\n");
+
+    // Add an untracked dirty file in the worktree.
+    const dirty_file = try std.fs.path.join(arena, &.{ wt_path, "unsaved.txt" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = dirty_file, .data = "precious work\n" });
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const db = rig.t.db;
+    const wf_id = "yw_wf_b3_0000001";
+
+    try created_paths.record(db, child_id, .worktree, wt_path, 10_000);
+    try created_paths.record(db, child_id, .branch, branch, 10_000);
+    try branch_ledger.record_run_end(db, child_id, branch, "sha_b3", 1, 50_000);
+    try testing.expect(try branch_ledger.set_disposition(
+        db,
+        io,
+        child_id,
+        .rejected,
+        "sup:s1",
+        "rejected",
+        50_000,
+    ));
+
+    var child = try make_child(child_id, wf_id, root, wt_path, branch, .done);
+    defer child.deinit(gpa);
+    try workers_db.run_put(db, gpa, &child, "session:s1", null);
+
+    const code =
+        \\local r = cleanup{run="yw_child_b3_0001"}
+        \\return (r.ok and "ok" or "refused") .. ":" .. tostring(r.reason)
+    ;
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const wf_idx = try s.start(try make_workflow(wf_id, "session:s1", "b3-wf", root, code));
+    const wf = s.actor.get(wf_idx);
+    try testing.expectEqual(run_module.State.done, wf.state);
+    try testing.expect(std.mem.startsWith(u8, wf.result, "refused:"));
+    // Worktree and untracked file must still exist.
+    try testing.expect(path_exists(io, dirty_file));
+}
+
+test "workflow cleanup B4: refuses kept-by-you, pending/waiting cleanup, and pending retry" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const db = rig.t.db;
+    const wf_id = "yw_wf_b4_0000001";
+
+    // 1. kept by you
+    var c_kept = try make_child("yw_ch_b4_kept001", wf_id, root, "", "", .done);
+    defer c_kept.deinit(gpa);
+    c_kept.cleanup = .done;
+    try c_kept.set(
+        gpa,
+        "cleanup_why",
+        run_module.CleanupWhy.KEPT ++ ": its worktrees and branches stay",
+    );
+    try workers_db.run_put(db, gpa, &c_kept, "session:s1", null);
+
+    // 2. cleanup waiting
+    var c_wait = try make_child("yw_ch_b4_wait001", wf_id, root, "", "", .done);
+    defer c_wait.deinit(gpa);
+    c_wait.cleanup = .waiting;
+    try workers_db.run_put(db, gpa, &c_wait, "session:s1", null);
+
+    // 3. cleanup approved (pending pool job)
+    var c_appr = try make_child("yw_ch_b4_appr001", wf_id, root, "", "", .done);
+    defer c_appr.deinit(gpa);
+    c_appr.cleanup = .approved;
+    try workers_db.run_put(db, gpa, &c_appr, "session:s1", null);
+
+    // 4. retry pending
+    var c_retry = try make_child("yw_ch_b4_rtry001", wf_id, root, "", "", .failed);
+    defer c_retry.deinit(gpa);
+    c_retry.retry_at = 200_000;
+    try workers_db.run_put(db, gpa, &c_retry, "session:s1", null);
+
+    const code =
+        \\local a = cleanup{run="yw_ch_b4_kept001"}
+        \\local b = cleanup{run="yw_ch_b4_wait001"}
+        \\local c = cleanup{run="yw_ch_b4_appr001"}
+        \\local d = cleanup{run="yw_ch_b4_rtry001"}
+        \\local r1 = (a.ok and "1" or "0") .. (b.ok and "1" or "0")
+        \\local r2 = (c.ok and "1" or "0") .. (d.ok and "1" or "0")
+        \\return r1 .. r2
+    ;
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const wf_idx = try s.start(try make_workflow(wf_id, "session:s1", "b4-wf", root, code));
+    const wf = s.actor.get(wf_idx);
+    try testing.expectEqual(run_module.State.done, wf.state);
+    try testing.expectEqualStrings("0000", wf.result);
+}
+
+test "workflow cleanup B5: db-loaded child keeps session and supervisor columns" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try init_git_repo(io, gpa, root);
+
+    const child_id = "yw_child_b5_0001";
+    const wt_path = try std.fs.path.join(
+        arena,
+        &.{ root, ".ymir", "local", "worktrees", child_id },
+    );
+    const branch = "ymir/yw_child_b5_0001";
+    try make_worktree_commit(io, gpa, root, wt_path, branch, "b5.txt", "ok\n");
+    try git_run(io, gpa, root, &.{ "merge", "--ff-only", branch });
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const db = rig.t.db;
+    const wf_id = "yw_wf_b5_0000001";
+
+    try created_paths.record(db, child_id, .worktree, wt_path, 10_000);
+    try created_paths.record(db, child_id, .branch, branch, 10_000);
+    var child = try make_child(child_id, wf_id, root, wt_path, branch, .done);
+    defer child.deinit(gpa);
+    try workers_db.run_put(db, gpa, &child, "session:keep_me", null);
+
+    const code =
+        \\local r = cleanup{run="yw_child_b5_0001"}
+        \\if not r.ok then error("cleanup failed: " .. tostring(r.reason)) end
+        \\return "ok"
+    ;
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const wf_idx = try s.start(try make_workflow(wf_id, "session:keep_me", "b5-wf", root, code));
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+
+    var stmt = try db.prepare("SELECT session, supervisor FROM run WHERE id = ?1");
+    defer stmt.finalize();
+    try stmt.bind_text(1, child_id);
+    try testing.expect(try stmt.step());
+    try testing.expectEqualStrings("session:keep_me", stmt.column_text(0));
+    try testing.expectEqualStrings("session:keep_me", stmt.column_text(1));
+}
+
+test "workflow cleanup N1: rebuild_worktree refuses existing target and outside-worktrees path" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try init_git_repo(io, gpa, root);
+
+    const child_id = "yw_child_n1_0001";
+    const wt_path = try std.fs.path.join(
+        arena,
+        &.{ root, ".ymir", "local", "worktrees", child_id },
+    );
+    const branch = "ymir/yw_child_n1_0001";
+    try make_worktree_commit(io, gpa, root, wt_path, branch, "n1.txt", "ok\n");
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const db = rig.t.db;
+    try branch_ledger.record_run_end(db, child_id, branch, "sha_n1", 1, 50_000);
+
+    // 1. Existing target_path inside worktrees dir must fail with TargetExists.
+    try testing.expectError(
+        error.TargetExists,
+        workflow_cleanup.rebuild_worktree(db, io, arena, root, child_id, wt_path, 100_000),
+    );
+
+    // 2. Remove original worktree so branch is free, then try rebuilding outside worktrees dir.
+    try git_run(io, gpa, root, &.{ "worktree", "remove", wt_path });
+    const outside_path = try std.fs.path.join(arena, &.{ root, "escaped_wt" });
+    try testing.expectError(
+        error.InvalidTarget,
+        workflow_cleanup.rebuild_worktree(db, io, arena, root, child_id, outside_path, 100_000),
+    );
+    try testing.expect(!path_exists(io, outside_path));
+
+    // 3. Traversal with `..` out of worktrees dir must also fail with InvalidTarget.
+    const traversal_path = try std.fs.path.join(
+        arena,
+        &.{ root, ".ymir", "local", "worktrees", "..", "escaped_2" },
+    );
+    try testing.expectError(
+        error.InvalidTarget,
+        workflow_cleanup.rebuild_worktree(db, io, arena, root, child_id, traversal_path, 100_000),
+    );
+}
+
+test "workflow cleanup N2: scratch deleteTree confined to run scratch root" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const child_id = "yw_child_n2_0001";
+    const inside_scratch = try paths.run_file(arena, .native, root, .scratch, child_id);
+    const outside_dir = try std.fs.path.join(arena, &.{ root, "outside_scratch" });
+    try Io.Dir.cwd().createDirPath(io, inside_scratch);
+    try Io.Dir.cwd().createDirPath(io, outside_dir);
+    const outside_file = try std.fs.path.join(arena, &.{ outside_dir, "stay.txt" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = outside_file, .data = "must stay" });
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const db = rig.t.db;
+    const wf_id = "yw_wf_n2_0000001";
+
+    try created_paths.record(db, child_id, .scratch, inside_scratch, 10_000);
+    try created_paths.record(db, child_id, .scratch, outside_dir, 10_000);
+    var child = try make_child(child_id, wf_id, root, "", "", .done);
+    defer child.deinit(gpa);
+    try workers_db.run_put(db, gpa, &child, "session:s1", null);
+
+    const code =
+        \\local r = cleanup{run="yw_child_n2_0001"}
+        \\if not r.ok then error("cleanup failed: " .. tostring(r.reason)) end
+        \\return tostring(#r.removed) .. ":" .. tostring(#r.kept)
+    ;
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const wf_idx = try s.start(try make_workflow(wf_id, "session:s1", "n2-wf", root, code));
+    const wf = s.actor.get(wf_idx);
+    try testing.expectEqual(run_module.State.done, wf.state);
+    try testing.expectEqualStrings("1:1", wf.result);
+    try testing.expect(!path_exists(io, inside_scratch));
+    try testing.expect(path_exists(io, outside_file));
+}
+
+test "workflow cleanup N4: refuses non-child and held_for_user child" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const db = rig.t.db;
+    const wf_id = "yw_wf_n4_0000001";
+
+    // 1. Run owned by a different parent.
+    var other = try make_child("yw_ch_n4_othr001", "yw_other_parent1", root, "", "", .done);
+    defer other.deinit(gpa);
+    try workers_db.run_put(db, gpa, &other, "session:s1", null);
+
+    // 2. Child with held_for_user disposition.
+    var held = try make_child("yw_ch_n4_held001", wf_id, root, "", "ymir/held_n4", .done);
+    defer held.deinit(gpa);
+    try workers_db.run_put(db, gpa, &held, "session:s1", null);
+    try branch_ledger.record_run_end(db, "yw_ch_n4_held001", "ymir/held_n4", "sha_n4", 1, 50_000);
+    try testing.expect(try branch_ledger.set_disposition(
+        db,
+        io,
+        "yw_ch_n4_held001",
+        .held_for_user,
+        "user",
+        "keep",
+        50_000,
+    ));
+
+    const code =
+        \\local a = cleanup{run="yw_ch_n4_othr001"}
+        \\local b = cleanup{run="yw_ch_n4_held001"}
+        \\return (a.ok and "ok" or a.reason) .. "|" .. (b.ok and "ok" or b.reason)
+    ;
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const wf_idx = try s.start(try make_workflow(wf_id, "session:s1", "n4-wf", root, code));
+    const wf = s.actor.get(wf_idx);
+    try testing.expectEqual(run_module.State.done, wf.state);
+    const expected = workflow_cleanup.REFUSE_NOT_CHILD ++ "|" ++ workflow_cleanup.REFUSE_HELD;
+    try testing.expectEqualStrings(expected, wf.result);
+}
+
+test "workflow retention N7: list_events filters out workflow_step rows" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const db = rig.t.db;
+    try branch_ledger.ensure(db);
+
+    const now_ms: i64 = 100 * std.time.ms_per_day;
+    const at_40d = now_ms - 40 * std.time.ms_per_day;
+
+    const wf_id = "yw_wf_n7_0000001";
+    var r = try make_workflow(wf_id, "session:s1", "n7-wf", root, "return 'ok'");
+    defer r.deinit(gpa);
+    r.state = .done;
+    r.ended_ms = at_40d;
+    r.told = true;
+    try workers_db.run_put(db, gpa, &r, "session:s1", null);
+    const s1 = try journal.journal_begin(db, wf_id, .start, "{\"task\":\"a\"}", at_40d);
+    try journal.journal_end(db, s1, .{ .done = "{\"run\":\"yw_c1\"}" }, at_40d + 10);
+    var mail_stmt = try db.prepare(
+        \\INSERT INTO mail (recipient, sender, run, kind, text, at, delivered, read, failed)
+        \\ VALUES ('session:s1', 'ymir', ?1, 'child_end', 'done', ?2, ?2, 1, '')
+    );
+    defer mail_stmt.finalize();
+    try mail_stmt.bind_text(1, wf_id);
+    try mail_stmt.bind_int(2, at_40d);
+    _ = try mail_stmt.step();
+
+    var actor: Actor = .init(gpa, .{});
+    defer actor.deinit();
+    _ = try lifetime.purge(db, arena, &actor, .{
+        .scope = .live,
+        .dry = false,
+        .now_ms = now_ms,
+        .folders = .{ .io = io, .root = root },
+        .retention_days = 30,
+    });
+
+    // Workflow prune event exists in branch_event, but list_events must NOT expose it as a branch.
+    try testing.expectEqual(@as(i64, 1), try count_branch_events_raw(db, wf_id));
+    const branch_events = try branch_ledger.list_events(db, arena, null);
+    for (branch_events) |ev| {
+        try testing.expect(!std.mem.eql(u8, ev.branch, branch_ledger.WORKFLOW_EVENT_BRANCH));
+    }
+    const wf_events = try branch_ledger.list_workflow_events(db, arena, wf_id);
+    try testing.expectEqual(@as(usize, 1), wf_events.len);
+    try testing.expectEqualStrings(branch_ledger.WORKFLOW_EVENT_BRANCH, wf_events[0].branch);
 }

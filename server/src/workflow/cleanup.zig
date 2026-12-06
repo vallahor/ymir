@@ -16,6 +16,7 @@ const artifacts = @import("../workers/cleanup_artifacts.zig");
 const branch_ledger = @import("../workers/branch_ledger.zig");
 const created_paths = @import("../workers/created_paths.zig");
 const prep_module = @import("../workers/prep.zig");
+const paths = @import("../platform/paths.zig");
 const journal = @import("journal.zig");
 const runtime = @import("runtime.zig");
 
@@ -25,6 +26,10 @@ const CallbackError = runtime.CallbackError;
 pub const REFUSE_MISSING_RUN = "cleanup refused: run id is required";
 pub const REFUSE_NOT_CHILD = "cleanup refused: run is not a child of this workflow";
 pub const REFUSE_LIVE = "cleanup refused: child run is still live";
+pub const REFUSE_RETRY_PENDING = "cleanup refused: child run has a retry pending";
+pub const REFUSE_KEPT = "cleanup refused: child run was kept by user";
+pub const REFUSE_CLEANUP_PENDING =
+    "cleanup refused: child cleanup is already pending or waiting";
 pub const REFUSE_HELD = "cleanup refused: child branch is held for user";
 pub const REFUSE_UNMERGED =
     "cleanup refused: child branch is not merged and not auto-prunable";
@@ -78,6 +83,20 @@ fn path_exists(io: Io, path: []const u8) bool {
     if (path.len == 0) return false;
     _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
     return true;
+}
+
+/// True when `candidate` resolves lexically inside `root_dir` (or equals it when `allow_equal`).
+fn is_under_root(
+    arena: Allocator,
+    candidate: []const u8,
+    root_dir: []const u8,
+    allow_equal: bool,
+) Allocator.Error!bool {
+    if (candidate.len == 0 or root_dir.len == 0) return false;
+    const c = try std.fs.path.resolve(arena, &.{candidate});
+    const r = try std.fs.path.resolve(arena, &.{root_dir});
+    if (allow_equal and std.mem.eql(u8, c, r)) return true;
+    return c.len > r.len and std.mem.startsWith(u8, c, r) and c[r.len] == std.fs.path.sep;
 }
 
 fn list_has(items: []const []const u8, target: []const u8) bool {
@@ -161,8 +180,26 @@ fn update_cleaned_run(
             });
         };
     }
-    workers_db.run_put(scheduler.db, gpa, &loaded, "", null) catch |err| {
-        std.log.warn("workflow cleanup: run_put {s} failed: {t}", .{ run_id, err });
+    const data = loaded.encode(gpa) catch |err| {
+        std.log.warn("workflow cleanup: encode {s} failed: {t}", .{ run_id, err });
+        return;
+    };
+    defer gpa.free(data);
+    var stmt = scheduler.db.prepare("UPDATE run SET data = ?2 WHERE id = ?1") catch |err| {
+        std.log.warn("workflow cleanup: prepare update {s} failed: {t}", .{ run_id, err });
+        return;
+    };
+    defer stmt.finalize();
+    stmt.bind_text(1, run_id) catch |err| {
+        std.log.warn("workflow cleanup: bind id {s} failed: {t}", .{ run_id, err });
+        return;
+    };
+    stmt.bind_text(2, data) catch |err| {
+        std.log.warn("workflow cleanup: bind data {s} failed: {t}", .{ run_id, err });
+        return;
+    };
+    _ = stmt.step() catch |err| {
+        std.log.warn("workflow cleanup: update data {s} failed: {t}", .{ run_id, err });
     };
 }
 
@@ -193,6 +230,15 @@ pub fn run_cleanup(
     if (!target.state.terminal()) {
         return refuse_outcome(arena, REFUSE_LIVE);
     }
+    if (target.retry_at != 0) {
+        return refuse_outcome(arena, REFUSE_RETRY_PENDING);
+    }
+    if (std.mem.startsWith(u8, target.cleanup_why, run_module.CleanupWhy.KEPT)) {
+        return refuse_outcome(arena, REFUSE_KEPT);
+    }
+    if (target.cleanup == .waiting or target.cleanup == .approved or target.cleanup == .asked) {
+        return refuse_outcome(arena, REFUSE_CLEANUP_PENDING);
+    }
 
     const project_root = if (ctx.project_root.len > 0) ctx.project_root else target.cwd;
     const open = created_paths.list_open(db, arena, run_id) catch |err| {
@@ -222,17 +268,16 @@ pub fn run_cleanup(
     const mem = try arena.alloc(u8, 64 * 1024);
 
     // Eligibility: merged into main/base OR branch ledger disposition is auto-prunable/abandoned.
-    var force_remove = false;
+    // A workflow never passes `--force` to `git worktree remove`: dirty trees always refuse.
+    var is_auto_prunable = false;
     var is_merged = false;
     if (ledger) |row| {
         if (row.disposition == .held_for_user) {
             return refuse_outcome(arena, REFUSE_HELD);
         } else if (row.disposition == .merged) {
             is_merged = true;
-            force_remove = false;
         } else if (row.disposition.auto_prunable()) {
-            is_merged = false;
-            force_remove = true;
+            is_auto_prunable = true;
         } else if (branch_for_check.len > 0) {
             const merged = cleanup_module.merged_of(
                 io,
@@ -243,7 +288,6 @@ pub fn run_cleanup(
             ) catch return refuse_outcome(arena, REFUSE_GIT);
             if (!merged) return refuse_outcome(arena, REFUSE_UNMERGED);
             is_merged = true;
-            force_remove = false;
         }
     } else if (branch_for_check.len > 0) {
         const merged = cleanup_module.merged_of(
@@ -255,7 +299,6 @@ pub fn run_cleanup(
         ) catch return refuse_outcome(arena, REFUSE_GIT);
         if (!merged) return refuse_outcome(arena, REFUSE_UNMERGED);
         is_merged = true;
-        force_remove = false;
     }
 
     var removed: std.ArrayList([]const u8) = .empty;
@@ -293,7 +336,7 @@ pub fn run_cleanup(
             bundle_path,
             bundle_opts,
             run_id,
-            force_remove,
+            false,
             &ev_moved,
         ) catch |err| {
             const msg = try std.fmt.allocPrint(arena, "cleanup refused: {t}", .{err});
@@ -307,6 +350,25 @@ pub fn run_cleanup(
             .removed => |branch_deleted| {
                 did_remove_wt = true;
                 did_remove_br = branch_deleted and br_row != null;
+                if (!did_remove_br and is_auto_prunable and br_row != null) {
+                    // Clean worktree was already removed without --force; delete the unmerged
+                    // auto-prunable branch ref after ensuring its verified bundle is on disk.
+                    if (branch_ledger.delete_branch_with_bundle(
+                        io,
+                        mem,
+                        project_root,
+                        br_name,
+                        bundle_path,
+                        bundle_opts,
+                        true,
+                    )) |_| {
+                        did_remove_br = true;
+                    } else |err| {
+                        std.log.warn("workflow cleanup: delete unmerged branch {s} failed: {t}", .{
+                            br_name, err,
+                        });
+                    }
+                }
 
                 if (ev_moved.created_run_folder) {
                     const dst = try std.fmt.allocPrint(
@@ -390,7 +452,7 @@ pub fn run_cleanup(
             br.path,
             bundle_path,
             bundle_opts,
-            force_remove,
+            is_auto_prunable,
         ) catch |err| {
             return refuse_outcome(arena, branch_ledger.bundle_refusal_text(err));
         };
@@ -428,6 +490,19 @@ pub fn run_cleanup(
                 try append_unique(arena, &kept, row.path);
             },
             .scratch => {
+                const run_scratch = paths.run_file(
+                    arena,
+                    .native,
+                    project_root,
+                    .scratch,
+                    run_id,
+                ) catch "";
+                if (run_scratch.len == 0 or
+                    !(try is_under_root(arena, row.path, run_scratch, true)))
+                {
+                    try append_unique(arena, &kept, row.path);
+                    continue;
+                }
                 Io.Dir.cwd().deleteTree(io, row.path) catch |err| {
                     std.log.warn("workflow cleanup: deleteTree scratch {s} failed: {t}", .{
                         row.path, err,
@@ -458,6 +533,8 @@ pub const RebuildError = error{
     NoSource,
     GitFailed,
     DirCreateFailed,
+    TargetExists,
+    InvalidTarget,
 };
 
 fn run_git_cmd(
@@ -490,6 +567,14 @@ pub fn rebuild_worktree(
     target_path: []const u8,
     now_ms: i64,
 ) RebuildError!void {
+    var wt_dir_buf: [prep_module.PATH_MAX + 32]u8 = undefined;
+    const worktrees_dir = cleanup_module.worktrees_of(&wt_dir_buf, project_root) orelse
+        return error.InvalidTarget;
+    if (!(try is_under_root(arena, target_path, worktrees_dir, false))) {
+        return error.InvalidTarget;
+    }
+    if (path_exists(io, target_path)) return error.TargetExists;
+
     const ledger = (branch_ledger.get(db, arena, run_id) catch return error.NoSource) orelse
         return error.NoSource;
     if (ledger.branch.len == 0) return error.NoSource;
