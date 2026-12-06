@@ -2640,6 +2640,8 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
     const gpa = scheduler.gpa;
     const owner = gpa.dupe(u8, scheduler.actor.get(index).id) catch return;
     defer gpa.free(owner);
+    const parent = gpa.dupe(u8, scheduler.actor.get(index).parent) catch return;
+    defer gpa.free(parent);
     const code = gpa.dupe(u8, scheduler.actor.get(index).workflow_code) catch return;
     defer gpa.free(code);
     const args_json = gpa.dupe(u8, scheduler.actor.get(index).workflow_args) catch return;
@@ -2656,6 +2658,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
     const Ctx = struct {
         scheduler: *Scheduler,
         owner: []const u8,
+        parent: []const u8,
         cwd: []const u8,
         policy: []const u8,
         skills: []const u8,
@@ -2808,11 +2811,60 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             }
             return list.items;
         }
+
+        fn send_decide(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            text: []const u8,
+        ) workflow_runtime.CallbackError!i64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const recipient = if (self.parent.len > 0) self.parent else cleanup_module.PERSON;
+            return db_module.mail_send(self.scheduler.db, .{
+                .event_kind = .call,
+                .priority = .interrupt,
+                .sender = self.owner,
+                .recipient = recipient,
+                .text = text,
+                .call = true,
+            }, self.scheduler.clock.wall_ms()) catch |e| return map_err(e);
+        }
+
+        fn lookup_reply(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            call_id: i64,
+        ) workflow_runtime.CallbackError!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const ans_id = (db_module.answer_of(self.scheduler.db, call_id) catch |e|
+                return map_err(e)) orelse return null;
+            var mail = (db_module.mail_get(self.scheduler.db, self.scheduler.gpa, ans_id) catch |e|
+                return map_err(e)) orelse return null;
+            defer mail.deinit(self.scheduler.gpa);
+            db_module.mail_mark(self.scheduler.db, ans_id) catch |e| return map_err(e);
+            return try arena.dupe(u8, mail.text);
+        }
+
+        fn find_call(
+            raw: *anyopaque,
+            text: []const u8,
+        ) workflow_runtime.CallbackError!?i64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var stmt = self.scheduler.db.prepare(
+                "SELECT id FROM mail WHERE sender = ?1 AND call = 1 AND text = ?2 " ++
+                    "ORDER BY id DESC LIMIT 1",
+            ) catch |e| return map_err(e);
+            defer stmt.finalize();
+            stmt.bind_text(1, self.owner) catch |e| return map_err(e);
+            stmt.bind_text(2, text) catch |e| return map_err(e);
+            if (!(stmt.step() catch |e| return map_err(e))) return null;
+            return stmt.column_int(0);
+        }
     };
 
     var ctx: Ctx = .{
         .scheduler = scheduler,
         .owner = owner,
+        .parent = parent,
         .cwd = cwd,
         .policy = policy,
         .skills = skills,
@@ -2830,6 +2882,9 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             .lookup_child = Ctx.lookup_child,
             .list_children = Ctx.list_children,
             .read_mail = Ctx.read_mail,
+            .send_decide = Ctx.send_decide,
+            .lookup_reply = Ctx.lookup_reply,
+            .find_call = Ctx.find_call,
         },
     }) catch |err| {
         var buf: [96]u8 = undefined;
@@ -2881,9 +2936,115 @@ fn wake_ready_workflows(scheduler: *Scheduler, effects: *Effects) Error!void {
                     try scheduler.actor.wake(idx, .children_ended, effects);
                 }
             },
+            .reply => {
+                if (std.fmt.parseInt(i64, run.wait_arg, 10)) |call_id| {
+                    if (try db_module.answer_of(scheduler.db, call_id) != null) {
+                        const arg_copy = try scheduler.gpa.dupe(u8, run.wait_arg);
+                        defer scheduler.gpa.free(arg_copy);
+                        try scheduler.actor.wake(idx, .{ .answer = arg_copy }, effects);
+                    }
+                } else |_| {}
+            },
             else => {},
         }
     }
+}
+
+/// Validates `new_code` against the workflow's journal via a side-effect-free dry replay.
+/// On match, replaces `workflow_code`, persists it, and resumes the workflow; returns `null`.
+/// On mismatch or error, leaves the workflow unchanged and returns the refusal text.
+pub fn patch_workflow(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    index: u32,
+    new_code: []const u8,
+) Error!?[]const u8 {
+    const gpa = scheduler.gpa;
+    const run = scheduler.actor.get(index);
+    const owner = try gpa.dupe(u8, run.id);
+    defer gpa.free(owner);
+    const args_json = try gpa.dupe(u8, run.workflow_args);
+    defer gpa.free(args_json);
+
+    const DryCtx = struct {
+        scheduler: *Scheduler,
+        owner: []const u8,
+
+        fn no_start(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: workflow_runtime.ChildSpec,
+        ) workflow_runtime.CallbackError!workflow_runtime.StartResult {
+            return .{ .refused = "dry replay forbids effects" };
+        }
+        fn no_lookup(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) workflow_runtime.CallbackError!?workflow_runtime.ChildStatus {
+            return null;
+        }
+        fn no_list(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) workflow_runtime.CallbackError![]const workflow_runtime.ChildStatus {
+            return &.{};
+        }
+        fn read_mail(
+            raw: *anyopaque,
+            mail_arena: std.mem.Allocator,
+        ) workflow_runtime.CallbackError![]const workflow_runtime.MailItem {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var stmt = self.scheduler.db.prepare(
+                "SELECT id, sender, text, coalesce(kind, ''), coalesce(run, ''), at " ++
+                    "FROM mail WHERE recipient = ?1 ORDER BY id ASC LIMIT 256",
+            ) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.Failed;
+            defer stmt.finalize();
+            stmt.bind_text(1, self.owner) catch |e|
+                return if (e == error.OutOfMemory) error.OutOfMemory else error.Failed;
+            var list: std.ArrayList(workflow_runtime.MailItem) = .empty;
+            while (stmt.step() catch |e|
+                return if (e == error.OutOfMemory) error.OutOfMemory else error.Failed)
+            {
+                try list.append(mail_arena, .{
+                    .id = stmt.column_int(0),
+                    .sender = try mail_arena.dupe(u8, stmt.column_text(1)),
+                    .text = try mail_arena.dupe(u8, stmt.column_text(2)),
+                    .kind = try mail_arena.dupe(u8, stmt.column_text(3)),
+                    .run = try mail_arena.dupe(u8, stmt.column_text(4)),
+                    .at = stmt.column_int(5),
+                });
+            }
+            return list.items;
+        }
+    };
+
+    var ctx: DryCtx = .{ .scheduler = scheduler, .owner = owner };
+    var dry = try workflow_runtime.dry_replay(gpa, .{
+        .db = scheduler.db,
+        .owner = owner,
+        .code = new_code,
+        .args_json = args_json,
+        .now_ms = scheduler.clock.wall_ms(),
+        .callbacks = .{
+            .ctx = &ctx,
+            .start_child = DryCtx.no_start,
+            .lookup_child = DryCtx.no_lookup,
+            .list_children = DryCtx.no_list,
+            .read_mail = DryCtx.read_mail,
+        },
+    });
+    defer dry.deinit(gpa);
+
+    switch (dry) {
+        .refused => |why| return try arena.dupe(u8, why),
+        .ok => {},
+    }
+
+    try scheduler.actor.get(index).set(gpa, "workflow_code", new_code);
+    try scheduler.persist(index);
+    try scheduler.send(.{ .@"resume" = .{ .run = index, .text = "patch" } });
+    return null;
 }
 
 /// Adopts each live row (`queued`, `running`, `sleeping`) that no entry holds: an entry

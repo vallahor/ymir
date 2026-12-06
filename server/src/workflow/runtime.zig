@@ -96,6 +96,20 @@ pub const Callbacks = struct {
         ctx: *anyopaque,
         arena: Allocator,
     ) CallbackError![]const MailItem,
+    send_decide: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        text: []const u8,
+    ) CallbackError!i64 = null,
+    lookup_reply: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        call_id: i64,
+    ) CallbackError!?[]const u8 = null,
+    find_call: ?*const fn (
+        ctx: *anyopaque,
+        text: []const u8,
+    ) CallbackError!?i64 = null,
 };
 
 pub const Wait = struct {
@@ -119,6 +133,19 @@ pub const Result = union(enum) {
     }
 };
 
+pub const DryResult = union(enum) {
+    ok,
+    refused: []u8,
+
+    pub fn deinit(res: *DryResult, gpa: Allocator) void {
+        switch (res.*) {
+            .ok => {},
+            .refused => |s| gpa.free(s),
+        }
+        res.* = undefined;
+    }
+};
+
 pub const Options = struct {
     db: Db,
     owner: []const u8,
@@ -129,6 +156,7 @@ pub const Options = struct {
     verbs: []const VerbHandler = &.{},
     step_budget: u64 = STEP_BUDGET,
     mem_limit: usize = MEM_LIMIT,
+    dry_run: bool = false,
 };
 
 const Runtime = struct {
@@ -138,6 +166,7 @@ const Runtime = struct {
     cursor: usize = 0,
     stop_checks: u64 = 0,
     budget_hit: bool = false,
+    dry_matched: bool = false,
     suspend_wait: ?Wait = null,
     divergence: ?[]u8 = null,
     result_text: std.ArrayList(u8) = .empty,
@@ -173,6 +202,12 @@ const Runtime = struct {
         return lua_eval.throw(ev, "workflow suspended");
     }
 
+    fn trigger_dry_matched(rt: *Runtime, ev: *Eval) LuaError {
+        rt.dry_matched = true;
+        ev.stopped = true;
+        return lua_eval.throw(ev, "workflow dry replay matched");
+    }
+
     fn trigger_divergence(
         rt: *Runtime,
         ev: *Eval,
@@ -180,15 +215,54 @@ const Runtime = struct {
         have: journal.Verb,
         called: journal.Verb,
     ) LuaError {
-        if (rt.divergence) |old| rt.gpa.free(old);
-        rt.divergence = try std.fmt.allocPrint(
+        const div_msg = try std.fmt.allocPrint(
             rt.gpa,
             "workflow: the replay diverged at step {d}: " ++
                 "the journal has {s} and the program called {s}",
             .{ step_n, @tagName(have), @tagName(called) },
         );
+        if (!rt.opts.dry_run) {
+            if (rt.opts.callbacks.send_decide) |send_decide| {
+                const call_text = try std.fmt.allocPrint(
+                    ev.arena,
+                    "{s}\nOptions: patch / cancel",
+                    .{div_msg},
+                );
+                const existing_id: ?i64 = if (rt.opts.callbacks.find_call) |find_call|
+                    find_call(rt.opts.callbacks.ctx, call_text) catch null
+                else
+                    null;
+                if (existing_id) |call_id| {
+                    const reply: ?[]const u8 = if (rt.opts.callbacks.lookup_reply) |lookup|
+                        lookup(rt.opts.callbacks.ctx, ev.arena, call_id) catch null
+                    else
+                        null;
+                    if (reply) |ans| {
+                        const trimmed = std.mem.trim(u8, ans, " \t\r\n");
+                        if (std.ascii.eqlIgnoreCase(trimmed, "cancel")) {
+                            if (rt.divergence) |old| rt.gpa.free(old);
+                            rt.divergence = div_msg;
+                            ev.stopped = true;
+                            return lua_eval.throw(ev, div_msg);
+                        }
+                    }
+                    rt.gpa.free(div_msg);
+                    var id_buf: [32]u8 = undefined;
+                    const id_str = std.fmt.bufPrint(&id_buf, "{d}", .{call_id}) catch unreachable;
+                    return rt.trigger_suspend(ev, .reply, id_str, 0);
+                }
+                if (send_decide(rt.opts.callbacks.ctx, ev.arena, call_text)) |call_id| {
+                    rt.gpa.free(div_msg);
+                    var id_buf: [32]u8 = undefined;
+                    const id_str = std.fmt.bufPrint(&id_buf, "{d}", .{call_id}) catch unreachable;
+                    return rt.trigger_suspend(ev, .reply, id_str, 0);
+                } else |_| {}
+            }
+        }
+        if (rt.divergence) |old| rt.gpa.free(old);
+        rt.divergence = div_msg;
         ev.stopped = true;
-        return lua_eval.throw(ev, rt.divergence.?);
+        return lua_eval.throw(ev, div_msg);
     }
 
     /// Checks or begins step `cursor + 1`. Returns the existing step if replaying, or the newly
@@ -211,6 +285,7 @@ const Runtime = struct {
             rt.cursor += 1;
             return .{ .existing = existing };
         }
+        if (rt.opts.dry_run) return rt.trigger_dry_matched(ev);
 
         const ref = journal.journal_begin(
             rt.opts.db,
@@ -254,7 +329,7 @@ fn host_out(ctx: *anyopaque, kind: lua_host.Kind, text: []const u8) std.Io.Write
 
 fn host_stop(ctx: *anyopaque) bool {
     const rt: *Runtime = @ptrCast(@alignCast(ctx));
-    if (rt.suspend_wait != null or rt.divergence != null) return true;
+    if (rt.suspend_wait != null or rt.divergence != null or rt.dry_matched) return true;
     rt.stop_checks += 1;
     if (rt.stop_checks * lua_eval.STOP_EVERY >= rt.opts.step_budget) {
         rt.budget_hit = true;
@@ -313,10 +388,13 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]
                 const res = try decode_json_value(ev, step.result orelse "{}");
                 return lua_lib.ret1(ev, res);
             },
-            .pending, .running => .{
-                .{ .run = rt.opts.owner, .n = step.n },
-                step.attempt,
-                step.child,
+            .pending, .running => blk: {
+                if (rt.opts.dry_run) return rt.trigger_dry_matched(ev);
+                break :blk .{
+                    .{ .run = rt.opts.owner, .n = step.n },
+                    step.attempt,
+                    step.child,
+                };
             },
         },
         .created => |r| .{ r, 1, "" },
@@ -391,7 +469,10 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
                 const res = try decode_json_value(ev, step.result orelse "{}");
                 return lua_lib.ret1(ev, res);
             },
-            .pending, .running => .{ .run = rt.opts.owner, .n = step.n },
+            .pending, .running => blk: {
+                if (rt.opts.dry_run) return rt.trigger_dry_matched(ev);
+                break :blk .{ .run = rt.opts.owner, .n = step.n };
+            },
         },
         .created => |r| r,
     };
@@ -502,7 +583,10 @@ fn binding_sleep(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Val
                 const res = try decode_json_value(ev, step.result orelse "{}");
                 return lua_lib.ret1(ev, res);
             },
-            .pending, .running => .{ .{ .run = rt.opts.owner, .n = step.n }, step.created },
+            .pending, .running => blk: {
+                if (rt.opts.dry_run) return rt.trigger_dry_matched(ev);
+                break :blk .{ .{ .run = rt.opts.owner, .n = step.n }, step.created };
+            },
         },
         .created => |r| .{ r, rt.opts.now_ms },
     };
@@ -521,6 +605,92 @@ fn binding_sleep(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Val
         return lua_eval.throw(ev, try ev.arena.print("workflow journal_end error: {t}", .{err}));
     };
     return lua_lib.ret1(ev, try decode_json_value(ev, result_json));
+}
+
+fn binding_decide(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Value {
+    const rt = get_rt(ev);
+    const tbl = try lua_lib.check_table(ev, args, 0, "decide");
+    const question = field_str(ev, tbl, "question");
+    if (question.len == 0) return lua_eval.throw(ev, "decide: question is required");
+
+    var options: std.ArrayList([]const u8) = .empty;
+    const opts_val = lua_value.raw_get_str(&ev.o, tbl, "options");
+    if (opts_val.kind != .nil) {
+        if (opts_val.kind != .table) {
+            return lua_eval.throw(ev, "decide: options must be a list of strings");
+        }
+        var idx: i64 = 1;
+        while (idx <= RUNS_ARG_MAX) : (idx += 1) {
+            const item = lua_value.raw_get(&ev.o, opts_val.u.t, lua_value.int_value(idx));
+            if (item.kind == .nil) break;
+            if (item.kind != .string) {
+                return lua_eval.throw(ev, "decide: options must be a list of strings");
+            }
+            try options.append(ev.arena, lua_value.as_str(&ev.o, item));
+        }
+    }
+
+    const input_json = try encode_input(ev, args);
+    const step_choice = try rt.next_step(ev, .decide, input_json);
+
+    const DecideStep = struct { journal.StepRef, []const u8 };
+    const ref, const existing_call = @as(DecideStep, switch (step_choice) {
+        .existing => |step| switch (step.state) {
+            .done, .failed => {
+                const res = try decode_json_value(ev, step.result orelse "\"\"");
+                return lua_lib.ret1(ev, res);
+            },
+            .pending, .running => blk: {
+                if (rt.opts.dry_run) return rt.trigger_dry_matched(ev);
+                break :blk .{ .{ .run = rt.opts.owner, .n = step.n }, step.child };
+            },
+        },
+        .created => |r| .{ r, "" },
+    });
+
+    if (existing_call.len > 0) {
+        const call_id = std.fmt.parseInt(i64, existing_call, 10) catch {
+            return lua_eval.throw(ev, "decide: invalid stored call id");
+        };
+        const lookup = rt.opts.callbacks.lookup_reply orelse {
+            return lua_eval.throw(ev, "decide: reply lookup unavailable");
+        };
+        const answer = lookup(rt.opts.callbacks.ctx, ev.arena, call_id) catch |err| {
+            return lua_eval.throw(ev, try ev.arena.print("decide reply lookup failed: {t}", .{err}));
+        };
+        if (answer) |ans| {
+            const result_json = try std.json.Stringify.valueAlloc(ev.arena, ans, .{});
+            journal.journal_end(rt.opts.db, ref, .{ .done = result_json }, rt.opts.now_ms) catch |err| {
+                return lua_eval.throw(ev, try ev.arena.print("workflow journal_end error: {t}", .{err}));
+            };
+            return lua_lib.ret1(ev, try lua_value.str_copy(&ev.o, ev.arena, ans));
+        }
+        return rt.trigger_suspend(ev, .reply, existing_call, 0);
+    }
+
+    const send_decide = rt.opts.callbacks.send_decide orelse {
+        return lua_eval.throw(ev, "decide: mail callback unavailable");
+    };
+    const call_text = blk: {
+        if (options.items.len == 0) break :blk question;
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(ev.arena, question);
+        try out.appendSlice(ev.arena, "\nOptions: ");
+        for (options.items, 0..) |opt, i| {
+            if (i > 0) try out.appendSlice(ev.arena, " / ");
+            try out.appendSlice(ev.arena, opt);
+        }
+        break :blk out.items;
+    };
+    const call_id = send_decide(rt.opts.callbacks.ctx, ev.arena, call_text) catch |err| {
+        return lua_eval.throw(ev, try ev.arena.print("decide mail failed: {t}", .{err}));
+    };
+    var id_buf: [32]u8 = undefined;
+    const id_str = std.fmt.bufPrint(&id_buf, "{d}", .{call_id}) catch unreachable;
+    journal.journal_child(rt.opts.db, ref, id_str) catch |err| {
+        return lua_eval.throw(ev, try ev.arena.print("workflow journal_child error: {t}", .{err}));
+    };
+    return rt.trigger_suspend(ev, .reply, id_str, 0);
 }
 
 fn binding_state_mail(ev: *Eval, _: []const Value, _: FuncId) LuaError![]const Value {
@@ -566,6 +736,7 @@ fn binding_pluggable_verb(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
                 return lua_lib.ret1(ev, res);
             },
             .pending, .running => blk: {
+                if (rt.opts.dry_run) return rt.trigger_dry_matched(ev);
                 const r: journal.StepRef = .{ .run = rt.opts.owner, .n = step.n };
                 if (step.attempt >= MAX_ATTEMPTS) {
                     const fail_json =
@@ -638,9 +809,10 @@ fn setup_env(ev: *Eval) LuaError!void {
     try lua_lib.set_fn(ev, subagent, "start", binding_subagent_start);
     try lua_value.raw_set_str(&ev.o, ev.arena, g, "subagent", lua_value.table_value(subagent));
 
-    // wait and sleep globals
+    // wait, sleep, and decide globals
     try lua_lib.set_fn(ev, g, "wait", binding_wait);
     try lua_lib.set_fn(ev, g, "sleep", binding_sleep);
+    try lua_lib.set_fn(ev, g, "decide", binding_decide);
 
     // state table (read-only readers, not journaled)
     const state_tbl = try lua_value.new_table(&ev.o, ev.arena, 0, .none);
@@ -708,4 +880,63 @@ pub fn replay(gpa: Allocator, opts: Options) error{OutOfMemory}!Result {
             if (rt.err_text.items.len > 0) rt.err_text.items else "workflow failed",
         ) },
     };
+}
+
+/// Dry-replays `opts.code` against the existing journal with no side effects.
+/// Returns `.ok` when the program matches the entire journaled prefix; otherwise returns
+/// `.refused` naming the first differing step (or the error).
+pub fn dry_replay(gpa: Allocator, opts: Options) error{OutOfMemory}!DryResult {
+    var step_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer step_arena.deinit();
+    const steps = journal.journal_load(opts.db, step_arena.allocator(), opts.owner) catch |err| {
+        const msg = try std.fmt.allocPrint(gpa, "workflow journal load failed: {t}", .{err});
+        return .{ .refused = msg };
+    };
+
+    var dry_opts = opts;
+    dry_opts.dry_run = true;
+    var rt: Runtime = .{
+        .gpa = gpa,
+        .opts = dry_opts,
+        .steps = steps,
+    };
+    defer rt.deinit();
+
+    const end = lua_engine.run(gpa, rt.host(), opts.code, .{
+        .chunk = "=workflow",
+        .mem_limit = opts.mem_limit,
+        .setup = setup_env,
+        .lib_ctx = &rt,
+        .prelude_sites = false,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            const msg = try std.fmt.allocPrint(gpa, "workflow runtime error: {t}", .{err});
+            return .{ .refused = msg };
+        },
+    };
+
+    if (rt.divergence) |msg| {
+        rt.divergence = null;
+        return .{ .refused = msg };
+    }
+    if (rt.dry_matched) return .ok;
+    if (rt.budget_hit) return .{ .refused = try gpa.dupe(u8, BUDGET_TEXT) };
+    if (end != .done) {
+        return .{ .refused = try gpa.dupe(
+            u8,
+            if (rt.err_text.items.len > 0) rt.err_text.items else "workflow failed",
+        ) };
+    }
+    if (rt.cursor < rt.steps.len) {
+        const step_n: u32 = @intCast(rt.cursor + 1);
+        const msg = try std.fmt.allocPrint(
+            gpa,
+            "workflow: the replay diverged at step {d}: " ++
+                "the journal has {s} and the program called end",
+            .{ step_n, @tagName(rt.steps[rt.cursor].verb) },
+        );
+        return .{ .refused = msg };
+    }
+    return .ok;
 }

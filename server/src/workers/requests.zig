@@ -32,6 +32,7 @@ pub const Kind = enum {
     cancel,
     pause,
     @"resume",
+    workflow_patch,
     cleanup,
     report,
     model,
@@ -393,6 +394,30 @@ fn handle(
                 },
                 else => unreachable,
             }
+            const resolved_id = try arena.dupe(u8, scheduler.actor.get(index).id);
+            return .{ .ok = true, .id = resolved_id };
+        },
+        .workflow_patch => {
+            const person = std.mem.eql(u8, sender, cleanup.PERSON);
+            const index = (try scheduler.find_workflow_ref(arena, sender, request.id)) orelse
+                return .{ .ok = false, .@"error" = "no such run" };
+            if (!person and !try scheduler.commands(arena, sender, scheduler.actor.get(index).id)) {
+                return .{ .ok = false, .@"error" = "no such run" };
+            }
+            if (request.text.len == 0) {
+                return .{ .ok = false, .@"error" = "workflow.patch: code must be a non-empty string" };
+            }
+            if (request.text.len > run_module.WORKFLOW_CODE_MAX) {
+                return .{ .ok = false, .@"error" = "workflow.patch: code exceeds 64 KiB cap" };
+            }
+            const refusal = scheduler.patch_workflow(arena, index, request.text) catch |err| switch (err) {
+                error.CleanupBusy => return .{
+                    .ok = false,
+                    .@"error" = Scheduler.CLEANUP_BUSY,
+                },
+                else => |rest| return rest,
+            };
+            if (refusal) |why| return .{ .ok = false, .@"error" = why };
             const resolved_id = try arena.dupe(u8, scheduler.actor.get(index).id);
             return .{ .ok = true, .id = resolved_id };
         },

@@ -8276,7 +8276,7 @@ fn native_workflow(
 const WorkflowAction = @import("../workflow/root.zig").WorkflowAction;
 
 /// Coordination route for `workflow.run{code=, name=?, args=?}`, `workflow.resume{ref=}`,
-/// and native `workflow{action="run"|"resume", ...}`.
+/// `workflow.patch{run=, code=}`, and native `workflow{action="run"|"resume"|"patch", ...}`.
 pub fn workflow_call(
     coordination: *Coordination,
     arena: Allocator,
@@ -8301,7 +8301,7 @@ pub fn workflow_call(
     };
     const obj = parsed.object;
     const action_val = obj.get("action") orelse return .{
-        .text = "workflow: action is required (run or resume)",
+        .text = "workflow: action is required (run, resume, or patch)",
         .failed = true,
     };
     if (action_val != .string) return .{
@@ -8309,7 +8309,7 @@ pub fn workflow_call(
         .failed = true,
     };
     const action = std.meta.stringToEnum(WorkflowAction, action_val.string) orelse return .{
-        .text = "workflow: action must be run or resume",
+        .text = "workflow: action must be run, resume, or patch",
         .failed = true,
     };
 
@@ -8445,6 +8445,55 @@ pub fn workflow_call(
             }
             const run_id = if (reply.id.len > 0) reply.id else ref_val.string;
             const receipt = try arena.print("Resumed {s}.", .{run_id});
+            const details = try std.json.Stringify.valueAlloc(
+                arena,
+                .{ .run = run_id, .text = receipt },
+                .{},
+            );
+            return .{ .text = receipt, .details_json = details };
+        },
+        .patch => {
+            const run_val = obj.get("run") orelse return .{
+                .text = "workflow.patch: run is required",
+                .failed = true,
+            };
+            if (run_val != .string or run_val.string.len == 0) return .{
+                .text = "workflow.patch: run must be a non-empty string",
+                .failed = true,
+            };
+            const code_val = obj.get("code") orelse return .{
+                .text = "workflow.patch: code is required",
+                .failed = true,
+            };
+            if (code_val != .string or code_val.string.len == 0) return .{
+                .text = "workflow.patch: code must be a non-empty string",
+                .failed = true,
+            };
+            if (code_val.string.len > run_module.WORKFLOW_CODE_MAX) return .{
+                .text = "workflow.patch: code exceeds 64 KiB cap",
+                .failed = true,
+            };
+            const reply = request(coordination, arena, .{
+                .kind = .workflow_patch,
+                .id = run_val.string,
+                .text = code_val.string,
+            }) catch |err| {
+                return .{
+                    .text = try arena.print("workflow.patch failed: {t}", .{err}),
+                    .failed = true,
+                };
+            };
+            if (!reply.ok) {
+                return .{
+                    .text = if (reply.@"error".len > 0)
+                        reply.@"error"
+                    else
+                        "workflow.patch refused",
+                    .failed = true,
+                };
+            }
+            const run_id = if (reply.id.len > 0) reply.id else run_val.string;
+            const receipt = try arena.print("Patched and resumed {s}.", .{run_id});
             const details = try std.json.Stringify.valueAlloc(
                 arena,
                 .{ .run = run_id, .text = receipt },
@@ -16760,6 +16809,12 @@ test "runner coordination: workflow_call copies policy chain and enforces role g
         const r2 = try blocked.workflow_call(arena, "{\"action\":\"resume\",\"ref\":\"w\"}");
         try testing.expect(r2.failed);
         try testing.expectEqualStrings(case[1], r2.text);
+        const r3 = try blocked.workflow_call(
+            arena,
+            "{\"action\":\"patch\",\"run\":\"w\",\"code\":\"return 1\"}",
+        );
+        try testing.expect(r3.failed);
+        try testing.expectEqualStrings(case[1], r3.text);
     }
 
     // 2. Caller under a deny rule starts a workflow; both workflow and its child carry the rule.

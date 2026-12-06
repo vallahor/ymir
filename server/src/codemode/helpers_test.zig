@@ -3095,6 +3095,18 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "workflow {\"action\":\"resume\",\"ref\":\"deploy\"}",
         desk.seen,
     );
+    const wf_patch = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "local r = workflow.patch{run='deploy', code='return 2'} return r.id",
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(!wf_patch.failed);
+    try testing.expectEqualStrings(
+        "workflow {\"action\":\"patch\",\"code\":\"return 2\",\"run\":\"deploy\"}",
+        desk.seen,
+    );
 }
 
 test "codemode helpers: worker look checks its arguments and returns data or raises" {
