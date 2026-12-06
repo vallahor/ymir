@@ -543,6 +543,19 @@ test "worker confinement: own run folder is writable; other runs and main checko
     try testing.expectEqual(policy_module.Decision.deny, prefix_v.decision);
     try testing.expectEqualStrings(expected_why, prefix_v.why);
 
+    // Prefix-adjacent names around `out` (runs/<id>/out2, runs/<id>out) are refused.
+    for ([_][]const u8{
+        try std.fs.path.join(arena, &.{ own_run, "out2" }),
+        try std.fs.path.join(arena, &.{ own_run, "out2", "x.md" }),
+        try std.fs.path.join(arena, &.{ project, ".ymir/local/runs/yw_ownout" }),
+        try std.fs.path.join(arena, &.{ project, ".ymir/local/runs/yw_ownout", "x.md" }),
+    }) |bad_out| {
+        const v = decide(&policy, .file_write, bad_out);
+        try testing.expectEqual(policy_module.Decision.deny, v.decision);
+        try testing.expectEqual(policy_module.Layer.role, v.layer);
+        try testing.expectEqualStrings(expected_why, v.why);
+    }
+
     const main_file = try std.fs.path.join(arena, &.{ project, "src/main.zig" });
     const main_v = decide(&policy, .file_write, main_file);
     try testing.expectEqual(policy_module.Decision.deny, main_v.decision);

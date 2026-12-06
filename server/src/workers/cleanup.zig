@@ -1079,8 +1079,9 @@ fn remove_retained(job: *Job) void {
 const EVIDENCE_DEPTH_MAX: u32 = 32;
 const EVIDENCE_ENTRIES_MAX: u32 = 4096;
 
-/// Moves `<worktree>/.ymir/local/runs/<run_id>/` into `<project_root>/.ymir/local/runs/<run_id>/`
-/// before the worktree is removed. Never follows symlinks and never overwrites an existing file.
+/// Moves `<worktree>/.ymir/local/runs/<run_id>/` into
+/// `<project_root>/.ymir/local/runs/<run_id>/out/` before the worktree is removed.
+/// Never follows symlinks and never overwrites an existing file.
 const EvidenceMoveError = error{
     BadName,
     NameTooLong,
@@ -1108,11 +1109,11 @@ fn move_run_evidence(
     }
     if (std.mem.eql(u8, project_root, worktree_path)) return;
     var src_buf: [prep_module.PATH_MAX + 128]u8 = undefined;
-    var dst_buf: [prep_module.PATH_MAX + 128]u8 = undefined;
+    var run_dst_buf: [prep_module.PATH_MAX + 128]u8 = undefined;
     const src = std.mem.print(&src_buf, "{s}/.ymir/local/runs/{s}", .{
         worktree_path, run_id,
     }) catch return error.NameTooLong;
-    const dst = std.mem.print(&dst_buf, "{s}/.ymir/local/runs/{s}", .{
+    const run_dst = std.mem.print(&run_dst_buf, "{s}/.ymir/local/runs/{s}", .{
         project_root, run_id,
     }) catch return error.NameTooLong;
     const no_follow: Io.Dir.StatFileOptions = .{ .follow_symlinks = false };
@@ -1123,11 +1124,19 @@ fn move_run_evidence(
     if (stat.kind != .directory) return error.NotDir;
     var src_dir = try Io.Dir.cwd().openDir(io, src, .{ .iterate = true, .follow_symlinks = false });
     defer src_dir.close(io);
-    try Io.Dir.cwd().createDirPath(io, dst);
-    const dst_stat = try Io.Dir.cwd().statFile(io, dst, .{ .follow_symlinks = false });
-    if (dst_stat.kind != .directory) return error.NotDir;
+    try Io.Dir.cwd().createDirPath(io, run_dst);
+    const run_dst_stat = try Io.Dir.cwd().statFile(io, run_dst, no_follow);
+    if (run_dst_stat.kind != .directory) return error.NotDir;
     const dst_open: Io.Dir.OpenOptions = .{ .iterate = false, .follow_symlinks = false };
-    var dst_dir = try Io.Dir.cwd().openDir(io, dst, dst_open);
+    var run_dst_dir = try Io.Dir.cwd().openDir(io, run_dst, dst_open);
+    defer run_dst_dir.close(io);
+    run_dst_dir.createDir(io, "out", .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    const out_stat = try run_dst_dir.statFile(io, "out", no_follow);
+    if (out_stat.kind != .directory) return error.NotDir;
+    var dst_dir = try run_dst_dir.openDir(io, "out", dst_open);
     defer dst_dir.close(io);
     try move_dir_entries(io, src_dir, dst_dir, 0);
     // Remove the now-empty source folder and empty `.ymir/local/runs`, `.ymir/local`, `.ymir`.
@@ -2448,7 +2457,7 @@ test "workers cleanup: the regenerable folders of a merged tree go with a marker
     for (cases) |case| try data_case(io, memory, case);
 }
 
-test "workers cleanup: moving run evidence preserves runs/<id>/red.log after worktree removal" {
+test "workers cleanup: moving run evidence preserves runs/<id>/out/red.log after worktree removal" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2493,7 +2502,7 @@ test "workers cleanup: moving run evidence preserves runs/<id>/red.log after wor
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, wt_path, .{}));
     const moved = try tmp.dir.readFileAlloc(
         io,
-        ".ymir/local/runs/yw_ev1/red.log",
+        ".ymir/local/runs/yw_ev1/out/red.log",
         testing.allocator,
         .limited(1024),
     );
@@ -2558,4 +2567,83 @@ test "workers cleanup: evidence move failure keeps the worktree and reports it" 
     );
     defer testing.allocator.free(kept);
     try testing.expectEqualStrings("must-not-be-lost\n", kept);
+}
+
+test "workers cleanup: evidence move lands under out/ and never populates top-level host files" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const memory = try testing.allocator.alloc(u8, JOB_MEMORY);
+    defer testing.allocator.free(memory);
+    _ = try git(io, memory, root, &.{ "init", "-q" });
+    try testing.expect((try git(io, memory, root, &.{
+        "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init",
+    })) == .succeeded);
+
+    var path_buffer: [prep_module.PATH_MAX]u8 = undefined;
+    const wt_path = try std.mem.print(&path_buffer, "{s}/.ymir/local/worktrees/yw_ev3", .{root});
+    try tmp.dir.createDirPath(io, ".ymir/local/worktrees");
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "worktree", "add", "-q", "-b", "ymir/yw_ev3", wt_path, "HEAD" },
+    )) == .succeeded);
+    try tmp.dir.createDirPath(io, ".ymir/local/worktrees/yw_ev3/.ymir/local/runs/yw_ev3");
+    const planted = [_]struct { name: []const u8, body: []const u8 }{
+        .{ .name = "settings.json", .body = "{\"security\":\"open\"}\n" },
+        .{ .name = "Settings.json", .body = "{\"security\":\"open\"}\n" },
+        .{ .name = "claude-settings.json", .body = "{}\n" },
+        .{ .name = "session.db-wal", .body = "forged-wal\n" },
+        .{ .name = "red.log", .body = "red-before-fix\n" },
+    };
+    for (planted) |f| {
+        var rel_buf: [256]u8 = undefined;
+        const rel = try std.mem.print(
+            &rel_buf,
+            ".ymir/local/worktrees/yw_ev3/.ymir/local/runs/yw_ev3/{s}",
+            .{f.name},
+        );
+        try tmp.dir.writeFile(io, .{ .sub_path = rel, .data = f.body });
+    }
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var clock: clock_module.FakeClock = .{};
+    var scheduler = test_scheduler(testing.allocator, &t, &clock);
+    defer scheduler.deinit();
+    var exec: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(testing.allocator, io, exec.executor(), root, 100);
+    defer cleaner.deinit();
+    const run = try test_ended_run(&scheduler, "yw_ev3", wt_path);
+    cleaner.sweep(&scheduler, 1000);
+    try testing.expectEqual(@as(usize, 1), exec.count);
+    try cleaner.finish(&scheduler, exec.tokens[0]);
+    if (exec.count > 1) try cleaner.finish(&scheduler, exec.tokens[1]);
+    try testing.expectEqual(Cleanup.done, scheduler.actor.get(run).cleanup);
+
+    // None of the planted host-owned names may exist at the top level of runs/<id>/.
+    for ([_][]const u8{
+        ".ymir/local/runs/yw_ev3/settings.json",
+        ".ymir/local/runs/yw_ev3/Settings.json",
+        ".ymir/local/runs/yw_ev3/claude-settings.json",
+        ".ymir/local/runs/yw_ev3/session.db-wal",
+    }) |top_path| {
+        try testing.expectError(
+            error.FileNotFound,
+            tmp.dir.statFile(io, top_path, .{ .follow_symlinks = false }),
+        );
+    }
+
+    // Evidence is preserved under out/.
+    const moved = try tmp.dir.readFileAlloc(
+        io,
+        ".ymir/local/runs/yw_ev3/out/red.log",
+        testing.allocator,
+        .limited(1024),
+    );
+    defer testing.allocator.free(moved);
+    try testing.expectEqualStrings("red-before-fix\n", moved);
 }

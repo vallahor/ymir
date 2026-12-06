@@ -814,10 +814,10 @@ pub fn run(
     const scratch_project = if (worker_run != null) try paths.real_path(arena, io, root) else root;
     const run_scratch = try paths.run_file(arena, os, scratch_project, .scratch, session_id);
     const run_folder = if (worker_run != null)
-        try std.fs.path.join(arena, &.{
+        prepare_run_out_dir(io, try std.fs.path.join(arena, &.{
             try paths.run_file(arena, os, scratch_project, .run, session_id),
             "out",
-        })
+        }))
     else
         "";
     const account_home = paths.account_home(arena) catch return fail.send(
@@ -4863,11 +4863,7 @@ const SessionTools = struct {
         if (inputs.scratch.len > 0) std.Io.Dir.cwd().createDirPath(io, inputs.scratch) catch |err| {
             std.log.warn("sandbox: the scratch folder was not made: {t}", .{err});
         };
-        var run_dir = inputs.run_dir;
-        if (run_dir.len > 0) ensure_run_out_dir(io, run_dir) catch |err| {
-            std.log.warn("sandbox: the run output folder was not made: {t}", .{err});
-            run_dir = "";
-        };
+        const run_dir = prepare_run_out_dir(io, inputs.run_dir);
         const trees = try Profile.session_trees(
             arena,
             io,
@@ -17266,6 +17262,17 @@ test "runner: codex-oauth with no env token takes the Codex CLI login and lists 
     try testing.expectEqual(reads_before_revoke, fake_codex.reads);
 }
 
+/// Creates `<project>/.ymir/local/runs/<id>/out` host-side without following symlinks, or drops
+/// the grant (returning `""`) if creation fails.
+fn prepare_run_out_dir(io: std.Io, out_path: []const u8) []const u8 {
+    if (out_path.len == 0) return "";
+    ensure_run_out_dir(io, out_path) catch |err| {
+        std.log.warn("sandbox: the run output folder was not made: {t}", .{err});
+        return "";
+    };
+    return out_path;
+}
+
 /// Creates `<project>/.ymir/local/runs/<id>/out` host-side without following symlinks.
 fn ensure_run_out_dir(io: std.Io, out_path: []const u8) !void {
     const parent = std.fs.path.dirname(out_path) orelse return error.BadPathName;
@@ -17314,6 +17321,18 @@ test "runner process: ensure_run_out_dir creates out and refuses a symlink" {
         error.FileNotFound,
         std.Io.Dir.cwd().statFile(io, target, .{ .follow_symlinks = false }),
     );
+    // Dropping the grant returns "" and omits the Run output folder tail line.
+    const dropped = prepare_run_out_dir(io, link_out);
+    try testing.expectEqualStrings("", dropped);
+    var tail: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer tail.deinit();
+    try prompt.write_tail(&tail.writer, .{
+        .cwd = base,
+        .project_root = base,
+        .run_dir = dropped,
+        .date = "2026-12-06",
+    });
+    try testing.expect(std.mem.find(u8, tail.written(), "Run output folder:") == null);
 }
 
 fn attach_backlog_project(

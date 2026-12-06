@@ -80,7 +80,8 @@ pub const PROMPT_REVIEWER = "\n\n" ++ @embedFile("roles/reviewer.txt") ++ PROMPT
 
 /// Where a run's scratch files go: its folder, which its cleanup removes.
 pub const PROMPT_SCRATCH = "\nScratch files, tree copies and builds go to $YMIR_SCRATCH " ++
-    "(removed with the run), never /tmp; durable results go to .ymir/local/runs/<run-id>/.";
+    "(removed with the run), never /tmp; durable results go to .ymir/local/runs/<run-id>/out/ " ++
+    "(worktree .ymir/local/runs/<run-id>/ moves there at cleanup).";
 
 /// The guide's line after the role text (the outcome piece `guide`).
 pub const PROMPT_GUIDE = "\nBefore the first edit, write one line `Done when: <call>`: the " ++
