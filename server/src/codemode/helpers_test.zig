@@ -6974,12 +6974,14 @@ test "workflow W2 help and contract: signature and contract golden" {
     );
     try testing.expect(!sig.failed);
     const expected_sig =
-        \\workflow.run{code:string | path:string, name?:string, args?:any} -> {run:string, text:string}; workflow.resume{ref:string} -> {run:string, text:string}.
-        \\As data (fields, required ones, return modes): contract("workflow").
-        \\
-        \\Bindings: args, subagent.start{task, kind?, name?, model?, worktree?, group?, of?, scout?, scout_skip?}, wait{runs?}, sleep{ms}, state.mail{}.
-        \\Replay rule: a program must call the same steps in the same order; reads of state are not steps.
-        \\Examples (also under examples/workflows/):
+        "workflow.run{code:string | path:string, name?:string, args?:any} -> " ++
+        "{run:string, text:string}; workflow.resume{ref:string} -> {run:string, text:string}." ++
+        "\nAs data (fields, required ones, return modes): contract(\"workflow\")." ++
+        "\n\nBindings: args, subagent.start{task, kind?, name?, model?, worktree?, group?, " ++
+        "of?, scout?, scout_skip?}, wait{runs?}, sleep{ms}, state.mail{}." ++
+        "\nReplay rule: a program must call the same steps in the same order; " ++
+        "reads of state are not steps." ++
+        "\nExamples (also under examples/workflows/):\n" ++
         \\-- simple (examples/workflows/simple.lua):
         \\local c = subagent.start{
         \\  task = args.task or "implement change", kind = "code", scout_skip = "example",
@@ -7009,7 +7011,7 @@ test "workflow W2 help and contract: signature and contract golden" {
         \\}
         \\local w = wait{runs = {a.run, b.run}}
         \\return w.runs[1].result .. "; " .. w.runs[2].result
-    ;
+        ;
     try testing.expectEqualStrings(expected_sig, sig.text);
 
     const sig_run = try codemode.run(
@@ -7021,7 +7023,9 @@ test "workflow W2 help and contract: signature and contract golden" {
     );
     try testing.expect(!sig_run.failed);
     try testing.expect(std.mem.find(u8, sig_run.text, "examples/workflows/simple.lua") != null);
-    try testing.expect(std.mem.find(u8, sig_run.text, "examples/workflows/review_loop.lua") != null);
+    try testing.expect(
+        std.mem.find(u8, sig_run.text, "examples/workflows/review_loop.lua") != null,
+    );
     try testing.expect(
         std.mem.find(u8, sig_run.text, "examples/workflows/parallel_lanes.lua") != null,
     );

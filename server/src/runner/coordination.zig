@@ -16902,7 +16902,7 @@ test "runner coordination: workflow_call copies policy chain and enforces role g
     try testing.expect(std.mem.find(u8, child_row.policy, "exec rm *") != null);
 }
 
-test "runner coordination: workflow.run W2 path= runs file, stores workflow_code, and ignores later edit" {
+test "runner coordination: workflow.run W2 path= runs file and keeps code on edit" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -17031,7 +17031,7 @@ test "runner coordination: workflow.run W2 path= runs file, stores workflow_code
     try testing.expectEqualStrings("from-file-v1", replay_res.done);
 }
 
-test "runner coordination: workflow.run W2 refuses both, neither, over-cap, policy deny, and untrusted tree" {
+test "runner coordination: workflow.run W2 refuses invalid path, cap, policy, trust" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

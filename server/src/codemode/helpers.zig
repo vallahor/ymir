@@ -3131,12 +3131,12 @@ pub fn signature(
         try report.print(arena, help.DATA_POINTER, .{label});
     }
     if (std.mem.eql(u8, bare, "scout")) try report.appendSlice(arena, help.SCOUT_RECIPES);
-    if (std.mem.eql(u8, bare, "workflow") or
-        std.mem.eql(u8, bare, "workflow.run") or
-        std.mem.eql(u8, bare, "workflow.resume"))
-    {
-        try report.appendSlice(arena, help.WORKFLOW_GUIDE);
-    }
+    const WORKFLOW_GUIDE_NAMES = std.StaticStringMap(void).initComptime(.{
+        .{ "workflow", {} },
+        .{ "workflow.run", {} },
+        .{ "workflow.resume", {} },
+    });
+    if (WORKFLOW_GUIDE_NAMES.has(bare)) try report.appendSlice(arena, help.WORKFLOW_GUIDE);
     try report.appendSlice(arena, @import("root_signature.zig").of(bare));
     return .{ .text = report.items };
 }
