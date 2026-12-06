@@ -461,10 +461,27 @@ test "user request: added before a fold appears verbatim in the fold summary" {
         .{&tmp.sub_path},
         0,
     );
+    const store = @import("../store/store.zig");
+    var sess_buf: [256]u8 = undefined;
+    const session_db_path = try std.mem.printSentinel(
+        &sess_buf,
+        ".zig-cache/tmp/{s}/session.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    {
+        var refusal: store.Refusal = .{};
+        var sdb = try store.open(.session, session_db_path, .read_write, &refusal);
+        defer sdb.close();
+        try sdb.exec(
+            "INSERT INTO item (id, seq, kind, data) VALUES ('msg_99', 1, 'user_message', '{}')",
+        );
+    }
     var coord: Coordination = undefined;
     try coord.open(gpa, testing.io, clock.clock(), .{
         .project_db = project_db,
         .planner_db = planner_db,
+        .session_db = session_db_path,
         .caller = .{ .id = "s_fold", .session = "s_fold", .cwd = "/fresh_fold", .role = .main },
     });
     defer coord.deinit();
@@ -531,4 +548,112 @@ test "user request: added before a fold appears verbatim in the fold summary" {
         "Open user requests (verbatim, from the project db):\n" ++
             "#1 [open]: Never lose this user request",
     ) != null);
+}
+
+test "user request: model drop/reject verifies quoted user message id against session.db" {
+    const gpa = testing.allocator;
+    const store = @import("../store/store.zig");
+    const schema = @import("../store/schema.zig");
+    var clock: clock_module.FakeClock = .{};
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var proj_buf: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &proj_buf,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var plan_buf: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &plan_buf,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var sess_buf: [256]u8 = undefined;
+    const session_db_path = try std.mem.printSentinel(
+        &sess_buf,
+        ".zig-cache/tmp/{s}/session.db",
+        .{&tmp.sub_path},
+        0,
+    );
+
+    // Seed session.db with one real user message (n=1, item msg_user1) and one assistant message
+    // (n=2, item msg_asst2).
+    {
+        var refusal: store.Refusal = .{};
+        var sdb = try store.open(.session, session_db_path, .read_write, &refusal);
+        defer sdb.close();
+        try store.ensure(sdb, schema.in_place.agent_message, &refusal);
+        try sdb.exec(
+            \\INSERT INTO agent_message (n, at, data) VALUES
+            \\ (1, 10, '{"role":"user","content":"please cancel that request"}'),
+            \\ (2, 20, '{"role":"assistant","content":"sure, canceling"}');
+            \\INSERT INTO item (id, seq, kind, data) VALUES
+            \\ ('msg_user1', 1, 'user_message', '{"text":"please cancel that request"}'),
+            \\ ('msg_asst2', 2, 'agent_message', '{"text":"sure, canceling"}');
+        );
+    }
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, testing.io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .session_db = session_db_path,
+        .caller = .{
+            .id = "s_verify",
+            .session = "s_verify",
+            .cwd = "/fresh_verify",
+            .role = .main,
+        },
+    });
+    defer coord.deinit();
+    coord.backlog_project = "proj_verify";
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var empty: u8 = 0;
+    const empty_tools: catalog_module.Catalog = .{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    };
+    const cat = try coord.catalog(empty_tools);
+    var stop: std.atomic.Value(bool) = .init(false);
+    const opts: codemode.Options = .{ .stop = &stop, .coordination = coord.helpers() };
+
+    const res = try codemode.run(
+        gpa,
+        arena,
+        cat,
+        \\local r1 = request{text='Keep me 1'}
+        \\local r2 = request{text='Keep me 2'}
+        \\-- Made-up ids must be refused for both dropped and rejected.
+        \\local ok_fake_id = pcall(
+        \\  request, {id=r1.id, state='dropped', decision='user canceled in msg_999'}
+        \\)
+        \\assert(not ok_fake_id, 'made-up msg_999 must be refused')
+        \\local ok_fake_num = pcall(
+        \\  request, {id=r1.id, state='rejected', decision='user said no in #999'}
+        \\)
+        \\assert(not ok_fake_num, 'made-up #999 must be refused')
+        \\-- Assistant message ids must be refused for both dropped and rejected.
+        \\local ok_asst_id = pcall(
+        \\  request, {id=r1.id, state='dropped', decision='canceled in msg_asst2'}
+        \\)
+        \\assert(not ok_asst_id, 'assistant item msg_asst2 must be refused')
+        \\local ok_asst_num = pcall(
+        \\  request, {id=r1.id, state='rejected', decision='rejected in n=2'}
+        \\)
+        \\assert(not ok_asst_num, 'assistant agent_message n=2 must be refused')
+        \\-- Real user message ids are accepted.
+        \\local d1 = request{id=r1.id, state='dropped', decision='user canceled in msg_user1'}
+        \\local d2 = request{id=r2.id, state='rejected', decision='user rejected in n=1'}
+        \\return d1.state .. ':' .. d2.state
+    ,
+        opts,
+    );
+    try testing.expectEqualStrings("dropped:rejected", res.text);
 }

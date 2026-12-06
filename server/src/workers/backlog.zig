@@ -76,22 +76,78 @@ pub fn is_request_kind(kind: Kind) bool {
     };
 }
 
-/// Whether `decision` cites a user message id (`#123`, `msg_...`, `item_...`, `m_...`, `u_...`,
-/// `seq=123`, or `n=123`).
-pub fn has_message_id_quote(decision: []const u8) bool {
+fn table_exists(db: Db, name: []const u8) Error!bool {
+    var stmt = try db.prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1 LIMIT 1",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, name);
+    return try stmt.step();
+}
+
+fn is_user_message_number(db: Db, num: i64) Error!bool {
+    if (num <= 0) return false;
+    if (try table_exists(db, "agent_message")) {
+        var stmt = try db.prepare(
+            "SELECT 1 FROM agent_message WHERE n = ?1 AND json_valid(data) " ++
+                "AND json_extract(data, '$.role') = 'user' LIMIT 1",
+        );
+        defer stmt.finalize();
+        try stmt.bind_int(1, num);
+        if (try stmt.step()) return true;
+    }
+    if (try table_exists(db, "item")) {
+        var stmt = try db.prepare(
+            "SELECT 1 FROM item WHERE seq = ?1 AND kind = 'user_message' LIMIT 1",
+        );
+        defer stmt.finalize();
+        try stmt.bind_int(1, num);
+        if (try stmt.step()) return true;
+    }
+    return false;
+}
+
+fn is_user_message_id(db: Db, id: []const u8) Error!bool {
+    if (id.len == 0) return false;
+    if (!try table_exists(db, "item")) return false;
+    var stmt = try db.prepare(
+        "SELECT 1 FROM item WHERE id = ?1 AND kind = 'user_message' LIMIT 1",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, id);
+    return try stmt.step();
+}
+
+fn is_id_char(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
+}
+
+/// Whether `decision` quotes a message id (`#123`, `msg_...`, `item_...`, `m_...`, `u_...`,
+/// `seq=123`, or `n=123`) that resolves to a real user message in `session_db`.
+pub fn has_verified_user_message(session_db: ?Db, decision: []const u8) Error!bool {
+    const sdb = session_db orelse return false;
     const trimmed = std.mem.trim(u8, decision, " \t\r\n");
     if (trimmed.len == 0) return false;
     var i: usize = 0;
     while (i < trimmed.len) : (i += 1) {
         if (trimmed[i] == '#' and i + 1 < trimmed.len and std.ascii.isDigit(trimmed[i + 1])) {
-            return true;
+            var end = i + 1;
+            while (end < trimmed.len and std.ascii.isDigit(trimmed[end])) : (end += 1) {}
+            if (std.fmt.parseInt(i64, trimmed[i + 1 .. end], 10)) |num| {
+                if (try is_user_message_number(sdb, num)) return true;
+            } else |_| {}
+            continue;
         }
         const prefixes = [_][]const u8{ "msg_", "item_", "m_", "u_" };
         for (prefixes) |prefix| {
             if (std.mem.startsWith(u8, trimmed[i..], prefix)) {
                 const after = i + prefix.len;
-                if (after < trimmed.len and std.ascii.isAlphanumeric(trimmed[after])) {
-                    if (i == 0 or !std.ascii.isAlphanumeric(trimmed[i - 1])) return true;
+                if (after < trimmed.len and std.ascii.isAlphanumeric(trimmed[after]) and
+                    (i == 0 or !is_id_char(trimmed[i - 1])))
+                {
+                    var end = after;
+                    while (end < trimmed.len and is_id_char(trimmed[end])) : (end += 1) {}
+                    if (try is_user_message_id(sdb, trimmed[i..end])) return true;
                 }
             }
         }
@@ -99,8 +155,14 @@ pub fn has_message_id_quote(decision: []const u8) bool {
         for (eq_prefixes) |prefix| {
             if (std.mem.startsWith(u8, trimmed[i..], prefix)) {
                 const after = i + prefix.len;
-                if (after < trimmed.len and std.ascii.isDigit(trimmed[after])) {
-                    if (i == 0 or !std.ascii.isAlphanumeric(trimmed[i - 1])) return true;
+                if (after < trimmed.len and std.ascii.isDigit(trimmed[after]) and
+                    (i == 0 or !std.ascii.isAlphanumeric(trimmed[i - 1])))
+                {
+                    var end = after;
+                    while (end < trimmed.len and std.ascii.isDigit(trimmed[end])) : (end += 1) {}
+                    if (std.fmt.parseInt(i64, trimmed[after..end], 10)) |num| {
+                        if (try is_user_message_number(sdb, num)) return true;
+                    } else |_| {}
                 }
             }
         }
@@ -157,6 +219,8 @@ pub const New = struct {
     session: []const u8 = "",
     decision: []const u8 = "",
     actor: Actor = .user,
+    /// Caller's session.db used to verify quoted user message ids for model drops/rejects.
+    session_db: ?Db = null,
 };
 
 /// A new item; its id. Request/said/constraint rows keep `new.text` verbatim.
@@ -171,7 +235,7 @@ pub fn add(db: Db, project: []const u8, new: New, now_ms: i64) Error!Result(i64)
         new.decision.len > TEXT_BYTES_MAX) return .{ .refused = .too_long };
     if (new.actor == .model) switch (new.state) {
         .approved => return .{ .refused = .user_only },
-        .dropped, .rejected => if (!has_message_id_quote(new.decision))
+        .dropped, .rejected => if (!try has_verified_user_message(new.session_db, new.decision))
             return .{ .refused = .drop_requires_decision },
         .open, .queued, .in_lane, .done, .blocked => {},
     };
@@ -232,6 +296,8 @@ pub const Lane = struct {
 pub const Drop = struct {
     decision: []const u8 = "",
     actor: Actor = .user,
+    /// Caller's session.db used to verify quoted user message ids for model drops/rejects.
+    session_db: ?Db = null,
 };
 
 pub const Change = union(enum) {
@@ -315,7 +381,9 @@ pub fn set(db: Db, project: []const u8, id: i64, change: Change, now_ms: i64) Er
         },
         .dropped, .rejected => |drop| {
             if (drop.decision.len > TEXT_BYTES_MAX) return .{ .refused = .too_long };
-            if (drop.actor == .model and !has_message_id_quote(drop.decision)) {
+            if (drop.actor == .model and
+                !try has_verified_user_message(drop.session_db, drop.decision))
+            {
                 return .{ .refused = .drop_requires_decision };
             }
             const state_name: []const u8 = if (change == .dropped) "dropped" else "rejected";
@@ -859,10 +927,16 @@ test "backlog: request kinds keep verbatim text, enforce drop rule, and migrate 
         \\ created INTEGER NOT NULL, updated INTEGER NOT NULL)
     );
     try t.db.exec(
-        "INSERT INTO backlog (project, kind, text, created, updated) " ++
-            "VALUES ('p1', 'task', 'old', 1, 1)",
+        "INSERT INTO backlog (project, kind, text, state, created, updated) " ++
+            "VALUES ('p1', 'task', 'old', 'approved', 1, 1)",
     );
     try ensure(t.db);
+
+    // Old backlog row survives in-place migration with its text and state intact.
+    const old = (try get(t.db, arena, "p1", 1)).?;
+    try testing.expectEqual(Kind.task, old.kind);
+    try testing.expectEqualStrings("old", old.text);
+    try testing.expectEqual(State.approved, old.state);
 
     const verbatim = "  keep spaces and\nnewlines  ";
     const id = (try add(t.db, "p1", .{
@@ -875,15 +949,79 @@ test "backlog: request kinds keep verbatim text, enforce drop rule, and migrate 
     try testing.expectEqualStrings(verbatim, got.text);
     try testing.expectEqualStrings("s_1", got.session);
 
-    // Model drop without user message id is refused; with msg_42 is allowed; user drop is allowed.
+    // Seed a temp session.db with one user message (msg_42 / n=1) and one assistant message.
+    var sess_tmp = testing.tmpDir(.{});
+    defer sess_tmp.cleanup();
+    var sess_buf: [256]u8 = undefined;
+    const sess_path = try std.mem.printSentinel(
+        &sess_buf,
+        ".zig-cache/tmp/{s}/session.db",
+        .{&sess_tmp.sub_path},
+        0,
+    );
+    var sess_refusal: store.Refusal = .{};
+    var sdb = try store.open(.session, sess_path, .read_write, &sess_refusal);
+    defer sdb.close();
+    try store.ensure(sdb, schema.in_place.agent_message, &sess_refusal);
+    try sdb.exec(
+        \\INSERT INTO agent_message (n, at, data) VALUES
+        \\ (1, 10, '{"role":"user","content":"drop it"}'),
+        \\ (2, 20, '{"role":"assistant","content":"ok"}');
+        \\INSERT INTO item (id, seq, kind, data) VALUES
+        \\ ('msg_42', 1, 'user_message', '{"text":"drop it"}'),
+        \\ ('msg_asst', 2, 'agent_message', '{"text":"ok"}');
+    );
+
+    // Model drop without session_db, with made-up id, or with assistant id is refused.
     try testing.expectEqual(
         Result(void){ .refused = .drop_requires_decision },
         try set(t.db, "p1", id, .{ .dropped = .{ .decision = "not needed", .actor = .model } }, 3),
     );
     try testing.expectEqual(
-        Result(void){ .ok = {} },
+        Result(void){ .refused = .drop_requires_decision },
         try set(t.db, "p1", id, .{
             .dropped = .{ .decision = "user canceled in msg_42", .actor = .model },
+        }, 3),
+    );
+    try testing.expectEqual(
+        Result(void){ .refused = .drop_requires_decision },
+        try set(t.db, "p1", id, .{
+            .dropped = .{
+                .decision = "user canceled in msg_999",
+                .actor = .model,
+                .session_db = sdb,
+            },
+        }, 3),
+    );
+    try testing.expectEqual(
+        Result(void){ .refused = .drop_requires_decision },
+        try set(t.db, "p1", id, .{
+            .dropped = .{
+                .decision = "canceled in msg_asst",
+                .actor = .model,
+                .session_db = sdb,
+            },
+        }, 3),
+    );
+    try testing.expectEqual(
+        Result(void){ .refused = .drop_requires_decision },
+        try set(t.db, "p1", id, .{
+            .rejected = .{
+                .decision = "rejected in n=2",
+                .actor = .model,
+                .session_db = sdb,
+            },
+        }, 3),
+    );
+    // Real user message id in session.db is accepted; user drop without session_db is allowed.
+    try testing.expectEqual(
+        Result(void){ .ok = {} },
+        try set(t.db, "p1", id, .{
+            .dropped = .{
+                .decision = "user canceled in msg_42",
+                .actor = .model,
+                .session_db = sdb,
+            },
         }, 4),
     );
     const id2 = (try add(t.db, "p1", .{ .kind = .constraint, .text = "No raw px" }, 5)).ok;

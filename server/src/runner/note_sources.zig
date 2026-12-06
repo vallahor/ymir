@@ -18,6 +18,7 @@ const FocusState = @import("../agent/focus.zig");
 const SESSION_PREFIX = @import("../workers/actor.zig").SESSION_PREFIX;
 const worker_wire = @import("../workers/wire.zig");
 const backlog = @import("../workers/backlog.zig");
+const FoldController = @import("../backend/fold.zig");
 const notice = @import("../agent/notice.zig");
 
 project_hints: project_notes.Source,
@@ -158,6 +159,10 @@ pub fn deinit(note_sources: *NoteSources) void {
 
 pub fn sources(note_sources: *NoteSources) notes.Sources {
     return .{ .context = note_sources, .vtable = &VTABLE };
+}
+
+pub fn ledger_source(note_sources: *NoteSources) FoldController.LedgerSource {
+    return .{ .context = note_sources, .read_fn = fold_ledger };
 }
 
 fn from(context: *anyopaque) *NoteSources {

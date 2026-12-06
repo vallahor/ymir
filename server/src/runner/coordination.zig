@@ -6348,16 +6348,23 @@ fn request_call(
             .text = "request: text does not go with id; " ++ usage,
             .failed = true,
         };
+        const add_state = parsed_state orelse .open;
+        var caller_session_db: ?sqlite.Db = if (add_state == .dropped or add_state == .rejected)
+            open_caller_session_db(arena, coordination.session_db)
+        else
+            null;
+        defer if (caller_session_db) |*sdb| sdb.close();
         const new: backlog.New = .{
             .kind = kind,
             .text = text,
-            .state = parsed_state orelse .open,
+            .state = add_state,
             .source = coordination.coordinator.caller.id,
             .run = args.run orelse "",
             .rank = args.rank orelse 0,
             .session = coordination.coordinator.caller.session,
             .decision = args.decision orelse "",
             .actor = .model,
+            .session_db = caller_session_db,
         };
         const added = backlog.add(db, project, new, now) catch |err|
             return backlog_failed(arena, err);
@@ -6377,6 +6384,28 @@ fn request_call(
         .text = "request: state is required when updating by id; " ++ usage,
         .failed = true,
     };
+    if (state == .dropped or state == .rejected) {
+        var caller_session_db = open_caller_session_db(arena, coordination.session_db);
+        defer if (caller_session_db) |*sdb| sdb.close();
+        const drop: backlog.Drop = .{
+            .decision = args.decision orelse "",
+            .actor = .model,
+            .session_db = caller_session_db,
+        };
+        const drop_change: backlog.Change = if (state == .dropped)
+            .{ .dropped = drop }
+        else
+            .{ .rejected = drop };
+        const result = backlog.set(db, project, id, drop_change, now) catch |err|
+            return backlog_failed(arena, err);
+        return switch (result) {
+            .ok => request_result(arena, db, project, id, @tagName(state)),
+            .refused => |refusal| .{
+                .text = try arena.print("request: #{d}: {s}", .{ id, refusal.text() }),
+                .failed = true,
+            },
+        };
+    }
     const change: backlog.Change = switch (state) {
         .queued => .{ .queued = .{
             .run = args.run orelse "",
@@ -6404,14 +6433,7 @@ fn request_call(
             };
             break :blk .{ .blocked = need };
         },
-        .dropped => .{ .dropped = .{
-            .decision = args.decision orelse "",
-            .actor = .model,
-        } },
-        .rejected => .{ .rejected = .{
-            .decision = args.decision orelse "",
-            .actor = .model,
-        } },
+        .dropped, .rejected => unreachable,
         .approved, .open => return .{
             .text = "request: only the user may set state to approved or open",
             .failed = true,
@@ -6426,6 +6448,12 @@ fn request_call(
             .failed = true,
         },
     };
+}
+
+fn open_caller_session_db(arena: Allocator, session_db_path: []const u8) ?sqlite.Db {
+    if (session_db_path.len == 0) return null;
+    const zpath = arena.dupeSentinel(u8, session_db_path, 0) catch return null;
+    return sqlite.Db.open(zpath, .read_only) catch null;
 }
 
 fn request_result(
