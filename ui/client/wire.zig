@@ -168,6 +168,7 @@ pub const Method = enum {
     @"x-ymir/workers/cleanup",
     @"x-ymir/workers/limits",
     @"x-ymir/worktree/create",
+    @"x-ymir/backlog/list",
 };
 
 /// The methods the server sends to this client.
@@ -1559,6 +1560,7 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/providers/models" => ProviderModelsParams,
         .@"x-ymir/providers/pool" => PoolParams,
         .@"plan/read" => PlanReadParams,
+        .@"x-ymir/backlog/list" => XBacklogListParams,
         .@"x-ymir/net/list" => NetListParams,
         .@"x-ymir/net/get" => NetGetParams,
         .@"x-ymir/net/edit" => NetEditParams,
@@ -1592,6 +1594,7 @@ pub fn Result(comptime method: Method) type {
         => Empty,
         .@"workers/list" => WorkersListResult,
         .@"plan/read" => PlanReadResult,
+        .@"x-ymir/backlog/list" => XBacklogListResult,
         .@"session/stats" => SessionStats,
         .@"session/read" => SessionReadResult,
         .@"session/export" => SessionExportResult,
@@ -1844,6 +1847,70 @@ pub const Plan = struct {
 /// `plan/read`: the matching plans for the project, newest updated first.
 pub const PlanReadResult = struct {
     plans: []const Plan = &.{},
+};
+
+/// Closed set of backlog/request kinds returned by `x-ymir/backlog/list`.
+pub const BacklogKind = enum { question, task, request, said, constraint };
+
+/// Closed set of backlog/request lifecycle states returned by `x-ymir/backlog/list`.
+pub const BacklogState = enum {
+    open,
+    approved,
+    rejected,
+    done,
+    blocked,
+    queued,
+    in_lane,
+    dropped,
+};
+
+/// Filter parameter for `x-ymir/backlog/list`.
+pub const BacklogFilter = enum {
+    open,
+    approved,
+    rejected,
+    done,
+    blocked,
+    queued,
+    in_lane,
+    dropped,
+    all,
+};
+
+/// Who set a backlog answer.
+pub const BacklogAnswerBy = enum { user, fold };
+
+/// One backlog/request item of the project.
+pub const BacklogItem = struct {
+    id: i64,
+    kind: BacklogKind,
+    text: []const u8,
+    state: BacklogState,
+    answer: []const u8 = "",
+    answer_ref: []const u8 = "",
+    answer_by: ?BacklogAnswerBy = null,
+    need: []const u8 = "",
+    done_ref: []const u8 = "",
+    source: []const u8 = "",
+    run: []const u8 = "",
+    rank: i64 = 0,
+    session: []const u8 = "",
+    decision: []const u8 = "",
+    created: i64 = 0,
+    updated: i64 = 0,
+};
+
+/// `x-ymir/backlog/list`: list backlog/request rows for the session's project.
+pub const XBacklogListParams = struct {
+    session: []const u8,
+    state: ?BacklogFilter = null,
+    id: ?i64 = null,
+    limit: ?i64 = null,
+};
+
+/// `x-ymir/backlog/list` reply.
+pub const XBacklogListResult = struct {
+    items: []const BacklogItem = &.{},
 };
 
 pub const SessionUpdatedData = struct {

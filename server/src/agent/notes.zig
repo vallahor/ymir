@@ -72,6 +72,9 @@ pub const Sources = struct {
         take_mail: TakeSteers = none_steers,
         /// The live task anchor, borrowed until the next focus update.
         fold_anchor: *const fn (context: *anyopaque) []const u8 = none_anchor,
+        /// The host-written open user requests ledger block for the fold summary.
+        fold_ledger: *const fn (context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 =
+            none_status,
         /// A fold took the old tool results out of the context.
         folded: *const fn (context: *anyopaque) void = none_folded,
         /// Waits up to `ms` and ends early when mail comes for this agent or one of its

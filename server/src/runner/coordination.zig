@@ -411,6 +411,7 @@ fn owner_helper_call(
         .consult => coordination.consult(arena, args_json, stop),
         .backlog => coordination.backlog_call(arena, args_json),
         .branch => coordination.branch_call(arena, args_json),
+        .request => coordination.request_call(arena, args_json),
         .search, .lessons, .lesson => coordination.lessons_call(arena, helper, args_json),
         else => .{ .text = try arena.print(
             "{t}: not available in this server yet",
@@ -2656,6 +2657,7 @@ fn query(
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
+    coordination.coordinator.backlog_project = coordination.backlog_project;
     return coordination.coordinator.call(arena, .query, args_json);
 }
 
@@ -6382,6 +6384,200 @@ fn backlog_call(
             "backlog: #{d}: {s}",
             .{ id, refusal.text() },
         ), .failed = true },
+    };
+}
+
+const RequestArgs = struct {
+    text: ?[]const u8 = null,
+    kind: ?[]const u8 = null,
+    id: ?i64 = null,
+    state: ?[]const u8 = null,
+    run: ?[]const u8 = null,
+    rank: ?i64 = null,
+    done: ?[]const u8 = null,
+    blocked: ?[]const u8 = null,
+    decision: ?[]const u8 = null,
+};
+
+/// request{text, ...} adds a verbatim request row; request{id, state, run?, ...} updates it.
+fn request_call(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    const usage = comptime helpers_module.SPECS.get(.request).usage;
+    const args = parse_args(RequestArgs, arena, args_json) catch |err|
+        return bad_args(arena, .request, err);
+    const kind: backlog.Kind = if (args.kind) |raw|
+        std.meta.stringToEnum(backlog.Kind, raw) orelse return .{
+            .text = try arena.print(
+                "request: invalid kind \"{s}\" (use request, said, constraint, question or task)",
+                .{raw},
+            ),
+            .failed = true,
+        }
+    else
+        .request;
+    const parsed_state: ?backlog.State = if (args.state) |raw|
+        std.meta.stringToEnum(backlog.State, raw) orelse return .{
+            .text = try arena.print(
+                "request: invalid state \"{s}\" " ++
+                    "(use open, approved, rejected, done, blocked, queued, in_lane or dropped)",
+                .{raw},
+            ),
+            .failed = true,
+        }
+    else
+        null;
+    const project = if (coordination.backlog_project.len > 0)
+        coordination.backlog_project
+    else
+        coordination.coordinator.caller.cwd;
+    if (project.len == 0)
+        return .{ .text = "request: this run has no project backlog", .failed = true };
+    const db = coordination.planner_db;
+    const now = coordination.clock.wall_ms();
+    if (args.text) |text| {
+        if (args.id != null) return .{
+            .text = "request: text does not go with id; " ++ usage,
+            .failed = true,
+        };
+        const add_state = parsed_state orelse .open;
+        var caller_session_db: ?sqlite.Db = if (add_state == .dropped or add_state == .rejected)
+            open_caller_session_db(arena, coordination.session_db)
+        else
+            null;
+        defer if (caller_session_db) |*sdb| sdb.close();
+        const new: backlog.New = .{
+            .kind = kind,
+            .text = text,
+            .state = add_state,
+            .source = coordination.coordinator.caller.id,
+            .run = args.run orelse "",
+            .rank = args.rank orelse 0,
+            .session = coordination.coordinator.caller.session,
+            .decision = args.decision orelse "",
+            .actor = .model,
+            .session_db = caller_session_db,
+        };
+        const added = backlog.add(db, project, new, now) catch |err|
+            return backlog_failed(arena, err);
+        return switch (added) {
+            .ok => |id| request_result(arena, db, project, id, "added"),
+            .refused => |refusal| .{
+                .text = try arena.print("request: {s}", .{refusal.text()}),
+                .failed = true,
+            },
+        };
+    }
+    const id = args.id orelse return .{
+        .text = "request: give text to add, or id with state to update; " ++ usage,
+        .failed = true,
+    };
+    const state = parsed_state orelse return .{
+        .text = "request: state is required when updating by id; " ++ usage,
+        .failed = true,
+    };
+    if (state == .dropped or state == .rejected) {
+        var caller_session_db = open_caller_session_db(arena, coordination.session_db);
+        defer if (caller_session_db) |*sdb| sdb.close();
+        const drop: backlog.Drop = .{
+            .decision = args.decision orelse "",
+            .actor = .model,
+            .session_db = caller_session_db,
+        };
+        const drop_change: backlog.Change = if (state == .dropped)
+            .{ .dropped = drop }
+        else
+            .{ .rejected = drop };
+        const result = backlog.set(db, project, id, drop_change, now) catch |err|
+            return backlog_failed(arena, err);
+        return switch (result) {
+            .ok => request_result(arena, db, project, id, @tagName(state)),
+            .refused => |refusal| .{
+                .text = try arena.print("request: #{d}: {s}", .{ id, refusal.text() }),
+                .failed = true,
+            },
+        };
+    }
+    const change: backlog.Change = switch (state) {
+        .queued => .{ .queued = .{
+            .run = args.run orelse "",
+            .rank = args.rank,
+            .decision = args.decision orelse "",
+        } },
+        .in_lane => .{ .in_lane = .{
+            .run = args.run orelse "",
+            .rank = args.rank,
+            .decision = args.decision orelse "",
+        } },
+        .done => blk: {
+            const ref = args.done orelse args.run orelse args.decision orelse "";
+            if (std.mem.trim(u8, ref, " \t\r\n").len == 0) return .{
+                .text = "request: done requires a ref (done, run or decision)",
+                .failed = true,
+            };
+            break :blk .{ .done = ref };
+        },
+        .blocked => blk: {
+            const need = args.blocked orelse args.decision orelse "";
+            if (std.mem.trim(u8, need, " \t\r\n").len == 0) return .{
+                .text = "request: blocked requires a need (blocked)",
+                .failed = true,
+            };
+            break :blk .{ .blocked = need };
+        },
+        .dropped, .rejected => unreachable,
+        .approved, .open => return .{
+            .text = "request: only the user may set state to approved or open",
+            .failed = true,
+        },
+    };
+    const result = backlog.set(db, project, id, change, now) catch |err|
+        return backlog_failed(arena, err);
+    return switch (result) {
+        .ok => request_result(arena, db, project, id, @tagName(state)),
+        .refused => |refusal| .{
+            .text = try arena.print("request: #{d}: {s}", .{ id, refusal.text() }),
+            .failed = true,
+        },
+    };
+}
+
+fn open_caller_session_db(arena: Allocator, session_db_path: []const u8) ?sqlite.Db {
+    if (session_db_path.len == 0) return null;
+    const zpath = arena.dupeSentinel(u8, session_db_path, 0) catch return null;
+    return sqlite.Db.open(zpath, .read_only) catch null;
+}
+
+fn request_result(
+    arena: Allocator,
+    db: db_module.Db,
+    project: []const u8,
+    id: i64,
+    what: []const u8,
+) Allocator.Error!catalog_module.Result {
+    const found = backlog.get(db, arena, project, id) catch |err| return backlog_failed(arena, err);
+    const item = found orelse return .{
+        .text = try arena.print("request: #{d}: {s}", .{ id, backlog.Refusal.no_item.text() }),
+        .failed = true,
+    };
+    const text = try arena.print(
+        "request #{d} {s} ({t}, {t}): {s}",
+        .{ item.id, what, item.kind, item.state, item.text },
+    );
+    return .{
+        .text = text,
+        .details_json = try std.json.Stringify.valueAlloc(arena, .{
+            .id = item.id,
+            .kind = item.kind,
+            .state = item.state,
+            .text = item.text,
+            .run = item.run,
+            .rank = item.rank,
+            .session = item.session,
+            .decision = item.decision,
+        }, .{}),
     };
 }
 

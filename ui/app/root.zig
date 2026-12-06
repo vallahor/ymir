@@ -42,6 +42,7 @@ pub const worker_tabs = @import("worker_tabs.zig");
 pub const workers = @import("workers.zig");
 pub const plan_view = @import("plan_view.zig");
 pub const plan_popup = @import("plan_popup.zig");
+pub const requests_view = @import("requests_view.zig");
 pub const CodeChecks = @import("CodeChecks.zig");
 pub const Rebuild = @import("Rebuild.zig");
 pub const Btw = @import("Btw.zig");
