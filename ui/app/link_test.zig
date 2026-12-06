@@ -3126,3 +3126,59 @@ test "link: restarting the current exited session re-subscribes and clears agent
     try testing.expect(std.mem.find(u8, req9, "\"method\":\"settings/read\"") != null);
     try testing.expect(std.mem.find(u8, req10, "\"method\":\"workers/list\"") != null);
 }
+
+test "link: an opened folder keeps the worker rows of the left session" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    try host.dir.dir.createDirPath(io, "a");
+    try host.dir.dir.createDirPath(io, "b");
+    const tmp_root = std.fs.path.dirname(host.path()) orelse return error.TestUnexpectedResult;
+    var a_buffer: [256]u8 = undefined;
+    const root_a = try std.mem.print(&a_buffer, "{s}/a", .{tmp_root});
+    var b_buffer: [256]u8 = undefined;
+    const root_b = try std.mem.print(&b_buffer, "{s}/b", .{tmp_root});
+
+    var client: Client = try .init(gpa, io, .{ .name = "side-roster", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(host.path());
+    client.served.insert(.@"project/sessions");
+    client.served.insert(.@"workers/list");
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    // Folder b lists one session with no workers; the left session s_a runs 2 workers.
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"sessions\":[" ++
+            "{\"id\":\"s_b\",\"status\":\"idle\"}]}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"workers\":[" ++
+            "{\"session\":\"w_1\",\"state\":\"running\"}," ++
+            "{\"session\":\"w_2\",\"state\":\"running\"}]}}\n",
+    );
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.set_project_root(root_a);
+    app.set_project("a");
+    const page: link.SessionPage = .{ .sessions = &.{.{ .id = "s_a", .status = .running }} };
+    try link.install_sessions(&app, &page);
+    try app.set_current("s_a");
+    try app.workers.update(.{ .session = "w_1", .state = "running" });
+    try app.workers.update(.{ .session = "w_2", .state = "running" });
+    const open_row = app.find_session("s_a") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(2, app.worker_rows(open_row).count);
+
+    try testing.expect(link.open_folder(&app, &client, arena, root_b));
+    try testing.expectEqualStrings("", app.composer.notice());
+    const row = app.find_session("s_a") orelse return error.TestUnexpectedResult;
+    try testing.expect(!app.is_current(row));
+    try testing.expectEqual(2, app.worker_rows(row).count);
+    try testing.expectEqual(0, app.worker_counts(row).more);
+}
