@@ -3981,7 +3981,8 @@ test "guide: route_inline fires for main checkout edit with no open inline stage
     const out = try guide.turn(arena, ctx, &edit_call, false);
     try testing.expectEqualStrings(
         PREFIX ++ "You are doing a code stage by hand: subagent.code{inline=true, task=...} " ++
-            "returns its checklist and the fields deliver{} needs; then deliver{verb=\"code\", ...}.",
+            "returns its checklist and the fields deliver{} needs; then " ++
+            "deliver{verb=\"code\", ...}.",
         out,
     );
 }
@@ -4586,7 +4587,8 @@ test "guide: route bench replay produces no route guide line" {
     const inline_edit = [_]Call{
         .{
             .name = "edit",
-            .args = "{\"path\":\"/w/server/src/agent/guide.zig\",\"oldText\":\"a\",\"newText\":\"b\"}",
+            .args = "{\"path\":\"/w/server/src/agent/guide.zig\"," ++
+                "\"oldText\":\"a\",\"newText\":\"b\"}",
         },
         .{ .name = "bash", .args = "{\"command\":\"zig build check\"}", .text = "ok" },
     };
