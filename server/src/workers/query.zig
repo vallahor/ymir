@@ -720,8 +720,13 @@ fn scope(from: From, alias: []const u8, arena: Allocator) Allocator.Error!?[]con
         .runs => try arena.print("({s}.id IN ({s}) OR {s}.supervisor IN ({s}))", .{
             alias, TREE, alias, TREE,
         }),
-        .events, .reports, .checks, .created => try arena.print(
+        .events, .checks, .created => try arena.print(
             "{s}.run IN ({s})",
+            .{ alias, TREE },
+        ),
+        .reports => try arena.print(
+            "({0s}.run IN ({1s}) OR EXISTS (SELECT 1 FROM tree WHERE " ++
+                "substr({0s}.run, 1, length(tree.id) + 1) = tree.id || '/'))",
             .{ alias, TREE },
         ),
         // Scheduler request and reply rows use mail for transport, not for messages.

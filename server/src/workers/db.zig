@@ -235,6 +235,139 @@ pub fn result_put(
     _ = try statement.step();
 }
 
+/// Inserts a unique result row for an inline `deliver{}` stage without overwriting earlier rows.
+/// Uses `<caller_id>/<role>/<at_ms>` with bounded suffix retries on same-ms collision.
+pub fn result_insert_unique(
+    db: Db,
+    arena: std.mem.Allocator,
+    caller_id: []const u8,
+    role: run_module.Role,
+    at_ms: i64,
+    data: []const u8,
+) (Error || store.OpenError || error{KeyCollision})![]const u8 {
+    const MAX_ATTEMPTS: u32 = 64;
+    var refusal: store.Refusal = .{};
+    try store.ensure(db, store.schema.in_place.run_result, &refusal);
+    var attempt: u32 = 0;
+    while (attempt < MAX_ATTEMPTS) : (attempt += 1) {
+        const key = if (attempt == 0)
+            try std.fmt.allocPrint(arena, "{s}/{s}/{d}", .{ caller_id, @tagName(role), at_ms })
+        else
+            try std.fmt.allocPrint(
+                arena,
+                "{s}/{s}/{d}_{d}",
+                .{ caller_id, @tagName(role), at_ms, attempt },
+            );
+        var statement = try db.prepare(
+            "INSERT OR IGNORE INTO run_result (run, at, data) VALUES (?1, ?2, ?3)",
+        );
+        defer statement.finalize();
+        try statement.bind_text(1, key);
+        try statement.bind_int(2, at_ms);
+        try statement.bind_text(3, data);
+        _ = try statement.step();
+        if (db.changes() == 1) return key;
+    }
+    return error.KeyCollision;
+}
+
+/// An open inline stage started by `subagent.<verb>{inline=true}` for a main or oracle caller.
+pub const InlineStageRow = struct {
+    owner: []const u8,
+    stage_id: []const u8,
+    verb: run_module.TaskKind,
+    started_ms: i64,
+    start_rowid: i64,
+    base_head: []const u8,
+};
+
+pub fn inline_stage_owner(
+    arena: std.mem.Allocator,
+    caller_id: []const u8,
+    role: run_module.Role,
+) std.mem.Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}/{s}", .{ caller_id, @tagName(role) });
+}
+
+/// Opens (or replaces) the caller's active inline stage and records its `run_test` watermark.
+pub fn inline_stage_open(
+    db: Db,
+    arena: std.mem.Allocator,
+    caller_id: []const u8,
+    role: run_module.Role,
+    verb: run_module.TaskKind,
+    started_ms: i64,
+    base_head: []const u8,
+) (Error || store.OpenError)![]const u8 {
+    var refusal: store.Refusal = .{};
+    try store.ensure(db, store.schema.in_place.inline_stage, &refusal);
+    try store.ensure(db, store.schema.in_place.run_test, &refusal);
+    var wm = try db.prepare("SELECT COALESCE(MAX(rowid), 0) FROM run_test WHERE run = ?1");
+    defer wm.finalize();
+    try wm.bind_text(1, caller_id);
+    const start_rowid: i64 = if (try wm.step()) wm.column_int(0) else 0;
+    const owner = try inline_stage_owner(arena, caller_id, role);
+    const stage_id = try std.fmt.allocPrint(arena, "{s}/{d}", .{ owner, started_ms });
+    var stmt = try db.prepare(
+        "INSERT OR REPLACE INTO inline_stage " ++
+            "(owner, stage_id, verb, started_ms, start_rowid, base_head) " ++
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, owner);
+    try stmt.bind_text(2, stage_id);
+    try stmt.bind_text(3, @tagName(verb));
+    try stmt.bind_int(4, started_ms);
+    try stmt.bind_int(5, start_rowid);
+    try stmt.bind_text(6, base_head);
+    _ = try stmt.step();
+    return stage_id;
+}
+
+/// Reads the caller's open inline stage; null if none is open.
+pub fn inline_stage_get(
+    db: Db,
+    arena: std.mem.Allocator,
+    caller_id: []const u8,
+    role: run_module.Role,
+) (Error || store.OpenError)!?InlineStageRow {
+    var refusal: store.Refusal = .{};
+    try store.ensure(db, store.schema.in_place.inline_stage, &refusal);
+    const owner = try inline_stage_owner(arena, caller_id, role);
+    var stmt = try db.prepare(
+        "SELECT stage_id, verb, started_ms, start_rowid, base_head " ++
+            "FROM inline_stage WHERE owner = ?1",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, owner);
+    if (!try stmt.step()) return null;
+    const verb = run_module.TaskKind.parse(stmt.column_text(1)) catch return null;
+    return .{
+        .owner = owner,
+        .stage_id = try arena.dupe(u8, stmt.column_text(0)),
+        .verb = verb,
+        .started_ms = stmt.column_int(2),
+        .start_rowid = stmt.column_int(3),
+        .base_head = try arena.dupe(u8, stmt.column_text(4)),
+    };
+}
+
+/// Closes (deletes) the caller's open inline stage after a successful deliver{}.
+pub fn inline_stage_close(
+    db: Db,
+    arena: std.mem.Allocator,
+    caller_id: []const u8,
+    role: run_module.Role,
+) (Error || store.OpenError)!void {
+    var refusal: store.Refusal = .{};
+    try store.ensure(db, store.schema.in_place.inline_stage, &refusal);
+    const owner = try inline_stage_owner(arena, caller_id, role);
+    var stmt = try db.prepare("DELETE FROM inline_stage WHERE owner = ?1");
+    defer stmt.finalize();
+    try stmt.bind_text(1, owner);
+    _ = try stmt.step();
+}
+
 /// The result `run` filed in its current attempt, after its previous end, in `arena`; null:
 /// none (an older attempt's result is not this one's).
 pub fn result_get(

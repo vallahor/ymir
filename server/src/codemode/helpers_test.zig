@@ -2973,6 +2973,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "wait_workers",
         "done",
         "report",
+        "deliver",
         "decide",
         "backlog",
         "branch",
@@ -3001,6 +3002,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
             .decision => "{what='x',why='x',evidence='x'}",
             .step_done => "{step=1}",
             .done, .report => "{status='pass'}",
+            .deliver => "{verb='code',status='pass'}",
             .workflow => "{code='return 1'}",
             else => "{}",
         };
@@ -6974,6 +6976,63 @@ test "start contract: names agent with worker and supervisor" {
     );
     try testing.expect(!s.failed);
     try testing.expect(std.mem.find(u8, s.text, "agent?:\"worker\"|\"supervisor\"") != null);
+}
+
+test "orch-flow: subagent inline=true returns stage contract and starts nothing" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{ .arena = arena };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const r = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "local c = subagent.fix{inline=true}; " ++
+            "return tostring(c.inline) .. '|' .. c.verb .. '|' .. c.text",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!r.failed);
+    try testing.expect(std.mem.find(u8, r.text, "true") != null);
+    try testing.expect(std.mem.find(u8, r.text, "fix") != null);
+    try testing.expect(std.mem.find(u8, r.text, "red_green") != null);
+    const rev_no_of = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return select(2, pcall(subagent.review, {inline=true}))",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!rev_no_of.failed);
+    try testing.expect(std.mem.find(u8, rev_no_of.text, "reviewer requires of=") != null);
+    const rev_ok = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "local c = subagent.review{inline=true, of='yw_1'}; return c.of .. '|' .. c.verb",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!rev_ok.failed);
+    try testing.expect(std.mem.find(u8, rev_ok.text, "yw_1") != null);
+    try testing.expect(std.mem.find(u8, rev_ok.text, "review") != null);
+}
+
+test "orch-flow: deliver helper binds through coordination" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{ .arena = arena };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const r = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return select(2, pcall(deliver, {verb='code', status='pass', summary='ok'}))",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!r.failed);
+    try testing.expect(std.mem.find(u8, r.text, "deliver") != null);
+    try testing.expect(std.mem.find(u8, r.text, "nil value") == null);
 }
 
 test "workflow W2 help and contract: signature and contract golden" {

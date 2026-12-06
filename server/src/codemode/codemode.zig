@@ -1897,7 +1897,9 @@ fn coordination_refusal(
             try fields_after(ev.arena, "\"action\":\"step\",\"state\":\"done\"", args_json),
         },
         .decision => .{ "plan", try fields_after(ev.arena, "\"action\":\"decide\"", args_json) },
-        .worker_start, .consult, .done, .report, .decide => .{ @tagName(helper), args_json },
+        .worker_start, .consult, .done, .report, .deliver, .decide => .{
+            @tagName(helper), args_json,
+        },
         else => return null,
     };
     // Time spent waiting for permission is not script execution time.
@@ -4691,6 +4693,24 @@ fn lua_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]co
     );
     return switch (decoded) {
         .refused => |why| eval.throw(ev, why),
+        .inline_stage => |stage| blk: {
+            if (runner_of(ev).options.coordination) |coord| {
+                if (coord.inline_stage_open) |open_fn| {
+                    if (try open_fn(coord.context, ev.arena, stage.kind)) |why| {
+                        return eval.throw(ev, why);
+                    }
+                }
+            }
+            const details = try json.decode(
+                ev,
+                try value.str_copy(&ev.o, ev.arena, stage.details_json),
+            );
+            if (details.kind != .table) break :blk lib.ret1(ev, details);
+            _ = helpers.text_result(ev, details.u.t);
+            const key = try value.str_copy(&ev.o, ev.arena, "text");
+            ev.o.tables.items(.text_key)[@backingInt(details.u.t)] = value.str_of(key);
+            break :blk lib.ret1(ev, details);
+        },
         .ok => |dec| blk: {
             const payload = try json.decode(
                 ev,
@@ -4853,7 +4873,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     // A coordination error has no position; a done{} that misses its form (the text ends with
     // the form) names the line of its call.
     if (result.failed) {
-        const form = (helper == .done or helper == .report) and
+        const form = (helper == .done or helper == .report or helper == .deliver) and
             std.mem.find(u8, result.text, " Form: ") != null;
         return if (form) eval.throw_at_caller(ev, result.text) else eval.throw(ev, result.text);
     }
@@ -4863,7 +4883,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         runner.arena,
         try runner.arena.dupe(u8, result.text),
     );
-    if (helper == .done or helper == .report) {
+    if (helper == .done or helper == .report or helper == .deliver) {
         // The result table; tostring gives its line, as the reference marks done{} and report{}.
         const details = try json.decode(
             ev,

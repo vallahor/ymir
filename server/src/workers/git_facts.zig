@@ -52,6 +52,17 @@ pub const GitFacts = struct {
 /// The git facts of the checkout `cwd`, in `arena`; null when `cwd` is empty or git does not
 /// read its HEAD.
 pub fn read(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!?GitFacts {
+    return read_with_base(arena, io, cwd, "");
+}
+
+/// Like `read`, but when `base_commit` is non-empty compares `cwd` against that commit
+/// (used for inline stages running on the main checkout).
+pub fn read_with_base(
+    arena: Allocator,
+    io: Io,
+    cwd: []const u8,
+    base_commit: []const u8,
+) error{OutOfMemory}!?GitFacts {
     if (cwd.len == 0) return null;
     // One command: the common git folder, the HEAD commit and the branch ("HEAD": detached).
     const own_args = [_][]const u8{
@@ -62,17 +73,15 @@ pub fn read(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!?GitFa
     const common = own_lines.next() orelse return null;
     const head = own_lines.next() orelse return null;
     var facts: GitFacts = .{ .head = head, .branch = name_of(own_lines.next()) };
-    const git_dir = try arena.print("--git-dir={s}", .{common});
     var diff_base: []const u8 = "";
-    const main_args = [_][]const u8{ git_dir, "rev-parse", "HEAD", "--abbrev-ref", "HEAD" };
-    if (try risk_review.git(arena, io, cwd, &main_args)) |main| {
-        var main_lines = std.mem.tokenizeAny(u8, main, "\r\n");
-        const base_head = main_lines.next() orelse "";
-        facts.base = name_of(main_lines.next());
-        const on_base = facts.branch.len != 0 and std.mem.eql(u8, facts.branch, facts.base);
-        if (base_head.len != 0 and !on_base) {
-            diff_base = base_head;
-            const range = try arena.print("{s}...HEAD", .{base_head});
+    if (base_commit.len != 0) {
+        facts.base = base_commit;
+        diff_base = base_commit;
+        if (std.mem.eql(u8, head, base_commit)) {
+            facts.behind = 0;
+            facts.ahead = 0;
+        } else {
+            const range = try arena.print("{s}...HEAD", .{base_commit});
             const count_args = [_][]const u8{ "rev-list", "--left-right", "--count", range };
             if (try risk_review.git(arena, io, cwd, &count_args)) |counts| {
                 var fields = std.mem.tokenizeAny(u8, counts, " \t\r\n");
@@ -81,6 +90,29 @@ pub fn read(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!?GitFa
                 if (facts.behind == null or facts.ahead == null) {
                     facts.behind = null;
                     facts.ahead = null;
+                }
+            }
+        }
+    } else {
+        const git_dir = try arena.print("--git-dir={s}", .{common});
+        const main_args = [_][]const u8{ git_dir, "rev-parse", "HEAD", "--abbrev-ref", "HEAD" };
+        if (try risk_review.git(arena, io, cwd, &main_args)) |main| {
+            var main_lines = std.mem.tokenizeAny(u8, main, "\r\n");
+            const base_head = main_lines.next() orelse "";
+            facts.base = name_of(main_lines.next());
+            const on_base = facts.branch.len != 0 and std.mem.eql(u8, facts.branch, facts.base);
+            if (base_head.len != 0 and !on_base) {
+                diff_base = base_head;
+                const range = try arena.print("{s}...HEAD", .{base_head});
+                const count_args = [_][]const u8{ "rev-list", "--left-right", "--count", range };
+                if (try risk_review.git(arena, io, cwd, &count_args)) |counts| {
+                    var fields = std.mem.tokenizeAny(u8, counts, " \t\r\n");
+                    facts.behind = count_of(fields.next());
+                    facts.ahead = count_of(fields.next());
+                    if (facts.behind == null or facts.ahead == null) {
+                        facts.behind = null;
+                        facts.ahead = null;
+                    }
                 }
             }
         }

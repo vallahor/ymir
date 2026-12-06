@@ -142,11 +142,13 @@ pub const TAIL =
     "Coordination (implicit run, plan, step, parent; a refusal names the fix): " ++
     "plan{title,steps={{title,kind?,accept?,needs?,task?,scout_skip?}}} creates and starts " ++
     "the tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. " ++
-    "subagent.code|fix|investigate|design|docs|review{of=}|specialist{name=} -> " ++
-    "{run,role,text}; " ++
+    "subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> " ++
+    "{run,role,text} (inline=true: stage checklist + schema, starts nothing); " ++
     "subagent.list|status|msg|cancel|wait. " ++
     "Alias: start{task,kind?,agent?,step?,of?,scout|scout_skip}.\n" ++
-    \\done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a step).
+    "done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work " ++
+    "ends (never closes a step). " ++
+    "deliver{verb,status,summary,checks?,result?}: main/oracle ends an inline stage.\n" ++
     \\close{step,checks="claimed"|{{n=1,pass=true},...}}: the owner closes a step (a check per criterion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.
     \\msg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}.
     \\Reads: query{from="steps"|"runs"|"mail"|...}. Also consult{question,handoff}, decisions, ask_user; checkpoint and rewind act after the script.
@@ -621,4 +623,9 @@ test "codemode description: the project lines are the codemode strings of .ymir/
     try testing.expectEqual(@as(usize, 2), lines.len);
     try testing.expectEqualStrings("a -> b{}", lines[0]);
     try testing.expectEqualStrings("c -> d{}", lines[1]);
+}
+
+test "orch-flow: codemode description names inline=true and deliver once" {
+    try testing.expect(std.mem.find(u8, TAIL, "inline=true") != null);
+    try testing.expect(std.mem.find(u8, TAIL, "deliver{") != null);
 }
