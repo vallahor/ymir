@@ -15,8 +15,12 @@ pub const Db = sqlite.Db;
 
 /// Maximum bytes of a bundle path.
 pub const BUNDLE_PATH_MAX: usize = prep_module.PATH_MAX + 64;
+/// Maximum allowed git bundle size (64 MiB).
+pub const BUNDLE_BYTES_MAX: u64 = 64 * 1024 * 1024;
 /// Maximum bytes of a git ref name.
 const REF_BYTES_MAX: usize = 320;
+/// Maximum bytes of a commit SHA returned by git.
+const SHA_BYTES_MAX: usize = 64;
 /// Maximum bytes of a reason text.
 pub const REASON_BYTES_MAX: usize = 1024;
 /// Maximum bytes of a review verdict text stored on a branch row.
@@ -42,10 +46,43 @@ pub const BundleError = error{
     DirCreateFailed,
     BundleFailed,
     BundleEmpty,
+    BundleVerifyFailed,
+    BundleTooLarge,
     BranchDeleteFailed,
     Canceled,
     OutOfMemory,
 };
+
+/// Result of preparing a bounded bundle before branch deletion.
+pub const BundleOutcome = enum {
+    /// A non-empty, verified, size-bounded bundle was written to `bundle_path`.
+    written,
+    /// `base..tip` is empty (0 commits ahead; tip is already in target); no bundle written.
+    not_needed,
+};
+
+/// Verified bundle state produced by `prepare_bundle` before worktree/branch deletion.
+pub const PreparedBundle = struct {
+    outcome: BundleOutcome,
+    path: []const u8 = "",
+};
+
+/// Policy options for `create_bundle` and `prepare_bundle`.
+pub const BundleOptions = struct {
+    /// Target ref or commit SHA used to compute `merge-base`; empty defaults to `HEAD`.
+    base: []const u8 = "",
+    /// Maximum allowed bundle size in bytes.
+    max_bytes: u64 = BUNDLE_BYTES_MAX,
+};
+
+/// Model-visible refusal text for a bundle failure.
+pub fn bundle_refusal_text(err: BundleError) []const u8 {
+    return switch (err) {
+        error.BundleVerifyFailed => "branch delete refused: git bundle verification failed",
+        error.BundleTooLarge => "branch delete refused: git bundle exceeds the 64 MiB limit",
+        else => "branch delete refused: no git bundle was written",
+    };
+}
 
 /// Closed set of branch dispositions.
 pub const Disposition = enum {
@@ -151,12 +188,15 @@ pub fn record_run_end(
 }
 
 /// Marks an existing branch row as `merged` when git reports the branch is in base.
-pub fn mark_merged(db: Db, run_id: []const u8, now_ms: i64) Error!bool {
+/// Deletes any stored bundle file and clears `branch.bundle`.
+pub fn mark_merged(db: Db, io: Io, run_id: []const u8, now_ms: i64) Error!bool {
     if (run_id.len == 0) return false;
     if (!try table_exists(db)) return false;
+    var bundle_buf: [BUNDLE_PATH_MAX]u8 = undefined;
+    const old_bundle = try read_bundle_path(db, run_id, &bundle_buf);
     var stmt = try db.prepare(
-        \\UPDATE branch SET disposition = ?1, by = ?2, at = ?3
-        \\ WHERE run = ?4 AND disposition <> ?1
+        \\UPDATE branch SET disposition = ?1, by = ?2, at = ?3, bundle = ''
+        \\ WHERE run = ?4 AND (disposition <> ?1 OR bundle <> '')
     );
     defer stmt.finalize();
     try stmt.bind_text(1, @tagName(Disposition.merged));
@@ -164,12 +204,19 @@ pub fn mark_merged(db: Db, run_id: []const u8, now_ms: i64) Error!bool {
     try stmt.bind_int(3, now_ms);
     try stmt.bind_text(4, run_id);
     _ = try stmt.step();
-    return db.changes() > 0;
+    const updated = db.changes() > 0;
+    if (updated) {
+        if (old_bundle) |path| delete_file_quiet(io, path);
+    }
+    return updated;
 }
 
 /// Sets a model-allowed disposition (`held_for_user`, `rejected`, `superseded`) with a reason.
+/// Final dispositions (`rejected`, `superseded`) delete the bundle file and clear `branch.bundle`;
+/// `held_for_user` keeps the bundle.
 pub fn set_disposition(
     db: Db,
+    io: Io,
     run_id: []const u8,
     disposition: Disposition,
     by: []const u8,
@@ -181,10 +228,17 @@ pub fn set_disposition(
     if (trimmed.len == 0) return error.ReasonRequired;
     if (trimmed.len > REASON_BYTES_MAX) return error.ReasonTooLong;
     try ensure(db);
-    var stmt = try db.prepare(
-        \\UPDATE branch SET disposition = ?1, by = ?2, at = ?3, reason = ?4
-        \\ WHERE run = ?5
-    );
+    var bundle_buf: [BUNDLE_PATH_MAX]u8 = undefined;
+    const old_bundle = if (disposition.is_final())
+        try read_bundle_path(db, run_id, &bundle_buf)
+    else
+        null;
+    const sql: [:0]const u8 = if (disposition.is_final())
+        "UPDATE branch SET disposition = ?1, by = ?2, at = ?3, reason = ?4, bundle = '' " ++
+            "WHERE run = ?5"
+    else
+        "UPDATE branch SET disposition = ?1, by = ?2, at = ?3, reason = ?4 WHERE run = ?5";
+    var stmt = try db.prepare(sql);
     defer stmt.finalize();
     try stmt.bind_text(1, @tagName(disposition));
     try stmt.bind_text(2, by);
@@ -192,7 +246,11 @@ pub fn set_disposition(
     try stmt.bind_text(4, trimmed);
     try stmt.bind_text(5, run_id);
     _ = try stmt.step();
-    return db.changes() > 0;
+    const updated = db.changes() > 0;
+    if (updated and disposition.is_final()) {
+        if (old_bundle) |path| delete_file_quiet(io, path);
+    }
+    return updated;
 }
 
 /// Records a review verdict on the branch row for `run_id`.
@@ -225,16 +283,40 @@ pub fn set_verdict(
     return db.changes() > 0;
 }
 
-/// Stores the verified bundle path on the branch row for `run_id` (if a row exists).
+/// Stores the verified bundle path on an open branch row for `run_id`.
+/// Final rows (`merged`, `rejected`, `superseded`) do not retain a bundle path.
 pub fn set_bundle(db: Db, run_id: []const u8, bundle_path: []const u8) Error!bool {
     if (run_id.len == 0 or bundle_path.len == 0) return false;
     if (!try table_exists(db)) return false;
-    var stmt = try db.prepare("UPDATE branch SET bundle = ?1 WHERE run = ?2");
+    var stmt = try db.prepare(
+        \\UPDATE branch SET bundle = ?1 WHERE run = ?2
+        \\ AND disposition NOT IN ('merged', 'rejected', 'superseded')
+    );
     defer stmt.finalize();
     try stmt.bind_text(1, bundle_path);
     try stmt.bind_text(2, run_id);
     _ = try stmt.step();
     return db.changes() > 0;
+}
+
+fn read_bundle_path(db: Db, run_id: []const u8, buffer: []u8) Error!?[]const u8 {
+    var stmt = try db.prepare("SELECT bundle FROM branch WHERE run = ?1 LIMIT 1");
+    defer stmt.finalize();
+    try stmt.bind_text(1, run_id);
+    if (!try stmt.step()) return null;
+    const path = stmt.column_text(0);
+    if (path.len == 0 or path.len > buffer.len) return null;
+    @memcpy(buffer[0..path.len], path);
+    return buffer[0..path.len];
+}
+
+/// Removes a bundle file if it exists; ignores `FileNotFound` and other cleanup errors.
+pub fn delete_file_quiet(io: Io, path: []const u8) void {
+    if (path.len == 0) return;
+    Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => std.log.warn("workers: could not delete bundle {s}: {t}", .{ path, err }),
+    };
 }
 
 /// Reads the branch row for `run_id`, owned by `arena`.
@@ -308,58 +390,131 @@ pub fn bundle_path_for(
     ) catch null;
 }
 
-/// Writes a verified git bundle of `refs/heads/<branch>` to `bundle_path`.
-/// Refuses when `bundle_path` or `branch` is empty, or when the bundle file is missing/empty.
+/// Verifies `bundle_path` against `repo_root` via `git bundle verify`.
+pub fn verify_bundle(
+    io: Io,
+    memory: []u8,
+    repo_root: []const u8,
+    bundle_path: []const u8,
+) BundleError!void {
+    if (bundle_path.len == 0) return error.NoBundlePath;
+    const ok = try run_git(io, memory, repo_root, &.{ "bundle", "verify", bundle_path });
+    if (!ok) return error.BundleVerifyFailed;
+}
+
+/// Writes a size-bounded, verified git bundle of `<merge-base>..refs/heads/<branch>` to
+/// `bundle_path`. When `base..tip` is empty (branch is already in target), writes no file and
+/// returns `.not_needed`. Refuses if bundling fails, exceeds `options.max_bytes`, or fails
+/// `git bundle verify`.
 pub fn create_bundle(
     io: Io,
     memory: []u8,
     repo_root: []const u8,
     branch_name: []const u8,
     bundle_path: []const u8,
-) BundleError!void {
+    options: BundleOptions,
+) BundleError!BundleOutcome {
     if (bundle_path.len == 0) return error.NoBundlePath;
     if (branch_name.len == 0) return error.EmptyBranch;
-    if (std.fs.path.dirname(bundle_path)) |parent| {
-        Io.Dir.cwd().createDirPath(io, parent) catch return error.DirCreateFailed;
-    }
     var ref_buf: [REF_BYTES_MAX]u8 = undefined;
     const ref = std.mem.print(&ref_buf, "refs/heads/{s}", .{branch_name}) catch
         return error.PathTooLong;
+
+    var tip_buf: [SHA_BYTES_MAX]u8 = undefined;
+    const tip = (try run_git_line(io, memory, repo_root, &.{
+        "rev-parse", "--verify", "--quiet", ref,
+    }, &tip_buf)) orelse return error.BundleFailed;
+
+    var mb_buf: [SHA_BYTES_MAX]u8 = undefined;
+    const target = if (options.base.len == 0) "HEAD" else options.base;
+    const mb = (try run_git_line(io, memory, repo_root, &.{
+        "merge-base", target, ref,
+    }, &mb_buf)) orelse blk: {
+        if (options.base.len == 0 or std.mem.eql(u8, options.base, "HEAD"))
+            return error.BundleFailed;
+        break :blk (try run_git_line(io, memory, repo_root, &.{
+            "merge-base", "HEAD", ref,
+        }, &mb_buf)) orelse return error.BundleFailed;
+    };
+
+    // Branch is fully merged into target (0 commits ahead): tip is already in target.
+    if (std.mem.eql(u8, mb, tip)) return .not_needed;
+
+    if (std.fs.path.dirname(bundle_path)) |parent| {
+        Io.Dir.cwd().createDirPath(io, parent) catch return error.DirCreateFailed;
+    }
+    var range_buf: [SHA_BYTES_MAX + 2 + REF_BYTES_MAX]u8 = undefined;
+    const range = std.mem.print(&range_buf, "{s}..{s}", .{ mb, ref }) catch
+        return error.PathTooLong;
     const ok = try run_git(io, memory, repo_root, &.{
-        "bundle", "create", bundle_path, ref,
+        "bundle", "create", bundle_path, range,
     });
-    if (!ok) return error.BundleFailed;
-    const stat = Io.Dir.cwd().statFile(io, bundle_path, .{}) catch return error.BundleEmpty;
-    if (stat.size == 0) return error.BundleEmpty;
+    if (!ok) {
+        delete_file_quiet(io, bundle_path);
+        return error.BundleFailed;
+    }
+    const stat = Io.Dir.cwd().statFile(io, bundle_path, .{}) catch {
+        delete_file_quiet(io, bundle_path);
+        return error.BundleEmpty;
+    };
+    if (stat.size == 0) {
+        delete_file_quiet(io, bundle_path);
+        return error.BundleEmpty;
+    }
+    if (stat.size > options.max_bytes) {
+        delete_file_quiet(io, bundle_path);
+        return error.BundleTooLarge;
+    }
+    verify_bundle(io, memory, repo_root, bundle_path) catch |err| {
+        delete_file_quiet(io, bundle_path);
+        return err;
+    };
+    return .written;
 }
 
-/// Writes a git bundle first, then deletes `branch_name` via `git branch -d/-D`.
-/// Never deletes the branch if bundling is skipped or fails.
-pub fn delete_branch_with_bundle(
+/// Prepares and verifies a bounded bundle before removing a worktree or deleting a branch.
+pub fn prepare_bundle(
     io: Io,
     memory: []u8,
     repo_root: []const u8,
     branch_name: []const u8,
     bundle_path: []const u8,
+    options: BundleOptions,
+) BundleError!PreparedBundle {
+    const outcome = try create_bundle(io, memory, repo_root, branch_name, bundle_path, options);
+    return .{
+        .outcome = outcome,
+        .path = if (outcome == .written) bundle_path else "",
+    };
+}
+
+/// Deletes `branch_name` via `git branch -d/-D` using a bundle already verified by
+/// `prepare_bundle`.
+pub fn delete_branch_prepared(
+    io: Io,
+    memory: []u8,
+    repo_root: []const u8,
+    branch_name: []const u8,
+    prepared: PreparedBundle,
     force: bool,
 ) BundleError!void {
-    try create_bundle(io, memory, repo_root, branch_name, bundle_path);
+    if (prepared.outcome == .written and prepared.path.len == 0) return error.NoBundlePath;
     const flag: []const u8 = if (force) "-D" else "-d";
     const ok = try run_git(io, memory, repo_root, &.{ "branch", flag, branch_name });
     if (!ok) return error.BranchDeleteFailed;
 }
 
-/// Writes a git bundle first, then deletes `refs/heads/<branch>` via compare-and-delete
-/// (`git update-ref --no-deref -d`). Never deletes the ref if bundling fails.
-pub fn delete_ref_with_bundle(
+/// Deletes `refs/heads/<branch>` via compare-and-delete (`git update-ref --no-deref -d`)
+/// using a bundle already verified by `prepare_bundle`.
+pub fn delete_ref_prepared(
     io: Io,
     memory: []u8,
     repo_root: []const u8,
     branch_name: []const u8,
     expected_tip: []const u8,
-    bundle_path: []const u8,
+    prepared: PreparedBundle,
 ) BundleError!void {
-    try create_bundle(io, memory, repo_root, branch_name, bundle_path);
+    if (prepared.outcome == .written and prepared.path.len == 0) return error.NoBundlePath;
     var ref_buf: [REF_BYTES_MAX]u8 = undefined;
     const ref = std.mem.print(&ref_buf, "refs/heads/{s}", .{branch_name}) catch
         return error.PathTooLong;
@@ -367,6 +522,38 @@ pub fn delete_ref_with_bundle(
         "update-ref", "--no-deref", "-d", ref, expected_tip,
     });
     if (!ok) return error.BranchDeleteFailed;
+}
+
+/// Writes and verifies a bounded git bundle first, then deletes `branch_name` via
+/// `git branch -d/-D`. Never deletes the branch if bundling or verification fails.
+pub fn delete_branch_with_bundle(
+    io: Io,
+    memory: []u8,
+    repo_root: []const u8,
+    branch_name: []const u8,
+    bundle_path: []const u8,
+    options: BundleOptions,
+    force: bool,
+) BundleError!BundleOutcome {
+    const prepared = try prepare_bundle(io, memory, repo_root, branch_name, bundle_path, options);
+    try delete_branch_prepared(io, memory, repo_root, branch_name, prepared, force);
+    return prepared.outcome;
+}
+
+/// Writes and verifies a bounded git bundle first, then deletes `refs/heads/<branch>` via
+/// compare-and-delete (`git update-ref --no-deref -d`). Never deletes the ref if bundling fails.
+pub fn delete_ref_with_bundle(
+    io: Io,
+    memory: []u8,
+    repo_root: []const u8,
+    branch_name: []const u8,
+    expected_tip: []const u8,
+    bundle_path: []const u8,
+    options: BundleOptions,
+) BundleError!BundleOutcome {
+    const prepared = try prepare_bundle(io, memory, repo_root, branch_name, bundle_path, options);
+    try delete_ref_prepared(io, memory, repo_root, branch_name, expected_tip, prepared);
+    return prepared.outcome;
 }
 
 fn run_git(
@@ -393,4 +580,35 @@ fn run_git(
         else => return false,
     };
     return result.term == .exited and result.term.exited == 0;
+}
+
+fn run_git_line(
+    io: Io,
+    memory: []u8,
+    repo_root: []const u8,
+    args: []const []const u8,
+    out_buf: []u8,
+) BundleError!?[]const u8 {
+    var fixed: std.heap.FixedBufferAllocator = .init(memory);
+    const alloc = fixed.allocator();
+    var argv: [12][]const u8 = undefined;
+    if (args.len + 3 > argv.len) return error.PathTooLong;
+    argv[0] = "git";
+    argv[1] = "-C";
+    argv[2] = repo_root;
+    for (args, 0..) |arg, i| argv[i + 3] = arg;
+    const result = std.process.run(alloc, io, .{
+        .argv = argv[0 .. args.len + 3],
+        .stdout_limit = .limited(GIT_OUTPUT_MAX),
+        .stderr_limit = .limited(GIT_OUTPUT_MAX),
+    }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (result.term != .exited or result.term.exited != 0) return null;
+    const trimmed = std.mem.trim(u8, result.stdout, " \t\r\n");
+    if (trimmed.len == 0 or trimmed.len > out_buf.len) return null;
+    @memcpy(out_buf[0..trimmed.len], trimmed);
+    return out_buf[0..trimmed.len];
 }

@@ -588,6 +588,7 @@ const SERVER_FILES = [_][]const u8{
     "session.db-shm",
     "session.db.writer-lock",
     "settings.json",
+    "branch.bundle",
 };
 
 /// `SERVER_FILES` as one lookup, for the names a folder scan reads.
@@ -597,6 +598,7 @@ const SERVER_NAMES = std.StaticStringMap(void).initComptime(.{
     .{"session.db-shm"},
     .{"session.db.writer-lock"},
     .{"settings.json"},
+    .{"branch.bundle"},
 });
 
 comptime {

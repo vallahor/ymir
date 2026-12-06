@@ -385,13 +385,14 @@ pub fn remove_merged_branch(
         const branch = std.mem.cutPrefix(u8, entry, "branch ") orelse continue;
         if (eql(u8, branch, ref)) return false;
     }
-    branch_ledger.delete_ref_with_bundle(
+    _ = branch_ledger.delete_ref_with_bundle(
         io,
         memory,
         saved.wt_repo,
         saved.wt_branch,
         saved.wt_tip,
         bundle_path,
+        .{ .base = base },
     ) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return false,

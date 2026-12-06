@@ -6407,6 +6407,7 @@ fn branch_call(
     const now = coordination.clock.wall_ms();
     const updated = branch_ledger.set_disposition(
         coordination.db,
+        coordination.io,
         run_id,
         disp,
         coordination.coordinator.caller.id,

@@ -157,6 +157,10 @@ pub const Refused = union(enum) {
     still_listed,
     /// No verified git bundle was written before deleting the branch.
     no_bundle,
+    /// `git bundle verify` failed for the written bundle.
+    bundle_verify_failed,
+    /// The git bundle exceeded `branch_ledger.BUNDLE_BYTES_MAX`.
+    bundle_too_large,
 
     /// The text of the refusal; `buffer` holds a git line.
     pub fn text(refused: Refused, buffer: []u8) []const u8 {
@@ -168,7 +172,9 @@ pub const Refused = union(enum) {
             ) catch "git worktree remove",
             .path_exists => "the worktree path still exists",
             .still_listed => "git still lists the worktree",
-            .no_bundle => "branch delete refused: no git bundle was written",
+            .no_bundle => branch_ledger.bundle_refusal_text(error.BundleFailed),
+            .bundle_verify_failed => branch_ledger.bundle_refusal_text(error.BundleVerifyFailed),
+            .bundle_too_large => branch_ledger.bundle_refusal_text(error.BundleTooLarge),
         };
     }
 };
@@ -242,6 +248,7 @@ fn facts_read(
 }
 
 /// Removes an approved tree and its branch, then verifies the removal (on a pool thread).
+/// Writes and verifies any needed bounded bundle BEFORE removing the worktree or branch.
 /// `force`: a person's discard (`--force`, `-D`).
 pub fn remove(
     io: Io,
@@ -250,29 +257,50 @@ pub fn remove(
     path: []const u8,
     branch: []const u8,
     bundle_path: []const u8,
+    options: branch_ledger.BundleOptions,
     force: bool,
 ) !Outcome {
-    if (branch.len != 0 and bundle_path.len == 0) return .{ .refused = .no_bundle };
+    var prepared: ?branch_ledger.PreparedBundle = null;
+    if (branch.len != 0) {
+        prepared = branch_ledger.prepare_bundle(
+            io,
+            memory,
+            root,
+            branch,
+            bundle_path,
+            options,
+        ) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.BundleVerifyFailed => return .{ .refused = .bundle_verify_failed },
+            error.BundleTooLarge => return .{ .refused = .bundle_too_large },
+            else => return .{ .refused = .no_bundle },
+        };
+    }
     const removed = if (force)
         try git(io, memory, root, &.{ "worktree", "remove", "--force", path })
     else
         try git(io, memory, root, &.{ "worktree", "remove", path });
     switch (removed) {
         .succeeded => {},
-        .failed => |stderr| return .{ .refused = .{ .git = std.mem.sliceTo(
-            std.mem.trim(u8, stderr, " \r\n"),
-            '\n',
-        ) } },
+        .failed => |stderr| {
+            if (prepared) |p| {
+                if (p.outcome == .written) branch_ledger.delete_file_quiet(io, p.path);
+            }
+            return .{ .refused = .{ .git = std.mem.sliceTo(
+                std.mem.trim(u8, stderr, " \r\n"),
+                '\n',
+            ) } };
+        },
     }
     var branch_deleted = false;
     if (branch.len != 0) {
         branch_deleted = true;
-        branch_ledger.delete_branch_with_bundle(
+        branch_ledger.delete_branch_prepared(
             io,
             memory,
             root,
             branch,
-            bundle_path,
+            prepared.?,
             force,
         ) catch |err| switch (err) {
             error.BranchDeleteFailed => branch_deleted = false,
@@ -674,6 +702,7 @@ pub const Cleaner = struct {
         if (job.merged or job.branch_removed) {
             _ = branch_ledger.mark_merged(
                 scheduler.db,
+                cleaner.io,
                 run.id,
                 scheduler.clock.wall_ms(),
             ) catch |err| {
@@ -857,6 +886,7 @@ fn run_job(context: *anyopaque) void {
             job.path,
             job.branch,
             bpath,
+            .{ .base = job.base },
             true,
         ) catch |err| switch (err) {
             error.Canceled => {
@@ -874,7 +904,11 @@ fn run_job(context: *anyopaque) void {
         };
         switch (outcome) {
             .removed => |branch_deleted| {
-                if (branch_deleted) job.bundle_path = bpath;
+                if (branch_deleted and bpath.len != 0) {
+                    if (Io.Dir.cwd().statFile(job.io, bpath, .{})) |_| {
+                        job.bundle_path = bpath;
+                    } else |_| {}
+                }
                 job.cleanup = .done;
                 job.why = Why.DISCARDED;
             },
@@ -1029,7 +1063,11 @@ fn remove_retained(job: *Job) void {
         job.base,
         bpath,
     ) catch false;
-    if (job.branch_removed) job.bundle_path = bpath;
+    if (job.branch_removed and bpath.len != 0) {
+        if (Io.Dir.cwd().statFile(job.io, bpath, .{})) |_| {
+            job.bundle_path = bpath;
+        } else |_| {}
+    }
     job.cleanup = .done;
     job.why = if (job.branch_removed)
         std.mem.print(&job.why_buffer, "removed: {s} and the branch {s}", .{ job.path, job.branch }) catch "removed"
@@ -1546,7 +1584,7 @@ test "workers cleanup: a merged clean tree is removed and verified; a dirty one 
     const bundle_a_path = branch_ledger.bundle_path_for(&bundle_a, root, "yw_a").?;
     try testing.expectEqual(
         Outcome{ .removed = true },
-        try remove(io, memory, root, merged_path, "ymir/a", bundle_a_path, false),
+        try remove(io, memory, root, merged_path, "ymir/a", bundle_a_path, .{}, false),
     );
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, merged_path, .{}));
 
@@ -1574,7 +1612,7 @@ test "workers cleanup: a merged clean tree is removed and verified; a dirty one 
     // Without --force git keeps the dirty tree.
     var bundle_b: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
     const bundle_b_path = branch_ledger.bundle_path_for(&bundle_b, root, "yw_b").?;
-    const outcome = try remove(io, memory, root, dirty_path, "ymir/b", bundle_b_path, false);
+    const outcome = try remove(io, memory, root, dirty_path, "ymir/b", bundle_b_path, .{}, false);
     try testing.expect(outcome == .refused);
     try testing.expect(std.mem.startsWith(
         u8,
@@ -1668,7 +1706,7 @@ fn data_case(io: Io, memory: []u8, case: DataCase) !void {
         const bundle_w_path = branch_ledger.bundle_path_for(&bundle_w, repo, "yw_worker").?;
         try testing.expectEqual(
             Outcome{ .removed = true },
-            try remove(io, memory, repo, tree, "worker", bundle_w_path, false),
+            try remove(io, memory, repo, tree, "worker", bundle_w_path, .{}, false),
         );
         try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, tree, .{}));
     } else {
