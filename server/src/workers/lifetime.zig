@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const db_module = @import("db.zig");
 const branch_ledger = @import("branch_ledger.zig");
+const retention = @import("retention.zig");
 const Actor = @import("actor.zig");
 const paths = @import("../platform/paths.zig");
 const run_module = @import("run.zig");
@@ -63,6 +64,8 @@ pub const Options = struct {
     now_ms: i64,
     /// The project whose run folders go with the rows of a whole run; null: the folders stay.
     folders: ?Folders = null,
+    /// Retention age in days from project settings; null reads `retention_days` from `db`.
+    retention_days: ?u32 = null,
 };
 
 /// The project root of the run folders `<root>/.ymir/local/runs/<id>`.
@@ -78,6 +81,8 @@ pub const Outcome = struct {
     counts: std.EnumArray(Table, Count) = .initFill(.{}),
     /// The runs that went whole (a real purge only), in `arena`.
     gone: []const Gone = &.{},
+    /// Rejected or superseded branch bundles pruned during this pass.
+    bundles_pruned: u32 = 0,
     /// The server files and the emptied run folders of the whole runs (`SERVER_FILES`).
     folders: FolderCount = .{},
     /// A tier stopped at `BATCHES_MAX`: more runs may wait.
@@ -283,6 +288,28 @@ pub fn purge(db: Db, arena: Allocator, actor: *Actor, options: Options) Error!Ou
             if (tier == .whole) {
                 for (batch) |id| actor.forget(id);
             }
+        }
+    }
+    if (!options.dry) {
+        if (options.folders) |folders| {
+            const max_age_ms: ?i64 = if (options.retention_days) |days|
+                retention.max_age_ms_for(days)
+            else
+                null;
+            const pruned = retention.prune_pass_with(
+                db,
+                folders.io,
+                arena,
+                options.now_ms,
+                .{ .max_age_ms = max_age_ms },
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => blk: {
+                    std.log.warn("workers: retention prune failed: {t}", .{err});
+                    break :blk retention.PruneOutcome{};
+                },
+            };
+            outcome.bundles_pruned = pruned.pruned;
         }
     }
     outcome.gone = try gone.toOwnedSlice(arena);

@@ -576,11 +576,13 @@ fn purge_ended(project: *Project) void {
     project.purge_at_ms = now;
     var memory: std.heap.ArenaAllocator = .init(project.h.gpa);
     defer memory.deinit();
+    const root = project.h.projects.items[project.index].root;
     const outcome = lifetime.purge(project.db, memory.allocator(), &project.scheduler.actor, .{
         .scope = .live,
         .dry = false,
         .now_ms = now,
         .folders = folders_of(project),
+        .retention_days = @import("project_settings.zig").retention_days(project.h, root),
     }) catch |err| {
         std.log.warn("workers: the ended runs were not removed: {t}", .{err});
         return;

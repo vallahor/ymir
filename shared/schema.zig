@@ -585,6 +585,17 @@ pub const in_place = struct {
     pub const review_lane: Object = .{ .name = "review_lane", .sql =
         \\CREATE INDEX review_lane ON review (lane, at, id)
     };
+    /// project.db: bundle prune events for the branch ledger (workers/branch_ledger.zig).
+    pub const branch_event: Object = .{ .name = "branch_event", .sql =
+        \\CREATE TABLE branch_event (id INTEGER PRIMARY KEY AUTOINCREMENT,
+        \\ run TEXT NOT NULL, branch TEXT NOT NULL, tip TEXT NOT NULL DEFAULT '',
+        \\ size INTEGER NOT NULL DEFAULT 0,
+        \\ reason TEXT NOT NULL CHECK(reason IN ('age','total','user')),
+        \\ at INTEGER NOT NULL)
+    };
+    pub const branch_event_run: Object = .{ .name = "branch_event_run", .sql =
+        \\CREATE INDEX branch_event_run ON branch_event (run, at, id)
+    };
     /// project.db: the search index; only when SQLite has FTS5.
     pub const search_fts: Object = .{ .name = "search_fts", .sql =
         \\CREATE VIRTUAL TABLE search_fts USING fts5(title, body, terms, path, tokenize='unicode61 remove_diacritics 2', prefix='2 3')

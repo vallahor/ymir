@@ -861,6 +861,14 @@ pub fn idle_alarm_min(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Alloc
     return @intCast(number);
 }
 
+/// Days to keep stored branch bundles before automatic pruning.
+pub fn retention_days(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!u32 {
+    const merged = try merge(gpa, stack, @tagName(table.Key.retention_days));
+    const value = std.mem.trim(u8, merged.value.?, &std.ascii.whitespace);
+    const number = std.fmt.parseInt(u32, value, 10) catch return table.RETENTION_DEFAULT_DAYS;
+    return if (number > 0) number else table.RETENTION_DEFAULT_DAYS;
+}
+
 /// The values of the on/off choices (`auto_download`, `sandbox`).
 const OnOff = enum { on, off };
 
@@ -1338,7 +1346,7 @@ fn narrowable(key: table.Key) ?Narrowable {
         => null,
         .review_timeout, .languages, .test_parsers, .auto_download, .search, .theme => null,
         .idle_alarm_min, .keep_awake, .test_reuse, .prompt_variant => null,
-        .claude_attribution, .backends => null,
+        .claude_attribution, .backends, .retention_days => null,
     };
 }
 

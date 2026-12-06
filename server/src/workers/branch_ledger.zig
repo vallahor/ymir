@@ -10,6 +10,7 @@ const store = @import("../store/store.zig");
 const schema = @import("../store/schema.zig");
 const db_module = @import("db.zig");
 const prep_module = @import("prep.zig");
+const settings_table = @import("../settings/table.zig");
 
 pub const Db = sqlite.Db;
 
@@ -17,6 +18,12 @@ pub const Db = sqlite.Db;
 pub const BUNDLE_PATH_MAX: usize = prep_module.PATH_MAX + 64;
 /// Maximum allowed git bundle size (64 MiB).
 pub const BUNDLE_BYTES_MAX: u64 = 64 * 1024 * 1024;
+/// Maximum total size across all stored bundles before oldest-first pruning (2 GiB).
+pub const BUNDLE_TOTAL_BYTES_MAX: u64 = 2 * 1024 * 1024 * 1024;
+/// Maximum branch rows scanned in one bundle list or prune pass.
+pub const PRUNE_SCAN_MAX: u32 = 4096;
+/// Maximum bundles deleted in one automatic prune pass.
+pub const PRUNE_PASS_MAX: u32 = 64;
 /// Maximum bytes of a git ref name.
 const REF_BYTES_MAX: usize = 320;
 /// Maximum bytes of a commit SHA returned by git.
@@ -32,6 +39,7 @@ pub const Error = sqlite.Error || store.OpenError || error{
     OutOfMemory,
     InvalidDisposition,
     InvalidVerdict,
+    InvalidPruneReason,
     DispositionNotAllowed,
     ReasonRequired,
     ReasonTooLong,
@@ -112,6 +120,64 @@ pub const Disposition = enum {
             .merge_pending, .merged => false,
         };
     }
+
+    /// Dispositions whose stored bundles may be pruned automatically.
+    pub fn auto_prunable(d: Disposition) bool {
+        return switch (d) {
+            .rejected, .superseded => true,
+            .merge_pending, .merged, .held_for_user => false,
+        };
+    }
+};
+
+/// Closed set of reasons a stored git bundle was pruned.
+pub const PruneReason = enum {
+    age,
+    total,
+    user,
+
+    pub fn parse(text: []const u8) Error!PruneReason {
+        return std.meta.stringToEnum(PruneReason, text) orelse error.InvalidPruneReason;
+    }
+};
+
+/// One durable row of the `branch_event` table.
+pub const EventRow = struct {
+    id: i64 = 0,
+    run: []const u8 = "",
+    branch: []const u8 = "",
+    tip: []const u8 = "",
+    size: u64 = 0,
+    reason: PruneReason = .age,
+    at: i64 = 0,
+};
+
+/// One stored bundle entry from the `branch` table with its on-disk size.
+pub const StoredBundle = struct {
+    run: []const u8 = "",
+    branch: []const u8 = "",
+    tip: []const u8 = "",
+    disposition: Disposition = .merge_pending,
+    at: i64 = 0,
+    bundle: []const u8 = "",
+    size: u64 = 0,
+    missing: bool = false,
+};
+
+/// Policy options for automatic bundle pruning.
+pub const PruneOptions = struct {
+    max_age_ms: i64 = @as(i64, settings_table.RETENTION_DEFAULT_DAYS) * std.time.ms_per_day,
+    max_total_bytes: u64 = BUNDLE_TOTAL_BYTES_MAX,
+    max_deletes: u32 = PRUNE_PASS_MAX,
+};
+
+/// Outcome of one automatic bundle prune pass.
+pub const PruneOutcome = struct {
+    pruned: u32 = 0,
+    bytes_freed: u64 = 0,
+    remaining_bytes: u64 = 0,
+    over_limit_non_prunable: bool = false,
+    truncated: bool = false,
 };
 
 /// Closed set of branch review verdicts (written by S6).
@@ -150,13 +216,15 @@ pub const ReviewRow = struct {
     at: i64 = 0,
 };
 
-/// Ensures the `branch` and `review` tables and their indexes exist in `project.db`.
+/// Ensures the `branch`, `review` and `branch_event` tables and indexes exist in `project.db`.
 pub fn ensure(db: Db) Error!void {
     var refusal: store.Refusal = .{};
     try store.ensure(db, schema.in_place.branch, &refusal);
     try store.ensure(db, schema.in_place.branch_disposition, &refusal);
     try store.ensure(db, schema.in_place.review, &refusal);
     try store.ensure(db, schema.in_place.review_lane, &refusal);
+    try store.ensure(db, schema.in_place.branch_event, &refusal);
+    try store.ensure(db, schema.in_place.branch_event_run, &refusal);
 }
 
 /// Records `merge_pending` when a run ends with commits ahead of base.
@@ -405,6 +473,202 @@ fn read_bundle_path(db: Db, run_id: []const u8, buffer: []u8) Error!?[]const u8 
     return buffer[0..path.len];
 }
 
+const BundleStat = struct { size: u64 = 0, missing: bool = false };
+
+fn stat_bundle_size(io: Io, path: []const u8) BundleStat {
+    if (path.len == 0) return .{ .size = 0, .missing = true };
+    const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| {
+        return switch (err) {
+            error.FileNotFound => .{ .size = 0, .missing = true },
+            else => {
+                std.log.warn("workers: could not stat bundle {s}: {t}", .{ path, err });
+                return .{ .size = 0, .missing = false };
+            },
+        };
+    };
+    if (stat.kind != .file) return .{ .size = 0, .missing = false };
+    return .{ .size = stat.size, .missing = false };
+}
+
+/// Lists all stored bundles in oldest-first order (`at ASC, run ASC`), owned by `arena`.
+pub fn list_bundles(db: Db, io: Io, arena: Allocator) Error![]const StoredBundle {
+    if (!try table_exists(db)) return &.{};
+    var stmt = try db.prepare(
+        \\SELECT run, branch, tip, disposition, at, bundle
+        \\ FROM branch WHERE bundle <> ''
+        \\ ORDER BY at ASC, run ASC LIMIT ?1
+    );
+    defer stmt.finalize();
+    try stmt.bind_int(1, PRUNE_SCAN_MAX);
+    var rows: std.ArrayList(StoredBundle) = .empty;
+    while (try stmt.step()) {
+        const bundle_path = stmt.column_text(5);
+        const info = stat_bundle_size(io, bundle_path);
+        try rows.append(arena, .{
+            .run = try arena.dupe(u8, stmt.column_text(0)),
+            .branch = try arena.dupe(u8, stmt.column_text(1)),
+            .tip = try arena.dupe(u8, stmt.column_text(2)),
+            .disposition = try Disposition.parse(stmt.column_text(3)),
+            .at = stmt.column_int(4),
+            .bundle = try arena.dupe(u8, bundle_path),
+            .size = info.size,
+            .missing = info.missing,
+        });
+    }
+    return rows.items;
+}
+
+/// Lists durable bundle prune events in chronological order, owned by `arena`.
+pub fn list_events(db: Db, arena: Allocator, run_id: ?[]const u8) Error![]const EventRow {
+    if (!try event_table_exists(db)) return &.{};
+    var stmt = if (run_id != null)
+        try db.prepare(
+            \\SELECT id, run, branch, tip, size, reason, at
+            \\ FROM branch_event WHERE run = ?1 ORDER BY at ASC, id ASC LIMIT ?2
+        )
+    else
+        try db.prepare(
+            \\SELECT id, run, branch, tip, size, reason, at
+            \\ FROM branch_event ORDER BY at ASC, id ASC LIMIT ?1
+        );
+    defer stmt.finalize();
+    if (run_id) |rid| {
+        try stmt.bind_text(1, rid);
+        try stmt.bind_int(2, PRUNE_SCAN_MAX);
+    } else {
+        try stmt.bind_int(1, PRUNE_SCAN_MAX);
+    }
+    var rows: std.ArrayList(EventRow) = .empty;
+    while (try stmt.step()) {
+        const size_raw = stmt.column_int(4);
+        const size: u64 = std.math.cast(u64, size_raw) orelse return error.InvalidRow;
+        try rows.append(arena, .{
+            .id = stmt.column_int(0),
+            .run = try arena.dupe(u8, stmt.column_text(1)),
+            .branch = try arena.dupe(u8, stmt.column_text(2)),
+            .tip = try arena.dupe(u8, stmt.column_text(3)),
+            .size = size,
+            .reason = try PruneReason.parse(stmt.column_text(5)),
+            .at = stmt.column_int(6),
+        });
+    }
+    return rows.items;
+}
+
+/// Prunes one stored bundle: clears `branch.bundle` and records `branch_event` in one
+/// transaction, then deletes the file after commit.
+pub fn prune_one(
+    db: Db,
+    io: Io,
+    item: StoredBundle,
+    reason: PruneReason,
+    now_ms: i64,
+) Error!bool {
+    if (item.run.len == 0) return false;
+    try ensure(db);
+    try db.exec("BEGIN IMMEDIATE");
+    errdefer db.exec("ROLLBACK") catch |err| {
+        std.log.warn("workers: branch bundle prune rollback failed: {t}", .{err});
+    };
+    {
+        var upd = try db.prepare(
+            "UPDATE branch SET bundle = '' WHERE run = ?1 AND bundle <> ''",
+        );
+        defer upd.finalize();
+        try upd.bind_text(1, item.run);
+        _ = try upd.step();
+        if (db.changes() == 0) {
+            try db.exec("COMMIT");
+            return false;
+        }
+    }
+    {
+        var ins = try db.prepare(
+            \\INSERT INTO branch_event (run, branch, tip, size, reason, at)
+            \\ VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        );
+        defer ins.finalize();
+        const size_i64: i64 = std.math.cast(i64, item.size) orelse std.math.maxInt(i64);
+        try ins.bind_text(1, item.run);
+        try ins.bind_text(2, item.branch);
+        try ins.bind_text(3, item.tip);
+        try ins.bind_int(4, size_i64);
+        try ins.bind_text(5, @tagName(reason));
+        try ins.bind_int(6, now_ms);
+        _ = try ins.step();
+    }
+    try db.exec("COMMIT");
+    errdefer comptime unreachable;
+    if (!item.missing) delete_file_quiet(io, item.bundle);
+    return true;
+}
+
+/// Automatically prunes bundles of `rejected` and `superseded` branches by age and total size.
+pub fn prune_bundles(
+    db: Db,
+    io: Io,
+    arena: Allocator,
+    now_ms: i64,
+    options: PruneOptions,
+) Error!PruneOutcome {
+    var outcome: PruneOutcome = .{};
+    if (!try table_exists(db)) return outcome;
+    const items = try list_bundles(db, io, arena);
+    if (items.len == 0) return outcome;
+
+    var total_bytes: u64 = 0;
+    for (items) |item| total_bytes +|= item.size;
+
+    const pruned_mask = try arena.alloc(bool, items.len);
+    @memset(pruned_mask, false);
+
+    // Pass 1: missing files and age-expired bundles on rejected/superseded rows.
+    for (items, 0..) |item, i| {
+        if (!item.disposition.auto_prunable()) continue;
+        const expired = now_ms > item.at and now_ms - item.at > options.max_age_ms;
+        if (!item.missing and !expired) continue;
+        const reason: PruneReason = .age;
+        if (outcome.pruned >= options.max_deletes) {
+            outcome.truncated = true;
+            break;
+        }
+        if (try prune_one(db, io, item, reason, now_ms)) {
+            pruned_mask[i] = true;
+            outcome.pruned += 1;
+            outcome.bytes_freed += item.size;
+            total_bytes -|= item.size;
+        }
+    }
+
+    // Pass 2: if total size still exceeds limit, prune remaining rejected/superseded oldest first.
+    if (total_bytes > options.max_total_bytes and !outcome.truncated) {
+        for (items, 0..) |item, i| {
+            if (total_bytes <= options.max_total_bytes) break;
+            if (pruned_mask[i] or !item.disposition.auto_prunable()) continue;
+            if (outcome.pruned >= options.max_deletes) {
+                outcome.truncated = true;
+                break;
+            }
+            if (try prune_one(db, io, item, .total, now_ms)) {
+                pruned_mask[i] = true;
+                outcome.pruned += 1;
+                outcome.bytes_freed += item.size;
+                total_bytes -|= item.size;
+            }
+        }
+    }
+
+    outcome.remaining_bytes = total_bytes;
+    if (total_bytes > options.max_total_bytes and !outcome.truncated) {
+        outcome.over_limit_non_prunable = true;
+        std.log.warn(
+            "workers: stored non-prunable branch bundles ({d} bytes) exceed limit ({d} bytes)",
+            .{ total_bytes, options.max_total_bytes },
+        );
+    }
+    return outcome;
+}
+
 /// Removes a bundle file if it exists; ignores `FileNotFound` and other cleanup errors.
 pub fn delete_file_quiet(io: Io, path: []const u8) void {
     if (path.len == 0) return;
@@ -474,6 +738,14 @@ fn table_exists(db: Db) sqlite.Error!bool {
 fn review_table_exists(db: Db) sqlite.Error!bool {
     var stmt = try db.prepare(
         "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'review' LIMIT 1",
+    );
+    defer stmt.finalize();
+    return stmt.step();
+}
+
+fn event_table_exists(db: Db) sqlite.Error!bool {
+    var stmt = try db.prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'branch_event' LIMIT 1",
     );
     defer stmt.finalize();
     return stmt.step();
