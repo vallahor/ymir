@@ -105,7 +105,8 @@ pub const RunFile = enum {
     session_settings,
     /// `.ymir/local/runs/<id>`: a worker run's durable results.
     run,
-    /// `.ymir/local/tmp/<id>`: a run's scratch, removed at cleanup.
+    /// `.ymir/local/tmp/<id>`: a run's scratch (stays on disk until cleanup consumes
+    /// `created_path`).
     scratch,
     /// `.ymir/local/worktrees/<id>`: a run's git worktree.
     worktree,
