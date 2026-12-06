@@ -117,6 +117,35 @@ pub const Callbacks = struct {
     ) CallbackError!?i64 = null,
 };
 
+pub const ExecMode = enum {
+    subagents,
+    inline_local,
+    inline_background,
+};
+
+pub const DeliverError = journal.Error || error{
+    NotFound,
+    NotRunning,
+};
+
+pub const InlineStage = struct {
+    step_seq: u32,
+    step_key: []u8,
+    verb: journal.Verb,
+    kind: run_module.TaskKind,
+    task: []u8,
+    name: []u8,
+    args_json: []u8,
+
+    pub fn deinit(self: *InlineStage, gpa: Allocator) void {
+        gpa.free(self.step_key);
+        gpa.free(self.task);
+        gpa.free(self.name);
+        gpa.free(self.args_json);
+        self.* = undefined;
+    }
+};
+
 pub const Wait = struct {
     kind: run_module.WaitKind,
     arg: []u8,
@@ -127,16 +156,36 @@ pub const Result = union(enum) {
     done: []u8,
     failed: []u8,
     wait: Wait,
+    stage: InlineStage,
 
     pub fn deinit(res: *Result, gpa: Allocator) void {
         switch (res.*) {
             .done => |s| gpa.free(s),
             .failed => |s| gpa.free(s),
             .wait => |w| gpa.free(w.arg),
+            .stage => |*st| st.deinit(gpa),
         }
         res.* = undefined;
     }
 };
+
+/// Returns true when the first line of `code` is a `--- inline=true` pragma comment.
+pub fn parse_inline_pragma(code: []const u8) bool {
+    const bom = "\xEF\xBB\xBF";
+    const stripped = if (std.mem.startsWith(u8, code, bom)) code[bom.len..] else code;
+    const nl = std.mem.indexOfScalar(u8, stripped, '\n') orelse stripped.len;
+    var line = stripped[0..nl];
+    if (line.len > 0 and line[line.len - 1] == '\r') {
+        line = line[0 .. line.len - 1];
+    }
+    line = std.mem.trimStart(u8, line, " \t");
+    if (!std.mem.startsWith(u8, line, "---")) return false;
+    const after_dashes = std.mem.trimStart(u8, line[3..], " \t");
+    const pragma = "inline=true";
+    if (!std.mem.startsWith(u8, after_dashes, pragma)) return false;
+    const tail = std.mem.trimStart(u8, after_dashes[pragma.len..], " \t");
+    return tail.len == 0 or std.mem.startsWith(u8, tail, "--");
+}
 
 pub const DryResult = union(enum) {
     ok,
@@ -162,6 +211,7 @@ pub const Options = struct {
     step_budget: u64 = STEP_BUDGET,
     mem_limit: usize = MEM_LIMIT,
     dry_run: bool = false,
+    exec_mode: ExecMode = .subagents,
 };
 
 const Runtime = struct {
@@ -173,6 +223,7 @@ const Runtime = struct {
     budget_hit: bool = false,
     dry_matched: bool = false,
     suspend_wait: ?Wait = null,
+    suspend_stage: ?InlineStage = null,
     divergence: ?[]u8 = null,
     result_text: std.ArrayList(u8) = .empty,
     text_out: std.ArrayList(u8) = .empty,
@@ -184,10 +235,71 @@ const Runtime = struct {
         rt.err_text.deinit(rt.gpa);
         if (rt.divergence) |d| rt.gpa.free(d);
         if (rt.suspend_wait) |w| rt.gpa.free(w.arg);
+        if (rt.suspend_stage) |*st| st.deinit(rt.gpa);
+    }
+
+    fn is_inline_mode(rt: *const Runtime) bool {
+        return rt.opts.exec_mode != .subagents or parse_inline_pragma(rt.opts.code);
     }
 
     fn host(rt: *Runtime) lua_host.Host {
         return .{ .ctx = rt, .vtable = &HOST_VTABLE };
+    }
+
+    fn make_stage(
+        gpa: Allocator,
+        step_seq: u32,
+        step_key: []const u8,
+        verb: journal.Verb,
+        kind: run_module.TaskKind,
+        task: []const u8,
+        name: []const u8,
+        args_json: []const u8,
+    ) Allocator.Error!InlineStage {
+        const key_copy = try gpa.dupe(u8, step_key);
+        errdefer gpa.free(key_copy);
+        const task_copy = try gpa.dupe(u8, task);
+        errdefer gpa.free(task_copy);
+        const name_copy = try gpa.dupe(u8, name);
+        errdefer gpa.free(name_copy);
+        const args_copy = try gpa.dupe(u8, args_json);
+        errdefer gpa.free(args_copy);
+        return .{
+            .step_seq = step_seq,
+            .step_key = key_copy,
+            .verb = verb,
+            .kind = kind,
+            .task = task_copy,
+            .name = name_copy,
+            .args_json = args_copy,
+        };
+    }
+
+    fn trigger_stage(
+        rt: *Runtime,
+        ev: *Eval,
+        step_seq: u32,
+        step_key: []const u8,
+        verb: journal.Verb,
+        kind: run_module.TaskKind,
+        task: []const u8,
+        name: []const u8,
+        args_json: []const u8,
+    ) LuaError {
+        const stage = try make_stage(
+            rt.gpa,
+            step_seq,
+            step_key,
+            verb,
+            kind,
+            task,
+            name,
+            args_json,
+        );
+        if (rt.suspend_stage) |*old| old.deinit(rt.gpa);
+        rt.suspend_stage = stage;
+        ev.stopped = true;
+        return lua_eval.throw(ev, "workflow stage yielded");
     }
 
     fn trigger_suspend(
@@ -334,7 +446,11 @@ fn host_out(ctx: *anyopaque, kind: lua_host.Kind, text: []const u8) std.Io.Write
 
 fn host_stop(ctx: *anyopaque) bool {
     const rt: *Runtime = @ptrCast(@alignCast(ctx));
-    if (rt.suspend_wait != null or rt.divergence != null or rt.dry_matched) return true;
+    if (rt.suspend_wait != null or rt.suspend_stage != null or
+        rt.divergence != null or rt.dry_matched)
+    {
+        return true;
+    }
     rt.stop_checks += 1;
     if (rt.stop_checks * lua_eval.STOP_EVERY >= rt.opts.step_budget) {
         rt.budget_hit = true;
@@ -386,28 +502,54 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, _: FuncId) LuaError![]
     const input_json = try encode_input(ev, args);
     const step_choice = try rt.next_step(ev, .start, input_json);
 
-    const StartStep = struct { journal.StepRef, u32, []const u8 };
-    const ref, const attempt, const existing_child = @as(StartStep, switch (step_choice) {
-        .existing => |step| switch (step.state) {
-            .done, .failed => {
-                const res = try decode_json_value(ev, step.result orelse "{}");
-                return lua_lib.ret1(ev, res);
+    const StartStep = struct { journal.StepRef, u32, []const u8, bool };
+    const ref, const attempt, const existing_child, const was_pending = @as(
+        StartStep,
+        switch (step_choice) {
+            .existing => |step| switch (step.state) {
+                .done, .failed => {
+                    const res = try decode_json_value(ev, step.result orelse "{}");
+                    return lua_lib.ret1(ev, res);
+                },
+                .pending, .running => blk: {
+                    if (rt.opts.dry_run) return rt.trigger_dry_matched(ev);
+                    break :blk .{
+                        .{ .run = rt.opts.owner, .n = step.n },
+                        step.attempt,
+                        step.child,
+                        step.state == .pending,
+                    };
+                },
             },
-            .pending, .running => blk: {
-                if (rt.opts.dry_run) return rt.trigger_dry_matched(ev);
-                break :blk .{
-                    .{ .run = rt.opts.owner, .n = step.n },
-                    step.attempt,
-                    step.child,
-                };
-            },
+            .created => |r| .{ r, 1, "", false },
         },
-        .created => |r| .{ r, 1, "" },
-    });
+    );
 
-    var id_buf: [19]u8 = undefined;
     var req_buf: [48]u8 = undefined;
     const req_id = std.fmt.bufPrint(&req_buf, "wf.{d}.{d}", .{ ref.n, attempt }) catch unreachable;
+
+    const inline_val = lua_value.raw_get_str(&ev.o, tbl, "inline");
+    const force_subagent = inline_val.kind == .bool and !inline_val.u.b;
+    if (rt.is_inline_mode() and !force_subagent) {
+        if (was_pending) {
+            journal.journal_mark_running(rt.opts.db, ref) catch |err| {
+                const msg = try ev.arena.print("workflow journal_mark_running error: {t}", .{err});
+                return lua_eval.throw(ev, msg);
+            };
+        }
+        return rt.trigger_stage(
+            ev,
+            ref.n,
+            req_id,
+            .start,
+            kind,
+            task,
+            field_str(ev, tbl, "name"),
+            input_json,
+        );
+    }
+
+    var id_buf: [19]u8 = undefined;
     const child_id = if (existing_child.len > 0)
         existing_child
     else
@@ -887,6 +1029,10 @@ pub fn replay(gpa: Allocator, opts: Options) error{OutOfMemory}!Result {
         rt.suspend_wait = null;
         return .{ .wait = w };
     }
+    if (rt.suspend_stage) |st| {
+        rt.suspend_stage = null;
+        return .{ .stage = st };
+    }
     if (rt.budget_hit) {
         return .{ .failed = try gpa.dupe(u8, BUDGET_TEXT) };
     }
@@ -959,4 +1105,22 @@ pub fn dry_replay(gpa: Allocator, opts: Options) error{OutOfMemory}!DryResult {
         return .{ .refused = msg };
     }
     return .ok;
+}
+
+/// Completes a running inline workflow stage step in `workflow_step` so the next `replay`
+/// receives the delivered payload deterministically.
+pub fn deliver_inline_stage(
+    db: Db,
+    gpa: Allocator,
+    owner: []const u8,
+    step_seq: u32,
+    outcome: journal.Outcome,
+    now_ms: i64,
+) DeliverError!void {
+    _ = gpa;
+    if (owner.len == 0 or step_seq == 0) return error.NotFound;
+    const ref: journal.StepRef = .{ .run = owner, .n = step_seq };
+    const state = (try journal.journal_state(db, ref)) orelse return error.NotFound;
+    if (state != .running) return error.NotRunning;
+    try journal.journal_end(db, ref, outcome, now_ms);
 }

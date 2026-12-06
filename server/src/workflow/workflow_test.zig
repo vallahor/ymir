@@ -2206,3 +2206,369 @@ test "workflow WF-4B: patch_workflow dry-replays journaled handoff and runs post
     );
     try testing.expectEqual(@as(usize, 0), rig.runners.spawned.items.len);
 }
+
+const InlineNoopCb = struct {
+    starts: u32 = 0,
+    last_task_buf: [128]u8 = undefined,
+    last_task_len: usize = 0,
+
+    fn last_task(self: *const @This()) []const u8 {
+        return self.last_task_buf[0..self.last_task_len];
+    }
+
+    fn start_child(
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        spec: runtime.ChildSpec,
+    ) runtime.CallbackError!runtime.StartResult {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.starts += 1;
+        const n = @min(spec.task.len, self.last_task_buf.len);
+        @memcpy(self.last_task_buf[0..n], spec.task[0..n]);
+        self.last_task_len = n;
+        return .{ .ok = try arena.dupe(u8, spec.id) };
+    }
+
+    fn lookup_child(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+        _: []const u8,
+    ) runtime.CallbackError!?runtime.ChildStatus {
+        return null;
+    }
+
+    fn list_children(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+    ) runtime.CallbackError![]const runtime.ChildStatus {
+        return &.{};
+    }
+
+    fn read_mail(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+    ) runtime.CallbackError![]const runtime.MailItem {
+        return &.{};
+    }
+
+    fn callbacks(self: *@This()) runtime.Callbacks {
+        return .{
+            .ctx = self,
+            .start_child = start_child,
+            .lookup_child = lookup_child,
+            .list_children = list_children,
+            .read_mail = read_mail,
+        };
+    }
+};
+
+test "workflow WF-5: parse_inline_pragma positive and negative cases" {
+    // Positive cases
+    try testing.expect(runtime.parse_inline_pragma("--- inline=true"));
+    try testing.expect(runtime.parse_inline_pragma("--- inline=true\nreturn 1"));
+    try testing.expect(runtime.parse_inline_pragma("\xEF\xBB\xBF--- inline=true\r\nreturn 1"));
+    try testing.expect(runtime.parse_inline_pragma("  \t--- inline=true  \t\r\nreturn 1"));
+    try testing.expect(runtime.parse_inline_pragma("--- inline=true -- run inline\nreturn 1"));
+    try testing.expect(runtime.parse_inline_pragma("\xEF\xBB\xBF\t --- inline=true -- note\r\n"));
+
+    // Negative cases
+    try testing.expect(!runtime.parse_inline_pragma(""));
+    try testing.expect(!runtime.parse_inline_pragma("--- inline=false"));
+    try testing.expect(!runtime.parse_inline_pragma("--- inline=false\nreturn 1"));
+    try testing.expect(!runtime.parse_inline_pragma("\n--- inline=true\nreturn 1"));
+    try testing.expect(!runtime.parse_inline_pragma("local x = 1\n--- inline=true\nreturn x"));
+    try testing.expect(!runtime.parse_inline_pragma("return 1"));
+    try testing.expect(!runtime.parse_inline_pragma("--- inline=truefoo"));
+    try testing.expect(!runtime.parse_inline_pragma("--- inline=true extra"));
+    try testing.expect(!runtime.parse_inline_pragma("-- inline=true"));
+}
+
+test "workflow WF-5: 2-stage inline workflow yields stages and completes deterministically" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+    const owner = "yw_0000000000000501";
+    const code =
+        \\local s1 = subagent.start{kind="code", name="impl", task="implement feature"}
+        \\local s2 = subagent.start{
+        \\  kind="review", name="rev", task="review: " .. tostring(s1.summary),
+        \\}
+        \\return tostring(s1.summary) .. " -> " .. tostring(s2.verdict)
+    ;
+
+    var cb: InlineNoopCb = .{};
+
+    // Replay 1: yields stage 1 (code) without calling start_child.
+    var r1 = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = code,
+        .now_ms = 20_000,
+        .callbacks = cb.callbacks(),
+        .exec_mode = .inline_local,
+    });
+    defer r1.deinit(gpa);
+
+    try testing.expectEqual(@as(u32, 0), cb.starts);
+    const st1 = switch (r1) {
+        .stage => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(u32, 1), st1.step_seq);
+    try testing.expectEqual(journal.Verb.start, st1.verb);
+    try testing.expectEqual(run_module.TaskKind.code, st1.kind);
+    try testing.expectEqualStrings("implement feature", st1.task);
+    try testing.expectEqualStrings("impl", st1.name);
+    try testing.expect(st1.step_key.len > 0);
+    try testing.expect(st1.args_json.len > 0);
+
+    // Deliver stage 1 result.
+    try runtime.deliver_inline_stage(
+        rig.t.db,
+        gpa,
+        owner,
+        st1.step_seq,
+        .{ .done = "{\"summary\":\"patch-ready\"}" },
+        20_100,
+    );
+
+    // Replay 2: stage 1 replays from journal, yields stage 2 (review) with stage 1 result in task.
+    var r2 = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = code,
+        .now_ms = 20_200,
+        .callbacks = cb.callbacks(),
+        .exec_mode = .inline_local,
+    });
+    defer r2.deinit(gpa);
+
+    try testing.expectEqual(@as(u32, 0), cb.starts);
+    const st2 = switch (r2) {
+        .stage => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(u32, 2), st2.step_seq);
+    try testing.expectEqual(journal.Verb.start, st2.verb);
+    try testing.expectEqual(run_module.TaskKind.review, st2.kind);
+    try testing.expectEqualStrings("review: patch-ready", st2.task);
+    try testing.expectEqualStrings("rev", st2.name);
+
+    // Deliver stage 2 result.
+    try runtime.deliver_inline_stage(
+        rig.t.db,
+        gpa,
+        owner,
+        st2.step_seq,
+        .{ .done = "{\"verdict\":\"approve\"}" },
+        20_300,
+    );
+
+    // Replay 3: both stages replay from journal and workflow finishes .done.
+    var r3 = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = code,
+        .now_ms = 20_400,
+        .callbacks = cb.callbacks(),
+        .exec_mode = .inline_local,
+    });
+    defer r3.deinit(gpa);
+
+    try testing.expectEqual(@as(u32, 0), cb.starts);
+    switch (r3) {
+        .done => |out| try testing.expectEqualStrings("patch-ready -> approve", out),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "workflow WF-5: inline pragma activates inline mode with default exec_mode" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+    const owner = "yw_0000000000000502";
+    const code =
+        \\--- inline=true
+        \\local s = subagent.start{kind="code", task="pragma stage"}
+        \\return tostring(s.ok)
+    ;
+
+    var cb: InlineNoopCb = .{};
+    var res = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = code,
+        .now_ms = 21_000,
+        .callbacks = cb.callbacks(),
+        .exec_mode = .subagents,
+    });
+    defer res.deinit(gpa);
+
+    try testing.expectEqual(@as(u32, 0), cb.starts);
+    switch (res) {
+        .stage => |st| {
+            try testing.expectEqual(@as(u32, 1), st.step_seq);
+            try testing.expectEqualStrings("pragma stage", st.task);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "workflow WF-5: per-stage inline=false escape hatch spawns child while siblings yield inline" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+    const owner = "yw_0000000000000503";
+    const code =
+        \\--- inline=true
+        \\local child = subagent.start{kind="code", task="spawned child", inline=false}
+        \\local st = subagent.start{kind="review", task="inline review of " .. tostring(child.run)}
+        \\return tostring(child.run) .. ":" .. tostring(st.verdict)
+    ;
+
+    var cb: InlineNoopCb = .{};
+
+    // Replay 1: stage 1 has inline=false -> calls start_child; stage 2 yields inline.
+    var r1 = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = code,
+        .now_ms = 22_000,
+        .callbacks = cb.callbacks(),
+        .exec_mode = .subagents,
+    });
+    defer r1.deinit(gpa);
+
+    try testing.expectEqual(@as(u32, 1), cb.starts);
+    try testing.expectEqualStrings("spawned child", cb.last_task());
+    const st2 = switch (r1) {
+        .stage => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(u32, 2), st2.step_seq);
+    try testing.expectEqual(run_module.TaskKind.review, st2.kind);
+    try testing.expect(std.mem.startsWith(u8, st2.task, "inline review of yw_"));
+
+    try runtime.deliver_inline_stage(
+        rig.t.db,
+        gpa,
+        owner,
+        st2.step_seq,
+        .{ .done = "{\"verdict\":\"ok\"}" },
+        22_100,
+    );
+
+    // Replay 2: completes without calling start_child again.
+    var r2 = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = code,
+        .now_ms = 22_200,
+        .callbacks = cb.callbacks(),
+        .exec_mode = .subagents,
+    });
+    defer r2.deinit(gpa);
+
+    try testing.expectEqual(@as(u32, 1), cb.starts);
+    switch (r2) {
+        .done => |out| try testing.expect(std.mem.endsWith(u8, out, ":ok")),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "workflow WF-5: deliver_inline_stage rejects bad owner, missing, non-running" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+    const owner = "yw_0000000000000504";
+    const other_owner = "yw_0000000000000599";
+
+    // Missing step (empty journal).
+    try testing.expectError(
+        error.NotFound,
+        runtime.deliver_inline_stage(rig.t.db, gpa, owner, 1, .{ .done = "{}" }, 23_000),
+    );
+
+    // Create a running step 1 via journal_begin.
+    const ref1 = try journal.journal_begin(rig.t.db, owner, .start, "{\"task\":\"t1\"}", 23_000);
+    try testing.expectEqual(@as(u32, 1), ref1.n);
+
+    // Wrong owner rejected with NotFound.
+    try testing.expectError(
+        error.NotFound,
+        runtime.deliver_inline_stage(rig.t.db, gpa, other_owner, 1, .{ .done = "{}" }, 23_100),
+    );
+
+    // Missing step sequence for right owner rejected with NotFound.
+    try testing.expectError(
+        error.NotFound,
+        runtime.deliver_inline_stage(rig.t.db, gpa, owner, 2, .{ .done = "{}" }, 23_100),
+    );
+
+    // Deliver step 1 as done, then second delivery must fail with NotRunning.
+    try runtime.deliver_inline_stage(rig.t.db, gpa, owner, 1, .{ .done = "{\"ok\":true}" }, 23_200);
+    try testing.expectError(
+        error.NotRunning,
+        runtime.deliver_inline_stage(rig.t.db, gpa, owner, 1, .{ .done = "{}" }, 23_300),
+    );
+
+    // Create step 2, deliver as failed, then re-deliver must fail with NotRunning.
+    const ref2 = try journal.journal_begin(rig.t.db, owner, .start, "{\"task\":\"t2\"}", 23_400);
+    try testing.expectEqual(@as(u32, 2), ref2.n);
+    try runtime.deliver_inline_stage(
+        rig.t.db,
+        gpa,
+        owner,
+        2,
+        .{ .failed = .{ .cause = .@"error", .result = "{\"ok\":false}" } },
+        23_500,
+    );
+    try testing.expectError(
+        error.NotRunning,
+        runtime.deliver_inline_stage(rig.t.db, gpa, owner, 2, .{ .done = "{}" }, 23_600),
+    );
+
+    // Create step 3, force state to pending, verify NotRunning.
+    const ref3 = try journal.journal_begin(rig.t.db, owner, .start, "{\"task\":\"t3\"}", 23_700);
+    try testing.expectEqual(@as(u32, 3), ref3.n);
+    try rig.t.db.exec(
+        "UPDATE workflow_step SET state = 'pending' " ++
+            "WHERE run = 'yw_0000000000000504' AND n = 3",
+    );
+    try testing.expectError(
+        error.NotRunning,
+        runtime.deliver_inline_stage(rig.t.db, gpa, owner, 3, .{ .done = "{}" }, 23_800),
+    );
+}
+
+test "workflow WF-5: dry_replay succeeds on inline pragma workflow with zero side effects" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+    const owner = "yw_0000000000000505";
+    const code =
+        \\--- inline=true
+        \\local s1 = subagent.start{kind="code", task="dry stage 1"}
+        \\local s2 = subagent.start{kind="review", task="dry stage 2"}
+        \\return tostring(s1.ok) .. ":" .. tostring(s2.ok)
+    ;
+
+    var cb: InlineNoopCb = .{};
+    var dry = try runtime.dry_replay(gpa, .{
+        .db = rig.t.db,
+        .owner = owner,
+        .code = code,
+        .now_ms = 24_000,
+        .callbacks = cb.callbacks(),
+        .exec_mode = .inline_background,
+    });
+    defer dry.deinit(gpa);
+
+    try testing.expectEqual(runtime.DryResult.ok, dry);
+    try testing.expectEqual(@as(u32, 0), cb.starts);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const steps = try journal.journal_load(rig.t.db, arena.allocator(), owner);
+    try testing.expectEqual(@as(usize, 0), steps.len);
+}

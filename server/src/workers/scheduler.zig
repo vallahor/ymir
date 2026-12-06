@@ -3140,6 +3140,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         .done => |text| .{ .done = text },
         .failed => |err_text| .{ .failed = .{ .cause = .other, .@"error" = err_text } },
         .wait => |w| .{ .wait = .{ .kind = w.kind, .arg = w.arg, .until_ms = w.until_ms } },
+        .stage => .{ .failed = .{ .cause = .other, .@"error" = "inline stage runner not wired" } },
     };
     scheduler.send(.{ .turn_ended = .{ .run = index, .end = end } }) catch |err| {
         std.log.warn("workers: workflow turn_ended for {s} failed: {t}", .{ owner, err });
