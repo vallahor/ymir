@@ -932,6 +932,25 @@ fn remove_row(
     now: i64,
 ) Error!void {
     var note: []const u8 = "";
+    var bundle_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    var git_mem: [64 * 1024]u8 = undefined;
+    var prepared: ?branch_ledger.PreparedBundle = null;
+    if (row.has_branch) {
+        const bundle_path = branch_ledger.bundle_path_for(&bundle_buf, repo.root, row.id) orelse "";
+        const base_ref = if (row.base.len != 0) row.base else repo.base;
+        prepared = branch_ledger.prepare_bundle(
+            repo.io,
+            &git_mem,
+            repo.root,
+            row.branch,
+            bundle_path,
+            .{ .base = base_ref },
+        ) catch |err| {
+            row.action = .refused;
+            row.why = branch_ledger.bundle_refusal_text(err);
+            return;
+        };
+    }
     if (row.has_worktree) {
         const argv: []const []const u8 = if (row.dirty == .source)
             &.{ "worktree", "remove", "--force", "--", row.worktree }
@@ -939,6 +958,9 @@ fn remove_row(
             &.{ "worktree", "remove", "--", row.worktree };
         const removed = (try git(arena, repo.io, repo.root, argv)) != null;
         if (!removed or !absent(repo.io, row.worktree)) {
+            if (prepared) |p| {
+                if (p.outcome == .written) branch_ledger.delete_file_quiet(repo.io, p.path);
+            }
             row.action = .refused;
             row.why = try arena.print("git could not remove the worktree {s}", .{row.worktree});
             return;
@@ -946,30 +968,24 @@ fn remove_row(
         note = try arena.print("worktree {s} removed; ", .{row.worktree});
     }
     if (row.has_branch) {
-        const ref = try arena.print("refs/heads/{s}", .{row.branch});
         const after = try Repo.open(arena, repo.io, repo.root);
         const unused = for (after.checkouts) |tree| {
             if (eql(tree.branch, row.branch)) break false;
         } else after.root.len != 0;
-        var bundle_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
-        const bundle_path = branch_ledger.bundle_path_for(&bundle_buf, repo.root, row.id) orelse "";
-        var git_mem: [32 * 1024]u8 = undefined;
-        const bundled = unused and blk: {
-            branch_ledger.create_bundle(repo.io, &git_mem, repo.root, row.branch, bundle_path) catch
-                break :blk false;
+        const p = prepared.?;
+        const deleted = unused and blk: {
+            branch_ledger.delete_ref_prepared(
+                repo.io,
+                &git_mem,
+                repo.root,
+                row.branch,
+                row.head,
+                p,
+            ) catch break :blk false;
             break :blk true;
         };
-        if (bundled) {
-            _ = branch_ledger.set_bundle(scheduler.db, row.id, bundle_path) catch |err| {
-                std.log.warn("workers: housekeeping bundle update for {s} failed: {t}", .{
-                    row.id,
-                    err,
-                });
-            };
-        }
-        if (!bundled or (try git(arena, repo.io, repo.root, &.{
-            "update-ref", "--no-deref", "-d", ref, row.head,
-        })) == null) {
+        if (!deleted) {
+            if (p.outcome == .written) branch_ledger.delete_file_quiet(repo.io, p.path);
             // Record a failed compare-and-delete even without a worktree removal.
             // If the guard skipped Git, record only a removal that already happened.
             if (row.state != null and (unused or note.len != 0)) {
@@ -978,6 +994,14 @@ fn remove_row(
             row.action = .refused;
             row.why = try branch_moved(arena, row.*, note);
             return;
+        }
+        if (p.outcome == .written) {
+            _ = branch_ledger.set_bundle(scheduler.db, row.id, p.path) catch |err| {
+                std.log.warn("workers: housekeeping bundle update for {s} failed: {t}", .{
+                    row.id,
+                    err,
+                });
+            };
         }
         note = try arena.print("{s}branch {s} deleted at {s}; ", .{ note, row.branch, row.head });
     }
@@ -1325,4 +1349,60 @@ test "workers housekeeping: leftovers and delete preview work past the run_load 
         .rows => |rows| try testing.expectEqual(0, rows.len),
         .refused => return error.TestUnexpectedResult,
     }
+}
+
+test "workers housekeeping: N5 bundle failure returns bundle refusal text and keeps worktree" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try artifacts.test_build_repo(io, try arena.alloc(u8, 4 * 64 * 1024), root);
+
+    // Block the bundle path with a directory so prepare_bundle fails before worktree removal.
+    var bundle_buf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const bundle_path = branch_ledger.bundle_path_for(&bundle_buf, root, "yw_hk_n5").?;
+    try Io.Dir.cwd().createDirPath(io, bundle_path);
+
+    const wt_dir = try arena.print("{s}/wt_n5", .{root});
+    const add_argv = &.{ "worktree", "add", "-q", "-b", "ymir/yw_hk_n5", wt_dir };
+    _ = (try git(arena, io, root, add_argv)) orelse
+        return error.TestUnexpectedResult;
+    const fpath = try arena.print("{s}/work.txt", .{wt_dir});
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = fpath, .data = "work\n" });
+    _ = (try git(arena, io, wt_dir, &.{ "add", "work.txt" })) orelse
+        return error.TestUnexpectedResult;
+    _ = (try git(arena, io, wt_dir, &.{ "commit", "-q", "-m", "work" })) orelse
+        return error.TestUnexpectedResult;
+
+    var row: Row = .{
+        .id = "yw_hk_n5",
+        .branch = "ymir/yw_hk_n5",
+        .worktree = wt_dir,
+        .base = "HEAD",
+        .has_branch = true,
+        .has_worktree = true,
+    };
+    const repo: Repo = .{ .io = io, .root = root, .base = "HEAD" };
+    const runs: Runs = .{ .items = &.{} };
+    var sched: Scheduler = undefined;
+    try remove_row(
+        arena,
+        &sched,
+        repo,
+        runs,
+        .{ .id = "sup:s0", .session = "s0", .cwd = root },
+        &row,
+        10_000,
+    );
+    try testing.expectEqual(@as(?Decision, .refused), row.action);
+    try testing.expectEqualStrings(
+        "branch delete refused: no git bundle was written",
+        row.why,
+    );
+    // Worktree is still present because bundle failure aborted before removal.
+    try testing.expect(!absent(io, wt_dir));
 }
