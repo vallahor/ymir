@@ -21,6 +21,8 @@ const git_run = @import("../git/run.zig");
 const GIT_OUTPUT_MAX = 1 << 20;
 /// The length of the longest commit id (SHA-256).
 const BASE_MAX = 64;
+/// The hash of a clean git work tree with no changed or untracked files.
+const CLEAN_GIT_HASH: u64 = 1;
 
 pub const Print = struct {
     hash: u64 = 0,
@@ -92,7 +94,7 @@ pub const Tree = struct {
             }
         }
         std.mem.sort([]const u8, names.items, {}, less);
-        var hash: u64 = 1;
+        var hash: u64 = CLEAN_GIT_HASH;
         for (names.items, 0..) |name, index| {
             // Committed since the base: listed as changed and as untracked.
             if (index > 0 and std.mem.eql(u8, names.items[index - 1], name)) continue;
@@ -157,22 +159,23 @@ pub const Tree = struct {
         return hash.finalResult();
     }
 
-    /// The tree changed since `before`. A commit changes no print. A fast-forward (HEAD moves to a
-    /// descendant of the base: a merge --ff-only, a pull) brings in commits, not new work: the tree
-    /// then compares against the new HEAD.
-    pub fn differs(tree: Tree, gpa: Allocator, before: Print) error{OutOfMemory}!bool {
-        if ((try tree.take(gpa, before)).hash == before.hash) return false;
-        if (!before.git or before.base_len == 0) return true;
+    pub const Diff = enum { unchanged, changed, head_moved };
+
+    /// How the tree changed since `before`: unchanged (including a commit), moved to another
+    /// HEAD with no new uncommitted work (fast-forward, merge, checkout), or changed.
+    pub fn diff(tree: Tree, gpa: Allocator, before: Print) error{OutOfMemory}!Diff {
+        if ((try tree.take(gpa, before)).hash == before.hash) return .unchanged;
+        if (!before.git or before.base_len == 0) return .changed;
         const now = try tree.take(gpa, .{});
-        if (now.base_len == 0 or std.mem.eql(u8, now.base_id(), before.base_id())) return true;
-        var arena_state: std.heap.ArenaAllocator = .init(gpa);
-        defer arena_state.deinit();
-        const ancestor = (try git(
-            arena_state.allocator(),
-            tree,
-            &.{ "merge-base", "--is-ancestor", before.base_id(), now.base_id() },
-        )).success;
-        return !ancestor or now.hash != before.hash;
+        if (now.base_len == 0 or std.mem.eql(u8, now.base_id(), before.base_id())) return .changed;
+        if (now.hash == before.hash or now.hash == CLEAN_GIT_HASH) return .head_moved;
+        return .changed;
+    }
+
+    /// The tree changed since `before`. A commit changes no print. A HEAD move (fast-forward,
+    /// merge, checkout) brings in commits, not new work.
+    pub fn differs(tree: Tree, gpa: Allocator, before: Print) error{OutOfMemory}!bool {
+        return try tree.diff(gpa, before) == .changed;
     }
 };
 

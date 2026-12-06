@@ -535,7 +535,7 @@ test "ledger guide: refused calls keep the changed phase" {
             .name = "codemode",
             .args_json = "{\"code\":\"tools.bash{command='rm -f b.txt'}\"}",
         },
-        .{ .id = "b2", .name = "bash", .args_json = "{\"command\":\"exit 3\"}" },
+        .{ .id = "b2", .name = "bash", .args_json = "{\"command\":\"sh test.sh\"}" },
     };
     var replies: [2 * calls.len]fake.Reply = undefined;
     for (&calls, 0..) |*call, index| {
@@ -903,7 +903,7 @@ test "guide phase reference: bash outside git" {
             .args_json = "{\"command\":\"sleep 0.01; printf two > b.txt\"}",
         }}),
         try guide_answer(arena, "", &.{
-            .{ .id = "b3", .name = "bash", .args_json = "{\"command\":\"exit 3\"}" },
+            .{ .id = "b3", .name = "bash", .args_json = "{\"command\":\"sh test.sh\"}" },
         }),
         .{ .script = .{ .text = "done" } },
     };
@@ -937,8 +937,12 @@ test "guide phase reference: git phases" {
     try project.init(true);
     defer project.deinit();
     const arena = project.memory.allocator();
-    const check = "{\"command\":\"grep -q three a.txt || exit 2\"}";
-    const done = "Done when: `grep -q three a.txt || exit 2` passes.";
+    try project.fixture.dir.writeFile(testing.io, .{
+        .sub_path = "repo/check.sh",
+        .data = "grep -q three a.txt || exit 2\n",
+    });
+    const check = "{\"command\":\"sh check.sh\"}";
+    const done = "Done when: `sh check.sh` passes.";
     const replies = [_]fake.Reply{
         try guide_answer(arena, "", &.{
             .{ .id = "b1", .name = "bash", .args_json = "{\"command\":\"cat a.txt\"}" },
@@ -987,7 +991,7 @@ test "guide phase reference: git phases" {
     try expect_guide_head(native, "b2", .changed);
     try expect_guide_head(native, "b3", .failed);
     try expect_guide_head(native, "b4", .hard);
-    try testing.expectEqualStrings("grep-qthreea.txt||exit2", native.guide.phase.done_key);
+    try testing.expectEqualStrings("shcheck.sh", native.guide.phase.done_key);
     try expect_guide_head(native, "b5", .done);
     try testing.expectEqual(.done, native.guide.phase.phase);
     try expect_guide_head(native, "b6", .none);

@@ -12,18 +12,22 @@ xt(tools.edit{path=\"missing.txt\",oldText=\"a\",newText=\"b\"})","guide":"[ymir
 e yet. Next: the remaining reads in one call. Edit when you can name the place, the existing cod
 e it reuses and the done check; for a question, answer from what you read."},{"checks":"","code"
 :"text(tools.write{path=\"file.txt\",content=\"one\"}); text(tools.bash{command=[=[printf \"file
-.txt:1: mismatch\\n\"; false]=],expect=\"fail\"})","guide":"[ymir guide] The verification failed
- at file.txt:1 after the edits of file.txt. Next, one call: fix from this output, then rerun the
- same verification and the wider one only if it passes:\n<the fix>\nlocal r = steps{{\"tests\",
- \"<the project's test command>\"}}\nif not r.ok then text(r) return end\nWhy one call: each ext
-ra round trip re-reads the whole context. Safe: the edits are already applied; reads run first;
- effects run in script order and do not run after a failure; a failure the script does not read
+.txt:1: mismatch\\n\"; false]=],expect=\"fail\"})","guide":"[ymir guide] Changed since the last 
+verification: file.txt. Next, one call that verifies and reads a failure in the same script:\nlo
+cal r = steps{{\"tests\", \"<the project's test command>\"}}\nif not r.ok then text(r); text(too
+ls.read{path=\"file.txt\", offset=<first failing line - 5>, limit=11}) end\nWhy one call: each e
+xtra round trip re-reads the whole context. Safe: the edits are already applied; reads run first
+; effects run in script order and do not run after a failure; a failure the script does not read
  stops what comes after it."},{"checks":"","code":"text(tools.write{path=\"file.txt\",content=\"
 one\"}); text(tools.bash{command=[=[printf \"file.txt:1: mismatch\\n\"; false]=],expect=\"fail\"
 }); text(tools.edit{path=\"file.txt\",oldText=\"one\",newText=\"two\"}); text(tools.bash{command
-=[=[printf \"file.txt:1: mismatch\\n\"; false]=],expect=\"fail\"})","guide":"[ymir guide] Hard s
-tep: state the cause you now believe and the observation that would refute it, before the next e
-dit."},{"checks":"","code":"text(tools.bash{command=\"sleep 6\",background=true})","guide":"[ymi
+=[=[printf \"file.txt:1: mismatch\\n\"; false]=],expect=\"fail\"})","guide":"[ymir guide] Change
+d since the last verification: file.txt. Next, one call that verifies and reads a failure in the
+ same script:\nlocal r = steps{{\"tests\", \"<the project's test command>\"}}\nif not r.ok then 
+text(r); text(tools.read{path=\"file.txt\", offset=<first failing line - 5>, limit=11}) end\nWhy
+ one call: each extra round trip re-reads the whole context. Safe: the edits are already applied
+; reads run first; effects run in script order and do not run after a failure; a failure the scr
+ipt does not read stops what comes after it."},{"checks":"","code":"text(tools.bash{command=\"sleep 6\",background=true})","guide":"[ymi
 r guide] If this command waits for a job or a file: wait_for returns as soon as the line appears
  and stops at its timeout; a fixed sleep always waits the whole time.\nlocal r = wait_for{path=\
 "<the file it waits for>\", match=\"<the line that means done>\", seconds=120}\ntext(r.tail)"},{
