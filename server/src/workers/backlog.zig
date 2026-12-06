@@ -1187,10 +1187,14 @@ test "backlog: the fold block is absent with no items, lists approved items and 
     try testing.expect(std.mem.find(u8, cut, "…") != null);
 
     // Exact-line goldens for open question, [constraint], [said], and [open] request order.
-    const q4 = (try add(t.db, "p4", .{ .kind = .question, .text = "Ship on Friday?", .actor = .user }, 20)).ok;
-    const r4 = (try add(t.db, "p4", .{ .kind = .request, .text = "Add CSV export.", .actor = .user }, 21)).ok;
-    const s4 = (try add(t.db, "p4", .{ .kind = .said, .text = "Check edge cases.", .actor = .user }, 22)).ok;
-    const c4 = (try add(t.db, "p4", .{ .kind = .constraint, .text = "Never drop rows.", .actor = .user }, 23)).ok;
+    const q4_new: New = .{ .kind = .question, .text = "Ship on Friday?", .actor = .user };
+    const r4_new: New = .{ .kind = .request, .text = "Add CSV export.", .actor = .user };
+    const s4_new: New = .{ .kind = .said, .text = "Check edge cases.", .actor = .user };
+    const c4_new: New = .{ .kind = .constraint, .text = "Never drop rows.", .actor = .user };
+    const q4 = (try add(t.db, "p4", q4_new, 20)).ok;
+    const r4 = (try add(t.db, "p4", r4_new, 21)).ok;
+    const s4 = (try add(t.db, "p4", s4_new, 22)).ok;
+    const c4 = (try add(t.db, "p4", c4_new, 23)).ok;
     const want_p4 = try std.fmt.allocPrint(
         arena,
         "{s}\n#{d} open question: Ship on Friday?\n#{d} [constraint]: Never drop rows.\n" ++
