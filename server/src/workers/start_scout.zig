@@ -21,6 +21,18 @@ pub const Context = struct {
     gate: Gate,
 };
 
+/// Whether `scout_skip` is refused when the task names files in the read root.
+pub const SkipPolicy = enum {
+    refuse_named_source,
+    allow_named_source,
+};
+
+pub const Options = struct {
+    /// Override the checkout root used to resolve named paths; null: sender's checkout.
+    root: ?[]const u8 = null,
+    skip_policy: SkipPolicy = .refuse_named_source,
+};
+
 pub fn prepare(
     arena: Allocator,
     context: ?Context,
@@ -28,25 +40,42 @@ pub fn prepare(
     skip: ?[]const u8,
     task: []const u8,
 ) Allocator.Error!Result {
-    const named: []const []const u8 = if (scout == null)
-        try named_paths(arena, context, task)
-    else
-        &.{};
+    return prepare_with(arena, context, scout, skip, task, .{});
+}
+
+pub fn prepare_with(
+    arena: Allocator,
+    context: ?Context,
+    scout: ?Value,
+    skip: ?[]const u8,
+    task: []const u8,
+    options: Options,
+) Allocator.Error!Result {
     if (skip) |reason| {
         if (std.mem.trim(u8, reason, " \t\r\n").len == 0) {
             return refusal("scout_skip must be a nonempty reason");
         }
         if (reason.len > BYTES_MAX) return refusal("scout_skip reason is too large");
         if (scout != null) return refusal("choose scout or scout_skip, not both");
-        // The task names source the receiver can read: a reason does not replace it.
-        if (named.len != 0) return refusal(try arena.print(
-            "scout_skip refused: the task names checkout source. Send scout={{{{{s}}}}} or " ++
-                "scout={{{{clone=\"<scout id>\"}}}}; a start with neither field runs this " ++
-                "recipe itself",
-            .{try scope_field(arena, named)},
-        ));
-        return .{ .text = "" };
+        switch (options.skip_policy) {
+            .allow_named_source => return .{ .text = "" },
+            .refuse_named_source => {
+                const named = try named_paths(arena, context, task, options.root);
+                // The task names source the receiver can read: a reason does not replace it.
+                if (named.len != 0) return refusal(try arena.print(
+                    "scout_skip refused: the task names checkout source. " ++
+                        "Send scout={{{{{s}}}}} or scout={{{{clone=\"<scout id>\"}}}}; " ++
+                        "a start with neither field runs this recipe itself",
+                    .{try scope_field(arena, named)},
+                ));
+                return .{ .text = "" };
+            },
+        }
     }
+    const named: []const []const u8 = if (scout == null)
+        try named_paths(arena, context, task, options.root)
+    else
+        &.{};
     const value = scout orelse if (named.len != 0)
         try named_recipe(arena, named)
     else
@@ -88,20 +117,25 @@ pub fn prepare(
 
 /// True when a start with this task and neither scout field gets a recipe from its names.
 pub fn names_source(arena: Allocator, context: ?Context, task: []const u8) Allocator.Error!bool {
-    return (try named_paths(arena, context, task)).len != 0;
+    return (try named_paths(arena, context, task, null)).len != 0;
 }
 
-/// The files and folders of the sender's checkout that a task names, in task order, at
-/// most ITEMS_MAX. A name holds a `/` or a file extension, passes the sender's read policy
-/// without an approval request before the disk is asked, and exists. No context or no
-/// checkout root: none.
+/// The files and folders of `root_override` (else the sender's checkout) that a task names,
+/// in task order, at most ITEMS_MAX. A name holds a `/` or a file extension, passes the
+/// sender's read policy without an approval request before the disk is asked, and exists.
+/// No context or no checkout root: none.
 fn named_paths(
     arena: Allocator,
     context: ?Context,
     task: []const u8,
+    root_override: ?[]const u8,
 ) Allocator.Error![]const []const u8 {
     const current = context orelse return &.{};
-    const root = if (current.scout.store) |store| store.root else current.scout.tree.checkout;
+    const fallback = if (current.scout.store) |store| store.root else current.scout.tree.checkout;
+    const root = if (root_override) |override|
+        if (override.len > 0) override else fallback
+    else
+        fallback;
     if (root.len == 0) return &.{};
     var found: std.ArrayList([]const u8) = .empty;
     var checks: u32 = 0;

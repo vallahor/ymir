@@ -282,8 +282,9 @@ const PLAN_SCHEMA =
 const WORKER_DESCRIPTION =
     "Delegate a finite task; start returns the id, the end comes as mail. In a git checkout w" ++
     "ith a commit, start creates a managed worktree by default and copies configured worktree" ++
-    "-include paths. With of, the default is the caller's tree; worktree=false also uses the " ++
-    "caller's tree. The scheduler owns placement, status and cleanup tracking; use cleanup af" ++
+    "-include paths. A review run (kind=review or of) never gets its own worktree; with of, " ++
+    "it reads the target run's tree. worktree=false uses the caller's tree. The scheduler owns " ++
+    "placement, status and cleanup tracking; use cleanup af" ++
     "ter integration instead of manual worktree lifecycle management. Only the parent or supe" ++
     "rvisor acts on a run. wait: until its end or mail worth a turn " ++
     "(default 30 s, max 86400 s); status: stat" ++
@@ -1445,14 +1446,6 @@ fn start_with_options(
         if (given != .array or given.array.items.len == 0 or given.array.items.len > 4)
             return .{ .text = "worker: scout must contain 1..4 selected slices", .failed = true };
     };
-    const scout = try start_scout.prepare(
-        arena,
-        coordinator.scout,
-        args.scout,
-        args.scout_skip,
-        args.task,
-    );
-    if (scout.failed) return coordinator.refuse(arena, "worker: {s}", .{scout.text});
     // A name never refuses a start: an unusable one gives way to the step title or the task.
     var name = try worker_name.standard(arena, args.name) orelse "";
     var step_kind: ?run_module.TaskKind = null;
@@ -1460,6 +1453,63 @@ fn start_with_options(
         const message = try coordinator.check_start_step(arena, args.step, &name, &step_kind);
         if (message) |why| return coordinator.refuse(arena, "worker: not started: {s}", .{why});
     }
+    const agent: run_module.Agent = if (args.of.len != 0) .reviewer else .worker;
+    const task_kind = resolve_task_kind(
+        explicit_kind,
+        step_kind,
+        agent,
+        args.agent,
+        declared.specialty,
+        args.worktree,
+    );
+    const is_review = task_kind == .review or agent == .reviewer;
+    const target: ?Run = if (args.of.len != 0)
+        try db_module.run_get(coordinator.db, arena, args.of)
+    else
+        null;
+    if (args.of.len != 0) {
+        if (target == null) {
+            if (is_review) return coordinator.refuse(
+                arena,
+                "worker start: of={s} was not found",
+                .{args.of},
+            );
+        } else if (!try coordinator.of_in_caller_tree(arena, args.of)) {
+            return coordinator.refuse(
+                arena,
+                "worker start: of={s} is not in the caller's session",
+                .{args.of},
+            );
+        }
+    }
+    const run_cwd: []const u8 = if (is_review) review_cwd: {
+        if (target) |of| {
+            const of_tree = if (of.wt_path.len > 0) of.wt_path else of.cwd;
+            if (of_tree.len > 0) {
+                if (!try coordinator.of_tree_allowed(arena, of_tree)) {
+                    return coordinator.refuse(
+                        arena,
+                        "worker start: of={s} tree is outside the caller's project",
+                        .{args.of},
+                    );
+                }
+                break :review_cwd of_tree;
+            }
+        }
+        break :review_cwd coordinator.caller.cwd;
+    } else coordinator.caller.cwd;
+    const scout = try start_scout.prepare_with(
+        arena,
+        coordinator.scout,
+        args.scout,
+        args.scout_skip,
+        args.task,
+        .{
+            .root = if (is_review) run_cwd else null,
+            .skip_policy = if (is_review) .allow_named_source else .refuse_named_source,
+        },
+    );
+    if (scout.failed) return coordinator.refuse(arena, "worker: {s}", .{scout.text});
     const named = try worker_name.resolve(arena, name, args.task);
     // The start's own policy: an object, or a string that holds one; any other value is none.
     const policy_text = if (args.policy) |value| switch (value) {
@@ -1489,19 +1539,10 @@ fn start_with_options(
             .{try link.quote_alloc(arena, args.model)},
         );
     }
-    const check_base = args.worktree orelse (args.of.len == 0);
+    const check_base = if (is_review) false else (args.worktree orelse (args.of.len == 0));
     const base = if (check_base) try coordinator.worktree_base(arena) else null;
     var buffer: [19]u8 = undefined;
     const id = if (request_run.len > 0) request_run else coordinator.new_id(&buffer);
-    const agent: run_module.Agent = if (args.of.len != 0) .reviewer else .worker;
-    const task_kind = resolve_task_kind(
-        explicit_kind,
-        step_kind,
-        agent,
-        args.agent,
-        declared.specialty,
-        args.worktree,
-    );
     const route = coordinator.workers_thinking.load(.acquire);
     const thinking: Thinking = explicit orelse if (route != .unset)
         @as(Thinking, @fromBackingInt(@backingInt(route)))
@@ -1511,17 +1552,16 @@ fn start_with_options(
         .medium;
     const inherited = if (coordinator.skills) |skills| try skills.inherited(arena) else "";
     const step_plan = if (args.step != 0) coordinator.caller.plan else 0;
-    const task = if (args.of.len != 0) reviewed: {
-        const target = try db_module.run_get(coordinator.db, arena, args.of);
-        break :reviewed try coordinator.reviewer_task(
+    const task = if (args.of.len != 0)
+        try coordinator.reviewer_task(
             arena,
             args.task,
             if (target) |of| of.plan else 0,
             if (target) |of| of.step else 0,
             step_plan,
             args.step,
-        );
-    } else if (args.step != 0)
+        )
+    else if (args.step != 0)
         try coordinator.step_task(arena, args.task, id, step_plan, args.step)
     else
         args.task;
@@ -1529,7 +1569,7 @@ fn start_with_options(
         .id = id,
         .parent = coordinator.caller.id,
         .name = named.text,
-        .cwd = coordinator.caller.cwd,
+        .cwd = run_cwd,
         .task = task,
         .lessons = args.lessons,
         .scout_seed = scout.text,
@@ -1538,7 +1578,7 @@ fn start_with_options(
         .thinking_from = if (explicit != null) .worker_start else .workers,
         .skills = inherited,
         .policy = chain,
-        .worktree = args.worktree orelse (base != null),
+        .worktree = if (is_review) false else (args.worktree orelse (base != null)),
         .worktree_base = base orelse "",
         .group = args.group,
         .strategy = if (options) |extra| extra.strategy else .one_for_all,
@@ -1601,6 +1641,69 @@ fn step_task(
     out.writer.writeByte('\n') catch return error.OutOfMemory;
     planner.write_step_delivery(&out.writer, step.*) catch return error.OutOfMemory;
     return out.written();
+}
+
+fn of_in_caller_tree(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    id: []const u8,
+) db_module.Error!bool {
+    if (coordinator.caller.session.len > 0) {
+        if (try db_module.run_session(coordinator.db, arena, id)) |session| {
+            if (session.len > 0 and std.mem.eql(u8, session, coordinator.caller.session)) {
+                return true;
+            }
+        }
+    }
+    var current: []const u8 = id;
+    for (0..db_module.HOPS_MAX) |_| {
+        const parent = (try db_module.run_parent(
+            coordinator.db,
+            arena,
+            current,
+        )) orelse return false;
+        if (parent.len == 0) return false;
+        if (std.mem.eql(u8, parent, coordinator.caller.id)) return true;
+        current = parent;
+    }
+    return false;
+}
+
+fn of_tree_allowed(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    tree: []const u8,
+) Allocator.Error!bool {
+    const clean = try normalize_tree(arena, coordinator.io, tree);
+    const project_base = if (coordinator.root.len > 0)
+        coordinator.root
+    else
+        coordinator.caller.cwd;
+    if (project_base.len > 0) {
+        const wt_raw = try std.fs.path.join(
+            arena,
+            &.{ project_base, ".ymir", "local", "worktrees" },
+        );
+        const wt_root = try normalize_tree(arena, coordinator.io, wt_raw);
+        if (paths.is_inside(.native, clean, wt_root)) return true;
+    }
+    if (coordinator.caller.cwd.len > 0) {
+        const caller_root = try normalize_tree(arena, coordinator.io, coordinator.caller.cwd);
+        if (paths.is_inside(.native, clean, caller_root)) return true;
+    }
+    return false;
+}
+
+fn normalize_tree(arena: Allocator, io: ?std.Io, raw: []const u8) Allocator.Error![]const u8 {
+    if (io) |real_io| {
+        if (paths.real_path(arena, real_io, raw)) |resolved|
+            return resolved
+        else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
+    }
+    return std.fs.path.resolve(arena, &.{raw});
 }
 
 /// The task of a reviewer: its own task, the criteria and notes of the step it reviews (the
