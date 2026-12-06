@@ -228,30 +228,29 @@ on before closing a step.\nCoordination (implicit run, plan, step, parent; a ref
 ix): plan{title,steps={{title,kind?,accept?,needs?,task?,scout_skip?}}} creates and starts the t
 asks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. subagent.code|fix|investigate|d
 esign|docs|review{of=}|specialist{name=} -> {run,role,text}; subagent.list|status|msg|cancel|wai
-t. Alias: start{task,kind?,role?,agent?,step?,of?,scout|scout_skip}.\ndone{status=pass|issues|bl
-ocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a step).\nclose{st
-ep,checks=\"claimed\"|{{n=1,pass=true},...}}: the owner closes a step (a check per criterion). r
-eview{verdict=approve|changes,text,step?}. Another plan: plan=ID.\nmsg{to?=parent,text,call?,rep
-ly?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|ma
-il=true}.\nReads: query{from=\"steps\"|\"runs\"|\"mail\"|...}. Also consult{question,handoff}, d
-ecisions, ask_user; checkpoint and rewind act after the script.\nOutcomes: every call and helper
- takes expect=\"ok\" (default), \"fail\" or \"any\". A failure the script does not read (r.ok, r
-.exit, check's ok) stops the run before the next call with effects; reads still run. expect=\"fa
-il\" or \"any\" gives a raising call's error as its value. A call with always=true runs even aft
-er a stop (a restore).","parameters":{"type":"object","properties":{"code":{"type":"string","des
-cription":"Lua 5.4 code. Write regex, backslashes and multi-line text in long brackets: [=[usage
-\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"required":["code"]},"strict":false},{"t
-ype":"function","name":"check","description":"Check edited code before builds/tests: compiler/ty
-pe/lint diagnostics, no tests. paths selects files/folders; empty checks changes since the last 
-commit.","parameters":{"type":"object","properties":{"paths":{"type":"array","items":{"type":"st
-ring"},"description":"files/folders; empty = uncommitted changes"}}},"strict":false},{"type":"fu
-nction","name":"lsp","description":"Navigate before reading or editing: definition (docs, body a
-t path:line), references (callers, uses), hover (types, docs), symbols (outline of path, or quer
-y search).","parameters":{"type":"object","required":["action"],"properties":{"action":{"type":"
-string","enum":["definition","references","hover","symbols","diagnostics"]},"path":{"type":"stri
-ng"},"line":{"type":"integer","description":"1-based (default: symbol's line)"},"symbol":{"type"
-:"string"},"column":{"type":"integer","description":"1-based, without symbol"},"query":{"type":"
-string","description":"symbols: project search"},"server":{"type":"string","description":"when a
- result asks"}}},"strict":false}],"tool_choice":"auto","parallel_tool_calls":true,"include":["re
-asoning.encrypted_content"],"prompt_cache_key":"s_ee1a262a88faa040","reasoning":{"summary":"auto
-"}}
+t. Alias: start{task,kind?,agent?,step?,of?,scout|scout_skip}.\ndone{status=pass|issues|blocked,
+summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a step).\nclose{step,che
+cks=\"claimed\"|{{n=1,pass=true},...}}: the owner closes a step (a check per criterion). review{
+verdict=approve|changes,text,step?}. Another plan: plan=ID.\nmsg{to?=parent,text,call?,reply?,ur
+gent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=tru
+e}.\nReads: query{from=\"steps\"|\"runs\"|\"mail\"|...}. Also consult{question,handoff}, decisio
+ns, ask_user; checkpoint and rewind act after the script.\nOutcomes: every call and helper takes
+ expect=\"ok\" (default), \"fail\" or \"any\". A failure the script does not read (r.ok, r.exit,
+ check's ok) stops the run before the next call with effects; reads still run. expect=\"fail\" o
+r \"any\" gives a raising call's error as its value. A call with always=true runs even after a s
+top (a restore).","parameters":{"type":"object","properties":{"code":{"type":"string","descripti
+on":"Lua 5.4 code. Write regex, backslashes and multi-line text in long brackets: [=[usage\\.inp
+ut]=]. If the text has ]=], use [==[ and ]==]."}},"required":["code"]},"strict":false},{"type":"
+function","name":"check","description":"Check edited code before builds/tests: compiler/type/lin
+t diagnostics, no tests. paths selects files/folders; empty checks changes since the last commit
+.","parameters":{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"}
+,"description":"files/folders; empty = uncommitted changes"}}},"strict":false},{"type":"function
+","name":"lsp","description":"Navigate before reading or editing: definition (docs, body at path
+:line), references (callers, uses), hover (types, docs), symbols (outline of path, or query sear
+ch).","parameters":{"type":"object","required":["action"],"properties":{"action":{"type":"string
+","enum":["definition","references","hover","symbols","diagnostics"]},"path":{"type":"string"},"
+line":{"type":"integer","description":"1-based (default: symbol's line)"},"symbol":{"type":"stri
+ng"},"column":{"type":"integer","description":"1-based, without symbol"},"query":{"type":"string
+","description":"symbols: project search"},"server":{"type":"string","description":"when a resul
+t asks"}}},"strict":false}],"tool_choice":"auto","parallel_tool_calls":true,"include":["reasonin
+g.encrypted_content"],"prompt_cache_key":"s_ee1a262a88faa040","reasoning":{"summary":"auto"}}

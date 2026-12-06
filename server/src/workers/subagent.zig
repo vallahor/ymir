@@ -195,8 +195,7 @@ pub fn tool_specs(form: ToolForm) []const Tool {
 
 pub const Decoded = union(enum) {
     ok: struct {
-        role: Role,
-        kind: ?TaskKind,
+        role: SubagentRole,
         specialist: []const u8,
         /// Normalized JSON arguments ready for `Coordinator.start_with_options`.
         payload_json: []const u8,
@@ -206,6 +205,8 @@ pub const Decoded = union(enum) {
 
 pub const ROLE_ERROR = "subagent: role must be one of " ++ SubagentRole.NAMES;
 pub const KIND_WORKER_ONLY_ERROR = "subagent: kind is only valid for role worker";
+pub const KIND_FIXED_ERROR =
+    "subagent: kind is already set by this verb; use subagent.worker{kind=...} to pick a kind";
 pub const KIND_REVIEW_ERROR =
     "subagent: use role reviewer (or subagent.review{of=...}) for reviews";
 pub const REVIEWER_OF_REQUIRED_ERROR = "subagent: reviewer requires of=<run id>";
@@ -244,11 +245,12 @@ pub fn decode_start(
         break :blk SubagentRole.parse(given.string) catch return .{ .refused = ROLE_ERROR };
     };
 
-    // 2. Validate kind: worker role only.
+    // 2. Validate kind: worker role only, and refused when the verb fixes the kind.
     var resolved_kind: ?TaskKind = fixed_kind;
     if (obj.get("kind")) |given_kind| {
         if (given_kind != .null) {
             if (sub_role != .worker) return .{ .refused = KIND_WORKER_ONLY_ERROR };
+            if (fixed_kind != null) return .{ .refused = KIND_FIXED_ERROR };
             if (given_kind != .string) return .{ .refused = "subagent: kind must be a string" };
             const k = TaskKind.parse(given_kind.string) catch return .{ .refused = try arena.print(
                 "subagent: kind must be one of {s}",
@@ -293,22 +295,18 @@ pub fn decode_start(
     }
 
     // 5. Build normalized payload for Coordinator.start_with_options.
-    const role = sub_role.to_role();
-    try obj.put(arena, "role", .{ .string = @tagName(role) });
+    _ = obj.swapRemove("role");
+    _ = obj.swapRemove("specialist");
     if (resolved_kind) |k| {
         try obj.put(arena, "kind", .{ .string = @tagName(k) });
     } else {
         _ = obj.swapRemove("kind");
     }
-    if (specialist_name.len > 0) {
-        try obj.put(arena, "specialist", .{ .string = specialist_name });
-    }
     if (!obj.contains("task")) try obj.put(arena, "task", .{ .string = "" });
 
     const payload_json = try std.json.Stringify.valueAlloc(arena, parsed, .{});
     return .{ .ok = .{
-        .role = role,
-        .kind = resolved_kind,
+        .role = sub_role,
         .specialist = specialist_name,
         .payload_json = payload_json,
     } };
@@ -398,10 +396,15 @@ test "subagent shared decode enforces role, kind (worker-only), of (reviewer), a
     const worker_fix = "{\"role\":\"worker\",\"kind\":\"fix\",\"task\":\"hi\"}";
     switch (try decode_start(arena, null, null, worker_fix)) {
         .ok => |dec| {
-            try testing.expectEqual(Role.worker, dec.role);
-            try testing.expectEqual(@as(?TaskKind, .fix), dec.kind);
+            try testing.expectEqual(SubagentRole.worker, dec.role);
+            try testing.expect(std.mem.find(u8, dec.payload_json, "\"kind\":\"fix\"") != null);
         },
         .refused => return error.TestExpectedEqual,
+    }
+    // N8: fixed_kind verb (subagent.code{kind=...}) refuses explicit kind
+    switch (try decode_start(arena, .worker, .code, "{\"kind\":\"fix\",\"task\":\"hi\"}")) {
+        .refused => |msg| try testing.expectEqualStrings(KIND_FIXED_ERROR, msg),
+        .ok => return error.TestExpectedEqual,
     }
     // Worker with kind=review -> refused
     switch (try decode_start(arena, .worker, null, "{\"kind\":\"review\",\"task\":\"hi\"}")) {
@@ -424,8 +427,8 @@ test "subagent shared decode enforces role, kind (worker-only), of (reviewer), a
     const rev_ok = "{\"role\":\"reviewer\",\"of\":\"yw_1\",\"task\":\"check\"}";
     switch (try decode_start(arena, null, null, rev_ok)) {
         .ok => |dec| {
-            try testing.expectEqual(Role.reviewer, dec.role);
-            try testing.expectEqual(@as(?TaskKind, .review), dec.kind);
+            try testing.expectEqual(SubagentRole.reviewer, dec.role);
+            try testing.expect(std.mem.find(u8, dec.payload_json, "\"kind\":\"review\"") != null);
         },
         .refused => return error.TestExpectedEqual,
     }

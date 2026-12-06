@@ -739,7 +739,19 @@ const Reference = struct {
         const base = try arena.print("{s}.\"{s}\"", .{
             ref.alias, column.column orelse @tagName(column.name),
         });
-        const value = if (column.path) |path|
+        const value = if (ref.owner == .runs and column.name == .agent)
+            try arena.print(
+                "CASE WHEN json_extract({s}, '$.agent') IN ('reviewer', 'consultant') " ++
+                    "THEN json_extract({s}, '$.agent') " ++
+                    "WHEN json_extract({s}, '$.role') = 'supervisor' THEN 'orchestrator' " ++
+                    "WHEN COALESCE(json_extract({s}, '$.role'), 'worker') IN ('unknown', 'worker') " ++
+                    "AND json_extract({s}, '$.agent') IS NOT NULL THEN " ++
+                    "CASE json_extract({s}, '$.agent') WHEN 'supervisor' THEN 'orchestrator' " ++
+                    "ELSE json_extract({s}, '$.agent') END " ++
+                    "ELSE COALESCE(json_extract({s}, '$.role'), 'worker') END",
+                .{ base, base, base, base, base, base, base, base },
+            )
+        else if (column.path) |path|
             try arena.print("json_extract({s}, '{s}')", .{ base, path })
         else if (column.cast_integer)
             try arena.print("CAST({s} AS INTEGER)", .{base})

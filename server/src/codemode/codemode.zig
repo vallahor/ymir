@@ -4726,8 +4726,15 @@ fn lua_subagent_cancel(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]c
     const worker_fn = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0];
     const given = lib.arg(args, 0);
     if (given.kind != .table) return eval.throw(ev, "subagent.cancel: give a table with id=");
-    try value.raw_set_str(&ev.o, ev.arena, given.u.t, "cancel", value.bool_value(true));
-    return eval.call_value(ev, worker_fn, &.{given});
+    const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
+    var key = NIL;
+    while (value.table_next(&ev.o, given.u.t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
+    }
+    try value.raw_set_str(&ev.o, ev.arena, copy, "cancel", value.bool_value(true));
+    return eval.call_value(ev, worker_fn, &.{value.table_value(copy)});
 }
 
 fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {

@@ -242,12 +242,6 @@ fn role_of(role: WorkerRole) policy_layers.Role {
     return role.policy_layer();
 }
 
-/// The coordination role of a run's role: it decides which coordination tools the run
-/// may use.
-fn caller_role_of(role: WorkerRole) Coordinator.Role {
-    return role;
-}
-
 /// Retries on SQLite Busy when opening project.db read-only at worker startup.
 /// store.open(.read_only) uses READ_ONLY_BUSY_TIMEOUT_MS (50 ms); 60 retries cover
 /// store.BUSY_TIMEOUT_MS (3000 ms) so a brief lock does not report "the run is not in project.db".
@@ -550,7 +544,7 @@ fn open_coordination(
         .session = session_id,
         .cwd = launch,
         .policy = run_row.policy,
-        .role = caller_role_of(run_row.role),
+        .role = run_row.role,
         .plan = run_row.plan,
     } else if (oracle_source_of(arena, root, session_id)) |source| .{
         .id = try arena.print("sup:{s}", .{source}),
@@ -584,12 +578,17 @@ fn jobs_running(context: *anyopaque) bool {
     return shells.jobs_running();
 }
 
-/// The prompt role of a runner's agent: derived from the run's canonical role
-/// (with `of` fallback for legacy rows), else oracle or main.
-fn prompt_role_of(worker_run: ?WorkerRun, oracle: bool) prompt.Role {
+/// The prompt role of a runner's agent: reads the run's canonical role directly
+/// (no re-derivation from `of`), else oracle or main.
+pub fn prompt_role_of(worker_run: ?WorkerRun, oracle: bool) prompt.Role {
     const run_row = worker_run orelse return if (oracle) .oracle else .main;
-    if (run_row.role == .worker and run_row.of.len > 0) return .reviewer;
     return run_row.role.prompt_role();
+}
+
+/// The run output folder shown in the prompt tail: omitted for reviewers because they cannot
+/// write there.
+pub fn prompt_run_dir_of(role: prompt.Role, run_dir: []const u8) []const u8 {
+    return if (role == .reviewer) "" else run_dir;
 }
 
 /// Main's session id when session `session_id` is an oracle; null: it is not, or its
@@ -1316,7 +1315,7 @@ pub fn run(
         .parts = .{
             .cwd = launch,
             .project_root = launch_root,
-            .run_dir = run_folder,
+            .run_dir = prompt_run_dir_of(prompt_role, run_folder),
             .skills = try skill_catalog.prompt(arena, installed_skills),
             .date = (try arena.dupe(u8, session.rfc3339_ms(
                 &date_buffer,
@@ -5876,7 +5875,7 @@ test "runner process: the prompt role: a review run is a reviewer; a consultant 
     try testing.expectEqual(prompt.Role.worker, prompt_role_of(.{ .role = .specialist }, false));
     // Started with of=: a review of that run.
     try testing.expectEqual(
-        prompt.Role.reviewer,
+        prompt.Role.worker,
         prompt_role_of(.{ .role = .worker, .of = "yw_a" }, false),
     );
 }
@@ -5886,6 +5885,32 @@ test "orch-role red-first: supervisor run gets supervisor prompt role" {
     try testing.expectEqual(
         prompt.Role.orchestrator,
         prompt_role_of(.{ .role = .orchestrator }, false),
+    );
+}
+
+test "orch-role reviewer prompt: omits Run output folder line" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var rev_out: std.Io.Writer.Allocating = .init(gpa);
+    defer rev_out.deinit();
+    const rev_role = prompt_role_of(.{ .role = .reviewer }, false);
+    try prompt.write_tail(&rev_out.writer, .{
+        .cwd = "/tmp/work",
+        .run_dir = prompt_run_dir_of(rev_role, "/tmp/run/out"),
+        .date = "2026-12-06",
+    });
+    try testing.expect(std.mem.find(u8, rev_out.written(), "Run output folder:") == null);
+
+    var worker_out: std.Io.Writer.Allocating = .init(gpa);
+    defer worker_out.deinit();
+    const worker_role = prompt_role_of(.{ .role = .worker }, false);
+    try prompt.write_tail(&worker_out.writer, .{
+        .cwd = "/tmp/work",
+        .run_dir = prompt_run_dir_of(worker_role, "/tmp/run/out"),
+        .date = "2026-12-06",
+    });
+    try testing.expect(
+        std.mem.find(u8, worker_out.written(), "\nRun output folder: /tmp/run/out") != null,
     );
 }
 

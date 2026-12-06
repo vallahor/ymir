@@ -7713,7 +7713,6 @@ fn run_line_write(
     try w.print(" · usage own: {d} turns, {d} tokens, {d} s active; subtree: {d} tokens", .{
         run.calls, run.input + run.output, @divTrunc(run.active_ms, 1000), tree.input,
     });
-    try w.print(" · role={t}", .{run.role});
     if (run.specialty != .unknown) try w.print(" · specialty={t}", .{run.specialty});
     if (run.stalled) try w.writeAll(" · stalled");
     if (run.state == .sleeping) {
@@ -8851,13 +8850,14 @@ test "runner coordination: plan create, the family and worker give the reference
     };
     for (&rows) |*row| try db_module.run_put(coordination.db, gpa, row, "s_1", null);
     const children = try coordination.runs_of(arena, .children);
-    const want_children = "[{\"id\":\"yw_live\",\"name\":\"live\"," ++
-        "\"state\":\"running\",\"kind\":\"worker\",\"phase\":\"running\"," ++
+    const want_children =
+        "[{\"id\":\"yw_live\",\"name\":\"live\",\"state\":\"running\",\"kind\":\"worker\"," ++
+        "\"role\":\"worker\",\"phase\":\"running\"," ++
         "\"reason\":\"working\",\"plan\":0,\"step\":0}," ++
         "{\"id\":\"yw_new\",\"name\":\"new\",\"state\":\"done\",\"kind\":\"worker\"," ++
-        "\"phase\":\"done\",\"reason\":\"answered\",\"plan\":0,\"step\":0}," ++
+        "\"role\":\"worker\",\"phase\":\"done\",\"reason\":\"answered\",\"plan\":0,\"step\":0}," ++
         "{\"id\":\"yw_old\",\"name\":\"old\",\"state\":\"done\",\"kind\":\"worker\"," ++
-        "\"phase\":\"done\",\"reason\":\"answered\",\"plan\":0,\"step\":0}]";
+        "\"role\":\"worker\",\"phase\":\"done\",\"reason\":\"answered\",\"plan\":0,\"step\":0}]";
     try testing.expectEqualStrings(want_children, children.details_json);
     const live_line = "yw_live (live) · worker · running";
     try testing.expect(std.mem.startsWith(u8, children.text, live_line));

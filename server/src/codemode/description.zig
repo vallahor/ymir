@@ -145,7 +145,7 @@ pub const TAIL =
     "subagent.code|fix|investigate|design|docs|review{of=}|specialist{name=} -> " ++
     "{run,role,text}; " ++
     "subagent.list|status|msg|cancel|wait. " ++
-    "Alias: start{task,kind?,role?,agent?,step?,of?,scout|scout_skip}.\n" ++
+    "Alias: start{task,kind?,agent?,step?,of?,scout|scout_skip}.\n" ++
     \\done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a step).
     \\close{step,checks="claimed"|{{n=1,pass=true},...}}: the owner closes a step (a check per criterion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.
     \\msg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}.

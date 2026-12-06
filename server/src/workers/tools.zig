@@ -128,8 +128,6 @@ const START_FIELDS = [_][]const u8{
     "scout",
     "scout_skip",
     "lessons",
-    "role",
-    "specialist",
     "agent",
 };
 
@@ -138,12 +136,8 @@ const WORKER_SCHEMA =
     "\"list\",\"wait\",\"steer\",\"cancel\",\"resume\",\"give\",\"link\",\"monitor\"," ++
     "\"cleanup\",\"limit\",\"model\",\"activity\",\"brief\",\"find\"," ++
     "\"delete\",\"orphans\",\"purge\"],\"type\":\"string\"},\"agent\":{\"description\":" ++
-    "\"start: legacy role alias (worker, reviewer, specialist, orchestrator, or supervisor)\"," ++
-    "\"enum\":[\"worker\",\"reviewer\",\"specialist\",\"orchestrator\",\"supervisor\"]," ++
-    "\"type\":\"string\"},\"role\":{\"description\":" ++
-    "\"start: canonical role (worker, reviewer, specialist, or orchestrator)\"," ++
-    "\"enum\":[\"worker\",\"reviewer\",\"specialist\",\"orchestrator\"]," ++
-    "\"type\":\"string\"},\"specialist\":{\"description\":\"start: specialist profile name\"," ++
+    "\"start: agent role alias (worker or supervisor; default worker)\"," ++
+    "\"enum\":[\"worker\",\"supervisor\"]," ++
     "\"type\":\"string\"},\"display_description\":{\"description\":\"UI objective, ≤320 bytes\"," ++
     "\"type\":\"string\"},\"policy\":{\"description\":\"start only: the worker's own pol" ++
     "icy {\\\"rules\\\":[...]}; its deny and ask rules narrow your policy, allows are dr" ++
@@ -459,15 +453,15 @@ pub const TOOLS = [_]Tool{
         .schema_json = WORKER_SCHEMA,
         .effect = .agents,
         .fields = &.{
-            "action",       "agent",  "discard",    "display_description", "display_title",
-            "dry",          "effort", "expect",     "group",               "has_branch",
-            "has_worktree", "id",     "ids",        "kind",                "leftovers",
-            "lessons",      "match",  "max",        "merged",              "metadata",
-            "minutes",      "model",  "name",       "of",                  "older_than",
-            "orphans",      "plan",   "policy",     "priority",            "restart",
-            "role",         "scout",  "scout_skip", "skills",              "specialist",
-            "state",        "step",   "strategy",   "task",                "text",
-            "timeout",      "tree",   "worktree",
+            "action",       "agent",      "discard", "display_description", "display_title",
+            "dry",          "effort",     "expect",  "group",               "has_branch",
+            "has_worktree", "id",         "ids",     "kind",                "leftovers",
+            "lessons",      "match",      "max",     "merged",              "metadata",
+            "minutes",      "model",      "name",    "of",                  "older_than",
+            "orphans",      "plan",       "policy",  "priority",            "restart",
+            "scout",        "scout_skip", "skills",  "state",               "step",
+            "strategy",     "task",       "text",    "timeout",             "tree",
+            "worktree",
         },
         .strict = true,
     },
@@ -1241,11 +1235,7 @@ const StartArgs = struct {
     scout_skip: ?[]const u8 = null,
     lessons: []const u8 = "",
     metadata: ?std.json.Value = null,
-    /// Canonical role for subagent / start calls.
-    role: []const u8 = "",
-    /// Specialist profile name (used when role == specialist).
-    specialist: []const u8 = "",
-    /// Legacy alias for role; "supervisor" maps to orchestrator.
+    /// Legacy alias for role ("worker" or "supervisor" -> orchestrator).
     agent: []const u8 = "",
 };
 
@@ -1272,8 +1262,8 @@ fn start_metadata(arena: Allocator, given: ?std.json.Value) Allocator.Error!?Dec
                 if (field != .string or field.string.len > METADATA_TAG_BYTES_MAX) return null;
                 const parsed = run_module.Role.parse_alias(field.string) catch return null;
                 switch (parsed) {
-                    .worker, .orchestrator, .reviewer, .specialist => declared.role = parsed,
-                    .main, .oracle, .consultant => return null,
+                    .worker, .orchestrator => declared.role = parsed,
+                    .main, .oracle, .consultant, .reviewer, .specialist => return null,
                 }
             },
             .specialty => {
@@ -1294,8 +1284,10 @@ pub const WorkerStartOptions = struct {
     restart: run_module.Restart = .transient,
     priority: i32 = 0,
     /// A repeat of a start with the same request id starts nothing and returns the first
-    /// result (docs/workers.md, decision 11); "": none.
     request_id: []const u8 = "",
+    /// Set only by `subagent_start` after `subagent.decode_start` validation.
+    subagent_role: ?run_module.SubagentRole = null,
+    subagent_specialist: []const u8 = "",
 };
 
 /// Worker starts through codemode can leave the run unnamed outside a plan.
@@ -1328,8 +1320,7 @@ fn new_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
 
 pub const EFFORT_ERROR = "worker: effort must be adaptive, off, low, medium, high or xhigh";
 pub const KIND_ERROR = "worker: kind must be one of: " ++ run_module.TaskKind.NAMES;
-pub const AGENT_ERROR =
-    "worker: role/agent must be worker, reviewer, specialist, or orchestrator (alias: supervisor)";
+pub const AGENT_ERROR = "worker: agent must be worker or supervisor";
 const Thinking = @import("../agent/thinking.zig").Level;
 const RouteThinking = enum(u8) { unset = 255, _ };
 
@@ -1373,33 +1364,45 @@ fn start_kind(value: ?[]const u8) error{BadKind}!?run_module.TaskKind {
     return run_module.TaskKind.parse(raw) catch return error.BadKind;
 }
 
+const LegacyAgentAlias = enum { worker, supervisor };
+
 fn start_agent(value: []const u8) error{BadAgent}!?run_module.Role {
     if (value.len == 0) return null;
-    const role = run_module.Role.parse_alias(value) catch return error.BadAgent;
-    return switch (role) {
-        .worker, .orchestrator, .reviewer, .specialist => role,
-        .main, .oracle, .consultant => error.BadAgent,
+    const alias = std.meta.stringToEnum(LegacyAgentAlias, value) orelse return error.BadAgent;
+    return switch (alias) {
+        .worker => .worker,
+        .supervisor => .orchestrator,
     };
 }
 
 fn resolve_role(
-    explicit_role: ?run_module.Role,
+    subagent_role: ?run_module.SubagentRole,
     explicit_agent: ?run_module.Role,
     declared_role: ?run_module.Role,
     of: []const u8,
     explicit_kind: ?run_module.TaskKind,
     step_kind: ?run_module.TaskKind,
-    specialty: run_module.Specialty,
-) run_module.Role {
-    if (explicit_role) |r| return r;
+) error{OfRequiresReviewer}!run_module.Role {
+    if (subagent_role) |sr| {
+        const r = sr.to_role();
+        if (of.len != 0 and r != .reviewer) return error.OfRequiresReviewer;
+        return r;
+    }
+    if (of.len != 0) {
+        if (explicit_agent) |r| if (r != .reviewer) return error.OfRequiresReviewer;
+        if (declared_role) |r| if (r != .reviewer) return error.OfRequiresReviewer;
+        return .reviewer;
+    }
+    if (explicit_kind == .review or step_kind == .review) {
+        if (explicit_agent) |r| if (r != .worker) return error.OfRequiresReviewer;
+        if (declared_role) |r| if (r != .worker) return error.OfRequiresReviewer;
+        return .reviewer;
+    }
     if (declared_role) |r| {
         if (r != .worker) return r;
     }
     if (explicit_agent) |r| {
         if (r != .worker) return r;
-    }
-    if (of.len != 0 or explicit_kind == .review or step_kind == .review or specialty == .review) {
-        return .reviewer;
     }
     return declared_role orelse explicit_agent orelse .worker;
 }
@@ -1413,7 +1416,7 @@ fn resolve_task_kind(
 ) run_module.TaskKind {
     if (explicit) |kind| return kind;
     if (step_kind) |kind| return kind;
-    if (role == .reviewer or specialty == .review) return .review;
+    if (role == .reviewer) return .review;
     if (worktree == false or specialty == .exploration) return .investigate;
     return .code;
 }
@@ -1430,7 +1433,11 @@ fn subagent_start(
 ) CallError!Result {
     return switch (try subagent.decode_start(arena, fixed_role, null, args_json)) {
         .refused => |why| .{ .text = why, .failed = true },
-        .ok => |dec| coordinator.start(arena, try parse(StartArgs, arena, dec.payload_json)),
+        .ok => |dec| coordinator.start_with_options(
+            arena,
+            try parse(StartArgs, arena, dec.payload_json),
+            .{ .subagent_role = dec.role, .subagent_specialist = dec.specialist },
+        ),
     };
 }
 
@@ -1477,10 +1484,6 @@ fn start_with_options(
     };
     const explicit_kind = start_kind(args.kind) catch return .{
         .text = KIND_ERROR,
-        .failed = true,
-    };
-    const explicit_role = start_agent(args.role) catch return .{
-        .text = AGENT_ERROR,
         .failed = true,
     };
     const explicit_agent = start_agent(args.agent) catch return .{
@@ -1532,14 +1535,18 @@ fn start_with_options(
         const message = try coordinator.check_start_step(arena, args.step, &name, &step_kind);
         if (message) |why| return coordinator.refuse(arena, "worker: not started: {s}", .{why});
     }
+    const sub_role = if (options) |extra| extra.subagent_role else null;
     const role = resolve_role(
-        explicit_role,
+        sub_role,
         explicit_agent,
         declared.role,
         args.of,
         explicit_kind,
         step_kind,
-        declared.specialty,
+    ) catch return coordinator.refuse(
+        arena,
+        "worker start: of= requires role reviewer",
+        .{},
     );
     const task_kind = resolve_task_kind(
         explicit_kind,
@@ -1673,7 +1680,7 @@ fn start_with_options(
         .of = args.of,
         .kind = task_kind,
         .role = role,
-        .specialist = args.specialist,
+        .specialist = if (options) |extra| extra.subagent_specialist else "",
         .specialty = declared.specialty,
         .plan = step_plan,
         .step = args.step,
@@ -4335,6 +4342,15 @@ pub const CoordCatalog = struct {
         const wait_index = @backingInt(Name.wait);
         comptime std.debug.assert(std.mem.eql(u8, TOOLS[wait_index].name, @tagName(Name.wait)));
         coordination_tools[wait_index].listed = coordinator.worker_caller();
+        const form = subagent.tool_form_for_provider("");
+        const subagent_index = @backingInt(Name.subagent);
+        const sub_worker_index = @backingInt(Name.subagent_worker);
+        const sub_reviewer_index = @backingInt(Name.subagent_reviewer);
+        const sub_specialist_index = @backingInt(Name.subagent_specialist);
+        coordination_tools[subagent_index].listed = form == .single;
+        coordination_tools[sub_worker_index].listed = form == .per_role;
+        coordination_tools[sub_reviewer_index].listed = form == .per_role;
+        coordination_tools[sub_specialist_index].listed = form == .per_role;
         var out: CoordCatalog = .{
             .gpa = gpa,
             .inner = inner,

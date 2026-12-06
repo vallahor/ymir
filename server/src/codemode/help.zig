@@ -69,7 +69,6 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "plan=ID: another plan." },
     .{ "start", "start{task:string, " ++
         "kind?:\"code\"|\"fix\"|\"review\"|\"investigate\"|\"design\"|\"docs\"|\"integrate\", " ++
-        "role?:\"worker\"|\"reviewer\"|\"specialist\"|\"orchestrator\", " ++
         "agent?:\"worker\"|\"supervisor\" (alias), " ++
         "step?:integer, of?:string, scout?|scout_skip?:string, plan?, " ++
         "name?:string (2-5 words), model?, effort?, " ++

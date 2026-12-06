@@ -442,7 +442,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     // The scheduler also takes the caller's policy override.
     .start = .{
         .fields = &(@import("start_fields.zig").FIELDS ++
-            [_][]const u8{ "policy", "role", "specialist" }),
+            [_][]const u8{"policy"}),
         .usage = "start" ++
             "{task, kind?, agent?, step?, of?, scout or scout_skip, name?, model?, " ++
             "effort?, worktree?, policy?, lessons?} or start{net, tokens?} or " ++

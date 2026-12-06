@@ -594,11 +594,21 @@ pub const Role = enum {
         return Aliases.get(text) orelse error.UnknownRole;
     }
 
-    /// True for child subagent roles (worker, reviewer, specialist).
+    /// True for roles that are subagents spawned under a parent session.
     pub fn is_subagent(role: Role) bool {
         return switch (role) {
             .worker, .reviewer, .specialist => true,
             .main, .orchestrator, .oracle, .consultant => false,
+        };
+    }
+
+    /// Policy word for `spawn <role> ...` rules. Orchestrator maps to `"supervisor"` so
+    /// existing `deny spawn supervisor *` rules keep refusing orchestrator starts and resumes.
+    pub fn policy_spawn_word(role: Role) []const u8 {
+        return switch (role) {
+            .orchestrator => "supervisor",
+            .main => "worker",
+            .worker, .reviewer, .specialist, .consultant, .oracle => @tagName(role),
         };
     }
 
@@ -1139,15 +1149,21 @@ pub const Run = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.BadRow,
         };
+        const role_unset = if (legacy.role) |raw_role|
+            (Role.parse_db_word(raw_role) catch return error.BadRow) == .worker
+        else
+            true;
         if (legacy.agent) |agent_word| {
             const from_agent = Role.parse_alias(agent_word) catch return error.BadRow;
-            const role_unset = if (legacy.role) |raw_role|
-                (Role.parse_db_word(raw_role) catch return error.BadRow) == .worker
-            else
-                true;
-            if (role_unset and from_agent != .worker) {
+            // The narrowest role wins: a legacy reviewer or consultant never widens to
+            // worker or orchestrator, even when metadata.role was stored alongside it.
+            if (from_agent == .reviewer or from_agent == .consultant) {
+                parsed.role = from_agent;
+            } else if (role_unset and from_agent != .worker) {
                 parsed.role = from_agent;
             }
+        } else if (role_unset and parsed.of.len > 0) {
+            parsed.role = .reviewer;
         }
         if (parsed.cost_reported == 0 and parsed.cost > 0) parsed.cost_reported = parsed.cost;
         if (parsed.cost == 0 and parsed.cost_reported > 0) parsed.cost = parsed.cost_reported;
@@ -1356,4 +1372,18 @@ test "workers run: Role views and legacy db row decode" {
     // Unknown role or legacy agent is refused.
     try testing.expectError(error.BadRow, Run.decode(gpa, "{\"role\":\"bogus\"}"));
     try testing.expectError(error.BadRow, Run.decode(gpa, "{\"agent\":\"bogus\"}"));
+}
+
+test "orch-role b1: legacy narrowest role wins" {
+    const gpa = testing.allocator;
+    var rev = try Run.decode(
+        gpa,
+        "{\"agent\":\"reviewer\",\"role\":\"supervisor\",\"of\":\"yw_a\"}",
+    );
+    defer rev.deinit(gpa);
+    try testing.expectEqual(Role.reviewer, rev.role);
+
+    var con = try Run.decode(gpa, "{\"agent\":\"consultant\",\"role\":\"supervisor\"}");
+    defer con.deinit(gpa);
+    try testing.expectEqual(Role.consultant, con.role);
 }

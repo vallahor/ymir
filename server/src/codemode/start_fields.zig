@@ -44,8 +44,6 @@ pub fn unknown(
             policy,
             group,
             agent,
-            role,
-            specialist,
         };
         if (std.meta.stringToEnum(Known, key)) |field| switch (field) {
             .plan => if (form == .coordination) continue,
@@ -53,8 +51,6 @@ pub fn unknown(
             .task,
             .kind,
             .agent,
-            .role,
-            .specialist,
             .step,
             .of,
             .scout,
