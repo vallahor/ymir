@@ -8,6 +8,9 @@ const db_module = @import("db.zig");
 const Scheduler = @import("scheduler.zig");
 const git_facts = @import("git_facts.zig");
 const branch_ledger = @import("branch_ledger.zig");
+const retention = @import("retention.zig");
+const created_paths = @import("created_paths.zig");
+const settings_table = @import("../settings/table.zig");
 const cleanup = @import("cleanup.zig");
 const lifetime = @import("lifetime.zig");
 const query = @import("query.zig");
@@ -978,4 +981,427 @@ test "branch ledger: KEEP-A2 supervisor reads every verdict in full after review
     try testing.expect(!branch_res.failed);
     try testing.expect(std.mem.find(u8, branch_res.text, "::V2_END!!") == null);
     try testing.expect(std.mem.find(u8, branch_res.text, "bytes; substr(col,") != null);
+}
+fn write_fake_bundle(
+    io: Io,
+    arena: std.mem.Allocator,
+    root: []const u8,
+    run_id: []const u8,
+    size: usize,
+) ![]const u8 {
+    const run_dir = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "runs", run_id });
+    try Io.Dir.cwd().createDirPath(io, run_dir);
+    var bbuf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const bpath = branch_ledger.bundle_path_for(&bbuf, root, run_id) orelse
+        return error.PathTooLong;
+    const owned = try arena.dupe(u8, bpath);
+    const data = try arena.alloc(u8, size);
+    @memset(data, 'b');
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = owned, .data = data });
+    return owned;
+}
+
+fn bundle_exists(io: Io, path: []const u8) bool {
+    _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
+    return true;
+}
+
+test "branch ledger: KEEP-A13 age prune of rejected and superseded records events" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    const now_ms: i64 = 100 * std.time.ms_per_day;
+    const default_age = retention.max_age_ms_for(settings_table.RETENTION_DEFAULT_DAYS);
+    const old_at = now_ms - default_age - 1_000;
+    const fresh_at = now_ms - std.time.ms_per_day;
+
+    const p_rej = try write_fake_bundle(io, arena, root, "yw_age_rej", 128);
+    const p_sup = try write_fake_bundle(io, arena, root, "yw_age_sup", 256);
+    const p_fresh = try write_fake_bundle(io, arena, root, "yw_age_fresh", 64);
+
+    try branch_ledger.record_run_end(db, "yw_age_rej", "ymir/age-rej", "tip_rej_1", 1, old_at);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_age_rej", p_rej));
+    try testing.expect(try branch_ledger.set_disposition(
+        db,
+        io,
+        "yw_age_rej",
+        .rejected,
+        "sup:s1",
+        "old reject",
+        old_at,
+    ));
+
+    try branch_ledger.record_run_end(db, "yw_age_sup", "ymir/age-sup", "tip_sup_2", 1, old_at);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_age_sup", p_sup));
+    try testing.expect(try branch_ledger.set_disposition(
+        db,
+        io,
+        "yw_age_sup",
+        .superseded,
+        "sup:s1",
+        "old superseded",
+        old_at,
+    ));
+
+    try branch_ledger.record_run_end(
+        db,
+        "yw_age_fresh",
+        "ymir/age-fresh",
+        "tip_fresh_3",
+        1,
+        fresh_at,
+    );
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_age_fresh", p_fresh));
+    try testing.expect(try branch_ledger.set_disposition(
+        db,
+        io,
+        "yw_age_fresh",
+        .rejected,
+        "sup:s1",
+        "recent reject",
+        fresh_at,
+    ));
+
+    // Also verify automatic wiring through lifetime.purge.
+    var actor: @import("actor.zig") = .init(gpa, .{});
+    defer actor.deinit();
+    _ = try lifetime.purge(db, arena, &actor, .{
+        .scope = .live,
+        .dry = false,
+        .now_ms = now_ms,
+        .folders = .{ .io = io, .root = root },
+    });
+
+    try testing.expect(!bundle_exists(io, p_rej));
+    try testing.expect(!bundle_exists(io, p_sup));
+    try testing.expect(bundle_exists(io, p_fresh));
+
+    const r_rej = (try branch_ledger.get(db, arena, "yw_age_rej")) orelse return error.MissingRow;
+    const r_sup = (try branch_ledger.get(db, arena, "yw_age_sup")) orelse return error.MissingRow;
+    const r_fresh = (try branch_ledger.get(db, arena, "yw_age_fresh")) orelse
+        return error.MissingRow;
+    try testing.expectEqualStrings("", r_rej.bundle);
+    try testing.expectEqualStrings("", r_sup.bundle);
+    try testing.expectEqualStrings(p_fresh, r_fresh.bundle);
+
+    const events = try branch_ledger.list_events(db, arena, null);
+    try testing.expectEqual(@as(usize, 2), events.len);
+    try testing.expectEqualStrings("yw_age_rej", events[0].run);
+    try testing.expectEqualStrings("ymir/age-rej", events[0].branch);
+    try testing.expectEqualStrings("tip_rej_1", events[0].tip);
+    try testing.expectEqual(@as(u64, 128), events[0].size);
+    try testing.expectEqual(branch_ledger.PruneReason.age, events[0].reason);
+    try testing.expectEqualStrings("yw_age_sup", events[1].run);
+    try testing.expectEqualStrings("ymir/age-sup", events[1].branch);
+    try testing.expectEqualStrings("tip_sup_2", events[1].tip);
+    try testing.expectEqual(@as(u64, 256), events[1].size);
+    try testing.expectEqual(branch_ledger.PruneReason.age, events[1].reason);
+}
+
+test "branch ledger: KEEP-A13 total-size prune deletes oldest first" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    const now_ms: i64 = 10 * std.time.ms_per_day;
+    const p1 = try write_fake_bundle(io, arena, root, "yw_tot_1", 100);
+    const p2 = try write_fake_bundle(io, arena, root, "yw_tot_2", 100);
+    const p3 = try write_fake_bundle(io, arena, root, "yw_tot_3", 100);
+
+    try branch_ledger.record_run_end(db, "yw_tot_1", "ymir/t1", "sha1", 1, now_ms - 3_000);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_tot_1", p1));
+    try testing.expect(try branch_ledger.set_disposition(
+        db,
+        io,
+        "yw_tot_1",
+        .rejected,
+        "sup:s1",
+        "oldest",
+        now_ms - 3_000,
+    ));
+
+    try branch_ledger.record_run_end(db, "yw_tot_2", "ymir/t2", "sha2", 1, now_ms - 2_000);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_tot_2", p2));
+    try testing.expect(try branch_ledger.set_disposition(
+        db,
+        io,
+        "yw_tot_2",
+        .superseded,
+        "sup:s1",
+        "middle",
+        now_ms - 2_000,
+    ));
+
+    try branch_ledger.record_run_end(db, "yw_tot_3", "ymir/t3", "sha3", 1, now_ms - 1_000);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_tot_3", p3));
+    try testing.expect(try branch_ledger.set_disposition(
+        db,
+        io,
+        "yw_tot_3",
+        .rejected,
+        "sup:s1",
+        "newest",
+        now_ms - 1_000,
+    ));
+
+    const outcome = try branch_ledger.prune_bundles(db, io, root, arena, now_ms, .{
+        .max_total_bytes = 150,
+    });
+    try testing.expectEqual(@as(u32, 2), outcome.pruned);
+    try testing.expectEqual(@as(u64, 200), outcome.bytes_freed);
+    try testing.expectEqual(@as(u64, 100), outcome.remaining_bytes);
+    try testing.expect(!outcome.over_limit_non_prunable);
+
+    try testing.expect(!bundle_exists(io, p1));
+    try testing.expect(!bundle_exists(io, p2));
+    try testing.expect(bundle_exists(io, p3));
+
+    const events = try branch_ledger.list_events(db, arena, null);
+    try testing.expectEqual(@as(usize, 2), events.len);
+    try testing.expectEqualStrings("yw_tot_1", events[0].run);
+    try testing.expectEqual(branch_ledger.PruneReason.total, events[0].reason);
+    try testing.expectEqual(@as(u64, 100), events[0].size);
+    try testing.expectEqualStrings("yw_tot_2", events[1].run);
+    try testing.expectEqual(branch_ledger.PruneReason.total, events[1].reason);
+}
+
+test "branch ledger: KEEP-A13 held and merge_pending never pruned over limit" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    const now_ms: i64 = 100 * std.time.ms_per_day;
+    const default_age = retention.max_age_ms_for(settings_table.RETENTION_DEFAULT_DAYS);
+    const old_at = now_ms - default_age - 5_000;
+    const p_held = try write_fake_bundle(io, arena, root, "yw_hold_1", 200);
+    const p_pend = try write_fake_bundle(io, arena, root, "yw_pend_1", 200);
+
+    try branch_ledger.record_run_end(db, "yw_hold_1", "ymir/hold", "sha_h", 1, old_at);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_hold_1", p_held));
+    try testing.expect(try branch_ledger.set_disposition(
+        db,
+        io,
+        "yw_hold_1",
+        .held_for_user,
+        "sup:s1",
+        "keep for user",
+        old_at,
+    ));
+
+    try branch_ledger.record_run_end(db, "yw_pend_1", "ymir/pend", "sha_p", 1, old_at);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_pend_1", p_pend));
+
+    const outcome = try branch_ledger.prune_bundles(db, io, root, arena, now_ms, .{
+        .max_total_bytes = 100,
+    });
+    try testing.expectEqual(@as(u32, 0), outcome.pruned);
+    try testing.expectEqual(@as(u64, 400), outcome.remaining_bytes);
+    try testing.expect(outcome.over_limit_non_prunable);
+    try testing.expect(bundle_exists(io, p_held));
+    try testing.expect(bundle_exists(io, p_pend));
+    const events = try branch_ledger.list_events(db, arena, null);
+    try testing.expectEqual(@as(usize, 0), events.len);
+}
+
+test "branch ledger: KEEP-A13 merged path unchanged and records no prune event" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    const now_ms: i64 = 10 * std.time.ms_per_day;
+    const p_merged = try write_fake_bundle(io, arena, root, "yw_m_unchanged", 128);
+    try branch_ledger.record_run_end(db, "yw_m_unchanged", "ymir/m", "sha_m", 1, now_ms - 1_000);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_m_unchanged", p_merged));
+    try testing.expect(try branch_ledger.mark_merged(db, io, "yw_m_unchanged", now_ms));
+
+    try testing.expect(!bundle_exists(io, p_merged));
+    const row = (try branch_ledger.get(db, arena, "yw_m_unchanged")) orelse return error.MissingRow;
+    try testing.expectEqual(branch_ledger.Disposition.merged, row.disposition);
+    try testing.expectEqualStrings("", row.bundle);
+
+    const outcome = try branch_ledger.prune_bundles(db, io, root, arena, now_ms, .{});
+    try testing.expectEqual(@as(u32, 0), outcome.pruned);
+    const events = try branch_ledger.list_events(db, arena, null);
+    try testing.expectEqual(@as(usize, 0), events.len);
+}
+
+test "branch ledger: KEEP-A13 missing file counts as size 0 and clears path with event" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    const now_ms: i64 = 10 * std.time.ms_per_day;
+    var bbuf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const missing_path = branch_ledger.bundle_path_for(&bbuf, root, "yw_missing_1") orelse
+        return error.PathTooLong;
+
+    try branch_ledger.record_run_end(
+        db,
+        "yw_missing_1",
+        "ymir/missing",
+        "sha_miss",
+        1,
+        now_ms - 1_000,
+    );
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_missing_1", missing_path));
+    try testing.expect(try branch_ledger.set_disposition(
+        db,
+        io,
+        "yw_missing_1",
+        .rejected,
+        "sup:s1",
+        "file gone",
+        now_ms - 1_000,
+    ));
+
+    const outcome = try branch_ledger.prune_bundles(db, io, root, arena, now_ms, .{});
+    try testing.expectEqual(@as(u32, 1), outcome.pruned);
+    try testing.expectEqual(@as(u64, 0), outcome.bytes_freed);
+
+    const row = (try branch_ledger.get(db, arena, "yw_missing_1")) orelse return error.MissingRow;
+    try testing.expectEqualStrings("", row.bundle);
+
+    const events = try branch_ledger.list_events(db, arena, "yw_missing_1");
+    try testing.expectEqual(@as(usize, 1), events.len);
+    try testing.expectEqualStrings("yw_missing_1", events[0].run);
+    try testing.expectEqualStrings("ymir/missing", events[0].branch);
+    try testing.expectEqualStrings("sha_miss", events[0].tip);
+    try testing.expectEqual(@as(u64, 0), events[0].size);
+    try testing.expectEqual(branch_ledger.PruneReason.missing, events[0].reason);
+}
+
+test "branch ledger: KEEP-A13 prune_one refuses mismatched bundle path" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    const now_ms: i64 = 100 * std.time.ms_per_day;
+    const old_at = now_ms - 60 * std.time.ms_per_day;
+    const wrong_path = try std.fs.path.join(arena, &.{ root, "not-a-bundle.txt" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = wrong_path, .data = "keep-me" });
+
+    try branch_ledger.record_run_end(db, "yw_bad_path", "ymir/bad", "sha_bad", 1, old_at);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_bad_path", wrong_path));
+    try testing.expect(try branch_ledger.set_disposition(
+        db,
+        io,
+        "yw_bad_path",
+        .rejected,
+        "sup:s1",
+        "old",
+        old_at,
+    ));
+
+    const outcome = try branch_ledger.prune_bundles(db, io, root, arena, now_ms, .{});
+    try testing.expectEqual(@as(u32, 0), outcome.pruned);
+    try testing.expect(bundle_exists(io, wrong_path));
+    const row = (try branch_ledger.get(db, arena, "yw_bad_path")) orelse return error.MissingRow;
+    try testing.expectEqualStrings(wrong_path, row.bundle);
+    const events = try branch_ledger.list_events(db, arena, "yw_bad_path");
+    try testing.expectEqual(@as(usize, 0), events.len);
+}
+
+test "branch ledger: KEEP-A13 prune marks the created bundle path removed" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+
+    const now_ms: i64 = 100 * std.time.ms_per_day;
+    const old_at = now_ms - 60 * std.time.ms_per_day;
+    const run_dir = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "runs", "yw_cp" });
+    try Io.Dir.cwd().createDirPath(io, run_dir);
+    var bbuf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const bpath = branch_ledger.bundle_path_for(&bbuf, root, "yw_cp") orelse
+        return error.PathTooLong;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = bpath, .data = "bundle" });
+
+    try created_paths.record(db, "yw_cp", .bundle, bpath, old_at);
+    try branch_ledger.record_run_end(db, "yw_cp", "ymir/cp", "sha_cp", 1, old_at);
+    try testing.expect(try branch_ledger.set_bundle(db, "yw_cp", bpath));
+    try testing.expect(try branch_ledger.set_disposition(
+        db,
+        io,
+        "yw_cp",
+        .rejected,
+        "sup:s1",
+        "old",
+        old_at,
+    ));
+
+    const outcome = try branch_ledger.prune_bundles(db, io, root, arena, now_ms, .{});
+    try testing.expectEqual(@as(u32, 1), outcome.pruned);
+    try testing.expect(!bundle_exists(io, bpath));
+    const open = try created_paths.list_open(db, arena, "yw_cp");
+    try testing.expectEqual(@as(usize, 0), open.len);
 }

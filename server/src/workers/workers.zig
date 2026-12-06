@@ -11,6 +11,8 @@ pub const backlog = @import("backlog.zig");
 pub const risk_review = @import("risk_review.zig");
 pub const git_facts = @import("git_facts.zig");
 pub const branch_ledger = @import("branch_ledger.zig");
+pub const retention = @import("retention.zig");
+pub const created_paths = @import("created_paths.zig");
 pub const Scheduler = @import("scheduler.zig");
 pub const requests = @import("requests.zig");
 pub const Coordinator = @import("tools.zig");
@@ -62,5 +64,7 @@ test {
     _ = info;
     _ = typed_wait_harness;
     _ = @import("lifetime.zig");
+    _ = retention;
     _ = @import("branch_ledger_test.zig");
+    _ = @import("created_paths_test.zig");
 }

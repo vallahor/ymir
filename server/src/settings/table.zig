@@ -260,6 +260,7 @@ pub const Key = enum(u8) {
     theme,
     claude_attribution,
     backends,
+    retention_days,
 };
 
 pub const KeepAwake = enum { when_working, never };
@@ -271,6 +272,7 @@ pub const CrossRead = enum { open, locked };
 pub const WorkerRunFolder = enum { report, all };
 
 pub const IDLE_ALARM_DEFAULT_MIN: u32 = 20;
+pub const RETENTION_DEFAULT_DAYS: u32 = 30;
 
 /// Every setting by its key: its check, its default and the layers that may set it.
 pub const KEYS: std.EnumArray(Key, Setting) = keys: {
@@ -574,6 +576,13 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
                 "overrides the discovered executable (absolute path or starting with ~/), and " ++
                 "max_children sets the concurrent child limit (positive integer). No setting " ++
                 "adds argv.",
+        },
+        .retention_days = .{
+            .kind = .positive_integer,
+            .default = std.fmt.comptimePrint("{d}", .{RETENTION_DEFAULT_DAYS}),
+            .layers = NO_SESSION,
+            .effect = "Days to keep stored bundles of rejected or superseded branches before " ++
+                "automatic pruning.",
         },
     });
     for (std.enums.values(Key)) |key| keys.getPtr(key).name = @tagName(key);
