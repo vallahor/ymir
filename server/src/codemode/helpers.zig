@@ -110,6 +110,7 @@ pub const Helper = enum {
     branch,
     request,
     workflow,
+    commitment,
 };
 
 /// The coordination helpers: each calls `Coordination.call`.
@@ -147,6 +148,7 @@ pub const COORDINATION = [_]Helper{
     .branch,
     .request,
     .workflow,
+    .commitment,
 };
 
 pub fn is_coordination(helper: Helper) bool {
@@ -651,6 +653,17 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "workflow.resume{ref=ID_OR_NAME}, or workflow.patch{run=ID_OR_NAME, code=LUA}",
         .returns = "{run, text}",
     },
+    .commitment = .{
+        .fields = &.{
+            "add",    "kind",   "source", "parts", "run",    "id",    "part", "state",
+            "branch", "commit", "gate",   "test",  "reason", "check", "file",
+        },
+        .usage = "commitment{add=TEXT, kind=KIND, source={...}, parts?, run?} or " ++
+            "commitment{id=N, part?, state=STATE, ...} or commitment{check=true} or " ++
+            "commitment{file={{text=, kind=, source=}, ...}}",
+        .returns = "{id?, kind?, source?, state?, parts?, text, ids?, ok?, unowned_open?, " ++
+            "merged_unverified?, merged_unverified_parts?}",
+    },
 });
 
 /// The helper of a global name; null: no helper.
@@ -957,6 +970,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .branch = null,
     .request = null,
     .workflow = null,
+    .commitment = null,
 });
 
 /// Binds the native helpers as globals over `tools` (the script's tools table), then sets

@@ -2980,6 +2980,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "branch",
         "request",
         "workflow",
+        "commitment",
     };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

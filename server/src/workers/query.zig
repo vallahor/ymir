@@ -6,6 +6,7 @@ const Caller = @import("tools.zig").Caller;
 const planner = @import("planner.zig");
 const run_module = @import("run.zig");
 const backlog = @import("backlog.zig");
+const commitments = @import("commitments.zig");
 const branch_ledger = @import("branch_ledger.zig");
 const created_paths = @import("created_paths.zig");
 const quote_alloc = @import("link.zig").quote_alloc;
@@ -25,6 +26,10 @@ const Coded = enum {
     entry_verdict,
     backlog_kind,
     backlog_state,
+    commitment_kind,
+    commitment_source,
+    commitment_state,
+    commitment_part_kind,
     review_verdict,
     created_kind,
     end_cause,
@@ -37,6 +42,10 @@ const Coded = enum {
             .entry_verdict => @typeInfo(planner.Verdict).@"enum".field_names,
             .backlog_kind => @typeInfo(backlog.Kind).@"enum".field_names,
             .backlog_state => @typeInfo(backlog.State).@"enum".field_names,
+            .commitment_kind => @typeInfo(commitments.Kind).@"enum".field_names,
+            .commitment_source => @typeInfo(commitments.SourceTag).@"enum".field_names,
+            .commitment_state => @typeInfo(commitments.StateTag).@"enum".field_names,
+            .commitment_part_kind => @typeInfo(commitments.PartKind).@"enum".field_names,
             .review_verdict => @typeInfo(branch_ledger.Verdict).@"enum".field_names,
             .created_kind => @typeInfo(created_paths.Kind).@"enum".field_names,
             .end_cause => @typeInfo(run_module.EndCause).@"enum".field_names,
@@ -45,7 +54,16 @@ const Coded = enum {
 
     fn is_text(coded: Coded) bool {
         return switch (coded) {
-            .backlog_kind, .backlog_state, .review_verdict, .created_kind, .end_cause => true,
+            .backlog_kind,
+            .backlog_state,
+            .commitment_kind,
+            .commitment_source,
+            .commitment_state,
+            .commitment_part_kind,
+            .review_verdict,
+            .created_kind,
+            .end_cause,
+            => true,
             .plan_state, .step_state, .entry_kind, .entry_verdict => false,
         };
     }
@@ -101,6 +119,8 @@ const From = enum {
     created,
     backlog,
     requests,
+    commitments,
+    commitment_parts,
 };
 const Field = enum {
     id,
@@ -200,6 +220,15 @@ const Field = enum {
     created_at,
     removed_at,
     removed,
+    source_tag,
+    source_text,
+    source_id,
+    state_tag,
+    commit,
+    gate,
+    @"test",
+    by_user,
+    commitment,
 };
 const entities = std.EnumArray(From, Entity).init(.{
     .runs = .{
@@ -665,6 +694,55 @@ const entities = std.EnumArray(From, Entity).init(.{
         .shown = &.{ .id, .kind, .state, .run, .text, .decision, .updated },
         .order = .{ .field = .id },
     },
+    .commitments = .{
+        .database = .project,
+        .table = "commitment",
+        .fields = &.{
+            .{ .name = .id, .kind = .integer },
+            .{ .name = .text, .kind = .text },
+            .{ .name = .kind, .kind = .text, .coded = .commitment_kind },
+            .{ .name = .source_tag, .kind = .text, .coded = .commitment_source },
+            .{ .name = .source_text, .kind = .text },
+            .{ .name = .source_id, .kind = .integer },
+            .{ .name = .state_tag, .kind = .text, .coded = .commitment_state },
+            .{ .name = .run, .kind = .text },
+            .{ .name = .branch, .kind = .text },
+            .{ .name = .commit, .kind = .text },
+            .{ .name = .gate, .kind = .text },
+            .{ .name = .@"test", .kind = .text },
+            .{ .name = .reason, .kind = .text },
+            .{ .name = .by_user, .kind = .boolean },
+            .{ .name = .created, .kind = .integer },
+            .{ .name = .updated, .kind = .integer },
+        },
+        .shown = &.{ .id, .kind, .state_tag, .source_tag, .run, .text, .updated },
+        .order = .{ .field = .id },
+        .relations = &.{.{ .name = .run, .target = .runs }},
+    },
+    .commitment_parts = .{
+        .database = .project,
+        .table = "commitment_part",
+        .fields = &.{
+            .{ .name = .commitment, .kind = .integer },
+            .{ .name = .kind, .kind = .text, .coded = .commitment_part_kind },
+            .{ .name = .state_tag, .kind = .text, .coded = .commitment_state },
+            .{ .name = .run, .kind = .text },
+            .{ .name = .branch, .kind = .text },
+            .{ .name = .commit, .kind = .text },
+            .{ .name = .gate, .kind = .text },
+            .{ .name = .@"test", .kind = .text },
+            .{ .name = .reason, .kind = .text },
+            .{ .name = .by_user, .kind = .boolean },
+            .{ .name = .created, .kind = .integer },
+            .{ .name = .updated, .kind = .integer },
+        },
+        .shown = &.{ .commitment, .kind, .state_tag, .run, .commit, .updated },
+        .order = .{ .field = .commitment },
+        .relations = &.{
+            .{ .name = .commitment, .target = .commitments },
+            .{ .name = .run, .target = .runs },
+        },
+    },
 });
 pub const Args = struct {
     from: ?Value = null,
@@ -752,6 +830,8 @@ fn scope(from: From, alias: []const u8, arena: Allocator) Allocator.Error!?[]con
         .branches,
         .reviews,
         .backlog,
+        .commitments,
+        .commitment_parts,
         => null,
         .requests => try arena.print(
             "{s}.kind IN ('request', 'said', 'constraint')",
@@ -1232,6 +1312,8 @@ fn defaults(builder: *Builder, out: *Writer, where: std.json.ObjectMap) BuildErr
         .branches,
         .reviews,
         .created,
+        .commitments,
+        .commitment_parts,
         => {},
     }
 }
@@ -1314,6 +1396,8 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
         .created,
         .backlog,
         .requests,
+        .commitments,
+        .commitment_parts,
         => try sql.writer.print(" FROM {s}.\"{s}\" AS t", .{
             database_name(entity.database), entity.table,
         }),
@@ -1751,6 +1835,10 @@ fn read(
                 "verdict,verdict_run,verdict_text,reason",
             .reviews => "id,lane,reviewer,verdict,text,at",
             .created => "run,kind,path,created_at,removed_at",
+            .commitments => "id,text,kind,source_tag,source_text,source_id,state_tag," ++
+                "run,branch,\"commit\",gate,test,reason,by_user,created,updated",
+            .commitment_parts => "commitment,kind,state_tag,run,branch,\"commit\"," ++
+                "gate,test,reason,by_user,created,updated",
             .reports, .checks => "run,at,data",
             .runs,
             .events,
@@ -3241,6 +3329,8 @@ test "query map: scope: each scoped entity's condition comes first in WHERE; a j
             .branches,
             .reviews,
             .backlog,
+            .commitments,
+            .commitment_parts,
             => {
                 try testing.expect(try scope(from, "t", arena) == null);
                 try testing.expect(std.mem.find(u8, built.sql, " WHERE 1 ORDER BY") != null);

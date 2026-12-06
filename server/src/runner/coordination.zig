@@ -34,6 +34,7 @@ const oracle_seed = @import("oracle_seed.zig");
 const lesson_calls = @import("../lessons/calls.zig");
 const ask_card_module = @import("ask_card.zig");
 const backlog = @import("../workers/backlog.zig");
+const commitments = @import("../workers/commitments.zig");
 const risk_review = @import("../workers/risk_review.zig");
 const git_facts = @import("../workers/git_facts.zig");
 const result_module = @import("../workers/result.zig");
@@ -467,6 +468,7 @@ fn owner_helper_call(
         .branch => coordination.branch_call(arena, args_json),
         .request => coordination.request_call(arena, args_json),
         .workflow => coordination.workflow_call(arena, args_json),
+        .commitment => coordination.commitment_call(arena, args_json),
         .search, .lessons, .lesson => coordination.lessons_call(arena, helper, args_json),
         else => .{ .text = try arena.print(
             "{t}: not available in this server yet",
@@ -8363,6 +8365,854 @@ fn request_call(
             .text = try arena.print("request: #{d}: {s}", .{ id, refusal.text() }),
             .failed = true,
         },
+    };
+}
+
+const CommitmentArgs = struct {
+    add: ?[]const u8 = null,
+    kind: ?[]const u8 = null,
+    source: ?std.json.Value = null,
+    parts: ?std.json.Value = null,
+    run: ?[]const u8 = null,
+    id: ?i64 = null,
+    part: ?[]const u8 = null,
+    state: ?[]const u8 = null,
+    branch: ?[]const u8 = null,
+    commit: ?[]const u8 = null,
+    gate: ?[]const u8 = null,
+    @"test": ?[]const u8 = null,
+    reason: ?[]const u8 = null,
+    check: ?bool = null,
+    file: ?std.json.Value = null,
+};
+
+const CommitmentPartJson = struct {
+    kind: commitments.PartKind,
+    state: commitments.StateTag,
+    run: ?[]const u8 = null,
+    branch: ?[]const u8 = null,
+    commit: ?[]const u8 = null,
+    gate: ?[]const u8 = null,
+    @"test": ?[]const u8 = null,
+    reason: ?[]const u8 = null,
+    by_user: ?bool = null,
+};
+
+const CommitmentItemJson = struct {
+    id: i64,
+    text: []const u8,
+    kind: commitments.Kind,
+    source: commitments.Source,
+    state: commitments.StateTag,
+    run: ?[]const u8 = null,
+    branch: ?[]const u8 = null,
+    commit: ?[]const u8 = null,
+    gate: ?[]const u8 = null,
+    @"test": ?[]const u8 = null,
+    reason: ?[]const u8 = null,
+    by_user: ?bool = null,
+    parts: []const CommitmentPartJson,
+    created: i64,
+    updated: i64,
+};
+
+const CommitmentSingleJson = struct {
+    id: i64,
+    description: []const u8,
+    kind: commitments.Kind,
+    source: commitments.Source,
+    state: commitments.StateTag,
+    run: ?[]const u8 = null,
+    branch: ?[]const u8 = null,
+    commit: ?[]const u8 = null,
+    gate: ?[]const u8 = null,
+    @"test": ?[]const u8 = null,
+    reason: ?[]const u8 = null,
+    by_user: ?bool = null,
+    parts: []const CommitmentPartJson,
+    created: i64,
+    updated: i64,
+    text: []const u8,
+};
+
+const CommitmentMergedPartJson = struct {
+    commitment: i64,
+    commitment_text: []const u8,
+    commitment_kind: commitments.Kind,
+    part: commitments.PartKind,
+    state: commitments.StateTag,
+    commit: []const u8,
+    gate: []const u8,
+};
+
+const ParseSourceResult = union(enum) {
+    ok: commitments.Source,
+    err: []const u8,
+};
+
+fn parse_commitment_source(
+    arena: Allocator,
+    prefix: []const u8,
+    val: std.json.Value,
+) Allocator.Error!ParseSourceResult {
+    const valid = comptime commitments.enum_list(commitments.SourceTag);
+    if (val != .object or val.object.count() == 0) {
+        return .{ .err = try arena.print(
+            "{s}source must be a table with one key (use " ++ valid ++ ")",
+            .{prefix},
+        ) };
+    }
+    if (val.object.count() > 1) {
+        return .{ .err = try arena.print(
+            "{s}source takes exactly one key (use " ++ valid ++ ")",
+            .{prefix},
+        ) };
+    }
+    var it = val.object.iterator();
+    const entry = it.next().?;
+    const key = entry.key_ptr.*;
+    const payload = entry.value_ptr.*;
+    const tag = std.meta.stringToEnum(commitments.SourceTag, key) orelse {
+        return .{ .err = try arena.print(
+            "{s}invalid source \"{s}\" (use " ++ valid ++ ")",
+            .{ prefix, key },
+        ) };
+    };
+    return switch (tag) {
+        .user_message => blk: {
+            if (payload != .integer or payload.integer <= 0) {
+                break :blk .{ .err = try arena.print(
+                    "{s}source user_message must be a positive integer",
+                    .{prefix},
+                ) };
+            }
+            break :blk .{ .ok = .{ .user_message = payload.integer } };
+        },
+        .decision, .mandate, .review, .blocked_lane => blk: {
+            if (payload != .string) {
+                break :blk .{ .err = try arena.print(
+                    "{s}source {s} must be a non-empty string",
+                    .{ prefix, key },
+                ) };
+            }
+            const trimmed = std.mem.trim(u8, payload.string, " \t\r\n");
+            if (trimmed.len == 0) {
+                break :blk .{ .err = try arena.print(
+                    "{s}source {s} must be a non-empty string",
+                    .{ prefix, key },
+                ) };
+            }
+            if (trimmed.len > commitments.FIELD_BYTES_MAX) {
+                break :blk .{ .err = try arena.print(
+                    "{s}source {s} is too long",
+                    .{ prefix, key },
+                ) };
+            }
+            break :blk .{ .ok = switch (tag) {
+                .decision => .{ .decision = trimmed },
+                .mandate => .{ .mandate = trimmed },
+                .review => .{ .review = trimmed },
+                .blocked_lane => .{ .blocked_lane = trimmed },
+                .user_message => unreachable,
+            } };
+        },
+    };
+}
+
+const ParsePartsResult = union(enum) {
+    ok: []const commitments.PartKind,
+    err: []const u8,
+};
+
+fn parse_commitment_parts(
+    arena: Allocator,
+    prefix: []const u8,
+    val: std.json.Value,
+) Allocator.Error!ParsePartsResult {
+    const valid = comptime commitments.enum_list(commitments.PartKind);
+    if (val != .array) {
+        return .{ .err = try arena.print(
+            "{s}parts must be a list of part names (use " ++ valid ++ ")",
+            .{prefix},
+        ) };
+    }
+    var list: std.ArrayList(commitments.PartKind) = .empty;
+    var seen: std.EnumSet(commitments.PartKind) = .init(.{});
+    for (val.array.items) |elem| {
+        if (elem != .string) {
+            return .{ .err = try arena.print(
+                "{s}part must be a string (use " ++ valid ++ ")",
+                .{prefix},
+            ) };
+        }
+        const pk = std.meta.stringToEnum(commitments.PartKind, elem.string) orelse {
+            return .{ .err = try arena.print(
+                "{s}invalid part \"{s}\" (use " ++ valid ++ ")",
+                .{ prefix, elem.string },
+            ) };
+        };
+        if (seen.contains(pk)) {
+            return .{ .err = try arena.print(
+                "{s}duplicate part \"{s}\"",
+                .{ prefix, elem.string },
+            ) };
+        }
+        seen.insert(pk);
+        try list.append(arena, pk);
+    }
+    return .{ .ok = try list.toOwnedSlice(arena) };
+}
+
+fn format_commitment_source(
+    arena: Allocator,
+    source: commitments.Source,
+) Allocator.Error![]const u8 {
+    return switch (source) {
+        .decision => |v| arena.print("decision {s}", .{v}),
+        .user_message => |n| arena.print("user_message #{d}", .{n}),
+        .mandate => |v| arena.print("mandate {s}", .{v}),
+        .review => |v| arena.print("review {s}", .{v}),
+        .blocked_lane => |v| arena.print("blocked_lane {s}", .{v}),
+    };
+}
+
+fn format_commitment_line(
+    arena: Allocator,
+    item: commitments.Item,
+    what: []const u8,
+) Allocator.Error![]const u8 {
+    const src = try format_commitment_source(arena, item.source);
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "commitment #{d} {s} ({t}, {t}, source {s})", .{
+        item.id,
+        what,
+        item.kind,
+        std.meta.activeTag(item.state),
+        src,
+    });
+    if (item.parts.len > 0) {
+        try out.appendSlice(arena, " [parts: ");
+        for (item.parts, 0..) |part, i| {
+            if (i > 0) try out.appendSlice(arena, ", ");
+            try out.print(arena, "{t}={t}", .{ part.kind, std.meta.activeTag(part.state) });
+        }
+        try out.appendSlice(arena, "]");
+    }
+    try out.print(arena, ": {s}", .{item.text});
+    return out.items;
+}
+
+fn part_to_json(part: commitments.Part) CommitmentPartJson {
+    var out: CommitmentPartJson = .{
+        .kind = part.kind,
+        .state = std.meta.activeTag(part.state),
+    };
+    switch (part.state) {
+        .open => {},
+        .owned => |run| out.run = run,
+        .in_lane => |v| {
+            out.run = v.run;
+            out.branch = v.branch;
+        },
+        .merged => |v| {
+            out.commit = v.commit;
+            out.gate = v.gate;
+        },
+        .verified => |v| {
+            out.commit = v.commit;
+            out.@"test" = v.@"test";
+        },
+        .dropped => |v| {
+            out.reason = v.reason;
+            out.by_user = v.by_user;
+        },
+    }
+    return out;
+}
+
+fn item_to_json(arena: Allocator, item: commitments.Item) Allocator.Error!CommitmentItemJson {
+    var parts_json = try arena.alloc(CommitmentPartJson, item.parts.len);
+    for (item.parts, 0..) |part, i| parts_json[i] = part_to_json(part);
+    var out: CommitmentItemJson = .{
+        .id = item.id,
+        .text = item.text,
+        .kind = item.kind,
+        .source = item.source,
+        .state = std.meta.activeTag(item.state),
+        .parts = parts_json,
+        .created = item.created,
+        .updated = item.updated,
+    };
+    switch (item.state) {
+        .open => {},
+        .owned => |run| out.run = run,
+        .in_lane => |v| {
+            out.run = v.run;
+            out.branch = v.branch;
+        },
+        .merged => |v| {
+            out.commit = v.commit;
+            out.gate = v.gate;
+        },
+        .verified => |v| {
+            out.commit = v.commit;
+            out.@"test" = v.@"test";
+        },
+        .dropped => |v| {
+            out.reason = v.reason;
+            out.by_user = v.by_user;
+        },
+    }
+    return out;
+}
+
+fn commitment_failed(
+    arena: Allocator,
+    err: commitments.Error,
+) Allocator.Error!catalog_module.Result {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    return .{
+        .text = try arena.print("commitment: project.db failed: {t}", .{err}),
+        .failed = true,
+    };
+}
+
+fn commitment_refused(
+    arena: Allocator,
+    id: ?i64,
+    part: ?commitments.PartKind,
+    refusal: commitments.Refusal,
+) Allocator.Error!catalog_module.Result {
+    const text = switch (refusal) {
+        .no_commitment => if (id) |n|
+            try arena.print("commitment: #{d}: no such commitment", .{n})
+        else
+            "commitment: no such commitment",
+        .no_part => |pk| try arena.print(
+            "commitment: #{d} has no part \"{t}\"",
+            .{ id orelse 0, pk },
+        ),
+        .empty_text => "commitment: text is empty",
+        .too_long => "commitment: field is too long",
+        .too_many_entries => try arena.print(
+            "commitment: file takes at most {d} entries",
+            .{commitments.FILE_MAX},
+        ),
+        .duplicate_part => |pk| try arena.print("commitment: duplicate part \"{t}\"", .{pk}),
+        .invalid_source => "commitment: invalid source",
+        .missing_field => |field| try arena.print(
+            "commitment: missing required field {s}",
+            .{field},
+        ),
+        .drop_requires_user_message => if (part) |pk|
+            try arena.print(
+                "commitment: #{d} part {t}: dropping requires a reason quoting a user message id",
+                .{ id orelse 0, pk },
+            )
+        else
+            try arena.print(
+                "commitment: #{d}: dropping requires a reason quoting a user message id",
+                .{id orelse 0},
+            ),
+        .open_parts => |parts| blk: {
+            var out: std.ArrayList(u8) = .empty;
+            try out.print(
+                arena,
+                "commitment: #{d} cannot be verified while parts are not verified: ",
+                .{id orelse 0},
+            );
+            for (parts, 0..) |p, i| {
+                if (i > 0) try out.appendSlice(arena, ", ");
+                try out.print(arena, "{t} ({t})", .{ p.kind, std.meta.activeTag(p.state) });
+            }
+            break :blk out.items;
+        },
+    };
+    return .{ .text = text, .failed = true };
+}
+
+fn commitment_result(
+    arena: Allocator,
+    db: db_module.Db,
+    id: i64,
+    what: []const u8,
+) Allocator.Error!catalog_module.Result {
+    const found = commitments.get(db, arena, id) catch |err| return commitment_failed(arena, err);
+    const item = found orelse return commitment_refused(arena, id, null, .no_commitment);
+    const line = try format_commitment_line(arena, item, what);
+    const j = try item_to_json(arena, item);
+    const single: CommitmentSingleJson = .{
+        .id = j.id,
+        .description = j.text,
+        .kind = j.kind,
+        .source = j.source,
+        .state = j.state,
+        .run = j.run,
+        .branch = j.branch,
+        .commit = j.commit,
+        .gate = j.gate,
+        .@"test" = j.@"test",
+        .reason = j.reason,
+        .by_user = j.by_user,
+        .parts = j.parts,
+        .created = j.created,
+        .updated = j.updated,
+        .text = line,
+    };
+    return .{
+        .text = line,
+        .details_json = try std.json.Stringify.valueAlloc(
+            arena,
+            single,
+            .{ .emit_null_optional_fields = false },
+        ),
+    };
+}
+
+fn commitment_check_call(
+    coordination: *Coordination,
+    arena: Allocator,
+) Allocator.Error!catalog_module.Result {
+    const report = commitments.check(coordination.db, arena) catch |err|
+        return commitment_failed(arena, err);
+    const merged_total = report.merged_unverified.len + report.merged_unverified_parts.len;
+    const ok = report.unowned_open.len == 0 and merged_total == 0;
+
+    var out: std.ArrayList(u8) = .empty;
+    if (ok) {
+        try out.appendSlice(arena, "commitments check: ok (0 unowned open, 0 merged not verified)");
+    } else {
+        try out.print(
+            arena,
+            "commitments check: {d} unowned open, {d} merged not verified",
+            .{ report.unowned_open.len, merged_total },
+        );
+        for (report.unowned_open) |item| {
+            const src = try format_commitment_source(arena, item.source);
+            try out.print(
+                arena,
+                "\nopen (unowned) commitment #{d} ({t}, source {s})",
+                .{ item.id, item.kind, src },
+            );
+            if (item.parts.len > 0) {
+                try out.appendSlice(arena, " [parts: ");
+                for (item.parts, 0..) |part, i| {
+                    if (i > 0) try out.appendSlice(arena, ", ");
+                    try out.print(arena, "{t}={t}", .{
+                        part.kind,
+                        std.meta.activeTag(part.state),
+                    });
+                }
+                try out.appendSlice(arena, "]");
+            }
+            try out.print(arena, ": {s}", .{item.text});
+        }
+        for (report.merged_unverified) |item| {
+            const src = try format_commitment_source(arena, item.source);
+            const m = item.state.merged;
+            const gate = if (m.gate.len > 0) m.gate else "pending";
+            try out.print(
+                arena,
+                "\nmerged (unverified) commitment #{d} ({t}, commit {s}, gate {s}, " ++
+                    "source {s}): {s}",
+                .{ item.id, item.kind, m.commit, gate, src, item.text },
+            );
+        }
+        for (report.merged_unverified_parts) |mp| {
+            const m = mp.part.state.merged;
+            const gate = if (m.gate.len > 0) m.gate else "pending";
+            try out.print(
+                arena,
+                "\nmerged (unverified) commitment #{d} part {t} ({t}, commit {s}, gate {s}): {s}",
+                .{
+                    mp.commitment,
+                    mp.part.kind,
+                    mp.commitment_kind,
+                    m.commit,
+                    gate,
+                    mp.commitment_text,
+                },
+            );
+        }
+    }
+    const summary = out.items;
+
+    var unowned_json = try arena.alloc(CommitmentItemJson, report.unowned_open.len);
+    for (report.unowned_open, 0..) |item, i| unowned_json[i] = try item_to_json(arena, item);
+    var merged_json = try arena.alloc(CommitmentItemJson, report.merged_unverified.len);
+    for (report.merged_unverified, 0..) |item, i| merged_json[i] = try item_to_json(arena, item);
+    var parts_json = try arena.alloc(CommitmentMergedPartJson, report.merged_unverified_parts.len);
+    for (report.merged_unverified_parts, 0..) |mp, i| {
+        const m = mp.part.state.merged;
+        parts_json[i] = .{
+            .commitment = mp.commitment,
+            .commitment_text = mp.commitment_text,
+            .commitment_kind = mp.commitment_kind,
+            .part = mp.part.kind,
+            .state = .merged,
+            .commit = m.commit,
+            .gate = m.gate,
+        };
+    }
+
+    return .{
+        .text = summary,
+        .details_json = try std.json.Stringify.valueAlloc(arena, .{
+            .ok = ok,
+            .unowned_open = unowned_json,
+            .merged_unverified = merged_json,
+            .merged_unverified_parts = parts_json,
+            .text = summary,
+        }, .{ .emit_null_optional_fields = false }),
+    };
+}
+
+fn commitment_file_call(
+    coordination: *Coordination,
+    arena: Allocator,
+    file_val: std.json.Value,
+    now_ms: i64,
+) Allocator.Error!catalog_module.Result {
+    const valid_kinds = comptime commitments.enum_list(commitments.Kind);
+    const valid_sources = comptime commitments.enum_list(commitments.SourceTag);
+    if (file_val != .array or file_val.array.items.len == 0) {
+        return .{ .text = "commitment: file must be a non-empty list", .failed = true };
+    }
+    if (file_val.array.items.len > commitments.FILE_MAX) {
+        return .{
+            .text = try arena.print(
+                "commitment: file takes at most {d} entries",
+                .{commitments.FILE_MAX},
+            ),
+            .failed = true,
+        };
+    }
+    var entries = try arena.alloc(commitments.New, file_val.array.items.len);
+    for (file_val.array.items, 0..) |elem, i| {
+        const prefix = try arena.print("commitment: file[{d}]: ", .{i + 1});
+        if (elem != .object) {
+            return .{
+                .text = try arena.print("{s}entry must be a table", .{prefix}),
+                .failed = true,
+            };
+        }
+        const obj = elem.object;
+        const FileEntryField = enum { text, kind, source, parts, run };
+        var it = obj.iterator();
+        while (it.next()) |kv| {
+            const k = kv.key_ptr.*;
+            if (std.meta.stringToEnum(FileEntryField, k) == null) {
+                return .{
+                    .text = try arena.print("{s}unknown field \"{s}\"", .{ prefix, k }),
+                    .failed = true,
+                };
+            }
+        }
+        const text_val = obj.get("text") orelse return .{
+            .text = try arena.print("{s}text is required", .{prefix}),
+            .failed = true,
+        };
+        if (text_val != .string or std.mem.trim(u8, text_val.string, " \t\r\n").len == 0) {
+            return .{
+                .text = try arena.print("{s}text must be a non-empty string", .{prefix}),
+                .failed = true,
+            };
+        }
+        const kind_val = obj.get("kind") orelse return .{
+            .text = try arena.print(
+                "{s}kind is required (use " ++ valid_kinds ++ ")",
+                .{prefix},
+            ),
+            .failed = true,
+        };
+        if (kind_val != .string) {
+            return .{
+                .text = try arena.print(
+                    "{s}kind must be a string (use " ++ valid_kinds ++ ")",
+                    .{prefix},
+                ),
+                .failed = true,
+            };
+        }
+        const kind = std.meta.stringToEnum(commitments.Kind, kind_val.string) orelse return .{
+            .text = try arena.print(
+                "{s}invalid kind \"{s}\" (use " ++ valid_kinds ++ ")",
+                .{ prefix, kind_val.string },
+            ),
+            .failed = true,
+        };
+        const source_val = obj.get("source") orelse return .{
+            .text = try arena.print(
+                "{s}source is required (use " ++ valid_sources ++ ")",
+                .{prefix},
+            ),
+            .failed = true,
+        };
+        const source = switch (try parse_commitment_source(arena, prefix, source_val)) {
+            .ok => |v| v,
+            .err => |err_text| return .{ .text = err_text, .failed = true },
+        };
+        const parts: []const commitments.PartKind = if (obj.get("parts")) |pv|
+            switch (try parse_commitment_parts(arena, prefix, pv)) {
+                .ok => |v| v,
+                .err => |err_text| return .{ .text = err_text, .failed = true },
+            }
+        else
+            &.{};
+        const run_str: []const u8 = if (obj.get("run")) |rv| blk: {
+            if (rv != .string) {
+                return .{
+                    .text = try arena.print("{s}run must be a string", .{prefix}),
+                    .failed = true,
+                };
+            }
+            const trimmed = std.mem.trim(u8, rv.string, " \t\r\n");
+            if (trimmed.len == 0) {
+                return .{
+                    .text = try arena.print("{s}run must not be empty", .{prefix}),
+                    .failed = true,
+                };
+            }
+            break :blk trimmed;
+        } else "";
+        entries[i] = .{
+            .text = text_val.string,
+            .kind = kind,
+            .source = source,
+            .parts = parts,
+            .run = run_str,
+        };
+    }
+
+    const res = commitments.file(coordination.db, arena, entries, now_ms) catch |err|
+        return commitment_failed(arena, err);
+    const ids = switch (res) {
+        .ok => |v| v,
+        .refused => |r| return commitment_refused(arena, null, null, r),
+    };
+
+    var out: std.ArrayList(u8) = .empty;
+    var items_json = try arena.alloc(CommitmentItemJson, ids.len);
+    for (ids, 0..) |id, i| {
+        const found = commitments.get(coordination.db, arena, id) catch |err|
+            return commitment_failed(arena, err);
+        const item = found orelse return commitment_refused(arena, id, null, .no_commitment);
+        if (i > 0) try out.appendSlice(arena, "\n");
+        try out.appendSlice(arena, try format_commitment_line(arena, item, "added"));
+        items_json[i] = try item_to_json(arena, item);
+    }
+    const text = out.items;
+    return .{
+        .text = text,
+        .details_json = try std.json.Stringify.valueAlloc(arena, .{
+            .ids = ids,
+            .commitments = items_json,
+            .text = text,
+        }, .{ .emit_null_optional_fields = false }),
+    };
+}
+
+fn commitment_call(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    const usage = comptime helpers_module.SPECS.get(.commitment).usage;
+    const valid_kinds = comptime commitments.enum_list(commitments.Kind);
+    const valid_sources = comptime commitments.enum_list(commitments.SourceTag);
+    const valid_states = comptime commitments.enum_list(commitments.StateTag);
+    const valid_parts = comptime commitments.enum_list(commitments.PartKind);
+
+    const args = parse_args(CommitmentArgs, arena, args_json) catch |err|
+        return bad_args(arena, .commitment, err);
+
+    const do_add = args.add != null;
+    const do_id = args.id != null;
+    const do_check = args.check == true;
+    const do_file = args.file != null;
+    const actions: u8 = @as(u8, @intFromBool(do_add)) +
+        @as(u8, @intFromBool(do_id)) +
+        @as(u8, @intFromBool(do_check)) +
+        @as(u8, @intFromBool(do_file));
+    if (actions == 0) return .{
+        .text = "commitment: give add, id with state, check=true, or file; " ++ usage,
+        .failed = true,
+    };
+    if (actions > 1) return .{
+        .text = "commitment: give only one of add, id, check or file; " ++ usage,
+        .failed = true,
+    };
+
+    const now = coordination.clock.wall_ms();
+    if (do_check) return commitment_check_call(coordination, arena);
+    if (do_file) return commitment_file_call(coordination, arena, args.file.?, now);
+
+    if (do_add) {
+        const raw_kind = args.kind orelse return .{
+            .text = "commitment: kind is required (use " ++ valid_kinds ++ ")",
+            .failed = true,
+        };
+        const kind = std.meta.stringToEnum(commitments.Kind, raw_kind) orelse return .{
+            .text = try arena.print(
+                "commitment: invalid kind \"{s}\" (use " ++ valid_kinds ++ ")",
+                .{raw_kind},
+            ),
+            .failed = true,
+        };
+        const raw_source = args.source orelse return .{
+            .text = "commitment: source is required (use " ++ valid_sources ++ ")",
+            .failed = true,
+        };
+        const source = switch (try parse_commitment_source(arena, "commitment: ", raw_source)) {
+            .ok => |v| v,
+            .err => |err_text| return .{ .text = err_text, .failed = true },
+        };
+        const parts: []const commitments.PartKind = if (args.parts) |pv|
+            switch (try parse_commitment_parts(arena, "commitment: ", pv)) {
+                .ok => |v| v,
+                .err => |err_text| return .{ .text = err_text, .failed = true },
+            }
+        else
+            &.{};
+        const run_str: []const u8 = if (args.run) |raw_run| blk: {
+            const trimmed = std.mem.trim(u8, raw_run, " \t\r\n");
+            if (trimmed.len == 0) return .{
+                .text = "commitment: run must not be empty",
+                .failed = true,
+            };
+            break :blk trimmed;
+        } else "";
+        const added = commitments.add(coordination.db, .{
+            .text = args.add.?,
+            .kind = kind,
+            .source = source,
+            .parts = parts,
+            .run = run_str,
+        }, now) catch |err| return commitment_failed(arena, err);
+        return switch (added) {
+            .ok => |id| commitment_result(arena, coordination.db, id, "added"),
+            .refused => |r| commitment_refused(arena, null, null, r),
+        };
+    }
+
+    // State change: main and orchestrator (supervisor) roles only.
+    switch (coordination.coordinator.caller.role) {
+        .main, .orchestrator => {},
+        .oracle, .worker, .reviewer, .specialist, .consultant, .workflow => return .{
+            .text = "commitment: only main and orchestrator sessions may change " ++
+                "commitment state; ask your supervisor (msg) if you need one moved",
+            .failed = true,
+        },
+    }
+
+    const id = args.id.?;
+    const part_kind: ?commitments.PartKind = if (args.part) |raw_part|
+        std.meta.stringToEnum(commitments.PartKind, raw_part) orelse return .{
+            .text = try arena.print(
+                "commitment: invalid part \"{s}\" (use " ++ valid_parts ++ ")",
+                .{raw_part},
+            ),
+            .failed = true,
+        }
+    else
+        null;
+
+    const raw_state = args.state orelse return .{
+        .text = "commitment: state is required when updating by id (use " ++ valid_states ++ ")",
+        .failed = true,
+    };
+    const state_tag = std.meta.stringToEnum(commitments.StateTag, raw_state) orelse return .{
+        .text = try arena.print(
+            "commitment: invalid state \"{s}\" (use " ++ valid_states ++ ")",
+            .{raw_state},
+        ),
+        .failed = true,
+    };
+
+    const next_state: commitments.State = switch (state_tag) {
+        .open => .open,
+        .owned => blk: {
+            const run = std.mem.trim(u8, args.run orelse "", " \t\r\n");
+            if (run.len == 0) return .{ .text = "commitment: owned requires run", .failed = true };
+            break :blk .{ .owned = run };
+        },
+        .in_lane => blk: {
+            const run = std.mem.trim(u8, args.run orelse "", " \t\r\n");
+            if (run.len == 0) {
+                return .{ .text = "commitment: in_lane requires run", .failed = true };
+            }
+            const branch = std.mem.trim(u8, args.branch orelse "", " \t\r\n");
+            if (branch.len == 0) {
+                return .{ .text = "commitment: in_lane requires branch", .failed = true };
+            }
+            break :blk .{ .in_lane = .{ .run = run, .branch = branch } };
+        },
+        .merged => blk: {
+            const sha = std.mem.trim(u8, args.commit orelse "", " \t\r\n");
+            if (sha.len == 0) {
+                return .{ .text = "commitment: merged requires commit", .failed = true };
+            }
+            const gate = std.mem.trim(u8, args.gate orelse "", " \t\r\n");
+            break :blk .{ .merged = .{ .commit = sha, .gate = gate } };
+        },
+        .verified => blk: {
+            const sha = std.mem.trim(u8, args.commit orelse "", " \t\r\n");
+            if (sha.len == 0) {
+                return .{ .text = "commitment: verified requires commit", .failed = true };
+            }
+            const test_ref = std.mem.trim(u8, args.@"test" orelse "", " \t\r\n");
+            if (test_ref.len == 0) {
+                return .{ .text = "commitment: verified requires test", .failed = true };
+            }
+            break :blk .{ .verified = .{ .commit = sha, .@"test" = test_ref } };
+        },
+        .dropped => blk: {
+            const reason = std.mem.trim(u8, args.reason orelse "", " \t\r\n");
+            if (reason.len == 0) {
+                return .{ .text = "commitment: dropped requires reason", .failed = true };
+            }
+            break :blk .{ .dropped = .{ .reason = reason, .by_user = false } };
+        },
+    };
+
+    var caller_session_db: ?sqlite.Db = if (state_tag == .dropped)
+        open_caller_session_db(arena, coordination.session_db)
+    else
+        null;
+    defer if (caller_session_db) |*sdb| sdb.close();
+
+    if (part_kind) |pk| {
+        const res = commitments.set_part_state(
+            coordination.db,
+            id,
+            pk,
+            next_state,
+            .model,
+            caller_session_db,
+            now,
+        ) catch |err| return commitment_failed(arena, err);
+        return switch (res) {
+            .ok => commitment_result(
+                arena,
+                coordination.db,
+                id,
+                try arena.print("part {t} {t}", .{ pk, state_tag }),
+            ),
+            .refused => |r| commitment_refused(arena, id, pk, r),
+        };
+    }
+    const res = commitments.set_state(
+        coordination.db,
+        arena,
+        id,
+        next_state,
+        .model,
+        caller_session_db,
+        now,
+    ) catch |err| return commitment_failed(arena, err);
+    return switch (res) {
+        .ok => commitment_result(arena, coordination.db, id, @tagName(state_tag)),
+        .refused => |r| commitment_refused(arena, id, null, r),
     };
 }
 

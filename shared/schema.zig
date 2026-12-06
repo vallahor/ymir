@@ -628,6 +628,39 @@ pub const in_place = struct {
         \\ ended INTEGER NOT NULL DEFAULT 0,
         \\ PRIMARY KEY (run, n)) WITHOUT ROWID
     };
+    /// project.db: typed commitments (workers/commitments.zig). AUTOINCREMENT: ids are not reused.
+    pub const commitment: Object = .{ .name = "commitment", .sql =
+        \\CREATE TABLE commitment (id INTEGER PRIMARY KEY AUTOINCREMENT,
+        \\ text TEXT NOT NULL CHECK(text!=''),
+        \\ kind TEXT NOT NULL CHECK(kind IN ('feature','fix','bench','tuning','text','cleanup')),
+        \\ source_tag TEXT NOT NULL CHECK(source_tag IN
+        \\ ('decision','user_message','mandate','review','blocked_lane')),
+        \\ source_text TEXT NOT NULL DEFAULT '',
+        \\ source_id INTEGER NOT NULL DEFAULT 0,
+        \\ state_tag TEXT NOT NULL DEFAULT 'open' CHECK(state_tag IN
+        \\ ('open','owned','in_lane','merged','verified','dropped')),
+        \\ run TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '',
+        \\ "commit" TEXT NOT NULL DEFAULT '', gate TEXT NOT NULL DEFAULT '',
+        \\ test TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
+        \\ by_user INTEGER NOT NULL DEFAULT 0,
+        \\ created INTEGER NOT NULL, updated INTEGER NOT NULL)
+    };
+    pub const commitment_state: Object = .{ .name = "commitment_state", .sql =
+        \\CREATE INDEX commitment_state ON commitment (state_tag, id)
+    };
+    /// project.db: typed commitment parts keyed by (commitment, kind) (workers/commitments.zig).
+    pub const commitment_part: Object = .{ .name = "commitment_part", .sql =
+        \\CREATE TABLE commitment_part (commitment INTEGER NOT NULL,
+        \\ kind TEXT NOT NULL CHECK(kind IN ('code','wiring','bench')),
+        \\ state_tag TEXT NOT NULL DEFAULT 'open' CHECK(state_tag IN
+        \\ ('open','owned','in_lane','merged','verified','dropped')),
+        \\ run TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '',
+        \\ "commit" TEXT NOT NULL DEFAULT '', gate TEXT NOT NULL DEFAULT '',
+        \\ test TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
+        \\ by_user INTEGER NOT NULL DEFAULT 0,
+        \\ created INTEGER NOT NULL, updated INTEGER NOT NULL,
+        \\ PRIMARY KEY (commitment, kind))
+    };
     /// project.db: the search index; only when SQLite has FTS5.
     pub const search_fts: Object = .{ .name = "search_fts", .sql =
         \\CREATE VIRTUAL TABLE search_fts USING fts5(title, body, terms, path, tokenize='unicode61 remove_diacritics 2', prefix='2 3')

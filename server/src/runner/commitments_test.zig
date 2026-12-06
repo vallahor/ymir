@@ -1,0 +1,600 @@
+const std = @import("std");
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
+const Coordination = @import("coordination.zig");
+const clock_module = @import("../clock.zig");
+const codemode = @import("../codemode/codemode.zig");
+const catalog_module = @import("../codemode/catalog.zig");
+const helpers = @import("../codemode/helpers.zig");
+const store = @import("../store/store.zig");
+const schema = @import("../store/schema.zig");
+const run_module = @import("../workers/run.zig");
+
+const Empty = struct {
+    fn list(_: *anyopaque) []const catalog_module.Tool {
+        return &.{};
+    }
+    fn start(
+        _: *anyopaque,
+        _: []const u8,
+        _: []const u8,
+        _: catalog_module.StartOptions,
+        _: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!catalog_module.CallId {
+        return error.UnknownTool;
+    }
+    fn wait(
+        _: *anyopaque,
+        _: catalog_module.CallId,
+        _: Allocator,
+    ) error{OutOfMemory}!catalog_module.Result {
+        unreachable;
+    }
+};
+
+const Fixture = struct {
+    tmp: testing.TmpDir,
+    clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 },
+    coord: Coordination = undefined,
+    arena_state: std.heap.ArenaAllocator,
+    empty: u8 = 0,
+    cat: catalog_module.Catalog = undefined,
+    stop: std.atomic.Value(bool) = .init(false),
+    project_buf: [256]u8 = undefined,
+    planner_buf: [256]u8 = undefined,
+    session_buf: [256]u8 = undefined,
+
+    fn open(self: *Fixture, role: run_module.Role, seed_session: bool) !void {
+        const gpa = testing.allocator;
+        self.* = .{
+            .tmp = testing.tmpDir(.{}),
+            .arena_state = .init(gpa),
+        };
+        errdefer self.tmp.cleanup();
+        errdefer self.arena_state.deinit();
+
+        const project_db = try std.mem.printSentinel(
+            &self.project_buf,
+            ".zig-cache/tmp/{s}/project.db",
+            .{&self.tmp.sub_path},
+            0,
+        );
+        const planner_db = try std.mem.printSentinel(
+            &self.planner_buf,
+            ".zig-cache/tmp/{s}/planner.db",
+            .{&self.tmp.sub_path},
+            0,
+        );
+        const session_db_path = try std.mem.printSentinel(
+            &self.session_buf,
+            ".zig-cache/tmp/{s}/session.db",
+            .{&self.tmp.sub_path},
+            0,
+        );
+
+        if (seed_session) {
+            var refusal: store.Refusal = .{};
+            var sdb = try store.open(.session, session_db_path, .read_write, &refusal);
+            defer sdb.close();
+            try store.ensure(sdb, schema.in_place.agent_message, &refusal);
+            try sdb.exec(
+                \\INSERT INTO agent_message (n, at, data) VALUES
+                \\ (1, 10, '{"role":"user","content":"please drop this commitment"}'),
+                \\ (2, 20, '{"role":"assistant","content":"ok dropping it"}');
+                \\INSERT INTO item (id, seq, kind, data) VALUES
+                \\ ('msg_user1', 1, 'user_message', '{"text":"please drop this commitment"}'),
+                \\ ('msg_asst2', 2, 'agent_message', '{"text":"ok dropping it"}');
+            );
+        }
+
+        try self.coord.open(gpa, testing.io, self.clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .session_db = if (seed_session) session_db_path else "",
+            .caller = .{
+                .id = switch (role) {
+                    .main => "s_main",
+                    .orchestrator => "yw_orch",
+                    else => "yw_worker",
+                },
+                .session = "s_main",
+                .cwd = "/proj",
+                .role = role,
+            },
+        });
+        errdefer self.coord.deinit();
+        const empty_tools: catalog_module.Catalog = .{
+            .context = &self.empty,
+            .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+        };
+        self.cat = try self.coord.catalog(empty_tools);
+    }
+
+    fn deinit(self: *Fixture) void {
+        self.coord.deinit();
+        self.arena_state.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn run(self: *Fixture, source: []const u8) ![]const u8 {
+        const opts: codemode.Options = .{
+            .stop = &self.stop,
+            .coordination = self.coord.helpers(),
+        };
+        const res = try codemode.run(
+            testing.allocator,
+            self.arena_state.allocator(),
+            self.cat,
+            source,
+            opts,
+        );
+        return res.text;
+    }
+};
+
+test "commitment verb: SPECS usage and returns texts are pinned" {
+    const spec = helpers.SPECS.get(.commitment);
+    try testing.expectEqualStrings(
+        "commitment{add=TEXT, kind=KIND, source={...}, parts?, run?} or " ++
+            "commitment{id=N, part?, state=STATE, ...} or commitment{check=true} or " ++
+            "commitment{file={{text=, kind=, source=}, ...}}",
+        spec.usage,
+    );
+    try testing.expectEqualStrings(
+        "{id?, kind?, source?, state?, parts?, text, ids?, ok?, unowned_open?, " ++
+            "merged_unverified?, merged_unverified_parts?}",
+        spec.returns,
+    );
+}
+
+test "commitment verb: create, own, in_lane, merged, verified, dropped and open in main role" {
+    var f: Fixture = undefined;
+    try f.open(.main, true);
+    defer f.deinit();
+
+    const out = try f.run(
+        \\local c1 = commitment{
+        \\  add = 'Fix scroll overlap',
+        \\  kind = 'fix',
+        \\  source = {decision = 'docs/x.md'},
+        \\}
+        \\assert(c1.id == 1)
+        \\assert(c1.kind == 'fix')
+        \\assert(c1.state == 'open')
+        \\assert(c1.source.decision == 'docs/x.md')
+        \\local exp1 = 'commitment #1 added (fix, open, source decision docs/x.md): '
+        \\  .. 'Fix scroll overlap'
+        \\assert(c1.text == exp1, c1.text)
+        \\
+        \\local c2 = commitment{
+        \\  add = 'Handle request 12',
+        \\  kind = 'feature',
+        \\  source = {user_message = 12},
+        \\  run = 'yw_owner1',
+        \\}
+        \\assert(c2.id == 2)
+        \\assert(c2.state == 'owned')
+        \\assert(c2.run == 'yw_owner1')
+        \\assert(c2.source.user_message == 12)
+        \\local exp2 = 'commitment #2 added (feature, owned, source user_message #12): '
+        \\  .. 'Handle request 12'
+        \\assert(c2.text == exp2, c2.text)
+        \\
+        \\local c3 = commitment{add='Mandate work', kind='bench', source={mandate='mail_7'}}
+        \\assert(c3.source.mandate == 'mail_7')
+        \\local c4 = commitment{add='Review note', kind='tuning', source={review='yw_rev1'}}
+        \\assert(c4.source.review == 'yw_rev1')
+        \\local c5 = commitment{add='Blocked lane', kind='cleanup', source={blocked_lane='yw_blk1'}}
+        \\assert(c5.source.blocked_lane == 'yw_blk1')
+        \\
+        \\-- own -> in_lane -> merged (no gate) -> merged (with gate) -> verified
+        \\local s_own = commitment{id=1, state='owned', run='yw_a'}
+        \\assert(s_own.state == 'owned' and s_own.run == 'yw_a')
+        \\
+        \\local s_lane = commitment{id=1, state='in_lane', run='yw_a', branch='ymir/yw_a'}
+        \\assert(s_lane.state == 'in_lane' and s_lane.run == 'yw_a')
+        \\assert(s_lane.branch == 'ymir/yw_a')
+        \\
+        \\local s_m1 = commitment{id=1, state='merged', commit='abc1234'}
+        \\assert(s_m1.state == 'merged' and s_m1.commit == 'abc1234' and s_m1.gate == '')
+        \\assert(s_m1.run == nil and s_m1.branch == nil)
+        \\
+        \\local s_m2 = commitment{id=1, state='merged', commit='abc1234', gate='gate26'}
+        \\assert(s_m2.state == 'merged' and s_m2.gate == 'gate26')
+        \\
+        \\local s_ver = commitment{
+        \\  id=1, state='verified', commit='abc1234', test='zig build test -Dfilter=scroll',
+        \\}
+        \\assert(s_ver.state == 'verified' and s_ver.commit == 'abc1234')
+        \\assert(s_ver.test == 'zig build test -Dfilter=scroll')
+        \\
+        \\-- owned -> open clears owner
+        \\local s_open = commitment{id=2, state='open'}
+        \\assert(s_open.state == 'open' and s_open.run == nil)
+        \\
+        \\-- dropped with verified user message
+        \\local s_drop = commitment{id=3, state='dropped', reason='user dropped in msg_user1'}
+        \\assert(s_drop.state == 'dropped' and s_drop.by_user == true)
+        \\assert(s_drop.reason == 'user dropped in msg_user1')
+        \\
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", out);
+}
+
+test "commitment verb: unknown kind, state, part and source keys are refused with valid values" {
+    var f: Fixture = undefined;
+    try f.open(.main, false);
+    defer f.deinit();
+
+    const out = try f.run(
+        \\local function err_of(args)
+        \\  local ok, msg = pcall(commitment, args)
+        \\  assert(not ok, 'expected failure')
+        \\  return msg
+        \\end
+        \\local e_kind = err_of{add='x', kind='bogus', source={decision='d.md'}}
+        \\local exp_kind = 'commitment: invalid kind "bogus" '
+        \\  .. '(use feature, fix, bench, tuning, text or cleanup)'
+        \\assert(e_kind == exp_kind, e_kind)
+        \\
+        \\local e_src = err_of{add='x', kind='fix', source={unknown='v'}}
+        \\local exp_src = 'commitment: invalid source "unknown" '
+        \\  .. '(use decision, user_message, mandate, review or blocked_lane)'
+        \\assert(e_src == exp_src, e_src)
+        \\
+        \\local e_src_empty = err_of{add='x', kind='fix', source={}}
+        \\local exp_empty = 'commitment: source must be a table with one key '
+        \\  .. '(use decision, user_message, mandate, review or blocked_lane)'
+        \\assert(e_src_empty == exp_empty, e_src_empty)
+        \\
+        \\local e_src_two = err_of{add='x', kind='fix', source={decision='a', mandate='b'}}
+        \\local exp_two = 'commitment: source takes exactly one key '
+        \\  .. '(use decision, user_message, mandate, review or blocked_lane)'
+        \\assert(e_src_two == exp_two, e_src_two)
+        \\
+        \\local e_parts = err_of{
+        \\  add='x', kind='fix', source={decision='d.md'}, parts={'code', 'bogus'},
+        \\}
+        \\assert(e_parts == 'commitment: invalid part "bogus" (use code, wiring or bench)', e_parts)
+        \\
+        \\local c = commitment{add='real', kind='fix', source={decision='d.md'}, parts={'code'}}
+        \\local e_state = err_of{id=c.id, state='bogus'}
+        \\local exp_state = 'commitment: invalid state "bogus" '
+        \\  .. '(use open, owned, in_lane, merged, verified or dropped)'
+        \\assert(e_state == exp_state, e_state)
+        \\
+        \\local e_part = err_of{id=c.id, part='bogus', state='open'}
+        \\assert(e_part == 'commitment: invalid part "bogus" (use code, wiring or bench)', e_part)
+        \\
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", out);
+}
+
+test "commitment verb: missing union fields are refused" {
+    var f: Fixture = undefined;
+    try f.open(.main, false);
+    defer f.deinit();
+
+    const out = try f.run(
+        \\local c = commitment{add='x', kind='fix', source={decision='d.md'}}
+        \\local function err_of(args)
+        \\  local ok, msg = pcall(commitment, args)
+        \\  assert(not ok, 'expected failure')
+        \\  return msg
+        \\end
+        \\assert(err_of{id=c.id, state='owned'} == 'commitment: owned requires run')
+        \\local e_ir = err_of{id=c.id, state='in_lane', branch='ymir/a'}
+        \\assert(e_ir == 'commitment: in_lane requires run', e_ir)
+        \\local e_ib = err_of{id=c.id, state='in_lane', run='yw_1'}
+        \\assert(e_ib == 'commitment: in_lane requires branch', e_ib)
+        \\assert(err_of{id=c.id, state='merged'} == 'commitment: merged requires commit')
+        \\local e_vc = err_of{id=c.id, state='verified', test='t'}
+        \\assert(e_vc == 'commitment: verified requires commit', e_vc)
+        \\local e_vt = err_of{id=c.id, state='verified', commit='abc'}
+        \\assert(e_vt == 'commitment: verified requires test', e_vt)
+        \\assert(err_of{id=c.id, state='dropped'} == 'commitment: dropped requires reason')
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", out);
+}
+
+test "commitment verb: verified refused while a part is open and accepted when all parts verified" {
+    var f: Fixture = undefined;
+    try f.open(.main, false);
+    defer f.deinit();
+
+    const out = try f.run(
+        \\local ok_dup, msg_dup = pcall(commitment, {
+        \\  add='dup', kind='feature', source={decision='d.md'}, parts={'code', 'code'},
+        \\})
+        \\assert(not ok_dup and msg_dup == 'commitment: duplicate part "code"', tostring(msg_dup))
+        \\
+        \\local c = commitment{
+        \\  add='Add metric',
+        \\  kind='feature',
+        \\  source={decision='docs/m.md'},
+        \\  parts={'code', 'wiring'},
+        \\}
+        \\assert(#c.parts == 2)
+        \\assert(c.parts[1].kind == 'code' and c.parts[1].state == 'open')
+        \\assert(c.parts[2].kind == 'wiring' and c.parts[2].state == 'open')
+        \\local exp_c = 'commitment #1 added (feature, open, source decision docs/m.md) '
+        \\  .. '[parts: code=open, wiring=open]: Add metric'
+        \\assert(c.text == exp_c, c.text)
+        \\
+        \\local ok_missing, msg_missing = pcall(commitment, {
+        \\  id=c.id, part='bench', state='owned', run='yw_1',
+        \\})
+        \\assert(not ok_missing)
+        \\assert(msg_missing == 'commitment: #1 has no part "bench"', tostring(msg_missing))
+        \\
+        \\-- Move wiring to merged, leave code open -> verified must be refused naming both parts.
+        \\local p_w = commitment{id=c.id, part='wiring', state='merged', commit='sha1'}
+        \\assert(p_w.parts[2].state == 'merged' and p_w.parts[2].commit == 'sha1')
+        \\
+        \\local ok_ver1, msg_ver1 = pcall(commitment, {
+        \\  id=c.id, state='verified', commit='sha2', test='zig build test',
+        \\})
+        \\assert(not ok_ver1)
+        \\local exp_v1 = 'commitment: #1 cannot be verified while parts are not verified: '
+        \\  .. 'code (open), wiring (merged)'
+        \\assert(msg_ver1 == exp_v1, msg_ver1)
+        \\
+        \\-- Verify code only -> still refused naming wiring.
+        \\commitment{id=c.id, part='code', state='verified', commit='sha1', test='code test'}
+        \\local ok_ver2, msg_ver2 = pcall(commitment, {
+        \\  id=c.id, state='verified', commit='sha2', test='zig build test',
+        \\})
+        \\assert(not ok_ver2)
+        \\local exp_v2 = 'commitment: #1 cannot be verified while parts are not verified: '
+        \\  .. 'wiring (merged)'
+        \\assert(msg_ver2 == exp_v2, msg_ver2)
+        \\
+        \\-- Verify wiring -> commitment verified now succeeds.
+        \\commitment{id=c.id, part='wiring', state='verified', commit='sha2', test='wiring test'}
+        \\local ver = commitment{id=c.id, state='verified', commit='sha2', test='all tests'}
+        \\assert(ver.state == 'verified')
+        \\local exp_ver = 'commitment #1 verified (feature, verified, source decision docs/m.md) '
+        \\  .. '[parts: code=verified, wiring=verified]: Add metric'
+        \\assert(ver.text == exp_ver, ver.text)
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", out);
+}
+
+test "commitment verb: model drop without verified user message is refused" {
+    var f: Fixture = undefined;
+    try f.open(.main, true);
+    defer f.deinit();
+
+    const out = try f.run(
+        \\local c = commitment{
+        \\  add='Keep this', kind='text', source={decision='d.md'}, parts={'code'},
+        \\}
+        \\local expected = 'commitment: #1: dropping requires a reason quoting a user message id'
+        \\local function check_refused(reason)
+        \\  local ok, msg = pcall(commitment, {id=c.id, state='dropped', reason=reason})
+        \\  assert(not ok, 'expected drop refusal for: ' .. reason)
+        \\  assert(msg == expected, msg)
+        \\end
+        \\check_refused('no longer needed')
+        \\check_refused('user dropped in msg_999')
+        \\check_refused('user dropped in #999')
+        \\check_refused('assistant said so in msg_asst2')
+        \\check_refused('assistant said so in n=2')
+        \\
+        \\-- Part drop also requires a verified user message id.
+        \\local ok_p, msg_p = pcall(commitment, {
+        \\  id=c.id, part='code', state='dropped', reason='fake msg_999',
+        \\})
+        \\local exp_p = 'commitment: #1 part code: '
+        \\  .. 'dropping requires a reason quoting a user message id'
+        \\assert(not ok_p and msg_p == exp_p, tostring(msg_p))
+        \\
+        \\-- Real user message ids are accepted and set by_user = true.
+        \\local dp = commitment{id=c.id, part='code', state='dropped', reason='user dropped in n=1'}
+        \\assert(dp.parts[1].state == 'dropped' and dp.parts[1].by_user == true)
+        \\local dc = commitment{id=c.id, state='dropped', reason='user dropped in msg_user1'}
+        \\assert(dc.state == 'dropped' and dc.by_user == true)
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", out);
+}
+
+test "commitment verb: check lists unowned open and merged-not-verified commitments and parts" {
+    var f: Fixture = undefined;
+    try f.open(.main, false);
+    defer f.deinit();
+
+    const out = try f.run(
+        \\-- Clean empty project.
+        \\local empty = commitment{check=true}
+        \\assert(empty.ok == true)
+        \\assert(#empty.unowned_open == 0)
+        \\assert(#empty.merged_unverified == 0)
+        \\assert(#empty.merged_unverified_parts == 0)
+        \\local exp_ok = 'commitments check: ok (0 unowned open, 0 merged not verified)'
+        \\assert(empty.text == exp_ok, empty.text)
+        \\
+        \\-- #1: unowned open
+        \\commitment{add='Unowned open item', kind='fix', source={decision='docs/a.md'}}
+        \\-- #2: owned (should NOT be listed)
+        \\commitment{add='Owned item', kind='feature', source={decision='docs/b.md'}, run='yw_own'}
+        \\-- #3: merged commitment (should be listed in merged_unverified)
+        \\local c3 = commitment{add='Merged item', kind='bench', source={mandate='m1'}, run='yw_b'}
+        \\commitment{id=c3.id, state='merged', commit='deadbeef'}
+        \\-- #4: owned commitment with one merged part and one verified part
+        \\local c4 = commitment{
+        \\  add='Parted item', kind='feature', source={review='yw_r1'},
+        \\  parts={'code', 'wiring'}, run='yw_p',
+        \\}
+        \\commitment{id=c4.id, part='code', state='verified', commit='aaa111', test='ok'}
+        \\commitment{id=c4.id, part='wiring', state='merged', commit='bbb222', gate='gate26'}
+        \\
+        \\local r = commitment{check=true}
+        \\assert(r.ok == false)
+        \\assert(#r.unowned_open == 1 and r.unowned_open[1].id == 1)
+        \\assert(#r.merged_unverified == 1 and r.merged_unverified[1].id == 3)
+        \\assert(#r.merged_unverified_parts == 1)
+        \\assert(r.merged_unverified_parts[1].commitment == 4)
+        \\assert(r.merged_unverified_parts[1].part == 'wiring')
+        \\assert(r.merged_unverified_parts[1].commit == 'bbb222')
+        \\assert(r.merged_unverified_parts[1].gate == 'gate26')
+        \\local hdr = 'commitments check: 1 unowned open, 2 merged not verified'
+        \\assert(r.text:find(hdr, 1, true) == 1, r.text)
+        \\assert(r.text:find('open (unowned) commitment #1', 1, true) ~= nil, r.text)
+        \\assert(r.text:find('merged (unverified) commitment #3', 1, true) ~= nil, r.text)
+        \\local mp_line = 'merged (unverified) commitment #4 part wiring'
+        \\assert(r.text:find(mp_line, 1, true) ~= nil, r.text)
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", out);
+}
+
+test "commitment verb: file adds N commitments atomically and adds none on one bad entry" {
+    var f: Fixture = undefined;
+    try f.open(.main, false);
+    defer f.deinit();
+
+    const out = try f.run(
+        \\local ok_empty, msg_empty = pcall(commitment, {file={}})
+        \\assert(not ok_empty)
+        \\assert(msg_empty == 'commitment: file must be a non-empty list', tostring(msg_empty))
+        \\
+        \\-- Batch with one bad entry must fail and add ZERO commitments.
+        \\local ok_bad, msg_bad = pcall(commitment, {
+        \\  file = {
+        \\    {text='Good note', kind='fix', source={review='yw_rev1'}},
+        \\    {text='Bad kind', kind='nope', source={blocked_lane='yw_blk1'}},
+        \\  },
+        \\})
+        \\assert(not ok_bad)
+        \\local exp_bad = 'commitment: file[2]: invalid kind "nope" '
+        \\  .. '(use feature, fix, bench, tuning, text or cleanup)'
+        \\assert(msg_bad == exp_bad, msg_bad)
+        \\local chk0 = commitment{check=true}
+        \\assert(chk0.ok == true and #chk0.unowned_open == 0)
+        \\
+        \\-- Valid batch adds all entries in one call and returns ids.
+        \\local filed = commitment{
+        \\  file = {
+        \\    {text='Review note 1', kind='fix', source={review='yw_rev1'}},
+        \\    {text='Blocked lane 2', kind='cleanup', source={blocked_lane='yw_blk2'}},
+        \\    {text='Decision 3', kind='tuning', source={decision='docs/t.md'}, parts={'bench'}},
+        \\  },
+        \\}
+        \\assert(#filed.ids == 3 and filed.ids[1] == 1 and filed.ids[2] == 2 and filed.ids[3] == 3)
+        \\local l1 = 'commitment #1 added (fix, open, source review yw_rev1): Review note 1'
+        \\local l2 = 'commitment #2 added (cleanup, open, source blocked_lane yw_blk2): '
+        \\  .. 'Blocked lane 2'
+        \\local l3 = 'commitment #3 added (tuning, open, source decision docs/t.md) '
+        \\  .. '[parts: bench=open]: Decision 3'
+        \\assert(filed.text:find(l1, 1, true) ~= nil, filed.text)
+        \\assert(filed.text:find(l2, 1, true) ~= nil, filed.text)
+        \\assert(filed.text:find(l3, 1, true) ~= nil, filed.text)
+        \\local chk1 = commitment{check=true}
+        \\assert(chk1.ok == false and #chk1.unowned_open == 3)
+        \\
+        \\-- Batch over FILE_MAX (200) is refused without adding rows.
+        \\local big = {}
+        \\for i = 1, 201 do
+        \\  big[i] = {text='item ' .. i, kind='cleanup', source={review='yw_r'}}
+        \\end
+        \\local ok_big, msg_big = pcall(commitment, {file=big})
+        \\assert(not ok_big)
+        \\assert(msg_big == 'commitment: file takes at most 200 entries', tostring(msg_big))
+        \\local chk2 = commitment{check=true}
+        \\assert(chk2.ok == false and #chk2.unowned_open == 3)
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", out);
+}
+
+test "commitment verb: query from commitments and commitment_parts returns rows" {
+    var f: Fixture = undefined;
+    try f.open(.main, false);
+    defer f.deinit();
+
+    const out = try f.run(
+        \\-- Query before table exists returns 0 rows cleanly.
+        \\local q0 = query{from='commitments'}
+        \\assert(q0.count == 0)
+        \\local qp0 = query{from='commitment_parts'}
+        \\assert(qp0.count == 0)
+        \\
+        \\local c1 = commitment{
+        \\  add='First', kind='fix', source={decision='docs/1.md'}, parts={'code', 'wiring'},
+        \\}
+        \\commitment{id=c1.id, state='in_lane', run='yw_1', branch='ymir/yw_1'}
+        \\commitment{id=c1.id, part='code', state='merged', commit='sha_code'}
+        \\
+        \\local q1 = query{
+        \\  from='commitments',
+        \\  where={kind='fix', state_tag='in_lane'},
+        \\  select={
+        \\    'id', 'kind', 'source_tag', 'source_text', 'state_tag', 'run', 'branch', 'text',
+        \\  },
+        \\}
+        \\assert(q1.count == 1)
+        \\assert(q1.rows[1].id == 1)
+        \\assert(q1.rows[1].kind == 'fix')
+        \\assert(q1.rows[1].source_tag == 'decision')
+        \\assert(q1.rows[1].source_text == 'docs/1.md')
+        \\assert(q1.rows[1].state_tag == 'in_lane')
+        \\assert(q1.rows[1].run == 'yw_1')
+        \\assert(q1.rows[1].branch == 'ymir/yw_1')
+        \\
+        \\local qp1 = query{
+        \\  from='commitment_parts',
+        \\  where={kind='code', state_tag='merged'},
+        \\  select={'commitment', 'kind', 'state_tag', 'commit'},
+        \\}
+        \\assert(qp1.count == 1)
+        \\assert(qp1.rows[1].commitment == 1)
+        \\assert(qp1.rows[1].kind == 'code')
+        \\assert(qp1.rows[1].state_tag == 'merged')
+        \\assert(qp1.rows[1].commit == 'sha_code')
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", out);
+}
+
+test "commitment verb: worker role may add, file and check, but state changes are refused" {
+    var fw: Fixture = undefined;
+    try fw.open(.worker, false);
+    defer fw.deinit();
+
+    const w_out = try fw.run(
+        \\local c = commitment{add='Worker filed', kind='fix', source={review='yw_rev'}}
+        \\assert(c.id == 1)
+        \\local filed = commitment{
+        \\  file={{text='Batch item', kind='cleanup', source={blocked_lane='yw_b'}}},
+        \\}
+        \\assert(#filed.ids == 1 and filed.ids[1] == 2)
+        \\local chk = commitment{check=true}
+        \\assert(chk.ok == false and #chk.unowned_open == 2)
+        \\
+        \\local ok, msg = pcall(commitment, {id=1, state='owned', run='yw_worker'})
+        \\assert(not ok, 'worker state change must be refused')
+        \\local exp = 'commitment: only main and orchestrator sessions may change '
+        \\  .. 'commitment state; ask your supervisor (msg) if you need one moved'
+        \\assert(msg == exp, msg)
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", w_out);
+
+    // Orchestrator (supervisor) role IS allowed to change state.
+    var fo: Fixture = undefined;
+    try fo.open(.orchestrator, false);
+    defer fo.deinit();
+
+    const o_out = try fo.run(
+        \\local c = commitment{add='Orch item', kind='feature', source={mandate='m_9'}}
+        \\local s = commitment{id=c.id, state='owned', run='yw_orch'}
+        \\assert(s.state == 'owned' and s.run == 'yw_orch')
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", o_out);
+}

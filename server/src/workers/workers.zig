@@ -8,6 +8,7 @@ pub const Bus = @import("bus.zig");
 pub const Bell = @import("bell.zig");
 pub const planner = @import("planner.zig");
 pub const backlog = @import("backlog.zig");
+pub const commitments = @import("commitments.zig");
 pub const risk_review = @import("risk_review.zig");
 pub const git_facts = @import("git_facts.zig");
 pub const result = @import("result.zig");
@@ -60,6 +61,7 @@ test {
     _ = Scheduler;
     _ = planner;
     _ = backlog;
+    _ = commitments;
     _ = risk_review;
     _ = git_facts;
     _ = result;
