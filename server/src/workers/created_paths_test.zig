@@ -11,6 +11,8 @@ const branch_ledger = @import("branch_ledger.zig");
 const created_paths = @import("created_paths.zig");
 const cleanup = @import("cleanup.zig");
 const lifetime = @import("lifetime.zig");
+const retention = @import("retention.zig");
+const settings_table = @import("../settings/table.zig");
 const query = @import("query.zig");
 const Pool = @import("../loop/pool.zig");
 const prep_module = @import("prep.zig");
@@ -353,7 +355,8 @@ test "created paths: C3 removals set removed_at for tree, branch, bundle, folder
     }
     var purge_actor: @import("actor.zig") = .init(gpa, .{});
     defer purge_actor.deinit();
-    const purge_now = clock.wall + lifetime.GRACE_MS + 1_000;
+    const ret_ms = retention.max_age_ms_for(settings_table.RETENTION_DEFAULT_DAYS);
+    const purge_now = clock.wall + ret_ms + lifetime.GRACE_MS + 1_000;
     const purged = try lifetime.purge(db, arena, &purge_actor, .{
         .scope = .live,
         .dry = false,

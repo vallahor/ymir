@@ -2506,7 +2506,7 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
 fn worker_caller(caller: Caller) bool {
     return switch (caller.role) {
         .main, .oracle => false,
-        .orchestrator, .worker, .reviewer, .specialist, .consultant => true,
+        .orchestrator, .worker, .reviewer, .specialist, .consultant, .workflow => true,
     };
 }
 

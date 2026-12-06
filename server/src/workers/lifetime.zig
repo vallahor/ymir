@@ -169,6 +169,8 @@ comptime {
 /// The FTS rows of the search docs that go; the table exists only after a search index opened.
 const FTS_DELETE = "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM search_doc WHERE " ++
     "source = " ++ REPORTS ++ " AND unit IN " ++ IDS ++ ")";
+/// Workflow journal rows go with their owner run; the table exists only after a workflow ran.
+const WORKFLOW_STEP_DELETE = "DELETE FROM workflow_step WHERE run IN " ++ IDS;
 
 // The rules of docs/design/worker-lifetime.md, on run `r`. `?1`: the settled cutoff
 // (now - GRACE_MS).
@@ -212,11 +214,23 @@ const RESOLVED = "(coalesce(json_extract(r.data, '$.cleanup'), '') = 'deleted' O
 /// loses an ancestor (`Actor.session_of`, `Actor.report_to`). The check needs no walk of the
 /// tree, at any depth.
 const NO_CHILD = "NOT EXISTS (SELECT 1 FROM run c WHERE c.parent = r.id)";
+/// Rule 6: parent has ended (when parent is a worker run in `run`; sessions have no row there).
+/// Keeps ended children queryable while their parent orchestrator is still live.
+const PARENT_ENDED = "NOT EXISTS (SELECT 1 FROM run p WHERE p.id = r.parent AND NOT " ++
+    "(p.state IN ('done', 'failed', 'cancelled', 'died') AND " ++
+    "coalesce(json_extract(p.data, '$.retry_at'), 0) = 0))";
+/// Rule 7: evidence retention expiry (`retention_days`, default 30). `?4`: `now_ms - max_age_ms`.
+const RETENTION_EXPIRED = "r.ended <= ?4";
+/// Children of a live (non-terminal) workflow run stay until the workflow ends.
+const NO_LIVE_WORKFLOW_PARENT = "NOT EXISTS (SELECT 1 FROM run p WHERE p.id = r.parent AND " ++
+    "p.state IN ('queued', 'running', 'sleeping') AND json_extract(p.data, '$.role') = 'workflow')";
 
 /// The ids of one batch after `?3`, at most `?2`, in id order.
 fn select_sql(comptime scope: Scope, comptime tier: Tier) [:0]const u8 {
     const rules = switch (tier) {
-        .whole => " AND " ++ RESOLVED ++ " AND " ++ NO_CHILD ++ " AND " ++ NO_UNREAD_NOTICE,
+        .whole => " AND " ++ RESOLVED ++ " AND " ++ NO_CHILD ++ " AND " ++ NO_UNREAD_NOTICE ++
+            " AND " ++ PARENT_ENDED ++ " AND " ++ RETENTION_EXPIRED ++ " AND " ++
+            NO_LIVE_WORKFLOW_PARENT,
         // Only a run that still has such rows: one scan of each table, not one per run.
         .partial => " AND NOT " ++ RESOLVED ++ " AND r.id IN (SELECT run FROM event UNION " ++
             "SELECT sender FROM request UNION SELECT unit FROM search_unit WHERE source = " ++
@@ -247,14 +261,25 @@ pub fn purge(db: Db, arena: Allocator, actor: *Actor, options: Options) Error!Ou
     var outcome: Outcome = .{};
     var gone: std.ArrayList(Gone) = .empty;
     const cutoff = options.now_ms - GRACE_MS;
+    const retention_cutoff = options.now_ms - retention.max_age_ms_for(options.retention_days);
     const fts = try table_exists(db, "search_fts");
+    const wf_steps = try table_exists(db, "workflow_step");
     inline for (.{ Tier.whole, Tier.partial }) |tier| {
         const sql = switch (options.scope) {
             inline else => |scope| comptime select_sql(scope, tier),
         };
         // Every id of the tier before the first delete: a delete frees the parent of a run,
         // and a real purge must take the runs that its dry run counted, not more.
-        const ids = try eligible(db, arena, actor, sql, cutoff, &outcome.truncated);
+        const ids = try eligible(
+            db,
+            arena,
+            actor,
+            sql,
+            tier,
+            cutoff,
+            retention_cutoff,
+            &outcome.truncated,
+        );
         var start: usize = 0;
         while (start < ids.len) : (start += BATCH_MAX) {
             const listed = ids[start..@min(start + BATCH_MAX, ids.len)];
@@ -284,7 +309,7 @@ pub fn purge(db: Db, arena: Allocator, actor: *Actor, options: Options) Error!Ou
                 try reports_of(db, arena, json, &gone);
                 try ensure_spend_daily(db);
             }
-            try delete_batch(db, json, tier, fts, options.now_ms);
+            try delete_batch(db, json, tier, fts, wf_steps, options.now_ms);
             if (tier == .whole) {
                 for (batch) |id| actor.forget(id);
             }
@@ -323,7 +348,9 @@ fn eligible(
     arena: Allocator,
     actor: *Actor,
     sql: [:0]const u8,
+    comptime tier: Tier,
     cutoff: i64,
+    retention_cutoff: i64,
     truncated: *bool,
 ) Error![]const []const u8 {
     var ids: std.ArrayList([]const u8) = .empty;
@@ -334,10 +361,10 @@ fn eligible(
             truncated.* = true;
             break;
         }
-        const page = try ids_page(db, arena, sql, cutoff, after);
+        const page = try ids_page(db, arena, sql, tier, cutoff, retention_cutoff, after);
         if (page.len == 0) break;
         after = page[page.len - 1];
-        try ids.appendSlice(arena, try held_by_none(db, arena, actor, page));
+        try ids.appendSlice(arena, try held_by_none(db, arena, actor, tier, page));
     }
     return ids.items;
 }
@@ -356,7 +383,9 @@ fn ids_page(
     db: Db,
     arena: Allocator,
     sql: [:0]const u8,
+    comptime tier: Tier,
     cutoff: i64,
+    retention_cutoff: i64,
     after: []const u8,
 ) Error![]const []const u8 {
     var statement = try db.prepare(sql);
@@ -364,6 +393,7 @@ fn ids_page(
     try statement.bind_int(1, cutoff);
     try statement.bind_int(2, BATCH_MAX);
     try statement.bind_text(3, after);
+    if (tier == .whole) try statement.bind_int(4, retention_cutoff);
     var ids: std.ArrayList([]const u8) = try .initCapacity(arena, BATCH_MAX);
     while (try statement.step()) {
         if (ids.items.len >= BATCH_MAX) return error.BadRow;
@@ -379,6 +409,7 @@ fn held_by_none(
     db: Db,
     arena: Allocator,
     actor: *Actor,
+    comptime tier: Tier,
     page: []const []const u8,
 ) Allocator.Error![]const []const u8 {
     var ids: std.ArrayList([]const u8) = try .initCapacity(arena, page.len);
@@ -392,10 +423,42 @@ fn held_by_none(
             if (entry.answer_unsaved != null) continue;
         }
         if (has_actor_child(actor, id)) continue;
+        if (tier == .whole and parent_live(db, actor, id)) continue;
         if (review_lane_open(db, actor, id)) continue;
         ids.appendAssumeCapacity(id);
     }
     return ids.items;
+}
+
+/// True when `id`'s parent run is live in `actor` (non-terminal or pending retry).
+/// SQL `PARENT_ENDED` checks persisted rows; this covers in-memory actor state.
+fn parent_live(db: Db, actor: *const Actor, id: []const u8) bool {
+    return parent_live_raw(db, actor, id) catch |err| {
+        std.log.warn("workers: parent check for {s} failed: {t}", .{ id, err });
+        return true;
+    };
+}
+
+fn parent_live_raw(db: Db, actor: *const Actor, id: []const u8) Error!bool {
+    var parent_buf: [RUN_ID_BYTES_MAX]u8 = undefined;
+    const parent: []const u8 = if (actor.find(id)) |index|
+        actor.entries.items[index].run.parent
+    else blk: {
+        var stmt = try db.prepare("SELECT parent FROM run WHERE id = ?1 LIMIT 1");
+        defer stmt.finalize();
+        try stmt.bind_text(1, id);
+        if (!try stmt.step()) return false;
+        const raw = stmt.column_text(0);
+        if (raw.len == 0 or raw.len > parent_buf.len) return false;
+        @memcpy(parent_buf[0..raw.len], raw);
+        break :blk parent_buf[0..raw.len];
+    };
+    if (parent.len == 0) return false;
+    if (actor.find(parent)) |parent_index| {
+        const p = &actor.entries.items[parent_index].run;
+        if (!p.state.terminal() or p.retry_at != 0) return true;
+    }
+    return false;
 }
 
 /// True when `id` is a review run (`kind == .review`, non-empty `of`) whose lane run is not
@@ -577,11 +640,19 @@ fn rollup_batch(db: Db, json: []const u8, now_ms: i64) Error!void {
 }
 
 /// The DELETE statements of one batch, in one transaction.
-fn delete_batch(db: Db, json: []const u8, tier: Tier, fts: bool, now_ms: i64) Error!void {
+fn delete_batch(
+    db: Db,
+    json: []const u8,
+    tier: Tier,
+    fts: bool,
+    wf_steps: bool,
+    now_ms: i64,
+) Error!void {
     try db.begin_immediate();
     errdefer db.rollback();
     if (tier == .whole) try rollup_batch(db, json, now_ms);
     if (fts) try delete_one(db, FTS_DELETE, json);
+    if (tier == .whole and wf_steps) try delete_one(db, WORKFLOW_STEP_DELETE, json);
     inline for (TARGETS) |target| {
         if (tier == .whole or target.partial) {
             try delete_one(db, "DELETE FROM " ++ @tagName(target.table) ++ " WHERE " ++
@@ -825,8 +896,9 @@ const RUN_ID_BYTES_MAX = 128;
 const testing = std.testing;
 const Run = run_module.Run;
 
-const NOW: i64 = 10 * std.time.ms_per_hour;
-const ENDED_AT: i64 = NOW - 2 * GRACE_MS;
+const RETENTION_MS: i64 = retention.max_age_ms_for(settings_table.RETENTION_DEFAULT_DAYS);
+const NOW: i64 = RETENTION_MS + 10 * std.time.ms_per_hour;
+const ENDED_AT: i64 = NOW - RETENTION_MS - 2 * GRACE_MS;
 
 fn put_run(db: Db, run: Run) !void {
     try db_module.run_put(db, testing.allocator, &run, "s1", "the final answer");
@@ -1791,4 +1863,135 @@ test "workers lifetime: KEEP-A3 unknown lane state treated as terminal" {
     const folders: Folders = .{ .io = io, .root = root };
     const purged = try live_folders(t.db, arena, &actor, folders);
     try testing.expectEqual(@as(u32, 1), purged.whole);
+}
+
+test "workers lifetime: KEEP-B7 ended child stays queryable until parent ends and retention" {
+    const query = @import("query.zig");
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var actor: Actor = .init(testing.allocator, .{});
+    defer actor.deinit();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var refusal: store.Refusal = .{};
+    var planner_db = try store.open(.planner, planner_path, .read_write, &refusal);
+    defer planner_db.close();
+
+    const base_ms: i64 = 1_700_000_000_000;
+    const ret_30d = retention.max_age_ms_for(settings_table.RETENTION_DEFAULT_DAYS);
+
+    // Live parent run.
+    var parent: run_module.Run = .{
+        .id = "yw_parent_b7",
+        .parent = "sup:s1",
+        .state = .running,
+    };
+    try put_run(t.db, parent);
+
+    // Ended child without a worktree; end notice read by the live parent.
+    const child: run_module.Run = .{
+        .id = "yw_child_b7",
+        .parent = "yw_parent_b7",
+        .state = .done,
+        .ended_ms = base_ms,
+        .told = true,
+    };
+    try put_run(t.db, child);
+    try put_rows(t.db, "yw_child_b7");
+    const mail_id = try db_module.mail_send(t.db, .{
+        .event_kind = .child_end,
+        .child_end = .{ .run = "yw_child_b7", .status = .pass, .exit = 0 },
+        .sender = db_module.SENDER_YMIR,
+        .recipient = "yw_parent_b7",
+        .text = "child finished",
+    }, base_ms);
+    {
+        var upd = try t.db.prepare("UPDATE mail SET read = 1, delivered = ?2 WHERE id = ?1");
+        defer upd.finalize();
+        try upd.bind_int(1, mail_id);
+        try upd.bind_int(2, base_ms + 1);
+        _ = try upd.step();
+    }
+
+    const q_args = try std.json.parseFromSliceLeaky(
+        query.Args,
+        arena,
+        "{\"from\":\"runs\",\"where\":{\"parent\":\"yw_parent_b7\"}}",
+        .{},
+    );
+    const q_ctx: query.Place = .{
+        .project = t.db,
+        .planner = planner_db,
+        .session = "",
+        .caller = .{ .id = "sup:s1", .session = "s1", .cwd = root },
+        .io = io,
+        .root = root,
+    };
+
+    // 1. Past old GRACE_MS while parent is live: purge keeps child and query{from="runs"} finds it.
+    const after_grace = try purge(t.db, arena, &actor, .{
+        .scope = .live,
+        .dry = false,
+        .now_ms = base_ms + GRACE_MS + 1_000,
+    });
+    try testing.expectEqual(@as(u32, 0), after_grace.whole);
+    const q1 = try query.run(q_ctx, arena, q_args);
+    try testing.expect(!q1.failed);
+    try testing.expect(std.mem.find(u8, q1.text, "yw_child_b7") != null);
+
+    // 2. Past retention_days while parent is still live: child still stays queryable.
+    const past_ret_live = try purge(t.db, arena, &actor, .{
+        .scope = .live,
+        .dry = false,
+        .now_ms = base_ms + ret_30d + GRACE_MS + 1_000,
+    });
+    try testing.expectEqual(@as(u32, 0), past_ret_live.whole);
+    const q2 = try query.run(q_ctx, arena, q_args);
+    try testing.expect(!q2.failed);
+    try testing.expect(std.mem.find(u8, q2.text, "yw_child_b7") != null);
+
+    // 3. Parent ends, but before retention_days (10 days): child still stays queryable.
+    parent.state = .done;
+    parent.ended_ms = base_ms + 100;
+    parent.told = true;
+    try put_run(t.db, parent);
+    const before_ret = try purge(t.db, arena, &actor, .{
+        .scope = .live,
+        .dry = false,
+        .now_ms = base_ms + 10 * std.time.ms_per_day,
+    });
+    try testing.expectEqual(@as(u32, 0), before_ret.whole);
+    const q3 = try query.run(q_ctx, arena, q_args);
+    try testing.expect(!q3.failed);
+    try testing.expect(std.mem.find(u8, q3.text, "yw_child_b7") != null);
+
+    // 3b. Custom retention_days=7 expires a 10-day-old child once parent ended.
+    const dry_custom = try purge(t.db, arena, &actor, .{
+        .scope = .live,
+        .dry = true,
+        .now_ms = base_ms + 10 * std.time.ms_per_day,
+        .retention_days = 7,
+    });
+    try testing.expectEqual(@as(u32, 1), dry_custom.whole);
+
+    // 4. Parent has ended and read notice, and past retention_days: purge removes child cleanly.
+    const past_ret_ended = try purge(t.db, arena, &actor, .{
+        .scope = .live,
+        .dry = false,
+        .now_ms = base_ms + ret_30d + GRACE_MS + 1_000,
+    });
+    try testing.expectEqual(@as(u32, 1), past_ret_ended.whole);
+    const q4 = try query.run(q_ctx, arena, q_args);
+    try testing.expect(!q4.failed);
+    try testing.expect(std.mem.find(u8, q4.text, "yw_child_b7") == null);
+    inline for (comptime std.enums.values(Table)) |table| {
+        try testing.expectEqual(@as(i64, 0), try rows_of(t.db, table, "yw_child_b7"));
+    }
 }

@@ -46,6 +46,7 @@ const housekeeping = @import("../workers/housekeeping.zig");
 const worker_query = @import("../workers/query.zig");
 const peer = @import("../policy/peer.zig");
 const settings_layers = @import("../settings/layers.zig");
+const policy_layers = @import("../policy/layers.zig");
 const agent_module = @import("agent.zig");
 const policy_check = @import("../policy/check.zig");
 const proc_stacks = @import("../platform/proc_stacks.zig");
@@ -196,6 +197,7 @@ pub fn open(
                 .seed_fn = seed_context,
                 .claim_fn = native_claim,
                 .worker_fn = native_worker,
+                .workflow_fn = native_workflow,
                 .msg_fn = native_msg,
                 .decisions_fn = decisions,
                 .ask_user_fn = native_ask_user,
@@ -415,6 +417,7 @@ fn owner_helper_call(
         .backlog => coordination.backlog_call(arena, args_json),
         .branch => coordination.branch_call(arena, args_json),
         .request => coordination.request_call(arena, args_json),
+        .workflow => coordination.workflow_call(arena, args_json),
         .search, .lessons, .lesson => coordination.lessons_call(arena, helper, args_json),
         else => .{ .text = try arena.print(
             "{t}: not available in this server yet",
@@ -715,7 +718,7 @@ fn native_claim(
     const caller = coordination.coordinator.caller;
     switch (caller.role) {
         .consultant, .oracle => return .{ .text = "claim refused: read-only role", .failed = true },
-        .main, .orchestrator, .worker, .reviewer, .specialist => {},
+        .main, .orchestrator, .worker, .reviewer, .specialist, .workflow => {},
     }
     switch (args.action) {
         .claim => {
@@ -783,7 +786,7 @@ fn claim(
             .text = "claim refused: an oracle only answers the workers' calls",
             .failed = true,
         },
-        .main, .orchestrator, .worker, .reviewer, .specialist => {},
+        .main, .orchestrator, .worker, .reviewer, .specialist, .workflow => {},
     }
     const args = std.json.parseFromSliceLeaky(
         ClaimArgs,
@@ -4019,7 +4022,7 @@ fn worker(
                 .text = "worker model: a consultant or oracle commands no workers",
                 .failed = true,
             },
-            .main, .orchestrator, .worker, .reviewer, .specialist => {},
+            .main, .orchestrator, .worker, .reviewer, .specialist, .workflow => {},
         }
         if (args.model) |given| {
             model = std.mem.trim(u8, given, " \t\r\n");
@@ -4287,7 +4290,7 @@ fn done(
             .text = "report{}: only a worker run reports a result; this session is not one.",
             .failed = true,
         },
-        .orchestrator, .worker, .reviewer, .specialist, .consultant => {},
+        .orchestrator, .worker, .reviewer, .specialist, .consultant, .workflow => {},
     }
     const args = parse_args(DoneArgs, arena, args_json) catch |err|
         return bad_args(arena, helper, err);
@@ -9146,6 +9149,196 @@ fn seed_context(context: *anyopaque, arena: Allocator, id: []const u8) Coordinat
     errdefer db.rollback();
     _ = try oracle_seed.write_context(arena, source, db, coordination.clock.wall_ms());
     try db.commit();
+}
+
+fn native_workflow(
+    context: *anyopaque,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    return coordination_of(context).workflow_call(arena, args_json);
+}
+
+const WorkflowAction = @import("../workflow/root.zig").WorkflowAction;
+
+/// Coordination route for `workflow.run{code=, name=?, args=?}`, `workflow.resume{ref=}`,
+/// and native `workflow{action="run"|"resume", ...}`.
+pub fn workflow_call(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    coordination.coordinator.may_start(arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Refused => return .{ .text = coordination.coordinator.last_refusal, .failed = true },
+    };
+    if (coordination.coordinator.caller.role == .reviewer) {
+        return .{ .text = REVIEWER_STARTS, .failed = true };
+    }
+    const parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        args_json,
+        .{},
+    ) catch return .{ .text = "workflow: invalid JSON arguments", .failed = true };
+    if (parsed != .object) return .{
+        .text = "workflow: arguments must be an object",
+        .failed = true,
+    };
+    const obj = parsed.object;
+    const action_val = obj.get("action") orelse return .{
+        .text = "workflow: action is required (run or resume)",
+        .failed = true,
+    };
+    if (action_val != .string) return .{
+        .text = "workflow: action must be a string",
+        .failed = true,
+    };
+    const action = std.meta.stringToEnum(WorkflowAction, action_val.string) orelse return .{
+        .text = "workflow: action must be run or resume",
+        .failed = true,
+    };
+
+    switch (action) {
+        .run => {
+            const code_val = obj.get("code") orelse return .{
+                .text = "workflow.run: code is required",
+                .failed = true,
+            };
+            if (code_val != .string or code_val.string.len == 0) return .{
+                .text = "workflow.run: code must be a non-empty string",
+                .failed = true,
+            };
+            if (code_val.string.len > run_module.WORKFLOW_CODE_MAX) return .{
+                .text = "workflow.run: code exceeds 64 KiB cap",
+                .failed = true,
+            };
+            const name: []const u8 = if (obj.get("name")) |nv| blk: {
+                if (nv != .string) return .{
+                    .text = "workflow.run: name must be a string",
+                    .failed = true,
+                };
+                break :blk nv.string;
+            } else "";
+            const wf_args_json: []const u8 = if (obj.get("args")) |av|
+                try std.json.Stringify.valueAlloc(arena, av, .{})
+            else
+                "";
+
+            var chain_diagnostics: policy_layers.ChainDiagnostics = .{};
+            const chain = coordination.coordinator.worker_chain(
+                arena,
+                "",
+                &chain_diagnostics,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.OwnPolicy => return .{
+                    .text = try arena.print(
+                        "workflow.run: policy: {s}",
+                        .{chain_diagnostics.why},
+                    ),
+                    .failed = true,
+                },
+            };
+            const inherited = if (coordination.coordinator.skills) |skills|
+                try skills.inherited(arena)
+            else
+                coordination.coordinator.caller.skills;
+            const default_model = if (coordination.coordinator.control.start_model_fn) |get|
+                try get(coordination.coordinator.control.context, arena)
+            else
+                "";
+
+            var id_buf: [19]u8 = undefined;
+            const id = try arena.dupe(u8, coordination.coordinator.new_id(&id_buf));
+            const wf_run: run_module.Run = .{
+                .role = .workflow,
+                .worktree = false,
+                .id = id,
+                .parent = coordination.coordinator.caller.id,
+                .cwd = coordination.coordinator.caller.cwd,
+                .task = "workflow",
+                .model = default_model,
+                .skills = inherited,
+                .policy = chain,
+                .workflow_code = code_val.string,
+                .workflow_name = name,
+                .workflow_args = wf_args_json,
+            };
+            const reply = request(
+                coordination,
+                arena,
+                .{ .kind = .start, .run = wf_run },
+            ) catch |err| {
+                return .{
+                    .text = try arena.print("workflow.run failed: {t}", .{err}),
+                    .failed = true,
+                };
+            };
+            if (!reply.ok) {
+                return .{
+                    .text = if (reply.@"error".len > 0) reply.@"error" else "workflow.run refused",
+                    .failed = true,
+                };
+            }
+            const run_id = if (reply.id.len > 0) reply.id else id;
+            const receipt = if (name.len > 0)
+                try arena.print(
+                    "Started {s} (workflow {s}); its end comes as mail. " ++
+                        "worker{{id=\"{s}\"}}: status; cancel=true: stop.",
+                    .{ run_id, name, run_id },
+                )
+            else
+                try arena.print(
+                    "Started {s} (workflow); its end comes as mail. " ++
+                        "worker{{id=\"{s}\"}}: status; cancel=true: stop.",
+                    .{ run_id, run_id },
+                );
+            const details = try std.json.Stringify.valueAlloc(
+                arena,
+                .{ .run = run_id, .text = receipt },
+                .{},
+            );
+            return .{ .text = receipt, .details_json = details };
+        },
+        .@"resume" => {
+            const ref_val = obj.get("ref") orelse return .{
+                .text = "workflow.resume: ref is required",
+                .failed = true,
+            };
+            if (ref_val != .string or ref_val.string.len == 0) return .{
+                .text = "workflow.resume: ref must be a non-empty string",
+                .failed = true,
+            };
+            const reply = request(coordination, arena, .{
+                .kind = .@"resume",
+                .id = ref_val.string,
+                .text = "resume",
+            }) catch |err| {
+                return .{
+                    .text = try arena.print("workflow.resume failed: {t}", .{err}),
+                    .failed = true,
+                };
+            };
+            if (!reply.ok) {
+                return .{
+                    .text = if (reply.@"error".len > 0)
+                        reply.@"error"
+                    else
+                        "workflow.resume refused",
+                    .failed = true,
+                };
+            }
+            const run_id = if (reply.id.len > 0) reply.id else ref_val.string;
+            const receipt = try arena.print("Resumed {s}.", .{run_id});
+            const details = try std.json.Stringify.valueAlloc(
+                arena,
+                .{ .run = run_id, .text = receipt },
+                .{},
+            );
+            return .{ .text = receipt, .details_json = details };
+        },
+    }
 }
 
 /// Writes the request row, rings the host and waits for the reply row.
@@ -17394,6 +17587,426 @@ test "runner coordination: KEEP-A4 reviewer notice and answer name verdict route
     const answer_short = (try coord.handoff(arena)) orelse return error.MissingReport;
     try testing.expect(std.mem.find(u8, answer_short, "Full verdict:") == null);
 }
+test "runner coordination: workflow_call copies policy chain and enforces role gate" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ root, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ root, "planner.db" });
+    defer gpa.free(planner_db);
+
+    var clock: clock_module.FakeClock = .{ .wall = 10_000 };
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{ .db = try store.open(
+        .project,
+        project_db,
+        .read_write,
+        &refusal,
+    ), .bell = try Bell.open(io) };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    // 1. Disallowed roles get the same refusal as start{}.
+    inline for (.{
+        .{ run_module.Role.consultant, "start refused: a consultant starts no workers" },
+        .{
+            run_module.Role.oracle,
+            "start refused: an oracle only answers the workers' calls; " ++
+                "the main session starts workers",
+        },
+        .{ run_module.Role.reviewer, REVIEWER_STARTS },
+    }) |case| {
+        var blocked: Coordination = undefined;
+        try blocked.open(gpa, io, clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{ .id = "yw_blk", .session = "s_1", .cwd = root, .role = case[0] },
+        });
+        defer blocked.deinit();
+        const r1 = try blocked.workflow_call(arena, "{\"action\":\"run\",\"code\":\"return 1\"}");
+        try testing.expect(r1.failed);
+        try testing.expectEqualStrings(case[1], r1.text);
+        const r2 = try blocked.workflow_call(arena, "{\"action\":\"resume\",\"ref\":\"w\"}");
+        try testing.expect(r2.failed);
+        try testing.expectEqualStrings(case[1], r2.text);
+    }
+
+    // 2. Caller under a deny rule starts a workflow; both workflow and its child carry the rule.
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{
+            .id = "sup:s_1",
+            .session = "s_1",
+            .cwd = root,
+            .policy = "{\"rules\":[{\"deny\":\"exec rm *\"}]}",
+        },
+        .reply_timeout_ms = 2_000,
+    });
+    defer coordination.deinit();
+
+    const server = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        host.bell.ring(io, host.bell.port());
+        server.join();
+    }
+
+    const res = try coordination.workflow_call(
+        arena,
+        "{\"action\":\"run\",\"name\":\"pol-chain\"," ++
+            "\"code\":\"local a = subagent.start{task=\\\"c1\\\", " ++
+            "scout_skip=\\\"test\\\"}; return a.run\"}",
+    );
+    try testing.expect(!res.failed);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, res.details_json, .{});
+    const wf_id = parsed.object.get("run").?.string;
+
+    const wf_row = (try db_module.run_get(host.db, arena, wf_id)).?;
+    try testing.expect(std.mem.find(u8, wf_row.policy, "exec rm *") != null);
+    try testing.expectEqual(run_module.State.done, wf_row.state);
+
+    const child_id = wf_row.result;
+    const child_row = (try db_module.run_get(host.db, arena, child_id)).?;
+    try testing.expect(std.mem.find(u8, child_row.policy, "exec rm *") != null);
+}
+
+fn write_test_bundle(
+    io: Io,
+    arena: Allocator,
+    root: []const u8,
+    run_id: []const u8,
+    size: usize,
+) ![]const u8 {
+    const run_dir = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "runs", run_id });
+    try Io.Dir.cwd().createDirPath(io, run_dir);
+    var bbuf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
+    const bpath = branch_ledger.bundle_path_for(&bbuf, root, run_id) orelse
+        return error.PathTooLong;
+    const owned = try arena.dupe(u8, bpath);
+    const data = try arena.alloc(u8, size);
+    @memset(data, 'x');
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = owned, .data = data });
+    return owned;
+}
+
+fn test_bundle_exists(io: Io, path: []const u8) bool {
+    _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
+    return true;
+}
+
+test "runner coordination: KEEP-A13 branch prune list does not delete" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 50 * std.time.ms_per_day };
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_a13", .session = "s_a13", .cwd = root, .role = .main },
+    });
+    defer coord.deinit();
+
+    const p1 = try write_test_bundle(io, arena, root, "yw_list_1", 321);
+    const p_held = try write_test_bundle(io, arena, root, "yw_list_held", 100);
+    const p_open = try write_test_bundle(io, arena, root, "yw_list_open", 200);
+    try branch_ledger.record_run_end(
+        coord.db,
+        "yw_list_1",
+        "ymir/list-1",
+        "sha_list_1",
+        2,
+        clock.wall - 5 * std.time.ms_per_day,
+    );
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_list_1", p1));
+    try testing.expect(try branch_ledger.set_disposition(
+        coord.db,
+        io,
+        "yw_list_1",
+        .rejected,
+        "sup:s_a13",
+        "not needed",
+        clock.wall - 5 * std.time.ms_per_day,
+    ));
+    try branch_ledger.record_run_end(
+        coord.db,
+        "yw_list_held",
+        "ymir/list-held",
+        "sha_held",
+        1,
+        clock.wall - 2 * std.time.ms_per_day,
+    );
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_list_held", p_held));
+    try testing.expect(try branch_ledger.set_disposition(
+        coord.db,
+        io,
+        "yw_list_held",
+        .held_for_user,
+        "sup:s_a13",
+        "keep for user",
+        clock.wall - 2 * std.time.ms_per_day,
+    ));
+    try branch_ledger.record_run_end(
+        coord.db,
+        "yw_list_open",
+        "ymir/list-open",
+        "sha_open",
+        1,
+        clock.wall - std.time.ms_per_day,
+    );
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_list_open", p_open));
+
+    const res = try coord.branch_call(arena, "{\"prune\":true}");
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "yw_list_1") != null);
+    try testing.expect(std.mem.find(u8, res.text, "ymir/list-1") != null);
+    try testing.expect(std.mem.find(u8, res.text, "sha_list_1") != null);
+    try testing.expect(std.mem.find(u8, res.text, "rejected") != null);
+    try testing.expect(std.mem.find(u8, res.text, "321") != null);
+    try testing.expect(std.mem.find(u8, res.text, "5d") != null);
+    try testing.expect(std.mem.find(u8, res.text, "(kept: held)") != null);
+    try testing.expect(std.mem.find(u8, res.text, "(kept: open)") != null);
+    try testing.expect(std.mem.find(u8, res.text, "2 kept unless named") != null);
+    try testing.expect(test_bundle_exists(io, p1));
+    try testing.expect(test_bundle_exists(io, p_held));
+    try testing.expect(test_bundle_exists(io, p_open));
+
+    const row = (try branch_ledger.get(coord.db, arena, "yw_list_1")) orelse
+        return error.MissingRow;
+    try testing.expectEqualStrings(p1, row.bundle);
+    const events = try branch_ledger.list_events(coord.db, arena, null);
+    try testing.expectEqual(@as(usize, 0), events.len);
+}
+
+test "runner coordination: KEEP-A13 branch prune confirm deletes and records events" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 50 * std.time.ms_per_day };
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_a13", .session = "s_a13", .cwd = root, .role = .main },
+    });
+    defer coord.deinit();
+
+    const p_rej = try write_test_bundle(io, arena, root, "yw_del_rej", 111);
+    const p_sup = try write_test_bundle(io, arena, root, "yw_del_sup", 222);
+    const p_held = try write_test_bundle(io, arena, root, "yw_del_held", 333);
+    const p_pend = try write_test_bundle(io, arena, root, "yw_del_pend", 444);
+
+    try branch_ledger.record_run_end(coord.db, "yw_del_rej", "ymir/dr", "sha_dr", 1, clock.wall);
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_del_rej", p_rej));
+    try testing.expect(try branch_ledger.set_disposition(
+        coord.db,
+        io,
+        "yw_del_rej",
+        .rejected,
+        "sup:s_a13",
+        "rejected",
+        clock.wall,
+    ));
+
+    try branch_ledger.record_run_end(coord.db, "yw_del_sup", "ymir/ds", "sha_ds", 1, clock.wall);
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_del_sup", p_sup));
+    try testing.expect(try branch_ledger.set_disposition(
+        coord.db,
+        io,
+        "yw_del_sup",
+        .superseded,
+        "sup:s_a13",
+        "superseded",
+        clock.wall,
+    ));
+
+    try branch_ledger.record_run_end(coord.db, "yw_del_held", "ymir/dh", "sha_dh", 1, clock.wall);
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_del_held", p_held));
+    try testing.expect(try branch_ledger.set_disposition(
+        coord.db,
+        io,
+        "yw_del_held",
+        .held_for_user,
+        "sup:s_a13",
+        "held",
+        clock.wall,
+    ));
+
+    try branch_ledger.record_run_end(coord.db, "yw_del_pend", "ymir/dp", "sha_dp", 1, clock.wall);
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_del_pend", p_pend));
+
+    // Bare confirm deletes only rejected and superseded; held_for_user and merge_pending stay.
+    const r_bare = try coord.branch_call(arena, "{\"prune\":true,\"confirm\":true}");
+    try testing.expect(!r_bare.failed);
+    try testing.expect(std.mem.find(u8, r_bare.text, "deleted 2 bundles (333 bytes)") != null);
+    try testing.expect(std.mem.find(u8, r_bare.text, "kept 2") != null);
+    try testing.expect(!test_bundle_exists(io, p_rej));
+    try testing.expect(!test_bundle_exists(io, p_sup));
+    try testing.expect(test_bundle_exists(io, p_held));
+    try testing.expect(test_bundle_exists(io, p_pend));
+
+    const events_rej = try branch_ledger.list_events(coord.db, arena, "yw_del_rej");
+    try testing.expectEqual(@as(usize, 1), events_rej.len);
+    try testing.expectEqualStrings("ymir/dr", events_rej[0].branch);
+    try testing.expectEqualStrings("sha_dr", events_rej[0].tip);
+    try testing.expectEqual(@as(u64, 111), events_rej[0].size);
+    try testing.expectEqual(branch_ledger.PruneReason.user, events_rej[0].reason);
+
+    const events_held_before = try branch_ledger.list_events(coord.db, arena, "yw_del_held");
+    try testing.expectEqual(@as(usize, 0), events_held_before.len);
+
+    // Naming a held run deletes it and records a user event; merge_pending still stays.
+    const r_named = try coord.branch_call(
+        arena,
+        "{\"prune\":true,\"run\":\"yw_del_held\",\"confirm\":true}",
+    );
+    try testing.expect(!r_named.failed);
+    try testing.expect(!test_bundle_exists(io, p_held));
+    try testing.expect(test_bundle_exists(io, p_pend));
+
+    const events_held = try branch_ledger.list_events(coord.db, arena, "yw_del_held");
+    try testing.expectEqual(@as(usize, 1), events_held.len);
+    try testing.expectEqualStrings("ymir/dh", events_held[0].branch);
+    try testing.expectEqualStrings("sha_dh", events_held[0].tip);
+    try testing.expectEqual(@as(u64, 333), events_held[0].size);
+    try testing.expectEqual(branch_ledger.PruneReason.user, events_held[0].reason);
+}
+
+test "runner coordination: KEEP-A13 worker refused on branch prune delete" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 50 * std.time.ms_per_day };
+
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "yw_worker_1", .session = "s_a13", .cwd = root, .role = .worker },
+    });
+    defer coord.deinit();
+
+    const p1 = try write_test_bundle(io, arena, root, "yw_keep_w", 99);
+    try branch_ledger.record_run_end(coord.db, "yw_keep_w", "ymir/kw", "sha_kw", 1, clock.wall);
+    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_keep_w", p1));
+
+    // Worker cannot delete with confirm=true.
+    const denied = try coord.branch_call(arena, "{\"prune\":true,\"confirm\":true}");
+    try testing.expect(denied.failed);
+    try testing.expect(std.mem.find(u8, denied.text, "only the main session") != null);
+    try testing.expect(test_bundle_exists(io, p1));
+    const events_after_deny = try branch_ledger.list_events(coord.db, arena, null);
+    try testing.expectEqual(@as(usize, 0), events_after_deny.len);
+
+    // Listing remains open.
+    const listed = try coord.branch_call(arena, "{\"prune\":true}");
+    try testing.expect(!listed.failed);
+    try testing.expect(std.mem.find(u8, listed.text, "yw_keep_w") != null);
+}
+
+test "runner coordination: seed_context records created run_folder and skips existing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const local_dir = try std.fs.path.join(arena, &.{ root, ".ymir/local" });
+    try Io.Dir.cwd().createDirPath(io, local_dir);
+    const db_path = try std.fs.path.joinZ(arena, &.{ local_dir, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ local_dir, "planner.db" });
+    const src_session = try std.fs.path.joinZ(arena, &.{ local_dir, "caller_session.db" });
+
+    var refusal: store.Refusal = .{};
+    var sched_db = try store.open(.project, db_path, .read_write, &refusal);
+    defer sched_db.close();
+    var p_db = try store.open(.planner, planner_path, .read_write, &refusal);
+    defer p_db.close();
+    var s_db = try store.open(.session, src_session, .read_write, &refusal);
+    try store.ensure(s_db, schema.in_place.agent_message, &refusal);
+    s_db.close();
+
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var coord: Coordination = undefined;
+    try coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .session_db = src_session,
+        .root = root,
+        .caller = .{ .id = "sup:s_seed", .session = "s_seed", .cwd = root },
+    });
+    defer coord.deinit();
+
+    // 1. Fresh consult run folder is created by seed_context and recorded as open run_folder.
+    try seed_context(&coord, arena, "yw_seed_new");
+    const new_rows = try created_paths.list_open(sched_db, arena, "yw_seed_new");
+    try testing.expectEqual(@as(usize, 1), new_rows.len);
+    const expected = try paths.run_file(arena, .native, root, .run, "yw_seed_new");
+    try testing.expectEqual(created_paths.Kind.run_folder, new_rows[0].kind);
+    try testing.expectEqualStrings(expected, new_rows[0].path);
+    try testing.expectEqual(@as(?i64, null), new_rows[0].removed_at);
+
+    // 2. Pre-existing run folder is NOT recorded as created.
+    const pre_folder = try paths.run_file(arena, .native, root, .run, "yw_seed_pre");
+    try Io.Dir.cwd().createDirPath(io, pre_folder);
+    try seed_context(&coord, arena, "yw_seed_pre");
+    const pre_rows = try created_paths.list_open(sched_db, arena, "yw_seed_pre");
+    try testing.expectEqual(@as(usize, 0), pre_rows.len);
+}
+
 test "orch-result: done validates by task kind, stores typed result, and wait/status surface it" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
@@ -18450,323 +19063,6 @@ test "orch-result-b3: fix pass requires verified red_green evidence" {
     );
     try testing.expect(!verified.failed);
     try testing.expect(std.mem.find(u8, verified.text, " · fix: off by one") != null);
-}
-
-fn write_test_bundle(
-    io: Io,
-    arena: Allocator,
-    root: []const u8,
-    run_id: []const u8,
-    size: usize,
-) ![]const u8 {
-    const run_dir = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "runs", run_id });
-    try Io.Dir.cwd().createDirPath(io, run_dir);
-    var bbuf: [branch_ledger.BUNDLE_PATH_MAX]u8 = undefined;
-    const bpath = branch_ledger.bundle_path_for(&bbuf, root, run_id) orelse
-        return error.PathTooLong;
-    const owned = try arena.dupe(u8, bpath);
-    const data = try arena.alloc(u8, size);
-    @memset(data, 'x');
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = owned, .data = data });
-    return owned;
-}
-
-fn test_bundle_exists(io: Io, path: []const u8) bool {
-    _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
-    return true;
-}
-
-test "runner coordination: KEEP-A13 branch prune list does not delete" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
-    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
-    var clock: clock_module.FakeClock = .{ .wall = 50 * std.time.ms_per_day };
-
-    var coord: Coordination = undefined;
-    try coord.open(gpa, io, clock.clock(), .{
-        .project_db = db_path,
-        .planner_db = planner_path,
-        .root = root,
-        .caller = .{ .id = "sup:s_a13", .session = "s_a13", .cwd = root, .role = .main },
-    });
-    defer coord.deinit();
-
-    const p1 = try write_test_bundle(io, arena, root, "yw_list_1", 321);
-    const p_held = try write_test_bundle(io, arena, root, "yw_list_held", 100);
-    const p_open = try write_test_bundle(io, arena, root, "yw_list_open", 200);
-    try branch_ledger.record_run_end(
-        coord.db,
-        "yw_list_1",
-        "ymir/list-1",
-        "sha_list_1",
-        2,
-        clock.wall - 5 * std.time.ms_per_day,
-    );
-    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_list_1", p1));
-    try testing.expect(try branch_ledger.set_disposition(
-        coord.db,
-        io,
-        "yw_list_1",
-        .rejected,
-        "sup:s_a13",
-        "not needed",
-        clock.wall - 5 * std.time.ms_per_day,
-    ));
-    try branch_ledger.record_run_end(
-        coord.db,
-        "yw_list_held",
-        "ymir/list-held",
-        "sha_held",
-        1,
-        clock.wall - 2 * std.time.ms_per_day,
-    );
-    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_list_held", p_held));
-    try testing.expect(try branch_ledger.set_disposition(
-        coord.db,
-        io,
-        "yw_list_held",
-        .held_for_user,
-        "sup:s_a13",
-        "keep for user",
-        clock.wall - 2 * std.time.ms_per_day,
-    ));
-    try branch_ledger.record_run_end(
-        coord.db,
-        "yw_list_open",
-        "ymir/list-open",
-        "sha_open",
-        1,
-        clock.wall - std.time.ms_per_day,
-    );
-    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_list_open", p_open));
-
-    const res = try coord.branch_call(arena, "{\"prune\":true}");
-    try testing.expect(!res.failed);
-    try testing.expect(std.mem.find(u8, res.text, "yw_list_1") != null);
-    try testing.expect(std.mem.find(u8, res.text, "ymir/list-1") != null);
-    try testing.expect(std.mem.find(u8, res.text, "sha_list_1") != null);
-    try testing.expect(std.mem.find(u8, res.text, "rejected") != null);
-    try testing.expect(std.mem.find(u8, res.text, "321") != null);
-    try testing.expect(std.mem.find(u8, res.text, "5d") != null);
-    try testing.expect(std.mem.find(u8, res.text, "(kept: held)") != null);
-    try testing.expect(std.mem.find(u8, res.text, "(kept: open)") != null);
-    try testing.expect(std.mem.find(u8, res.text, "2 kept unless named") != null);
-    try testing.expect(test_bundle_exists(io, p1));
-    try testing.expect(test_bundle_exists(io, p_held));
-    try testing.expect(test_bundle_exists(io, p_open));
-
-    const row = (try branch_ledger.get(coord.db, arena, "yw_list_1")) orelse
-        return error.MissingRow;
-    try testing.expectEqualStrings(p1, row.bundle);
-    const events = try branch_ledger.list_events(coord.db, arena, null);
-    try testing.expectEqual(@as(usize, 0), events.len);
-}
-
-test "runner coordination: KEEP-A13 branch prune confirm deletes and records events" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
-    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
-    var clock: clock_module.FakeClock = .{ .wall = 50 * std.time.ms_per_day };
-
-    var coord: Coordination = undefined;
-    try coord.open(gpa, io, clock.clock(), .{
-        .project_db = db_path,
-        .planner_db = planner_path,
-        .root = root,
-        .caller = .{ .id = "sup:s_a13", .session = "s_a13", .cwd = root, .role = .main },
-    });
-    defer coord.deinit();
-
-    const p_rej = try write_test_bundle(io, arena, root, "yw_del_rej", 111);
-    const p_sup = try write_test_bundle(io, arena, root, "yw_del_sup", 222);
-    const p_held = try write_test_bundle(io, arena, root, "yw_del_held", 333);
-    const p_pend = try write_test_bundle(io, arena, root, "yw_del_pend", 444);
-
-    try branch_ledger.record_run_end(coord.db, "yw_del_rej", "ymir/dr", "sha_dr", 1, clock.wall);
-    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_del_rej", p_rej));
-    try testing.expect(try branch_ledger.set_disposition(
-        coord.db,
-        io,
-        "yw_del_rej",
-        .rejected,
-        "sup:s_a13",
-        "rejected",
-        clock.wall,
-    ));
-
-    try branch_ledger.record_run_end(coord.db, "yw_del_sup", "ymir/ds", "sha_ds", 1, clock.wall);
-    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_del_sup", p_sup));
-    try testing.expect(try branch_ledger.set_disposition(
-        coord.db,
-        io,
-        "yw_del_sup",
-        .superseded,
-        "sup:s_a13",
-        "superseded",
-        clock.wall,
-    ));
-
-    try branch_ledger.record_run_end(coord.db, "yw_del_held", "ymir/dh", "sha_dh", 1, clock.wall);
-    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_del_held", p_held));
-    try testing.expect(try branch_ledger.set_disposition(
-        coord.db,
-        io,
-        "yw_del_held",
-        .held_for_user,
-        "sup:s_a13",
-        "held",
-        clock.wall,
-    ));
-
-    try branch_ledger.record_run_end(coord.db, "yw_del_pend", "ymir/dp", "sha_dp", 1, clock.wall);
-    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_del_pend", p_pend));
-
-    // Bare confirm deletes only rejected and superseded; held_for_user and merge_pending stay.
-    const r_bare = try coord.branch_call(arena, "{\"prune\":true,\"confirm\":true}");
-    try testing.expect(!r_bare.failed);
-    try testing.expect(std.mem.find(u8, r_bare.text, "deleted 2 bundles (333 bytes)") != null);
-    try testing.expect(std.mem.find(u8, r_bare.text, "kept 2") != null);
-    try testing.expect(!test_bundle_exists(io, p_rej));
-    try testing.expect(!test_bundle_exists(io, p_sup));
-    try testing.expect(test_bundle_exists(io, p_held));
-    try testing.expect(test_bundle_exists(io, p_pend));
-
-    const events_rej = try branch_ledger.list_events(coord.db, arena, "yw_del_rej");
-    try testing.expectEqual(@as(usize, 1), events_rej.len);
-    try testing.expectEqualStrings("ymir/dr", events_rej[0].branch);
-    try testing.expectEqualStrings("sha_dr", events_rej[0].tip);
-    try testing.expectEqual(@as(u64, 111), events_rej[0].size);
-    try testing.expectEqual(branch_ledger.PruneReason.user, events_rej[0].reason);
-
-    const events_held_before = try branch_ledger.list_events(coord.db, arena, "yw_del_held");
-    try testing.expectEqual(@as(usize, 0), events_held_before.len);
-
-    // Naming a held run deletes it and records a user event; merge_pending still stays.
-    const r_named = try coord.branch_call(
-        arena,
-        "{\"prune\":true,\"run\":\"yw_del_held\",\"confirm\":true}",
-    );
-    try testing.expect(!r_named.failed);
-    try testing.expect(!test_bundle_exists(io, p_held));
-    try testing.expect(test_bundle_exists(io, p_pend));
-
-    const events_held = try branch_ledger.list_events(coord.db, arena, "yw_del_held");
-    try testing.expectEqual(@as(usize, 1), events_held.len);
-    try testing.expectEqualStrings("ymir/dh", events_held[0].branch);
-    try testing.expectEqualStrings("sha_dh", events_held[0].tip);
-    try testing.expectEqual(@as(u64, 333), events_held[0].size);
-    try testing.expectEqual(branch_ledger.PruneReason.user, events_held[0].reason);
-}
-
-test "runner coordination: KEEP-A13 worker refused on branch prune delete" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
-    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
-    var clock: clock_module.FakeClock = .{ .wall = 50 * std.time.ms_per_day };
-
-    var coord: Coordination = undefined;
-    try coord.open(gpa, io, clock.clock(), .{
-        .project_db = db_path,
-        .planner_db = planner_path,
-        .root = root,
-        .caller = .{ .id = "yw_worker_1", .session = "s_a13", .cwd = root, .role = .worker },
-    });
-    defer coord.deinit();
-
-    const p1 = try write_test_bundle(io, arena, root, "yw_keep_w", 99);
-    try branch_ledger.record_run_end(coord.db, "yw_keep_w", "ymir/kw", "sha_kw", 1, clock.wall);
-    try testing.expect(try branch_ledger.set_bundle(coord.db, "yw_keep_w", p1));
-
-    // Worker cannot delete with confirm=true.
-    const denied = try coord.branch_call(arena, "{\"prune\":true,\"confirm\":true}");
-    try testing.expect(denied.failed);
-    try testing.expect(std.mem.find(u8, denied.text, "only the main session") != null);
-    try testing.expect(test_bundle_exists(io, p1));
-    const events_after_deny = try branch_ledger.list_events(coord.db, arena, null);
-    try testing.expectEqual(@as(usize, 0), events_after_deny.len);
-
-    // Listing remains open.
-    const listed = try coord.branch_call(arena, "{\"prune\":true}");
-    try testing.expect(!listed.failed);
-    try testing.expect(std.mem.find(u8, listed.text, "yw_keep_w") != null);
-}
-
-test "runner coordination: seed_context records created run_folder and skips existing" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const local_dir = try std.fs.path.join(arena, &.{ root, ".ymir/local" });
-    try Io.Dir.cwd().createDirPath(io, local_dir);
-    const db_path = try std.fs.path.joinZ(arena, &.{ local_dir, "project.db" });
-    const planner_path = try std.fs.path.joinZ(arena, &.{ local_dir, "planner.db" });
-    const src_session = try std.fs.path.joinZ(arena, &.{ local_dir, "caller_session.db" });
-
-    var refusal: store.Refusal = .{};
-    var sched_db = try store.open(.project, db_path, .read_write, &refusal);
-    defer sched_db.close();
-    var p_db = try store.open(.planner, planner_path, .read_write, &refusal);
-    defer p_db.close();
-    var s_db = try store.open(.session, src_session, .read_write, &refusal);
-    try store.ensure(s_db, schema.in_place.agent_message, &refusal);
-    s_db.close();
-
-    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
-    var coord: Coordination = undefined;
-    try coord.open(gpa, io, clock.clock(), .{
-        .project_db = db_path,
-        .planner_db = planner_path,
-        .session_db = src_session,
-        .root = root,
-        .caller = .{ .id = "sup:s_seed", .session = "s_seed", .cwd = root },
-    });
-    defer coord.deinit();
-
-    // 1. Fresh consult run folder is created by seed_context and recorded as open run_folder.
-    try seed_context(&coord, arena, "yw_seed_new");
-    const new_rows = try created_paths.list_open(sched_db, arena, "yw_seed_new");
-    try testing.expectEqual(@as(usize, 1), new_rows.len);
-    const expected = try paths.run_file(arena, .native, root, .run, "yw_seed_new");
-    try testing.expectEqual(created_paths.Kind.run_folder, new_rows[0].kind);
-    try testing.expectEqualStrings(expected, new_rows[0].path);
-    try testing.expectEqual(@as(?i64, null), new_rows[0].removed_at);
-
-    // 2. Pre-existing run folder is NOT recorded as created.
-    const pre_folder = try paths.run_file(arena, .native, root, .run, "yw_seed_pre");
-    try Io.Dir.cwd().createDirPath(io, pre_folder);
-    try seed_context(&coord, arena, "yw_seed_pre");
-    const pre_rows = try created_paths.list_open(sched_db, arena, "yw_seed_pre");
-    try testing.expectEqual(@as(usize, 0), pre_rows.len);
 }
 
 test "orch-verbs eval: close with eval refuses unknown eval run" {
