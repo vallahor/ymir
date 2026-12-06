@@ -714,6 +714,13 @@ fn record_workflow_prune_events(db: Db, json: []const u8, now_ms: i64) Error!voi
 
     while (try sel.step()) {
         const run_txt = sel.column_text(0);
+        if (run_txt.len > cur_run_buf.len) {
+            std.log.warn(
+                "workers lifetime: skip workflow prune event for oversized run id ({d} B)",
+                .{run_txt.len},
+            );
+            continue;
+        }
         if (cur_run_len > 0 and !std.mem.eql(u8, cur_run_buf[0..cur_run_len], run_txt)) {
             try insert_workflow_prune_event(
                 &ins,
@@ -728,9 +735,8 @@ fn record_workflow_prune_events(db: Db, json: []const u8, now_ms: i64) Error!voi
             total_bytes = 0;
         }
         if (cur_run_len == 0) {
-            const copy_len = @min(run_txt.len, cur_run_buf.len);
-            @memcpy(cur_run_buf[0..copy_len], run_txt[0..copy_len]);
-            cur_run_len = copy_len;
+            @memcpy(cur_run_buf[0..run_txt.len], run_txt);
+            cur_run_len = run_txt.len;
         }
         const row_bytes = std.math.cast(u64, sel.column_int(3)) orelse 0;
         total_bytes +|= row_bytes;

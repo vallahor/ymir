@@ -1051,16 +1051,23 @@ test "workflow cleanup B4: refuses kept-by-you, pending/waiting cleanup, and pen
         \\local b = cleanup{run="yw_ch_b4_wait001"}
         \\local c = cleanup{run="yw_ch_b4_appr001"}
         \\local d = cleanup{run="yw_ch_b4_rtry001"}
-        \\local r1 = (a.ok and "1" or "0") .. (b.ok and "1" or "0")
-        \\local r2 = (c.ok and "1" or "0") .. (d.ok and "1" or "0")
-        \\return r1 .. r2
+        \\local ok = (a.ok and "1" or "0") .. (b.ok and "1" or "0") ..
+        \\  (c.ok and "1" or "0") .. (d.ok and "1" or "0")
+        \\return ok .. "|" .. a.reason .. "|" .. b.reason .. "|" .. c.reason .. "|" .. d.reason
     ;
     var s = rig.scheduler(4);
     defer s.deinit();
     const wf_idx = try s.start(try make_workflow(wf_id, "session:s1", "b4-wf", root, code));
     const wf = s.actor.get(wf_idx);
     try testing.expectEqual(run_module.State.done, wf.state);
-    try testing.expectEqualStrings("0000", wf.result);
+    try testing.expectEqualStrings(
+        "0000|" ++
+            "cleanup refused: child run was kept by user|" ++
+            "cleanup refused: child cleanup is already pending or waiting|" ++
+            "cleanup refused: child cleanup is already pending or waiting|" ++
+            "cleanup refused: child run has a retry pending",
+        wf.result,
+    );
 }
 
 test "workflow cleanup B5: db-loaded child keeps session and supervisor columns" {
@@ -1312,4 +1319,108 @@ test "workflow retention N7: list_events filters out workflow_step rows" {
     const wf_events = try branch_ledger.list_workflow_events(db, arena, wf_id);
     try testing.expectEqual(@as(usize, 1), wf_events.len);
     try testing.expectEqualStrings(branch_ledger.WORKFLOW_EVENT_BRANCH, wf_events[0].branch);
+}
+
+test "workflow cleanup B6: cleans actor-ended child and refuses approved/NEEDS_YOU" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try init_git_repo(io, gpa, root);
+
+    const wf_id = "yw_wf_b6_0000001";
+    const child_phys = "yw_ch_b6_phys001";
+    const wt_phys = try std.fs.path.join(
+        arena,
+        &.{ root, ".ymir", "local", "worktrees", child_phys },
+    );
+    const br_phys = "ymir/yw_ch_b6_phys001";
+    try make_worktree_commit(io, gpa, root, wt_phys, br_phys, "phys.txt", "ok\n");
+    try git_run(io, gpa, root, &.{ "merge", "--ff-only", br_phys });
+
+    const child_waits = "yw_ch_b6_wait001";
+    const wt_waits = try std.fs.path.join(
+        arena,
+        &.{ root, ".ymir", "local", "worktrees", child_waits },
+    );
+    const br_waits = "ymir/yw_ch_b6_wait001";
+    try make_worktree_commit(io, gpa, root, wt_waits, br_waits, "waits.txt", "ok\n");
+    try git_run(io, gpa, root, &.{ "merge", "--ff-only", br_waits });
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const db = rig.t.db;
+    const now_ms: i64 = 100_000;
+
+    try created_paths.record(db, child_phys, .worktree, wt_phys, now_ms);
+    try created_paths.record(db, child_phys, .branch, br_phys, now_ms);
+    try created_paths.record(db, child_waits, .worktree, wt_waits, now_ms);
+    try created_paths.record(db, child_waits, .branch, br_waits, now_ms);
+
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    // 1. Real actor-ended child: actor.end sets cleanup = .waiting and cleanup_why = PHYSICAL.
+    const c_phys_idx = try s.start(
+        try make_child(child_phys, wf_id, root, wt_phys, br_phys, .running),
+    );
+    try s.send(.{ .turn_ended = .{ .run = c_phys_idx, .end = .{ .done = "done" } } });
+    const c_phys = s.actor.get(c_phys_idx);
+    try testing.expectEqual(run_module.Cleanup.waiting, c_phys.cleanup);
+    try testing.expectEqualStrings(run_module.CleanupWhy.PHYSICAL, c_phys.cleanup_why);
+
+    // 2. Child with cleanup = .waiting and cleanup_why = WAITS.
+    const c_waits_idx = try s.start(
+        try make_child(child_waits, wf_id, root, wt_waits, br_waits, .running),
+    );
+    try s.send(.{ .turn_ended = .{ .run = c_waits_idx, .end = .{ .done = "done" } } });
+    try s.actor.get(c_waits_idx).set(
+        gpa,
+        "cleanup_why",
+        run_module.CleanupWhy.WAITS ++ "waiting for parent",
+    );
+
+    // 3. Child with cleanup = .approved (job in flight) must still refuse.
+    var c_appr = try make_child("yw_ch_b6_appr001", wf_id, root, "", "", .done);
+    defer c_appr.deinit(gpa);
+    c_appr.cleanup = .approved;
+    try c_appr.set(gpa, "cleanup_why", run_module.CleanupWhy.APPROVED);
+    try workers_db.run_put(db, gpa, &c_appr, "session:s1", null);
+
+    // 4. Child with cleanup = .waiting and NEEDS_YOU (person decides) must still refuse.
+    var c_needs = try make_child("yw_ch_b6_need001", wf_id, root, "", "", .done);
+    defer c_needs.deinit(gpa);
+    c_needs.cleanup = .waiting;
+    try c_needs.set(gpa, "cleanup_why", run_module.CleanupWhy.NEEDS_YOU ++ "unmerged");
+    try workers_db.run_put(db, gpa, &c_needs, "session:s1", null);
+
+    const code =
+        \\local p = cleanup{run="yw_ch_b6_phys001"}
+        \\local w = cleanup{run="yw_ch_b6_wait001"}
+        \\local a = cleanup{run="yw_ch_b6_appr001"}
+        \\local n = cleanup{run="yw_ch_b6_need001"}
+        \\local ok = (p.ok and "1" or "0") .. (w.ok and "1" or "0") ..
+        \\  (a.ok and "1" or "0") .. (n.ok and "1" or "0")
+        \\return ok .. "|" .. a.reason .. "|" .. n.reason
+    ;
+    const wf_idx = try s.start(try make_workflow(wf_id, "session:s1", "b6-wf", root, code));
+    const wf = s.actor.get(wf_idx);
+    try testing.expectEqual(run_module.State.done, wf.state);
+    try testing.expectEqualStrings(
+        "1100|" ++
+            "cleanup refused: child cleanup is already pending or waiting|" ++
+            "cleanup refused: child cleanup is already pending or waiting",
+        wf.result,
+    );
+    try testing.expect(!path_exists(io, wt_phys));
+    try testing.expect(!path_exists(io, wt_waits));
+    try testing.expectEqual(run_module.Cleanup.deleted, s.actor.get(c_phys_idx).cleanup);
+    try testing.expectEqualStrings("", s.actor.get(c_phys_idx).wt_path);
+    try testing.expectEqual(run_module.Cleanup.deleted, s.actor.get(c_waits_idx).cleanup);
+    try testing.expectEqualStrings("", s.actor.get(c_waits_idx).wt_path);
 }

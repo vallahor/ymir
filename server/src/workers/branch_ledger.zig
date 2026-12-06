@@ -557,21 +557,23 @@ pub fn list_events(db: Db, arena: Allocator, run_id: ?[]const u8) Error![]const 
     var stmt = if (run_id != null)
         try db.prepare(
             \\SELECT id, run, branch, tip, size, reason, at
-            \\ FROM branch_event WHERE run = ?1 AND branch <> 'workflow_step'
-            \\ ORDER BY at ASC, id ASC LIMIT ?2
+            \\ FROM branch_event WHERE run = ?1 AND branch <> ?2
+            \\ ORDER BY at ASC, id ASC LIMIT ?3
         )
     else
         try db.prepare(
             \\SELECT id, run, branch, tip, size, reason, at
-            \\ FROM branch_event WHERE branch <> 'workflow_step'
-            \\ ORDER BY at ASC, id ASC LIMIT ?1
+            \\ FROM branch_event WHERE branch <> ?1
+            \\ ORDER BY at ASC, id ASC LIMIT ?2
         );
     defer stmt.finalize();
     if (run_id) |rid| {
         try stmt.bind_text(1, rid);
-        try stmt.bind_int(2, PRUNE_SCAN_MAX);
+        try stmt.bind_text(2, WORKFLOW_EVENT_BRANCH);
+        try stmt.bind_int(3, PRUNE_SCAN_MAX);
     } else {
-        try stmt.bind_int(1, PRUNE_SCAN_MAX);
+        try stmt.bind_text(1, WORKFLOW_EVENT_BRANCH);
+        try stmt.bind_int(2, PRUNE_SCAN_MAX);
     }
     return read_event_rows(&stmt, arena);
 }
@@ -582,21 +584,23 @@ pub fn list_workflow_events(db: Db, arena: Allocator, run_id: ?[]const u8) Error
     var stmt = if (run_id != null)
         try db.prepare(
             \\SELECT id, run, branch, tip, size, reason, at
-            \\ FROM branch_event WHERE run = ?1 AND branch = 'workflow_step'
-            \\ ORDER BY at ASC, id ASC LIMIT ?2
+            \\ FROM branch_event WHERE run = ?1 AND branch = ?2
+            \\ ORDER BY at ASC, id ASC LIMIT ?3
         )
     else
         try db.prepare(
             \\SELECT id, run, branch, tip, size, reason, at
-            \\ FROM branch_event WHERE branch = 'workflow_step'
-            \\ ORDER BY at ASC, id ASC LIMIT ?1
+            \\ FROM branch_event WHERE branch = ?1
+            \\ ORDER BY at ASC, id ASC LIMIT ?2
         );
     defer stmt.finalize();
     if (run_id) |rid| {
         try stmt.bind_text(1, rid);
-        try stmt.bind_int(2, PRUNE_SCAN_MAX);
+        try stmt.bind_text(2, WORKFLOW_EVENT_BRANCH);
+        try stmt.bind_int(3, PRUNE_SCAN_MAX);
     } else {
-        try stmt.bind_int(1, PRUNE_SCAN_MAX);
+        try stmt.bind_text(1, WORKFLOW_EVENT_BRANCH);
+        try stmt.bind_int(2, PRUNE_SCAN_MAX);
     }
     return read_event_rows(&stmt, arena);
 }

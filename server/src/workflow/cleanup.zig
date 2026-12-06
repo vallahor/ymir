@@ -115,6 +115,13 @@ fn append_unique(
     try list.append(arena, try arena.dupe(u8, value));
 }
 
+fn is_parent_approvable_cleanup(run: *const Run) bool {
+    if (run.cleanup != .waiting and run.cleanup != .asked) return false;
+    if (run.needs_you()) return false;
+    return std.mem.eql(u8, run.cleanup_why, run_module.CleanupWhy.PHYSICAL) or
+        std.mem.startsWith(u8, run.cleanup_why, run_module.CleanupWhy.WAITS);
+}
+
 fn load_target_run(
     scheduler: *Scheduler,
     gpa: Allocator,
@@ -236,8 +243,25 @@ pub fn run_cleanup(
     if (std.mem.startsWith(u8, target.cleanup_why, run_module.CleanupWhy.KEPT)) {
         return refuse_outcome(arena, REFUSE_KEPT);
     }
-    if (target.cleanup == .waiting or target.cleanup == .approved or target.cleanup == .asked) {
+    const parent_approvable = is_parent_approvable_cleanup(target);
+    if (target.cleanup == .approved or
+        ((target.cleanup == .waiting or target.cleanup == .asked) and !parent_approvable))
+    {
         return refuse_outcome(arena, REFUSE_CLEANUP_PENDING);
+    }
+    const target_actor_idx = scheduler.actor.find(run_id);
+    if (scheduler.options.cleaner) |cleaner| {
+        if (target_actor_idx) |idx| {
+            if (cleaner.reserves(idx)) return refuse_outcome(arena, REFUSE_CLEANUP_PENDING);
+        }
+        if (cleaner.reserves_artifacts(target.wt_path, target.wt_branch)) {
+            return refuse_outcome(arena, REFUSE_CLEANUP_PENDING);
+        }
+    }
+    if (parent_approvable and target.wt_path.len > 0) {
+        cleanup_module.may_decide(target, ctx.owner, .approve) catch {
+            return refuse_outcome(arena, REFUSE_CLEANUP_PENDING);
+        };
     }
 
     const project_root = if (ctx.project_root.len > 0) ctx.project_root else target.cwd;
@@ -472,6 +496,16 @@ pub fn run_cleanup(
         try append_unique(arena, &removed, br.path);
     }
 
+    if (parent_approvable) {
+        if (scheduler.actor.find(run_id)) |idx| {
+            scheduler.send(.{ .cleanup_decide = .{ .run = idx, .how = .approve } }) catch |err|
+                switch (err) {
+                    error.CleanupBusy => return refuse_outcome(arena, REFUSE_CLEANUP_PENDING),
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.Failed,
+                };
+        }
+    }
     if (did_remove_wt or did_remove_br) {
         update_cleaned_run(scheduler, run_id, did_remove_wt, did_remove_br);
     }
