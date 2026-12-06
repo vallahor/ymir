@@ -630,11 +630,20 @@ test "workflow W1.13: native workflow tool enforces may_start role gate" {
     defer rig.deinit();
     const gpa = testing.allocator;
 
+    const CatalogResult = @import("../codemode/catalog.zig").Result;
     const Stub = struct {
-        fn req(_: *anyopaque, _: std.mem.Allocator, _: requests.Request) Coordinator.RequestError!requests.Reply {
+        fn req(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: requests.Request,
+        ) Coordinator.RequestError!requests.Reply {
             return .{ .ok = true };
         }
-        fn wf_fn(_: *anyopaque, _: std.mem.Allocator, _: []const u8) std.mem.Allocator.Error!@import("../codemode/catalog.zig").Result {
+        fn wf_fn(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+        ) std.mem.Allocator.Error!CatalogResult {
             return .{ .text = "should not run" };
         }
     };
@@ -646,7 +655,8 @@ test "workflow W1.13: native workflow tool enforces may_start role gate" {
         .{ run_module.Role.consultant, "start refused: a consultant starts no workers" },
         .{
             run_module.Role.oracle,
-            "start refused: an oracle only answers the workers' calls; the main session starts workers",
+            "start refused: an oracle only answers the workers' calls; " ++
+                "the main session starts workers",
         },
     }) |case| {
         var coord: Coordinator = .{

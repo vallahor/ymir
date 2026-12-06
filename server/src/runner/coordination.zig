@@ -16700,7 +16700,7 @@ test "runner coordination: KEEP-A4 reviewer notice and answer name verdict route
     const answer_short = (try coord.handoff(arena)) orelse return error.MissingReport;
     try testing.expect(std.mem.find(u8, answer_short, "Full verdict:") == null);
 }
-test "runner coordination: workflow_call copies caller deny rule to workflow and child, and enforces role gate" {
+test "runner coordination: workflow_call copies policy chain and enforces role gate" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -16742,7 +16742,8 @@ test "runner coordination: workflow_call copies caller deny rule to workflow and
         .{ run_module.Role.consultant, "start refused: a consultant starts no workers" },
         .{
             run_module.Role.oracle,
-            "start refused: an oracle only answers the workers' calls; the main session starts workers",
+            "start refused: an oracle only answers the workers' calls; " ++
+                "the main session starts workers",
         },
         .{ run_module.Role.reviewer, REVIEWER_STARTS },
     }) |case| {
@@ -16786,7 +16787,8 @@ test "runner coordination: workflow_call copies caller deny rule to workflow and
     const res = try coordination.workflow_call(
         arena,
         "{\"action\":\"run\",\"name\":\"pol-chain\"," ++
-            "\"code\":\"local a = subagent.start{task=\\\"c1\\\", scout_skip=\\\"test\\\"}; return a.run\"}",
+            "\"code\":\"local a = subagent.start{task=\\\"c1\\\", " ++
+            "scout_skip=\\\"test\\\"}; return a.run\"}",
     );
     try testing.expect(!res.failed);
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, res.details_json, .{});
