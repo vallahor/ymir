@@ -167,6 +167,7 @@ pub const host = struct {
     pub const gui_ops = @import("host/gui_ops.zig");
     pub const net_driver = @import("host/net_driver.zig");
     pub const pool_settings = @import("host/pool_settings.zig");
+    pub const peer = @import("host/peer.zig");
 };
 
 pub const cli = struct {
@@ -207,6 +208,7 @@ test {
     _ = host.work;
     _ = host.gui_ops;
     _ = host.net_driver;
+    _ = host.peer;
     _ = @import("host/net_driver_test.zig");
     _ = wire.codec;
     _ = wire.document;

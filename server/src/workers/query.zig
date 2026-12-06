@@ -12,7 +12,7 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const Writer = std.Io.Writer;
 const Bindings = std.ArrayList(Value);
-const Database = enum { project, planner, session };
+const Database = enum { project, planner, session, temp };
 const Kind = enum { text, integer, real, boolean };
 const Coded = enum {
     plan_state,
@@ -72,6 +72,8 @@ const From = enum {
     plan_sessions,
     reports,
     checks,
+    projects,
+    sessions,
 };
 const Field = enum {
     id,
@@ -144,6 +146,10 @@ const Field = enum {
     ok,
     exit,
     passed,
+    root,
+    sessions,
+    locked,
+    project,
 };
 const entities = std.EnumArray(From, Entity).init(.{
     .runs = .{
@@ -468,6 +474,33 @@ const entities = std.EnumArray(From, Entity).init(.{
         .shown = &.{ .run, .at, .kind, .ok, .exit },
         .order = .{ .field = .at, .descending = true },
     },
+    .projects = .{
+        .database = .temp,
+        .table = "projects",
+        .fields = &.{
+            .{ .name = .id, .kind = .text },
+            .{ .name = .root, .kind = .text },
+            .{ .name = .name, .kind = .text },
+            .{ .name = .sessions, .kind = .integer },
+            .{ .name = .locked, .kind = .boolean },
+        },
+        .shown = &.{ .id, .root, .name, .sessions, .locked },
+        .order = .{ .field = .name },
+    },
+    .sessions = .{
+        .database = .temp,
+        .table = "sessions",
+        .fields = &.{
+            .{ .name = .id, .kind = .text },
+            .{ .name = .title, .kind = .text },
+            .{ .name = .project, .kind = .text },
+            .{ .name = .status, .kind = .text },
+            .{ .name = .updated, .kind = .integer },
+            .{ .name = .locked, .kind = .boolean },
+        },
+        .shown = &.{ .id, .title, .project, .status, .updated, .locked },
+        .order = .{ .field = .updated, .descending = true },
+    },
 });
 pub const Args = struct {
     from: ?Value = null,
@@ -478,6 +511,7 @@ pub const Args = struct {
     count: ?Value = null,
     group: ?Value = null,
     of: ?Value = null,
+    project: ?Value = null,
 };
 
 pub const Place = struct {
@@ -492,6 +526,10 @@ pub const Place = struct {
     global_settings: ?[]const u8 = null,
     /// Trust state of the project working tree.
     tree: settings_layers.Tree = .{ .trusted = null },
+    /// Host-backed cross-project resolution and discovery; null in standalone unit tests.
+    peer_resolver: ?peer.Resolver = null,
+    /// Registered project id of the caller's own project, when known.
+    project_id: []const u8 = "",
 };
 
 const ROWS_MAX = 200;
@@ -531,7 +569,7 @@ fn scope(from: From, alias: []const u8, arena: Allocator) Allocator.Error!?[]con
         ),
         .kv => try arena.print("(instr({s}.key,'yw_')=0 OR EXISTS (SELECT 1 FROM tree " ++
             "WHERE substr(tree.id,1,3)='yw_' AND instr({s}.key,tree.id)>0))", .{ alias, alias }),
-        .messages, .session_settings, .settings, .lessons => null,
+        .messages, .session_settings, .settings, .lessons, .projects, .sessions => null,
     };
 }
 
@@ -567,6 +605,7 @@ fn database_name(database: Database) []const u8 {
         .project => "main",
         .planner => "planner",
         .session => "conversation",
+        .temp => "temp",
     };
 }
 
@@ -609,6 +648,8 @@ const Builder = struct {
     scope_text: []const u8 = "",
     cross_read: bool = false,
     cross_head: []const u8 = "",
+    source: ?peer.Source = null,
+    project_unlocked: bool = false,
 
     fn invalid(builder: *Builder, message: []const u8) BuildError {
         builder.problem = message;
@@ -923,6 +964,7 @@ fn has_field(where: std.json.ObjectMap, field: Field) bool {
 }
 
 fn defaults(builder: *Builder, out: *Writer, where: std.json.ObjectMap) BuildError!void {
+    if (builder.project_unlocked) return;
     const caller = builder.caller;
     const arena = builder.arena;
     switch (builder.from) {
@@ -972,6 +1014,8 @@ fn defaults(builder: *Builder, out: *Writer, where: std.json.ObjectMap) BuildErr
         .kv,
         .reports,
         .checks,
+        .projects,
+        .sessions,
         => {},
     }
 }
@@ -1009,12 +1053,22 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
         selection.len = @intCast(entity.shown.len);
     }
     var sql: Writer.Allocating = .init(arena);
-    try sql.writer.writeAll("WITH root(id) AS (SELECT " ++ (comptime tree_root_sql("main")) ++
-        "), tree(id) AS (SELECT id FROM root UNION SELECT 'sup:'||id FROM root UNION " ++
-        "SELECT id FROM main.run WHERE supervisor IN root UNION SELECT ?1 UNION SELECT ?2) " ++
-        "SELECT ");
-    try builder.bind(.{ .string = builder.caller.id });
-    try builder.bind(.{ .string = builder.caller.session });
+    if (builder.project_unlocked) {
+        try sql.writer.writeAll(
+            "WITH tree(id) AS (SELECT id FROM temp.ymir_unlocked UNION " ++
+                "SELECT id FROM main.run WHERE supervisor IN " ++
+                "(SELECT id FROM temp.ymir_unlocked)) SELECT ",
+        );
+    } else if (entity.database == .temp) {
+        try sql.writer.writeAll("SELECT ");
+    } else {
+        try sql.writer.writeAll("WITH root(id) AS (SELECT " ++ (comptime tree_root_sql("main")) ++
+            "), tree(id) AS (SELECT id FROM root UNION SELECT 'sup:'||id FROM root UNION " ++
+            "SELECT id FROM main.run WHERE supervisor IN root UNION SELECT ?1 UNION SELECT ?2) " ++
+            "SELECT ");
+        try builder.bind(.{ .string = builder.caller.id });
+        try builder.bind(.{ .string = builder.caller.session });
+    }
     try projections(builder, &sql.writer, selection.names[0..selection.len]);
     if (aggregate) try sql.writer.print("{s}count(*) AS \"count\"", .{
         if (selection.len == 0) "" else ", ",
@@ -1037,12 +1091,17 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
         .decisions,
         .reports,
         .checks,
+        .projects,
+        .sessions,
         => try sql.writer.print(" FROM {s}.\"{s}\" AS t", .{
             database_name(entity.database), entity.table,
         }),
     }
     var tail: Writer.Allocating = .init(arena);
-    const condition_text = try scope(builder.from, "t", arena);
+    const condition_text = if (builder.from == .kv and builder.cross_read)
+        "t.key IN (SELECT key FROM temp.ymir_kv_ok)"
+    else
+        try scope(builder.from, "t", arena);
     try tail.writer.print(" WHERE {s}", .{condition_text orelse "1"});
     if (builder.cross_read and (builder.from == .session_settings or builder.from == .settings)) {
         try tail.writer.writeAll(" AND lower(t.\"key\") NOT IN ('env', 'secrets')");
@@ -1379,13 +1438,71 @@ pub fn check_peer_read(
     };
 }
 
-fn read(place: Place, builder: *Builder, args: Args, sql: []const u8, limit: u32) ReadError!Result {
-    const arena = builder.arena;
-    const path = try arena.dupeSentinel(u8, place.project.filename(), 0);
-    var db = try sqlite.Db.open(path, .read_only);
-    defer db.close();
+fn open_checked(io: ?std.Io, arena: Allocator, raw_path: []const u8) ReadError!sqlite.Db {
+    const path = try arena.dupeSentinel(u8, raw_path, 0);
+    const active_io = io orelse {
+        var db = try sqlite.Db.open(path, .read_only);
+        errdefer db.close();
+        try db.busy_timeout(2_000);
+        return db;
+    };
+    const before = std.Io.Dir.cwd().statFile(
+        active_io,
+        raw_path,
+        .{ .follow_symlinks = false },
+    ) catch return error.Sqlite;
+    if (before.kind != .file or before.nlink != 1) return error.Sqlite;
+    var db = try sqlite.Db.open_read_only_no_follow(path);
+    errdefer db.close();
+    const after = std.Io.Dir.cwd().statFile(
+        active_io,
+        raw_path,
+        .{ .follow_symlinks = false },
+    ) catch return error.Sqlite;
+    if (after.kind != .file or after.nlink != 1 or
+        after.inode != before.inode or !std.meta.eql(after.ctime, before.ctime))
+    {
+        return error.Sqlite;
+    }
+    try db.exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY");
     try db.busy_timeout(2_000);
-    try attach(db, "ATTACH DATABASE ? AS planner", place.planner.filename());
+    return db;
+}
+
+fn read(
+    place: Place,
+    builder: *Builder,
+    args: Args,
+    sql: []const u8,
+    limit: u32,
+    unlocked_sessions: []const []const u8,
+) ReadError!Result {
+    const arena = builder.arena;
+    var db = try open_checked(
+        if (builder.cross_read) place.io else null,
+        arena,
+        place.project.filename(),
+    );
+    defer db.close();
+    const planner_path = place.planner.filename();
+    if (planner_path.len > 0) {
+        try attach(db, "ATTACH DATABASE ? AS planner", planner_path);
+    }
+    if (builder.project_unlocked) {
+        try db.exec("CREATE TEMP TABLE ymir_unlocked(id TEXT PRIMARY KEY)");
+        var ins = try db.prepare("INSERT OR IGNORE INTO temp.ymir_unlocked VALUES (?1)");
+        defer ins.finalize();
+        for (unlocked_sessions) |sid| {
+            try ins.bind_text(1, sid);
+            _ = try ins.step();
+            ins.reset();
+            const sup = try arena.print("sup:{s}", .{sid});
+            try ins.bind_text(1, sup);
+            _ = try ins.step();
+            ins.reset();
+        }
+    }
+    var in_txn = false;
     if (entities.get(builder.from).database == .session) {
         const id = if (args.of) |value| value.string else "";
         const session = try session_path(place, arena, id);
@@ -1393,7 +1510,35 @@ fn read(place: Place, builder: *Builder, args: Args, sql: []const u8, limit: u32
         try attach(db, "ATTACH DATABASE ? AS conversation", session);
         if (id.len != 0) {
             try db.exec("BEGIN");
+            in_txn = true;
             if (!try session_owner(db, "conversation", id)) return owner_refusal(arena, id);
+        }
+    }
+    if (builder.cross_read and !in_txn) {
+        try db.exec("BEGIN");
+    }
+    if (builder.from == .kv and builder.cross_read) {
+        if (builder.project_unlocked) {
+            try populate_kv_ok(
+                db,
+                arena,
+                "main",
+                "SELECT id FROM temp.ymir_unlocked UNION " ++
+                    "SELECT id FROM main.run WHERE supervisor IN " ++
+                    "(SELECT id FROM temp.ymir_unlocked)",
+                &.{},
+            );
+        } else {
+            try populate_kv_ok(
+                db,
+                arena,
+                "main",
+                "WITH root(id) AS (SELECT " ++ (comptime tree_root_sql("main")) ++
+                    ") SELECT id FROM root UNION SELECT 'sup:'||id FROM root " ++
+                    "UNION SELECT id FROM main.run WHERE supervisor IN root " ++
+                    "UNION SELECT ?1 UNION SELECT ?2",
+                &.{ builder.caller.id, builder.caller.session },
+            );
         }
     }
     var statement = db.prepare(sql) catch |err| {
@@ -1427,6 +1572,8 @@ fn read(place: Place, builder: *Builder, args: Args, sql: []const u8, limit: u32
             .decisions,
             .plan_runs,
             .plan_sessions,
+            .projects,
+            .sessions,
             => "",
         };
         const table = entities.get(builder.from).table;
@@ -1457,6 +1604,7 @@ fn read(place: Place, builder: *Builder, args: Args, sql: []const u8, limit: u32
         builder.scope_text,
         builder.cross_head,
         builder.from,
+        builder.source,
     );
 }
 
@@ -1471,7 +1619,256 @@ fn read_sql(db: sqlite.Db, builder: *Builder, sql: []const u8, limit: u32) ReadE
         builder.scope_text,
         builder.cross_head,
         builder.from,
+        builder.source,
     );
+}
+
+fn run_projects(
+    place: Place,
+    builder: *Builder,
+    args: Args,
+    limit: u32,
+) Allocator.Error!Result {
+    const arena = builder.arena;
+    const rows = if (place.peer_resolver) |resolver|
+        try resolver.projects(arena)
+    else blk: {
+        const root = peer_root(place);
+        const raw_id = if (place.project_id.len > 0)
+            place.project_id
+        else
+            peer.project_name(root);
+        const raw_name = peer.project_name(root);
+        const one = try arena.alloc(peer.ProjectRow, 1);
+        if (place.io) |io| {
+            var known = peer.load_target_secrets(io, arena, .{
+                .root = root,
+                .global = place.global_settings,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => @import("../agent/secret_mask.zig").Known{},
+            };
+            one[0] = .{
+                .id = try peer.mask_text(arena, raw_id, &known),
+                .root = try peer.mask_text(arena, root, &known),
+                .name = try peer.mask_text(arena, raw_name, &known),
+                .sessions = 0,
+                .locked = false,
+            };
+        } else {
+            one[0] = .{
+                .id = raw_id,
+                .root = root,
+                .name = raw_name,
+                .sessions = 0,
+                .locked = false,
+            };
+        }
+        break :blk one;
+    };
+    builder.scope_text = "projects on this machine";
+    const sql = build(builder, args, limit) catch |err| switch (err) {
+        error.InvalidQuery => return .{ .failed = true, .text = builder.problem },
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    return query_temp_projects(builder, rows, sql, limit) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => error.OutOfMemory,
+        else => read_failure(arena, err),
+    };
+}
+
+fn query_temp_projects(
+    builder: *Builder,
+    rows: []const peer.ProjectRow,
+    sql: []const u8,
+    limit: u32,
+) ReadError!Result {
+    var db = try sqlite.Db.open_workspace();
+    defer db.close();
+    try db.exec(
+        "CREATE TEMP TABLE projects(" ++
+            "id TEXT, root TEXT, name TEXT, sessions INTEGER, locked INTEGER)",
+    );
+    var ins = try db.prepare("INSERT INTO temp.projects VALUES (?1, ?2, ?3, ?4, ?5)");
+    defer ins.finalize();
+    for (rows) |row| {
+        try ins.bind_text(1, row.id);
+        try ins.bind_text(2, row.root);
+        try ins.bind_text(3, row.name);
+        try ins.bind_int(4, row.sessions);
+        try ins.bind_int(5, @intFromBool(row.locked));
+        _ = try ins.step();
+        ins.reset();
+    }
+    return read_sql(db, builder, sql, limit);
+}
+
+fn run_sessions(
+    place: Place,
+    builder: *Builder,
+    args: Args,
+    project_hint: []const u8,
+    limit: u32,
+) Allocator.Error!Result {
+    const arena = builder.arena;
+    const rows = if (place.peer_resolver) |resolver| blk: {
+        const res = try resolver.sessions(arena, project_hint);
+        switch (res.status) {
+            .ok => break :blk res.rows,
+            .state_root => return peer.state_root_refusal(arena, "query", project_hint),
+            .unregistered_project, .not_found, .ambiguous => {
+                return peer.unregistered_project_refusal(arena, "query", project_hint);
+            },
+        }
+    } else blk: {
+        if (project_hint.len > 0) {
+            return peer.unregistered_project_refusal(arena, "query", project_hint);
+        }
+        break :blk &[_]peer.SessionRow{};
+    };
+    builder.scope_text = if (project_hint.len > 0)
+        try arena.print("sessions of project {s}", .{project_hint})
+    else
+        "sessions on this machine";
+    const sql = build(builder, args, limit) catch |err| switch (err) {
+        error.InvalidQuery => return .{ .failed = true, .text = builder.problem },
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    return query_temp_sessions(builder, rows, sql, limit) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => error.OutOfMemory,
+        else => read_failure(arena, err),
+    };
+}
+
+fn query_temp_sessions(
+    builder: *Builder,
+    rows: []const peer.SessionRow,
+    sql: []const u8,
+    limit: u32,
+) ReadError!Result {
+    var db = try sqlite.Db.open_workspace();
+    defer db.close();
+    try db.exec(
+        "CREATE TEMP TABLE sessions(" ++
+            "id TEXT, title TEXT, project TEXT, status TEXT, updated INTEGER, locked INTEGER)",
+    );
+    var ins = try db.prepare("INSERT INTO temp.sessions VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
+    defer ins.finalize();
+    for (rows) |row| {
+        try ins.bind_text(1, row.id);
+        if (row.title) |t| try ins.bind_text(2, t) else try ins.bind_null(2);
+        try ins.bind_text(3, row.project);
+        if (row.status) |s| try ins.bind_text(4, @tagName(s)) else try ins.bind_null(4);
+        if (row.updated) |u| try ins.bind_int(5, u) else try ins.bind_null(5);
+        try ins.bind_int(6, @intFromBool(row.locked));
+        _ = try ins.step();
+        ins.reset();
+    }
+    return read_sql(db, builder, sql, limit);
+}
+
+/// Parsed key kind at the `kv` db edge for cross-session and cross-project filtering.
+/// Unknown key kinds are excluded on cross reads.
+pub const KvKey = union(enum) {
+    request: []const u8,
+    read: []const u8,
+    oracle_handler: []const u8,
+    fwd: i64,
+    route: i64,
+    unknown,
+};
+
+pub fn parse_kv_key(key: []const u8) KvKey {
+    if (std.mem.startsWith(u8, key, "request:")) {
+        const rest = key["request:".len..];
+        const tab = std.mem.indexOfScalar(u8, rest, '\t') orelse return .unknown;
+        if (tab == 0) return .unknown;
+        return .{ .request = rest[0..tab] };
+    }
+    if (std.mem.startsWith(u8, key, "read:")) {
+        const owner = key["read:".len..];
+        if (owner.len == 0) return .unknown;
+        return .{ .read = owner };
+    }
+    if (std.mem.startsWith(u8, key, "oracle_handler:")) {
+        const owner = key["oracle_handler:".len..];
+        if (owner.len == 0) return .unknown;
+        return .{ .oracle_handler = owner };
+    }
+    if (std.mem.startsWith(u8, key, "fwd:")) {
+        const id = std.fmt.parseInt(i64, key["fwd:".len..], 10) catch return .unknown;
+        return .{ .fwd = id };
+    }
+    if (std.mem.startsWith(u8, key, "route:")) {
+        const id = std.fmt.parseInt(i64, key["route:".len..], 10) catch return .unknown;
+        return .{ .route = id };
+    }
+    return .unknown;
+}
+
+/// Populates `temp.ymir_kv_ok(key TEXT PRIMARY KEY)` with only those `kv` keys from
+/// `source_schema` whose owning session/run is in the allowed `scope_query` set.
+pub fn populate_kv_ok(
+    db: sqlite.Db,
+    arena: Allocator,
+    source_schema: []const u8,
+    scope_query: []const u8,
+    scope_args: []const []const u8,
+) ReadError!void {
+    try db.exec(
+        "CREATE TEMP TABLE IF NOT EXISTS ymir_kv_ok(key TEXT PRIMARY KEY); " ++
+            "DELETE FROM temp.ymir_kv_ok",
+    );
+    var scope_ids: std.StringHashMapUnmanaged(void) = .empty;
+    {
+        var st = try db.prepare(scope_query);
+        defer st.finalize();
+        for (scope_args, 1..) |arg, idx| {
+            try st.bind_text(@intCast(idx), arg);
+        }
+        while (try st.step()) {
+            const id = st.column_text(0);
+            if (id.len > 0) try scope_ids.put(arena, try arena.dupe(u8, id), {});
+        }
+    }
+    const kv_sql = try arena.print("SELECT key FROM {s}.kv", .{source_schema});
+    var kv_stmt = db.prepare(kv_sql) catch |err| switch (err) {
+        error.Sqlite => return,
+        else => return err,
+    };
+    defer kv_stmt.finalize();
+
+    const mail_sql = try arena.print(
+        "SELECT sender, recipient FROM {s}.mail WHERE id = ?1 LIMIT 1",
+        .{source_schema},
+    );
+    var mail_stmt: ?sqlite.Statement = db.prepare(mail_sql) catch null;
+    defer if (mail_stmt) |*ms| ms.finalize();
+
+    var ins = try db.prepare("INSERT OR IGNORE INTO temp.ymir_kv_ok VALUES (?1)");
+    defer ins.finalize();
+
+    while (try kv_stmt.step()) {
+        const key = kv_stmt.column_text(0);
+        const allowed = switch (parse_kv_key(key)) {
+            .request, .read, .oracle_handler => |owner| scope_ids.contains(owner),
+            .fwd, .route => |mail_id| blk: {
+                const ms = if (mail_stmt) |*s| s else break :blk false;
+                ms.reset();
+                try ms.bind_int(1, mail_id);
+                if (!try ms.step()) break :blk false;
+                const sender = ms.column_text(0);
+                const recipient = ms.column_text(1);
+                break :blk scope_ids.contains(sender) and scope_ids.contains(recipient);
+            },
+            .unknown => false,
+        };
+        if (allowed) {
+            try ins.bind_text(1, key);
+            _ = try ins.step();
+            ins.reset();
+        }
+    }
 }
 
 pub const NO_SESSION = "db: this agent keeps no session.db (a jsonl session); " ++
@@ -1517,49 +1914,370 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
         .text = "query: limit is an integer from 1 to 200",
     };
     const limit: u32 = @intCast(cap.integer);
+    const project_hint: []const u8 = if (args.project) |value| switch (value) {
+        .string => value.string,
+        else => return .{
+            .failed = true,
+            .text = "query: project is a project id or absolute root path",
+        },
+    } else "";
+
+    if (from == .projects) {
+        if (args.of != null or project_hint.len > 0) return .{
+            .failed = true,
+            .text = "query: from=\"projects\" does not take of= or project=",
+        };
+        return run_projects(place, &builder, args, limit);
+    }
+    if (from == .sessions) {
+        if (args.of != null) return .{
+            .failed = true,
+            .text = "query: from=\"sessions\" takes project=, not of=",
+        };
+        return run_sessions(place, &builder, args, project_hint, limit);
+    }
+
     var target_place = place;
+    var opened_project: ?sqlite.Db = null;
+    defer if (opened_project) |*d| d.close();
+    var opened_planner: ?sqlite.Db = null;
+    defer if (opened_planner) |*d| d.close();
+    var mask_target: ?peer.Target = null;
+    var unlocked_sessions: std.ArrayList([]const u8) = .empty;
+    const caller_root = peer_root(place);
+
     if (args.of) |value| {
         if (value != .string or !valid_id(value.string)) return .{
             .failed = true,
             .text = "query: of is a session or run id (s_... or yw_...)",
         };
+        const target_id = value.string;
         const is_session = entities.get(from).database == .session;
-        const own = (if (is_session)
-            conversation_id(place, value.string)
+        const local_own = if (project_hint.len == 0)
+            (if (is_session)
+                conversation_id(place, target_id)
+            else
+                tree_id(place, target_id)) catch |err| return read_failure(arena, err)
         else
-            tree_id(place, value.string)) catch |err| return read_failure(arena, err);
-        const access = check_peer_read(place, arena, value.string, own) catch |err| switch (err) {
-            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-            error.Canceled => return .{ .failed = true, .text = "query failed: Canceled" },
-            else => |e| return read_failure(arena, e),
-        };
-        switch (access) {
-            .own => {
-                if (is_session) {
-                    builder.scope_text = try arena.print(
-                        "session {s} (of your tree)",
-                        .{value.string},
-                    );
-                }
-            },
-            .locked => |layer| return locked_refusal(arena, value.string, layer),
-            .cross => |info| {
-                builder.cross_read = true;
-                builder.cross_head = try peer.data_head(arena, info.session, info.root);
+            false;
+
+        if (local_own) {
+            if (is_session) {
                 builder.scope_text = try arena.print(
-                    "session {s}'s tree (another session, read-only)",
-                    .{info.session},
+                    "session {s} (of your tree)",
+                    .{target_id},
                 );
-                target_place.caller = .{
-                    .id = try arena.print("sup:{s}", .{info.session}),
-                    .session = info.session,
-                    .cwd = place.caller.cwd,
-                    .role = .main,
-                };
-                builder.caller = target_place.caller;
-            },
+            }
+        } else if (project_hint.len > 0 or place.peer_resolver != null) {
+            const resolver = place.peer_resolver orelse
+                return peer.unregistered_project_refusal(arena, "query", project_hint);
+            const resolved = try resolver.resolve(arena, target_id, project_hint);
+            switch (resolved.status) {
+                .state_root => return peer.state_root_refusal(arena, "query", project_hint),
+                .unregistered_project => return peer.unregistered_project_refusal(
+                    arena,
+                    "query",
+                    project_hint,
+                ),
+                .ambiguous => {
+                    return peer.ambiguous_refusal(arena, "query", target_id, resolved.matches);
+                },
+                .not_found => {
+                    if (project_hint.len > 0) {
+                        return .{
+                            .failed = true,
+                            .text = try arena.print(
+                                "query: no session or run {s} in project {s}",
+                                .{ target_id, project_hint },
+                            ),
+                        };
+                    }
+                    // Fall back to local S1 check (may be locked or missing).
+                    const access = check_peer_read(
+                        place,
+                        arena,
+                        target_id,
+                        false,
+                    ) catch |err| switch (err) {
+                        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+                        error.Canceled => return .{
+                            .failed = true,
+                            .text = "query failed: Canceled",
+                        },
+                        else => |e| return read_failure(arena, e),
+                    };
+                    switch (access) {
+                        .locked => |layer| return locked_refusal(arena, target_id, layer),
+                        .own => {},
+                        .cross => |info| {
+                            builder.cross_read = true;
+                            builder.cross_head = try peer.data_head(arena, info.session, info.root);
+                            builder.scope_text = try arena.print(
+                                "session {s}'s tree (another session, read-only)",
+                                .{info.session},
+                            );
+                            builder.source = .{
+                                .session = info.session,
+                                .project = if (place.project_id.len > 0)
+                                    place.project_id
+                                else
+                                    peer.project_name(info.root),
+                            };
+                            mask_target = .{
+                                .root = info.root,
+                                .session = info.session,
+                                .global = place.global_settings,
+                            };
+                            target_place.caller = .{
+                                .id = try arena.print("sup:{s}", .{info.session}),
+                                .session = info.session,
+                                .cwd = place.caller.cwd,
+                                .role = .main,
+                            };
+                            builder.caller = target_place.caller;
+                        },
+                    }
+                },
+                .ok => {
+                    const same_project = peer.roots_equal(caller_root, resolved.root);
+                    const io = place.io orelse return locked_refusal(arena, target_id, .session);
+                    const target_local = try std.fs.path.join(
+                        arena,
+                        &.{ resolved.root, ".ymir", "local" },
+                    );
+                    const target_info: peer.Target = .{
+                        .root = resolved.root,
+                        .session = resolved.session,
+                        .local = target_local,
+                        .global = place.global_settings,
+                        .tree = if (same_project) place.tree else .{ .trusted = null },
+                    };
+                    const decision = peer.peer_access(
+                        io,
+                        arena,
+                        .{
+                            .id = place.caller.id,
+                            .session = place.caller.session,
+                            .root = caller_root,
+                            .same_tree = false,
+                        },
+                        target_info,
+                        .read,
+                    ) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.Canceled => return .{
+                            .failed = true,
+                            .text = "query failed: Canceled",
+                        },
+                    };
+                    switch (decision) {
+                        .locked => |layer| return locked_refusal(arena, target_id, layer),
+                        .ask => return locked_refusal(arena, target_id, .session),
+                        .allow => if (resolved.session.len == 0)
+                            return locked_refusal(arena, target_id, .session),
+                    }
+                    if (!same_project) {
+                        const proj_path = try std.fs.path.join(
+                            arena,
+                            &.{ target_local, "project.db" },
+                        );
+                        opened_project = open_checked(place.io, arena, proj_path) catch |err|
+                            return read_failure(arena, err);
+                        target_place.project = opened_project.?;
+                        const plan_path = try std.fs.path.join(
+                            arena,
+                            &.{ target_local, "planner.db" },
+                        );
+                        opened_planner = open_checked(place.io, arena, plan_path) catch |err|
+                            return read_failure(arena, err);
+                        target_place.planner = opened_planner.?;
+                        target_place.root = resolved.root;
+                    }
+                    builder.cross_read = true;
+                    builder.cross_head = try peer.data_head(arena, resolved.session, resolved.root);
+                    builder.scope_text = if (same_project)
+                        try arena.print(
+                            "session {s}'s tree (another session, read-only)",
+                            .{resolved.session},
+                        )
+                    else
+                        try arena.print(
+                            "session {s} of project {s} (another session, read-only)",
+                            .{ resolved.session, peer.project_name(resolved.root) },
+                        );
+                    builder.source = .{
+                        .session = resolved.session,
+                        .project = resolved.project,
+                    };
+                    mask_target = target_info;
+                    target_place.caller = .{
+                        .id = try arena.print("sup:{s}", .{resolved.session}),
+                        .session = resolved.session,
+                        .cwd = resolved.root,
+                        .role = .main,
+                    };
+                    builder.caller = target_place.caller;
+                },
+            }
+        } else {
+            const access = check_peer_read(
+                place,
+                arena,
+                target_id,
+                false,
+            ) catch |err| switch (err) {
+                error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+                error.Canceled => return .{ .failed = true, .text = "query failed: Canceled" },
+                else => |e| return read_failure(arena, e),
+            };
+            switch (access) {
+                .own => {
+                    if (is_session) {
+                        builder.scope_text = try arena.print(
+                            "session {s} (of your tree)",
+                            .{target_id},
+                        );
+                    }
+                },
+                .locked => |layer| return locked_refusal(arena, target_id, layer),
+                .cross => |info| {
+                    builder.cross_read = true;
+                    builder.cross_head = try peer.data_head(arena, info.session, info.root);
+                    builder.scope_text = try arena.print(
+                        "session {s}'s tree (another session, read-only)",
+                        .{info.session},
+                    );
+                    builder.source = .{
+                        .session = info.session,
+                        .project = if (place.project_id.len > 0)
+                            place.project_id
+                        else
+                            peer.project_name(info.root),
+                    };
+                    mask_target = .{
+                        .root = info.root,
+                        .session = info.session,
+                        .global = place.global_settings,
+                    };
+                    target_place.caller = .{
+                        .id = try arena.print("sup:{s}", .{info.session}),
+                        .session = info.session,
+                        .cwd = place.caller.cwd,
+                        .role = .main,
+                    };
+                    builder.caller = target_place.caller;
+                },
+            }
         }
-    } else if (entities.get(from).database == .session) builder.scope_text = "your session";
+    } else if (project_hint.len > 0) {
+        if (entities.get(from).database == .session) {
+            return .{
+                .failed = true,
+                .text = try arena.print(
+                    "query: from=\"{s}\" with project= requires of=<session id>",
+                    .{name},
+                ),
+            };
+        }
+        const resolver = place.peer_resolver orelse
+            return peer.unregistered_project_refusal(arena, "query", project_hint);
+        const resolved = try resolver.resolve(arena, "", project_hint);
+        switch (resolved.status) {
+            .state_root => return peer.state_root_refusal(arena, "query", project_hint),
+            .unregistered_project, .not_found, .ambiguous => {
+                return peer.unregistered_project_refusal(arena, "query", project_hint);
+            },
+            .ok => {},
+        }
+        const io = place.io orelse
+            return peer.project_locked_refusal(arena, "query", project_hint, .project);
+        const same_project = peer.roots_equal(caller_root, resolved.root);
+        const target_local = try std.fs.path.join(arena, &.{ resolved.root, ".ymir", "local" });
+        const target_info: peer.Target = .{
+            .root = resolved.root,
+            .session = "",
+            .local = target_local,
+            .global = place.global_settings,
+            .tree = if (same_project) place.tree else .{ .trusted = null },
+        };
+        if (!same_project) {
+            const decision = peer.peer_access(
+                io,
+                arena,
+                .{
+                    .id = place.caller.id,
+                    .session = place.caller.session,
+                    .root = caller_root,
+                    .same_tree = false,
+                },
+                target_info,
+                .read,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return .{ .failed = true, .text = "query failed: Canceled" },
+            };
+            switch (decision) {
+                .locked => |layer| return peer.project_locked_refusal(
+                    arena,
+                    "query",
+                    project_hint,
+                    layer,
+                ),
+                .ask => return peer.project_locked_refusal(
+                    arena,
+                    "query",
+                    project_hint,
+                    .project,
+                ),
+                .allow => {},
+            }
+            const proj_path = try std.fs.path.join(arena, &.{ target_local, "project.db" });
+            opened_project = open_checked(place.io, arena, proj_path) catch |err|
+                return read_failure(arena, err);
+            target_place.project = opened_project.?;
+            const plan_path = try std.fs.path.join(arena, &.{ target_local, "planner.db" });
+            opened_planner = open_checked(place.io, arena, plan_path) catch |err|
+                return read_failure(arena, err);
+            target_place.planner = opened_planner.?;
+            target_place.root = resolved.root;
+        }
+        const sess_res = try resolver.sessions(arena, resolved.project);
+        var locked_count: usize = 0;
+        if (sess_res.status == .ok) {
+            for (sess_res.rows) |srow| {
+                if (srow.locked) {
+                    locked_count += 1;
+                } else {
+                    try unlocked_sessions.append(arena, srow.id);
+                }
+            }
+        }
+        builder.cross_read = true;
+        builder.project_unlocked = true;
+        builder.cross_head = try peer.project_data_head(arena, resolved.root);
+        builder.scope_text = if (locked_count > 0)
+            try arena.print(
+                "project {s} (another project, read-only; {d} locked session{s} left out)",
+                .{
+                    peer.project_name(resolved.root),
+                    locked_count,
+                    if (locked_count == 1) "" else "s",
+                },
+            )
+        else
+            try arena.print(
+                "project {s} (another project, read-only)",
+                .{peer.project_name(resolved.root)},
+            );
+        builder.source = .{
+            .session = null,
+            .project = resolved.project,
+        };
+        mask_target = target_info;
+    } else if (entities.get(from).database == .session) {
+        builder.scope_text = "your session";
+    }
+
     if (!builder.cross_read) {
         caller_step(target_place, &builder) catch |err| return read_failure(arena, err);
     }
@@ -1567,10 +2285,26 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
         error.InvalidQuery => return .{ .failed = true, .text = builder.problem },
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
     };
-    return read(place, &builder, args, sql, limit) catch |err| switch (err) {
-        error.OutOfMemory, error.WriteFailed => error.OutOfMemory,
-        else => read_failure(arena, err),
+    var result = read(
+        target_place,
+        &builder,
+        args,
+        sql,
+        limit,
+        unlocked_sessions.items,
+    ) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        else => return read_failure(arena, err),
     };
+    if (mask_target) |mt| {
+        if (place.io) |io| {
+            peer.mask_target_result(io, arena, mt, &result) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return .{ .failed = true, .text = "query failed: Canceled" },
+            };
+        }
+    }
+    return result;
 }
 
 fn worker_caller(caller: Caller) bool {
@@ -1657,7 +2391,7 @@ pub fn render(
     limit: u32,
     scope_text: []const u8,
 ) ReadError!Result {
-    return render_rows(arena, statement, limit, scope_text, "", null);
+    return render_rows(arena, statement, limit, scope_text, "", null, null);
 }
 
 pub fn render_with_head(
@@ -1667,7 +2401,18 @@ pub fn render_with_head(
     scope_text: []const u8,
     cross_head: []const u8,
 ) ReadError!Result {
-    return render_rows(arena, statement, limit, scope_text, cross_head, null);
+    return render_rows(arena, statement, limit, scope_text, cross_head, null, null);
+}
+
+pub fn render_with_source(
+    arena: Allocator,
+    statement: sqlite.Statement,
+    limit: u32,
+    scope_text: []const u8,
+    cross_head: []const u8,
+    source_info: ?peer.Source,
+) ReadError!Result {
+    return render_rows(arena, statement, limit, scope_text, cross_head, null, source_info);
 }
 
 fn render_rows(
@@ -1677,6 +2422,7 @@ fn render_rows(
     scope_text: []const u8,
     cross_head: []const u8,
     source: ?From,
+    source_info: ?peer.Source,
 ) ReadError!Result {
     const columns = statement.column_count();
     if (columns > COLUMNS_MAX) return error.TooBig;
@@ -1684,6 +2430,7 @@ fn render_rows(
     var text: Writer.Allocating = .init(arena);
     var rows: Writer.Allocating = .init(arena);
     var ops_column: ?usize = null;
+    var locked_column: ?usize = null;
     if (cross_head.len != 0) try text.writer.print("{s}\n", .{cross_head});
     if (scope_text.len != 0) try text.writer.print("scope: {s}\n", .{scope_text});
     for (0..columns) |index| {
@@ -1692,6 +2439,11 @@ fn render_rows(
         header[index] = try arena.dupe(u8, statement.column_name(@intCast(index)));
         if (source == .messages and std.meta.stringToEnum(Field, header[index]) == .ops) {
             ops_column = index;
+        }
+        if ((source == .projects or source == .sessions) and
+            std.meta.stringToEnum(Field, header[index]) == .locked)
+        {
+            locked_column = index;
         }
         try text.writer.writeAll(header[index]);
     }
@@ -1723,6 +2475,13 @@ fn render_rows(
                 }
                 try rows.writer.writeAll(value);
                 try text.writer.writeAll(value);
+            } else if (locked_column == index and
+                statement.column_type(@intCast(index)) == .integer)
+            {
+                const flag = statement.column_int(@intCast(index)) != 0;
+                const word = if (flag) "true" else "false";
+                try rows.writer.writeAll(word);
+                try text.writer.writeAll(word);
             } else {
                 try cell(arena, &rows.writer, &text.writer, statement, @intCast(index));
             }
@@ -1742,6 +2501,15 @@ fn render_rows(
     if (scope_text.len != 0) try details.writer.print("\"scope\":{f},", .{
         std.json.fmt(try arena.print("scope: {s}", .{scope_text}), .{}),
     });
+    if (source_info) |src| {
+        try details.writer.writeAll("\"source\":{\"session\":");
+        if (src.session) |sid| {
+            try details.writer.print("{f}", .{std.json.fmt(sid, .{})});
+        } else {
+            try details.writer.writeAll("null");
+        }
+        try details.writer.print(",\"project\":{f}}},", .{std.json.fmt(src.project, .{})});
+    }
     try details.writer.print("\"text\":{f}", .{std.json.fmt(text.written(), .{})});
     try details.writer.writeByte('}');
     return .{ .text = text.written(), .details_json = details.written() };
@@ -1825,6 +2593,10 @@ fn build_text(arena: Allocator, request: []const u8, caller: Caller, step: i64) 
         error.InvalidQuery => return .{ .problem = builder.problem },
         else => |rest| return rest,
     };
+    if (entities.get(from).database == .temp) {
+        try testing.expect(builder.args.items.len >= 1);
+        return .{ .sql = sql, .args = builder.args.items, .scope_text = builder.scope_text };
+    }
     try testing.expect(builder.args.items.len >= 3);
     try testing.expectEqualStrings(caller.id, builder.args.items[0].string);
     try testing.expectEqualStrings(caller.session, builder.args.items[1].string);
@@ -2239,7 +3011,7 @@ test "query map: scope: each scoped entity's condition comes first in WHERE; a j
             .cwd = "/p",
         }, 0);
         switch (from) {
-            .settings, .lessons, .messages, .session_settings => {
+            .settings, .lessons, .messages, .session_settings, .projects, .sessions => {
                 try testing.expect(try scope(from, "t", arena) == null);
                 try testing.expect(std.mem.find(u8, built.sql, " WHERE 1 ORDER BY") != null);
             },

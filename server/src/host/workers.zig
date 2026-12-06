@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
 const host = @import("host.zig");
+const host_peer = @import("peer.zig");
 const Host = host.Host;
 const store = @import("../store/store.zig");
 const db_module = @import("../workers/db.zig");
@@ -418,6 +419,7 @@ fn serve(project: *Project) void {
         .context = project,
         .begin = begin_delete,
         .folders = folders_of(project),
+        .peer = host_peer.handle_request,
     }) catch |err| none: {
         std.log.warn("workers: the requests were not served: {t}", .{err});
         break :none 0;

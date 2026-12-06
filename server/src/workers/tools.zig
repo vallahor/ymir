@@ -25,6 +25,7 @@ const start_scout = @import("start_scout.zig");
 const worker_name = @import("worker_name.zig");
 const git = @import("risk_review.zig").git;
 const query_module = @import("query.zig");
+const peer = @import("../policy/peer.zig");
 const approval_module = @import("../policy/approval.zig");
 const age_text = @import("../agent/focus.zig").age_text;
 const clip_utf8 = @import("status_push.zig").clip_utf8;
@@ -50,6 +51,8 @@ root: []const u8 = "",
 global_settings: ?[]const u8 = null,
 tree: settings_layers.Tree = .{ .trusted = null },
 io: ?std.Io = null,
+peer_resolver: ?peer.Resolver = null,
+project_id: []const u8 = "",
 scout: ?start_scout.Context = null,
 control: Control,
 clock: clock_module.Clock,
@@ -373,7 +376,9 @@ pub const TOOLS = [_]Tool{
         .description = "Read Ymir's data by entity and field, with no SQL.",
         .schema_json = schema_of(query_module.Args),
         .effect = .read,
-        .fields = &.{ "from", "where", "select", "order", "limit", "count", "group", "of" },
+        .fields = &.{
+            "from", "where", "select", "order", "limit", "count", "group", "of", "project",
+        },
         .strict = true,
     },
     .{
@@ -3834,6 +3839,8 @@ pub fn query_place(coordinator: Coordinator) query_module.Place {
         .root = coordinator.root,
         .global_settings = coordinator.global_settings,
         .tree = coordinator.tree,
+        .peer_resolver = coordinator.peer_resolver,
+        .project_id = coordinator.project_id,
     };
 }
 
