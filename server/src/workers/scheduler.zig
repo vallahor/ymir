@@ -420,20 +420,28 @@ const CauseNext = union(enum) {
 const CAUSE_NEXT = std.EnumArray(run_module.EndCause, CauseNext).init(.{
     .none = .none,
     .done = .none,
-    .quota = .{ .text = "waits for the quota reset" },
-    .login = .{ .text = "needs a login" },
+    .quota = .{ .text = "wait for the quota reset, then worker resume" },
+    .login = .{ .text = "log in to the provider, then worker resume" },
     .overload = .resume_id,
     .connection = .resume_id,
     .provider = .resume_id,
-    .step_limit = .{ .text = "resume it to continue" },
-    .crash = .{ .text = "resume it" },
-    .host_restart = .{ .text = "resume it" },
-    .context_limit = .{ .text = "resume it with a handoff" },
-    .tool = .{ .text = "read its error" },
-    .other = .{ .text = "read its error" },
-    .start = .{ .text = "read its error" },
+    .step_limit = .{ .text = "resume it to continue (worker resume)" },
+    .crash = .{
+        .text = "read its error; resume it once the cause is fixed, or do the task another way",
+    },
+    .host_restart = .resume_id,
+    .context_limit = .{ .text = "start a fresh worker from brief_of{id}" },
+    .tool = .{
+        .text = "read its error; resume it once the cause is fixed, or do the task another way",
+    },
+    .other = .{
+        .text = "read its error; resume it once the cause is fixed, or do the task another way",
+    },
+    .start = .{
+        .text = "read its error; resume it once the cause is fixed, or do the task another way",
+    },
     .cancelled = .none,
-    .limit = .none,
+    .limit = .{ .text = "read the historical error; resume it if the task still applies" },
 });
 
 fn end_text_write(
@@ -4467,7 +4475,8 @@ test "workers scheduler: a tick adopts the live rows that no entry holds; a runn
                 "its agent is gone) · cause crash\n\nIt was temporary: not restarted.\n" ++
                 "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
                 "subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
-                "Status: failed: crash\nNext: resume it\n\n",
+                "Status: failed: crash\nNext: read its error; resume it once the cause is fixed, " ++
+                "or do the task another way\n\n",
             mails[0].text,
         );
     }
@@ -4544,7 +4553,8 @@ test "workers scheduler: recovered host loss tells the parent why the process is
             "\n\nIt was temporary: not restarted.\n" ++
             "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
             "subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
-            "Status: failed: host_restart\nNext: resume it\n\n",
+            "Status: failed: host_restart\n" ++
+            "Next: resume it: worker{action=\"resume\", id=\"yw_r\"}\n\n",
         mails[0].text,
     );
 }
@@ -4573,7 +4583,8 @@ test "workers scheduler: the parent and monitor hear only the crash that stays d
             "once what kills it is fixed, or do its task another way.\n" ++
             "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
             "subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
-            "Status: failed: crash\nNext: resume it\n\n",
+            "Status: failed: crash\nNext: read its error; resume it once the cause is fixed, " ++
+            "or do the task another way\n\n",
         mails[0].text,
     );
     const down = try db_module.mail_take(rig.t.db, testing.allocator, "yw_monitor", 10);
@@ -5193,7 +5204,7 @@ test "workers scheduler: a step limit end notice names step_limit and not provid
     try testing.expect(std.mem.find(u8, notice, "· cause step_limit") != null);
     try testing.expect(std.mem.find(u8, notice, "Status: failed: step_limit") != null);
     try testing.expect(
-        std.mem.find(u8, notice, "Next: resume it to continue\n") != null,
+        std.mem.find(u8, notice, "Next: resume it to continue (worker resume)\n") != null,
     );
     try testing.expect(std.mem.find(u8, notice, "provider") == null);
 }
@@ -5204,21 +5215,28 @@ test "workers scheduler: child end mail names cause and deterministic next step"
         state: run_module.State = .failed,
         next: ?[]const u8,
     };
+    const read_err =
+        "read its error; resume it once the cause is fixed, or do the task another way";
+    const resume_c = "resume it: worker{action=\"resume\", id=\"yw_c\"}";
     const cases = [_]Case{
-        .{ .cause = .quota, .next = "waits for the quota reset" },
-        .{ .cause = .login, .next = "needs a login" },
-        .{ .cause = .overload, .next = "resume it: worker{action=\"resume\", id=\"yw_c\"}" },
-        .{ .cause = .connection, .next = "resume it: worker{action=\"resume\", id=\"yw_c\"}" },
-        .{ .cause = .provider, .next = "resume it: worker{action=\"resume\", id=\"yw_c\"}" },
-        .{ .cause = .step_limit, .next = "resume it to continue" },
-        .{ .cause = .crash, .state = .died, .next = "resume it" },
-        .{ .cause = .host_restart, .state = .died, .next = "resume it" },
-        .{ .cause = .context_limit, .next = "resume it with a handoff" },
-        .{ .cause = .tool, .next = "read its error" },
-        .{ .cause = .other, .next = "read its error" },
-        .{ .cause = .start, .next = "read its error" },
+        .{ .cause = .quota, .next = "wait for the quota reset, then worker resume" },
+        .{ .cause = .login, .next = "log in to the provider, then worker resume" },
+        .{ .cause = .overload, .next = resume_c },
+        .{ .cause = .connection, .next = resume_c },
+        .{ .cause = .provider, .next = resume_c },
+        .{ .cause = .step_limit, .next = "resume it to continue (worker resume)" },
+        .{ .cause = .crash, .state = .died, .next = read_err },
+        .{ .cause = .host_restart, .state = .died, .next = resume_c },
+        .{ .cause = .context_limit, .next = "start a fresh worker from brief_of{id}" },
+        .{ .cause = .tool, .next = read_err },
+        .{ .cause = .other, .next = read_err },
+        .{ .cause = .start, .next = read_err },
         .{ .cause = .cancelled, .state = .cancelled, .next = null },
-        .{ .cause = .limit, .state = .cancelled, .next = null },
+        .{
+            .cause = .limit,
+            .state = .cancelled,
+            .next = "read the historical error; resume it if the task still applies",
+        },
     };
     for (cases) |case| {
         var run: Run = .{

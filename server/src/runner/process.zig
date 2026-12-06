@@ -6179,7 +6179,7 @@ test "runner process: the receiver tells the parent of a quota end and does not 
             "(in 16 min)]) " ++
             "· cause quota\n" ++ PROVIDER_END_USAGE ++ "0 s active" ++
             PROVIDER_END_COST ++ "\n\nStatus: failed: provider (quota)\n" ++
-            "Next: waits for the quota reset\n\n",
+            "Next: wait for the quota reset, then worker resume\n\n",
     });
 }
 
