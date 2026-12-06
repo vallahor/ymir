@@ -3797,3 +3797,62 @@ test "orch-verbs eval: subagent.eval fills defaults, target result, and skips sc
     try testing.expect(std.mem.find(u8, eval_run2.task, "1. step crit A") != null);
     try testing.expect(std.mem.find(u8, eval_run2.task, "2. step crit B") != null);
 }
+
+test "orch-verbs eval: eval_task refuses more than LIST_MAX accept lines and records of_tip" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+
+    // 1. Brief with 65 accept lines (> LIST_MAX=64) is refused with exact text.
+    var brief: std.Io.Writer.Allocating = .init(arena);
+    try brief.writer.writeAll("Build widget\nAccept:\n");
+    for (1..66) |i| {
+        try brief.writer.print("- crit {d}\n", .{i});
+    }
+    var w_brief: run_module.Run = .{ .kind = .code, .role = .worker };
+    defer w_brief.deinit(testing.allocator);
+    try w_brief.set(testing.allocator, "id", "yw_many_brief");
+    try w_brief.set(testing.allocator, "parent", rig.coordinator.caller.id);
+    try w_brief.set(testing.allocator, "task", brief.written());
+    try w_brief.set(testing.allocator, "wt_tip", "tip_abc123");
+    try db_module.run_put(rig.db, arena, &w_brief, "s_1", null);
+
+    const res_brief = try rig.go("return subagent.eval{of='yw_many_brief'}");
+    try testing.expect(res_brief.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        res_brief.text,
+        "worker start: eval accept has 65 items; at most 64",
+    ) != null);
+
+    // 2. Explicit accept list with 65 items (> LIST_MAX=64) is refused with exact text.
+    var lua_accept: std.Io.Writer.Allocating = .init(arena);
+    try lua_accept.writer.writeAll("return subagent.eval{of='yw_many_brief', accept={");
+    for (1..66) |i| {
+        if (i > 1) try lua_accept.writer.writeAll(",");
+        try lua_accept.writer.print("'crit {d}'", .{i});
+    }
+    try lua_accept.writer.writeAll("}}");
+    const res_explicit = try rig.go(lua_accept.written());
+    try testing.expect(res_explicit.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        res_explicit.text,
+        "worker start: accept has 65 items; at most 64",
+    ) != null);
+
+    // 3. Normal eval start records the target run's wt_tip in eval_run.of_tip.
+    var w_ok: run_module.Run = .{ .kind = .code, .role = .worker };
+    defer w_ok.deinit(testing.allocator);
+    try w_ok.set(testing.allocator, "id", "yw_ok_tip");
+    try w_ok.set(testing.allocator, "parent", rig.coordinator.caller.id);
+    try w_ok.set(testing.allocator, "task", "Ship it\nAccept:\n- builds");
+    try w_ok.set(testing.allocator, "wt_tip", "deadbeef42");
+    try db_module.run_put(rig.db, arena, &w_ok, "s_1", null);
+
+    const res_ok = try rig.go("return subagent.eval{of='yw_ok_tip'}");
+    try testing.expect(!res_ok.failed);
+    const eval_run = rig.scheduler.actor.get(0);
+    try testing.expectEqualStrings("deadbeef42", eval_run.of_tip);
+}

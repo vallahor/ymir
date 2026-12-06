@@ -1756,8 +1756,22 @@ fn start_with_options(
     else
         coordinator.caller.skills;
     const step_plan = if (args.step != 0) coordinator.caller.plan else 0;
-    const task = if (is_eval)
-        try coordinator.eval_task(arena, target.?, run_cwd, args, eval_accept, eval_checks)
+    const eval_built = if (is_eval)
+        switch (try coordinator.eval_task(
+            arena,
+            target.?,
+            run_cwd,
+            args,
+            eval_accept,
+            eval_checks,
+        )) {
+            .ok => |built| built,
+            .why => |why| return coordinator.refuse(arena, "worker start: {s}", .{why}),
+        }
+    else
+        null;
+    const task = if (eval_built) |built|
+        built.task
     else if (args.of.len != 0)
         try coordinator.reviewer_task(
             arena,
@@ -1791,6 +1805,7 @@ fn start_with_options(
         .restart = if (options) |extra| extra.restart else .transient,
         .priority = if (options) |extra| extra.priority else 0,
         .of = args.of,
+        .of_tip = if (eval_built) |built| built.of_tip else "",
         .kind = task_kind,
         .role = role,
         .specialist = if (options) |extra| extra.subagent_specialist else "",
@@ -1877,31 +1892,43 @@ fn strip_list_marker(line: []const u8) ?[]const u8 {
     return null;
 }
 
-fn extract_accept_lines(arena: Allocator, brief: []const u8) Allocator.Error![]const []const u8 {
+const AcceptLines = union(enum) { items: []const []const u8, too_many: usize };
+
+fn extract_accept_lines(arena: Allocator, brief: []const u8) Allocator.Error!AcceptLines {
     var out: std.ArrayList([]const u8) = .empty;
+    var count: usize = 0;
     var in_section = false;
     var lines = std.mem.splitScalar(u8, brief, '\n');
     while (lines.next()) |raw| {
-        if (out.items.len >= result_module.LIST_MAX) break;
         const line = std.mem.trim(u8, raw, " \t\r");
         if (is_accept_heading(line)) |inline_text| {
             in_section = true;
-            if (inline_text.len > 0) try out.append(arena, inline_text);
+            if (inline_text.len > 0) {
+                count += 1;
+                if (out.items.len < result_module.LIST_MAX) try out.append(arena, inline_text);
+            }
             continue;
         }
         if (!in_section) continue;
         if (line.len == 0) {
-            if (out.items.len > 0) in_section = false;
+            if (count > 0) in_section = false;
             continue;
         }
         if (strip_list_marker(line)) |item| {
-            try out.append(arena, item);
+            count += 1;
+            if (out.items.len < result_module.LIST_MAX) try out.append(arena, item);
         } else {
             in_section = false;
         }
     }
-    return out.items;
+    if (count > result_module.LIST_MAX) return .{ .too_many = count };
+    return .{ .items = out.items };
 }
+
+const EvalTaskResult = union(enum) {
+    ok: struct { task: []const u8, of_tip: []const u8 },
+    why: []const u8,
+};
 
 fn eval_task(
     coordinator: *Coordinator,
@@ -1911,7 +1938,7 @@ fn eval_task(
     args: StartArgs,
     explicit_accept: ?[]const []const u8,
     checks: []const []const u8,
-) CallError![]const u8 {
+) CallError!EvalTaskResult {
     const goal = blk: {
         const g = std.mem.trim(u8, args.goal, " \t\r\n");
         if (g.len > 0) break :blk g;
@@ -1926,14 +1953,23 @@ fn eval_task(
                     plan_row.steps[of.step - 1].criteria.len > 0)
                 {
                     const crits = plan_row.steps[of.step - 1].criteria;
-                    const count = @min(crits.len, result_module.LIST_MAX);
-                    const list = try arena.alloc([]const u8, count);
-                    for (crits[0..count], 0..) |c, i| list[i] = c.text;
+                    if (crits.len > result_module.LIST_MAX) return .{ .why = try arena.print(
+                        "eval accept has {d} items; at most {d}",
+                        .{ crits.len, result_module.LIST_MAX },
+                    ) };
+                    const list = try arena.alloc([]const u8, crits.len);
+                    for (crits, 0..) |c, i| list[i] = c.text;
                     break :blk list;
                 }
             }
         }
-        break :blk try extract_accept_lines(arena, of.task);
+        switch (try extract_accept_lines(arena, of.task)) {
+            .items => |items| break :blk items,
+            .too_many => |count| return .{ .why = try arena.print(
+                "eval accept has {d} items; at most {d}",
+                .{ count, result_module.LIST_MAX },
+            ) },
+        }
     };
     const facts: ?git_facts.GitFacts = if (coordinator.io) |io|
         try git_facts.read(arena, io, run_cwd)
@@ -2006,7 +2042,7 @@ fn eval_task(
         "\nEnd your evaluation with {s} in codemode.\n",
         .{result_module.step_done_hint(.eval)},
     ) catch return error.OutOfMemory;
-    return out.written();
+    return .{ .ok = .{ .task = out.written(), .of_tip = tip } };
 }
 
 fn decode_target_result(

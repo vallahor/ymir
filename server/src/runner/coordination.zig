@@ -2325,17 +2325,53 @@ fn close_eval_checks(
         "close: run {s} is not an eval run (kind is {t}).",
         .{ eval_id, eval_run.kind },
     );
-    const of_matches = blk: {
-        if (eval_run.of.len == 0) break :blk false;
-        if (step_who.len > 0 and std.mem.eql(u8, step_who, eval_run.of)) break :blk true;
-        const target = (db_module.run_get(coordination.db, arena, eval_run.of) catch |err|
-            return try failed(arena, "close", err)) orelse break :blk false;
-        break :blk target.plan == plan_id and target.step == step_n;
-    };
-    if (!of_matches) return try refused(
+    if (eval_run.of.len == 0) return try refused(
         arena,
         "close: eval run {s} is not an eval of a run for step {d}.",
         .{ eval_id, step_n },
+    );
+    const target = (db_module.run_get(coordination.db, arena, eval_run.of) catch |err|
+        return try failed(arena, "close", err)) orelse return try refused(
+        arena,
+        "close: eval run {s} is not an eval of a run for step {d}.",
+        .{ eval_id, step_n },
+    );
+    const matches_step = (target.plan == plan_id and target.step == step_n) or
+        (step_who.len > 0 and std.mem.eql(u8, step_who, eval_run.of));
+    if (!matches_step) return try refused(
+        arena,
+        "close: eval run {s} is not an eval of a run for step {d}.",
+        .{ eval_id, step_n },
+    );
+    if (!std.mem.eql(u8, step_who, eval_run.of)) return try refused(
+        arena,
+        "close: eval run {s} is stale (evaluated {s}, but step {d} owner is {s}).",
+        .{ eval_id, eval_run.of, step_n, if (step_who.len > 0) step_who else "none" },
+    );
+    const current_tip = if (target.wt_tip.len > 0)
+        target.wt_tip
+    else if (target.cwd.len > 0)
+        if (try git_facts.read(arena, coordination.io, target.cwd)) |f| f.head else ""
+    else
+        "";
+    if (!std.mem.eql(u8, eval_run.of_tip, current_tip)) return try refused(
+        arena,
+        "close: eval run {s} is stale (evaluated tip {s}, but {s} is now at {s}).",
+        .{
+            eval_id,
+            if (eval_run.of_tip.len > 0) eval_run.of_tip else "none",
+            eval_run.of,
+            if (current_tip.len > 0) current_tip else "none",
+        },
+    );
+    // No git tip on either side (a project without git): the target must have ended before
+    // the eval started, so a later rework or resume makes the eval stale.
+    const ended_before_eval = target.ended_ms > 0 and eval_run.created_ms > 0 and
+        target.ended_ms <= eval_run.created_ms;
+    if (current_tip.len == 0 and !ended_before_eval) return try refused(
+        arena,
+        "close: eval run {s} is stale (no git tip; {s} did not end before the eval started).",
+        .{ eval_id, eval_run.of },
     );
     const raw = (db_module.result_get(coordination.db, arena, &eval_run) catch |err|
         return try refused(
@@ -2349,6 +2385,13 @@ fn close_eval_checks(
     if (parsed != .object) {
         return try refused(arena, "close: eval run {s} result is unreadable.", .{eval_id});
     }
+    const status_word = json_string(parsed.object.get("status"));
+    const done_status = std.meta.stringToEnum(run_module.Report, status_word) orelse .none;
+    if (done_status != .pass) return try refused(
+        arena,
+        "close: eval run {s} done status is {s}; cannot close step {d}.",
+        .{ eval_id, if (status_word.len > 0) status_word else "none", step_n },
+    );
     const member = parsed.object.get("result") orelse
         return try refused(arena, "close: eval run {s} has no typed eval result.", .{eval_id});
     const member_json = try std.json.Stringify.valueAlloc(arena, member, .{});
@@ -5465,6 +5508,13 @@ fn result_eval_criteria(
                             };
                         }
                     }
+                    if (verdict == .pass and actual.exit != 0) return .{
+                        .why = try arena.print(
+                            "report{{}}: eval criterion {d} has verdict \"pass\" with failed " ++
+                                "command {s} (exit {d}); mark it \"fail\" or \"unverified\".",
+                            .{ k, try link_module.quote_alloc(arena, actual.cmd), actual.exit },
+                        ),
+                    };
                     const log = try clip(
                         arena,
                         std.mem.trim(u8, json_string(ev_obj.get("log")), " \t\r\n"),
@@ -19313,7 +19363,13 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     }, 1000)).ok;
 
     // Seed worker runs and start eval run in scheduler so report requests succeed.
-    var w1: run_module.Run = .{ .kind = .code, .role = .worker, .plan = plan_id, .step = 1 };
+    var w1: run_module.Run = .{
+        .kind = .code,
+        .role = .worker,
+        .plan = plan_id,
+        .step = 1,
+        .ended_ms = 5,
+    };
     defer w1.deinit(gpa);
     try w1.set(gpa, "id", "yw_w1");
     try w1.set(gpa, "parent", "sup:s_1");
@@ -19325,12 +19381,15 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     try w2.set(gpa, "parent", "sup:s_1");
     try db_module.run_put(eval_coord.db, arena, &w2, "s_1", null);
 
-    var ev1: run_module.Run = .{ .kind = .eval, .role = .reviewer };
-    errdefer ev1.deinit(gpa);
-    try ev1.set(gpa, "id", "yw_eval_1");
-    try ev1.set(gpa, "parent", "sup:s_1");
-    try ev1.set(gpa, "of", "yw_w1");
-    _ = try host.scheduler.start(ev1);
+    {
+        // The scheduler owns ev1 after start: the errdefer must not reach later failures.
+        var ev1: run_module.Run = .{ .kind = .eval, .role = .reviewer, .created_ms = 10 };
+        errdefer ev1.deinit(gpa);
+        try ev1.set(gpa, "id", "yw_eval_1");
+        try ev1.set(gpa, "parent", "sup:s_1");
+        try ev1.set(gpa, "of", "yw_w1");
+        _ = try host.scheduler.start(ev1);
+    }
 
     const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
     defer {
@@ -19510,7 +19569,7 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
 
     // 10. Eval verdict fail -> refused.
-    var ev_fail: run_module.Run = .{ .kind = .eval, .role = .reviewer };
+    var ev_fail: run_module.Run = .{ .kind = .eval, .role = .reviewer, .created_ms = 10 };
     defer ev_fail.deinit(gpa);
     try ev_fail.set(gpa, "id", "yw_eval_fail");
     try ev_fail.set(gpa, "parent", "sup:s_1");
@@ -19520,7 +19579,7 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
         owner.db,
         "yw_eval_fail",
         1002,
-        "{\"kind\":\"eval\",\"result\":{\"verdict\":\"fail\",\"criteria\":[" ++
+        "{\"status\":\"pass\",\"kind\":\"eval\",\"result\":{\"verdict\":\"fail\",\"criteria\":[" ++
             "{\"text\":\"builds\",\"verdict\":\"pass\"," ++
             "\"evidence\":{\"path\":\"a\",\"line\":1}}," ++
             "{\"text\":\"tests pass\",\"verdict\":\"fail\"}]," ++
@@ -19540,7 +19599,7 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     );
 
     // 11. Eval criteria count mismatch -> refused.
-    var ev_cnt: run_module.Run = .{ .kind = .eval, .role = .reviewer };
+    var ev_cnt: run_module.Run = .{ .kind = .eval, .role = .reviewer, .created_ms = 10 };
     defer ev_cnt.deinit(gpa);
     try ev_cnt.set(gpa, "id", "yw_eval_cnt");
     try ev_cnt.set(gpa, "parent", "sup:s_1");
@@ -19550,7 +19609,7 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
         owner.db,
         "yw_eval_cnt",
         1003,
-        "{\"kind\":\"eval\",\"result\":{\"verdict\":\"pass\",\"criteria\":[" ++
+        "{\"status\":\"pass\",\"kind\":\"eval\",\"result\":{\"verdict\":\"pass\",\"criteria\":[" ++
             "{\"text\":\"builds\",\"verdict\":\"pass\",\"evidence\":{\"path\":\"a\",\"line\":1}}" ++
             "],\"rework\":[]}}",
     );
@@ -19567,6 +19626,27 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
         cnt_close.text,
     );
 
+    // 11b. No git tip and the target has not ended before the eval started -> refused.
+    var ev_nogit: run_module.Run = .{ .kind = .eval, .role = .reviewer, .created_ms = 10 };
+    defer ev_nogit.deinit(gpa);
+    try ev_nogit.set(gpa, "id", "yw_eval_nogit");
+    try ev_nogit.set(gpa, "parent", "sup:s_1");
+    try ev_nogit.set(gpa, "of", "yw_w2");
+    try db_module.run_put(owner.db, arena, &ev_nogit, "s_1", null);
+    const nogit_close = try Coordination.helper_call(
+        &owner,
+        arena,
+        .close,
+        "{\"step\":2,\"eval\":\"yw_eval_nogit\"}",
+        &stop,
+    );
+    try testing.expect(nogit_close.failed);
+    try testing.expectEqualStrings(
+        "close: eval run yw_eval_nogit is stale (no git tip; yw_w2 did not end before " ++
+            "the eval started).",
+        nogit_close.text,
+    );
+
     // 12. Valid pass eval closes step 1 with per-criterion checks!
     const ok_close = try Coordination.helper_call(
         &owner,
@@ -19580,6 +19660,214 @@ test "orch-verbs eval: done validates eval result, derives evidence, and close u
     try testing.expectEqual(planner.StepState.done, after_plan.steps[0].state);
     try testing.expectEqual(@as(?bool, true), after_plan.steps[0].criteria[0].pass);
     try testing.expectEqual(@as(?bool, true), after_plan.steps[0].criteria[1].pass);
+}
+
+test "orch-verbs eval: close refuses stale owner, stale tip, and non-pass status" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &project_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &planner_buffer,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1000 };
+    var owner: Coordination = undefined;
+    try owner.open(gpa, io, fake_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
+    });
+    defer owner.deinit();
+
+    const plan_id = (try planner.create(owner.planner_db, "/p", "s_1", "p", "", &.{
+        .{ .title = "step 1", .accept = &.{"builds"}, .who = "yw_w2" },
+    }, 1000)).ok;
+    owner.coordinator.caller.plan = plan_id;
+
+    // Seed old worker yw_w1 (same plan/step, no longer step.who) and current worker yw_w2.
+    var w1: run_module.Run = .{ .kind = .code, .role = .worker, .plan = plan_id, .step = 1 };
+    defer w1.deinit(gpa);
+    try w1.set(gpa, "id", "yw_w1");
+    try w1.set(gpa, "parent", "sup:s_1");
+    try w1.set(gpa, "wt_tip", "aaa1111");
+    try db_module.run_put(owner.db, arena, &w1, "s_1", null);
+
+    var w2: run_module.Run = .{ .kind = .code, .role = .worker, .plan = plan_id, .step = 1 };
+    defer w2.deinit(gpa);
+    try w2.set(gpa, "id", "yw_w2");
+    try w2.set(gpa, "parent", "sup:s_1");
+    try w2.set(gpa, "wt_tip", "bbb2222");
+    try db_module.run_put(owner.db, arena, &w2, "s_1", null);
+
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // N1a: eval of yw_w1 refused when step.who is yw_w2.
+    var ev_old: run_module.Run = .{ .kind = .eval, .role = .reviewer };
+    defer ev_old.deinit(gpa);
+    try ev_old.set(gpa, "id", "yw_ev_old");
+    try ev_old.set(gpa, "parent", "sup:s_1");
+    try ev_old.set(gpa, "of", "yw_w1");
+    try ev_old.set(gpa, "of_tip", "aaa1111");
+    try db_module.run_put(owner.db, arena, &ev_old, "s_1", null);
+    try db_module.result_put(
+        owner.db,
+        "yw_ev_old",
+        1001,
+        "{\"status\":\"pass\",\"kind\":\"eval\",\"result\":{\"verdict\":\"pass\"," ++
+            "\"criteria\":[{\"text\":\"builds\",\"verdict\":\"pass\"," ++
+            "\"evidence\":{\"path\":\"a\",\"line\":1}}]}}",
+    );
+    const stale_who = try Coordination.helper_call(
+        &owner,
+        arena,
+        .close,
+        "{\"step\":1,\"eval\":\"yw_ev_old\"}",
+        &stop,
+    );
+    try testing.expect(stale_who.failed);
+    try testing.expectEqualStrings(
+        "close: eval run yw_ev_old is stale (evaluated yw_w1, but step 1 owner is yw_w2).",
+        stale_who.text,
+    );
+
+    // N1b: eval of yw_w2 with recorded tip aaa1111 refused when yw_w2 tip is bbb2222.
+    var ev_tip: run_module.Run = .{ .kind = .eval, .role = .reviewer };
+    defer ev_tip.deinit(gpa);
+    try ev_tip.set(gpa, "id", "yw_ev_tip");
+    try ev_tip.set(gpa, "parent", "sup:s_1");
+    try ev_tip.set(gpa, "of", "yw_w2");
+    try ev_tip.set(gpa, "of_tip", "aaa1111");
+    try db_module.run_put(owner.db, arena, &ev_tip, "s_1", null);
+    try db_module.result_put(
+        owner.db,
+        "yw_ev_tip",
+        1002,
+        "{\"status\":\"pass\",\"kind\":\"eval\",\"result\":{\"verdict\":\"pass\"," ++
+            "\"criteria\":[{\"text\":\"builds\",\"verdict\":\"pass\"," ++
+            "\"evidence\":{\"path\":\"a\",\"line\":1}}]}}",
+    );
+    const stale_tip = try Coordination.helper_call(
+        &owner,
+        arena,
+        .close,
+        "{\"step\":1,\"eval\":\"yw_ev_tip\"}",
+        &stop,
+    );
+    try testing.expect(stale_tip.failed);
+    try testing.expectEqualStrings(
+        "close: eval run yw_ev_tip is stale (evaluated tip aaa1111, but yw_w2 is now at bbb2222).",
+        stale_tip.text,
+    );
+
+    // N2: eval with done status "issues" (even with verdict "pass") is refused.
+    var ev_issues: run_module.Run = .{ .kind = .eval, .role = .reviewer };
+    defer ev_issues.deinit(gpa);
+    try ev_issues.set(gpa, "id", "yw_ev_issues");
+    try ev_issues.set(gpa, "parent", "sup:s_1");
+    try ev_issues.set(gpa, "of", "yw_w2");
+    try ev_issues.set(gpa, "of_tip", "bbb2222");
+    try db_module.run_put(owner.db, arena, &ev_issues, "s_1", null);
+    try db_module.result_put(
+        owner.db,
+        "yw_ev_issues",
+        1003,
+        "{\"status\":\"issues\",\"kind\":\"eval\",\"result\":{\"verdict\":\"pass\"," ++
+            "\"criteria\":[{\"text\":\"builds\",\"verdict\":\"pass\"," ++
+            "\"evidence\":{\"path\":\"a\",\"line\":1}}]}}",
+    );
+    const bad_status = try Coordination.helper_call(
+        &owner,
+        arena,
+        .close,
+        "{\"step\":1,\"eval\":\"yw_ev_issues\"}",
+        &stop,
+    );
+    try testing.expect(bad_status.failed);
+    try testing.expectEqualStrings(
+        "close: eval run yw_ev_issues done status is issues; cannot close step 1.",
+        bad_status.text,
+    );
+}
+
+test "orch-verbs eval: done refuses pass criterion with nonzero cmd exit" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &project_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &planner_buffer,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1000 };
+    var eval_coord: Coordination = undefined;
+    try eval_coord.open(gpa, io, fake_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "yw_ev_n3", .session = "s_1", .cwd = "/p", .role = .reviewer },
+    });
+    defer eval_coord.deinit();
+
+    var ev: run_module.Run = .{ .kind = .eval, .role = .reviewer };
+    defer ev.deinit(gpa);
+    try ev.set(gpa, "id", "yw_ev_n3");
+    try ev.set(gpa, "parent", "sup:s_1");
+    try ev.set(gpa, "of", "yw_w1");
+    try db_module.run_put(eval_coord.db, arena, &ev, "s_1", null);
+
+    try red_green.save(eval_coord.db, arena, "yw_ev_n3", 1001, .{
+        .kind = .step,
+        .cmd = "zig build test",
+        .ok = false,
+        .exit = 2,
+        .ran = true,
+        .from_steps = true,
+    });
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    const res = try Coordination.helper_call(
+        &eval_coord,
+        arena,
+        .done,
+        "{\"status\":\"pass\",\"summary\":\"done\",\"verdict\":\"pass\"," ++
+            "\"criteria\":[{\"text\":\"builds\",\"verdict\":\"pass\"," ++
+            "\"evidence\":{\"cmd\":\"zig build test\"}}]}",
+        &stop,
+    );
+    try testing.expect(res.failed);
+    try testing.expectEqualStrings(
+        "report{}: eval criterion 1 has verdict \"pass\" with failed command " ++
+            "\"zig build test\" (exit 2); mark it \"fail\" or \"unverified\".",
+        res.text,
+    );
 }
 
 test "orch-flow: deliver validates inline stages, records in run_result, and refuses workers" {
