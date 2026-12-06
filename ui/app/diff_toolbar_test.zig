@@ -446,7 +446,7 @@ test "diff toolbar: worker diff recorded edits shrink source and stay inside nar
     try expect_recorded_edits_adapt(true);
 }
 
-test "diff toolbar: stale label and branch controls stay inside narrow pane" {
+test "diff toolbar: branch controls stay inside narrow pane" {
     var screen: Screen = .{ .view = .{ .gpa = gpa } };
     defer screen.view.clear();
     const view = &screen.view;
@@ -456,7 +456,6 @@ test "diff toolbar: stale label and branch controls stay inside narrow pane" {
         "main",
     );
     view.pick = .changes;
-    view.stale = true;
     view.tests_count = 3;
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -464,7 +463,6 @@ test "diff toolbar: stale label and branch controls stay inside narrow pane" {
     defer t.deinit();
     _ = try t.settle(ctx, &screen);
     try expect_controls_inside(ctx, t.recorded(), 360, true);
-    try testing.expect(std.mem.find(u8, t.recorded(), "\"Changed\"") != null);
     const source = try box_of(ctx, "source");
     const refresh = try box_of(ctx, "refresh");
     try testing.expect(refresh.x + refresh.width <= 361);

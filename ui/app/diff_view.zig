@@ -45,8 +45,6 @@ pub const FILES_MAX: u32 = 256;
 pub const PATH_BYTES_MAX: u32 = 32 << 10;
 /// The bytes of a branch name.
 pub const BRANCH_BYTES_MAX: u32 = 128;
-/// The toolbar's mark of a stale Git view (src/i18n/i18n.odin:1542).
-const STALE_LABEL = "Changed";
 /// The copy button shows its check this long after a click.
 pub const COPIED_MS: u64 = 1500;
 const REVEAL_MS: u32 = 1200;
@@ -248,132 +246,6 @@ pub const PanelKeep = struct {
     selection: @FieldType(body_file.Body, "selection") = null,
 };
 
-/// Which git streams have answered for a parked project (`src/gui/app_panel_keep.odin:87-91`).
-pub const GitHold = enum(u8) {
-    unc,
-    br,
-    cm,
-};
-
-/// Bitset of held/stale git streams.
-pub const GitHoldSet = struct {
-    bits: u8 = 0,
-
-    pub const empty: GitHoldSet = .{};
-
-    fn mask(kind: GitHold) u8 {
-        return @as(u8, 1) << @as(u3, @intCast(@backingInt(kind)));
-    }
-
-    pub fn contains(self: GitHoldSet, kind: GitHold) bool {
-        return (self.bits & mask(kind)) != 0;
-    }
-
-    pub fn insert(self: *GitHoldSet, kind: GitHold) void {
-        self.bits |= mask(kind);
-    }
-
-    pub fn remove(self: *GitHoldSet, kind: GitHold) void {
-        self.bits &= ~mask(kind);
-    }
-
-    pub fn count(self: GitHoldSet) u32 {
-        return @popCount(self.bits);
-    }
-};
-
-/// Parked per-project git summary while another project is on screen (`src/gui/app_panel_keep.odin:94-103`).
-pub const GitParkEntry = struct {
-    dir_bytes: [256]u8 = undefined,
-    dir_len: u16 = 0,
-    first_path_bytes: [256]u8 = undefined,
-    first_path_len: u16 = 0,
-    file_count: u32 = 0,
-    have: GitHoldSet = .empty,
-    stamp: u64 = 0,
-
-    pub fn dir(entry: *const GitParkEntry) []const u8 {
-        return entry.dir_bytes[0..entry.dir_len];
-    }
-
-    pub fn first_path(entry: *const GitParkEntry) []const u8 {
-        return entry.first_path_bytes[0..entry.first_path_len];
-    }
-};
-
-/// Bounded LRU store of parked project git views (max `git_panel.PARK_MAX`).
-/// reference: src/gui/app_panel_keep.odin:103, 180-247
-pub const GitParkStore = struct {
-    entries: [git_panel.PARK_MAX]GitParkEntry = undefined,
-    len: usize = 0,
-    clock: u64 = 0,
-    hold: GitHoldSet = .empty,
-    stale: GitHoldSet = .empty,
-
-    pub fn park(
-        store: *GitParkStore,
-        dir: []const u8,
-        first_path: []const u8,
-        file_count: u32,
-        have: GitHoldSet,
-    ) void {
-        store.clock += 1;
-        var slot: usize = store.len;
-        for (store.entries[0..store.len], 0..) |*e, i| {
-            if (std.mem.eql(u8, e.dir(), dir)) {
-                slot = i;
-                break;
-            }
-        }
-        if (slot == store.len) {
-            if (store.len < git_panel.PARK_MAX) {
-                store.len += 1;
-            } else {
-                // Evict least recently parked entry.
-                slot = 0;
-                for (store.entries[1..store.len], 1..) |e, i| {
-                    if (e.stamp < store.entries[slot].stamp) slot = i;
-                }
-            }
-        }
-        var entry: GitParkEntry = .{
-            .file_count = file_count,
-            .have = have,
-            .stamp = store.clock,
-        };
-        const dlen = @min(dir.len, entry.dir_bytes.len);
-        @memcpy(entry.dir_bytes[0..dlen], dir[0..dlen]);
-        entry.dir_len = @intCast(dlen);
-        const plen = @min(first_path.len, entry.first_path_bytes.len);
-        @memcpy(entry.first_path_bytes[0..plen], first_path[0..plen]);
-        entry.first_path_len = @intCast(plen);
-        store.entries[slot] = entry;
-    }
-
-    pub fn unpark(store: *GitParkStore, dir: []const u8) ?GitParkEntry {
-        store.hold = .empty;
-        store.stale = .empty;
-        for (store.entries[0..store.len], 0..) |e, i| {
-            if (std.mem.eql(u8, e.dir(), dir)) {
-                store.hold = e.have;
-                store.entries[i] = store.entries[store.len - 1];
-                store.len -= 1;
-                return e;
-            }
-        }
-        return null;
-    }
-
-    /// Checks whether the next answer for `kind` is held; returns true if held (caller keeps
-    /// old view), marking `stale` when `same` is false (`src/gui/app_panel_keep_test.odin:68-72`).
-    pub fn check_held(store: *GitParkStore, kind: GitHold, same: bool) bool {
-        if (!store.hold.contains(kind)) return false;
-        store.hold.remove(kind);
-        if (!same) store.stale.insert(kind);
-        return true;
-    }
-};
-
 /// The sizes of the pane in the unit of its metrics.
 pub const Sizes = struct {
     /// The tab strip, its active tab, the space before a tab's icon, its close button and
@@ -485,9 +357,6 @@ pub const DiffView = struct {
     /// A diff load waits: Refresh spins (src/gui/app_panel.odin:387).
     loading: bool = false,
     wants_refresh: bool = false,
-    /// The Git view was kept from before, and Git now says otherwise: "Changed" until a
-    /// Refresh (src/gui/app_panel.odin:385).
-    stale: bool = false,
     surface: Surface = .diff,
     /// An opened file has its own tab beside Diff; true while that tab is on screen
     /// (reference: src/gui/app_panel.odin:91-110, app_surfaces.odin:132-135).
@@ -876,12 +745,7 @@ fn tool_tip(view: *const DiffView, control: Tool, buffer: *[64]u8) []const u8 {
             "worktree totals are net changes." else "Net Git changes for all visible files " ++
             "in this source, not just the selected file. Hidden test files are excluded. " ++
             "Transcript edit totals can count repeated edits and omit command-produced changes.",
-        .refresh => if (view.loading)
-            "Refreshing diff…"
-        else if (view.stale)
-            "Changed since you were here: refresh"
-        else
-            "Refresh diff",
+        .refresh => if (view.loading) "Refreshing diff…" else "Refresh diff",
         .all => if (view.any_open()) "Collapse all files" else "Expand all files",
         .stacked => "Stacked view",
         .split => "Split view",
@@ -1618,7 +1482,6 @@ fn draw_toolbar(
         .has_files = view.count > 0,
         .added = totals.add,
         .deleted = totals.del,
-        .stale = view.stale and !view.pick.recorded(),
         .tests_present = view.tests_count > 0,
         .has_branches = has_branches,
         .base = if (has_branches) view.base() else "",
@@ -1649,7 +1512,6 @@ fn draw_toolbar(
         .measured = measure.measured,
         .loading = view.loading,
         .spin_ms = if (view.loading) ctx.now_ms else 0,
-        .stale = view.stale,
     } });
     var pass: ToolbarPass = .{
         .view = view,
@@ -1774,15 +1636,9 @@ fn render_toolbar(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) 
         right = right.child(div().tag("diff_counts").flex_row().items_center().child(stat))
             .child(Gap.w(m.gap(.xs)));
     }
-    const stale = view.stale and !view.pick.recorded();
-    if (stale) {
-        right = right.child(elements.text(STALE_LABEL).text_role(.small).text_color(.warning)
-            .whitespace_nowrap());
-    }
     // While a load runs the loader turns in place of refresh (src/gui/app_panel.odin:153).
     const refresh = IconButton.fixed("refresh", .refresh, sizes.tool_button)
-        .loading(view.loading)
-        .selected(stale and !view.loading);
+        .loading(view.loading);
     right = right.child(refresh.tag("refresh").no_tab_stop().on_click(cx.listener(refresh_now)));
     if (view.count > 0) {
         const icon: Icon = if (view.any_open()) .collapse_all else .expand_all;
@@ -1842,7 +1698,6 @@ fn toggle_base_menu(pass: *ToolbarPass, cx: *ToolbarCx) void {
 
 fn refresh_now(pass: *ToolbarPass, _: *ToolbarCx) void {
     pass.view.wants_refresh = true;
-    pass.view.stale = false;
 }
 
 fn toggle_all(pass: *ToolbarPass, _: *ToolbarCx) void {

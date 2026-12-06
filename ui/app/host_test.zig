@@ -1184,7 +1184,7 @@ test "worker diff: a real host: the sidebar count of a vcs/diff read equals the 
         result,
         @import("diff_view.zig").FILES_MAX,
     );
-    try app.take_git_diff(files.files);
+    app.take_diff(files.files);
     const totals = app.diff.totals();
     try testing.expectEqual(5, totals.add);
     try testing.expectEqual(2, totals.del);
