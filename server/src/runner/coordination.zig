@@ -5102,24 +5102,43 @@ fn design_doc_check(
         arena,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            var link_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const len_opt: ?usize = Io.Dir.cwd().readLink(
-                coordination.io,
-                full,
-                &link_buf,
-            ) catch null;
-            if (len_opt) |n| {
-                const target = link_buf[0..n];
-                if (std.fs.path.isAbsolute(target) or
-                    std.mem.find(u8, target, "..") != null) return .outside;
-            }
-            return .missing;
-        },
+        else => return coordination.missing_doc_check(arena, checkout.path, full, real_root),
     };
     if (!path_within_root(real_full, real_root)) return .outside;
     const stat = Io.Dir.cwd().statFile(coordination.io, real_full, .{}) catch return .missing;
     return if (stat.kind == .file) .ok else .missing;
+}
+
+/// Directory levels of a doc_path that `missing_doc_check` walks up; deeper is outside.
+const DOC_PATH_DEPTH_MAX = 64;
+
+/// A doc_path that does not resolve: it is outside when it is a symlink (dangling or a chain)
+/// or when its deepest existing ancestor resolves outside the checkout. Else it is missing.
+/// Every outside case gives the same answer, so the refusal does not tell whether a path
+/// outside the checkout exists.
+fn missing_doc_check(
+    coordination: *Coordination,
+    arena: Allocator,
+    checkout_path: []const u8,
+    full: []const u8,
+    real_root: []const u8,
+) Allocator.Error!DesignDocCheck {
+    const io = coordination.io;
+    if (Io.Dir.cwd().statFile(io, full, .{ .follow_symlinks = false })) |stat| {
+        if (stat.kind == .sym_link) return .outside;
+    } else |_| {}
+    var ancestor = std.fs.path.dirname(full) orelse return .missing;
+    for (0..DOC_PATH_DEPTH_MAX) |_| {
+        if (ancestor.len <= checkout_path.len) return .missing;
+        if (Io.Dir.cwd().realPathFileAlloc(io, ancestor, arena)) |real_ancestor| {
+            return if (path_within_root(real_ancestor, real_root)) .missing else .outside;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
+        ancestor = std.fs.path.dirname(ancestor) orelse return .missing;
+    }
+    return .outside;
 }
 
 fn path_within_root(path: []const u8, root: []const u8) bool {
@@ -17489,6 +17508,13 @@ test "orch-result-b1: design doc_path refuses absolute, traversal, and symlink o
     try tmp.dir.writeFile(io, .{ .sub_path = "repo/outside.md", .data = "secret\n" });
     const outside_abs = try tmp.dir.realPathFileAlloc(io, "repo/outside.md", arena);
     try tmp.dir.symLink(io, outside_abs, "repo/wt/escape.md", .{});
+    // A directory link and a link chain out of the checkout: a missing name under them
+    // must give the same refusal as an existing one (no existence oracle).
+    const outside_dir = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    try tmp.dir.symLink(io, outside_dir, "repo/wt/d", .{});
+    const outside_gone = try std.fs.path.join(arena, &.{ outside_dir, "gone.md" });
+    try tmp.dir.symLink(io, outside_gone, "repo/wt/t", .{});
+    try tmp.dir.symLink(io, "t", "repo/wt/escape2.md", .{});
 
     var project_buf: [256]u8 = undefined;
     const project_db = try std.mem.printSentinel(
@@ -17520,7 +17546,10 @@ test "orch-result-b1: design doc_path refuses absolute, traversal, and symlink o
         "Form: done{status=\"pass\", summary=\"...\", doc_path=\"docs/x.md\", " ++
         "slices={{title=\"...\", accept=\"...\", files={\"...\"}}}}";
     var stop: std.atomic.Value(bool) = .init(false);
-    const bad_paths = [_][]const u8{ "/abs/outside", outside_abs, "../outside.md", "escape.md" };
+    const bad_paths = [_][]const u8{
+        "/abs/outside", outside_abs, "../outside.md", "escape.md",
+        "d/outside.md", "d/nope.md", "escape2.md",
+    };
     for (bad_paths) |doc_path| {
         const args = try std.json.Stringify.valueAlloc(arena, .{
             .status = "pass",
