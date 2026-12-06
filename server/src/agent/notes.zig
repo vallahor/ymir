@@ -12,6 +12,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const StepState = @import("../workers/planner.zig").StepState;
+const sqlite = @import("../store/sqlite.zig");
 
 /// A receiver longer than this is not compared: no chain pattern.
 pub const KEY_MAX: usize = 512;
@@ -31,6 +32,12 @@ pub const Call = struct {
 };
 
 pub const Nested = @import("../codemode/catalog.zig").Nested;
+
+/// The project's planner.db and backlog key for keeper triage.
+pub const KeeperBacklog = struct {
+    db: sqlite.Db,
+    project: []const u8,
+};
 
 /// The notes that need data outside the agent. Each gives "" when it has none.
 pub const Sources = struct {
@@ -75,6 +82,8 @@ pub const Sources = struct {
         /// The host-written open user requests ledger block for the fold summary.
         fold_ledger: *const fn (context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 =
             none_status,
+        /// The planner.db and project key for keeper triage; null when none is wired.
+        keeper_backlog: *const fn (context: *anyopaque) ?KeeperBacklog = none_keeper_backlog,
         /// A fold took the old tool results out of the context.
         folded: *const fn (context: *anyopaque) void = none_folded,
         /// Waits up to `ms` and ends early when mail comes for this agent or one of its
@@ -126,6 +135,10 @@ fn none_steers(_: *anyopaque, _: Allocator) Allocator.Error![]const []const u8 {
 
 fn none_anchor(_: *anyopaque) []const u8 {
     return "";
+}
+
+fn none_keeper_backlog(_: *anyopaque) ?KeeperBacklog {
+    return null;
 }
 
 fn none_folded(_: *anyopaque) void {}

@@ -11372,6 +11372,451 @@ test "fold notice: off by default, fires once at threshold, rearms after fold" {
     try testing.expect(std.mem.find(u8, bodies[3], c3_json) != null);
 }
 
+test "keeper S9 A2: fold triages 3 said rows into 1 constraint, 1 request and 0 ack in order" {
+    const NoteSources = @import("../runner/note_sources.zig");
+    const backlog = @import("../workers/backlog.zig");
+    const store = @import("../store/store.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(testing.io, &dir_buf);
+    const root = dir_buf[0..dir_len];
+    const project_path = try arena.dupeSentinel(
+        u8,
+        try std.fs.path.join(arena, &.{ root, "project.db" }),
+        0,
+    );
+    const planner_path = try arena.dupeSentinel(
+        u8,
+        try std.fs.path.join(arena, &.{ root, "planner.db" }),
+        0,
+    );
+    var refusal: store.Refusal = .{};
+    var pdb = try store.open(.project, project_path, .read_write, &refusal);
+    defer pdb.close();
+    var ldb = try store.open(.planner, planner_path, .read_write, &refusal);
+    defer ldb.close();
+    try backlog.ensure(ldb);
+
+    _ = (try backlog.add(
+        ldb,
+        "proj_s9",
+        .{ .kind = .said, .text = "Please add CSV export.", .actor = .user },
+        1,
+    )).ok;
+    _ = (try backlog.add(
+        ldb,
+        "proj_s9",
+        .{ .kind = .said, .text = "Never drop user rows.", .actor = .user },
+        2,
+    )).ok;
+    _ = (try backlog.add(
+        ldb,
+        "proj_s9",
+        .{ .kind = .said, .text = "Sounds good, thanks!", .actor = .user },
+        3,
+    )).ok;
+    _ = (try backlog.add(
+        ldb,
+        "proj_s9",
+        .{ .kind = .said, .text = "Untriaged follow-up note.", .actor = .user },
+        4,
+    )).ok;
+
+    var clock: FakeClock = .{};
+    var sources: NoteSources = .{
+        .project_hints = .{ .io = testing.io, .root = root },
+        .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, root),
+        .workers = .init(testing.allocator, testing.io, clock.clock(), pdb, ldb, "s_s9"),
+    };
+    defer sources.deinit();
+    sources.workers.?.backlog_project = "proj_s9";
+
+    const keeper_json =
+        "[{\"id\":1,\"kind\":\"request\",\"span\":\"Please add CSV export.\"}," ++
+        "{\"id\":2,\"kind\":\"constraint\",\"span\":\"Never drop user rows.\"}," ++
+        "{\"id\":3,\"kind\":\"ack\",\"span\":\"Sounds good, thanks!\"}]";
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "first" } },
+        .{ .script = .{ .text = keeper_json } },
+        .{ .script = .{ .text = "summary" } },
+        .{ .script = .{ .text = "second" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.set_fold_at(16);
+    h.native.set_fold_keep(12);
+    h.native.notes = sources.sources();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "First prompt." });
+    try pull(&h.native, &out, null);
+    try h.native.agent().prompt(.{ .text = "Second prompt." });
+    try pull(&h.native, &out, null);
+    try testing.expectEqual(@as(u32, 1), h.native.folds);
+    try testing.expectEqual(@as(?@import("keeper.zig").Outcome, .ok), h.native.last_keeper_outcome);
+    try h.finish();
+
+    const block = try backlog.block_lines(ldb, arena, "proj_s9");
+    try testing.expect(std.mem.startsWith(u8, block, backlog.BLOCK_HEAD));
+    try testing.expect(std.mem.find(u8, block, "[constraint]: Never drop user rows.") != null);
+    try testing.expect(std.mem.find(u8, block, "[open]: Please add CSV export.") != null);
+    try testing.expect(std.mem.find(u8, block, "Sounds good, thanks!") == null);
+    const c_pos = std.mem.find(u8, block, "[constraint]: Never drop user rows.").?;
+    const s_pos = std.mem.find(u8, block, "[said]: Untriaged follow-up note.").?;
+    const r_pos = std.mem.find(u8, block, "[open]: Please add CSV export.").?;
+    try testing.expect(c_pos < s_pos);
+    try testing.expect(s_pos < r_pos);
+    // The fold note sent on the next turn includes the triaged ledger block.
+    try testing.expect(
+        std.mem.find(u8, out.written(), "[constraint]: Never drop user rows.") != null,
+    );
+    try testing.expect(std.mem.find(u8, out.written(), "Sounds good, thanks!") == null);
+}
+
+test "keeper S9 A1: before_fold and N-row threshold triage keep original said rows linked" {
+    const NoteSources = @import("../runner/note_sources.zig");
+    const backlog = @import("../workers/backlog.zig");
+    const keeper = @import("keeper.zig");
+    const store = @import("../store/store.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(testing.io, &dir_buf);
+    const root = dir_buf[0..dir_len];
+    const project_path = try arena.dupeSentinel(
+        u8,
+        try std.fs.path.join(arena, &.{ root, "project.db" }),
+        0,
+    );
+    const planner_path = try arena.dupeSentinel(
+        u8,
+        try std.fs.path.join(arena, &.{ root, "planner.db" }),
+        0,
+    );
+    var refusal: store.Refusal = .{};
+    var pdb = try store.open(.project, project_path, .read_write, &refusal);
+    defer pdb.close();
+    var ldb = try store.open(.planner, planner_path, .read_write, &refusal);
+    defer ldb.close();
+    try backlog.ensure(ldb);
+
+    // Seed TRIAGE_THRESHOLD untriaged `said` rows -> triggers keeper without a fold.
+    var reply_buf: std.ArrayList(u8) = .empty;
+    try reply_buf.append(arena, '[');
+    var seeded_ids: [keeper.TRIAGE_THRESHOLD]i64 = undefined;
+    for (0..keeper.TRIAGE_THRESHOLD) |i| {
+        const msg = try arena.print("User item {d}: keep verbatim.", .{i + 1});
+        const id = (try backlog.add(
+            ldb,
+            "proj_thresh",
+            .{ .kind = .said, .text = msg, .actor = .user },
+            @intCast(i + 1),
+        )).ok;
+        seeded_ids[i] = id;
+        if (i > 0) try reply_buf.append(arena, ',');
+        const kind_str: []const u8 = if (i == 0) "constraint" else if (i == 1) "request" else "ack";
+        try reply_buf.print(
+            arena,
+            "{{\"id\":{d},\"kind\":\"{s}\",\"span\":\"{s}\"}}",
+            .{ id, kind_str, msg },
+        );
+    }
+    try reply_buf.append(arena, ']');
+
+    var clock: FakeClock = .{};
+    var sources: NoteSources = .{
+        .project_hints = .{ .io = testing.io, .root = root },
+        .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, root),
+        .workers = .init(testing.allocator, testing.io, clock.clock(), pdb, ldb, "s_thresh"),
+    };
+    defer sources.deinit();
+    sources.workers.?.backlog_project = "proj_thresh";
+
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = reply_buf.items } },
+        .{ .script = .{ .text = "turn answer" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.notes = sources.sources();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "Trigger threshold." });
+    try pull(&h.native, &out, null);
+    // No fold occurred, yet threshold triage ran and succeeded.
+    try testing.expectEqual(@as(u32, 0), h.native.folds);
+    try testing.expectEqual(@as(?keeper.Outcome, .ok), h.native.last_keeper_outcome);
+    try h.finish();
+    try testing.expectEqual(@as(u32, 0), try backlog.untriaged_said_count(ldb, "proj_thresh"));
+
+    // All original `said` rows remain verbatim and open, marked triaged.
+    for (seeded_ids, 0..) |id, i| {
+        const expected = try arena.print("User item {d}: keep verbatim.", .{i + 1});
+        const row = (try backlog.get(ldb, arena, "proj_thresh", id)).?;
+        try testing.expectEqual(backlog.Kind.said, row.kind);
+        try testing.expectEqual(backlog.State.open, row.state);
+        try testing.expect(row.triaged);
+        try testing.expectEqualStrings(expected, row.text);
+    }
+
+    // New constraint and request rows link back to their source `said` rows via `said_id`.
+    const all = try backlog.list(ldb, arena, "proj_thresh", .all, backlog.LIST_MAX);
+    var saw_constraint = false;
+    var saw_request = false;
+    for (all) |item| {
+        if (item.kind == .constraint) {
+            saw_constraint = true;
+            try testing.expectEqual(seeded_ids[0], item.said_id);
+        }
+        if (item.kind == .request) {
+            saw_request = true;
+            try testing.expectEqual(seeded_ids[1], item.said_id);
+        }
+    }
+    try testing.expect(saw_constraint);
+    try testing.expect(saw_request);
+}
+
+test "keeper S9 A3: keeper failures leave rows untriaged and fold continues" {
+    const NoteSources = @import("../runner/note_sources.zig");
+    const backlog = @import("../workers/backlog.zig");
+    const keeper = @import("keeper.zig");
+    const store = @import("../store/store.zig");
+
+    const Case = struct {
+        name: []const u8,
+        reply: fake.Reply,
+        expected: keeper.Outcome,
+        short_timeout: bool = false,
+    };
+    const cases = [_]Case{
+        .{
+            .name = "provider_error",
+            .reply = .{ .status = .{ .code = 400, .body = "{\"error\":{\"message\":\"bad\"}}" } },
+            .expected = .provider_error,
+        },
+        .{
+            .name = "timeout",
+            .reply = .hang,
+            .expected = .timeout,
+            .short_timeout = true,
+        },
+        .{
+            .name = "unparseable",
+            .reply = .{ .script = .{ .text = "not json at all" } },
+            .expected = .unparseable,
+        },
+        .{
+            .name = "invalid_span",
+            .reply = .{
+                .script = .{
+                    .text = "[{\"id\":1,\"kind\":\"request\",\"span\":\"invented text\"}]",
+                },
+            },
+            .expected = .invalid_span,
+        },
+    };
+
+    for (cases) |c| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir_len = try tmp.dir.realPath(testing.io, &dir_buf);
+        const root = dir_buf[0..dir_len];
+        const project_path = try arena.dupeSentinel(
+            u8,
+            try std.fs.path.join(arena, &.{ root, "project.db" }),
+            0,
+        );
+        const planner_path = try arena.dupeSentinel(
+            u8,
+            try std.fs.path.join(arena, &.{ root, "planner.db" }),
+            0,
+        );
+        var refusal: store.Refusal = .{};
+        var pdb = try store.open(.project, project_path, .read_write, &refusal);
+        defer pdb.close();
+        var ldb = try store.open(.planner, planner_path, .read_write, &refusal);
+        defer ldb.close();
+        try backlog.ensure(ldb);
+
+        const said_text = "Keep this exact user request visible.";
+        const said_id = (try backlog.add(
+            ldb,
+            c.name,
+            .{ .kind = .said, .text = said_text, .actor = .user },
+            1,
+        )).ok;
+
+        var clock: FakeClock = .{};
+        var sources: NoteSources = .{
+            .project_hints = .{ .io = testing.io, .root = root },
+            .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, root),
+            .workers = .init(testing.allocator, testing.io, clock.clock(), pdb, ldb, "s_fail"),
+        };
+        defer sources.deinit();
+        sources.workers.?.backlog_project = c.name;
+
+        const single_replies = [_]fake.Reply{
+            .{ .script = .{ .text = "first" } },
+            c.reply,
+            .{ .script = .{ .text = "summary" } },
+            .{ .script = .{ .text = "second" } },
+        };
+        const timeout_replies = [_]fake.Reply{
+            .{ .script = .{ .text = "first" } },
+            .hang,
+            .hang,
+            .hang,
+            .hang,
+            .hang,
+            .{ .script = .{ .text = "summary" } },
+            .{ .script = .{ .text = "second" } },
+        };
+        const replies: []const fake.Reply = if (c.short_timeout)
+            &timeout_replies
+        else
+            &single_replies;
+        var h: Harness = undefined;
+        try h.start(replies, false);
+        defer h.close();
+        if (c.short_timeout) {
+            h.native.config.transport.timeouts = .{
+                .first_byte_ms = 40,
+                .idle_ms = 40,
+                .total_ms = 80,
+            };
+        }
+        h.native.set_fold_at(16);
+        h.native.set_fold_keep(12);
+        h.native.notes = sources.sources();
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "First prompt." });
+        try pull(&h.native, &out, null);
+        try h.native.agent().prompt(.{ .text = "Second prompt." });
+        try pull(&h.native, &out, null);
+        // Fold and turn went on despite keeper failure.
+        try testing.expectEqual(@as(u32, 1), h.native.folds);
+        try testing.expectEqual(@as(?keeper.Outcome, c.expected), h.native.last_keeper_outcome);
+        try h.finish();
+        // The `said` row stayed untriaged, open, verbatim, and visible in the ledger block.
+        const row = (try backlog.get(ldb, arena, c.name, said_id)).?;
+        try testing.expect(!row.triaged);
+        try testing.expectEqual(backlog.Kind.said, row.kind);
+        try testing.expectEqual(backlog.State.open, row.state);
+        try testing.expectEqualStrings(said_text, row.text);
+        const block = try backlog.block_lines(ldb, arena, c.name);
+        try testing.expect(std.mem.find(u8, block, said_text) != null);
+    }
+}
+
+test "keeper S9 A4: keeper extracts exact verbatim substrings and never drops or alters said rows" {
+    const NoteSources = @import("../runner/note_sources.zig");
+    const backlog = @import("../workers/backlog.zig");
+    const keeper = @import("keeper.zig");
+    const store = @import("../store/store.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(testing.io, &dir_buf);
+    const root = dir_buf[0..dir_len];
+    const project_path = try arena.dupeSentinel(
+        u8,
+        try std.fs.path.join(arena, &.{ root, "project.db" }),
+        0,
+    );
+    const planner_path = try arena.dupeSentinel(
+        u8,
+        try std.fs.path.join(arena, &.{ root, "planner.db" }),
+        0,
+    );
+    var refusal: store.Refusal = .{};
+    var pdb = try store.open(.project, project_path, .read_write, &refusal);
+    defer pdb.close();
+    var ldb = try store.open(.planner, planner_path, .read_write, &refusal);
+    defer ldb.close();
+    try backlog.ensure(ldb);
+
+    const full_text = "Hey, please add JSON export and never touch auth.zig.";
+    const said_id = (try backlog.add(
+        ldb,
+        "proj_a4",
+        .{ .kind = .said, .text = full_text, .actor = .user },
+        1,
+    )).ok;
+
+    var clock: FakeClock = .{};
+    var sources: NoteSources = .{
+        .project_hints = .{ .io = testing.io, .root = root },
+        .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, root),
+        .workers = .init(testing.allocator, testing.io, clock.clock(), pdb, ldb, "s_a4"),
+    };
+    defer sources.deinit();
+    sources.workers.?.backlog_project = "proj_a4";
+
+    const keeper_json =
+        "[{\"id\":1,\"kind\":\"request\",\"span\":\"Hey, please add JSON export\"}," ++
+        "{\"id\":1,\"kind\":\"constraint\",\"span\":\"and never touch auth.zig.\"}]";
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "first" } },
+        .{ .script = .{ .text = keeper_json } },
+        .{ .script = .{ .text = "summary" } },
+        .{ .script = .{ .text = "second" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.set_fold_at(16);
+    h.native.set_fold_keep(12);
+    h.native.notes = sources.sources();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "First prompt." });
+    try pull(&h.native, &out, null);
+    try h.native.agent().prompt(.{ .text = "Second prompt." });
+    try pull(&h.native, &out, null);
+    try testing.expectEqual(@as(?keeper.Outcome, .ok), h.native.last_keeper_outcome);
+    try h.finish();
+    const orig = (try backlog.get(ldb, arena, "proj_a4", said_id)).?;
+    try testing.expectEqual(backlog.Kind.said, orig.kind);
+    try testing.expectEqual(backlog.State.open, orig.state);
+    try testing.expect(orig.triaged);
+    try testing.expectEqualStrings(full_text, orig.text);
+
+    const all = try backlog.list(ldb, arena, "proj_a4", .all, backlog.LIST_MAX);
+    try testing.expectEqual(@as(usize, 3), all.len);
+    for (all) |item| {
+        try testing.expect(item.state != .dropped and item.state != .rejected);
+        if (item.id != said_id) {
+            try testing.expectEqual(said_id, item.said_id);
+            try testing.expect(std.mem.find(u8, full_text, item.text) != null);
+        }
+    }
+}
+
 test "agent credential rotation: exhausted pool falls back through login prepare and renew" {
     const quota_body = "{\"error\":{\"message\":\"5-hour usage limit reached\"}}";
     // Case A: all slots already in window -> must go through login prepare + renew on 401.

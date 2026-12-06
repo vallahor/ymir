@@ -382,6 +382,7 @@ test {
     _ = agent.file_undo;
     _ = agent.snapshot_store;
     _ = @import("agent/read_image.zig");
+    _ = @import("agent/keeper.zig");
     _ = @import("agent/agent_test.zig");
     _ = @import("runner/runner_test.zig");
     _ = @import("runner/reload_slot.zig");

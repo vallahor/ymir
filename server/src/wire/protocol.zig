@@ -1297,11 +1297,16 @@ pub const BacklogItem = struct {
     session: []const u8 = "",
     /// The decision or user-message citation explaining a state change or drop.
     decision: []const u8 = "",
+    /// For `said`: whether keeper triage has already classified this row.
+    triaged: bool = false,
+    /// For triaged `request`/`constraint`: the id of the source `said` row; 0 if none.
+    said_id: i64 = 0,
     /// ms.
     created: i64,
     updated: i64,
     pub const omit_empty = .{
-        "answer", "answer_ref", "need", "done_ref", "source", "run", "session", "decision",
+        "answer", "answer_ref", "need",     "done_ref", "source",
+        "run",    "session",    "decision", "triaged",  "said_id",
     };
 };
 
