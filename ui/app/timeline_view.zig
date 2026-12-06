@@ -616,6 +616,10 @@ pub const View = struct {
     last_list: ymui.Id = .none,
     last_outer: ymui.Id = .none,
     last_first: u32 = 0,
+    /// True while the timeline overflows vertically in pixel mode and reserves the right gutter.
+    has_vbar: bool = false,
+    /// Full relayout on the immediate redo frame when `has_vbar` flips so no rows stay stale.
+    vbar_redo_pending: bool = false,
     drawn_origin: f32 = 0,
     // Sum of measured band heights before pixel_first. A wheel visits only crossed bands.
     pixel_first: u32 = 0,
@@ -1158,6 +1162,8 @@ pub const View = struct {
 
     pub fn reset(view: *View) void {
         view.find = .{};
+        view.has_vbar = false;
+        view.vbar_redo_pending = false;
         view.selection.reset();
         view.cursor = null;
         view.fence_wrap.clearRetainingCapacity();
@@ -4404,7 +4410,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     const inset = @min(options.width / 8, if (cells) @as(f32, 1) else ctx.metrics.line * 1.2);
     const column = options.column_width - 32.0;
     const max_column: f32 = if (cells) std.math.inf(f32) else column * rich_scale(ctx);
-    const width = @min(@max(1, options.width - 2 * inset), max_column);
+    const vbar_gutter: f32 = if (view.has_vbar) ymui.scroll.VerticalBar.gutter_width(ctx) else 0;
+    const list_width = @min(@max(1, options.width - 2 * inset), max_column);
+    const width = @max(1, list_width - vbar_gutter);
     const empty = timeline.row_count() == 0 and timeline.turn_status != .running;
     const top = if (cells or empty) @as(f32, 0) else ctx.metrics.line * 0.8;
     const outer_height = options.height orelse @as(f32, @floatFromInt(options.lines)) *
@@ -4480,7 +4488,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         (layout.width != view.wrap_width or layout.user_mark != view.user_mark);
     const running_turn = turn_card.running_turn(timeline, layout.live);
     const prepend_list = if (view.prepended > 0) view.last_list else .none;
-    try view.build_with(gpa, timeline, layout, .incremental_width, is_width_redo);
+    const build_mode: View.BuildMode = if (view.vbar_redo_pending) .full else .incremental_width;
+    view.vbar_redo_pending = false;
+    try view.build_with(gpa, timeline, layout, build_mode, is_width_redo);
     if (view.prepended > 0) {
         // The rows put before the first row push the line at the top down by their lines:
         // the list offset moves by as many, so the same row stays at the top.
@@ -4512,6 +4522,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     } else view.working_since_ms = null;
     var count = message_count + @intFromBool(running);
     if (count == 0) {
+        view.has_vbar = false;
         const empty_tree = try elements.open(ctx).begin_and_close(ctx, div().tag("timeline")
             .w(.grow).h(.{ .fixed = height }).flex_col());
         // A session whose rows draw no line (an open request: its card shows it) has started.
@@ -4662,6 +4673,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             }
         }
     }
+    const needs_vbar = !cells and last_first > 0;
+    if (needs_vbar != view.has_vbar) {
+        view.has_vbar = needs_vbar;
+        view.vbar_redo_pending = true;
+        ctx.redo_frame(@src());
+    }
     // reference: src/gui/app_rail.odin:200 (clamp target to max(content_h - view_h, 0)),
     // src/gui/app_layout.odin:984-990, src/ui/widgets.odin:222-227 (stuck at scroll end)
     var rail_tail = false;
@@ -4749,7 +4766,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .tag = "timeline",
             .rows = row_budget,
             .row_height = height / @as(f32, @floatFromInt(row_budget)),
-            .width = .{ .fixed = width },
+            .width = .{ .fixed = list_width },
             .force_reveal = view.follow_requested or force,
             .reveal = reveal,
             // reference: src/gui/app_layout.odin:932 (the scroll region is the whole pane)

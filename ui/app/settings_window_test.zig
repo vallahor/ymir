@@ -351,7 +351,8 @@ test "settings window: nav pages are inset round cards; icons and headings start
     const nav = try s.rect("settings_nav");
     const general = try s.rect("general");
     try testing.expectEqual(nav.x + 8, general.x);
-    try testing.expectEqual(nav.width - 16, general.width);
+    const vbar = ymui.scroll.VerticalBar.gutter_width(s.ctx);
+    try testing.expectEqual(nav.width - 16 - vbar, general.width);
     try testing.expectEqual(30, general.height);
     const frame = try ymui.renderer.run_frame(s.ctx, &s.renderer, &s.app);
     var icon_x: ?f32 = null;

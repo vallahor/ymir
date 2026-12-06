@@ -435,8 +435,11 @@ test "kit settings: PageColumn draws a vertical thumb when taller than viewport"
     try probe.settle(&screen);
     try std.testing.expect(std.mem.find(u8, probe.testing.recorded(), " tag=vbar_thumb\n") != null);
     const page_box = try probe.rect("page");
+    const vbar_box = try probe.rect("page_vbar");
     const thumb_box = try probe.rect("vbar_thumb");
+    const row_box = try probe.rect("row");
     try std.testing.expect(thumb_box.x >= page_box.x);
     try std.testing.expect(thumb_box.x + thumb_box.width <= page_box.x + page_box.width);
     try std.testing.expect(thumb_box.height > 0 and thumb_box.height < page_box.height);
+    try std.testing.expect(row_box.x + row_box.width <= vbar_box.x);
 }

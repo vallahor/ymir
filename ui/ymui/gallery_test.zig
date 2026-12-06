@@ -59,13 +59,13 @@ test "ymui gallery: both text button hit boxes contain the full horizontal inset
         // The field inset is 6 physical pixels, so the fields and the rows below them move.
         const rows_1x = [_]Target{
             .{ "name", 24, 236, 1352, 28 },   .{ "notes", 24, 270, 1352, 60 },
-            .{ "item_1", 24, 336, 1352, 32 }, .{ "item_2", 24, 368, 1352, 32 },
-            .{ "item_3", 24, 400, 1352, 32 },
+            .{ "item_1", 24, 336, 1336, 32 }, .{ "item_2", 24, 368, 1336, 32 },
+            .{ "item_3", 24, 400, 1336, 32 },
         };
         const rows_2x = [_]Target{
             .{ "name", 24, 236, 1352, 22 },   .{ "notes", 24, 264, 1352, 54 },
-            .{ "item_1", 24, 324, 1352, 32 }, .{ "item_2", 24, 356, 1352, 32 },
-            .{ "item_3", 24, 388, 1352, 32 },
+            .{ "item_1", 24, 324, 1336, 32 }, .{ "item_2", 24, 356, 1336, 32 },
+            .{ "item_3", 24, 388, 1336, 32 },
         };
         const rows: []const Target = if (density == 1) &rows_1x else &rows_2x;
         for ([_][]const Target{ &controls, rows }) |targets| {
