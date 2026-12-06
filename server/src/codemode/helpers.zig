@@ -675,6 +675,12 @@ pub const Coordination = struct {
     claims: ?*const fn (*anyopaque, Allocator) Allocator.Error!?[]const []const u8 = null,
     /// The worker run's merge base (wt_base); empty when unknown.
     base: ?*const fn (*anyopaque, Allocator) Allocator.Error![]const u8 = null,
+    /// Open an inline stage for a main/oracle caller on subagent.<verb>{inline=true}.
+    inline_stage_open: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        kind: @import("../workers/run.zig").TaskKind,
+    ) Allocator.Error!?[]const u8 = null,
 };
 
 // ---- the native helpers

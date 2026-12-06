@@ -4694,6 +4694,13 @@ fn lua_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]co
     return switch (decoded) {
         .refused => |why| eval.throw(ev, why),
         .inline_stage => |stage| blk: {
+            if (runner_of(ev).options.coordination) |coord| {
+                if (coord.inline_stage_open) |open_fn| {
+                    if (try open_fn(coord.context, ev.arena, stage.kind)) |why| {
+                        return eval.throw(ev, why);
+                    }
+                }
+            }
             const details = try json.decode(
                 ev,
                 try value.str_copy(&ev.o, ev.arena, stage.details_json),

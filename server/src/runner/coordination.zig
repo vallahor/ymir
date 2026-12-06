@@ -332,7 +332,42 @@ pub fn helpers(coordination: *Coordination) helpers_module.Coordination {
         .test_record = record_test,
         .claims = claims_of_caller,
         .base = base_of_caller,
+        .inline_stage_open = open_inline_stage,
     };
+}
+
+fn open_inline_stage(
+    context: *anyopaque,
+    arena: Allocator,
+    kind: run_module.TaskKind,
+) Allocator.Error!?[]const u8 {
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    const caller = coordination.coordinator.caller;
+    switch (caller.role) {
+        .main, .oracle => {},
+        else => return null,
+    }
+    if (std.mem.trim(u8, caller.id, " \t\r\n").len == 0) {
+        return "subagent: caller has no id; cannot open an inline stage.";
+    }
+    const head_raw = if (caller.cwd.len > 0)
+        try risk_review.git(arena, coordination.io, caller.cwd, &.{ "rev-parse", "HEAD" })
+    else
+        null;
+    const base_head = if (head_raw) |h| std.mem.trim(u8, h, " \t\r\n") else "";
+    _ = db_module.inline_stage_open(
+        coordination.db,
+        arena,
+        caller.id,
+        caller.role,
+        kind,
+        coordination.clock.wall_ms(),
+        base_head,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return try arena.print("subagent: could not open inline stage ({t}).", .{err}),
+    };
+    return null;
 }
 
 fn base_of_caller(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
@@ -4447,6 +4482,7 @@ fn validate_and_build_report(
     task_kind: run_module.TaskKind,
     args: DoneArgs,
     review_of: []const u8,
+    stage: ?db_module.InlineStageRow,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!ValidatedReport {
     const pfx = verb.prefix();
@@ -4466,10 +4502,22 @@ fn validate_and_build_report(
     var summary = std.mem.trim(u8, args.summary, " \t\r\n");
     if (summary.len == 0) summary = std.mem.trim(u8, args.text, " \t\r\n");
     const caller_id = coordination.coordinator.caller.id;
-    const raw_records = red_green.read(coordination.db, arena, caller_id) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => &.{},
-    };
+    const raw_records = if (stage) |s|
+        red_green.read_since(
+            coordination.db,
+            arena,
+            caller_id,
+            s.start_rowid,
+            s.started_ms,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => &.{},
+        }
+    else
+        red_green.read(coordination.db, arena, caller_id) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => &.{},
+        };
     const recorded = try red_green.recorded_checks(arena, raw_records);
     const ChecksKeyword = enum { from_run };
     const ChecksMode = enum { none, from_run, steps_table, manual };
@@ -4544,7 +4592,8 @@ fn validate_and_build_report(
             .{ pfx, try link_module.quote_alloc(arena, recorded.not_run[0].cmd) },
         ) };
     }
-    const verify_recorded = checks_mode == .steps_table or
+    const verify_recorded = verb == .deliver or
+        checks_mode == .steps_table or
         (checks_mode == .manual and recorded.has_steps);
     if (verify_recorded) {
         for (checks.items) |check| {
@@ -4601,7 +4650,10 @@ fn validate_and_build_report(
         .tests => |tests| tests,
         .why => |why| return .{ .refused = try refused(arena, "{s} Form: {s}", .{ why, form }) },
     };
-    const git = try coordination.git_read(arena);
+    const git = if (stage) |s|
+        try coordination.git_read_inline(arena, s.base_head)
+    else
+        try coordination.git_read(arena);
     const no_changes = if (git) |facts| facts.no_changes() else false;
     if (status == .pass) {
         if (checks.items.len == 0 and !no_changes and task_kind != .eval) return .{
@@ -4622,7 +4674,14 @@ fn validate_and_build_report(
                 .{ pfx, try link_module.quote_alloc(arena, check.cmd), check.exit },
             ) };
     }
-    const evidence = try coordination.report_evidence(arena, named, args.red_green_verify, stop);
+    const evidence = try coordination.report_evidence(
+        arena,
+        named,
+        args.red_green_verify,
+        raw_records,
+        stage,
+        stop,
+    );
     const facts: git_facts.GitFacts = git orelse .{};
     const built = switch (try coordination.build_typed_result(
         arena,
@@ -4721,6 +4780,7 @@ fn done(
         task_kind,
         args,
         review_of,
+        null,
         stop,
     )) {
         .ok => |v| v,
@@ -4776,6 +4836,11 @@ fn deliver(
             .failed = true,
         },
     }
+    const caller = coordination.coordinator.caller;
+    if (std.mem.trim(u8, caller.id, " \t\r\n").len == 0) return .{
+        .text = "deliver{}: caller has no id; cannot deliver an inline stage.",
+        .failed = true,
+    };
     const args = parse_args(DeliverArgs, arena, args_json) catch |err|
         return bad_args(arena, .deliver, err);
     const verb_word = std.mem.trim(u8, args.verb, " \t\r\n");
@@ -4783,6 +4848,27 @@ fn deliver(
         arena,
         "deliver{{}}: verb {s} is not one of {s}. Form: {s}",
         .{ try link_module.quote_alloc(arena, args.verb), run_module.TaskKind.NAMES, DELIVER_FORM },
+    );
+    const stage_opt = db_module.inline_stage_get(
+        coordination.db,
+        arena,
+        caller.id,
+        caller.role,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return refused(arena, "deliver{{}}: could not read inline stage ({t}).", .{err}),
+    };
+    const stage = stage_opt orelse return refused(
+        arena,
+        "deliver{{}}: no open inline stage for verb \"{s}\"; " ++
+            "call subagent.{s}{{inline=true}} first.",
+        .{ @tagName(task_kind), @tagName(task_kind) },
+    );
+    if (stage.verb != task_kind) return refused(
+        arena,
+        "deliver{{}}: open inline stage is \"{s}\", not \"{s}\"; " ++
+            "call subagent.{s}{{inline=true}} first.",
+        .{ @tagName(stage.verb), @tagName(task_kind), @tagName(task_kind) },
     );
     const merged = switch (merge_deliver_args(args)) {
         .ok => |v| v,
@@ -4794,20 +4880,43 @@ fn deliver(
         task_kind,
         merged,
         "",
+        stage,
         stop,
     )) {
         .ok => |v| v,
         .refused => |r| return r,
     };
-    const caller = coordination.coordinator.caller;
-    const owner_id = if (caller.id.len > 0)
-        caller.id
-    else if (caller.session.len > 0)
-        caller.session
-    else
-        "main";
-    db_module.result_put(coordination.db, owner_id, built.at_ms, built.data) catch |err| {
-        std.log.warn("workers: the inline result of {s} was not saved: {t}", .{ owner_id, err });
+    _ = db_module.result_insert_unique(
+        coordination.db,
+        arena,
+        caller.id,
+        caller.role,
+        built.at_ms,
+        built.data,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.KeyCollision => return refused(
+            arena,
+            "deliver{{}}: could not allocate a unique result key.",
+            .{},
+        ),
+        else => return refused(
+            arena,
+            "deliver{{}}: the result was not saved ({t}).",
+            .{err},
+        ),
+    };
+    db_module.inline_stage_close(
+        coordination.db,
+        arena,
+        caller.id,
+        caller.role,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => std.log.warn(
+            "workers: inline stage for {s} was not closed: {t}",
+            .{ caller.id, err },
+        ),
     };
     const reply_text = if (built.note.len > 0)
         try std.mem.concat(arena, u8, &.{ built.line, built.note })
@@ -4874,7 +4983,7 @@ fn record_test(
 ) Allocator.Error!void {
     const coordination: *Coordination = @ptrCast(@alignCast(context));
     const caller = coordination.coordinator.caller;
-    if (caller.role == .main or caller.role == .oracle) return;
+    if (caller.id.len == 0) return;
     const checkout = try coordination.evidence_checkout(arena);
     var record = report;
     record.state = try red_green.tree_state(arena, coordination.io, checkout.path);
@@ -4912,21 +5021,26 @@ fn report_evidence(
     arena: Allocator,
     named: []const red_green.Named,
     verify: bool,
+    records: []const red_green.Record,
+    stage: ?db_module.InlineStageRow,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error![]const red_green.Evidence {
     if (named.len == 0) return &.{};
     const io = coordination.io;
-    const records = red_green.read(coordination.db, arena, coordination.coordinator.caller.id) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => &.{},
-    };
-    const checkout = try coordination.evidence_checkout(arena);
+    const checkout: EvidenceCheckout = if (stage) |s|
+        .{ .path = coordination.coordinator.caller.cwd, .base = s.base_head }
+    else
+        try coordination.evidence_checkout(arena);
     const now = try red_green.tree_state(arena, io, checkout.path);
     const started = std.Io.Timestamp.now(io, .awake);
     const evidence = try arena.alloc(red_green.Evidence, named.len);
     var runs: u32 = 0;
     for (named, evidence) |test_name, *item| {
-        const history = switch (try red_green.history(arena, records, test_name, now)) {
+        const hist = if (stage != null and now.len == 0 and checkout.base.len == 0)
+            red_green.stage_history_nongit(records, test_name)
+        else
+            try red_green.history(arena, records, test_name, now);
+        const history = switch (hist) {
             inline .verified, .stale => |detail, tag| recorded: {
                 if (verify) break :recorded detail;
                 item.* = .{
@@ -5001,6 +5115,20 @@ fn git_read(coordination: *Coordination, arena: Allocator) Allocator.Error!?git_
     };
     if (checkout.len == 0) checkout = coordination.coordinator.caller.cwd;
     return git_facts.read(arena, coordination.io, checkout);
+}
+
+/// The git facts of a main or oracle caller's cwd against the inline stage's starting HEAD.
+fn git_read_inline(
+    coordination: *Coordination,
+    arena: Allocator,
+    base_head: []const u8,
+) Allocator.Error!?git_facts.GitFacts {
+    return git_facts.read_with_base(
+        arena,
+        coordination.io,
+        coordination.coordinator.caller.cwd,
+        base_head,
+    );
 }
 
 /// The worktree path of the caller's run; empty: none.
@@ -5255,6 +5383,12 @@ fn build_typed_result(
     review_of: []const u8,
     recorded_checks: red_green.RecordedChecks,
 ) Allocator.Error!BuiltResult {
+    const pfx = verb.prefix();
+    const call_name = verb.call_name();
+    const form = switch (verb) {
+        .report => REPORT_FORM,
+        .deliver => DELIVER_FORM,
+    };
     const commit = try clip(arena, facts.head);
     const files = facts.files[0..@min(facts.files.len, RESULT_LIST_MAX)];
     const files_cut = facts.files_cut or facts.files.len > RESULT_LIST_MAX;
@@ -5302,7 +5436,7 @@ fn build_typed_result(
                 .items => |items| items,
                 .why => |why| return .{ .why = try arena.print(
                     "{s} Form: {s}",
-                    .{ why, REPORT_FORM },
+                    .{ why, form },
                 ) },
             };
             break :blk .{ .investigate = .{
@@ -5324,7 +5458,7 @@ fn build_typed_result(
                 .items => |items| items,
                 .why => |why| return .{ .why = try arena.print(
                     "{s} Form: {s}",
-                    .{ why, REPORT_FORM },
+                    .{ why, form },
                 ) },
             };
             break :blk .{ .design = .{
@@ -5360,10 +5494,10 @@ fn build_typed_result(
             if (given_word.len > 0) {
                 const parsed = result_module.Verdict.parse(given_word) catch return .{
                     .why = try arena.print(
-                        "report{{}}: verdict {s} is not \"approve\" or \"changes\". " ++
-                            "Form: done{{status=\"pass\", summary=\"...\", " ++
+                        "{s}: verdict {s} is not \"approve\" or \"changes\". " ++
+                            "Form: {s}{{status=\"pass\", summary=\"...\", " ++
                             "verdict=\"approve\"|\"changes\"}}",
-                        .{try link_module.quote_alloc(arena, args.verdict)},
+                        .{ pfx, try link_module.quote_alloc(arena, args.verdict), call_name },
                     ),
                 };
                 if (verdict) |recorded| {
@@ -5403,10 +5537,10 @@ fn build_typed_result(
             if (given_word.len > 0) {
                 verdict = result_module.EvalVerdict.parse(given_word) catch return .{
                     .why = try arena.print(
-                        "report{{}}: eval verdict {s} is not \"pass\" or \"fail\". " ++
-                            "Form: done{{status=\"pass\", summary=\"...\", " ++
+                        "{s}: eval verdict {s} is not \"pass\" or \"fail\". " ++
+                            "Form: {s}{{status=\"pass\", summary=\"...\", " ++
                             "verdict=\"pass\"|\"fail\", criteria={{...}}}}",
-                        .{try link_module.quote_alloc(arena, args.verdict)},
+                        .{ pfx, try link_module.quote_alloc(arena, args.verdict), call_name },
                     ),
                 };
             }
@@ -19926,6 +20060,8 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     });
     defer main_coord.deinit();
 
+    const main_h = main_coord.helpers();
+
     // 2a. Invalid verb refused.
     const bad_verb = try Coordination.helper_call(
         &main_coord,
@@ -19940,6 +20076,39 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
         bad_verb.text,
         "deliver{}: verb \"bogus\" is not one of ",
     ));
+
+    // 2a2. Deliver without an open inline stage is refused.
+    const no_stage = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"code\",\"status\":\"pass\",\"summary\":\"changed a.txt\"}",
+        &stop,
+    );
+    try testing.expect(no_stage.failed);
+    try testing.expectEqualStrings(
+        "deliver{}: no open inline stage for verb \"code\"; " ++
+            "call subagent.code{inline=true} first.",
+        no_stage.text,
+    );
+
+    // Open inline code stage.
+    try testing.expect((try main_h.inline_stage_open.?(main_h.context, arena, .code)) == null);
+
+    // 2a3. Delivering a different verb than the open stage is refused.
+    const wrong_verb = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"fix\",\"status\":\"pass\",\"summary\":\"fixed\"}",
+        &stop,
+    );
+    try testing.expect(wrong_verb.failed);
+    try testing.expectEqualStrings(
+        "deliver{}: open inline stage is \"code\", not \"fix\"; " ++
+            "call subagent.fix{inline=true} first.",
+        wrong_verb.text,
+    );
 
     // 2b. Code change without checks refused with the exact shared validator text.
     const no_checks = try Coordination.helper_call(
@@ -19959,12 +20128,20 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     );
 
     // 2c. Fix pass without verified red_green refused with the exact shared validator text.
+    try testing.expect((try main_h.inline_stage_open.?(main_h.context, arena, .fix)) == null);
+    try main_h.test_record.?(main_h.context, arena, .{
+        .kind = .step,
+        .cmd = "make",
+        .ok = true,
+        .exit = 0,
+        .from_steps = true,
+    });
     const fix_no_red = try Coordination.helper_call(
         &main_coord,
         arena,
         .deliver,
         "{\"verb\":\"fix\",\"status\":\"pass\",\"summary\":\"fixed\"," ++
-            "\"checks\":[\"make exit 0\"],\"result\":{\"cause\":\"off by one\"}}",
+            "\"checks\":\"from_run\",\"result\":{\"cause\":\"off by one\"}}",
         &stop,
     );
     try testing.expect(fix_no_red.failed);
@@ -19976,23 +20153,31 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
         fix_no_red.text,
     );
 
-    // 2d. Valid code deliver with checks succeeds and writes to run_result under sup:s_flow.
+    // 2d. Valid code deliver with recorded check succeeds and writes to run_result.
+    try testing.expect((try main_h.inline_stage_open.?(main_h.context, arena, .code)) == null);
+    try main_h.test_record.?(main_h.context, arena, .{
+        .kind = .step,
+        .cmd = "make",
+        .ok = true,
+        .exit = 0,
+        .from_steps = true,
+    });
     const ok_code = try Coordination.helper_call(
         &main_coord,
         arena,
         .deliver,
         "{\"verb\":\"code\",\"status\":\"pass\",\"summary\":\"updated a.txt\"," ++
-            "\"checks\":[\"make exit 0\"]}",
+            "\"checks\":\"from_run\"}",
         &stop,
     );
     try testing.expect(!ok_code.failed);
     try testing.expect(std.mem.find(u8, ok_code.text, "1 check ok") != null);
     try testing.expect(std.mem.find(u8, ok_code.details_json, "\"kind\":\"code\"") != null);
 
-    // Verify stored row in run_result and visible via query{from="reports"}.
+    // Verify stored row in run_result under unique key and visible via query{from="reports"}.
     var lookup_run: run_module.Run = .{};
     defer lookup_run.deinit(gpa);
-    try lookup_run.set(gpa, "id", "sup:s_flow");
+    try lookup_run.set(gpa, "id", "sup:s_flow/main/5000");
     const saved = (try db_module.result_get(main_coord.db, arena, &lookup_run)).?;
     try testing.expect(std.mem.find(u8, saved, "\"summary\":\"updated a.txt\"") != null);
 
@@ -20004,25 +20189,438 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
         &stop,
     );
     try testing.expect(!q.failed);
-    try testing.expect(std.mem.find(u8, q.text, "sup:s_flow") != null);
+    try testing.expect(std.mem.find(u8, q.text, "sup:s_flow/main/5000") != null);
     try testing.expect(std.mem.find(u8, q.text, "updated a.txt") != null);
 
-    // 3. Oracle session delivering an investigate stage succeeds and records under ora:s_flow.
+    // 3. Oracle session (real shared sup:s_flow id) delivering an investigate stage succeeds.
     var ora_coord: Coordination = undefined;
     try ora_coord.open(gpa, io, clock.clock(), .{
         .project_db = project_db,
         .planner_db = planner_db,
-        .caller = .{ .id = "ora:s_flow", .session = "s_flow", .cwd = tree, .role = .oracle },
+        .caller = .{ .id = "sup:s_flow", .session = "s_ora", .cwd = tree, .role = .oracle },
     });
     defer ora_coord.deinit();
+    const ora_h = ora_coord.helpers();
+    try testing.expect((try ora_h.inline_stage_open.?(ora_h.context, arena, .investigate)) == null);
+    try ora_h.test_record.?(ora_h.context, arena, .{
+        .kind = .step,
+        .cmd = "rg",
+        .ok = true,
+        .exit = 0,
+        .from_steps = true,
+    });
     const ok_ora = try Coordination.helper_call(
         &ora_coord,
         arena,
         .deliver,
         "{\"verb\":\"investigate\",\"status\":\"pass\",\"summary\":\"checked\"," ++
-            "\"checks\":[\"rg exit 0\"],\"result\":{\"answer\":\"confirmed\"}}",
+            "\"checks\":\"from_run\",\"result\":{\"answer\":\"confirmed\"}}",
         &stop,
     );
     try testing.expect(!ok_ora.failed);
     try testing.expect(std.mem.find(u8, ok_ora.text, "investigate: confirmed") != null);
+
+    // 4. Caller with empty id is refused (no "main" fallback).
+    var no_id_coord: Coordination = undefined;
+    try no_id_coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "", .session = "s_flow", .cwd = tree, .role = .main },
+    });
+    defer no_id_coord.deinit();
+    const no_id_res = try Coordination.helper_call(
+        &no_id_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"code\",\"status\":\"issues\",\"summary\":\"x\"}",
+        &stop,
+    );
+    try testing.expect(no_id_res.failed);
+    try testing.expectEqualStrings(
+        "deliver{}: caller has no id; cannot deliver an inline stage.",
+        no_id_res.text,
+    );
+
+    // 5. build_typed_result uses deliver{} prefix and call name on invalid verdict.
+    try testing.expect((try main_h.inline_stage_open.?(main_h.context, arena, .review)) == null);
+    const bad_verdict = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"review\",\"status\":\"issues\",\"summary\":\"r\",\"verdict\":\"maybe\"}",
+        &stop,
+    );
+    try testing.expect(bad_verdict.failed);
+    try testing.expectEqualStrings(
+        "deliver{}: verdict \"maybe\" is not \"approve\" or \"changes\". " ++
+            "Form: deliver{status=\"pass\", summary=\"...\", verdict=\"approve\"|\"changes\"}",
+        bad_verdict.text,
+    );
+}
+
+test "orch-flow rework: B1 multiple delivers and real oracle id keep all rows" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try std.fmt.allocPrintSentinel(arena, "{s}/project.db", .{tree}, 0);
+    const planner_db = try std.fmt.allocPrintSentinel(arena, "{s}/planner.db", .{tree}, 0);
+
+    _ = try evidence_git(arena, tree, &.{ "init", "-q", "-b", "main" });
+    _ = try evidence_git(arena, tree, &.{ "config", "user.email", "t@e.com" });
+    _ = try evidence_git(arena, tree, &.{ "config", "user.name", "Test" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "v1\n" });
+    _ = try evidence_git(arena, tree, &.{ "add", "a.txt" });
+    _ = try evidence_git(arena, tree, &.{ "commit", "-q", "-m", "init" });
+
+    // Same wall_ms across all three delivers to exercise collision handling too.
+    var clock: clock_module.FakeClock = .{ .wall = 6000 };
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    var main_coord: Coordination = undefined;
+    try main_coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_b1", .session = "s_b1", .cwd = tree, .role = .main },
+    });
+    defer main_coord.deinit();
+
+    // Real oracle id form from process.zig:550-556 shares "sup:<source>" with main.
+    var ora_coord: Coordination = undefined;
+    try ora_coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_b1", .session = "s_ora", .cwd = tree, .role = .oracle },
+    });
+    defer ora_coord.deinit();
+
+    const mh = main_coord.helpers();
+    const oh = ora_coord.helpers();
+
+    // Deliver 1: main code
+    try testing.expect((try mh.inline_stage_open.?(mh.context, arena, .code)) == null);
+    const r1 = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"code\",\"status\":\"issues\",\"summary\":\"stage 1\"}",
+        &stop,
+    );
+    try testing.expect(!r1.failed);
+
+    // Deliver 2: main investigate (same ms -> collision suffix _1)
+    try testing.expect((try mh.inline_stage_open.?(mh.context, arena, .investigate)) == null);
+    const r2 = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"investigate\",\"status\":\"issues\",\"summary\":\"stage 2\"}",
+        &stop,
+    );
+    try testing.expect(!r2.failed);
+
+    // Deliver 3: oracle with the real shared sup:s_b1 id
+    try testing.expect((try oh.inline_stage_open.?(oh.context, arena, .investigate)) == null);
+    const r3 = try Coordination.helper_call(
+        &ora_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"investigate\",\"status\":\"issues\",\"summary\":\"stage 3\"}",
+        &stop,
+    );
+    try testing.expect(!r3.failed);
+
+    // All three rows must remain in run_result and appear in query{from="reports"}.
+    var stmt = try main_coord.db.prepare("SELECT count(*) FROM run_result");
+    defer stmt.finalize();
+    try testing.expect(try stmt.step());
+    try testing.expectEqual(@as(i64, 3), stmt.column_int(0));
+
+    const q = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .query,
+        "{\"from\":\"reports\"}",
+        &stop,
+    );
+    try testing.expect(!q.failed);
+    try testing.expect(std.mem.find(u8, q.text, "sup:s_b1/main/6000") != null);
+    try testing.expect(std.mem.find(u8, q.text, "sup:s_b1/main/6000_1") != null);
+    try testing.expect(std.mem.find(u8, q.text, "sup:s_b1/oracle/6000") != null);
+    try testing.expect(std.mem.find(u8, q.text, "stage 1") != null);
+    try testing.expect(std.mem.find(u8, q.text, "stage 2") != null);
+    try testing.expect(std.mem.find(u8, q.text, "stage 3") != null);
+}
+
+test "orch-flow rework: B2a unrecorded hand-typed check exit is refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try std.fmt.allocPrintSentinel(arena, "{s}/project.db", .{tree}, 0);
+    const planner_db = try std.fmt.allocPrintSentinel(arena, "{s}/planner.db", .{tree}, 0);
+
+    _ = try evidence_git(arena, tree, &.{ "init", "-q", "-b", "main" });
+    _ = try evidence_git(arena, tree, &.{ "config", "user.email", "t@e.com" });
+    _ = try evidence_git(arena, tree, &.{ "config", "user.name", "Test" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "v1\n" });
+    _ = try evidence_git(arena, tree, &.{ "add", "a.txt" });
+    _ = try evidence_git(arena, tree, &.{ "commit", "-q", "-m", "init" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "v2\n" });
+
+    var clock: clock_module.FakeClock = .{ .wall = 7000 };
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    var main_coord: Coordination = undefined;
+    try main_coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_b2a", .session = "s_b2a", .cwd = tree, .role = .main },
+    });
+    defer main_coord.deinit();
+    const h = main_coord.helpers();
+
+    // A check recorded BEFORE the inline stage opens must NOT count for the stage.
+    try h.test_record.?(h.context, arena, .{
+        .kind = .step,
+        .cmd = "make",
+        .ok = true,
+        .exit = 0,
+        .from_steps = true,
+    });
+    try testing.expect((try h.inline_stage_open.?(h.context, arena, .code)) == null);
+
+    const res = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"code\",\"status\":\"pass\",\"summary\":\"edited\"," ++
+            "\"checks\":[{\"cmd\":\"make\",\"exit\":0}]}",
+        &stop,
+    );
+    try testing.expect(res.failed);
+    try testing.expectEqualStrings(
+        "deliver{}: check \"make\" did not run in this run " ++
+            "(no hand-typed exit for a step that never ran); " ++
+            "run steps{} or tests{} and pass checks=\"from_run\" or its result.",
+        res.text,
+    );
+
+    // Recorded exit 1 but claimed exit 0 is also refused with the exact done{} text.
+    try h.test_record.?(h.context, arena, .{
+        .kind = .step,
+        .cmd = "make",
+        .ok = false,
+        .exit = 1,
+        .from_steps = true,
+    });
+    const wrong_exit = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"code\",\"status\":\"pass\",\"summary\":\"edited\"," ++
+            "\"checks\":[{\"cmd\":\"make\",\"exit\":0}]}",
+        &stop,
+    );
+    try testing.expect(wrong_exit.failed);
+    try testing.expectEqualStrings(
+        "deliver{}: check \"make\" exited 1 in this run, not 0; " ++
+            "pass checks=\"from_run\" or run it again.",
+        wrong_exit.text,
+    );
+}
+
+test "orch-flow rework: B2c fix deliver passes with red then green in stage" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tree = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try std.fmt.allocPrintSentinel(arena, "{s}/project.db", .{tree}, 0);
+    const planner_db = try std.fmt.allocPrintSentinel(arena, "{s}/planner.db", .{tree}, 0);
+
+    _ = try evidence_git(arena, tree, &.{ "init", "-q", "-b", "main" });
+    _ = try evidence_git(arena, tree, &.{ "config", "user.email", "t@e.com" });
+    _ = try evidence_git(arena, tree, &.{ "config", "user.name", "Test" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "v1\n" });
+    _ = try evidence_git(arena, tree, &.{ "add", "a.txt" });
+    _ = try evidence_git(arena, tree, &.{ "commit", "-q", "-m", "init" });
+
+    var clock: clock_module.FakeClock = .{ .wall = 8000 };
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    var main_coord: Coordination = undefined;
+    try main_coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_b2c", .session = "s_b2c", .cwd = tree, .role = .main },
+    });
+    defer main_coord.deinit();
+    const h = main_coord.helpers();
+    try testing.expect((try h.inline_stage_open.?(h.context, arena, .fix)) == null);
+
+    // Without red run, fix deliver is refused.
+    try h.test_record.?(h.context, arena, .{
+        .kind = .tests,
+        .cmd = "tests{names={\"pkg.bug\"}}",
+        .names = &.{"pkg.bug"},
+        .ok = true,
+        .exit = 0,
+        .passed = 1,
+    });
+    const no_red = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"fix\",\"status\":\"pass\",\"summary\":\"fixed bug\"," ++
+            "\"checks\":\"from_run\",\"result\":{\"cause\":\"off by one\"}," ++
+            "\"red_green\":[\"pkg.bug\"]}",
+        &stop,
+    );
+    try testing.expect(no_red.failed);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        no_red.text,
+        "deliver{}: a fix pass needs at least one verified red_green test",
+    ));
+
+    // Red run before fix.
+    clock.wall = 8005;
+    try h.test_record.?(h.context, arena, .{
+        .kind = .tests,
+        .cmd = "tests{names={\"pkg.bug\"}}",
+        .names = &.{"pkg.bug"},
+        .ok = false,
+        .exit = 1,
+        .failed = &.{"pkg.bug"},
+    });
+
+    // Apply fix and run green.
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "fixed\n" });
+    clock.wall = 8010;
+    try h.test_record.?(h.context, arena, .{
+        .kind = .tests,
+        .cmd = "tests{names={\"pkg.bug\"}}",
+        .names = &.{"pkg.bug"},
+        .ok = true,
+        .exit = 0,
+        .passed = 1,
+    });
+
+    const res = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"fix\",\"status\":\"pass\",\"summary\":\"fixed bug\"," ++
+            "\"checks\":\"from_run\",\"result\":{\"cause\":\"off by one\"}," ++
+            "\"red_green\":[\"pkg.bug\"]}",
+        &stop,
+    );
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "red_green: verified") != null);
+
+    // Non-git project: fix deliver with red then green in stage also passes.
+    var nogit_tmp = testing.tmpDir(.{});
+    defer nogit_tmp.cleanup();
+    const nogit_tree = try nogit_tmp.dir.realPathFileAlloc(io, ".", arena);
+    const ng_project_db = try std.fmt.allocPrintSentinel(arena, "{s}/project.db", .{nogit_tree}, 0);
+    const ng_planner_db = try std.fmt.allocPrintSentinel(arena, "{s}/planner.db", .{nogit_tree}, 0);
+    var ng_coord: Coordination = undefined;
+    try ng_coord.open(gpa, io, clock.clock(), .{
+        .project_db = ng_project_db,
+        .planner_db = ng_planner_db,
+        .caller = .{ .id = "sup:s_ng", .session = "s_ng", .cwd = "", .role = .main },
+    });
+    defer ng_coord.deinit();
+    const ngh = ng_coord.helpers();
+    try testing.expect((try ngh.inline_stage_open.?(ngh.context, arena, .fix)) == null);
+    try ngh.test_record.?(ngh.context, arena, .{
+        .kind = .tests,
+        .cmd = "tests{names={\"pkg.ng\"}}",
+        .names = &.{"pkg.ng"},
+        .ok = false,
+        .exit = 1,
+        .failed = &.{"pkg.ng"},
+    });
+    try ngh.test_record.?(ngh.context, arena, .{
+        .kind = .tests,
+        .cmd = "tests{names={\"pkg.ng\"}}",
+        .names = &.{"pkg.ng"},
+        .ok = true,
+        .exit = 0,
+        .passed = 1,
+    });
+    const ng_res = try Coordination.helper_call(
+        &ng_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"fix\",\"status\":\"pass\",\"summary\":\"fixed nogit\"," ++
+            "\"checks\":\"from_run\",\"result\":{\"cause\":\"bug\"}," ++
+            "\"red_green\":[\"pkg.ng\"]}",
+        &stop,
+    );
+    try testing.expect(!ng_res.failed);
+    try testing.expect(std.mem.find(u8, ng_res.text, "red_green: verified") != null);
+}
+
+test "orch-flow rework: B2d investigate deliver with no file change and no checks passes" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db_tmp = testing.tmpDir(.{});
+    defer db_tmp.cleanup();
+    const tree = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_dir = try db_tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_db = try std.fmt.allocPrintSentinel(arena, "{s}/project.db", .{db_dir}, 0);
+    const planner_db = try std.fmt.allocPrintSentinel(arena, "{s}/planner.db", .{db_dir}, 0);
+
+    _ = try evidence_git(arena, tree, &.{ "init", "-q", "-b", "main" });
+    _ = try evidence_git(arena, tree, &.{ "config", "user.email", "t@e.com" });
+    _ = try evidence_git(arena, tree, &.{ "config", "user.name", "Test" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "v1\n" });
+    _ = try evidence_git(arena, tree, &.{ "add", "a.txt" });
+    _ = try evidence_git(arena, tree, &.{ "commit", "-q", "-m", "init" });
+
+    var clock: clock_module.FakeClock = .{ .wall = 9000 };
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    var main_coord: Coordination = undefined;
+    try main_coord.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_b2d", .session = "s_b2d", .cwd = tree, .role = .main },
+    });
+    defer main_coord.deinit();
+    const h = main_coord.helpers();
+    try testing.expect((try h.inline_stage_open.?(h.context, arena, .investigate)) == null);
+
+    const res = try Coordination.helper_call(
+        &main_coord,
+        arena,
+        .deliver,
+        "{\"verb\":\"investigate\",\"status\":\"pass\",\"summary\":\"checked\"," ++
+            "\"result\":{\"answer\":\"confirmed\"}}",
+        &stop,
+    );
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "investigate: confirmed") != null);
 }

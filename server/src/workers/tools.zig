@@ -1511,7 +1511,43 @@ fn subagent_start(
 ) CallError!Result {
     return switch (try subagent.decode_start(arena, fixed_role, null, args_json)) {
         .refused => |why| .{ .text = why, .failed = true },
-        .inline_stage => |stage| .{ .text = stage.text, .details_json = stage.details_json },
+        .inline_stage => |stage| blk: {
+            if (coordinator.caller.role == .main or coordinator.caller.role == .oracle) {
+                if (std.mem.trim(u8, coordinator.caller.id, " \t\r\n").len == 0) {
+                    break :blk .{
+                        .text = "subagent: caller has no id; cannot open an inline stage.",
+                        .failed = true,
+                    };
+                }
+                const head_raw = if (coordinator.caller.cwd.len > 0)
+                    if (coordinator.io) |io|
+                        try git(arena, io, coordinator.caller.cwd, &.{ "rev-parse", "HEAD" })
+                    else
+                        null
+                else
+                    null;
+                const base_head = if (head_raw) |h| std.mem.trim(u8, h, " \t\r\n") else "";
+                _ = db_module.inline_stage_open(
+                    coordinator.db,
+                    arena,
+                    coordinator.caller.id,
+                    coordinator.caller.role,
+                    stage.kind,
+                    coordinator.clock.wall_ms(),
+                    base_head,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => break :blk .{
+                        .text = try arena.print(
+                            "subagent: could not open inline stage ({t}).",
+                            .{err},
+                        ),
+                        .failed = true,
+                    },
+                };
+            }
+            break :blk .{ .text = stage.text, .details_json = stage.details_json };
+        },
         .ok => |dec| coordinator.start_with_options(
             arena,
             try parse(StartArgs, arena, dec.payload_json),

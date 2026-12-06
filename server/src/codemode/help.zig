@@ -567,8 +567,11 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "deliver", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "verb",   "result", "status",      "summary",   "text",
-                "checks", "issues", "not_checked", "red_green", "red_green_verify",
+                "verb",         "result",   "status",           "summary",   "text",
+                "checks",       "issues",   "not_checked",      "red_green", "red_green_verify",
+                "text_changes", "cause",    "answer",           "findings",  "open_questions",
+                "doc_path",     "slices",   "decisions_needed", "verdict",   "blockers",
+                "notes",        "criteria", "rework",
             },
             .required = &.{"verb"},
         },
