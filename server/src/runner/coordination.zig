@@ -5134,7 +5134,10 @@ fn missing_doc_check(
             return if (path_within_root(real_ancestor, real_root)) .missing else .outside;
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => {},
+            // A dangling link on the way: its target is outside or gone; both look the same.
+            else => if (Io.Dir.cwd().statFile(io, ancestor, .{ .follow_symlinks = false })) |stat| {
+                if (stat.kind == .sym_link) return .outside;
+            } else |_| {},
         }
         ancestor = std.fs.path.dirname(ancestor) orelse return .missing;
     }
@@ -17515,6 +17518,8 @@ test "orch-result-b1: design doc_path refuses absolute, traversal, and symlink o
     const outside_gone = try std.fs.path.join(arena, &.{ outside_dir, "gone.md" });
     try tmp.dir.symLink(io, outside_gone, "repo/wt/t", .{});
     try tmp.dir.symLink(io, "t", "repo/wt/escape2.md", .{});
+    const outside_gone_dir = try std.fs.path.join(arena, &.{ outside_dir, "gone_dir" });
+    try tmp.dir.symLink(io, outside_gone_dir, "repo/wt/g", .{});
 
     var project_buf: [256]u8 = undefined;
     const project_db = try std.mem.printSentinel(
@@ -17548,7 +17553,7 @@ test "orch-result-b1: design doc_path refuses absolute, traversal, and symlink o
     var stop: std.atomic.Value(bool) = .init(false);
     const bad_paths = [_][]const u8{
         "/abs/outside", outside_abs, "../outside.md", "escape.md",
-        "d/outside.md", "d/nope.md", "escape2.md",
+        "d/outside.md", "d/nope.md", "escape2.md",    "g/x.md",
     };
     for (bad_paths) |doc_path| {
         const args = try std.json.Stringify.valueAlloc(arena, .{
