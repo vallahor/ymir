@@ -317,7 +317,9 @@ const Lexer = struct {
                     while (lexer.at < text.len and text[lexer.at] != '"') {
                         if (text[lexer.at] == '\\' and lexer.at + 1 < text.len) {
                             // Bash removes `\` + newline in double quotes: a line join.
-                            if (text[lexer.at + 1] != '\n') try out.append(arena, text[lexer.at + 1]);
+                            if (text[lexer.at + 1] != '\n') {
+                                try out.append(arena, text[lexer.at + 1]);
+                            }
                             lexer.at += 2;
                             continue;
                         }
