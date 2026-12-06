@@ -2186,7 +2186,17 @@ const VerbTool = enum {
 };
 
 const MsgAction = enum { call, reply, read, sent };
-const WorkerVerbAction = enum { start, status, list, wait, steer, cancel, @"resume", cleanup };
+const WorkerVerbAction = enum {
+    start,
+    status,
+    list,
+    wait,
+    steer,
+    cancel,
+    @"resume",
+    give,
+    cleanup,
+};
 const ClaimAction = enum { release };
 const LspVerbAction = enum { definition, references, hover, symbols };
 
@@ -2212,6 +2222,7 @@ pub fn tool_verb_of(arena: std.mem.Allocator, tool_name: []const u8, args_json: 
             .status, .list => "Checked workers",
             .wait => "Waited for worker",
             .steer => "Steered",
+            .give => "Handed over",
             .cancel => "Cancelled worker",
             .@"resume" => "Resumed worker",
             .cleanup => "Approved cleanup of",

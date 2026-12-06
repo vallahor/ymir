@@ -213,7 +213,10 @@ pub const PICK_USAGE = "pick(r, {\"path\",\"line\"}, max?): r is a structured re
     "item tables or one record";
 
 const DECISION_FIELDS = [_][]const u8{ "what", "why", "evidence", "result", "step", "plan" };
-const WORKER_FIELDS = [_][]const u8{ "id", "cancel", "model", "effort", "brief", "name" };
+const WORKER_FIELDS = [_][]const u8{
+    "id",    "cancel", "force", "reason",
+    "model", "effort", "brief", "name",
+};
 const WAIT_WORKERS_USAGE = "wait_workers{ids={\"w1\"}, seconds=30}: fields ids, seconds";
 
 pub const SPECS = std.EnumArray(Helper, Spec).init(.{
