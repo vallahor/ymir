@@ -545,6 +545,132 @@ pub fn deliver_hint(kind: TaskKind) []const u8 {
     };
 }
 
+/// Closed set of pass-validation refusal reasons for `done{}` and `deliver{}`.
+pub const ResultRefusal = enum {
+    missing_field,
+    bad_value,
+    no_checks,
+    no_red_green,
+    live_children,
+    request_unaccounted,
+    host_check_failed,
+};
+
+/// Structured pass-validation refusal carrying the enum tag, formatted text, and deliver hint.
+pub const PassRefusal = struct {
+    kind: ResultRefusal,
+    text: []const u8,
+    hint: []const u8,
+};
+
+/// Optional host-side pass guards checked alongside the typed result schema.
+pub const PassGuards = struct {
+    require_checks: bool = false,
+    live_children: []const u8 = "",
+    unaccounted_request: []const u8 = "",
+    failed_host_check: []const u8 = "",
+};
+
+/// Format one `ResultRefusal` variant consistently and append ` Form: {deliver_hint}`.
+pub fn refusal_text(
+    allocator: Allocator,
+    refusal: ResultRefusal,
+    detail: []const u8,
+    kind: TaskKind,
+) Allocator.Error![]u8 {
+    const hint = deliver_hint(kind);
+    return switch (refusal) {
+        .missing_field => if (detail.len > 0)
+            std.fmt.allocPrint(
+                allocator,
+                "done{{}}: missing required field: {s}. Form: {s}",
+                .{ detail, hint },
+            )
+        else
+            std.fmt.allocPrint(
+                allocator,
+                "done{{}}: missing required field. Form: {s}",
+                .{hint},
+            ),
+        .bad_value => if (detail.len > 0)
+            std.fmt.allocPrint(
+                allocator,
+                "done{{}}: invalid result value: {s}. Form: {s}",
+                .{ detail, hint },
+            )
+        else
+            std.fmt.allocPrint(
+                allocator,
+                "done{{}}: invalid result value. Form: {s}",
+                .{hint},
+            ),
+        .no_checks => if (detail.len > 0)
+            std.fmt.allocPrint(
+                allocator,
+                "done{{}}: pass needs at least one passing check: {s}. Form: {s}",
+                .{ detail, hint },
+            )
+        else
+            std.fmt.allocPrint(
+                allocator,
+                "done{{}}: pass needs at least one passing check. Form: {s}",
+                .{hint},
+            ),
+        .no_red_green => if (detail.len > 0)
+            std.fmt.allocPrint(
+                allocator,
+                "done{{}}: pass needs a verified red_green test: {s}. Form: {s}",
+                .{ detail, hint },
+            )
+        else
+            std.fmt.allocPrint(
+                allocator,
+                "done{{}}: pass needs a verified red_green test. Form: {s}",
+                .{hint},
+            ),
+        .live_children => if (detail.len > 0)
+            std.fmt.allocPrint(
+                allocator,
+                "done{{}}: {s} still run. subagent.wait{{ids={{...}}}} or " ++
+                    "subagent.cancel{{id=...}} first. Form: {s}",
+                .{ detail, hint },
+            )
+        else
+            std.fmt.allocPrint(
+                allocator,
+                "done{{}}: live children still run. subagent.wait{{ids={{...}}}} or " ++
+                    "subagent.cancel{{id=...}} first. Form: {s}",
+                .{hint},
+            ),
+        .request_unaccounted => if (detail.len > 0)
+            std.fmt.allocPrint(
+                allocator,
+                "done{{}}: request {s} is linked to this run; add " ++
+                    "result.requests={{{{id=..., state=\"done\"|\"open\", note=...}}}}. Form: {s}",
+                .{ detail, hint },
+            )
+        else
+            std.fmt.allocPrint(
+                allocator,
+                "done{{}}: a linked request is unaccounted; add " ++
+                    "result.requests={{{{id=..., state=\"done\"|\"open\", note=...}}}}. Form: {s}",
+                .{hint},
+            ),
+        .host_check_failed => if (detail.len > 0)
+            std.fmt.allocPrint(
+                allocator,
+                "done{{}}: host check failed: {s}; fix it and call done{{}} again. Form: {s}",
+                .{ detail, hint },
+            )
+        else
+            std.fmt.allocPrint(
+                allocator,
+                "done{{}}: host check failed; fix it and call done{{}} again. Form: {s}",
+                .{hint},
+            ),
+    };
+}
+
 /// Shared pass-time validator for both subagent `done{}`/`report{}` and inline `deliver{}`.
 pub fn validate_pass(
     arena: Allocator,
@@ -552,17 +678,110 @@ pub fn validate_pass(
     typed: Result,
     design_doc: DesignDocStatus,
 ) Allocator.Error!?[]const u8 {
+    const refusal = (try validate_pass_refusal(arena, verb, typed, design_doc)) orelse
+        return null;
+    return refusal.text;
+}
+
+/// Structured pass-time validator returning a closed `ResultRefusal` and deliver hint.
+pub fn validate_pass_refusal(
+    arena: Allocator,
+    verb: ReportVerb,
+    typed: Result,
+    design_doc: DesignDocStatus,
+) Allocator.Error!?PassRefusal {
+    return validate_pass_with_guards(arena, verb, typed, design_doc, .{});
+}
+
+/// Structured pass-time validator with optional host-side pass guards.
+pub fn validate_pass_with_guards(
+    arena: Allocator,
+    verb: ReportVerb,
+    typed: Result,
+    design_doc: DesignDocStatus,
+    guards: PassGuards,
+) Allocator.Error!?PassRefusal {
+    const task_kind = std.meta.activeTag(typed);
+    const hint = deliver_hint(task_kind);
+    if (guards.live_children.len > 0) {
+        return .{
+            .kind = .live_children,
+            .text = try refusal_text(arena, .live_children, guards.live_children, task_kind),
+            .hint = hint,
+        };
+    }
+    if (guards.unaccounted_request.len > 0) {
+        return .{
+            .kind = .request_unaccounted,
+            .text = try refusal_text(
+                arena,
+                .request_unaccounted,
+                guards.unaccounted_request,
+                task_kind,
+            ),
+            .hint = hint,
+        };
+    }
+    if (guards.failed_host_check.len > 0) {
+        return .{
+            .kind = .host_check_failed,
+            .text = try refusal_text(
+                arena,
+                .host_check_failed,
+                guards.failed_host_check,
+                task_kind,
+            ),
+            .hint = hint,
+        };
+    }
+
     const pfx = verb.prefix();
     const call = verb.call_name();
+    if (try validate_typed_fields(arena, pfx, call, typed, design_doc, hint)) |refusal| {
+        return refusal;
+    }
+
+    if (guards.require_checks) {
+        const checks_opt: ?[]const Check = switch (typed) {
+            .code, .integrate => |v| v.checks,
+            .fix => |v| v.checks,
+            .docs => |v| v.checks,
+            .investigate, .design, .review, .eval, .summarize => null,
+        };
+        if (checks_opt) |checks| {
+            if (!has_passing_check(checks)) {
+                return .{
+                    .kind = .no_checks,
+                    .text = try refusal_text(arena, .no_checks, "", task_kind),
+                    .hint = hint,
+                };
+            }
+        }
+    }
+    return null;
+}
+
+fn validate_typed_fields(
+    arena: Allocator,
+    pfx: []const u8,
+    call: []const u8,
+    typed: Result,
+    design_doc: DesignDocStatus,
+    hint: []const u8,
+) Allocator.Error!?PassRefusal {
     return switch (typed) {
         .code, .integrate, .docs, .summarize => null,
         .fix => |v| blk: {
-            if (v.cause.len == 0) break :blk try arena.print(
-                "{s}: a fix pass needs cause=\"...\" explaining the root cause. " ++
-                    "Form: {s}{{status=\"pass\", summary=\"...\", cause=\"...\", " ++
-                    "red_green={{\"pkg.test\"}}, checks=...}}",
-                .{ pfx, call },
-            );
+            if (v.cause.len == 0) break :blk .{
+                .kind = .missing_field,
+                .text = try arena.print(
+                    "{s}: a fix pass needs cause=\"...\" explaining the root cause. " ++
+                        "Form: {s}{{status=\"pass\", summary=\"...\", cause=\"...\", " ++
+                        "red_green={{\"pkg.test\"}}, checks=...}}",
+                    .{ pfx, call },
+                ),
+                .hint = hint,
+            };
             var has_verified = false;
             for (v.tests) |t| {
                 if (t.green) {
@@ -570,22 +789,31 @@ pub fn validate_pass(
                     break;
                 }
             }
-            if (!has_verified) break :blk try arena.print(
-                "{s}: a fix pass needs at least one verified red_green test " ++
-                    "(red before the fix, green at HEAD; run it red then green or pass " ++
-                    "red_green_verify=true). Form: {s}{{status=\"pass\", summary=\"...\", " ++
-                    "cause=\"...\", red_green={{\"pkg.test\"}}, checks=...}}",
-                .{ pfx, call },
-            );
+            if (!has_verified) break :blk .{
+                .kind = .no_red_green,
+                .text = try arena.print(
+                    "{s}: a fix pass needs at least one verified red_green test " ++
+                        "(red before the fix, green at HEAD; run it red then green or pass " ++
+                        "red_green_verify=true). Form: {s}{{status=\"pass\", summary=\"...\", " ++
+                        "cause=\"...\", red_green={{\"pkg.test\"}}, checks=...}}",
+                    .{ pfx, call },
+                ),
+                .hint = hint,
+            };
             break :blk null;
         },
         .investigate => |v| if (v.answer.len == 0)
-            try arena.print(
-                "{s}: an investigate pass needs answer=\"...\". Form: {s}{{status=\"pass\", " ++
-                    "summary=\"...\", answer=\"...\", findings={{{{path=\"...\", line=1, " ++
-                    "claim=\"...\", evidence=\"...\"}}}}, open_questions={{\"...\"}}}}",
-                .{ pfx, call },
-            )
+            .{
+                .kind = .missing_field,
+                .text = try arena.print(
+                    "{s}: an investigate pass needs answer=\"...\". Form: " ++
+                        "{s}{{status=\"pass\", summary=\"...\", answer=\"...\", " ++
+                        "findings={{{{path=\"...\", line=1, claim=\"...\", " ++
+                        "evidence=\"...\"}}}}, open_questions={{\"...\"}}}}",
+                    .{ pfx, call },
+                ),
+                .hint = hint,
+            }
         else
             null,
         .design => |v| blk: {
@@ -594,73 +822,120 @@ pub fn validate_pass(
                     "slices={{{{title=\"...\", accept=\"...\", files={{\"...\"}}}}}}}}",
                 .{call},
             );
-            if (v.doc_path.len == 0) break :blk try arena.print(
-                "{s}: a design pass needs doc_path=\"...\" (a file that exists in the " ++
-                    "checkout). Form: {s}",
-                .{ pfx, form },
-            );
-            switch (design_doc) {
-                .ok => {},
-                .outside => break :blk try arena.print(
-                    "{s}: design doc_path must be a relative path inside the checkout. Form: {s}",
+            if (v.doc_path.len == 0) break :blk .{
+                .kind = .missing_field,
+                .text = try arena.print(
+                    "{s}: a design pass needs doc_path=\"...\" (a file that exists in the " ++
+                        "checkout). Form: {s}",
                     .{ pfx, form },
                 ),
-                .missing => break :blk try arena.print(
-                    "{s}: design doc_path {s} does not exist in the checkout. Form: {s}",
-                    .{ pfx, try link_module.quote_alloc(arena, v.doc_path), form },
-                ),
+                .hint = hint,
+            };
+            switch (design_doc) {
+                .ok => {},
+                .outside => break :blk .{
+                    .kind = .bad_value,
+                    .text = try arena.print(
+                        "{s}: design doc_path must be a relative path inside the checkout. " ++
+                            "Form: {s}",
+                        .{ pfx, form },
+                    ),
+                    .hint = hint,
+                },
+                .missing => break :blk .{
+                    .kind = .bad_value,
+                    .text = try arena.print(
+                        "{s}: design doc_path {s} does not exist in the checkout. Form: {s}",
+                        .{ pfx, try link_module.quote_alloc(arena, v.doc_path), form },
+                    ),
+                    .hint = hint,
+                },
             }
-            if (v.slices.len == 0) break :blk try arena.print(
-                "{s}: a design pass needs at least one slice in " ++
-                    "slices={{{{title=\"...\", accept=\"...\", files={{\"...\"}}}}}}. Form: {s}",
-                .{ pfx, form },
-            );
+            if (v.slices.len == 0) break :blk .{
+                .kind = .missing_field,
+                .text = try arena.print(
+                    "{s}: a design pass needs at least one slice in " ++
+                        "slices={{{{title=\"...\", accept=\"...\", files={{\"...\"}}}}}}. " ++
+                        "Form: {s}",
+                    .{ pfx, form },
+                ),
+                .hint = hint,
+            };
             break :blk null;
         },
         .review => |v| if (v.verdict == null)
-            try arena.print(
-                "{s}: a review pass needs a verdict (\"approve\" or \"changes\") from " ++
-                    "review{{}} or verdict=\"approve\"|\"changes\". Form: {s}{{status=\"pass\", " ++
-                    "summary=\"...\", verdict=\"approve\"|\"changes\", " ++
-                    "blockers={{{{path=\"...\", line=1, why=\"...\"}}}}, " ++
-                    "notes={{{{text=\"...\", owner=\"...\"}}}}}}",
-                .{ pfx, call },
-            )
+            .{
+                .kind = .missing_field,
+                .text = try arena.print(
+                    "{s}: a review pass needs a verdict (\"approve\" or \"changes\") from " ++
+                        "review{{}} or verdict=\"approve\"|\"changes\". Form: " ++
+                        "{s}{{status=\"pass\", summary=\"...\", " ++
+                        "verdict=\"approve\"|\"changes\", " ++
+                        "blockers={{{{path=\"...\", line=1, why=\"...\"}}}}, " ++
+                        "notes={{{{text=\"...\", owner=\"...\"}}}}}}",
+                    .{ pfx, call },
+                ),
+                .hint = hint,
+            }
         else
             null,
         .eval => |v| blk: {
-            const verdict = v.verdict orelse break :blk try arena.print(
-                "{s}: an eval pass needs verdict=\"pass\" or \"fail\". Form: " ++
-                    "{s}{{status=\"pass\", summary=\"...\", verdict=\"pass\"|\"fail\", " ++
-                    "criteria={{{{text=\"...\", verdict=\"pass\", evidence={{cmd=\"...\"}}}}}}}}",
-                .{ pfx, call },
-            );
+            const verdict = v.verdict orelse break :blk .{
+                .kind = .missing_field,
+                .text = try arena.print(
+                    "{s}: an eval pass needs verdict=\"pass\" or \"fail\". Form: " ++
+                        "{s}{{status=\"pass\", summary=\"...\", verdict=\"pass\"|\"fail\", " ++
+                        "criteria={{{{text=\"...\", verdict=\"pass\", " ++
+                        "evidence={{cmd=\"...\"}}}}}}}}",
+                    .{ pfx, call },
+                ),
+                .hint = hint,
+            };
             for (v.criteria, 1..) |c, k| {
                 if (c.verdict == .pass and c.evidence == null) {
-                    break :blk try arena.print(
-                        "{s}: eval criterion {d} has verdict \"pass\" without evidence; " ++
-                            "give evidence={{cmd=\"...\"}} or {{path=\"...\", line=N}}.",
-                        .{ pfx, k },
-                    );
+                    break :blk .{
+                        .kind = .missing_field,
+                        .text = try arena.print(
+                            "{s}: eval criterion {d} has verdict \"pass\" without evidence; " ++
+                                "give evidence={{cmd=\"...\"}} or {{path=\"...\", line=N}}.",
+                            .{ pfx, k },
+                        ),
+                        .hint = hint,
+                    };
                 }
                 if (verdict == .pass and c.verdict != .pass) {
-                    break :blk try arena.print(
-                        "{s}: eval verdict \"pass\" requires every criterion to pass " ++
-                            "(criterion {d} is \"{t}\").",
-                        .{ pfx, k, c.verdict },
-                    );
+                    break :blk .{
+                        .kind = .bad_value,
+                        .text = try arena.print(
+                            "{s}: eval verdict \"pass\" requires every criterion to pass " ++
+                                "(criterion {d} is \"{t}\").",
+                            .{ pfx, k, c.verdict },
+                        ),
+                        .hint = hint,
+                    };
                 }
                 if (c.verdict == .fail and !has_rework_for(v.rework, k, c.text)) {
-                    break :blk try arena.print(
-                        "{s}: eval criterion {d} failed without a rework entry; " ++
-                            "add rework={{{{criterion=..., hint=\"...\"}}}}.",
-                        .{ pfx, k },
-                    );
+                    break :blk .{
+                        .kind = .missing_field,
+                        .text = try arena.print(
+                            "{s}: eval criterion {d} failed without a rework entry; " ++
+                                "add rework={{{{criterion=..., hint=\"...\"}}}}.",
+                            .{ pfx, k },
+                        ),
+                        .hint = hint,
+                    };
                 }
             }
             break :blk null;
         },
     };
+}
+
+fn has_passing_check(checks: []const Check) bool {
+    for (checks) |c| {
+        if (c.cmd.len > 0 and c.exit == 0) return true;
+    }
+    return false;
 }
 
 fn has_rework_for(
@@ -999,4 +1274,189 @@ test "orch-verbs summarize: result summarize round-trip, bounds, line segment, a
             "decisions_needed={}, next={}, cursor=\"...\"}",
         close_done_hint(.summarize),
     );
+}
+
+test "result refusal: every ResultRefusal variant has refusal_text with Form hint" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_]struct {
+        refusal: ResultRefusal,
+        detail: []const u8,
+        kind: TaskKind,
+        want_prefix: []const u8,
+    }{
+        .{
+            .refusal = .missing_field,
+            .detail = "cause",
+            .kind = .fix,
+            .want_prefix = "done{}: missing required field: cause. Form: ",
+        },
+        .{
+            .refusal = .bad_value,
+            .detail = "doc_path outside checkout",
+            .kind = .design,
+            .want_prefix = "done{}: invalid result value: doc_path outside checkout. Form: ",
+        },
+        .{
+            .refusal = .no_checks,
+            .detail = "zig build check",
+            .kind = .code,
+            .want_prefix = "done{}: pass needs at least one passing check: " ++
+                "zig build check. Form: ",
+        },
+        .{
+            .refusal = .no_red_green,
+            .detail = "fix.test",
+            .kind = .fix,
+            .want_prefix = "done{}: pass needs a verified red_green test: fix.test. Form: ",
+        },
+        .{
+            .refusal = .live_children,
+            .detail = "w12",
+            .kind = .code,
+            .want_prefix = "done{}: w12 still run. subagent.wait{ids={...}} or " ++
+                "subagent.cancel{id=...} first. Form: ",
+        },
+        .{
+            .refusal = .request_unaccounted,
+            .detail = "#23",
+            .kind = .code,
+            .want_prefix = "done{}: request #23 is linked to this run; add " ++
+                "result.requests={{id=..., state=\"done\"|\"open\", note=...}}. Form: ",
+        },
+        .{
+            .refusal = .host_check_failed,
+            .detail = "zig fmt --check",
+            .kind = .code,
+            .want_prefix = "done{}: host check failed: zig fmt --check; " ++
+                "fix it and call done{} again. Form: ",
+        },
+    };
+    for (cases) |c| {
+        const text = try refusal_text(arena, c.refusal, c.detail, c.kind);
+        try testing.expect(std.mem.startsWith(u8, text, c.want_prefix));
+        try testing.expect(std.mem.endsWith(u8, text, deliver_hint(c.kind)));
+    }
+}
+
+test "result refusal: validate_pass_refusal and guards cover every ResultRefusal variant" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // missing_field: positive (refused) and negative (accepted).
+    const fix_no_cause: Result = .{ .fix = .{} };
+    const r_missing = (try validate_pass_refusal(arena, .report, fix_no_cause, .ok)).?;
+    try testing.expectEqual(ResultRefusal.missing_field, r_missing.kind);
+    try testing.expect(std.mem.indexOf(u8, r_missing.text, "Form: ") != null);
+    try testing.expectEqualStrings(deliver_hint(.fix), r_missing.hint);
+
+    const fix_ok: Result = .{ .fix = .{
+        .cause = "off by one",
+        .tests = &.{.{ .name = "a.test", .green = true }},
+        .checks = &.{.{ .cmd = "zig build check", .exit = 0 }},
+    } };
+    try testing.expect((try validate_pass_refusal(arena, .report, fix_ok, .ok)) == null);
+
+    // bad_value: positive (design doc outside checkout) and negative (ok).
+    const des_bad: Result = .{ .design = .{
+        .doc_path = "../escape.md",
+        .slices = &.{.{ .title = "s1", .accept = "check" }},
+    } };
+    const r_bad = (try validate_pass_refusal(arena, .deliver, des_bad, .outside)).?;
+    try testing.expectEqual(ResultRefusal.bad_value, r_bad.kind);
+    try testing.expect(std.mem.indexOf(u8, r_bad.text, "Form: ") != null);
+    try testing.expectEqualStrings(deliver_hint(.design), r_bad.hint);
+    try testing.expect((try validate_pass_refusal(arena, .deliver, des_bad, .ok)) == null);
+
+    // no_red_green: positive (unverified test) and negative (green test).
+    const fix_no_rg: Result = .{ .fix = .{ .cause = "off by one" } };
+    const r_rg = (try validate_pass_refusal(arena, .report, fix_no_rg, .ok)).?;
+    try testing.expectEqual(ResultRefusal.no_red_green, r_rg.kind);
+    try testing.expect(std.mem.indexOf(u8, r_rg.text, "Form: ") != null);
+    try testing.expectEqualStrings(deliver_hint(.fix), r_rg.hint);
+    try testing.expect((try validate_pass_refusal(arena, .report, fix_ok, .ok)) == null);
+
+    // no_checks: positive (require_checks with empty checks) and negative (passing check).
+    const code_empty: Result = .{ .code = .{} };
+    const r_nc = (try validate_pass_with_guards(
+        arena,
+        .report,
+        code_empty,
+        .ok,
+        .{ .require_checks = true },
+    )).?;
+    try testing.expectEqual(ResultRefusal.no_checks, r_nc.kind);
+    try testing.expect(std.mem.indexOf(u8, r_nc.text, "Form: ") != null);
+    try testing.expectEqualStrings(deliver_hint(.code), r_nc.hint);
+
+    const code_ok: Result = .{ .code = .{
+        .checks = &.{.{ .cmd = "zig build check", .exit = 0 }},
+    } };
+    try testing.expect((try validate_pass_with_guards(
+        arena,
+        .report,
+        code_ok,
+        .ok,
+        .{ .require_checks = true },
+    )) == null);
+
+    // live_children: positive (live child id) and negative (no live children).
+    const r_live = (try validate_pass_with_guards(
+        arena,
+        .report,
+        code_ok,
+        .ok,
+        .{ .live_children = "w12" },
+    )).?;
+    try testing.expectEqual(ResultRefusal.live_children, r_live.kind);
+    try testing.expect(std.mem.indexOf(u8, r_live.text, "Form: ") != null);
+    try testing.expectEqualStrings(deliver_hint(.code), r_live.hint);
+    try testing.expect((try validate_pass_with_guards(
+        arena,
+        .report,
+        code_ok,
+        .ok,
+        .{ .live_children = "" },
+    )) == null);
+
+    // request_unaccounted: positive (linked request) and negative (accounted).
+    const r_req = (try validate_pass_with_guards(
+        arena,
+        .report,
+        code_ok,
+        .ok,
+        .{ .unaccounted_request = "#23" },
+    )).?;
+    try testing.expectEqual(ResultRefusal.request_unaccounted, r_req.kind);
+    try testing.expect(std.mem.indexOf(u8, r_req.text, "Form: ") != null);
+    try testing.expectEqualStrings(deliver_hint(.code), r_req.hint);
+    try testing.expect((try validate_pass_with_guards(
+        arena,
+        .report,
+        code_ok,
+        .ok,
+        .{ .unaccounted_request = "" },
+    )) == null);
+
+    // host_check_failed: positive (failed host check) and negative (host checks passed).
+    const r_host = (try validate_pass_with_guards(
+        arena,
+        .report,
+        code_ok,
+        .ok,
+        .{ .failed_host_check = "zig fmt --check" },
+    )).?;
+    try testing.expectEqual(ResultRefusal.host_check_failed, r_host.kind);
+    try testing.expect(std.mem.indexOf(u8, r_host.text, "Form: ") != null);
+    try testing.expectEqualStrings(deliver_hint(.code), r_host.hint);
+    try testing.expect((try validate_pass_with_guards(
+        arena,
+        .report,
+        code_ok,
+        .ok,
+        .{ .failed_host_check = "" },
+    )) == null);
 }
