@@ -36,6 +36,7 @@ pub const ChipHook = TextField.ChipHook;
 pub const DropHook = TextField.DropHook;
 pub const FieldOptions = TextField.FieldOptions;
 pub const desired_line_count = TextField.desired_line_count;
+pub const desired_line_count_with_chips = TextField.desired_line_count_with_chips;
 
 pub const CodeError = context.Error || error{ EditorLimit, InvalidCodeSpan };
 pub const CodeSpan = CodeLook.Span;

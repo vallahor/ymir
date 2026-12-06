@@ -606,8 +606,25 @@ pub fn desired_line_count(
     wrap_w: f32,
     lines_max: u16,
 ) u16 {
+    return desired_line_count_with_chips(ctx, text, text_role, wrap_w, lines_max, null, null, 0);
+}
+
+/// Counts at most `lines_max` visual rows using atomic and visual chip widths.
+pub fn desired_line_count_with_chips(
+    ctx: *const Context,
+    text: []const u8,
+    text_role: metrics.TextRole,
+    wrap_w: f32,
+    lines_max: u16,
+    chips: ?text_edit.Chips,
+    chip_hook: ?ChipHook,
+    caret: u32,
+) u16 {
     if (lines_max <= 1) return lines_max;
     var rows = Rows.init(text);
+    rows.chips = chips;
+    rows.chip_hook = chip_hook;
+    rows.caret = caret;
     var count: u16 = 1;
     while (count < lines_max) : (count += 1) {
         _ = rows.next(ctx, text, text_role, wrap_w);

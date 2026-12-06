@@ -1449,3 +1449,49 @@ test "composer paint: a composition on the chip line wraps again and keeps the c
         try expect(drawn_pending);
     }
 }
+
+test "composer paint: inline file chip keeps line pitch and horizontal gap at density 1 and 2" {
+    for ([_]u8{ 1, 2 }) |density| {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        try app.set_current("s_1");
+        var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 16 };
+        try driver.inner.init(gpa, std.testing.io, .{
+            .width = 1200,
+            .height = 700,
+            .density = density,
+            .target = .offscreen,
+        });
+        defer driver.inner.deinit();
+        defer driver.script.deinit();
+        const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+        defer ctx.destroy(gpa);
+        _ = try driver.settle(ctx, &app);
+        app.composer.set_text("see @a.zig ok\nnext line");
+        _ = try driver.settle(ctx, &app);
+
+        const field = try box(ctx, "prompt");
+        const chip = try box(ctx, "file_mention_chip");
+        var before: ?ymui.metrics.Rect = null;
+        var after: ?ymui.metrics.Rect = null;
+        var next: ?ymui.metrics.Rect = null;
+        for (ctx.commands.items) |c| {
+            if (c.kind != .text or !field.contains(c.box.center())) continue;
+            const bytes = ctx.event_text(c.kind.text.text);
+            if (std.mem.eql(u8, bytes, "see ")) before = c.box;
+            if (std.mem.eql(u8, bytes, " ok")) after = c.box;
+            if (std.mem.eql(u8, bytes, "next line")) next = c.box;
+        }
+        const b = before orelse return error.MissingBefore;
+        const a = after orelse return error.MissingAfter;
+        const n = next orelse return error.MissingNext;
+        const chip_mid = chip.y + chip.height / 2;
+        try std.testing.expectApproxEqAbs(ctx.metrics.chat.body_line, chip.height, 0.5);
+        try std.testing.expectApproxEqAbs(b.x + b.width, chip.x, 1.0);
+        try std.testing.expectApproxEqAbs(chip.x + chip.width + 2, a.x, 1.0);
+        try std.testing.expectApproxEqAbs(chip_mid, b.y + b.height / 2, 1.0);
+        try std.testing.expectApproxEqAbs(chip_mid, a.y + a.height / 2, 1.0);
+        try expect(n.y >= chip.y + chip.height);
+        try std.testing.expectApproxEqAbs(chip.y + 1.5 * chip.height, n.y + n.height / 2, 1.0);
+    }
+}
