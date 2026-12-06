@@ -1963,8 +1963,7 @@ pub fn run(
             else => {},
         };
         runner.net_drive_poll() catch |err| switch (err) {
-            error.OutOfMemory, error.WriteFailed => return err,
-            else => {},
+            error.OutOfMemory => return err,
         };
         runner.ask_poll() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,

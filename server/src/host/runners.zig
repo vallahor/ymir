@@ -669,8 +669,6 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
         if (kind) |known| host.session_index.on_event(h, slot, known, line);
         if (kind == .@"turn.completed") {
             host.net_driver.on_runner_idle(h, entry.session);
-        } else if (kind == .@"x-ymir/net.updated") {
-            host.net_driver.on_poke(h);
         }
         return;
     }
