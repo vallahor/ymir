@@ -2392,7 +2392,8 @@ fn review(
     if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
     coordination.use_plan(args.plan) catch |err| return failed(arena, "review", err);
     const has_plan = coordination.coordinator.caller.plan != 0;
-    const write_plan = run_id.len == 0 or args.plan != 0 or (has_plan and args.step > 0);
+    const is_reviewer = coordination.coordinator.caller.role == .reviewer;
+    const write_plan = run_id.len == 0 or args.plan != 0 or has_plan or is_reviewer;
     if (!write_plan) {
         const updated = branch_ledger.set_verdict(
             coordination.db,
@@ -2416,10 +2417,20 @@ fn review(
     if (std.mem.trim(u8, args.text, " \t\r\n").len == 0) {
         return .{ .text = "plan: entry text is empty", .failed = true };
     }
+    const effective_step: u32 = if (args.step > 0)
+        args.step
+    else if (has_plan and run_id.len > 0)
+        coordination.resolve_review_step(
+            arena,
+            coordination.coordinator.caller.plan,
+            run_id,
+        ) catch |err| return failed(arena, "review", err)
+    else
+        0;
     var result = try coordination.forward(arena, .{ .review = .{
         .verdict = verdict,
         .text = args.text,
-        .step = args.step,
+        .step = effective_step,
         .plan = args.plan,
     } });
     if (result.failed) return result;
@@ -2435,8 +2446,8 @@ fn review(
     switch (verdict) {
         .approve => {
             var step_buffer: [16]u8 = undefined;
-            const step = if (args.step > 0)
-                std.mem.print(&step_buffer, "{d}", .{args.step}) catch unreachable
+            const step = if (effective_step > 0)
+                std.mem.print(&step_buffer, "{d}", .{effective_step}) catch unreachable
             else
                 "N";
             result.text = try arena.print("{s}\nApprove records the verdict; it does " ++
@@ -2451,6 +2462,32 @@ fn review(
         .verdict = verdict,
         .text = result.text,
     } });
+}
+
+/// Resolves the plan step for `review{run=ID}` when a plan is open and `step=` was omitted:
+/// uses `run_id`'s own step on `plan_id`, else the open plan's active step.
+fn resolve_review_step(
+    coordination: *Coordination,
+    arena: Allocator,
+    plan_id: i64,
+    run_id: []const u8,
+) !u32 {
+    if (run_id.len > 0) {
+        var stmt = try coordination.db.prepare("SELECT plan, step FROM run WHERE id = ?1");
+        defer stmt.finalize();
+        try stmt.bind_text(1, run_id);
+        if (try stmt.step()) {
+            const run_plan = std.fmt.parseInt(i64, stmt.column_text(0), 10) catch 0;
+            const run_step = stmt.column_int(1);
+            if (run_plan == plan_id and run_step > 0) return @intCast(run_step);
+        }
+    }
+    if (try planner.load(coordination.planner_db, arena, plan_id)) |loaded| {
+        for (loaded.steps) |step| {
+            if (step.state == .active) return step.n;
+        }
+    }
+    return 0;
 }
 
 fn branch_review_failed(
@@ -7174,13 +7211,34 @@ const WorkerText = struct {
     verdict_by: []const u8,
 };
 
-/// The verdict of review run `id`: its own latest review entry's; none: it wrote none.
-/// Null: planner.db does not read (no claim then).
-fn verdict_of(coordination: *Coordination, id: []const u8) ?planner.Verdict {
-    return planner.review_verdict(coordination.planner_db, id) catch |err| {
+/// The verdict of review run `id`: its own latest review entry's, else its branch verdict
+/// on `of` (`verdict_run == id`); none when it wrote neither. Null: planner.db does not read.
+fn verdict_of(
+    coordination: *Coordination,
+    arena: Allocator,
+    id: []const u8,
+    of: []const u8,
+) ?planner.Verdict {
+    const planned = planner.review_verdict(coordination.planner_db, id) catch |err| {
         std.log.warn("coordination: the verdict of {s} was not read: {t}", .{ id, err });
         return null;
     };
+    if (planned != .none or of.len == 0) return planned;
+    const row = branch_ledger.get(coordination.db, arena, of) catch |err| {
+        std.log.warn("coordination: branch verdict of {s} was not read: {t}", .{ of, err });
+        return planned;
+    };
+    if (row) |found| {
+        if (found.verdict) |branch_verdict| {
+            if (std.mem.eql(u8, found.verdict_run, id)) {
+                return switch (branch_verdict) {
+                    .approve => .approve,
+                    .changes => .changes,
+                };
+            }
+        }
+    }
+    return planned;
 }
 
 /// The text a parent reads for run `found`: its line, then what the parent can do next;
@@ -7211,7 +7269,7 @@ fn worker_text(
     if (next.len > 0) w.print("\nnext: {s}", .{next}) catch return error.OutOfMemory;
     // A review run's verdict once it ended: none, its own entry's, or unknown (no claim).
     const verdict: ?planner.Verdict = if (end and run.of.len > 0)
-        coordination.verdict_of(run.id)
+        coordination.verdict_of(arena, run.id, run.of)
     else
         null;
     if (verdict == .none) {
@@ -14728,10 +14786,254 @@ test "KEEP-S6: review{} refuses self-verdict, unknown run, and missing branch ro
     try testing.expect(std.mem.find(u8, nobranch_res.text, "no branch row") != null);
 }
 
+test "KEEP-S6: review{run=ID} with open plan and no step= writes plan entry and branch" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_s6_b1", .session = "s_s6_b1", .cwd = root, .role = .main },
+    });
+    defer coordination.deinit();
+
+    const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"one\"]}");
+    try testing.expect(!created.failed);
+
+    try branch_ledger.record_run_end(
+        coordination.db,
+        "yw_nostep",
+        "ymir/yw_nostep",
+        "cccccccccccccccccccccccccccccccccccccccc",
+        1,
+        1_700_000_000_000,
+    );
+
+    const res = try coordination.review(
+        arena,
+        "{\"verdict\":\"approve\",\"text\":\"looks good\",\"run\":\"yw_nostep\"}",
+    );
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "Approve records the verdict") != null);
+
+    // Plan entry on the active step (step 1) exists in planner.db.
+    var stmt = try coordination.planner_db.prepare(
+        "SELECT verdict, body FROM entry WHERE plan = 1 AND n = 1 AND kind = 2 LIMIT 1",
+    );
+    defer stmt.finalize();
+    try testing.expect(try stmt.step());
+    try testing.expectEqual(@as(i64, 1), stmt.column_int(0));
+    try testing.expectEqualStrings("looks good", stmt.column_text(1));
+
+    // Branch row is written too.
+    const row = (try branch_ledger.get(coordination.db, arena, "yw_nostep")) orelse
+        return error.MissingRow;
+    try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row.verdict);
+    try testing.expectEqualStrings("looks good", row.verdict_text);
+    try testing.expectEqualStrings("sup:s_s6_b1", row.verdict_run);
+}
+
+test "KEEP-S6: review run calling review{run=ID} records verdict in wait and status" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var clock: clock_module.FakeClock = .{ .wall = 1_700_000_000_000 };
+
+    // Reviewer run (role = .reviewer, no plan) calls review{verdict, text, run=ID}.
+    var rev_coord: Coordination = undefined;
+    try rev_coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "yw_rev_caller", .session = "s_s6_rev", .cwd = root, .role = .reviewer },
+    });
+    defer rev_coord.deinit();
+
+    try branch_ledger.record_run_end(
+        rev_coord.db,
+        "yw_lane_rev",
+        "ymir/yw_lane_rev",
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        1,
+        1_700_000_000_000,
+    );
+
+    const res = try rev_coord.review(
+        arena,
+        "{\"verdict\":\"approve\",\"text\":\"verified\",\"run\":\"yw_lane_rev\"}",
+    );
+    try testing.expect(!res.failed);
+
+    // Both run_verdict in planner.db and branch row in project.db exist.
+    try testing.expectEqual(
+        planner.Verdict.approve,
+        try planner.review_verdict(rev_coord.planner_db, "yw_rev_caller"),
+    );
+    const row = (try branch_ledger.get(rev_coord.db, arena, "yw_lane_rev")) orelse
+        return error.MissingRow;
+    try testing.expectEqual(@as(?branch_ledger.Verdict, .approve), row.verdict);
+    try testing.expectEqualStrings("verified", row.verdict_text);
+    try testing.expectEqualStrings("yw_rev_caller", row.verdict_run);
+
+    // Save the ended reviewer run and check parent wait{}/status sees the verdict without warning.
+    var rev_run: run_module.Run = .{
+        .kind = .review,
+        .agent = .reviewer,
+        .state = .done,
+        .report = .pass,
+        .created_ms = 1_700_000_000_000,
+        .ended_ms = 1_700_000_005_000,
+    };
+    defer rev_run.deinit(gpa);
+    try rev_run.set(gpa, "id", "yw_rev_caller");
+    try rev_run.set(gpa, "parent", "sup:s_s6_rev");
+    try rev_run.set(gpa, "of", "yw_lane_rev");
+    try db_module.run_put(rev_coord.db, gpa, &rev_run, "s_s6_rev", null);
+
+    var parent_coord: Coordination = undefined;
+    try parent_coord.open(gpa, io, clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_s6_rev", .session = "s_s6_rev", .cwd = root, .role = .main },
+    });
+    defer parent_coord.deinit();
+
+    const status = try parent_coord.worker(arena, "{\"id\":\"yw_rev_caller\"}");
+    try testing.expect(!status.failed);
+    try testing.expect(std.mem.find(u8, status.text, "No verdict recorded") == null);
+
+    var stop = std.atomic.Value(bool).init(false);
+    const waited = try parent_coord.wait_helper(arena, "{\"ids\":[\"yw_rev_caller\"]}", &stop);
+    try testing.expect(!waited.failed);
+    try testing.expect(std.mem.find(u8, waited.text, "No verdict recorded") == null);
+    try testing.expect(std.mem.find(u8, waited.details_json, "\"verdict\":\"approve\"") != null);
+}
+
+test "KEEP-S6: review run done{pass} without review{} drops warning in notice and wait" {
+    const NullRunners = struct {
+        fn spawn(_: *anyopaque, _: *const run_module.Run) void {}
+        fn kill(_: *anyopaque, _: *const run_module.Run) void {}
+        fn runners(self: *@This()) Scheduler.Runners {
+            return .{ .context = self, .vtable = &.{ .spawn = spawn, .kill = kill } };
+        }
+    };
+    const NullPreparer = struct {
+        fn begin(_: *anyopaque, _: u32, _: *const run_module.Run) void {}
+        fn preparer(self: *@This()) Scheduler.Preparer {
+            return .{ .context = self, .begin_fn = begin };
+        }
+    };
+
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const db_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const planner_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+    var planner_db = try store.open(.planner, planner_path, .read_write, &refusal);
+    defer planner_db.close();
+
+    // Target lane has a branch row.
+    try branch_ledger.record_run_end(
+        db,
+        "yw_lane_b2",
+        "ymir/yw_lane_b2",
+        "ffffffffffffffffffffffffffffffffffffffff",
+        1,
+        1_700_000_000_000,
+    );
+
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_700_000_010_000 };
+    var runners: NullRunners = .{};
+    var preparer: NullPreparer = .{};
+    var scheduler = Scheduler.init(gpa, db, fake_clock.clock(), .{
+        .runners = runners.runners(),
+        .preparer = preparer.preparer(),
+        .state_root = root,
+    });
+    defer scheduler.deinit();
+
+    // Review run R (of=yw_lane_b2) ends with done{status="pass"} and no review{} call.
+    var rev: run_module.Run = .{ .kind = .review, .agent = .reviewer };
+    try rev.set(gpa, "id", "yw_rev_b2");
+    try rev.set(gpa, "parent", "sup:s_b2");
+    try rev.set(gpa, "of", "yw_lane_b2");
+    const idx = try scheduler.start(rev);
+    try db_module.result_put(
+        db,
+        "yw_rev_b2",
+        1_700_000_011_000,
+        "{\"status\":\"pass\",\"summary\":\"all green\"}",
+    );
+    try scheduler.send(.{ .report = .{ .run = idx, .status = .pass } });
+    try scheduler.send(.{ .turn_ended = .{ .run = idx, .end = .{ .done = "finished" } } });
+
+    // 1. End-notice mail to parent drops NO_VERDICT_TEXT.
+    var mail_stmt = try db.prepare(
+        "SELECT text FROM mail WHERE recipient = 'sup:s_b2' ORDER BY id DESC LIMIT 1",
+    );
+    defer mail_stmt.finalize();
+    try testing.expect(try mail_stmt.step());
+    const notice_text = mail_stmt.column_text(0);
+    try testing.expect(std.mem.find(u8, notice_text, "No verdict recorded") == null);
+
+    // 2. Parent wait{} and worker{} status also drop NO_VERDICT_TEXT and report approve.
+    var parent_coord: Coordination = undefined;
+    try parent_coord.open(gpa, io, fake_clock.clock(), .{
+        .project_db = db_path,
+        .planner_db = planner_path,
+        .root = root,
+        .caller = .{ .id = "sup:s_b2", .session = "s_b2", .cwd = root, .role = .main },
+    });
+    defer parent_coord.deinit();
+
+    const status = try parent_coord.worker(arena, "{\"id\":\"yw_rev_b2\"}");
+    try testing.expect(!status.failed);
+    try testing.expect(std.mem.find(u8, status.text, "No verdict recorded") == null);
+
+    var stop = std.atomic.Value(bool).init(false);
+    const waited = try parent_coord.wait_helper(arena, "{\"ids\":[\"yw_rev_b2\"]}", &stop);
+    try testing.expect(!waited.failed);
+    try testing.expect(std.mem.find(u8, waited.text, "No verdict recorded") == null);
+    try testing.expect(std.mem.find(u8, waited.details_json, "\"verdict\":\"approve\"") != null);
+}
+
 test "KEEP-S6: review{} usage text says it works without a plan" {
     const spec = helpers_module.SPECS.get(.review);
     try testing.expect(
-        std.mem.find(u8, spec.usage, "review{verdict, text, run=ID} works without a plan.") != null,
+        std.mem.find(
+            u8,
+            spec.usage,
+            "review{verdict, text, step?, run=ID} works without a plan.",
+        ) != null,
     );
     var has_run = false;
     if (spec.fields) |fields| {
@@ -14743,6 +15045,13 @@ test "KEEP-S6: review{} usage text says it works without a plan" {
     const help_mod = @import("../codemode/help.zig");
     const help_text = help_mod.SIGNATURES.get("review") orelse return error.MissingHelp;
     try testing.expect(
-        std.mem.find(u8, help_text, "review{verdict, text, run=ID} works without a plan.") != null,
+        std.mem.find(
+            u8,
+            help_text,
+            "review{verdict, text, step?, run=ID} works without a plan.",
+        ) != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, help_text, "optional only with run= and no plan") != null,
     );
 }

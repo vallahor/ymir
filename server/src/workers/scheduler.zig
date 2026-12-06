@@ -251,12 +251,12 @@ fn record_branch_end(scheduler: *Scheduler, index: u32) void {
     };
 }
 
-/// Files a branch verdict when a review run (`kind == .review` or `agent == .reviewer` with
-/// `of=ID`) ends via `done{status="pass"|"issues", summary=S}` without calling `review{}`.
+/// Files a branch verdict when a review run (`kind == .review` with `of=ID`) ends via
+/// `done{status="pass"|"issues", summary=S}` without calling `review{}`.
 fn record_review_verdict(scheduler: *Scheduler, index: u32) void {
     const run = scheduler.actor.get(index);
     if (run.of.len == 0) return;
-    if (run.kind != .review and run.agent != .reviewer) return;
+    if (run.kind != .review) return;
     if (run.state != .done) return;
     const verdict: branch_ledger.Verdict = switch (run.report) {
         .pass => .approve,
@@ -266,9 +266,11 @@ fn record_review_verdict(scheduler: *Scheduler, index: u32) void {
     var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    if (branch_ledger.get(scheduler.db, arena, run.of) catch null) |existing| {
-        if (existing.verdict != null and std.mem.eql(u8, existing.verdict_run, run.id)) return;
-    } else return;
+    const existing = (branch_ledger.get(scheduler.db, arena, run.of) catch |err| {
+        std.log.warn("workers: branch row for {s} was not read: {t}", .{ run.of, err });
+        return;
+    }) orelse return;
+    if (existing.verdict != null and std.mem.eql(u8, existing.verdict_run, run.id)) return;
     const summary = review_summary(scheduler.db, arena, run);
     _ = branch_ledger.set_verdict(scheduler.db, run.of, verdict, run.id, summary) catch |err| {
         std.log.warn("workers: branch verdict for {s} by {s} failed: {t}", .{
@@ -278,7 +280,11 @@ fn record_review_verdict(scheduler: *Scheduler, index: u32) void {
 }
 
 fn review_summary(db: db_module.Db, arena: std.mem.Allocator, run: *const Run) []const u8 {
-    if (db_module.result_get(db, arena, run) catch null) |raw| {
+    const raw_opt = db_module.result_get(db, arena, run) catch |err| {
+        std.log.warn("workers: result of {s} was not read: {t}", .{ run.id, err });
+        return run.result;
+    };
+    if (raw_opt) |raw| {
         const Fields = struct { summary: []const u8 = "" };
         if (std.json.parseFromSliceLeaky(Fields, arena, raw, .{
             .ignore_unknown_fields = true,
@@ -1434,9 +1440,13 @@ fn plan_facts(scheduler: *Scheduler, arena: std.mem.Allocator, run: *const Run) 
             };
         }
         if (facts.verdict == null and run.of.len > 0) {
-            if (branch_ledger.get(scheduler.db, arena, run.of) catch null) |row| {
-                if (row.verdict) |branch_verdict| {
-                    if (std.mem.eql(u8, row.verdict_run, run.id)) {
+            const row = branch_ledger.get(scheduler.db, arena, run.of) catch |err| row: {
+                std.log.warn("workers: branch verdict for {s} was not read: {t}", .{ run.of, err });
+                break :row null;
+            };
+            if (row) |found| {
+                if (found.verdict) |branch_verdict| {
+                    if (std.mem.eql(u8, found.verdict_run, run.id)) {
                         facts.unjudged = false;
                         facts.verdict = switch (branch_verdict) {
                             .approve => .approve,

@@ -458,7 +458,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .review = .{
         .fields = &.{ "verdict", "text", "step", "plan", "run" },
-        .usage = "review{verdict, text, run=ID} works without a plan.",
+        .usage = "review{verdict, text, step?, run=ID} works without a plan.",
         .returns = "{text}",
     },
     .msg = .{
