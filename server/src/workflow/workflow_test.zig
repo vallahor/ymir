@@ -5,6 +5,7 @@ const std = @import("std");
 const testing = std.testing;
 const clock_module = @import("../clock.zig");
 const workers_db = @import("../workers/db.zig");
+const branch_ledger = @import("../workers/branch_ledger.zig");
 const run_module = @import("../workers/run.zig");
 const Scheduler = @import("../workers/scheduler.zig");
 const lifetime = @import("../workers/lifetime.zig");
@@ -1400,4 +1401,271 @@ test "workflow W2: parallel_lanes.lua example reaches done in rig" {
     try s.send(.{ .turn_ended = .{ .run = b_idx, .end = .{ .done = "lane B ok" } } });
     try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
     try testing.expectEqualStrings("lane A ok; lane B ok", s.actor.get(wf_idx).result);
+}
+
+test "workflow wait: reported child exposes status, branch, head, and verdict" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const wf = try make_workflow(
+        "yw_0000000000000301",
+        "session:s1",
+        "wait-reported",
+        \\local a = subagent.start{task="build feature", scout_skip="workflow test"}
+        \\local w = wait{ids={a.run}}
+        \\local r = w.runs[1]
+        \\return r.id .. "|" .. r.state .. "|" .. r.result .. "|" .. r.error .. "|" ..
+        \\  r.status .. "|" .. r.branch .. "|" .. r.head .. "|" .. r.verdict
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+    const child_id = rig.runners.spawned.items[0];
+    const child_idx = s.actor.find(child_id).?;
+
+    // Populate worktree fields on the child and record durable branch tip + verdict in ledger.
+    // Ledger tip takes precedence over wt_tip; wt_branch takes precedence over ledger branch.
+    try s.actor.get(child_idx).set(gpa, "wt_branch", "ymir/lane-feat");
+    try s.actor.get(child_idx).set(gpa, "wt_tip", "1111111111");
+    try branch_ledger.record_run_end(
+        rig.t.db,
+        child_id,
+        "ymir/fallback-branch",
+        "2222222222",
+        2,
+        10_100,
+    );
+    _ = try branch_ledger.set_verdict_at(
+        rig.t.db,
+        child_id,
+        .approve,
+        "yw_reviewer00000001",
+        "looks good",
+        10_200,
+    );
+    try s.send(.{ .report = .{ .run = child_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = child_idx, .end = .{ .done = "shipped" } } });
+
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    const expected = try gpa.print(
+        "{s}|done|shipped||pass|ymir/lane-feat|2222222222|approve",
+        .{child_id},
+    );
+    defer gpa.free(expected);
+    try testing.expectEqualStrings(expected, s.actor.get(wf_idx).result);
+}
+
+test "workflow wait: unreported child without ledger returns empty structured fields" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    const wf = try make_workflow(
+        "yw_0000000000000302",
+        "session:s1",
+        "wait-unreported",
+        \\local a = subagent.start{task="quick note", scout_skip="workflow test"}
+        \\local w = wait{ids={a.run}}
+        \\local r = w.runs[1]
+        \\return type(r.status) .. ":" .. r.status .. "|" ..
+        \\  type(r.branch) .. ":" .. r.branch .. "|" ..
+        \\  type(r.head) .. ":" .. r.head .. "|" ..
+        \\  type(r.verdict) .. ":" .. r.verdict
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    const child_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+    try s.send(.{ .turn_ended = .{ .run = child_idx, .end = .{ .done = "plain" } } });
+
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings(
+        "string:|string:|string:|string:",
+        s.actor.get(wf_idx).result,
+    );
+}
+
+test "workflow wait: failed child preserves state, error, and report status" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    const wf = try make_workflow(
+        "yw_0000000000000303",
+        "session:s1",
+        "wait-failed",
+        \\local a = subagent.start{task="fail with report", scout_skip="workflow test"}
+        \\local b = subagent.start{task="fail plain", scout_skip="workflow test"}
+        \\local w = wait{ids={a.run, b.run}}
+        \\local r1, r2 = w.runs[1], w.runs[2]
+        \\return r1.state .. ":" .. r1.error .. ":" .. r1.status .. "|" ..
+        \\  r2.state .. ":" .. r2.error .. ":" .. r2.status
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+    const a_idx = s.actor.find(rig.runners.spawned.items[0]).?;
+    const b_idx = s.actor.find(rig.runners.spawned.items[1]).?;
+
+    try s.send(.{ .report = .{ .run = a_idx, .status = .issues } });
+    try s.send(.{ .turn_ended = .{
+        .run = a_idx,
+        .end = .{ .failed = .{ .cause = .tool, .@"error" = "tests failed" } },
+    } });
+    try s.send(.{ .turn_ended = .{
+        .run = b_idx,
+        .end = .{ .failed = .{ .cause = .tool, .@"error" = "crashed" } },
+    } });
+
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings(
+        "failed:tests failed:issues|failed:crashed:",
+        s.actor.get(wf_idx).result,
+    );
+}
+
+test "workflow wait: restart lookup reads persisted child and branch ledger from SQLite" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const wf_id = "yw_0000000000000304";
+    const child_id = "yw_0000000000000394";
+
+    // Persist a terminal child directly in SQLite without inserting it into s.actor.
+    var child: Run = .{
+        .state = .done,
+        .report = .pass,
+    };
+    defer child.deinit(gpa);
+    try child.set(gpa, "id", child_id);
+    try child.set(gpa, "parent", wf_id);
+    try child.set(gpa, "task", "persisted work");
+    try child.set(gpa, "result", "recovered ok");
+    try child.set(gpa, "wt_tip", "aaaa1111");
+    try workers_db.run_put(rig.t.db, gpa, &child, "session:s1", null);
+
+    // Leave wt_branch empty on child so ledger_row.branch is used, and ledger tip overrides wt_tip.
+    try branch_ledger.record_run_end(
+        rig.t.db,
+        child_id,
+        "ymir/recovered-branch",
+        "bbbb2222",
+        1,
+        10_500,
+    );
+    _ = try branch_ledger.set_verdict_at(
+        rig.t.db,
+        child_id,
+        .changes,
+        "yw_reviewer00000004",
+        "fix edge case",
+        10_600,
+    );
+
+    const wf = try make_workflow(
+        wf_id,
+        "session:s1",
+        "wait-restart",
+        \\local w = wait{ids={"yw_0000000000000394"}}
+        \\local r = w.runs[1]
+        \\return r.id .. "|" .. r.state .. "|" .. r.result .. "|" .. r.error .. "|" ..
+        \\  r.status .. "|" .. r.branch .. "|" .. r.head .. "|" .. r.verdict
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expect(s.actor.find(child_id) == null);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings(
+        "yw_0000000000000394|done|recovered ok||pass|ymir/recovered-branch|bbbb2222|changes",
+        s.actor.get(wf_idx).result,
+    );
+}
+
+test "workflow wait: reviewer child resolves verdict from review table" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    const wf = try make_workflow(
+        "yw_0000000000000305",
+        "session:s1",
+        "wait-reviewer",
+        \\local r1 = subagent.start{task="review lane 1", scout_skip="workflow test"}
+        \\local r2 = subagent.start{task="review lane 2", scout_skip="workflow test"}
+        \\local w = wait{ids={r1.run, r2.run}}
+        \\return w.runs[1].verdict .. "|" .. w.runs[1].branch .. "|" ..
+        \\  w.runs[2].verdict .. "|" .. w.runs[2].branch
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+    const rev1_id = rig.runners.spawned.items[0];
+    const rev2_id = rig.runners.spawned.items[1];
+    const rev1_idx = s.actor.find(rev1_id).?;
+    const rev2_idx = s.actor.find(rev2_id).?;
+
+    // Reviewers have no branch row of their own; their verdicts live in the review table.
+    _ = try branch_ledger.record_review(
+        rig.t.db,
+        "yw_lane000000000001",
+        rev1_id,
+        .approve,
+        "clean",
+        10_100,
+    );
+    _ = try branch_ledger.record_review(
+        rig.t.db,
+        "yw_lane000000000002",
+        rev2_id,
+        .changes,
+        "needs test",
+        10_200,
+    );
+
+    try s.send(.{ .turn_ended = .{ .run = rev1_idx, .end = .{ .done = "approved" } } });
+    try s.send(.{ .turn_ended = .{ .run = rev2_idx, .end = .{ .done = "changes" } } });
+
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("approve||changes|", s.actor.get(wf_idx).result);
+}
+
+test "workflow wait: wait without ids uses list_children and returns enriched fields" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const wf = try make_workflow(
+        "yw_0000000000000306",
+        "session:s1",
+        "wait-all",
+        \\local a = subagent.start{task="lane work", scout_skip="workflow test"}
+        \\local w = wait{}
+        \\local r = w.runs[1]
+        \\return r.status .. "|" .. r.branch .. "|" .. r.head .. "|" .. r.verdict
+        ,
+    );
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+    const child_id = rig.runners.spawned.items[0];
+    const child_idx = s.actor.find(child_id).?;
+
+    // No ledger row: head falls back to r.wt_tip, branch comes from r.wt_branch.
+    try s.actor.get(child_idx).set(gpa, "wt_branch", "ymir/all-branch");
+    try s.actor.get(child_idx).set(gpa, "wt_tip", "cccc3333");
+    try s.send(.{ .report = .{ .run = child_idx, .status = .blocked } });
+    try s.send(.{ .turn_ended = .{ .run = child_idx, .end = .{ .done = "blocked on spec" } } });
+
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
+    try testing.expectEqualStrings("blocked|ymir/all-branch|cccc3333|", s.actor.get(wf_idx).result);
 }

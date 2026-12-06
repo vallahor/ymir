@@ -7,6 +7,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const sqlite = @import("../store/sqlite.zig");
+const branch_ledger = @import("../workers/branch_ledger.zig");
 const run_module = @import("../workers/run.zig");
 const lua_engine = @import("../lua/engine.zig");
 const lua_eval = @import("../lua/eval.zig");
@@ -52,6 +53,10 @@ pub const ChildStatus = struct {
     state: run_module.State,
     result: []const u8 = "",
     @"error": []const u8 = "",
+    status: run_module.Report = .none,
+    branch: []const u8 = "",
+    head: []const u8 = "",
+    verdict: ?branch_ledger.Verdict = null,
 };
 
 pub const MailItem = struct {
@@ -549,6 +554,10 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
         state: []const u8,
         result: []const u8,
         @"error": []const u8,
+        status: []const u8,
+        branch: []const u8,
+        head: []const u8,
+        verdict: []const u8,
     };
     var out_runs = try ev.arena.alloc(JsonRun, statuses.items.len);
     for (statuses.items, 0..) |st, i| {
@@ -557,6 +566,10 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
             .state = @tagName(st.state),
             .result = st.result,
             .@"error" = st.@"error",
+            .status = if (st.status == .none) "" else @tagName(st.status),
+            .branch = st.branch,
+            .head = st.head,
+            .verdict = if (st.verdict) |v| @tagName(v) else "",
         };
     }
     const result_json = try std.json.Stringify.valueAlloc(ev.arena, .{ .runs = out_runs }, .{});
