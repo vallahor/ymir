@@ -5799,7 +5799,7 @@ test "reference: settings file refreshes the prepared catalog for each role" {
             const delegates = std.mem.find(
                 u8,
                 cm.description,
-                "For isolated implementation, use start{}",
+                "For isolated implementation, use subagent.code{}",
             ) != null;
             try testing.expectEqual(form != .worker, delegates);
             for ([_][]const u8{ "/Users/", "/tmp/", "yw_" }) |machine| {
