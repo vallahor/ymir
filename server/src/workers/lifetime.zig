@@ -169,6 +169,8 @@ comptime {
 /// The FTS rows of the search docs that go; the table exists only after a search index opened.
 const FTS_DELETE = "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM search_doc WHERE " ++
     "source = " ++ REPORTS ++ " AND unit IN " ++ IDS ++ ")";
+/// Workflow journal rows go with their owner run; the table exists only after a workflow ran.
+const WORKFLOW_STEP_DELETE = "DELETE FROM workflow_step WHERE run IN " ++ IDS;
 
 // The rules of docs/design/worker-lifetime.md, on run `r`. `?1`: the settled cutoff
 // (now - GRACE_MS).
@@ -219,12 +221,16 @@ const PARENT_ENDED = "NOT EXISTS (SELECT 1 FROM run p WHERE p.id = r.parent AND 
     "coalesce(json_extract(p.data, '$.retry_at'), 0) = 0))";
 /// Rule 7: evidence retention expiry (`retention_days`, default 30). `?4`: `now_ms - max_age_ms`.
 const RETENTION_EXPIRED = "r.ended <= ?4";
+/// Children of a live (non-terminal) workflow run stay until the workflow ends.
+const NO_LIVE_WORKFLOW_PARENT = "NOT EXISTS (SELECT 1 FROM run p WHERE p.id = r.parent AND " ++
+    "p.state IN ('queued', 'running', 'sleeping') AND json_extract(p.data, '$.role') = 'workflow')";
 
 /// The ids of one batch after `?3`, at most `?2`, in id order.
 fn select_sql(comptime scope: Scope, comptime tier: Tier) [:0]const u8 {
     const rules = switch (tier) {
         .whole => " AND " ++ RESOLVED ++ " AND " ++ NO_CHILD ++ " AND " ++ NO_UNREAD_NOTICE ++
-            " AND " ++ PARENT_ENDED ++ " AND " ++ RETENTION_EXPIRED,
+            " AND " ++ PARENT_ENDED ++ " AND " ++ RETENTION_EXPIRED ++ " AND " ++
+            NO_LIVE_WORKFLOW_PARENT,
         // Only a run that still has such rows: one scan of each table, not one per run.
         .partial => " AND NOT " ++ RESOLVED ++ " AND r.id IN (SELECT run FROM event UNION " ++
             "SELECT sender FROM request UNION SELECT unit FROM search_unit WHERE source = " ++
@@ -257,6 +263,7 @@ pub fn purge(db: Db, arena: Allocator, actor: *Actor, options: Options) Error!Ou
     const cutoff = options.now_ms - GRACE_MS;
     const retention_cutoff = options.now_ms - retention.max_age_ms_for(options.retention_days);
     const fts = try table_exists(db, "search_fts");
+    const wf_steps = try table_exists(db, "workflow_step");
     inline for (.{ Tier.whole, Tier.partial }) |tier| {
         const sql = switch (options.scope) {
             inline else => |scope| comptime select_sql(scope, tier),
@@ -302,7 +309,7 @@ pub fn purge(db: Db, arena: Allocator, actor: *Actor, options: Options) Error!Ou
                 try reports_of(db, arena, json, &gone);
                 try ensure_spend_daily(db);
             }
-            try delete_batch(db, json, tier, fts, options.now_ms);
+            try delete_batch(db, json, tier, fts, wf_steps, options.now_ms);
             if (tier == .whole) {
                 for (batch) |id| actor.forget(id);
             }
@@ -633,11 +640,19 @@ fn rollup_batch(db: Db, json: []const u8, now_ms: i64) Error!void {
 }
 
 /// The DELETE statements of one batch, in one transaction.
-fn delete_batch(db: Db, json: []const u8, tier: Tier, fts: bool, now_ms: i64) Error!void {
+fn delete_batch(
+    db: Db,
+    json: []const u8,
+    tier: Tier,
+    fts: bool,
+    wf_steps: bool,
+    now_ms: i64,
+) Error!void {
     try db.begin_immediate();
     errdefer db.rollback();
     if (tier == .whole) try rollup_batch(db, json, now_ms);
     if (fts) try delete_one(db, FTS_DELETE, json);
+    if (tier == .whole and wf_steps) try delete_one(db, WORKFLOW_STEP_DELETE, json);
     inline for (TARGETS) |target| {
         if (tier == .whole or target.partial) {
             try delete_one(db, "DELETE FROM " ++ @tagName(target.table) ++ " WHERE " ++

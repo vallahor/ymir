@@ -106,6 +106,7 @@ pub const Helper = enum {
     backlog,
     branch,
     request,
+    workflow,
 };
 
 /// The coordination helpers: each calls `Coordination.call`.
@@ -139,6 +140,7 @@ pub const COORDINATION = [_]Helper{
     .backlog,
     .branch,
     .request,
+    .workflow,
 };
 
 pub fn is_coordination(helper: Helper) bool {
@@ -607,6 +609,11 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "request{id=N, state=STATE, run?, rank?, done?, blocked?, decision?}",
         .returns = "{id, kind, state, text, run, rank, session, decision}",
     },
+    .workflow = .{
+        .fields = &.{ "action", "code", "name", "args", "ref" },
+        .usage = "workflow.run{code=LUA, name?, args?} or workflow.resume{ref=ID_OR_NAME}",
+        .returns = "{run, text}",
+    },
 });
 
 /// The helper of a global name; null: no helper.
@@ -903,6 +910,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .backlog = null,
     .branch = null,
     .request = null,
+    .workflow = null,
 });
 
 /// Binds the native helpers as globals over `tools` (the script's tools table), then sets
@@ -966,6 +974,17 @@ pub fn setup(
         ev.o.natives.items(.state)[ev.o.native_index(index)] = context;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
+    // Bind workflow namespace table (`workflow.run{...}`, `workflow.resume{...}`).
+    {
+        const wf_tbl = try value.new_table(&ev.o, ev.arena, 0, .none);
+        const wf_run = try lib.builtin(ev, "workflow.run", lua_workflow_run);
+        ev.o.natives.items(.state)[ev.o.native_index(@backingInt(wf_run.u.func))] = context;
+        try value.raw_set_str(&ev.o, ev.arena, wf_tbl, "run", wf_run);
+        const wf_res = try lib.builtin(ev, "workflow.resume", lua_workflow_resume);
+        ev.o.natives.items(.state)[ev.o.native_index(@backingInt(wf_res.u.func))] = context;
+        try value.raw_set_str(&ev.o, ev.arena, wf_tbl, "resume", wf_res);
+        try value.raw_set_str(&ev.o, ev.arena, ev.globals, "workflow", value.table_value(wf_tbl));
+    }
     for (TOOL_ALIASES) |name| {
         if (value.raw_get_str(&ev.o, tools, name).kind != .nil) continue;
         const global = value.raw_get_str(&ev.o, ev.globals, name);
@@ -1013,11 +1032,60 @@ pub fn rebind(
 }
 
 fn is_helper_native(builtin: value.Builtin) bool {
+    if (builtin == lua_workflow_run or builtin == lua_workflow_resume) return true;
     for (std.enums.values(Helper)) |helper| {
         const native = NATIVES.get(helper) orelse continue;
         if (native == builtin) return true;
     }
     return false;
+}
+
+const WorkflowAction = @import("../workflow/root.zig").WorkflowAction;
+
+fn lua_workflow_run(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    return lua_workflow_action(ev, args, f, .run);
+}
+
+fn lua_workflow_resume(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    return lua_workflow_action(ev, args, f, .@"resume");
+}
+
+fn lua_workflow_action(
+    ev: *Eval,
+    args: []const Value,
+    f: FuncId,
+    action: WorkflowAction,
+) LuaFailure![]const Value {
+    const context: *Context = @ptrCast(@alignCast(
+        ev.o.natives.items(.state)[ev.o.native_index(@backingInt(f))].?,
+    ));
+    const link = context.coordination orelse return eval.throw(
+        ev,
+        "workflow: not available in this server yet",
+    );
+    const fn_name = switch (action) {
+        .run => "workflow.run",
+        .@"resume" => "workflow.resume",
+    };
+    const tbl = try lib.check_table(ev, args, 0, fn_name);
+    const req_tbl = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const act_val = try value.str_copy(&ev.o, ev.arena, @tagName(action));
+    try value.raw_set_str(&ev.o, ev.arena, req_tbl, "action", act_val);
+    var it: json.Entries = .{};
+    while (it.next(&ev.o, tbl)) |entry| {
+        try value.raw_set(&ev.o, ev.arena, req_tbl, entry.k, entry.v);
+    }
+    const args_json = try ev.arena.dupe(
+        u8,
+        try json.encode(ev, &.{value.table_value(req_tbl)}),
+    );
+    const r = try link.call(link.context, ev.arena, .workflow, args_json, context.stop, null);
+    if (r.failed) return eval.throw(ev, r.text);
+    if (r.details_json.len == 0) {
+        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, r.text));
+    }
+    const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, r.details_json));
+    return lib.ret1(ev, decoded);
 }
 
 /// The helpers that `tools.NAME` also names when no tool has the name.

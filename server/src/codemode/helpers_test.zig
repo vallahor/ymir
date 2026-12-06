@@ -2976,6 +2976,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "backlog",
         "branch",
         "request",
+        "workflow",
     };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -2999,9 +3000,11 @@ test "codemode helpers: the coordination helpers bind through the interface pass
             .decision => "{what='x',why='x',evidence='x'}",
             .step_done => "{step=1}",
             .done, .report => "{status='pass'}",
+            .workflow => "{code='return 1'}",
             else => "{}",
         };
-        const source = try arena.print("return select(2, pcall({s}, {s}))", .{ name, args });
+        const target = if (helper == .workflow) "workflow.run" else name;
+        const source = try arena.print("return select(2, pcall({s}, {s}))", .{ target, args });
         const result = try codemode.run(
             testing.allocator,
             arena,
@@ -3063,6 +3066,33 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "start " ++
             "{\"lessons\":\"off\",\"model\":\"m/x\",\"name\":\"builder\",\"task\":\"build " ++
             "it\",\"worktree\":false}",
+        desk.seen,
+    );
+    // workflow.run and workflow.resume route through coordination helper .workflow.
+    const wf_run = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "local r = workflow.run{code='return 1', name='deploy', args={env='prod'}} return r.id",
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(!wf_run.failed);
+    try testing.expectEqualStrings(
+        "workflow " ++
+            "{\"action\":\"run\",\"args\":{\"env\":\"prod\"}," ++
+            "\"code\":\"return 1\",\"name\":\"deploy\"}",
+        desk.seen,
+    );
+    const wf_res = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "local r = workflow.resume{ref='deploy'} return r.id",
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    try testing.expect(!wf_res.failed);
+    try testing.expectEqualStrings(
+        "workflow {\"action\":\"resume\",\"ref\":\"deploy\"}",
         desk.seen,
     );
 }

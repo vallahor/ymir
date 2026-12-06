@@ -90,7 +90,7 @@ pub const Facts = struct {
 /// A run that should end with report{}: a plan step's worker, or a task that asks for it.
 /// A consultant answers its caller instead.
 pub fn report_expected(run: *const Run) bool {
-    if (run.role == .consultant) return false;
+    if (run.role == .consultant or run.role == .workflow) return false;
     return (run.plan > 0 and run.step > 0) or std.mem.find(u8, run.task, "report{") != null;
 }
 
