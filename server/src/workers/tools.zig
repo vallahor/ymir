@@ -3952,7 +3952,8 @@ fn consult_end(
             run.output,
         },
     );
-    try Scheduler.cost_text(&footer.writer, run.cost);
+    const reported = if (run.cost_reported > 0) run.cost_reported else run.cost;
+    try Scheduler.cost_text(&footer.writer, reported, run.cost_estimate);
     try footer.writer.writeByte(']');
     const answer = std.mem.trim(u8, statement.column_text(1), " \t\r\n");
     if (run.state == .done and answer.len != 0)

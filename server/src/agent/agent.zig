@@ -2803,7 +2803,7 @@ fn count_usage(native: *Native, usage: ?types.Usage, kind: UsageKind) ?telemetry
     const got = usage orelse return null;
     // Outside the lock: the pricer reads ymir.db. The request keeps its model until it ends.
     // A summary is not priced: it counts its tokens and reported cost only.
-    const estimate: ?f64 = if (got.cost == null and kind == .conversation)
+    const estimate: ?f64 = if (kind == .conversation)
         native.config.pricer.cost(native.config.descriptor.id, native.config.model, .{
             .input = got.input,
             .output = got.output,
@@ -2831,6 +2831,10 @@ fn count_usage(native: *Native, usage: ?types.Usage, kind: UsageKind) ?telemetry
     if (kind == .summary) {
         if (got.cost) |cost| t.cost += cost;
         return null;
+    }
+    if (estimate) |est| {
+        t.cost_estimate += est;
+        t.cost_estimates += 1;
     }
     if (got.cost) |cost| {
         t.cost += cost;

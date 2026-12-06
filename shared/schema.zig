@@ -172,7 +172,7 @@ const project = [_]Object{
     \\CREATE TABLE run (id TEXT PRIMARY KEY, parent TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
     \\ created INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '',
     \\ metadata TEXT, session TEXT NOT NULL DEFAULT '', supervisor TEXT NOT NULL DEFAULT '', plan TEXT NOT NULL DEFAULT '',
-    \\ step INTEGER NOT NULL DEFAULT 0)
+    \\ step INTEGER NOT NULL DEFAULT 0, cost_reported REAL NOT NULL DEFAULT 0, cost_estimate REAL)
     },
     .{ .name = "run_parent", .sql =
     \\CREATE INDEX run_parent ON run (parent)
@@ -499,6 +499,15 @@ pub const in_place = struct {
     pub const plan_profile: Object = .{ .name = "plan_profile", .sql =
         \\CREATE TABLE plan_profile (plan TEXT PRIMARY KEY, ended INTEGER NOT NULL,
         \\ schema INTEGER NOT NULL, data TEXT NOT NULL)
+    };
+    /// project.db: daily spend rollup per model and provider; preserved across run purges.
+    pub const spend_daily: Object = .{ .name = "spend_daily", .sql =
+        \\CREATE TABLE spend_daily (day TEXT NOT NULL, provider TEXT NOT NULL,
+        \\ model TEXT NOT NULL, runs INTEGER NOT NULL DEFAULT 0,
+        \\ input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0,
+        \\ cache_read INTEGER NOT NULL DEFAULT 0, cache_write INTEGER NOT NULL DEFAULT 0,
+        \\ cost_reported REAL NOT NULL DEFAULT 0, cost_estimate REAL,
+        \\ PRIMARY KEY (day, provider, model))
     };
     /// project.db: the lesson index.
     pub const lesson: Object = .{ .name = "lesson", .sql =
