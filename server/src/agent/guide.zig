@@ -17,6 +17,7 @@ const Writer = std.Io.Writer;
 const Value = std.json.Value;
 const phase_module = @import("guide_phase.zig");
 const composite_module = @import("guide_composite.zig");
+const route_module = @import("guide_route.zig");
 const types = @import("../providers/types.zig");
 const tree_print = @import("tree_print.zig");
 const git_run = @import("../git/run.zig");
@@ -48,6 +49,8 @@ rw_with: []u8 = &.{},
 rw_files: std.ArrayList([]u8) = .empty,
 /// The phase line's state.
 phase: phase_module.State,
+/// Per-session state for route guide hints.
+route: route_module.RouteState = .{},
 /// The tree after the last batch: a change no edit explains is a change a command made.
 /// Null until the first batch (`begin`) or without a working folder.
 print: ?tree_print.Print = null,
@@ -88,6 +91,24 @@ pub const Kind = enum {
     tests,
     /// One change repeated in several files: edit_files (an extra line).
     edits,
+    /// Main started 2+ loose lanes or a 2nd lane while one runs outside a workflow.
+    route_loose,
+    /// Main edited a checkout file with no open inline stage and no live child for it.
+    route_inline,
+    /// done{}/deliver{} refused with ResultRefusal or empty pass_schema fields.
+    route_result,
+    /// Parent called done{}/ended its turn while children are still live.
+    route_children,
+    /// A call refused with RouteRefusal or InputRefusal.
+    route_refused,
+    /// 2+ subagent.status{} calls in one batch or status within 30 s of start with no mail.
+    route_status,
+    /// A subagent start verb used scout_skip while a session scout covers its task.
+    route_clone,
+    /// A code/fix/integrate child ended pass with no review/eval started.
+    route_review,
+    /// A cleanup was refused with CleanupRefusal.not_merged_not_saved.
+    route_cleanup,
 };
 
 pub const GUIDE_HINT_MAX: u8 = 2;
@@ -150,7 +171,43 @@ pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
         "differs from the total. Limit: an insert is a whole line next to the statement of " ++
         "the first match of its regex (last=true: the last); a file without a match is not " ++
         "changed and is listed in missing.",
+    .route_loose = "These lanes depend on each other or run together: one workflow.start{} " ++
+        "holds them, checks each step's typed result and ends as one mail. Next: " ++
+        "workflow.start{name=\"<goal>\", code=[=[local a=subagent.%s{task=args.a, " ++
+        "accept=args.accept_a}; local r=subagent.review{of=a.run}]=], args={...}}",
+    .route_inline = "You are doing a %s stage by hand: subagent.%s{inline=true, task=...} " ++
+        "returns its checklist and the fields deliver{} needs; then deliver{verb=\"%s\", ...}.",
+    .route_result = "The %s result needs: %s. Form: %s{status=\"pass\", summary=..., " ++
+        "checks={{cmd=..., exit=0}}, result={%s}}.",
+    .route_children = "Your subagents %s still run; their ends come as mail. Next: " ++
+        "subagent.wait{ids={%s}}; or subagent.cancel{id=...} for one you no longer need.",
+    .route_refused = "Refused (%s). The allowed call: %s",
+    .route_status = "Each end arrives as mail with its typed result; a status call before that " ++
+        "returns nothing new. subagent.list{} gives one row per subagent in one call; " ++
+        "wait{mail=true} waits for the next end.",
+    .route_clone = "This start passes no code evidence, so the worker begins from the brief " ++
+        "only. %s (%s) is already in this session: a clone hands it to the next worker " ++
+        "without a rerun. Limit: a clone is the stored result; the worker sees which files " ++
+        "changed since.",
+    .route_review = "%s (%s) passed its checks. A merge needs a review: " ++
+        "subagent.review{of=\"%s\"}; or put both in one workflow next time.",
+    .route_cleanup = "%s holds commits that are not in main. Save first: " ++
+        "subagent.handoff{id=\"%s\", save=true} (writes a bundle), then " ++
+        "subagent.cleanup{ids={\"%s\"}}.",
 });
+
+pub const RouteContext = route_module.RouteContext;
+pub const RouteState = route_module.RouteState;
+pub const RouteRole = route_module.Role;
+pub const RouteVerb = route_module.Verb;
+pub const RouteRefusalKind = route_module.RefusalKind;
+pub const RouteRefusal = route_module.Refusal;
+pub const RouteResultCall = route_module.ResultCall;
+pub const RouteResultStatus = route_module.ResultStatus;
+pub const RouteResultIssue = route_module.ResultIssue;
+pub const RouteEndedPass = route_module.EndedPass;
+pub const RouteCleanupRefusalKind = route_module.CleanupRefusalKind;
+pub const RouteCleanupRefusal = route_module.CleanupRefusal;
 
 /// One call of a batch. The strings stay valid for the call to `turn`.
 pub const Call = struct {
@@ -188,6 +245,8 @@ pub const Context = struct {
     /// The batch's result texts, one per call: a failed check that stopped a kept run gets
     /// the C1 fix in its resume line here.
     results: [][]const u8 = &.{},
+    /// Coordination route state for the 9 route guide kinds.
+    route: route_module.RouteContext = .{},
 };
 
 pub fn init(gpa: Allocator) Guide {
@@ -208,6 +267,7 @@ pub fn deinit(guide: *Guide) void {
     }) |text| gpa.free(text);
     free_list(gpa, &guide.tests_read);
     free_list(gpa, &guide.rw_files);
+    guide.route.deinit(gpa);
     guide.phase.deinit();
     guide.* = undefined;
 }
@@ -218,7 +278,7 @@ fn set(guide: *Guide, slot: *[]u8, text: []const u8) error{OutOfMemory}!void {
     slot.* = copy;
 }
 
-fn pick(guide: *Guide, kind: Kind) bool {
+pub fn pick(guide: *Guide, kind: Kind) bool {
     const limit: u8 = switch (kind) {
         .search, .single_read, .clone, .tests => 1,
         else => GUIDE_HINT_MAX,
@@ -407,6 +467,11 @@ pub fn hint(
 ) error{OutOfMemory}![]const u8 {
     assert(calls.len <= CALLS_MAX);
     for (calls) |call| try guide.track(context, call);
+    const route = try route_module.evaluate(guide, arena, context, calls);
+    if (route.len > 0) {
+        guide.prev_single_read = false;
+        return route;
+    }
     if (guide.phase.batch_edit or guide.failed or explored) {
         guide.prev_single_read = false;
         return "";
@@ -1240,7 +1305,7 @@ fn format_text(arena: Allocator, comptime format: []const u8, args: anytype) err
 }
 
 /// Writes `text` with each `%s` replaced by the next of `args`.
-fn fill(w: *Writer, text: []const u8, args: []const []const u8) Writer.Error!void {
+pub fn fill(w: *Writer, text: []const u8, args: []const []const u8) Writer.Error!void {
     var rest = text;
     var index: usize = 0;
     while (std.mem.find(u8, rest, "%s")) |at| : (index += 1) {
@@ -1253,7 +1318,7 @@ fn fill(w: *Writer, text: []const u8, args: []const []const u8) Writer.Error!voi
 }
 
 /// A Lua string literal in double quotes.
-fn quote(w: *Writer, text: []const u8) Writer.Error!void {
+pub fn quote(w: *Writer, text: []const u8) Writer.Error!void {
     try w.writeByte('"');
     for (text) |c| switch (c) {
         '"' => try w.writeAll("\\\""),
@@ -3804,4 +3869,755 @@ test "guide TR-7: argument check error or non-verify bash exit gives no verifica
     const line3 = try guide.turn(arena, context, &build_fail, false);
     try testing.expect(std.mem.find(u8, line3, "The verification failed") != null);
     try testing.expectEqual(phase_module.Phase.failed, guide.phase.phase);
+}
+test "guide: route_loose fires for 2+ start verbs or 2nd start while a child runs" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const ctx: Context = .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main },
+    };
+    const two_starts = [_]Call{
+        .{ .name = "subagent.code", .args = "{\"task\":\"implement A\"}" },
+        .{ .name = "subagent.fix", .args = "{\"task\":\"fix B\"}" },
+    };
+    const first = try guide.hint(arena, ctx, &two_starts, false);
+    try testing.expectEqualStrings(
+        "These lanes depend on each other or run together: one workflow.start{} holds them, " ++
+            "checks each step's typed result and ends as one mail. Next: " ++
+            "workflow.start{name=\"<goal>\", code=[=[local a=subagent.code{task=args.a, " ++
+            "accept=args.accept_a}; local r=subagent.review{of=a.run}]=], args={...}}",
+        first,
+    );
+
+    const live = [_][]const u8{"w1"};
+    const ctx_live: Context = .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main, .live_children = &live },
+    };
+    const one_more = [_]Call{
+        .{ .name = "subagent.fix", .args = "{\"task\":\"fix C\"}" },
+    };
+    const second = try guide.hint(arena, ctx_live, &one_more, false);
+    try testing.expect(std.mem.find(u8, second, "subagent.fix{task=args.a") != null);
+
+    // Cap: GUIDE_HINT_MAX (2) per session.
+    const third = try guide.hint(arena, ctx_live, &one_more, false);
+    try testing.expectEqualStrings("", third);
+}
+
+test "guide: route_loose stays silent when one start verb, workflow, review of ended, or worker" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const one = [_]Call{.{ .name = "subagent.code", .args = "{\"task\":\"one\"}" }};
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main },
+    }, &one, false));
+
+    const two = [_]Call{
+        .{ .name = "subagent.code", .args = "{\"task\":\"a\"}" },
+        .{ .name = "subagent.code", .args = "{\"task\":\"b\"}" },
+    };
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main, .in_workflow = true },
+    }, &two, false));
+
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .worker },
+    }, &two, false));
+
+    const live = [_][]const u8{"w1"};
+    const review_ended = [_]Call{
+        .{ .name = "subagent.review", .args = "{\"of\":\"w0\"}" },
+    };
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main, .live_children = &live },
+    }, &review_ended, false));
+
+    const eval_ended = [_]Call{
+        .{ .name = "subagent.eval", .args = "{\"of\":\"w0\"}" },
+    };
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main, .live_children = &live },
+    }, &eval_ended, false));
+}
+
+test "guide: route_inline fires for main checkout edit with no open inline stage" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const edit_call = [_]Call{.{
+        .name = "edit",
+        .args = "{\"path\":\"/w/src/app.zig\",\"oldText\":\"a\",\"newText\":\"b\"}",
+    }};
+    const ctx: Context = .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main, .inline_verb = .code },
+    };
+    const out = try guide.turn(arena, ctx, &edit_call, false);
+    try testing.expectEqualStrings(
+        PREFIX ++ "You are doing a code stage by hand: subagent.code{inline=true, task=...} " ++
+            "returns its checklist and the fields deliver{} needs; then deliver{verb=\"code\", ...}.",
+        out,
+    );
+}
+
+test "guide: route_inline stays silent when stage open, scratch file, live child, or C17 on" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const edit_call = [_]Call{.{
+        .name = "edit",
+        .args = "{\"path\":\"/w/src/app.zig\",\"oldText\":\"a\",\"newText\":\"b\"}",
+    }};
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main, .inline_stage_open = true },
+    }, &edit_call, false));
+
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main, .c17_enabled = true },
+    }, &edit_call, false));
+
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main, .has_live_child_for_edit = true },
+    }, &edit_call, false));
+
+    const run_write = [_]Call{.{
+        .name = "write",
+        .args = "{\"path\":\"/w/.ymir/local/runs/r1/out/notes.md\",\"content\":\"hi\"}",
+    }};
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main },
+    }, &run_write, false));
+
+    const outside_write = [_]Call{.{
+        .name = "write",
+        .args = "{\"path\":\"/scratch/notes.md\",\"content\":\"hi\"}",
+    }};
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main },
+    }, &outside_write, false));
+}
+
+test "guide: route_result fires for refused result or empty pass_schema" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const done_call = [_]Call{.{ .name = "done", .failed = true, .refused = true }};
+    const out_done = try guide.turn(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .worker,
+            .result_issue = .{
+                .verb = .code,
+                .call = .done,
+                .missing_fields = "files, tests",
+                .result_form = "files={...}, tests={...}",
+            },
+        },
+    }, &done_call, false);
+    try testing.expectEqualStrings(
+        PREFIX ++ "The code result needs: files, tests. Form: " ++
+            "done{status=\"pass\", summary=..., checks={{cmd=..., exit=0}}, " ++
+            "result={files={...}, tests={...}}}.",
+        out_done,
+    );
+
+    const deliver_call = [_]Call{.{ .name = "deliver", .failed = true }};
+    const out_deliver = try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .main,
+            .result_issue = .{
+                .verb = .review,
+                .call = .deliver,
+                .missing_fields = "verdict, findings",
+                .result_form = "verdict=\"approve\", findings={}",
+            },
+        },
+    }, &deliver_call, false);
+    try testing.expectEqualStrings(
+        "The review result needs: verdict, findings. Form: " ++
+            "deliver{status=\"pass\", summary=..., checks={{cmd=..., exit=0}}, " ++
+            "result={verdict=\"approve\", findings={}}}.",
+        out_deliver,
+    );
+}
+
+test "guide: route_result stays silent when validated or issues/blocked with summary" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const done_call = [_]Call{.{ .name = "done" }};
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .worker,
+            .result_issue = .{
+                .verb = .code,
+                .missing_fields = "files",
+                .result_form = "files={...}",
+                .validated = true,
+            },
+        },
+    }, &done_call, false));
+
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .worker,
+            .result_issue = .{
+                .verb = .code,
+                .missing_fields = "files",
+                .result_form = "files={...}",
+                .status = .issues,
+                .has_summary = true,
+            },
+        },
+    }, &done_call, false));
+
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .main,
+            .result_issue = .{
+                .verb = .code,
+                .missing_fields = "files",
+                .result_form = "files={...}",
+                .status = .blocked,
+                .has_summary = true,
+            },
+        },
+    }, &done_call, false));
+}
+
+test "guide: route_children fires for done or turn end with live children" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const live = [_][]const u8{ "w12", "w13" };
+    const done_call = [_]Call{.{ .name = "done", .args = "{\"status\":\"pass\"}" }};
+    const out = try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main, .live_children = &live },
+    }, &done_call, false);
+    try testing.expectEqualStrings(
+        "Your subagents w12, w13 still run; their ends come as mail. Next: " ++
+            "subagent.wait{ids={\"w12\", \"w13\"}}; or subagent.cancel{id=...} for one you " ++
+            "no longer need.",
+        out,
+    );
+
+    const out_end = try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .orchestrator, .live_children = &live, .turn_ending = true },
+    }, &.{}, false);
+    try testing.expect(std.mem.find(u8, out_end, "subagent.wait{ids={\"w12\", \"w13\"}}") != null);
+}
+
+test "guide: route_children stays silent when no live children or batch already waits" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const done_call = [_]Call{.{ .name = "done", .args = "{\"status\":\"pass\"}" }};
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main },
+    }, &done_call, false));
+
+    const live = [_][]const u8{"w12"};
+    const waits = [_]Call{
+        .{ .name = "subagent.wait", .args = "{\"ids\":[\"w12\"]}" },
+        .{ .name = "done", .args = "{\"status\":\"pass\"}" },
+    };
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main, .live_children = &live },
+    }, &waits, false));
+
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .main,
+            .live_children = &live,
+            .turn_ending = true,
+            .batch_waits = true,
+        },
+    }, &.{}, false));
+}
+
+test "guide: route_refused fires for RouteRefusal and InputRefusal" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const refused_call = [_]Call{.{ .name = "subagent.code", .refused = true, .failed = true }};
+    const out1 = try guide.turn(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .worker,
+            .refusal = .{
+                .kind = .route,
+                .reason = "worker cannot start subagents",
+                .allowed_call = "done{status=\"blocked\", summary=\"...\"}",
+            },
+        },
+    }, &refused_call, false);
+    try testing.expectEqualStrings(
+        PREFIX ++ "Refused (worker cannot start subagents). The allowed call: " ++
+            "done{status=\"blocked\", summary=\"...\"}",
+        out1,
+    );
+
+    const out2 = try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .main,
+            .refusal = .{
+                .kind = .input,
+                .reason = "missing accept",
+                .allowed_call = "subagent.code{task=\"...\", accept={\"...\"}}",
+            },
+        },
+    }, &refused_call, false);
+    try testing.expectEqualStrings(
+        "Refused (missing accept). The allowed call: " ++
+            "subagent.code{task=\"...\", accept={\"...\"}}",
+        out2,
+    );
+}
+
+test "guide: route_refused stays silent when no refusal or same refusal already guided" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main },
+    }, &.{}, false));
+
+    const ctx: Context = .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .main,
+            .refusal = .{
+                .kind = .input,
+                .reason = "missing accept",
+                .allowed_call = "subagent.code{task=\"...\", accept={\"...\"}}",
+            },
+        },
+    };
+    const first = try guide.hint(arena, ctx, &.{}, false);
+    try testing.expect(first.len > 0);
+    // Same refusal in the same session stays silent.
+    const repeat = try guide.hint(arena, ctx, &.{}, false);
+    try testing.expectEqualStrings("", repeat);
+}
+
+test "guide: route_status fires for 2+ status calls or status within 30 s with no mail" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const expected =
+        "Each end arrives as mail with its typed result; a status call before that returns " ++
+        "nothing new. subagent.list{} gives one row per subagent in one call; " ++
+        "wait{mail=true} waits for the next end.";
+
+    const two_status = [_]Call{
+        .{ .name = "subagent.status", .args = "{\"id\":\"w1\"}" },
+        .{ .name = "subagent.status", .args = "{\"id\":\"w2\"}" },
+    };
+    const out1 = try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main },
+    }, &two_status, false);
+    try testing.expectEqualStrings(expected, out1);
+
+    const one_status = [_]Call{
+        .{ .name = "subagent.status", .args = "{\"id\":\"w1\"}" },
+    };
+    const out2 = try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .orchestrator,
+            .seconds_since_start = 12,
+            .mail_since_start = false,
+        },
+    }, &one_status, false);
+    try testing.expectEqualStrings(expected, out2);
+}
+
+test "guide: route_status stays silent when one status call after 30 s or mail arrived" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const one_status = [_]Call{
+        .{ .name = "subagent.status", .args = "{\"id\":\"w1\"}" },
+    };
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main, .seconds_since_start = 45, .mail_since_start = false },
+    }, &one_status, false));
+
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main, .seconds_since_start = 10, .mail_since_start = true },
+    }, &one_status, false));
+
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .worker, .seconds_since_start = 5, .mail_since_start = false },
+    }, &one_status, false));
+}
+
+test "guide: route_clone fires for start verb with scout_skip covered by session scout" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const scout = [_]Call{.{
+        .name = "scout",
+        .text = "Evidence s7-ab (scope: server/src/agent)\n",
+    }};
+    _ = try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main },
+    }, &scout, false);
+
+    const start_skip = [_]Call{.{
+        .name = "subagent.code",
+        .args = "{\"task\":\"update server/src/agent/guide.zig\",\"scout_skip\":\"known\"}",
+    }};
+    const out = try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main },
+    }, &start_skip, false);
+    try testing.expect(std.mem.find(u8, out, "s7-ab (server/src/agent)") != null);
+    try testing.expect(
+        std.mem.find(u8, out, "subagent.code{..., scout={{clone=\"s7-ab\"}}}") != null,
+    );
+}
+
+test "guide: route_clone stays silent when scout passed or no session scout" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const start_skip = [_]Call{.{
+        .name = "subagent.code",
+        .args = "{\"task\":\"update server/src/agent/guide.zig\",\"scout_skip\":\"known\"}",
+    }};
+    // No session scout yet.
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main },
+    }, &start_skip, false));
+
+    const scout = [_]Call{.{
+        .name = "scout",
+        .text = "Evidence s7-ab (scope: server/src/agent)\n",
+    }};
+    _ = try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main },
+    }, &scout, false);
+
+    const with_scout = [_]Call{.{
+        .name = "subagent.code",
+        .args = "{\"task\":\"update server/src/agent/guide.zig\"," ++
+            "\"scout\":[{\"clone\":\"s7-ab\"}]}",
+    }};
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main },
+    }, &with_scout, false));
+}
+
+test "guide: route_review fires for code/fix/integrate pass without review" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const out = try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .main,
+            .ended_pass = .{ .id = "w12", .verb = .code },
+        },
+    }, &.{}, false);
+    try testing.expectEqualStrings(
+        "w12 (code) passed its checks. A merge needs a review: subagent.review{of=\"w12\"}; " ++
+            "or put both in one workflow next time.",
+        out,
+    );
+}
+
+test "guide: route_review stays silent when reviewed, non-code verb, or delivered inline" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .main,
+            .ended_pass = .{ .id = "w12", .verb = .code, .has_review = true },
+        },
+    }, &.{}, false));
+
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .main,
+            .ended_pass = .{ .id = "w13", .verb = .investigate },
+        },
+    }, &.{}, false));
+
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .main,
+            .ended_pass = .{ .id = "w14", .verb = .design },
+        },
+    }, &.{}, false));
+
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .main,
+            .ended_pass = .{ .id = "w15", .verb = .docs },
+        },
+    }, &.{}, false));
+
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .main,
+            .ended_pass = .{ .id = "w16", .verb = .fix, .delivered_inline = true },
+        },
+    }, &.{}, false));
+
+    // Current batch starts review of w12 -> silent.
+    const review_now = [_]Call{
+        .{ .name = "subagent.review", .args = "{\"of\":\"w12\"}" },
+    };
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .main,
+            .ended_pass = .{ .id = "w12", .verb = .code },
+        },
+    }, &review_now, false));
+}
+
+test "guide: route_cleanup fires for cleanup refused with not_merged_not_saved" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const cleanup_call = [_]Call{.{
+        .name = "subagent.cleanup",
+        .args = "{\"ids\":[\"w12\"]}",
+        .refused = true,
+        .failed = true,
+    }};
+    const out = try guide.turn(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .main,
+            .cleanup_refusal = .{ .id = "w12", .kind = .not_merged_not_saved },
+        },
+    }, &cleanup_call, false);
+    try testing.expectEqualStrings(
+        PREFIX ++ "w12 holds commits that are not in main. Save first: " ++
+            "subagent.handoff{id=\"w12\", save=true} (writes a bundle), then " ++
+            "subagent.cleanup{ids={\"w12\"}}.",
+        out,
+    );
+}
+
+test "guide: route_cleanup stays silent when branch is merged or saved" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .main,
+            .cleanup_refusal = .{ .id = "w12", .kind = .none },
+        },
+    }, &.{}, false));
+
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .main,
+            .cleanup_refusal = .{ .id = "w12", .kind = .other },
+        },
+    }, &.{}, false));
+}
+
+test "guide: route bench replay produces no route guide line" {
+    // Recorded bench batch: main opens an inline stage, edits a checkout file, runs checks,
+    // starts one single subagent with a cloned scout, and waits for its child before done.
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const scout_batch = [_]Call{.{
+        .name = "scout",
+        .text = "Evidence s1-00 (scope: server/src/agent)\n",
+    }};
+    _ = try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main },
+    }, &scout_batch, false);
+
+    const inline_edit = [_]Call{
+        .{
+            .name = "edit",
+            .args = "{\"path\":\"/w/server/src/agent/guide.zig\",\"oldText\":\"a\",\"newText\":\"b\"}",
+        },
+        .{ .name = "bash", .args = "{\"command\":\"zig build check\"}", .text = "ok" },
+    };
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main, .inline_stage_open = true },
+    }, &inline_edit, false));
+
+    const one_start = [_]Call{.{
+        .name = "subagent.code",
+        .args = "{\"task\":\"update server/src/agent\",\"scout\":[{\"clone\":\"s1-00\"}]}",
+    }};
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main },
+    }, &one_start, false));
+
+    const live = [_][]const u8{"w1"};
+    const wait_and_done = [_]Call{
+        .{ .name = "subagent.wait", .args = "{\"ids\":[\"w1\"]}" },
+        .{ .name = "done", .args = "{\"status\":\"pass\"}" },
+    };
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{
+            .role = .main,
+            .live_children = &live,
+            .ended_pass = .{ .id = "w1", .verb = .code, .has_review = true },
+        },
+    }, &wait_and_done, false));
 }
