@@ -305,6 +305,23 @@ fn caller_owns_or_ancestor(
     }
 }
 
+/// Appends the rendered handoff packet of `run_id` after `note`, keeping `note` bytes intact.
+pub fn append_after_note(
+    place: CollectPlace,
+    arena: Allocator,
+    run_id: []const u8,
+    note: []const u8,
+) error{OutOfMemory}![]const u8 {
+    const packet = (collect(place, arena, run_id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return note,
+    }) orelse return note;
+    const text = try render(arena, &packet);
+    if (text.len == 0) return note;
+    if (note.len == 0) return text;
+    return arena.print("{s}\n\n{s}", .{ note, text });
+}
+
 /// Data handles supplied to `collect` to fill a `Packet` for one run.
 pub const CollectPlace = struct {
     project: sqlite.Db,
