@@ -7,6 +7,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const sqlite = @import("../store/sqlite.zig");
 const db_module = @import("db.zig");
 const branch_ledger = @import("branch_ledger.zig");
 const retention = @import("retention.zig");
@@ -420,10 +421,35 @@ fn held_by_none(
         }
         if (has_actor_child(actor, id)) continue;
         if (tier == .whole and parent_live(db, actor, id)) continue;
+        if (tier == .whole and workflow_held(db, id)) continue;
         if (review_lane_open(db, actor, id)) continue;
         ids.appendAssumeCapacity(id);
     }
     return ids.items;
+}
+
+/// True when `id` is a workflow run that is held (`held_for_user` in the branch
+/// ledger or kept by user).
+fn workflow_held(db: Db, id: []const u8) bool {
+    return workflow_held_raw(db, id) catch |err| {
+        std.log.warn("workers: workflow held check for {s} failed: {t}", .{ id, err });
+        return true;
+    };
+}
+
+fn workflow_held_raw(db: Db, id: []const u8) Error!bool {
+    var stmt = try db.prepare(
+        \\SELECT coalesce(json_extract(data, '$.cleanup_why'), '')
+        \\ FROM run WHERE id = ?1 AND json_extract(data, '$.role') = 'workflow' LIMIT 1
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, id);
+    if (!try stmt.step()) return false;
+    if (std.mem.startsWith(u8, stmt.column_text(0), run_module.CleanupWhy.KEPT)) return true;
+    return branch_ledger.is_held(db, id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return true,
+    };
 }
 
 /// True when `id`'s parent run is live in `actor` (non-terminal or pending retry).
@@ -635,6 +661,118 @@ fn rollup_batch(db: Db, json: []const u8, now_ms: i64) Error!void {
     }
 }
 
+const WORKFLOW_TIP_BYTES_MAX: usize = 512;
+
+fn has_workflow_steps_in_batch(db: Db, json: []const u8) Error!bool {
+    var stmt = try db.prepare("SELECT 1 FROM workflow_step WHERE run IN " ++ IDS ++ " LIMIT 1");
+    defer stmt.finalize();
+    try stmt.bind_text(1, json);
+    return try stmt.step();
+}
+
+fn insert_workflow_prune_event(
+    ins: *sqlite.Statement,
+    run_id: []const u8,
+    tip: []const u8,
+    size_bytes: u64,
+    now_ms: i64,
+) Error!void {
+    ins.reset();
+    const size_i64: i64 = std.math.cast(i64, size_bytes) orelse std.math.maxInt(i64);
+    try ins.bind_text(1, run_id);
+    try ins.bind_text(2, branch_ledger.WORKFLOW_EVENT_BRANCH);
+    try ins.bind_text(3, if (tip.len > 0) tip else "run");
+    try ins.bind_int(4, size_i64);
+    try ins.bind_text(5, @tagName(branch_ledger.PruneReason.age));
+    try ins.bind_int(6, now_ms);
+    _ = try ins.step();
+}
+
+/// Records one `branch_event` row per workflow run in `json` whose `workflow_step` rows are
+/// about to be deleted in this transaction.
+fn record_workflow_prune_events(db: Db, json: []const u8, now_ms: i64) Error!void {
+    var sel = try db.prepare(
+        "SELECT run, n, verb, " ++
+            "length(CAST(input AS BLOB)) + length(CAST(coalesce(result, '') AS BLOB)) " ++
+            "FROM workflow_step WHERE run IN " ++ IDS ++ " ORDER BY run ASC, n ASC",
+    );
+    defer sel.finalize();
+    try sel.bind_text(1, json);
+
+    var ins = try db.prepare(
+        \\INSERT INTO branch_event (run, branch, tip, size, reason, at)
+        \\ VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+    );
+    defer ins.finalize();
+
+    var cur_run_buf: [128]u8 = undefined;
+    var cur_run_len: usize = 0;
+    var tip_buf: [WORKFLOW_TIP_BYTES_MAX]u8 = undefined;
+    var tip_len: usize = 0;
+    var tip_truncated = false;
+    var total_bytes: u64 = 0;
+
+    while (try sel.step()) {
+        const run_txt = sel.column_text(0);
+        if (run_txt.len > cur_run_buf.len) {
+            std.log.warn(
+                "workers lifetime: skip workflow prune event for oversized run id ({d} B)",
+                .{run_txt.len},
+            );
+            continue;
+        }
+        if (cur_run_len > 0 and !std.mem.eql(u8, cur_run_buf[0..cur_run_len], run_txt)) {
+            try insert_workflow_prune_event(
+                &ins,
+                cur_run_buf[0..cur_run_len],
+                tip_buf[0..tip_len],
+                total_bytes,
+                now_ms,
+            );
+            cur_run_len = 0;
+            tip_len = 0;
+            tip_truncated = false;
+            total_bytes = 0;
+        }
+        if (cur_run_len == 0) {
+            @memcpy(cur_run_buf[0..run_txt.len], run_txt);
+            cur_run_len = run_txt.len;
+        }
+        const row_bytes = std.math.cast(u64, sel.column_int(3)) orelse 0;
+        total_bytes +|= row_bytes;
+        if (!tip_truncated) {
+            var part_buf: [96]u8 = undefined;
+            const part = std.fmt.bufPrint(
+                &part_buf,
+                "{s}{d}:{s}",
+                .{ if (tip_len > 0) "," else "", sel.column_int(1), sel.column_text(2) },
+            ) catch part_buf[0..0];
+            if (part.len > 0) {
+                if (tip_len + part.len > WORKFLOW_TIP_BYTES_MAX - 4) {
+                    const ellipsis = ",...";
+                    if (tip_len + ellipsis.len <= WORKFLOW_TIP_BYTES_MAX) {
+                        @memcpy(tip_buf[tip_len..][0..ellipsis.len], ellipsis);
+                        tip_len += ellipsis.len;
+                    }
+                    tip_truncated = true;
+                } else {
+                    @memcpy(tip_buf[tip_len..][0..part.len], part);
+                    tip_len += part.len;
+                }
+            }
+        }
+    }
+    if (cur_run_len > 0) {
+        try insert_workflow_prune_event(
+            &ins,
+            cur_run_buf[0..cur_run_len],
+            tip_buf[0..tip_len],
+            total_bytes,
+            now_ms,
+        );
+    }
+}
+
 /// The DELETE statements of one batch, in one transaction.
 fn delete_batch(
     db: Db,
@@ -644,10 +782,18 @@ fn delete_batch(
     wf_steps: bool,
     now_ms: i64,
 ) Error!void {
+    const log_wf = tier == .whole and wf_steps and try has_workflow_steps_in_batch(db, json);
+    if (log_wf) {
+        branch_ledger.ensure(db) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Sqlite,
+        };
+    }
     try db.begin_immediate();
     errdefer db.rollback();
     if (tier == .whole) try rollup_batch(db, json, now_ms);
     if (fts) try delete_one(db, FTS_DELETE, json);
+    if (log_wf) try record_workflow_prune_events(db, json, now_ms);
     if (tier == .whole and wf_steps) try delete_one(db, WORKFLOW_STEP_DELETE, json);
     inline for (TARGETS) |target| {
         if (tier == .whole or target.partial) {

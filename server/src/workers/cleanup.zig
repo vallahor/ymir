@@ -218,14 +218,14 @@ pub fn facts_of(
 }
 
 /// The folder of the run trees of the repository at `root`. Null: the path does not fit.
-fn worktrees_of(buffer: *[prep_module.PATH_MAX + 32]u8, root: []const u8) ?[]const u8 {
+pub fn worktrees_of(buffer: *[prep_module.PATH_MAX + 32]u8, root: []const u8) ?[]const u8 {
     const sep = std.fs.path.sep;
     return std.mem.print(buffer, "{s}{c}.ymir{c}local{c}worktrees", .{ root, sep, sep, sep }) catch
         null;
 }
 
 /// The branch is an ancestor of the base (no branch: merged).
-fn merged_of(
+pub fn merged_of(
     io: Io,
     memory: []u8,
     root: []const u8,
@@ -272,7 +272,7 @@ pub fn remove(
     return remove_for_run(io, memory, root, path, branch, bundle_path, options, "", force, null);
 }
 
-fn remove_for_run(
+pub fn remove_for_run(
     io: Io,
     memory: []u8,
     root: []const u8,
@@ -1226,7 +1226,7 @@ const EvidenceMoveError = error{
     Io.Dir.Iterator.Error || Io.Dir.RenameError || Io.File.OpenError ||
     Io.File.Reader.Error || Io.File.Writer.Error || Io.Reader.Error || Io.Writer.Error;
 
-const EvidenceMoved = struct {
+pub const EvidenceMoved = struct {
     removed_src: bool = false,
     created_run_folder: bool = false,
     created_run_out: bool = false,

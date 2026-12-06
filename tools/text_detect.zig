@@ -126,8 +126,9 @@ fn git_merge_base(
     io: std.Io,
     repo_dir: ?[]const u8,
     base: []const u8,
+    head: []const u8,
 ) ![]const u8 {
-    const out = try run_git_in(gpa, io, repo_dir, &.{ "git", "merge-base", base, "HEAD" }, 4096);
+    const out = try run_git_in(gpa, io, repo_dir, &.{ "git", "merge-base", base, head }, 4096);
     defer gpa.free(out);
     const trimmed = std.mem.trimEnd(u8, out, "\r\n ");
     return arena.dupe(u8, trimmed);
@@ -205,8 +206,9 @@ fn git_diff_zig(
     io: std.Io,
     repo_dir: ?[]const u8,
     base: []const u8,
+    head: []const u8,
 ) ![]u8 {
-    const range = try arena.print("{s}...HEAD", .{base});
+    const range = try arena.print("{s}...{s}", .{ base, head });
     return run_git_in(gpa, io, repo_dir, &.{
         "git",             "diff",            "--no-renames", "--no-color", "--no-ext-diff",
         "--src-prefix=a/", "--dst-prefix=b/", "-U0",          range,        "--",
@@ -1066,7 +1068,19 @@ pub fn detect_text_changes(
     base: []const u8,
     diff: []const u8,
 ) !TextReport {
-    const base_rev = try git_merge_base(arena, gpa, io, repo_dir, base);
+    return detect_text_changes_range(arena, gpa, io, repo_dir, base, "HEAD", diff);
+}
+
+pub fn detect_text_changes_range(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    repo_dir: ?[]const u8,
+    base: []const u8,
+    head: []const u8,
+    diff: []const u8,
+) !TextReport {
+    const base_rev = try git_merge_base(arena, gpa, io, repo_dir, base, head);
 
     var base_blocks_cache: std.StringHashMapUnmanaged([]const TestBlock) = .empty;
     var head_blocks_cache: std.StringHashMapUnmanaged([]const TestBlock) = .empty;
@@ -1134,7 +1148,7 @@ pub fn detect_text_changes(
                     gpa,
                     io,
                     repo_dir,
-                    "HEAD",
+                    head,
                     path,
                     &head_blocks_cache,
                 );
@@ -1169,7 +1183,7 @@ pub fn detect_text_changes(
                             gpa,
                             io,
                             repo_dir,
-                            "HEAD",
+                            head,
                             new_s,
                             null,
                         );
@@ -1182,7 +1196,7 @@ pub fn detect_text_changes(
                     gpa,
                     io,
                     repo_dir,
-                    "HEAD",
+                    head,
                     old_s,
                     null,
                 );
@@ -1192,7 +1206,7 @@ pub fn detect_text_changes(
                         gpa,
                         io,
                         repo_dir,
-                        "HEAD",
+                        head,
                         new_s,
                         null,
                     );
@@ -1208,7 +1222,7 @@ pub fn detect_text_changes(
                     gpa,
                     io,
                     repo_dir,
-                    "HEAD",
+                    head,
                     new_s,
                     null,
                 );
@@ -1653,8 +1667,19 @@ pub fn detect_extra_filters(
     repo_dir: ?[]const u8,
     base: []const u8,
 ) ![]const ExtraFilter {
-    const base_rev = try git_merge_base(arena, gpa, io, repo_dir, base);
-    const diff = try git_diff_zig(arena, gpa, io, repo_dir, base);
+    return detect_extra_filters_range(arena, gpa, io, repo_dir, base, "HEAD");
+}
+
+pub fn detect_extra_filters_range(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    repo_dir: ?[]const u8,
+    base: []const u8,
+    head: []const u8,
+) ![]const ExtraFilter {
+    const base_rev = try git_merge_base(arena, gpa, io, repo_dir, base, head);
+    const diff = try git_diff_zig(arena, gpa, io, repo_dir, base, head);
     defer gpa.free(diff);
 
     var extras: std.ArrayList(ExtraFilter) = .empty;
@@ -1672,7 +1697,7 @@ pub fn detect_extra_filters(
             gpa,
             io,
             repo_dir,
-            "HEAD",
+            head,
             path,
             entry.value_ptr.new_lines.items,
             &seen_schema,
@@ -1704,7 +1729,7 @@ pub fn detect_extra_filters(
             gpa,
             io,
             repo_dir,
-            &.{ "git", "ls-files", "-z" },
+            &.{ "git", "ls-tree", "-r", "--name-only", "-z", head },
             DIFF_BYTES_MAX,
         );
         defer gpa.free(ls_out);
@@ -1715,7 +1740,7 @@ pub fn detect_extra_filters(
             const is_td = is_testdata_path(path);
             if (!is_zig and !is_td) continue;
 
-            const src = try git_show_optional(gpa, io, repo_dir, "HEAD", path) orelse continue;
+            const src = try git_show_optional(gpa, io, repo_dir, head, path) orelse continue;
             defer gpa.free(src);
             if (std.mem.find(u8, src, ", ") == null) continue;
 
@@ -1731,7 +1756,7 @@ pub fn detect_extra_filters(
                             gpa,
                             io,
                             repo_dir,
-                            "HEAD",
+                            head,
                             path,
                             &td_filters,
                         );
@@ -1766,7 +1791,15 @@ pub fn detect_extra_filters(
     }
 
     // 2. Removed or changed text literals (from Part 1) -> tests holding them.
-    const text_report = try detect_text_changes(arena, gpa, io, repo_dir, base, diff);
+    const text_report = try detect_text_changes_range(
+        arena,
+        gpa,
+        io,
+        repo_dir,
+        base,
+        head,
+        diff,
+    );
     for (text_report.items) |item| {
         const old_lit = item.raw_old orelse continue;
         const reason = if (item.raw_new != null)
@@ -1788,7 +1821,7 @@ pub fn detect_extra_filters(
             gpa,
             io,
             repo_dir,
-            "HEAD",
+            head,
             old_lit,
             &matched_filters,
         );
@@ -1798,7 +1831,7 @@ pub fn detect_extra_filters(
                 gpa,
                 io,
                 repo_dir,
-                "HEAD",
+                head,
                 new_lit,
                 &matched_filters,
             );
