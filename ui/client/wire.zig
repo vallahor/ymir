@@ -78,7 +78,6 @@ pub const EventType = enum {
     @"x-ymir/backlog.changed",
     @"x-ymir/grammar.progress",
     @"x-ymir/grammars.installed",
-    @"x-ymir/net.updated",
 };
 /// The `data.kind` of an error reply.
 pub const ErrorKind = enum {
@@ -157,10 +156,6 @@ pub const Method = enum {
     @"plan/read",
     @"x-ymir/continuation",
     @"x-ymir/payload",
-    @"x-ymir/net/list",
-    @"x-ymir/net/get",
-    @"x-ymir/net/edit",
-    @"x-ymir/net/control",
     @"x-ymir/session/trash",
     @"x-ymir/session/untrash",
     @"x-ymir/sessions/open",
@@ -1354,153 +1349,6 @@ pub const PluginsResult = struct {
     value: struct { plugins: []const PluginInfo = &.{} },
 };
 
-// Durable nets (`x-ymir/net/*` and `x-ymir/net.updated`).
-
-pub const NetRunState = enum { running, paused, failed, stopped, ended };
-
-pub const NetEventKind = enum {
-    started,
-    fired,
-    settled,
-    failed,
-    edited,
-    paused,
-    resumed,
-    stopped,
-    ended,
-    checkpoint,
-};
-
-pub const NetHandler = enum { bash, check, worker, msg, ask_user, wait, timer, lua };
-
-pub const NetControlAction = enum { pause, @"resume", stop, step };
-
-pub const NetProgress = enum { fired, idle, ended, rate_limited, failed, not_running };
-
-pub const NetRefusalKind = enum { refused, stale, not_live, in_use, parse };
-
-pub const NetListParams = struct {
-    session: []const u8,
-    state: ?NetRunState = null,
-    limit: ?i64 = null,
-};
-
-pub const NetRunSummary = struct {
-    run: []const u8,
-    name: []const u8,
-    owner: []const u8 = "",
-    state: NetRunState,
-    started: i64 = 0,
-    updated: i64 = 0,
-};
-
-pub const NetListResult = struct {
-    runs: []const NetRunSummary = &.{},
-};
-
-pub const NetGetParams = struct {
-    session: []const u8,
-    run: []const u8,
-    log_limit: ?i64 = null,
-};
-
-pub const NetPlace = struct {
-    name: []const u8,
-    capacity: i64 = 0,
-    note: []const u8 = "",
-    tokens: []const []const u8 = &.{},
-};
-
-pub const NetBoundToken = struct {
-    place: []const u8,
-    token: []const u8,
-};
-
-pub const NetOpenOp = struct {
-    id: []const u8,
-    number: i64,
-    transition: []const u8,
-    handler: NetHandler,
-    bound: []const NetBoundToken = &.{},
-    args: []const u8 = "",
-    deadline_ms: i64 = 0,
-    res: []const u8 = "",
-};
-
-pub const NetLogEntry = struct {
-    seq: i64,
-    at: i64 = 0,
-    kind: NetEventKind,
-    data: Value = .null,
-};
-
-pub const NetGetResult = struct {
-    run: []const u8,
-    name: []const u8,
-    purpose: []const u8 = "",
-    state: NetRunState,
-    digest: []const u8,
-    seq: i64,
-    firings: i64,
-    markdown: []const u8,
-    places: []const NetPlace = &.{},
-    open: []const NetOpenOp = &.{},
-    @"error": []const u8 = "",
-    log: []const NetLogEntry = &.{},
-};
-
-pub const NetEditParams = struct {
-    session: []const u8,
-    run: []const u8,
-    markdown: []const u8,
-    base: []const u8,
-    client_request_id: ?[]const u8 = null,
-};
-
-pub const NetRefusal = struct {
-    line: i64 = 0,
-    kind: NetRefusalKind = .refused,
-    text: []const u8,
-};
-
-pub const NetEditResult = struct {
-    ok: bool,
-    run: []const u8,
-    digest: []const u8,
-    state: NetRunState,
-    seq: ?i64 = null,
-    refusals: []const NetRefusal = &.{},
-};
-
-pub const NetControlParams = struct {
-    session: []const u8,
-    run: []const u8,
-    action: NetControlAction,
-    client_request_id: ?[]const u8 = null,
-};
-
-pub const NetControlResult = struct {
-    run: []const u8,
-    state: NetRunState,
-    digest: []const u8,
-    net_seq: i64,
-    firings: i64,
-    seq: ?i64 = null,
-    progress: ?NetProgress = null,
-    @"error": []const u8 = "",
-};
-
-pub const NetUpdatedData = struct {
-    run: []const u8,
-    name: []const u8,
-    kind: NetEventKind,
-    state: NetRunState,
-    digest: []const u8,
-    net_seq: i64,
-    firings: i64,
-    @"error": []const u8 = "",
-};
-
 /// The params type of a method.
 pub fn Params(comptime method: Method) type {
     return switch (method) {
@@ -1561,10 +1409,6 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/providers/pool" => PoolParams,
         .@"plan/read" => PlanReadParams,
         .@"x-ymir/backlog/list" => XBacklogListParams,
-        .@"x-ymir/net/list" => NetListParams,
-        .@"x-ymir/net/get" => NetGetParams,
-        .@"x-ymir/net/edit" => NetEditParams,
-        .@"x-ymir/net/control" => NetControlParams,
         .@"x-ymir/session/trash" => XSessionTrashParams,
         .@"x-ymir/session/untrash" => XSessionUntrashParams,
         .@"x-ymir/sessions/open" => XOpenSessionsParams,
@@ -1630,10 +1474,6 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/providers/pool" => PoolResult,
         .@"x-ymir/providers/signin" => ProviderSigninResult,
         .@"x-ymir/usage" => struct { value: Value },
-        .@"x-ymir/net/list" => NetListResult,
-        .@"x-ymir/net/get" => NetGetResult,
-        .@"x-ymir/net/edit" => NetEditResult,
-        .@"x-ymir/net/control" => NetControlResult,
         .@"x-ymir/continuation", .@"x-ymir/payload" => XResult,
         .@"x-ymir/session/trash" => XSessionTrashResult,
         .@"x-ymir/session/untrash" => XSessionUntrashResult,
@@ -1796,18 +1636,6 @@ pub const WorkerInfo = struct {
     running_tool: ?struct { call: []const u8, since_ms: i64 } = null,
     /// The tokens of its last single model call: its context size. `usage` holds sums.
     context_tokens: i64 = 0,
-    /// The net whose worker operation started this run; null: no net started it.
-    net: ?WorkerNet = null,
-};
-
-/// The net of a worker: the net run, its name and state, the transition whose worker
-/// operation started the run, and why the net failed.
-pub const WorkerNet = struct {
-    run: []const u8,
-    name: []const u8 = "",
-    state: NetRunState,
-    transition: []const u8 = "",
-    reason: []const u8 = "",
 };
 
 /// `workers/list`: the workers whose tree has the session at its root. An empty list is left out.
@@ -2197,7 +2025,7 @@ test "wire: WorkerInfo decodes minimal legacy snapshots and full S8 records" {
     try testing.expectEqual(false, minimal.needs_you);
     try testing.expectEqual(false, minimal.diff_ready);
     try testing.expectEqual(null, minimal.plan_summary);
-    try testing.expectEqual(null, minimal.net);
+    try testing.expect(!@hasField(WorkerInfo, "net"));
 
     const full_json =
         \\{"session":"yw_full","state":"running","plan":4,"step":2,"model":"anthropic/claude-opus-5-5",
@@ -2241,12 +2069,6 @@ test "wire: WorkerInfo decodes minimal legacy snapshots and full S8 records" {
     try testing.expectEqualStrings("GUI Parity", summary.title);
     try testing.expectEqual(@as(i64, 5), summary.steps_total);
     try testing.expectEqual(@as(i64, 2), summary.steps_done);
-    const net = full.net orelse return error.MissingNet;
-    try testing.expectEqualStrings("nr_1", net.run);
-    try testing.expectEqualStrings("review", net.name);
-    try testing.expectEqual(NetRunState.failed, net.state);
-    try testing.expectEqualStrings("build", net.transition);
-    try testing.expectEqualStrings("the check failed", net.reason);
 }
 
 // no reference test: Zig wire client coverage of server/src/wire/protocol.zig methods and fields

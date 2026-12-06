@@ -69,11 +69,16 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "plan=ID: another plan." },
     .{ "start", "start{task:string, " ++
         "kind?:\"code\"|\"fix\"|\"review\"|\"investigate\"|\"design\"|\"docs\"|\"integrate\", " ++
-        "agent?:\"worker\"|\"supervisor\", " ++
+        "agent?:\"worker\"|\"supervisor\" (alias), " ++
         "step?:integer, of?:string, scout?|scout_skip?:string, plan?, " ++
         "name?:string (2-5 words), model?, effort?, " ++
-        "worktree?:boolean, lessons?} -> {run:string, text}: starts a worker or supervisor " ++
-        "(tools.worker start); a refusal raises." },
+        "worktree?:boolean, lessons?} -> {run:string, role:string, text}: alias for subagent " ++
+        "start (kind=\"review\" -> reviewer, agent=\"supervisor\" -> orchestrator); " ++
+        "a refusal raises." },
+    .{ "subagent", "subagent.code{} | .fix{} | .investigate{} | .design{} | .docs{} | " ++
+        ".review{of=} | .specialist{name=} | .worker{kind=} | .reviewer{of=} -> " ++
+        "{run:string, role:string, text}: starts a subagent with role derived from the verb. " ++
+        "Management: subagent.list{}, .status{id}, .msg{}, .cancel{id}, .wait{}." },
     .{ "done", "done{status:\"pass\"|\"issues\"|\"blocked\", summary:string, checks?:({cmd, exit}|{n, " ++
         "pass, note?})[], issues?, not_checked?, red_green?} -> {..., line}: your own work " ++
         "ends (report{}); it never closes a step." },
@@ -264,16 +269,6 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "items=true: {{id, topic, title, created, updated, verified, symptom, cause, fix, " ++
         "body, cites, symbols, missing, missing_symbols, stale, needs_trim, path, " ++
         "cites_line}}." },
-    .{ "net", "net{check=TEXT} -> {ok, text, canonical, digest, refusals, receipt}, receipt; " ++
-        "net{start=TEXT, tokens?={PLACE={TOKEN, ...}}} -> " ++
-        "{run, name, digest, state, places, tokens, open, text}; " ++
-        "net{status=RUN} -> {run, state, digest, places, tokens, open, error?, text}; " ++
-        "net{edit=RUN, text=TEXT, base=DIGEST} -> " ++
-        "{ok, run, digest, state, error?, refusals, text}; " ++
-        "net{pause|resume|stop=RUN} -> {run, state, digest, places, tokens, open, text}; " ++
-        "net{step=RUN} -> {run, state, progress, places, tokens, open, text}; " ++
-        "net{drive=RUN} -> {run, state, settled, progress, places, tokens, open, text}; " ++
-        "net{list=true} -> {runs, count, text}." },
     .{ "lesson", "lesson{topic:string, title?:string, symptom:string (problem=), cause:string, " ++
         "fix:string|string[] (rule=), cites?:string[] (\"path\" or \"path:Name\"; files=, " ++
         "paths=), body?:string} -> \"lesson N saved: docs/lessons/<topic>/<slug>.md\". About " ++
@@ -689,14 +684,6 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
                 "scout_skip", "name", "model", "effort", "worktree", "lessons",
             },
             .required = &.{"task"},
-        },
-        .{
-            .fields = &.{ "net", "tokens" },
-            .required = &.{"net"},
-        },
-        .{
-            .fields = &.{ "net_strategy", "tokens" },
-            .required = &.{"net_strategy"},
         },
     } } },
     .{ "step_done", Arguments{ .variants = &.{

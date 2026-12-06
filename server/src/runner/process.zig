@@ -93,7 +93,7 @@ const limit_module = @import("../workers/limit.zig");
 const worker_run_module = @import("../workers/run.zig");
 const resume_note = @import("../workers/resume_note.zig");
 const WorkerRun = worker_run_module.Run;
-const WorkerAgent = worker_run_module.Agent;
+const WorkerRole = worker_run_module.Role;
 const Status = @import("../workers/status.zig");
 const description = @import("../codemode/description.zig");
 const Coordination = @import("coordination.zig");
@@ -237,23 +237,9 @@ fn has_worker_flag(args: []const []const u8) bool {
     return false;
 }
 
-/// The policy role of a run's agent kind.
-fn role_of(agent: WorkerAgent) policy_layers.Role {
-    return switch (agent) {
-        .worker => .worker,
-        .reviewer => .reviewer,
-        .consultant => .consultant,
-    };
-}
-
-/// The coordination role of a run's agent kind: it decides which coordination tools the run
-/// may use.
-fn caller_role_of(agent: WorkerAgent) Coordinator.Role {
-    return switch (agent) {
-        .worker => .worker,
-        .reviewer => .reviewer,
-        .consultant => .consultant,
-    };
+/// The policy role of a run's role.
+fn role_of(role: WorkerRole) policy_layers.Role {
+    return role.policy_layer();
 }
 
 /// Retries on SQLite Busy when opening project.db read-only at worker startup.
@@ -427,13 +413,9 @@ fn open_worker_db(
     return store.open(.project, path_z, mode, &refusal) catch null;
 }
 
-/// The focus role of a run's agent kind: a consultant answers one question and has none.
-fn focus_role_of(agent: WorkerAgent) Focus.Role {
-    return switch (agent) {
-        .worker => .worker,
-        .reviewer => .reviewer,
-        .consultant => .off,
-    };
+/// The focus role of a run's role: a consultant answers one question and has none.
+fn focus_role_of(role: WorkerRole) Focus.Role {
+    return role.focus();
 }
 
 /// The focus state of a worker: the paths its brief and supervisor resume name, and the
@@ -445,7 +427,7 @@ fn worker_focus(
     planner_db: ?planner.Db,
     now_ms: i64,
 ) !Focus {
-    var state: Focus = .init(gpa, focus_role_of(run_row.agent), now_ms);
+    var state: Focus = .init(gpa, focus_role_of(run_row.role), now_ms);
     errdefer state.deinit();
     try state.brief(run_row.task);
     if (run_row.resume_task and run_row.resume_text.len > 0) {
@@ -562,7 +544,7 @@ fn open_coordination(
         .session = session_id,
         .cwd = launch,
         .policy = run_row.policy,
-        .role = caller_role_of(run_row.agent),
+        .role = run_row.role,
         .plan = run_row.plan,
     } else if (oracle_source_of(arena, root, session_id)) |source| .{
         .id = try arena.print("sup:{s}", .{source}),
@@ -596,12 +578,17 @@ fn jobs_running(context: *anyopaque) bool {
     return shells.jobs_running();
 }
 
-/// The prompt role of a runner's agent: a worker run's by its agent kind and target (a
-/// consultant is a worker), else an oracle's or main's.
-fn prompt_role_of(worker_run: ?WorkerRun, oracle: bool) prompt.Role {
+/// The prompt role of a runner's agent: reads the run's canonical role directly
+/// (no re-derivation from `of`), else oracle or main.
+pub fn prompt_role_of(worker_run: ?WorkerRun, oracle: bool) prompt.Role {
     const run_row = worker_run orelse return if (oracle) .oracle else .main;
-    if (run_row.agent == .reviewer or run_row.of.len > 0) return .reviewer;
-    return .worker;
+    return run_row.role.prompt_role();
+}
+
+/// The run output folder shown in the prompt tail: omitted for reviewers because they cannot
+/// write there.
+pub fn prompt_run_dir_of(role: prompt.Role, run_dir: []const u8) []const u8 {
+    return if (role == .reviewer) "" else run_dir;
 }
 
 /// Main's session id when session `session_id` is an oracle; null: it is not, or its
@@ -848,7 +835,7 @@ pub fn run(
     var chain: ?[]const u8 = null;
     if (worker_run) |run_row| {
         if (run_row.security.mode()) |mode| mode_override = mode;
-        role = role_of(run_row.agent);
+        role = role_of(run_row.role);
         if (run_row.policy.len > 0) chain = run_row.policy;
     }
     const policy = try PolicyGate.load_settings(
@@ -1237,7 +1224,7 @@ pub fn run(
             workers.wake = .{ .context = control.context, .wait_fn = wait_fn };
         }
     }
-    if (worker_run) |run_row| if (focus_role_of(run_row.agent) != .off) {
+    if (worker_run) |run_row| if (focus_role_of(run_row.role) != .off) {
         const state = try worker_focus(gpa, arena, run_row, if (coordinated)
             coordination.planner_db
         else
@@ -1328,7 +1315,7 @@ pub fn run(
         .parts = .{
             .cwd = launch,
             .project_root = launch_root,
-            .run_dir = run_folder,
+            .run_dir = prompt_run_dir_of(prompt_role, run_folder),
             .skills = try skill_catalog.prompt(arena, installed_skills),
             .date = (try arena.dupe(u8, session.rfc3339_ms(
                 &date_buffer,
@@ -1368,11 +1355,14 @@ pub fn run(
                     .cwd = root,
                     .session = session_id,
                 } } },
-                .worker => .{ .db = coordination.planner_db, .target = .{ .worker = .{
-                    .id = worker_run.?.id,
-                    .plan = worker_run.?.plan,
-                    .step = worker_run.?.step,
-                } } },
+                .orchestrator, .worker, .specialist => .{
+                    .db = coordination.planner_db,
+                    .target = .{ .worker = .{
+                        .id = worker_run.?.id,
+                        .plan = worker_run.?.plan,
+                        .step = worker_run.?.step,
+                    } },
+                },
                 .reviewer, .consultant, .oracle => null,
             }
         else
@@ -1714,7 +1704,6 @@ pub fn run(
             &.{ &claude_driver, &antigravity_driver, &codex_driver },
             runner.backlog_project(),
         );
-        runner.net_runtime = &session_catalog.codemode.net;
     }
     gate.db = runner.writer.db;
     backend_agent.backend = runner.backend;
@@ -1850,7 +1839,7 @@ pub fn run(
             const start = try start_context.notice(arena, .{
                 .io = io,
                 .cwd = launch,
-                .role = run_row.agent,
+                .role = run_row.role,
                 .gate = gate.agent_gate(),
                 .tools = session_catalog.codemode.catalog.list(),
             }, loaded.stack.get(.project).get(start_context.KEY) orelse "");
@@ -1919,7 +1908,7 @@ pub fn run(
         else if (runner.waits_for_agent()) AGENT_POLL_NS else null;
         // Background bash (including gate{}) can outlive the current model call.
         const shells = session_tools.harness.shells();
-        const commands = runner.command_runs() or runner.net_drive_runs() or
+        const commands = runner.command_runs() or
             (if (shells) |pool| pool.jobs_running() else false);
         if (commands != command_active) {
             try out.print("{{\"jsonrpc\":\"2.0\",\"method\":\"runner/commands\"," ++
@@ -1927,7 +1916,7 @@ pub fn run(
             try out.flush();
             command_active = commands;
         }
-        // A user's shell line or background net drive job runs: poll it.
+        // A user's shell line runs: poll it.
         if (commands)
             timeout = @min(timeout orelse COMMAND_POLL_NS, COMMAND_POLL_NS);
         if (waits) |service| if (service.has_saved_wait()) {
@@ -1959,10 +1948,6 @@ pub fn run(
             else => {},
         };
         runner.command_poll() catch |err| switch (err) {
-            error.OutOfMemory, error.WriteFailed => return err,
-            else => {},
-        };
-        runner.net_drive_poll() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
             else => {},
         };
@@ -2076,6 +2061,10 @@ fn worker_turn_with_control(
             .status = .failed,
             .text = runner.last_text.items,
             .provider_end = runner.last_provider_end,
+            .end_cause = switch (runner.last_failure_kind) {
+                .step_limit => .step_limit,
+                .other => null,
+            },
         },
         // No turn started: the run has no prompt.
         .running => .{ .status = .failed, .text = "the run has no prompt" },
@@ -5875,13 +5864,52 @@ test "runner process: the prompt role: a review run is a reviewer; a consultant 
     const testing = std.testing;
     try testing.expectEqual(prompt.Role.main, prompt_role_of(null, false));
     try testing.expectEqual(prompt.Role.oracle, prompt_role_of(null, true));
-    try testing.expectEqual(prompt.Role.worker, prompt_role_of(.{ .agent = .worker }, false));
-    try testing.expectEqual(prompt.Role.worker, prompt_role_of(.{ .agent = .consultant }, false));
-    try testing.expectEqual(prompt.Role.reviewer, prompt_role_of(.{ .agent = .reviewer }, false));
+    try testing.expectEqual(prompt.Role.worker, prompt_role_of(.{ .role = .worker }, false));
+    try testing.expectEqual(prompt.Role.worker, prompt_role_of(.{ .role = .consultant }, false));
+    try testing.expectEqual(prompt.Role.reviewer, prompt_role_of(.{ .role = .reviewer }, false));
+    try testing.expectEqual(
+        prompt.Role.orchestrator,
+        prompt_role_of(.{ .role = .orchestrator }, false),
+    );
+    try testing.expectEqual(prompt.Role.worker, prompt_role_of(.{ .role = .specialist }, false));
     // Started with of=: a review of that run.
     try testing.expectEqual(
-        prompt.Role.reviewer,
-        prompt_role_of(.{ .agent = .worker, .of = "yw_a" }, false),
+        prompt.Role.worker,
+        prompt_role_of(.{ .role = .worker, .of = "yw_a" }, false),
+    );
+}
+
+test "orch-role red-first: supervisor run gets supervisor prompt role" {
+    const testing = std.testing;
+    try testing.expectEqual(
+        prompt.Role.orchestrator,
+        prompt_role_of(.{ .role = .orchestrator }, false),
+    );
+}
+
+test "orch-role reviewer prompt: omits Run output folder line" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var rev_out: std.Io.Writer.Allocating = .init(gpa);
+    defer rev_out.deinit();
+    const rev_role = prompt_role_of(.{ .role = .reviewer }, false);
+    try prompt.write_tail(&rev_out.writer, .{
+        .cwd = "/tmp/work",
+        .run_dir = prompt_run_dir_of(rev_role, "/tmp/run/out"),
+        .date = "2026-12-06",
+    });
+    try testing.expect(std.mem.find(u8, rev_out.written(), "Run output folder:") == null);
+
+    var worker_out: std.Io.Writer.Allocating = .init(gpa);
+    defer worker_out.deinit();
+    const worker_role = prompt_role_of(.{ .role = .worker }, false);
+    try prompt.write_tail(&worker_out.writer, .{
+        .cwd = "/tmp/work",
+        .run_dir = prompt_run_dir_of(worker_role, "/tmp/run/out"),
+        .date = "2026-12-06",
+    });
+    try testing.expect(
+        std.mem.find(u8, worker_out.written(), "\nRun output folder: /tmp/run/out") != null,
     );
 }
 
@@ -5903,11 +5931,13 @@ test "runner process: the coordination caller has the role of the run's agent; a
         .settings_file = "",
     };
     var system_clock: SystemClock = .init(io);
-    const Agent = @import("../workers/run.zig").Agent;
-    const cases = [_]struct { agent: Agent, role: Coordinator.Role }{
+    const RunRole = @import("../workers/run.zig").Role;
+    const cases = [_]struct { agent: RunRole, role: Coordinator.Role }{
         .{ .agent = .worker, .role = .worker },
         .{ .agent = .reviewer, .role = .reviewer },
         .{ .agent = .consultant, .role = .consultant },
+        .{ .agent = .orchestrator, .role = .orchestrator },
+        .{ .agent = .specialist, .role = .specialist },
     };
     for (cases) |case| {
         var coordination: Coordination = undefined;
@@ -5922,7 +5952,7 @@ test "runner process: the coordination caller has the role of the run's agent; a
             root,
             "yw_1",
             "",
-            .{ .id = "yw_1", .agent = case.agent },
+            .{ .id = "yw_1", .role = case.agent },
             .{ .trusted = null },
         ));
         defer coordination.deinit();
@@ -6027,7 +6057,7 @@ test "runner process: a turn that the wait tool ended writes a wait end line" {
         project_root,
         "yw_1",
         "",
-        .{ .id = "yw_1", .agent = .worker },
+        .{ .id = "yw_1", .role = .worker },
         .{ .trusted = null },
     ));
     defer coordination.deinit();
@@ -8340,7 +8370,7 @@ test "runner process: a worker's focus anchor is its task's first line, after a 
     try testing.expectEqualStrings("Fix src/a.zig.", first.anchor);
     var resumed = try worker_focus(testing.allocator, arena, .{
         .id = "yw_1",
-        .agent = .reviewer,
+        .role = .reviewer,
         .task = "Fix src/a.zig.",
         .resume_text = "Now also lib/b.zig.",
         .resume_task = true,
@@ -8359,7 +8389,7 @@ test "runner process: a worker's focus anchor is its task's first line, after a 
     try testing.expectEqual(1, woken.tokens.items.len);
     try testing.expectEqual(
         Focus.Role.off,
-        focus_role_of(@as(WorkerRun, .{ .id = "yw_2", .agent = .consultant }).agent),
+        focus_role_of(@as(WorkerRun, .{ .id = "yw_2", .role = .consultant }).role),
     );
 }
 
@@ -8370,7 +8400,7 @@ test "runner process: a plan step is the focus anchor, except for a start that r
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -8389,7 +8419,7 @@ test "runner process: a plan step is the focus anchor, except for a start that r
     try testing.expectEqualStrings("Plan P1 step 1: Parse", stepped.anchor);
     var review = try worker_focus(testing.allocator, arena, .{
         .id = "yw_3",
-        .agent = .reviewer,
+        .role = .reviewer,
         .task = "Review yw_2.",
         .of = "yw_2",
         .plan = 1,
@@ -8408,7 +8438,7 @@ test "runner process: a run row's anchor is the focus anchor, clipped at a chara
     const arena = arena_state.allocator();
     var named = try worker_focus(testing.allocator, arena, .{
         .id = "yw_r",
-        .agent = .reviewer,
+        .role = .reviewer,
         .task = "Risk review of worker yw_c's change: an independent review.",
         .anchor = " Risk review of yw_c: security: src/policy.zig ",
     }, null, 0);
@@ -8598,7 +8628,7 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
     }, "{\"signatures\":{\"reviewer\":[\"read_link\"]}}");
     const review_notice = try worker_start_notice(arena, review_task, .{
         .id = "yw_review",
-        .agent = .reviewer,
+        .role = .reviewer,
         .of = "yw_1",
         .task = review_task,
         .scout_seed = seed.text,
@@ -8952,7 +8982,7 @@ test "runner process: consult first input carries handoff and only full restores
     for ([_]bool{ false, true }) |full| {
         const consultant: WorkerRun = .{
             .id = if (full) "yw_full" else "yw_handoff",
-            .agent = .consultant,
+            .role = .consultant,
             .task = if (full)
                 "Your context above is the caller's own context up to this question.\n\n" ++
                     "Question:\nWhich bell?\n\nHandoff from the caller:\nCheck the runner."
@@ -9997,7 +10027,7 @@ test "runner process: guide bytes match the receiver captures" {
     const Body = struct { messages: []const Message };
     for (cases) |case| {
         var rig: CoordinationRig = undefined;
-        try rig.init(.{ .id = "s_guide", .agent = .worker });
+        try rig.init(.{ .id = "s_guide", .role = .worker });
         defer rig.deinit();
         rig.coordination.coordinator.caller.role = .main;
         if (case.checks.len > 0) try rig.tmp.dir.writeFile(testing.io, .{
@@ -10064,7 +10094,7 @@ test "runner process: guide skips the bash of the git and stacks helpers" {
     const Body = struct { messages: []const Message };
     for (cases) |case| {
         var rig: CoordinationRig = undefined;
-        try rig.init(.{ .id = "s_guide", .agent = .worker });
+        try rig.init(.{ .id = "s_guide", .role = .worker });
         defer rig.deinit();
         rig.coordination.coordinator.caller.role = .main;
         rig.bash = "/bin/bash";
@@ -10112,7 +10142,7 @@ test "runner process: store and load share values across scripts in only one ses
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var first: CoordinationRig = undefined;
-    try first.init(.{ .id = "yw_1", .agent = .worker });
+    try first.init(.{ .id = "yw_1", .role = .worker });
     defer first.deinit();
     var results: [3]CoordinationRig.Output = undefined;
     try first.run_scripts(&.{
@@ -10125,7 +10155,7 @@ test "runner process: store and load share values across scripts in only one ses
     try testing.expectEqualStrings("42", results[2].text);
 
     var second: CoordinationRig = undefined;
-    try second.init(.{ .id = "yw_2", .agent = .worker });
+    try second.init(.{ .id = "yw_2", .role = .worker });
     defer second.deinit();
     const separate = try second.run("return tostring(load('k'))");
     try testing.expectEqualStrings("nil", separate.text);
@@ -10135,7 +10165,7 @@ test "runner process: the nested catalog refuses recursive codemode" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const result = try rig.run(
         \\local args = {code='tools.write{path="recursive.txt", content="ran"}'}
@@ -10159,7 +10189,7 @@ test "runner process: streamed cleanup after an uncaught error runs once" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const script =
         \\local runs = 0
@@ -10192,7 +10222,7 @@ test "runner process: streamed cleanup bash reports its tree change" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     rig.bash = "/bin/bash";
     // The test temp dir is inside the build tree, which git ignores. Give the fixture
@@ -10230,7 +10260,7 @@ test "runner process: streamed outcome stop skips the next write and runs cleanu
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     rig.bash = "/bin/bash";
     // A read error raises. A structured Bash exit returns an unread failed outcome.
@@ -10269,7 +10299,7 @@ test "runner process: an empty table in a coordination helper gives the referenc
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const SCRIPT =
         \\local function e(f, a) local _, err = pcall(f, a) return tostring(err) end
@@ -10648,7 +10678,7 @@ test "runner process: claim{} in a worker's codemode call claims through kv bus,
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const arena = rig.arena_state.allocator();
     const root = rig.root;
@@ -10711,7 +10741,7 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
     const testing = std.testing;
     const gpa = testing.allocator;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const db = rig.coordination.db;
     // The worker's row names its parent; yw_2 asked the worker call 1.
@@ -10793,7 +10823,7 @@ test "runner process: native worker and msg report intent and field errors" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const output = try rig.run(
         \\local out = {}
@@ -10852,7 +10882,7 @@ test "typed worker wait: a named end has typed data and keeps two nested calls" 
     const testing = std.testing;
     const gpa = testing.allocator;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const db = rig.coordination.db;
     try worker_db.run_put(db, gpa, &.{
@@ -11099,7 +11129,7 @@ test "runner process: native worker wait failures name the worker tool" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const output = try rig.run(
         \\local first = tools.wait{mail=true, seconds=0}
@@ -11123,7 +11153,7 @@ test "runner process: transcript refuses fractional limits and table filters wit
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const path = try std.fs.path.join(rig.arena_state.allocator(), &.{ rig.base, "session.db" });
     var conversation = try sqlite.Db.open(
@@ -11170,7 +11200,7 @@ test "runner process: native msg reads only the caller's unread mail" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const db = rig.coordination.db;
     _ = try worker_db.mail_send(db, .{
@@ -11206,7 +11236,7 @@ test "runner process: msg refuses unresolved recipients and foreign replies in c
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const db = rig.coordination.db;
     const asked = try worker_db.mail_send(
@@ -11249,7 +11279,7 @@ test "runner process: plan{}, start{}, review{} and close{} in a worker's codemo
     const testing = std.testing;
     const gpa = testing.allocator;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     // The worker's own work is step 2 of the plan it creates (P1).
     try worker_db.run_put(
@@ -11304,7 +11334,7 @@ test "runner process: plan{}, start{}, review{} and close{} in a worker's codemo
             "  8,close,ok,-"), output.text);
 
     var reviewer: CoordinationRig = undefined;
-    try reviewer.init(.{ .id = "yw_r", .agent = .reviewer });
+    try reviewer.init(.{ .id = "yw_r", .role = .reviewer });
     defer reviewer.deinit();
     const refused = try reviewer.run("local _, e = pcall(start, {task='x', name='y'}) return e");
     try testing.expectEqualStrings("start refused: a reviewer starts no workers; it reviews and " ++
@@ -11316,7 +11346,7 @@ test "runner process: plan helper names missing plans before it changes selectio
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const result = try rig.run(
         \\assert(tostring(plan{}) == 'This project has no open plan.')
@@ -11350,7 +11380,7 @@ test "runner process: plan accepts string steps and names unfinished dependencie
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const created = try rig.run(
         "local p = plan{title='short', plan=3, " ++
@@ -11371,7 +11401,7 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
     const testing = std.testing;
     const gpa = testing.allocator;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const db = rig.coordination.db;
     try worker_db.run_put(
@@ -11461,7 +11491,7 @@ test "reference: typed worker wait respects inbox priority" {
     };
     for (cases) |case| {
         var rig: CoordinationRig = undefined;
-        try rig.init(.{ .id = "sup1", .agent = .worker });
+        try rig.init(.{ .id = "sup1", .role = .worker });
         defer rig.deinit();
         const db = rig.coordination.db;
         for ([_][]const u8{ "kid", "kid2" }) |id| {
@@ -11500,7 +11530,7 @@ test "reference: typed worker wait respects inbox priority" {
         try testing.expect(std.mem.find(u8, output.text, state) != null);
     }
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "sup1", .agent = .worker });
+    try rig.init(.{ .id = "sup1", .role = .worker });
     defer rig.deinit();
     const unknown = try rig.run("wait_workers{ids={'missing'},seconds=1}");
     try testing.expect(unknown.failed);
@@ -11514,7 +11544,7 @@ test "codemode reference: mail poll return values" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const output = try rig.run(
         \\local x,y=wait_mail{timeout=0}; text(tostring(x)); text(tostring(y))
@@ -11533,7 +11563,7 @@ test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a wo
     const testing = std.testing;
     const gpa = testing.allocator;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const db = rig.coordination.db;
     try worker_db.run_put(
@@ -11589,7 +11619,7 @@ test "runner process: coordination refuses invalid close, worker and wait fields
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const output = try rig.run(
         \\local function refused(helper, args, want)
@@ -11615,7 +11645,7 @@ test "runner process: worker filters give the reason for an invalid tree or stat
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const output = try rig.run(
         \\local function refused(helper, args, want)
@@ -11641,7 +11671,7 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
     const testing = std.testing;
     const gpa = testing.allocator;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     // No host serves the requests here: the cancel request row is written, then the wait ends.
     rig.coordination.reply_timeout_ms = 100;
@@ -11720,7 +11750,7 @@ test "runner process: done{} in a worker's codemode call checks the result as re
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     // A `.git` file that names no repository stops git at the test folder: git reads no facts,
     // so the result does not depend on whether the checkout around the folder is clean.
@@ -11771,7 +11801,7 @@ test "runner process: done{} in a worker's codemode call checks the result as re
     try testing.expect(!try statement.step());
 
     var main: CoordinationRig = undefined;
-    try main.init(.{ .id = "yw_m", .agent = .worker });
+    try main.init(.{ .id = "yw_m", .role = .worker });
     defer main.deinit();
     main.coordination.coordinator.caller.role = .main;
     const main_output = try main.run(
@@ -11786,7 +11816,7 @@ test "runner process: report{} in a worker's codemode call files the result as d
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     // No host serves the requests here: the report request row is written, then the wait ends.
     rig.coordination.reply_timeout_ms = 100;
@@ -12114,7 +12144,7 @@ test "runner process: case 35 control refusals and the worker brief" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     try worker_db.run_put(rig.coordination.db, std.testing.allocator, &.{
         .id = "yw_1",
@@ -12154,7 +12184,7 @@ test "runner process: a helper call with computed arguments meets the policy whe
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     rig.policy = "{\"rules\":[{\"deny\":\"spawn * model=p/denied *\"}," ++
         "{\"deny\":\"signal yw_a\"}]}";
@@ -12237,7 +12267,7 @@ test "runner process: plan_create, decision, step_done and decide meet the polic
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     try worker_db.run_put(rig.coordination.db, testing.allocator, &.{
         .id = "yw_1",
@@ -12329,7 +12359,7 @@ test "ledger Lua owner: only the worker timer wait ends the turn" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_lua_wait", .agent = .worker });
+    try rig.init(.{ .id = "yw_lua_wait", .role = .worker });
     defer rig.deinit();
     const worker = try rig.run("return tools.wait{[\"for\"]=\"timer\",seconds=5}");
     errdefer std.debug.print("worker wait:\n{s}\n", .{worker.text});
@@ -12337,7 +12367,7 @@ test "ledger Lua owner: only the worker timer wait ends the turn" {
     try testing.expect(std.mem.find(u8, worker.text, "Waiting") != null);
     try testing.expect(rig.coordination.turn_wait() != null);
     var supervisor_rig: CoordinationRig = undefined;
-    try supervisor_rig.init(.{ .id = "sup:s1", .agent = .worker });
+    try supervisor_rig.init(.{ .id = "sup:s1", .role = .worker });
     defer supervisor_rig.deinit();
     supervisor_rig.coordination.coordinator.caller.role = .main;
     const supervisor = try supervisor_rig.run(
@@ -12354,7 +12384,7 @@ test "runner process: a worker records a plan decision, reads prior answers and 
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const arena = rig.arena_state.allocator();
     const now = rig.coordination.clock.wall_ms();
@@ -12453,7 +12483,7 @@ test "runner process: decisions locators read bounded UTF-8 pages only in the ca
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    try rig.init(.{ .id = "yw_1", .role = .worker });
     defer rig.deinit();
     const arena = rig.arena_state.allocator();
     const db = rig.coordination.ymir_db.?;
