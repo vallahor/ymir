@@ -3041,9 +3041,20 @@ pub fn patch_workflow(
         .ok => {},
     }
 
+    const old_code = try gpa.dupe(u8, scheduler.actor.get(index).workflow_code);
+    defer gpa.free(old_code);
+
     try scheduler.actor.get(index).set(gpa, "workflow_code", new_code);
+    scheduler.send(.{ .@"resume" = .{ .run = index, .text = "patch" } }) catch |err| {
+        scheduler.actor.get(index).set(gpa, "workflow_code", old_code) catch |restore_err| {
+            std.log.warn("workers: restore workflow_code failed: {t}", .{restore_err});
+        };
+        scheduler.persist(index) catch |persist_err| {
+            std.log.warn("workers: restore workflow_code persist failed: {t}", .{persist_err});
+        };
+        return err;
+    };
     try scheduler.persist(index);
-    try scheduler.send(.{ .@"resume" = .{ .run = index, .text = "patch" } });
     return null;
 }
 

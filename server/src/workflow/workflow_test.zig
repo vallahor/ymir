@@ -1230,3 +1230,57 @@ test "workflow W3.9: golden texts for workflow tool, codemode helper, decide, an
         short_reply.@"error",
     );
 }
+
+test "workflow W3.10: patch_workflow leaves workflow_code unchanged when resume is refused" {
+    const cleanup_module = @import("../workers/cleanup.zig");
+    const Pool = @import("../loop/pool.zig");
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_000000000000003b";
+    const old_code = "error(\"stopped\")";
+    const wf = try make_workflow(owner, "sup:s1", "patch-atomic", old_code);
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
+
+    const NoopExec = struct {
+        fn submit(_: *anyopaque, _: Pool.Job) error{ QueueFull, Stopping }!void {}
+    };
+    var noop: NoopExec = .{};
+    var cleaner = try cleanup_module.Cleaner.init(
+        gpa,
+        testing.io,
+        .{ .context = &noop, .submit_fn = NoopExec.submit },
+        ".",
+        100,
+    );
+    defer cleaner.deinit();
+    cleaner.jobs[0] = .{ .used = true, .index = wf_idx, .phase = .check };
+    s.options.cleaner = &cleaner;
+
+    // First resume is held while the cleanup check runs; a second resume returns CleanupBusy.
+    try s.send(.{ .@"resume" = .{ .run = wf_idx, .text = "held" } });
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const reply = try send_patch_request(
+        &s,
+        rig.t.db,
+        arena.allocator(),
+        "sup:s1",
+        owner,
+        "return \"patched\"",
+        10_500,
+    );
+    try testing.expect(!reply.ok);
+    try testing.expectEqualStrings(Scheduler.CLEANUP_BUSY, reply.@"error");
+
+    // Neither memory nor persisted DB should retain the new code.
+    try testing.expectEqualStrings(old_code, s.actor.get(wf_idx).workflow_code);
+    const db_row = (try workers_db.run_get(rig.t.db, arena.allocator(), owner)).?;
+    try testing.expectEqualStrings(old_code, db_row.workflow_code);
+}
