@@ -9854,6 +9854,54 @@ fn path_inside_workspace(resolved_target: []const u8, resolved_workspace: []cons
     return paths.is_inside(.native, resolved_target, resolved_workspace);
 }
 
+fn strip_workspace_prefix(path_str: []const u8, root: []const u8) ?[]const u8 {
+    if (root.len == 0 or !std.fs.path.isAbsolute(root)) return null;
+    var end = root.len;
+    while (end > 0 and std.fs.path.isSep(root[end - 1])) : (end -= 1) {}
+    if (end == 0) {
+        return if (path_str.len > 0 and std.fs.path.isSep(path_str[0])) path_str else null;
+    }
+    const prefix = root[0..end];
+    if (!std.mem.startsWith(u8, path_str, prefix)) return null;
+    if (path_str.len == prefix.len) return "";
+    if (!std.fs.path.isSep(path_str[prefix.len])) return null;
+    return path_str[prefix.len + 1 ..];
+}
+
+fn lexical_suffix_stays_inside(suffix: []const u8) bool {
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < suffix.len) {
+        while (i < suffix.len and std.fs.path.isSep(suffix[i])) : (i += 1) {}
+        const seg_start = i;
+        while (i < suffix.len and !std.fs.path.isSep(suffix[i])) : (i += 1) {}
+        if (i == seg_start) break;
+        const seg = suffix[seg_start..i];
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (depth == 0) return false;
+            depth -= 1;
+        } else {
+            depth += 1;
+        }
+    }
+    return true;
+}
+
+fn path_lexically_inside_workspace(
+    path_str: []const u8,
+    workspace: []const u8,
+    real_ws: []const u8,
+) bool {
+    const suffix = if (std.fs.path.isAbsolute(path_str))
+        strip_workspace_prefix(path_str, real_ws) orelse
+            strip_workspace_prefix(path_str, workspace) orelse
+            return false
+    else
+        path_str;
+    return lexical_suffix_stays_inside(suffix);
+}
+
 fn read_workflow_file(
     coordination: *Coordination,
     arena: Allocator,
@@ -9877,6 +9925,9 @@ fn read_workflow_file(
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .err = .{ .unresolvable = .{ .path = path_str, .err = err } } },
     };
+    if (!path_lexically_inside_workspace(path_str, workspace, real_ws)) {
+        return .{ .err = .{ .outside = path_str } };
+    }
     const joined = if (std.fs.path.isAbsolute(path_str))
         path_str
     else
@@ -19580,9 +19631,8 @@ test "runner coordination: workflow.run B2 outside missing hides metadata" {
     try testing.expect(res_exists == .err and res_exists.err == .outside);
     try testing.expectEqualStrings(out_exists, res_exists.err.outside);
     const res_out = try read_workflow_file(&coordination, arena, out_missing);
-    try testing.expect(res_out == .err and res_out.err == .unresolvable);
-    try testing.expectEqual(error.FileNotFound, res_out.err.unresolvable.err);
-    try testing.expectEqualStrings(out_missing, res_out.err.unresolvable.path);
+    try testing.expect(res_out == .err and res_out.err == .outside);
+    try testing.expectEqualStrings(out_missing, res_out.err.outside);
     const res_in = try read_workflow_file(&coordination, arena, "missing_in.lua");
     try testing.expect(res_in == .err and res_in.err == .unresolvable);
     try testing.expectEqual(error.FileNotFound, res_in.err.unresolvable.err);
@@ -19713,8 +19763,8 @@ test "runner coordination: workflow.run B2 unresolvable hides metadata" {
     try testing.expectEqual(error.SymLinkLoop, res_loop.err.unresolvable.err);
 
     const res_fold = try read_workflow_file(&coordination, arena, abs_fold);
-    try testing.expect(res_fold == .err and res_fold.err == .unresolvable);
-    try testing.expectEqualStrings(abs_fold, res_fold.err.unresolvable.path);
+    try testing.expect(res_fold == .err and res_fold.err == .outside);
+    try testing.expectEqualStrings(abs_fold, res_fold.err.outside);
 
     const res_out_dir_missing = try read_workflow_file(&coordination, arena, "out_dir/missing.lua");
     try testing.expect(res_out_dir_missing == .err and res_out_dir_missing.err == .unresolvable);
@@ -19739,6 +19789,128 @@ test "runner coordination: workflow.run B2 unresolvable hides metadata" {
     try testing.expect(res_dir == .err and res_dir.err == .cannot_read);
     try testing.expectEqual(error.IsDir, res_dir.err.cannot_read.err);
     try testing.expectEqualStrings("sub", res_dir.err.cannot_read.path);
+
+    const runs = try db_module.run_load_all(coordination.db, arena);
+    try testing.expectEqual(@as(usize, 0), runs.len);
+}
+
+test "runner coordination: workflow.run N1 lexical escape rejected before OS lookup" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+
+    try tmp.dir.createDirPath(io, "ws/sub");
+    try tmp.dir.createDirPath(io, "existing_outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/in.lua", .data = "return 'in'" });
+
+    const ws = try std.fs.path.join(gpa, &.{ base, "ws" });
+    defer gpa.free(ws);
+    const project_db = try std.fs.path.joinZ(gpa, &.{ base, "project.db" });
+    defer gpa.free(project_db);
+    const planner_db = try std.fs.path.joinZ(gpa, &.{ base, "planner.db" });
+    defer gpa.free(planner_db);
+
+    var clock: clock_module.FakeClock = .{ .wall = 44_000 };
+    const policy = try policy_check.Policy.load(gpa, &.{}, .{
+        .home = base,
+        .project = ws,
+        .workspace = ws,
+    });
+    var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
+    defer gate.deinit();
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .root = ws,
+        .caller = .{ .id = "sup:s_n1", .session = "s_n1", .cwd = ws },
+        .reply_timeout_ms = 500,
+    });
+    defer coordination.deinit();
+    coordination.policy_gate = &gate;
+
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+
+    const abs_bounce_existing = try std.fs.path.join(
+        arena,
+        &.{ ws, "..", "existing_outside", "..", "ws", "in.lua" },
+    );
+    const abs_bounce_missing = try std.fs.path.join(
+        arena,
+        &.{ ws, "..", "missing_outside", "..", "ws", "in.lua" },
+    );
+    const abs_outside_bounce = try std.fs.path.join(
+        arena,
+        &.{ "/", "outside", "..", "etc", "passwd" },
+    );
+
+    const escape_cases = [_][]const u8{
+        "../existing_outside/../ws/in.lua",
+        "../missing_outside/../ws/in.lua",
+        "sub/../../existing_outside/../ws/in.lua",
+        "sub/../../missing_outside/../ws/in.lua",
+        abs_bounce_existing,
+        abs_bounce_missing,
+        abs_outside_bounce,
+    };
+
+    for (escape_cases) |path| {
+        const res = try read_workflow_file(&coordination, arena, path);
+        try testing.expect(res == .err and res.err == .outside);
+        try testing.expectEqualStrings(path, res.err.outside);
+
+        const expected = try arena.print(
+            "workflow.run: path must be a readable file inside the workspace: {s}",
+            .{path},
+        );
+        const formatted = try res.err.format(arena);
+        try testing.expectEqualStrings(expected, formatted);
+
+        const args = try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .action = "run", .path = path },
+            .{},
+        );
+        const r = try coordination.workflow_call(arena, args);
+        try testing.expect(r.failed);
+        try testing.expectEqualStrings(expected, r.text);
+    }
+
+    // Valid internal traversal stays allowed and returns file contents.
+    const abs_internal = try std.fs.path.join(arena, &.{ ws, "sub", "..", "in.lua" });
+    const internal_cases = [_][]const u8{
+        "sub/../in.lua",
+        "./sub/./../in.lua",
+        abs_internal,
+    };
+    for (internal_cases) |path| {
+        const res = try read_workflow_file(&coordination, arena, path);
+        try testing.expect(res == .ok);
+        try testing.expectEqualStrings("return 'in'", res.ok);
+    }
+
+    // Symlinked workspace root (e.g. /var -> /private/var): alias prefix allowed for inside,
+    // rejected lexically on bouncing traversal.
+    try tmp.dir.symLink(io, "ws", "ws_link", .{});
+    const ws_link = try std.fs.path.join(arena, &.{ base, "ws_link" });
+    coordination.coordinator.caller.cwd = ws_link;
+    const link_ok = try std.fs.path.join(arena, &.{ ws_link, "sub", "..", "in.lua" });
+    const res_link_ok = try read_workflow_file(&coordination, arena, link_ok);
+    try testing.expect(res_link_ok == .ok);
+    try testing.expectEqualStrings("return 'in'", res_link_ok.ok);
+    const link_bounce = try std.fs.path.join(
+        arena,
+        &.{ ws_link, "..", "existing_outside", "..", "ws", "in.lua" },
+    );
+    const res_link_bounce = try read_workflow_file(&coordination, arena, link_bounce);
+    try testing.expect(res_link_bounce == .err and res_link_bounce.err == .outside);
+    try testing.expectEqualStrings(link_bounce, res_link_bounce.err.outside);
 
     const runs = try db_module.run_load_all(coordination.db, arena);
     try testing.expectEqual(@as(usize, 0), runs.len);
