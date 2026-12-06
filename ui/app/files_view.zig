@@ -827,12 +827,29 @@ fn draw_preview(
 
 fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
     const list = try ctx.make_id(@src(), .none);
-    const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(list)
-        .tag("file_source").flex_col().size_full().overflow_hidden().bg(.code));
-    if (!ctx.previous_ids.contains(list)) ctx.refresh(@src());
     const g: diff_body.Geometry = .of(ctx, font);
     const height = if (ctx.box_of(list)) |box| box.height else ctx.metrics.size.height;
     const count: u32 = if (files.lines.items.len > 1) @intCast(files.lines.items.len - 1) else 0;
+    // The rows end above the sideways bar's band: the bar never covers row text.
+    const rows_end = @max(g.pitch, height - kit.OverlayBar.band_height(ctx));
+    const visible_rows: u32 = @intFromFloat(@min(
+        VISIBLE_ROWS_MAX,
+        @max(1, @floor(rows_end / g.pitch)),
+    ));
+    const has_vbar = ctx.metrics.unit == .pixel and count > visible_rows;
+    const vbar_gutter: f32 = if (has_vbar) ymui.scroll.VerticalBar.gutter_width(ctx) else 0;
+    const list_open = elements.open(ctx);
+    const list_box = div().with_id(list).tag("file_source").size_full().overflow_hidden().bg(.code);
+    const column = try list_open.begin_and_close(ctx, if (has_vbar)
+        list_box.flex_row()
+    else
+        list_box.flex_col());
+    const content: ?elements.Tree = if (has_vbar)
+        try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .flex_col().w(.grow).h(.grow).overflow_hidden())
+    else
+        null;
+    if (!ctx.previous_ids.contains(list)) ctx.refresh(@src());
     const digits: u8 = if (count > 0) @intCast(std.math.log10_int(count) + 1) else 1;
     const code_x = g.gutter(digits) + g.separator + g.text_pad;
     const bar_id = try ctx.make_id(@src(), .none);
@@ -842,19 +859,25 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
         target.clip orelse target.box
     else
         .{};
+    const hbar_box: ymui.metrics.Rect = .{
+        .x = visible.x,
+        .y = visible.y,
+        .width = @max(0, visible.width - vbar_gutter),
+        .height = visible.height,
+    };
     var bar: kit.OverlayBar = .{
         .offset = files.scroll_x,
-        .view_width = @max(0, visible.width - code_x),
+        .view_width = @max(0, hbar_box.width - code_x),
         .content_width = @as(f32, @floatFromInt(files.widest)) * g.advance,
     };
     if (list_target) |target| {
         bar.wheel(ctx, target);
-        kit.OverlayBar.drag(&files.bar_grab, ctx, bar_id, visible, &bar);
+        kit.OverlayBar.drag(&files.bar_grab, ctx, bar_id, hbar_box, &bar);
     }
     bar.clamp_offset(bar.offset);
     files.scroll_x = bar.offset;
 
-    try files.body.draw_selection(ctx, list, g);
+    try files.body.draw_selection(ctx, if (content) |c| c.id else list, g);
     files.body.input_file(
         ctx,
         list,
@@ -882,12 +905,6 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
         files.pulse_pending = false;
     }
     const pulse = try ymui.animation.animation_value(ctx, @src(), list, 0) orelse 0;
-    // The rows end above the sideways bar's band: the bar never covers row text.
-    const rows_end = @max(g.pitch, height - kit.OverlayBar.band_height(ctx));
-    const visible_rows: u32 = @intFromFloat(@min(
-        VISIBLE_ROWS_MAX,
-        @max(1, @floor(rows_end / g.pitch)),
-    ));
     if (files.find.take()) |hit| {
         const above: u32 = @intFromFloat(@max(0, @floor(rows_end / (3 * g.pitch))));
         files.body.first = hit.row -| above;
@@ -942,9 +959,15 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
         drawn += 1;
     }
     try files.body.draw_hover_plus(ctx, list, g);
+    if (content) |c| c.end(ctx);
+    if (vbar_gutter > 0) {
+        var gutter_tree = elements.open(ctx);
+        defer gutter_tree.close();
+        try gutter_tree.lower(ctx, div().at(@src()).w(.{ .fixed = vbar_gutter }).h(.grow));
+    }
     if (list_target) |target| {
-        try kit.OverlayBar.draw(ctx, bar_id, "file_hbar", visible, ctx.hovered(target), bar);
-        if (count > visible_rows) {
+        try kit.OverlayBar.draw(ctx, bar_id, "file_hbar", hbar_box, ctx.hovered(target), bar);
+        if (has_vbar) {
             try ymui.scroll.VerticalBar.draw(ctx, vbar_id, "file_vbar", visible, .{
                 .offset = @floatFromInt(files.body.first),
                 .view_height = @floatFromInt(visible_rows),
@@ -1311,4 +1334,57 @@ test "files view menu: Escape and a click outside close it" {
         try testing.expect(files.menu == null);
         try testing.expect(ctx.find_tag("files_menu") == null);
     }
+}
+
+test "files vbar: source lines and clip stay clear of the vertical scrollbar" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 240 }, 1));
+    defer t.deinit();
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    files.receive(&.{"tall.txt"});
+    try testing.expect(files.open(.{ .path = "tall.txt" }));
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    const wide: [160]u8 = @splat('x');
+    for (0..40) |_| {
+        try buf.appendSlice(gpa, "LINE_");
+        try buf.appendSlice(gpa, &wide);
+        try buf.append(gpa, '\n');
+    }
+    try files.receive_source(gpa, buf.items, buf.items.len, &.{});
+    const Screen = struct {
+        files: *Files,
+        pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+            try self.files.draw(gpa, c, 500, .{ .font = 0, .focused = true, .composer = .none });
+        }
+    };
+    var screen: Screen = .{ .files = &files };
+    _ = try t.settle(ctx, &screen);
+    const frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+    const vbar = ctx.box_of(ctx.find_tag("file_vbar") orelse return error.MissingVbar).?;
+    const line_box = ctx.box_of(ctx.find_tag("file_line_0") orelse return error.MissingLine).?;
+    try testing.expect(line_box.x + line_box.width <= vbar.x);
+    // Scissor active when drawing the code text must clip before the vertical bar.
+    var active_clip: ymui.metrics.Rect = .{};
+    var saw_code = false;
+    for (frame.commands) |cmd| switch (cmd.kind) {
+        .scissor_start => active_clip = cmd.box,
+        .text => |txt| {
+            const shown = frame.text[txt.text.start..][0..txt.text.len];
+            if (std.mem.startsWith(u8, shown, "LINE_")) {
+                saw_code = true;
+                const clipped_right = @min(
+                    cmd.box.x + cmd.box.width,
+                    active_clip.x + active_clip.width,
+                );
+                try testing.expect(clipped_right <= vbar.x);
+            }
+        },
+        else => {},
+    };
+    try testing.expect(saw_code);
 }

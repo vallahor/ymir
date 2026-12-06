@@ -186,7 +186,7 @@ test "ymui list: pixels record unequal rows and reveal the last row" {
     };
     try probe.settle();
     try equal(metrics.Rect{ .width = 240, .height = 84 }, probe.box("list"));
-    try equal(metrics.Rect{ .y = 24, .width = 240, .height = 35 }, probe.box("apple"));
+    try equal(metrics.Rect{ .y = 24, .width = 224, .height = 35 }, probe.box("apple"));
     try equal(59, probe.box("apricot").y);
     try equal(83, probe.box("banana").y);
     try expect(std.mem.find(u8, probe.recorder.recorded(), "240x84") != null);

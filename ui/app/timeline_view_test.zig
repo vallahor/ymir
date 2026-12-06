@@ -6274,3 +6274,37 @@ test "tool row marker: nested tool call draws Icon.dot, not circle_dot" {
     try testing.expect(saw_dot);
     try testing.expect(!saw_circle_dot);
 }
+
+test "timeline vbar: wrapped text stays clear of the vertical scrollbar" {
+    const para =
+        "The vertical scrollbar must stay cleanly to the right of every wrapped paragraph " ++
+        "so that trailing glyphs never sit underneath the scrollbar track or thumb. ";
+    const body =
+        para ++ para ++ "\n\n" ++ para ++ para ++ "\n\n" ++
+        para ++ para ++ "\n\n" ++ para ++ para ++ "\n\n" ++
+        para ++ para ++ "\n\n" ++ para ++ para;
+    for ([_][2]f32{ .{ 1280, 500 }, .{ 420, 400 } }) |dims| {
+        var f = try MarkdownFrame.init(body);
+        defer f.deinit();
+        f.renderer.deinit();
+        f.renderer = .init(gpa, .pixels(.{ .width = dims[0], .height = dims[1] }, 1));
+        f.lines = @intFromFloat(@floor(dims[1] / 20));
+        _ = try f.frame();
+        _ = try f.frame();
+        const list_id = f.ctx.find_tag("timeline") orelse return error.TagNotFound;
+        const list_box = f.ctx.box_of(list_id) orelse return error.BoxNotFound;
+        const thumb_id = f.ctx.find_tag("vbar_thumb") orelse return error.MissingVbar;
+        const thumb_box = f.ctx.box_of(thumb_id) orelse return error.BoxNotFound;
+        // Grab hit box starts 3 logical px left of the thumb (VBAR_W=12, thumb=6, inset=3).
+        const grab_left = thumb_box.x - 3;
+        var saw_text = false;
+        for (f.ctx.commands.items) |cmd| {
+            if (cmd.kind != .text) continue;
+            if (cmd.box.x < list_box.x or cmd.box.y < list_box.y) continue;
+            if (cmd.box.y >= list_box.y + list_box.height) continue;
+            saw_text = true;
+            try testing.expect(cmd.box.x + cmd.box.width <= grab_left);
+        }
+        try testing.expect(saw_text);
+    }
+}

@@ -1549,8 +1549,9 @@ const ScrollThumbView = struct {
     pub fn render(view: *ScrollThumbView, _: *elements.Window, _: *Cx) Element {
         var box = div().tag("scroll_box").flex_col().w(.{ .fixed = 200 }).h(.{ .fixed = 80 })
             .overflow_y_scroll();
-        for (0..view.rows) |_| {
-            box = box.child(div().w(.grow).h(.{ .fixed = 20 }).child(text("row")));
+        for (0..view.rows) |i| {
+            const row = div().w(.grow).h(.{ .fixed = 20 }).child(text("row"));
+            box = box.child(if (i == 0) row.tag("scroll_row_0") else row);
         }
         return div().size_full().child(box);
     }
@@ -1567,11 +1568,16 @@ test "elements: overflow_y_scroll draws a vertical thumb when content overflows"
     try expect(std.mem.find(u8, t.recorded(), " tag=vbar_thumb\n") != null);
     const area = ctx.box_of(ctx.find_tag("scroll_box").?).?;
     const thumb_box = ctx.box_of(ctx.find_tag("vbar_thumb").?).?;
+    const row_box = ctx.box_of(ctx.find_tag("scroll_row_0").?).?;
     try expect(thumb_box.x >= area.x and thumb_box.x + thumb_box.width <= area.x + area.width);
     try expect(thumb_box.height > 0 and thumb_box.height < area.height);
-    // When content fits in the viewport, no vertical thumb is drawn.
+    try expect(row_box.x + row_box.width <= thumb_box.x - 3);
+    // When content fits in the viewport, no vertical thumb is drawn and rows fill the width.
     view.rows = 2;
     _ = try t.settle(ctx, root);
     _ = try t.settle(ctx, root);
     try expect(std.mem.find(u8, t.recorded(), " tag=vbar_thumb\n") == null);
+    const full_area = ctx.box_of(ctx.find_tag("scroll_box").?).?;
+    const full_row = ctx.box_of(ctx.find_tag("scroll_row_0").?).?;
+    try expect_equal(full_area.width, full_row.width);
 }

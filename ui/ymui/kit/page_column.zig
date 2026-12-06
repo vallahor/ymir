@@ -146,6 +146,15 @@ pub fn begin(column: PageColumn, ctx: *Context, src: Source) Error!Id {
     }
     const margin = m.px_u16(24, 1);
     state.offset = std.math.clamp(state.offset, 0, @max(0, content_height - view_height));
+    const vbar: scroll.VerticalBar = .{
+        .offset = state.offset,
+        .view_height = view_height,
+        .content_height = content_height,
+    };
+    const right_margin = if (options.scrolls and m.unit == .pixel and vbar.needs_scrollbar())
+        @max(margin, scroll.VerticalBar.gutter_px(ctx))
+    else
+        margin;
     try element.box_open_exact(ctx, viewport, .{
         .tag = options.tag,
         .direction = .column,
@@ -154,20 +163,16 @@ pub fn begin(column: PageColumn, ctx: *Context, src: Source) Error!Id {
         .align_x = options.align_x,
         // No clip on x: Clay would size the grow column to the unwrapped text.
         .clip_y = options.scrolls,
-    }, .{ .left = margin, .right = margin, .offset_y = -state.offset });
+    }, .{ .left = margin, .right = right_margin, .offset_y = -state.offset });
     errdefer ctx.close();
     if (options.scrolls) if (view) |box| {
-        try scroll.VerticalBar.draw(ctx, try ctx.make_id(bar_src(), .none), "page_vbar", box, .{
-            .offset = state.offset,
-            .view_height = view_height,
-            .content_height = content_height,
-        });
+        try scroll.VerticalBar.draw(ctx, try ctx.make_id(bar_src(), .none), "page_vbar", box, vbar);
     };
     // Clay sizes the column in this frame: a width from the last layout would lag a resize.
     const made = try ctx.make_id(content_src(), .none);
     assert(made == content);
     const width_max: f32 = if (options.max_width) |limit|
-        @max(0, m.px(limit, limit) - 2 * @as(f32, @floatFromInt(margin)))
+        @max(0, m.px(limit, limit) - @as(f32, @floatFromInt(margin + right_margin)))
     else
         0;
     try element.box_open_exact(ctx, made, .{
