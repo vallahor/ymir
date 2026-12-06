@@ -5988,26 +5988,26 @@ fn reference_tool_payload(options: description.Options) !usize {
 }
 
 // reference: src/agent_core/payload_size_test.odin:116
-test "reference: main and worker tool payload are each at most 3751" {
+test "reference: main and worker tool payload are each at most 3763" {
     const main = try reference_tool_payload(.{ .form = .main, .outcome = .empty });
     const worker = try reference_tool_payload(.{ .form = .worker, .outcome = .empty });
-    errdefer std.debug.print("tool payload: main {d}, worker {d} (ceiling 3751)\n", .{
+    errdefer std.debug.print("tool payload: main {d}, worker {d} (ceiling 3763)\n", .{
         main, worker,
     });
-    try testing.expect(main <= 3751);
-    try testing.expect(worker <= 3751);
+    try testing.expect(main <= 3763);
+    try testing.expect(worker <= 3763);
 }
 
 // reference: src/agent_core/payload_size_test.odin:127
-test "reference: default tool payload is at most 3945 without silent pieces adding bytes" {
+test "reference: default tool payload is at most 3957 without silent pieces adding bytes" {
     const main = try reference_tool_payload(.{ .form = .main });
     const worker = try reference_tool_payload(.{ .form = .worker });
     const none = try reference_tool_payload(.{ .form = .main, .outcome = .empty });
     errdefer std.debug.print("default tool payload: main {d}, worker {d}, none {d}\n", .{
         main, worker, none,
     });
-    try testing.expect(main <= 3945);
-    try testing.expect(worker <= 3945);
+    try testing.expect(main <= 3957);
+    try testing.expect(worker <= 3957);
     const old = try reference_tool_payload(.{
         .form = .main,
         .outcome = outcome_pieces.DEFAULT.differenceWith(.initMany(&.{ .@"resume", .composite })),

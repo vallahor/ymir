@@ -174,19 +174,19 @@ names the fix): plan{title,steps={{title,kind?,accept?,needs?,task?,scout_skip?}
 tarts the tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. subagent.code|fix|in
 vestigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> {run,role,text} (inline=true: s
 tage checklist + schema, starts nothing); subagent.list|status|msg|cancel|wait. Alias: start{tas
-k,kind?,agent?,step?,of?,scout|scout_skip}.\ndone{status=pass|issues|blocked,summary,checks={{cm
-d,exit}|{n,pass}}}: your own work ends (never closes a step). deliver{verb,status,summary,checks
-?,result?}: main/oracle ends an inline stage.\nclose{step,checks=\"claimed\"|{{n=1,pass=true},..
-.}}: the owner closes a step (a check per criterion). review{verdict=approve|changes,text,step?}
-. Another plan: plan=ID.\nmsg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resu
-mes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}.\nReads: query{from=\"steps\"|\"
-runs\"|\"mail\"|...}. Also consult{question,handoff}, decisions, ask_user; checkpoint and rewind
- act after the script.\nOutcomes: every call and helper takes expect=\"ok\" (default), \"fail\" 
-or \"any\". A failure the script does not read (r.ok, r.exit, check's ok) stops the run before t
-he next call with effects; reads still run. expect=\"fail\" or \"any\" gives a raising call's er
-ror as its value. A call with always=true runs even after a stop (a restore).","parameters":{"ty
-pe":"object","properties":{"code":{"type":"string","description":"Lua 5.4 code. Write regex, bac
-kslashes and multi-line text in long brackets: [=[usage\\.input]=]. If the text has ]=], use [==
-[ and ]==]."}},"required":["code"]},"strict":false}],"tool_choice":"auto","parallel_tool_calls":
-true,"include":["reasoning.encrypted_content"],"prompt_cache_key":"s_a6684da9e6e5d848","reasonin
-g":{"summary":"auto"}}
+k,kind?,agent?,step?,of?,scout|scout_skip}.\nworkflow.run|resume|patch (signature(\"workflow\"))
+.\ndone{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (ne
+ver closes a step). deliver{verb,status,summary,checks?,result?}: main/oracle ends an inline sta
+ge.\nclose{step,checks=\"claimed\"|{{n=1,pass=true},...}}: the owner closes a step (a check per 
+criterion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.\nmsg{to?=parent,t
+ext,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}.
+ wait{ids?|mail=true}.\nReads: query{from=\"steps\"|\"runs\"|\"mail\"|...}. Also consult{questio
+n,handoff}, decisions, ask_user; checkpoint and rewind act after the script.\nOutcomes: every ca
+ll and helper takes expect=\"ok\" (default), \"fail\" or \"any\". A failure the script does not 
+read (r.ok, r.exit, check's ok) stops the run before the next call with effects; reads still run
+. expect=\"fail\" or \"any\" gives a raising call's error as its value. A call with always=true 
+runs even after a stop (a restore).","parameters":{"type":"object","properties":{"code":{"type":
+"string","description":"Lua 5.4 code. Write regex, backslashes and multi-line text in long brack
+ets: [=[usage\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"required":["code"]},"stric
+t":false}],"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_conte
+nt"],"prompt_cache_key":"s_a6684da9e6e5d848","reasoning":{"summary":"auto"}}

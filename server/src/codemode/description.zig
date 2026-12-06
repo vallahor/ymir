@@ -146,6 +146,7 @@ pub const TAIL =
     "{run,role,text} (inline=true: stage checklist + schema, starts nothing); " ++
     "subagent.list|status|msg|cancel|wait. " ++
     "Alias: start{task,kind?,agent?,step?,of?,scout|scout_skip}.\n" ++
+    "workflow.run|resume|patch (signature(\"workflow\")).\n" ++
     "done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work " ++
     "ends (never closes a step). " ++
     "deliver{verb,status,summary,checks?,result?}: main/oracle ends an inline stage.\n" ++
