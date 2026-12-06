@@ -2548,7 +2548,7 @@ pub const View = struct {
         const first = view.cached.items.len;
         const wraps = view.out_wraps(row.index, layout.wrap_lines);
         if (layout.pixel_scale > 0 and wraps) {
-            const lead = measure_width(layout.measure, indent_and_space(depth_of(row) + 1));
+            const inner = @max(1, layout.width - 2 * rich.FENCE_PAD_X * layout.pixel_scale);
             var runs_buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
             var lines: markdown.Lines = .init(plain, false);
             while (lines.next()) |line| {
@@ -2562,7 +2562,7 @@ pub const View = struct {
                     .len = line.len,
                 };
                 const runs = plain_runs(content, .mono, &runs_buffer);
-                try view.add_pieces(gpa, layout.measure, base, content, runs, layout.width - lead);
+                try view.add_pieces(gpa, layout.measure, base, content, runs, inner);
             }
         } else {
             var lines: markdown.Lines = .init(plain, false);
@@ -6065,6 +6065,12 @@ fn draw_output_box(
         if (card_target) |target| drag_sideways_bar(view, ctx, bar_id, target.box, scroll);
     }
     const offset: f32 = if (sideways_scroll) |scroll| scroll.offset else 0;
+    // Clip tall output text to the inner width so unwrapped lines stay clear of output_vbar.
+    const text_clip: ?elements.Tree = if (vertical != null)
+        try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            .w(.{ .fixed = pad_x + inner_w }).overflow_x_hidden())
+    else
+        null;
     var i = first;
     while (i < end) : (i += 1) {
         const line = view.line_at(i);
@@ -6092,6 +6098,7 @@ fn draw_output_box(
         }
         lane_tree.end(ctx);
     }
+    if (text_clip) |tree| tree.end(ctx);
     try vertical_gap(ctx, @src(), i, fence_bottom(view, ctx, i - 1));
     if (card_target) |target| {
         if (card_box != null or ctx.capture == thumb_id) {
@@ -6152,7 +6159,8 @@ fn output_vertical_bar(
     const total = shown + @as(f32, @floatFromInt(scroll.hidden));
     const inset = OUTPUT_TRACK_INSET * scale;
     const track = box.height - 2 * inset;
-    const thumb = @max(track * shown / total, 24 * scale);
+    if (track <= 0) return;
+    const thumb = @min(track, @max(track * shown / total, 24 * scale));
     const from_top: f32 = @floatFromInt(scroll.hidden - scroll.back);
     const ratio = from_top / @as(f32, @floatFromInt(scroll.hidden));
     try output_bar_thumb(ctx, thumb_id, "output_vbar", .{
