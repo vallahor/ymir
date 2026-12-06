@@ -361,26 +361,6 @@ pub fn history(
     return .{ .missing = if (last_red == null) "no red run recorded" else "a red run recorded, no green run after an edit" };
 }
 
-/// Non-git stage fallback for inline `deliver{}`: accepts a recorded red run followed by a
-/// recorded green run within the open stage when no git checkout exists.
-pub fn stage_history_nongit(records: []const Record, test_name: Named) History {
-    var saw_red = false;
-    var verified_green = false;
-    for (records) |record| {
-        if (red(record, test_name)) {
-            saw_red = true;
-            verified_green = false;
-            continue;
-        }
-        if (saw_red and green(record, test_name)) {
-            verified_green = true;
-        }
-    }
-    if (verified_green) return .{ .verified = "red then green in stage (no git checkout)" };
-    if (saw_red) return .{ .missing = "a red run recorded, no green run after it in stage" };
-    return .{ .missing = "no red run recorded" };
-}
-
 pub fn write_result_line(w: *std.Io.Writer, evidence: []const Evidence) std.Io.Writer.Error!void {
     if (evidence.len == 0) return;
     var counts: std.EnumArray(Verdict, u32) = .initFill(0);

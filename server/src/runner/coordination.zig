@@ -5120,10 +5120,7 @@ fn report_evidence(
     const evidence = try arena.alloc(red_green.Evidence, named.len);
     var runs: u32 = 0;
     for (named, evidence) |test_name, *item| {
-        const hist = if (stage != null and now.len == 0 and checkout.base.len == 0)
-            red_green.stage_history_nongit(records, test_name)
-        else
-            try red_green.history(arena, records, test_name, now);
+        const hist = try red_green.history(arena, records, test_name, now);
         const history = switch (hist) {
             inline .verified, .stale => |detail, tag| recorded: {
                 if (verify) break :recorded detail;
@@ -21325,7 +21322,8 @@ test "orch-flow rework: B2c fix deliver passes with red then green in stage" {
     try testing.expect(!res.failed);
     try testing.expect(std.mem.find(u8, res.text, "red_green: verified") != null);
 
-    // Non-git project: fix deliver with red then green in stage also passes.
+    // Non-git project: no checkout proves the code changed between red and green, so a fix
+    // deliver is refused, the same as done{} for a run without a base commit.
     var nogit_tmp = testing.tmpDir(.{});
     defer nogit_tmp.cleanup();
     const nogit_tree = try nogit_tmp.dir.realPathFileAlloc(io, ".", arena);
@@ -21365,8 +21363,14 @@ test "orch-flow rework: B2c fix deliver passes with red then green in stage" {
             "\"red_green\":[\"pkg.ng\"]}",
         &stop,
     );
-    try testing.expect(!ng_res.failed);
-    try testing.expect(std.mem.find(u8, ng_res.text, "red_green: verified") != null);
+    try testing.expect(ng_res.failed);
+    try testing.expectEqualStrings(
+        "deliver{}: a fix pass needs at least one verified red_green test (red before the " ++
+            "fix, green at HEAD; run it red then green or pass red_green_verify=true). " ++
+            "Form: deliver{status=\"pass\", summary=\"...\", cause=\"...\", " ++
+            "red_green={\"pkg.test\"}, checks=...}",
+        ng_res.text,
+    );
 }
 
 test "orch-flow rework: B2d investigate deliver with no file change and no checks passes" {
