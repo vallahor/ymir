@@ -10870,7 +10870,8 @@ test "runner process: native worker and msg report intent and field errors" {
         \\return table.concat(out, '\n')
     );
     const fields =
-        "action, agent, discard, display_description, display_title, dry, effort, expect, " ++
+        "action, agent, base, discard, display_description, display_title, dry, effort, " ++
+        "expect, " ++
         "force, group, has_branch, has_worktree, id, ids, kind, leftovers, lessons, mail, " ++
         "match, max, merged, metadata, minutes, model, name, of, older_than, orphans, plan, " ++
         "policy, priority, reason, restart, scout, scout_skip, skills, state, step, strategy, " ++
