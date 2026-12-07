@@ -447,6 +447,8 @@ pub const Choices = struct {
     cursor_pointed: bool = false,
     shift: u32 = 0,
     rows_seen: u32 = 0,
+    working_since_ms: ?u64 = null,
+    working_turn_hash: u64 = 0,
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     open_ids: std.AutoHashMapUnmanaged(u64, void) = .empty,
     open_toggled: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
@@ -587,6 +589,7 @@ pub const View = struct {
     rich_count: u32 = 0,
     stats: FrameStats = .{},
     working_since_ms: ?u64 = null,
+    working_turn_hash: u64 = 0,
     /// When the announced provider retry fires (`ctx.now_ms`); null: no retry waits.
     retry_until_ms: ?u64 = null,
     /// The `Timeline.retry_rev` that `retry_until_ms` counts down.
@@ -1197,6 +1200,7 @@ pub const View = struct {
         view.open_worker_index = null;
         view.retry_row = null;
         view.working_since_ms = null;
+        view.working_turn_hash = 0;
         view.retry_until_ms = null;
         view.follow_requested = false;
         view.away = false;
@@ -4517,10 +4521,18 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     var message_count = view.line_count();
     const running = timeline.busy();
+    const turn_id = timeline.text(timeline.turn);
+    const turn_hash: u64 = if (turn_id.len == 0) 0 else std.hash.Wyhash.hash(0, turn_id);
     if (running != (view.working_since_ms != null)) view.invalidate_offset(message_count);
     if (running) {
-        if (view.working_since_ms == null) view.working_since_ms = ctx.now_ms;
-    } else view.working_since_ms = null;
+        if (view.working_since_ms == null or view.working_turn_hash != turn_hash) {
+            view.working_since_ms = ctx.now_ms;
+            view.working_turn_hash = turn_hash;
+        }
+    } else {
+        view.working_since_ms = null;
+        view.working_turn_hash = 0;
+    }
     var count = message_count + @intFromBool(running);
     if (count == 0) {
         view.has_vbar = false;
