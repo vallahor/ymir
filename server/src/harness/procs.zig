@@ -758,6 +758,8 @@ const Output = struct {
         }
         err.finish_redactor(procs);
         if (err.total == 0) return;
+        output.finish_redactor(procs);
+        if (output.vault_stream) |*sr| sr.reset();
         if (output.total > 0 and output.tail.items.len > 0 and
             output.tail.items[output.tail.items.len - 1] != '\n')
         {
@@ -1236,7 +1238,7 @@ const Slot = struct {
     fn keep(slot: *Slot, procs: *Procs, channel: Channel, bytes: []const u8) void {
         if (procs.worker_output and channel != .cwd and !slot.job) slot.recovery_bytes += bytes.len;
         if (procs.worker_output and channel != .cwd and !slot.job and !slot.recovery_failed) {
-            slot.keep_recovery(procs, bytes, false);
+            slot.keep_recovery(procs, bytes);
         }
         switch (channel) {
             .socket => slot.output.append(procs, bytes),
@@ -1282,32 +1284,28 @@ const Slot = struct {
             const self: *RecoverySink = @fieldParentPtr("writer", w);
             assert(data.len > 0);
             if (w.end > 0) {
-                self.slot.keep_recovery_masked(self.procs, w.buffer[0..w.end], false);
+                self.slot.keep_recovery_masked(self.procs, w.buffer[0..w.end]);
                 w.end = 0;
             }
             var consumed: usize = 0;
             for (data[0 .. data.len - 1]) |slice| {
-                self.slot.keep_recovery_masked(self.procs, slice, false);
+                self.slot.keep_recovery_masked(self.procs, slice);
                 consumed += slice.len;
             }
             const last = data[data.len - 1];
             for (0..splat) |_| {
-                self.slot.keep_recovery_masked(self.procs, last, false);
+                self.slot.keep_recovery_masked(self.procs, last);
                 consumed += last.len;
             }
             return consumed;
         }
     };
 
-    fn keep_recovery(slot: *Slot, procs: *Procs, bytes: []const u8, final: bool) void {
+    fn keep_recovery(slot: *Slot, procs: *Procs, bytes: []const u8) void {
         if (slot.recovery_failed) return;
         if (procs.redactor) |redactor| {
             if (!redactor.is_empty()) {
                 if (slot.recovery_vault == null) {
-                    if (final) {
-                        slot.keep_recovery_masked(procs, "", true);
-                        return;
-                    }
                     slot.recovery_vault = vault_redact.StreamRedactor.init(
                         procs.gpa,
                         redactor,
@@ -1317,25 +1315,28 @@ const Slot = struct {
                     };
                 }
                 var sink: RecoverySink = .init(slot, procs);
-                if (final) {
-                    defer slot.recovery_vault.?.zeroize();
-                    slot.recovery_vault.?.finish(redactor, &sink.writer) catch {
-                        slot.recovery_failed = true;
-                        return;
-                    };
-                    slot.keep_recovery_masked(procs, "", true);
-                } else {
-                    slot.recovery_vault.?.feed(redactor, bytes, &sink.writer) catch {
-                        slot.recovery_failed = true;
-                    };
-                }
+                slot.recovery_vault.?.feed(redactor, bytes, &sink.writer) catch {
+                    slot.recovery_failed = true;
+                };
                 return;
             }
         }
-        slot.keep_recovery_masked(procs, bytes, final);
+        slot.keep_recovery_masked(procs, bytes);
     }
 
-    fn keep_recovery_masked(slot: *Slot, procs: *Procs, bytes: []const u8, final: bool) void {
+    fn finish_recovery_vault(slot: *Slot, procs: *Procs) void {
+        if (slot.recovery_vault) |*rv| {
+            defer rv.zeroize();
+            if (slot.recovery_failed) return;
+            const redactor = procs.redactor orelse return;
+            var sink: RecoverySink = .init(slot, procs);
+            rv.finish(redactor, &sink.writer) catch {
+                slot.recovery_failed = true;
+            };
+        }
+    }
+
+    fn keep_recovery_masked(slot: *Slot, procs: *Procs, bytes: []const u8) void {
         if (slot.recovery_failed) return;
         var scratch: std.heap.ArenaAllocator = .init(procs.gpa);
         defer scratch.deinit();
@@ -1344,7 +1345,7 @@ const Slot = struct {
             scratch.allocator(),
             bytes,
             procs.secrets,
-            final,
+            false,
         ) catch |err| switch (err) {
             error.OutOfMemory => skipped: {
                 slot.recovery_failed = true;
@@ -3044,7 +3045,7 @@ fn finish(procs: *Procs, index: usize) void {
 
 fn finish_streams(procs: *Procs, slot: *Slot) void {
     if (procs.worker_output and !slot.job and !slot.recovery_failed) {
-        slot.keep_recovery(procs, "", true);
+        slot.finish_recovery_vault(procs);
     }
     slot.output.finish_redactor(procs);
     slot.err_output.finish_redactor(procs);
@@ -3461,6 +3462,153 @@ test "harness procs: find_bash finds a bash and never the WSL launcher" {
         &.{"PATH=/usr/bin:/bin"},
     )).?;
     try std.testing.expect(std.mem.endsWith(u8, found, "/bash"));
+}
+
+test "V3B procs recovery finish_streams: preserves recovery_mask when redactor is null and flushes split vault secret when active" {
+    const gpa = std.testing.allocator;
+
+    // (a) With redactor == null, finish_streams must not finalize recovery_mask.
+    {
+        var procs: Procs = undefined;
+        procs.gpa = gpa;
+        procs.io = std.testing.io;
+        procs.root = "";
+        procs.spill_dir = "";
+        procs.spill_run = 0;
+        procs.spill_number = 0;
+        procs.secrets = null;
+        procs.redactor = null;
+        procs.worker_output = true;
+
+        var slot: Slot = .{};
+        defer {
+            slot.output.deinit(gpa, procs.io);
+            slot.err_output.deinit(gpa, procs.io);
+            slot.recovery_tail.deinit(gpa);
+            if (slot.recovery_vault) |*rv| rv.deinit(gpa);
+            slot.recovery_mask.deinit(gpa);
+        }
+
+        // Trailing partial secret-shaped token is held by FileMask when final == false.
+        slot.keep(&procs, .socket, "prefix ghp_partial");
+        try std.testing.expect(slot.recovery_mask.kept.items.len > slot.recovery_mask.from);
+        const before_len = slot.recovery_tail.items.len;
+        const held_before = slot.recovery_mask.kept.items.len - slot.recovery_mask.from;
+
+        finish_streams(&procs, &slot);
+
+        try std.testing.expectEqual(before_len, slot.recovery_tail.items.len);
+        try std.testing.expectEqual(
+            held_before,
+            slot.recovery_mask.kept.items.len - slot.recovery_mask.from,
+        );
+        try std.testing.expect(slot.recovery_vault == null);
+    }
+
+    // (b) With an active redactor, a secret split at the end of recovery output is flushed
+    // through recovery_vault and redacted without finalizing recovery_mask.
+    {
+        const secret = "sk_live_V3B_recovery_tail_987654";
+        var redactor = try vault_redact.Redactor.init(
+            gpa,
+            &.{.{ .bytes = secret, .strength = .strong }},
+        );
+        defer redactor.deinit(gpa);
+
+        var procs: Procs = undefined;
+        procs.gpa = gpa;
+        procs.io = std.testing.io;
+        procs.root = "";
+        procs.spill_dir = "";
+        procs.spill_run = 0;
+        procs.spill_number = 0;
+        procs.secrets = null;
+        procs.redactor = &redactor;
+        procs.worker_output = true;
+
+        var slot: Slot = .{};
+        defer {
+            slot.output.deinit(gpa, procs.io);
+            slot.err_output.deinit(gpa, procs.io);
+            slot.recovery_tail.deinit(gpa);
+            if (slot.recovery_vault) |*rv| rv.deinit(gpa);
+            slot.recovery_mask.deinit(gpa);
+        }
+
+        slot.keep(&procs, .socket, "before " ++ secret[0..14]);
+        slot.keep(&procs, .socket, secret[14..] ++ " after\n");
+        finish_streams(&procs, &slot);
+
+        try std.testing.expect(slot.recovery_vault != null);
+        try std.testing.expect(slot.recovery_vault.?.finished);
+        try std.testing.expectEqual(@as(usize, 0), slot.recovery_vault.?.tail_len);
+        try std.testing.expect(
+            std.mem.find(u8, slot.recovery_tail.items, vault_redact.REDACTED_MARKER) != null,
+        );
+        try std.testing.expect(std.mem.find(u8, slot.recovery_tail.items, "after\n") != null);
+        try std.testing.expect(std.mem.find(u8, slot.recovery_tail.items, secret) == null);
+        try std.testing.expect(std.mem.find(u8, slot.recovery_tail.items, secret[0..14]) == null);
+    }
+}
+
+test "V3B procs merge_err: flushes output vault_stream before newline separator check" {
+    const gpa = std.testing.allocator;
+    const secret = "sk_live_V3B_merge_err_secret_1234";
+    var redactor = try vault_redact.Redactor.init(
+        gpa,
+        &.{.{ .bytes = secret, .strength = .strong }},
+    );
+    defer redactor.deinit(gpa);
+
+    var procs: Procs = undefined;
+    procs.gpa = gpa;
+    procs.io = std.testing.io;
+    procs.root = "";
+    procs.spill_dir = "";
+    procs.spill_run = 0;
+    procs.spill_number = 0;
+    procs.secrets = null;
+    procs.redactor = &redactor;
+    procs.worker_output = false;
+
+    // Case 1: output ends with '\n' while still held inside vault_stream -> no duplicate '\n'.
+    {
+        var out: Output = .{};
+        defer out.deinit(gpa, procs.io);
+        var err_out: Output = .{};
+        defer err_out.deinit(gpa, procs.io);
+
+        out.append(&procs, "hello\n");
+        try std.testing.expectEqual(@as(u64, 0), out.total);
+        err_out.append(&procs, "err-line\n");
+
+        out.merge_err(&err_out, &procs);
+        // Promoted background job can still append more output after merge_err.
+        out.append(&procs, "more " ++ secret ++ "\n");
+        out.finish_redactor(&procs);
+
+        try std.testing.expectEqualStrings(
+            "hello\nerr-line\nmore " ++ vault_redact.REDACTED_MARKER ++ "\n",
+            out.head.items,
+        );
+    }
+
+    // Case 2: output does not end with '\n' while held inside vault_stream -> inserts '\n'.
+    {
+        var out: Output = .{};
+        defer out.deinit(gpa, procs.io);
+        var err_out: Output = .{};
+        defer err_out.deinit(gpa, procs.io);
+
+        out.append(&procs, "hello");
+        try std.testing.expectEqual(@as(u64, 0), out.total);
+        err_out.append(&procs, "err-line\n");
+
+        out.merge_err(&err_out, &procs);
+        out.finish_redactor(&procs);
+
+        try std.testing.expectEqualStrings("hello\nerr-line\n", out.head.items);
+    }
 }
 
 // no reference test: git grep -in powershell a0301b53d -- src
