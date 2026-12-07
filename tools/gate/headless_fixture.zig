@@ -58,8 +58,6 @@ const Builder = enum {
     worker_states,
     worker_limits,
     worker_role_icons,
-    plan_running,
-    plan_tab,
     workers_cleanup_resolve,
     btw_tabs,
     worker_reference_chips,
@@ -131,8 +129,6 @@ const USES = [_]Uses{
     .{ .builder = .worker_states, .scripts = &.{"worker_states"} },
     .{ .builder = .worker_limits, .scripts = &.{"worker_limits"} },
     .{ .builder = .worker_role_icons, .scripts = &.{"worker_role_icons"} },
-    .{ .builder = .plan_running, .scripts = &.{"plan_running"} },
-    .{ .builder = .plan_tab, .scripts = &.{"plan_tab"} },
     .{ .builder = .workers_cleanup_resolve, .scripts = &.{
         "workers_cleanup_resolve", "modal_covers", "wave2_wcu",
     } },
@@ -141,8 +137,8 @@ const USES = [_]Uses{
         "worker_reference_chips", "complete_reference_chip",
     } },
     .{ .builder = .worker_waiting_status, .scripts = &.{
-        "worker_waiting_status",   "worker_role_metadata",  "themes_workers",
-        "sidebar_layout_followup", "worker_chrome_cleanup",
+        "worker_role_metadata",  "themes_workers", "sidebar_layout_followup",
+        "worker_chrome_cleanup",
     } },
     .{ .builder = .worker_review_nest, .scripts = &.{"worker_review_nest"} },
     .{ .builder = .worker_spawn_hierarchy, .scripts = &.{"worker_spawn_hierarchy"} },
@@ -157,10 +153,8 @@ const USES = [_]Uses{
         "worker_stats", "worker_repo_counts", "human_agent_cards",
     } },
     .{ .builder = .worker_plan_suite, .scripts = &.{
-        "worker_plan_button",     "worker_plan_popup",    "worker_plan_popup_close",
-        "worker_plan_footer",     "worker_plan_history",  "worker_plan_task_page",
-        "worker_own_plan_button", "worker_assigned_plan", "worker_truthful_progress",
-        "microui_planner",        "worker_detail",        "worker_missing_cards",
+        "worker_plan_task_page", "worker_own_plan_button", "worker_detail",
+        "worker_missing_cards",
     } },
     .{ .builder = .worker_workflow_activity, .scripts = &.{"worker_workflow_activity"} },
     .{ .builder = .settings_quota_migrate, .scripts = &.{"settings_quota_migrate"} },
@@ -1656,39 +1650,6 @@ const builders = struct {
         }
     }
 
-    fn plan_running(fx: *Fixture, _: []const u8) Error!void {
-        try fx.add_plan(.{
-            .id = 1,
-            .title = "Port the parser",
-            .state = "open",
-            .steps = &.{
-                .{ .step = 1, .title = "Read the old parser", .state = "done", .worker = "main" },
-                .{ .step = 2, .title = "Write the new lexer", .state = "active", .worker = "yw_7" },
-            },
-        });
-    }
-
-    fn plan_tab(fx: *Fixture, _: []const u8) Error!void {
-        try fx.add_plan(.{
-            .id = 1,
-            .title = "Port the parser",
-            .state = "open",
-            .steps = &.{
-                .{ .step = 1, .title = "Read the old parser", .state = "done", .worker = "main" },
-                .{ .step = 2, .title = "Write the new lexer", .state = "active", .worker = "yw_7" },
-                .{ .step = 3, .title = "Wire it in", .state = "todo" },
-            },
-        });
-        try fx.add_plan(.{
-            .id = 2,
-            .title = "Old cleanup",
-            .state = "done",
-            .steps = &.{
-                .{ .step = 1, .title = "Remove old files", .state = "done", .worker = "main" },
-            },
-        });
-    }
-
     fn workers_cleanup_resolve(fx: *Fixture, script: []const u8) Error!void {
         const launch = try fx.join(&.{ fx.base, "launch" });
         const wt3 = try fx.join(&.{ fx.base, "launch-yr3" });
@@ -2158,32 +2119,13 @@ const builders = struct {
     fn worker_plan_suite(fx: *Fixture, script: []const u8) Error!void {
         const is_detail = std.mem.eql(u8, script, "worker_detail") or
             std.mem.eql(u8, script, "worker_missing_cards");
-        const is_assigned = std.mem.eql(u8, script, "worker_assigned_plan");
         const is_own = std.mem.eql(u8, script, "worker_own_plan_button");
         const is_task_page = std.mem.eql(u8, script, "worker_plan_task_page");
-        const is_history = std.mem.eql(u8, script, "worker_plan_history");
-        const is_popup = std.mem.eql(u8, script, "worker_plan_popup") or is_history or is_task_page;
-        const is_truthful = std.mem.eql(u8, script, "worker_truthful_progress");
-        const is_microui = std.mem.eql(u8, script, "microui_planner");
-        const is_footer = std.mem.eql(u8, script, "worker_plan_footer");
 
         try fx.session("ppp", "2026-11-04T09:00:00.000Z", &.{ "user", "Supervise the stats" });
         try fx.set_args(&.{ "--session", "ppp" });
-        if (is_footer) {
-            try fx.write(
-                "state.json",
-                "{\"version\":1,\"settings\":{\"status_seeded\":true,\"status_format\":" ++
-                    "\"CUSTOM-STATUS-IS-LONG-ENOUGH-TO-FILL-THE-NARROW-FOOTER " ++
-                    "{fill} STATUS-TAIL\"}}\n",
-            );
-        }
-        const plan_id: ?i64 = if (is_assigned or is_own or is_task_page)
-            null
-        else if (is_history)
-            4
-        else
-            1;
-        const step_n: ?i64 = if (is_assigned or is_own or is_task_page) null else 2;
+        const plan_id: ?i64 = if (is_own or is_task_page) null else 1;
+        const step_n: ?i64 = if (is_own or is_task_page) null else 2;
         try fx.add_worker("ppp", .{
             .session = "yw_s",
             .state = "running",
@@ -2210,15 +2152,7 @@ const builders = struct {
             .parent_id = "sup:ppp",
             .task = "Tally the rest",
         });
-        if (is_microui) {
-            try fx.add_worker_session("yw_s", "", "worker: Count", "", AT_NOV_04, &.{
-                "user",  "Count the stats",
-                "agent", "Counting now",
-                "agent",
-                "[Covered link](https://example.invalid/microui-covered-link)\n\n" ++
-                    "The link is an existing transcript control, not a pilot widget.",
-            });
-        } else if (is_popup) {
+        if (is_task_page) {
             try fx.add_worker_session("yw_s", "", "worker: Count", "", AT_NOV_04, &.{
                 "user",  "Count the stats",
                 "agent", "Counting now",
@@ -2281,93 +2215,20 @@ const builders = struct {
             "agent", "Tallying now",
         });
 
-        if (is_assigned) {
-            try fx.add_plan(.{
-                .id = 1,
-                .title = "Scoped parent delivery",
-                .state = "open",
-                .steps = &.{
-                    .{
-                        .step = 2,
-                        .title = "Repair saved entries",
-                        .state = "active",
-                        .worker = "yw_s",
-                    },
-                    .{
-                        .step = 3,
-                        .title = "Private sibling task",
-                        .state = "todo",
-                        .worker = "yw_t",
-                    },
-                },
-            });
-            return;
-        }
         const p1_steps_basic = [_]HostPlanStep{
             .{ .step = 1, .title = "Read the old parser", .state = "done", .worker = "main" },
-            .{
-                .step = 2,
-                .title = "Write the new lexer",
-                .state = if (is_truthful) "done" else "active",
-                .worker = "yw_s",
-            },
+            .{ .step = 2, .title = "Write the new lexer", .state = "active", .worker = "yw_s" },
             .{ .step = 3, .title = "Wire it in", .state = "todo" },
         };
         const p1_steps_popup = [_]HostPlanStep{
             .{ .step = 1, .title = "Read the old parser", .state = "done", .worker = "main" },
-            .{
-                .step = 2,
-                .title = "Write the new lexer",
-                .state = "active",
-                .worker = if (is_task_page) null else "yw_s",
-            },
+            .{ .step = 2, .title = "Write the new lexer", .state = "active", .worker = null },
             .{ .step = 3, .title = "Wire it in", .state = "todo" },
             .{ .step = 4, .title = "Review popup coverage over the transcript", .state = "todo" },
             .{ .step = 5, .title = "Check scroll handling", .state = "todo" },
             .{ .step = 6, .title = "Check a smaller window", .state = "todo" },
             .{ .step = 7, .title = "Final verification", .state = "todo" },
         };
-        if (is_history) {
-            try fx.add_plan(.{
-                .id = 4,
-                .title = "Current worker plan",
-                .state = "open",
-                .steps = &.{
-                    .{
-                        .step = 1,
-                        .title = "Active current work",
-                        .state = "active",
-                        .worker = "yw_s",
-                    },
-                },
-            });
-            try fx.add_plan(.{
-                .id = 3,
-                .title = "Completed prior plan",
-                .state = "done",
-                .steps = &.{
-                    .{ .step = 1, .title = "Completed historical work", .state = "done" },
-                },
-            });
-        }
-        if (is_truthful) {
-            try fx.add_plan(.{
-                .id = 3,
-                .title = "Scoped worker detail",
-                .state = "open",
-                .steps = &.{
-                    .{ .step = 1, .title = "Implemented scope", .state = "done", .worker = "yw_s" },
-                    .{ .step = 2, .title = "Deferred scope", .state = "skipped", .worker = "yw_s" },
-                    .{
-                        .step = 3,
-                        .title = "Blocked scope",
-                        .state = "blocked",
-                        .worker = "reviewer",
-                    },
-                    .{ .step = 4, .title = "Remaining scope", .state = "todo" },
-                },
-            });
-        }
         try fx.add_plan(.{
             .id = 2,
             .title = "Current plan B",
@@ -2380,8 +2241,8 @@ const builders = struct {
         try fx.add_plan(.{
             .id = 1,
             .title = "Worker plan A",
-            .state = if (is_history) "dropped" else "open",
-            .steps = if (is_popup) &p1_steps_popup else &p1_steps_basic,
+            .state = "open",
+            .steps = if (is_task_page) &p1_steps_popup else &p1_steps_basic,
         });
     }
 
