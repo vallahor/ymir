@@ -3389,6 +3389,378 @@ test "reviewer start B2: of=X refuses foreign session and out-of-project trees" 
     try testing.expect(r_escape.failed);
 }
 
+test "reviewer start: workflow reviews earlier workflow run across worktrees and worktree=false" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const io = testing.io;
+    const arena = rig.arena.allocator();
+    const base = try rig.tmp.dir.realPathFileAlloc(io, ".", arena);
+    try rig.tmp.dir.createDirPath(io, "proj/.ymir/local/worktrees/yw_orch");
+    try rig.tmp.dir.createDirPath(io, "proj/.ymir/local/worktrees/yw_c1");
+    const proj = try std.fs.path.join(arena, &.{ base, "proj" });
+    const wt_orch = try std.fs.path.join(
+        arena,
+        &.{ proj, ".ymir", "local", "worktrees", "yw_orch" },
+    );
+    const wt_c1 = try std.fs.path.join(arena, &.{ proj, ".ymir", "local", "worktrees", "yw_c1" });
+
+    const git = @import("risk_review.zig").git;
+    if (try git(arena, io, proj, &.{ "init", "-q", "-b", "seed" }) == null) {
+        return error.TestUnexpectedResult;
+    }
+    const commit = try git(arena, io, proj, &.{
+        "-c",     "user.name=test", "-c",            "user.email=t@t",
+        "commit", "--no-gpg-sign",  "--allow-empty", "-mseed",
+    });
+    try testing.expect(commit != null);
+
+    // Real linked git worktrees outside proj sharing proj's git common dir.
+    const ext_wt1 = try std.fs.path.join(arena, &.{ base, "ext_wt1" });
+    const ext_wt2 = try std.fs.path.join(arena, &.{ base, "ext_wt2" });
+    try testing.expect(
+        try git(arena, io, proj, &.{ "worktree", "add", "-q", "-b", "b1", ext_wt1 }) != null,
+    );
+    try testing.expect(
+        try git(arena, io, proj, &.{ "worktree", "add", "-q", "-b", "b2", ext_wt2 }) != null,
+    );
+
+    // Orchestrator tree under sup:s1: orch -> wf1 -> {yw_c1 (worktree), yw_c2 (worktree=false)}.
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_orch",
+        .parent = "sup:s1",
+        .role = .orchestrator,
+        .name = "orch",
+        .cwd = wt_orch,
+        .wt_path = wt_orch,
+        .task = "orchestrate",
+    }, "s1", null);
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_wf1",
+        .parent = "yw_orch",
+        .role = .workflow,
+        .name = "wf1",
+        .cwd = wt_orch,
+        .task = "workflow",
+    }, "s1", null);
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_c1",
+        .parent = "yw_wf1",
+        .role = .worker,
+        .name = "code1",
+        .cwd = wt_orch,
+        .wt_path = wt_c1,
+        .task = "implement",
+    }, "s1", null);
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_c2",
+        .parent = "yw_wf1",
+        .role = .worker,
+        .name = "code2",
+        .cwd = proj,
+        .wt_path = "",
+        .worktree = false,
+        .task = "implement no wt",
+    }, "s1", null);
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_wf2",
+        .parent = "yw_orch",
+        .role = .workflow,
+        .name = "wf2",
+        .cwd = wt_orch,
+        .task = "workflow",
+    }, "s1", null);
+
+    // Workflow #2 with caller.session="" and root="" (the scheduler.zig default).
+    rig.coordinator.io = io;
+    rig.coordinator.root = "";
+    rig.coordinator.caller = .{
+        .id = "yw_wf2",
+        .session = "",
+        .cwd = wt_orch,
+        .role = .workflow,
+    };
+
+    // (1) Review sibling worktree code run from earlier workflow.
+    const r_wt = try rig.coordinator.worker_start(
+        arena,
+        "{\"task\":\"review c1\",\"name\":\"rev c1\",\"kind\":\"review\"," ++
+            "\"of\":\"yw_c1\",\"scout_skip\":\"no files\"}",
+        .{},
+    );
+    try testing.expect(!r_wt.failed);
+    try testing.expectEqualStrings(wt_c1, rig.scheduler.actor.get(0).cwd);
+    try testing.expect(!rig.scheduler.actor.get(0).worktree);
+
+    // (2) Review worktree=false code run at project root from workflow in sibling worktree.
+    const r_nowt = try rig.coordinator.worker_start(
+        arena,
+        "{\"task\":\"review c2\",\"name\":\"rev c2\",\"kind\":\"review\"," ++
+            "\"of\":\"yw_c2\",\"worktree\":false,\"scout_skip\":\"no files\"}",
+        .{},
+    );
+    try testing.expect(!r_nowt.failed);
+    try testing.expectEqualStrings(proj, rig.scheduler.actor.get(1).cwd);
+    try testing.expect(!rig.scheduler.actor.get(1).worktree);
+
+    // (3) Main-started workflow #2 reviews run from main-started workflow #1.
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_mwf1",
+        .parent = "sup:s1",
+        .role = .workflow,
+        .name = "mwf1",
+        .cwd = proj,
+        .task = "workflow",
+    }, "s1", null);
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_mc1",
+        .parent = "yw_mwf1",
+        .role = .worker,
+        .name = "mcode1",
+        .cwd = proj,
+        .wt_path = wt_c1,
+        .task = "implement",
+    }, "s1", null);
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_mwf2",
+        .parent = "sup:s1",
+        .role = .workflow,
+        .name = "mwf2",
+        .cwd = proj,
+        .task = "workflow",
+    }, "s1", null);
+    rig.coordinator.caller = .{
+        .id = "yw_mwf2",
+        .session = "",
+        .cwd = proj,
+        .role = .workflow,
+    };
+    const r_main_wf = try rig.coordinator.worker_start(
+        arena,
+        "{\"task\":\"review mc1\",\"name\":\"rev mc1\",\"kind\":\"review\"," ++
+            "\"of\":\"yw_mc1\",\"scout_skip\":\"no files\"}",
+        .{},
+    );
+    try testing.expect(!r_main_wf.failed);
+    try testing.expectEqualStrings(wt_c1, rig.scheduler.actor.get(2).cwd);
+
+    // (4) Linked git worktrees sharing the same git common dir outside proj.
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_ext_c",
+        .parent = "yw_wf1",
+        .role = .worker,
+        .name = "ext",
+        .cwd = ext_wt2,
+        .wt_path = ext_wt2,
+        .task = "implement ext",
+    }, "s1", null);
+    rig.coordinator.caller = .{
+        .id = "yw_wf2",
+        .session = "",
+        .cwd = ext_wt1,
+        .role = .workflow,
+    };
+    const r_ext = try rig.coordinator.worker_start(
+        arena,
+        "{\"task\":\"review ext\",\"name\":\"rev ext\",\"kind\":\"review\"," ++
+            "\"of\":\"yw_ext_c\",\"scout_skip\":\"no files\"}",
+        .{},
+    );
+    try testing.expect(!r_ext.failed);
+    try testing.expectEqualStrings(ext_wt2, rig.scheduler.actor.get(3).cwd);
+}
+
+test "reviewer start: workflow of= refuses cross-session, worker, escape, and foreign repo" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const io = testing.io;
+    const arena = rig.arena.allocator();
+    const base = try rig.tmp.dir.realPathFileAlloc(io, ".", arena);
+    try rig.tmp.dir.createDirPath(io, "proj/.ymir/local/worktrees/yw_orch");
+    try rig.tmp.dir.createDirPath(io, "proj/.ymir/local/worktrees/yw_c1");
+    try rig.tmp.dir.createDirPath(io, "outside");
+    try rig.tmp.dir.createDirPath(io, "other_repo/.ymir/local/worktrees/yw_other");
+    try rig.tmp.dir.createDirPath(io, "forged");
+    const proj = try std.fs.path.join(arena, &.{ base, "proj" });
+    const wt_orch = try std.fs.path.join(
+        arena,
+        &.{ proj, ".ymir", "local", "worktrees", "yw_orch" },
+    );
+    const wt_c1 = try std.fs.path.join(arena, &.{ proj, ".ymir", "local", "worktrees", "yw_c1" });
+    const outside = try std.fs.path.join(arena, &.{ base, "outside" });
+    const other_repo = try std.fs.path.join(arena, &.{ base, "other_repo" });
+    const other_wt = try std.fs.path.join(
+        arena,
+        &.{ other_repo, ".ymir", "local", "worktrees", "yw_other" },
+    );
+    const forged = try std.fs.path.join(arena, &.{ base, "forged" });
+
+    const git = @import("risk_review.zig").git;
+    try testing.expect(try git(arena, io, proj, &.{ "init", "-q", "-b", "seed" }) != null);
+    try testing.expect(try git(arena, io, proj, &.{
+        "-c",     "user.name=test", "-c",            "user.email=t@t",
+        "commit", "--no-gpg-sign",  "--allow-empty", "-mseed",
+    }) != null);
+    const real_wt = try std.fs.path.join(
+        arena,
+        &.{ proj, ".ymir", "local", "worktrees", "yw_real" },
+    );
+    try testing.expect(
+        try git(arena, io, proj, &.{ "worktree", "add", "-q", "-b", "r1", real_wt }) != null,
+    );
+    try testing.expect(try git(arena, io, other_repo, &.{ "init", "-q", "-b", "seed" }) != null);
+
+    // Symlink escapes inside .ymir/local/worktrees.
+    try rig.tmp.dir.symLink(
+        io,
+        outside,
+        "proj/.ymir/local/worktrees/sym_out",
+        .{ .is_directory = true },
+    );
+    const missing_outside = try std.fs.path.join(arena, &.{ base, "does_not_exist" });
+    try rig.tmp.dir.symLink(
+        io,
+        missing_outside,
+        "proj/.ymir/local/worktrees/sym_dangling",
+        .{ .is_directory = true },
+    );
+    // Forged .git file outside proj pointing at proj's real worktree metadata.
+    const forged_gitdir = try arena.print("gitdir: {s}/.git/worktrees/yw_real\n", .{proj});
+    try rig.tmp.dir.writeFile(io, .{ .sub_path = "forged/.git", .data = forged_gitdir });
+
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_orch",
+        .parent = "sup:s1",
+        .role = .orchestrator,
+        .cwd = wt_orch,
+        .task = "orch",
+    }, "s1", null);
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_wf2",
+        .parent = "yw_orch",
+        .role = .workflow,
+        .cwd = wt_orch,
+        .task = "workflow",
+    }, "s1", null);
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_c1",
+        .parent = "yw_orch",
+        .role = .worker,
+        .cwd = proj,
+        .wt_path = wt_c1,
+        .task = "c1",
+    }, "s1", null);
+
+    // Cross-session runs (with session="s2", with empty session + parent="sup:s2", and orphan).
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_foreign",
+        .parent = "sup:s2",
+        .role = .worker,
+        .cwd = proj,
+        .wt_path = wt_c1,
+        .task = "foreign",
+    }, "s2", null);
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_foreign_nosess",
+        .parent = "sup:s2",
+        .role = .worker,
+        .cwd = proj,
+        .wt_path = wt_c1,
+        .task = "foreign no sess",
+    }, "", null);
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_orphan",
+        .parent = "",
+        .role = .worker,
+        .cwd = proj,
+        .wt_path = wt_c1,
+        .task = "orphan",
+    }, "", null);
+
+    rig.coordinator.io = io;
+    rig.coordinator.root = "";
+    rig.coordinator.caller = .{
+        .id = "yw_wf2",
+        .session = "",
+        .cwd = wt_orch,
+        .role = .workflow,
+    };
+
+    for ([_][]const u8{ "yw_foreign", "yw_foreign_nosess", "yw_orphan" }) |bad_id| {
+        const body = try arena.print(
+            "{{\"task\":\"rev\",\"kind\":\"review\",\"of\":\"{s}\",\"scout_skip\":\"no files\"}}",
+            .{bad_id},
+        );
+        const res = try rig.coordinator.worker_start(arena, body, .{});
+        try testing.expect(res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "is not in the caller's session") != null);
+    }
+
+    // Plain worker / reviewer still refused (C6).
+    for ([_]run_module.Role{ .worker, .reviewer }) |bad_role| {
+        rig.coordinator.caller = .{
+            .id = "yw_c1",
+            .session = "s1",
+            .cwd = wt_c1,
+            .role = bad_role,
+        };
+        const res = try rig.coordinator.worker_start(
+            arena,
+            "{\"task\":\"rev\",\"kind\":\"review\",\"of\":\"yw_c1\",\"scout_skip\":\"no files\"}",
+            .{},
+        );
+        try testing.expect(res.failed);
+    }
+
+    // Outside-project trees: direct, traversal, symlink, symlink+nonexistent, dangling,
+    // foreign repo worktree, and forged .git file.
+    rig.coordinator.caller = .{
+        .id = "yw_wf2",
+        .session = "",
+        .cwd = wt_orch,
+        .role = .workflow,
+    };
+    const trav = try std.fs.path.join(arena, &.{ wt_c1, "..", "..", "..", "..", "..", "outside" });
+    const sym_out = try std.fs.path.join(
+        arena,
+        &.{ proj, ".ymir", "local", "worktrees", "sym_out" },
+    );
+    const sym_tail = try std.fs.path.join(arena, &.{ sym_out, "nonexistent_sub" });
+    const sym_dang = try std.fs.path.join(
+        arena,
+        &.{ proj, ".ymir", "local", "worktrees", "sym_dangling" },
+    );
+    const bad_trees = [_]struct { id: []const u8, tree: []const u8 }{
+        .{ .id = "yw_t_out", .tree = outside },
+        .{ .id = "yw_t_trav", .tree = trav },
+        .{ .id = "yw_t_sym", .tree = sym_out },
+        .{ .id = "yw_t_sym_tail", .tree = sym_tail },
+        .{ .id = "yw_t_dang", .tree = sym_dang },
+        .{ .id = "yw_t_other", .tree = other_wt },
+        .{ .id = "yw_t_forged", .tree = forged },
+    };
+    for (bad_trees) |item| {
+        try db_module.run_put(rig.db, arena, &.{
+            .id = item.id,
+            .parent = "yw_orch",
+            .role = .worker,
+            .cwd = item.tree,
+            .wt_path = item.tree,
+            .task = "bad tree",
+        }, "s1", null);
+        const body = try arena.print(
+            "{{\"task\":\"rev\",\"kind\":\"review\",\"of\":\"{s}\",\"scout_skip\":\"no files\"}}",
+            .{item.id},
+        );
+        const res = try rig.coordinator.worker_start(arena, body, .{});
+        try testing.expect(res.failed);
+        try testing.expect(
+            std.mem.find(u8, res.text, "tree is outside the caller's project") != null,
+        );
+    }
+}
+
 test "reviewer start N5: review start in non-git folder" {
     var rig: Rig = undefined;
     try rig.init();

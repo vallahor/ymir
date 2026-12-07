@@ -257,6 +257,8 @@ pub const Options = struct {
     limit: ?limit_module.Hook = null,
     /// The host holds this reservation until the last cleanup job returns.
     cleaner: ?*const cleanup_module.Cleaner = null,
+    /// The project root folder; empty when unknown.
+    project_root: []const u8 = "",
     /// The folder of planner.db, for the plan progress of an end notice; empty: none.
     state_root: []const u8 = "",
     /// The process probe of the long running checks. Null: no check runs and no long running
@@ -2986,6 +2988,8 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
     defer gpa.free(owner);
     const parent = gpa.dupe(u8, scheduler.actor.get(index).parent) catch return;
     defer gpa.free(parent);
+    const session = gpa.dupe(u8, scheduler.actor.session_of(index)) catch return;
+    defer gpa.free(session);
     const code = gpa.dupe(u8, scheduler.actor.get(index).workflow_code) catch return;
     defer gpa.free(code);
     const args_json = gpa.dupe(u8, scheduler.actor.get(index).workflow_args) catch return;
@@ -3003,6 +3007,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         scheduler: *Scheduler,
         owner: []const u8,
         parent: []const u8,
+        session: []const u8,
         cwd: []const u8,
         policy: []const u8,
         skills: []const u8,
@@ -3087,6 +3092,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             var coord: Coordinator = .{
                 .db = self.scheduler.db,
                 .planner_db = self.scheduler.db,
+                .root = self.scheduler.options.project_root,
                 .io = self.scheduler.options.io,
                 .control = .{
                     .context = self,
@@ -3096,7 +3102,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 .clock = self.scheduler.clock,
                 .caller = .{
                     .id = self.owner,
-                    .session = "",
+                    .session = self.session,
                     .cwd = self.cwd,
                     .policy = self.policy,
                     .skills = self.skills,
@@ -3378,6 +3384,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         .scheduler = scheduler,
         .owner = owner,
         .parent = parent,
+        .session = session,
         .cwd = cwd,
         .policy = policy,
         .skills = skills,

@@ -2948,3 +2948,175 @@ test "workflow inline: inline_background binds 1 solo actor and completes via ma
         try testing.expect(std.mem.indexOf(u8, mail_text, "c1+pass") != null);
     }
 }
+
+test "workflow replay: second workflow under orchestrator reviews code run from first workflow" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "proj/.ymir/local/worktrees/yw_orch");
+    try tmp.dir.createDirPath(io, "proj/.ymir/local/worktrees/yw_code1");
+    try tmp.dir.createDirPath(io, "outside");
+    const proj = try std.fs.path.join(arena, &.{ base, "proj" });
+    const wt_orch = try std.fs.path.join(
+        arena,
+        &.{ proj, ".ymir", "local", "worktrees", "yw_orch" },
+    );
+    const wt_code1 = try std.fs.path.join(
+        arena,
+        &.{ proj, ".ymir", "local", "worktrees", "yw_code1" },
+    );
+    const outside = try std.fs.path.join(arena, &.{ base, "outside" });
+
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = Scheduler.init(gpa, rig.t.db, rig.fake_clock.clock(), .{
+        .config = .{ .slots_max = 4, .session_slots_max = 4 },
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+        .io = io,
+    });
+    defer s.deinit();
+
+    // Seed orchestrator -> wf1 -> {yw_code1 (worktree), yw_code2 (worktree=false)} in s1,
+    // plus a foreign run in s2 and an outside-project run in s1.
+    try workers_db.run_put(rig.t.db, arena, &.{
+        .id = "yw_orch0000000001",
+        .parent = "sup:s1",
+        .role = .orchestrator,
+        .name = "orch",
+        .cwd = wt_orch,
+        .wt_path = wt_orch,
+        .task = "orch",
+    }, "s1", null);
+    try workers_db.run_put(rig.t.db, arena, &.{
+        .id = "yw_wf100000000001",
+        .parent = "yw_orch0000000001",
+        .role = .workflow,
+        .name = "wf1",
+        .cwd = wt_orch,
+        .task = "workflow",
+    }, "s1", null);
+    try workers_db.run_put(rig.t.db, arena, &.{
+        .id = "yw_code1000000001",
+        .parent = "yw_wf100000000001",
+        .role = .worker,
+        .name = "code1",
+        .cwd = wt_orch,
+        .wt_path = wt_code1,
+        .task = "implement 1",
+    }, "s1", null);
+    try workers_db.run_put(rig.t.db, arena, &.{
+        .id = "yw_code2000000002",
+        .parent = "yw_wf100000000001",
+        .role = .worker,
+        .name = "code2",
+        .cwd = proj,
+        .wt_path = "",
+        .worktree = false,
+        .task = "implement 2",
+    }, "s1", null);
+    try workers_db.run_put(rig.t.db, arena, &.{
+        .id = "yw_foreign0000001",
+        .parent = "sup:s2",
+        .role = .worker,
+        .name = "foreign",
+        .cwd = proj,
+        .wt_path = wt_code1,
+        .task = "foreign",
+    }, "s2", null);
+    try workers_db.run_put(rig.t.db, arena, &.{
+        .id = "yw_outside0000001",
+        .parent = "yw_wf100000000001",
+        .role = .worker,
+        .name = "outside",
+        .cwd = outside,
+        .wt_path = outside,
+        .task = "outside",
+    }, "s1", null);
+
+    // Workflow #2 reviews both yw_code1 (sibling worktree) and yw_code2 (worktree=false).
+    var wf2 = try make_workflow(
+        "yw_wf200000000002",
+        "yw_orch0000000001",
+        "review-both",
+        \\local r1 = subagent.start{
+        \\  kind = "review",
+        \\  of = "yw_code1000000001",
+        \\  task = "review code1",
+        \\  scout_skip = "no files",
+        \\}
+        \\local r2 = subagent.start{
+        \\  kind = "review",
+        \\  of = "yw_code2000000002",
+        \\  task = "review code2",
+        \\  worktree = false,
+        \\  scout_skip = "no files",
+        \\}
+        \\return r1.run .. "," .. r2.run
+        ,
+    );
+    try wf2.set(gpa, "cwd", wt_orch);
+    const wf2_idx = try s.start(wf2);
+    try testing.expectEqual(run_module.State.done, s.actor.get(wf2_idx).state);
+    try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+    const rev1_idx = s.actor.find(rig.runners.spawned.items[0]) orelse
+        return error.TestUnexpectedResult;
+    const rev2_idx = s.actor.find(rig.runners.spawned.items[1]) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(wt_code1, s.actor.get(rev1_idx).cwd);
+    try testing.expectEqualStrings(proj, s.actor.get(rev2_idx).cwd);
+
+    // Workflow #3 trying cross-session of= fails with exact session refusal.
+    var wf3 = try make_workflow(
+        "yw_wf300000000003",
+        "yw_orch0000000001",
+        "bad-session",
+        \\local r = subagent.start{
+        \\  kind = "review",
+        \\  of = "yw_foreign0000001",
+        \\  task = "review foreign",
+        \\  scout_skip = "no files",
+        \\}
+        \\return r.run
+        ,
+    );
+    try wf3.set(gpa, "cwd", wt_orch);
+    const wf3_idx = try s.start(wf3);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf3_idx).state);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        s.actor.get(wf3_idx).@"error",
+        "is not in the caller's session",
+    ) != null);
+
+    // Workflow #4 trying outside-project of= fails with exact project refusal.
+    var wf4 = try make_workflow(
+        "yw_wf400000000004",
+        "yw_orch0000000001",
+        "bad-tree",
+        \\local r = subagent.start{
+        \\  kind = "review",
+        \\  of = "yw_outside0000001",
+        \\  task = "review outside",
+        \\  scout_skip = "no files",
+        \\}
+        \\return r.run
+        ,
+    );
+    try wf4.set(gpa, "cwd", wt_orch);
+    const wf4_idx = try s.start(wf4);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(wf4_idx).state);
+    try testing.expect(
+        std.mem.indexOf(
+            u8,
+            s.actor.get(wf4_idx).@"error",
+            "tree is outside the caller's project",
+        ) != null,
+    );
+}

@@ -2254,18 +2254,100 @@ fn step_task(
     return out.written();
 }
 
+const TREE_DEPTH_MAX: usize = paths.COMPONENTS_MAX;
+const GIT_FILE_MAX: usize = 16 * 1024;
+
+fn session_from_parent(parent: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, parent, SESSION_PREFIX)) return null;
+    const bare = parent[SESSION_PREFIX.len..];
+    return if (bare.len > 0) bare else null;
+}
+
+/// Resolves the root session id of run `id` from its persisted `session` column or by
+/// walking its `parent` chain up to `sup:<session>`. Bounded by `HOPS_MAX`.
+fn run_root_session(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    id: []const u8,
+) db_module.Error!?[]const u8 {
+    if (id.len == 0) return null;
+    if (session_from_parent(id)) |bare| return bare;
+    if (try db_module.run_session(coordinator.db, arena, id)) |session| {
+        if (session.len > 0) return session;
+    }
+    var current: []const u8 = id;
+    for (0..db_module.HOPS_MAX) |_| {
+        const parent = (try db_module.run_parent(
+            coordinator.db,
+            arena,
+            current,
+        )) orelse return null;
+        if (parent.len == 0) return null;
+        if (session_from_parent(parent)) |bare| return bare;
+        if (try db_module.run_session(coordinator.db, arena, parent)) |session| {
+            if (session.len > 0) return session;
+        }
+        current = parent;
+    }
+    return null;
+}
+
 fn of_in_caller_tree(
     coordinator: *Coordinator,
     arena: Allocator,
     id: []const u8,
 ) db_module.Error!bool {
-    if (coordinator.caller.session.len > 0) {
-        if (try db_module.run_session(coordinator.db, arena, id)) |session| {
-            if (session.len > 0 and std.mem.eql(u8, session, coordinator.caller.session)) {
-                return true;
-            }
+    switch (coordinator.caller.role) {
+        .main, .orchestrator, .workflow => {},
+        .worker, .reviewer, .specialist, .consultant, .oracle => return false,
+    }
+    const fallback_session: ?[]const u8 = if (coordinator.caller.session.len > 0 and
+        !std.mem.eql(u8, coordinator.caller.session, coordinator.caller.id))
+        coordinator.caller.session
+    else
+        null;
+    const caller_session: ?[]const u8 = switch (coordinator.caller.role) {
+        .main => if (coordinator.caller.session.len > 0)
+            coordinator.caller.session
+        else
+            session_from_parent(coordinator.caller.id),
+        .orchestrator, .workflow => (try coordinator.run_root_session(
+            arena,
+            coordinator.caller.id,
+        )) orelse fallback_session,
+        .worker, .reviewer, .specialist, .consultant, .oracle => unreachable,
+    };
+    const target_session = try coordinator.run_root_session(arena, id);
+    if (caller_session) |cs| {
+        if (target_session) |ts| {
+            if (std.mem.eql(u8, ts, cs)) return true;
         }
     }
+
+    // Fallback when root session is unknown (e.g. a detached orchestrator tree):
+    // main/orchestrator callers own their descendants; a workflow shares its parent
+    // orchestrator's ancestor chain.
+    var allowed_ancestors: [db_module.HOPS_MAX + 1][]const u8 = undefined;
+    var allowed_len: usize = 0;
+    if (coordinator.caller.id.len > 0) {
+        allowed_ancestors[allowed_len] = coordinator.caller.id;
+        allowed_len += 1;
+    }
+    if (coordinator.caller.role == .workflow and coordinator.caller.id.len > 0) {
+        var up: []const u8 = coordinator.caller.id;
+        for (0..db_module.HOPS_MAX) |_| {
+            const parent = (try db_module.run_parent(
+                coordinator.db,
+                arena,
+                up,
+            )) orelse break;
+            if (parent.len == 0) break;
+            allowed_ancestors[allowed_len] = parent;
+            allowed_len += 1;
+            up = parent;
+        }
+    }
+
     var current: []const u8 = id;
     for (0..db_module.HOPS_MAX) |_| {
         const parent = (try db_module.run_parent(
@@ -2274,8 +2356,145 @@ fn of_in_caller_tree(
             current,
         )) orelse return false;
         if (parent.len == 0) return false;
-        if (std.mem.eql(u8, parent, coordinator.caller.id)) return true;
+        for (allowed_ancestors[0..allowed_len]) |anc| {
+            if (std.mem.eql(u8, parent, anc)) return true;
+        }
         current = parent;
+    }
+    return false;
+}
+
+const GitOrigin = struct {
+    repo_root: []const u8 = "",
+    common_dir: []const u8 = "",
+};
+
+fn is_dir(io: std.Io, path: []const u8) bool {
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return stat.kind == .directory;
+}
+
+fn is_symlink(io: std.Io, path: []const u8) bool {
+    const stat = std.Io.Dir.cwd().statFile(
+        io,
+        path,
+        .{ .follow_symlinks = false },
+    ) catch return false;
+    return stat.kind == .sym_link;
+}
+
+fn read_trimmed_file(
+    arena: Allocator,
+    io: std.Io,
+    path: []const u8,
+) Allocator.Error!?[]const u8 {
+    const limit: std.Io.Limit = .limited(GIT_FILE_MAX);
+    const content = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        arena,
+        limit,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const trimmed = std.mem.trim(u8, content, " \t\r\n");
+    return if (trimmed.len > 0) trimmed else null;
+}
+
+fn read_gitdir_target(
+    arena: Allocator,
+    io: std.Io,
+    folder: []const u8,
+    dot_git: []const u8,
+) Allocator.Error!?[]const u8 {
+    const line = (try read_trimmed_file(arena, io, dot_git)) orelse return null;
+    const prefix = "gitdir:";
+    if (!std.mem.startsWith(u8, line, prefix)) return null;
+    const named = std.mem.trim(u8, line[prefix.len..], " \t\r\n");
+    if (named.len == 0) return null;
+    if (paths.is_absolute(.native, named)) return named;
+    return try std.fs.path.join(arena, &.{ folder, named });
+}
+
+fn git_common_from_gitdir(resolved_gitdir: []const u8) []const u8 {
+    const parent = paths.parent(.native, resolved_gitdir) orelse return resolved_gitdir;
+    if (paths.equal(.native, std.fs.path.basename(parent), "worktrees")) {
+        return paths.parent(.native, parent) orelse parent;
+    }
+    return resolved_gitdir;
+}
+
+fn repo_root_from_common(common: []const u8) []const u8 {
+    if (!paths.equal(.native, std.fs.path.basename(common), ".git")) return "";
+    const parent = paths.parent(.native, common) orelse return "";
+    if (paths.parent(.native, parent) == null) return "";
+    return parent;
+}
+
+/// Checks `.git` directly at `folder` (no upward walk above the caller's project root).
+fn git_origin_at(
+    arena: Allocator,
+    io: std.Io,
+    folder: []const u8,
+) Allocator.Error!GitOrigin {
+    const dot_git = try std.fs.path.join(arena, &.{ folder, ".git" });
+    if (is_dir(io, dot_git)) {
+        const common = (try normalize_tree(arena, io, dot_git)) orelse return .{};
+        return .{ .repo_root = folder, .common_dir = common };
+    }
+    if (try read_gitdir_target(arena, io, folder, dot_git)) |gitdir| {
+        const resolved = (try normalize_tree(arena, io, gitdir)) orelse return .{};
+        const common = git_common_from_gitdir(resolved);
+        return .{ .repo_root = repo_root_from_common(common), .common_dir = common };
+    }
+    return .{};
+}
+
+/// Strips `<root>/.ymir/local/worktrees/<id>` when `path` is a direct worktree directory,
+/// returning `<root>`. Refuses filesystem roots.
+fn worktree_project_root(path: []const u8) ?[]const u8 {
+    const worktrees = paths.parent(.native, path) orelse return null;
+    if (!paths.equal(.native, std.fs.path.basename(worktrees), "worktrees")) return null;
+    const local = paths.parent(.native, worktrees) orelse return null;
+    if (!paths.equal(.native, std.fs.path.basename(local), "local")) return null;
+    const ymir = paths.parent(.native, local) orelse return null;
+    if (!paths.equal(.native, std.fs.path.basename(ymir), paths.STATE_FOLDER)) return null;
+    const project = paths.parent(.native, ymir) orelse return null;
+    if (paths.parent(.native, project) == null) return null;
+    return project;
+}
+
+/// Verifies bidirectionally that `clean` is inside a linked git worktree registered under
+/// `trusted_common/worktrees/<name>` whose `gitdir` points back to that worktree's `.git`.
+fn is_verified_linked_worktree(
+    arena: Allocator,
+    io: std.Io,
+    clean: []const u8,
+    trusted_common: []const u8,
+) Allocator.Error!bool {
+    if (trusted_common.len == 0) return false;
+    const wt_meta_root = try std.fs.path.join(arena, &.{ trusted_common, "worktrees" });
+    var folder: []const u8 = clean;
+    for (0..TREE_DEPTH_MAX) |_| {
+        const dot_git = try std.fs.path.join(arena, &.{ folder, ".git" });
+        if (try read_gitdir_target(arena, io, folder, dot_git)) |gitdir| {
+            const resolved_gitdir = (try normalize_tree(arena, io, gitdir)) orelse return false;
+            const parent = paths.parent(.native, resolved_gitdir) orelse return false;
+            if (!paths.equal(.native, parent, wt_meta_root)) return false;
+            const back_file = try std.fs.path.join(arena, &.{ resolved_gitdir, "gitdir" });
+            const back_raw = (try read_trimmed_file(arena, io, back_file)) orelse return false;
+            const back_joined = if (paths.is_absolute(.native, back_raw))
+                back_raw
+            else
+                try std.fs.path.join(arena, &.{ resolved_gitdir, back_raw });
+            const back_norm = (try normalize_tree(arena, io, back_joined)) orelse return false;
+            const dot_git_norm = (try normalize_tree(arena, io, dot_git)) orelse return false;
+            return paths.equal(.native, back_norm, dot_git_norm);
+        }
+        const up = paths.parent(.native, folder) orelse break;
+        if (up.len == folder.len) break;
+        folder = up;
     }
     return false;
 }
@@ -2285,36 +2504,95 @@ fn of_tree_allowed(
     arena: Allocator,
     tree: []const u8,
 ) Allocator.Error!bool {
-    const clean = try normalize_tree(arena, coordinator.io, tree);
-    const project_base = if (coordinator.root.len > 0)
-        coordinator.root
+    if (tree.len == 0 or !paths.is_absolute(.native, tree)) return false;
+    const clean = (try normalize_tree(arena, coordinator.io, tree)) orelse return false;
+
+    const caller_cwd = if (coordinator.caller.cwd.len > 0 and
+        paths.is_absolute(.native, coordinator.caller.cwd))
+        (try normalize_tree(arena, coordinator.io, coordinator.caller.cwd)) orelse ""
     else
-        coordinator.caller.cwd;
-    if (project_base.len > 0) {
-        const wt_raw = try std.fs.path.join(
-            arena,
-            &.{ project_base, ".ymir", "local", "worktrees" },
-        );
-        const wt_root = try normalize_tree(arena, coordinator.io, wt_raw);
-        if (paths.is_inside(.native, clean, wt_root)) return true;
+        "";
+    const coord_root = if (coordinator.root.len > 0 and
+        paths.is_absolute(.native, coordinator.root))
+        (try normalize_tree(arena, coordinator.io, coordinator.root)) orelse ""
+    else
+        "";
+
+    if (caller_cwd.len > 0 and paths.is_inside(.native, clean, caller_cwd)) return true;
+    if (coord_root.len > 0 and paths.is_inside(.native, clean, coord_root)) return true;
+
+    const bases = [_][]const u8{ coord_root, caller_cwd };
+    for (bases) |base| {
+        if (base.len == 0) continue;
+        if (worktree_project_root(base)) |proj| {
+            if (paths.is_inside(.native, clean, proj)) return true;
+        }
     }
-    if (coordinator.caller.cwd.len > 0) {
-        const caller_root = try normalize_tree(arena, coordinator.io, coordinator.caller.cwd);
-        if (paths.is_inside(.native, clean, caller_root)) return true;
+
+    if (coordinator.io) |real_io| {
+        for (bases) |base| {
+            if (base.len == 0) continue;
+            const origin = try git_origin_at(arena, real_io, base);
+            if (origin.repo_root.len > 0 and paths.is_inside(.native, clean, origin.repo_root)) {
+                return true;
+            }
+            if (origin.common_dir.len > 0 and
+                try is_verified_linked_worktree(arena, real_io, clean, origin.common_dir))
+            {
+                return true;
+            }
+        }
     }
     return false;
 }
 
-fn normalize_tree(arena: Allocator, io: ?std.Io, raw: []const u8) Allocator.Error![]const u8 {
+/// Resolves `raw` to a canonical path. When `io` is present, resolves symlinks on `raw`
+/// or its longest existing ancestor and refuses dangling symlinks so a non-existent tail
+/// cannot bypass `is_inside`.
+fn normalize_tree(arena: Allocator, io: ?std.Io, raw: []const u8) Allocator.Error!?[]const u8 {
     if (io) |real_io| {
-        if (paths.real_path(arena, real_io, raw)) |resolved|
-            return resolved
-        else |err| switch (err) {
+        if (paths.real_path(arena, real_io, raw)) |resolved| {
+            return resolved;
+        } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {},
         }
+        var tail: [TREE_DEPTH_MAX][]const u8 = undefined;
+        var tail_len: usize = 0;
+        var probe: []const u8 = raw;
+        while (tail_len < TREE_DEPTH_MAX) {
+            const trimmed = std.mem.trimEnd(u8, probe, "/\\");
+            if (trimmed.len == 0) break;
+            const base = std.fs.path.basename(trimmed);
+            const dir = std.fs.path.dirname(trimmed) orelse break;
+            if (dir.len == trimmed.len) break;
+            if (base.len > 0) {
+                tail[tail_len] = base;
+                tail_len += 1;
+            }
+            probe = dir;
+            if (paths.real_path(arena, real_io, probe)) |resolved| {
+                if (tail_len > 0) {
+                    const first_missing = try std.fs.path.join(
+                        arena,
+                        &.{ resolved, tail[tail_len - 1] },
+                    );
+                    if (is_symlink(real_io, first_missing)) return null;
+                }
+                var parts: [TREE_DEPTH_MAX + 1][]const u8 = undefined;
+                parts[0] = resolved;
+                for (0..tail_len) |i| {
+                    parts[1 + i] = tail[tail_len - 1 - i];
+                }
+                return try std.fs.path.resolve(arena, parts[0 .. 1 + tail_len]);
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            }
+        }
+        if (tail_len == TREE_DEPTH_MAX) return null;
     }
-    return std.fs.path.resolve(arena, &.{raw});
+    return try std.fs.path.resolve(arena, &.{raw});
 }
 
 /// The task of a reviewer: its own task, the criteria and notes of the step it reviews (the
