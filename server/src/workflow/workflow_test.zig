@@ -188,7 +188,7 @@ test "workflow journal: journal_begin waits out a write lock of another connecti
     try testing.expectEqual(journal.State.running, steps[0].state);
 }
 
-test "workflow W1.1: replay after restart skips done steps and retries cut step" {
+test "workflow replay: restart skips done steps and retries cut step" {
     var rig = try Rig.init();
     defer rig.deinit();
     const gpa = testing.allocator;
@@ -307,7 +307,7 @@ test "workflow W1.1: replay after restart skips done steps and retries cut step"
     try testing.expectEqual(journal.State.done, steps[1].state);
 }
 
-test "workflow W1.2: idempotent child start finds existing child when row write was lost" {
+test "workflow replay: idempotent child start finds existing child after lost row write" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -341,7 +341,7 @@ test "workflow W1.2: idempotent child start finds existing child when row write 
     try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
 }
 
-test "workflow W1.3: waiting workflow holds no process and sibling takes the slot" {
+test "workflow lifecycle: waiting workflow holds no process and sibling takes slot" {
     var rig = try Rig.init();
     defer rig.deinit();
     // Only 1 worker slot total!
@@ -371,7 +371,7 @@ test "workflow W1.3: waiting workflow holds no process and sibling takes the slo
     try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
 }
 
-test "workflow W1.4: wake on child end replays workflow and returns child result" {
+test "workflow replay: wake on child end replays workflow and returns child result" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -399,7 +399,7 @@ test "workflow W1.4: wake on child end replays workflow and returns child result
     try testing.expectEqualStrings("done:all green", s.actor.get(wf_idx).result);
 }
 
-test "workflow W1.5: replay divergence wakes owner with decide call and cancel fails" {
+test "workflow replay: divergence wakes owner with decide call and cancel fails" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -440,7 +440,7 @@ test "workflow W1.5: replay divergence wakes owner with decide call and cancel f
     );
 }
 
-test "workflow W1.6: tools.bash is unknown global and busy loop hits budget text" {
+test "workflow sandbox: tools.bash is unknown global and busy loop hits budget" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -467,7 +467,7 @@ test "workflow W1.6: tools.bash is unknown global and busy loop hits budget text
     try testing.expectEqualStrings(runtime.BUDGET_TEXT, s.actor.get(idx2).@"error");
 }
 
-test "workflow W1.7: host auto-resume wakes workflow at recover after offline end" {
+test "workflow lifecycle: host auto-resume wakes workflow at recover after offline end" {
     var rig = try Rig.init();
     defer rig.deinit();
     const gpa = testing.allocator;
@@ -509,7 +509,7 @@ test "workflow W1.7: host auto-resume wakes workflow at recover after offline en
     try testing.expectEqualStrings("finished offline", s2.actor.get(wf_idx).result);
 }
 
-test "workflow W1.8: workflow resume by name reruns failed workflow from its journal" {
+test "workflow lifecycle: resume by name reruns failed workflow from its journal" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -553,7 +553,7 @@ test "workflow W1.8: workflow resume by name reruns failed workflow from its jou
     try testing.expectEqualStrings(want, s.actor.get(wf_idx).result);
 }
 
-test "workflow W1.9: name is unique among live workflows" {
+test "workflow lifecycle: name is unique among live workflows" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -577,7 +577,7 @@ test "workflow W1.9: name is unique among live workflows" {
     try testing.expect(std.mem.find(u8, s.refused(), "release") != null);
 }
 
-test "workflow W1.10: purge keeps children of a live workflow run" {
+test "workflow lifecycle: purge keeps children of a live workflow run" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -621,7 +621,7 @@ test "workflow W1.10: purge keeps children of a live workflow run" {
     }
 }
 
-test "workflow W1.11: requests.serve resolves workflow resume by name and returns run id" {
+test "workflow lifecycle: requests.serve resolves resume by name and returns run id" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -669,7 +669,7 @@ test "workflow W1.11: requests.serve resolves workflow resume by name and return
     try testing.expectEqualStrings("proceed", s.actor.get(wf_idx).result);
 }
 
-test "workflow W1.12: policy chain copies to children and start route checks apply" {
+test "workflow policy: chain copies to children and start route checks apply" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -711,7 +711,7 @@ test "workflow W1.12: policy chain copies to children and start route checks app
     try testing.expect(std.mem.find(u8, s.actor.get(bad_idx).@"error", "provider/id") != null);
 }
 
-test "workflow W1.12b: empty workflow policy does not produce a fail-closed child policy" {
+test "workflow policy: empty workflow policy does not produce fail-closed child policy" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -733,7 +733,7 @@ test "workflow W1.12b: empty workflow policy does not produce a fail-closed chil
     try testing.expectEqualStrings("", s.actor.get(child_idx).policy);
 }
 
-test "workflow W1.13: native workflow tool enforces may_start role gate" {
+test "workflow policy: native workflow tool enforces may_start role gate" {
     var rig = try Rig.init();
     defer rig.deinit();
     const gpa = testing.allocator;
@@ -797,7 +797,7 @@ test "workflow W1.13: native workflow tool enforces may_start role gate" {
     }
 }
 
-test "workflow W1.14: resume rejects another session's workflow by name and by id" {
+test "workflow policy: resume rejects another session's workflow by name and id" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -837,7 +837,7 @@ test "workflow W1.14: resume rejects another session's workflow by name and by i
     }
 }
 
-test "workflow W1.15: wait accepts only the workflow's own children" {
+test "workflow policy: wait accepts only the workflow's own children" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -865,7 +865,7 @@ test "workflow W1.15: wait accepts only the workflow's own children" {
     try testing.expect(std.mem.find(u8, s.actor.get(wf_idx).@"error", "not a child") != null);
 }
 
-test "workflow W1.16: workflow globals exclude store, string.dump, and coroutine" {
+test "workflow sandbox: globals exclude store, string.dump, and coroutine" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -934,7 +934,7 @@ fn send_patch_request(
     return try requests.parse_reply(arena, reply_raw);
 }
 
-test "workflow W3.1: decide sends one call and suspends with no slot" {
+test "workflow decide: sends one call and suspends with no slot" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(1);
@@ -973,7 +973,7 @@ test "workflow W3.1: decide sends one call and suspends with no slot" {
     try testing.expectEqualStrings(expected_arg, s.actor.get(wf_idx).wait_arg);
 }
 
-test "workflow W3.2: reply to decide call wakes workflow and returns answer" {
+test "workflow decide: reply wakes workflow and returns answer" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -1017,7 +1017,7 @@ test "workflow W3.2: reply to decide call wakes workflow and returns answer" {
     try testing.expectEqualStrings("\"safe\"", steps[0].result.?);
 }
 
-test "workflow W3.3: replay after decide answer returns journaled answer without second mail" {
+test "workflow decide: replay returns journaled answer without second mail" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -1061,7 +1061,7 @@ test "workflow W3.3: replay after decide answer returns journaled answer without
     try testing.expectEqual(@as(i64, 1), try count_calls_from(rig.t.db, owner));
 }
 
-test "workflow W3.4: divergence sends a decide call to owner instead of failing" {
+test "workflow decide: divergence sends decide call to owner instead of failing" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -1094,7 +1094,7 @@ test "workflow W3.4: divergence sends a decide call to owner instead of failing"
     );
 }
 
-test "workflow W3.5: cancel answer to divergence call ends run failed with divergence text" {
+test "workflow decide: cancel answer to divergence ends run failed" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -1136,7 +1136,7 @@ test "workflow W3.5: cancel answer to divergence call ends run failed with diver
     try testing.expectEqual(@as(i64, 1), try count_calls_from(rig.t.db, owner));
 }
 
-test "workflow W3.6: patch with matching prefix resumes and runs the new tail" {
+test "workflow patch: matching prefix resumes and runs new tail" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -1174,7 +1174,7 @@ test "workflow W3.6: patch with matching prefix resumes and runs the new tail" {
     try testing.expectEqualStrings("new-tail", s.actor.get(wf_idx).result);
 }
 
-test "workflow W3.7: patch with different prefix refuses naming the first different step" {
+test "workflow patch: different prefix refuses naming first different step" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -1219,7 +1219,7 @@ test "workflow W3.7: patch with different prefix refuses naming the first differ
     );
 }
 
-test "workflow W3.8: patch by a sender that does not command the run refuses" {
+test "workflow patch: sender that does not command run is refused" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -1253,7 +1253,7 @@ test "workflow W3.8: patch by a sender that does not command the run refuses" {
         try testing.expectEqual(run_module.State.failed, s.actor.get(wf_idx).state);
     }
 }
-test "workflow W3.9: golden texts for workflow tool, codemode helper, decide, and patch" {
+test "workflow patch: golden texts for workflow tool, codemode helper, decide, patch" {
     // 1. Native workflow tool description and schema.
     var found_tool = false;
     for (Coordinator.TOOLS) |tool| {
@@ -1329,7 +1329,7 @@ test "workflow W3.9: golden texts for workflow tool, codemode helper, decide, an
     );
 }
 
-test "workflow W3.10: patch_workflow leaves workflow_code unchanged when resume is refused" {
+test "workflow patch: leaves workflow_code unchanged when resume is refused" {
     const cleanup_module = @import("../workers/cleanup.zig");
     const Pool = @import("../loop/pool.zig");
 
@@ -1383,7 +1383,7 @@ test "workflow W3.10: patch_workflow leaves workflow_code unchanged when resume 
     try testing.expectEqualStrings(old_code, db_row.workflow_code);
 }
 
-test "workflow W2: simple.lua example reaches done in rig" {
+test "workflow examples: simple.lua reaches done in rig" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -1409,7 +1409,7 @@ test "workflow W2: simple.lua example reaches done in rig" {
     try testing.expectEqualStrings("patch ready", s.actor.get(wf_idx).result);
 }
 
-test "workflow W2: review_loop.lua example reaches done with rework on changes" {
+test "workflow examples: review_loop.lua reaches done with rework on changes" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -1448,7 +1448,7 @@ test "workflow W2: review_loop.lua example reaches done with rework on changes" 
     try testing.expectEqualStrings("v2 fixed", s.actor.get(wf_idx).result);
 }
 
-test "workflow W2: parallel_lanes.lua example reaches done in rig" {
+test "workflow examples: parallel_lanes.lua reaches done in rig" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -1744,7 +1744,7 @@ test "workflow wait: wait without ids uses list_children and returns enriched fi
     try testing.expectEqualStrings("blocked|ymir/all-branch|cccc3333|", s.actor.get(wf_idx).result);
 }
 
-test "workflow WF-4A: wait without ids after restart returns persisted children" {
+test "workflow wait: wait without ids after restart returns persisted children" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -1824,7 +1824,7 @@ test "workflow WF-4A: wait without ids after restart returns persisted children"
     );
 }
 
-test "workflow WF-4A: list_children deduplicates child present in both actor and SQLite" {
+test "workflow wait: list_children deduplicates child in actor and SQLite" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -1875,7 +1875,7 @@ test "workflow WF-4A: list_children deduplicates child present in both actor and
     );
 }
 
-test "workflow WF-4A: list_children excludes persisted children of another parent" {
+test "workflow wait: list_children excludes persisted children of another parent" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -1916,7 +1916,7 @@ test "workflow WF-4A: list_children excludes persisted children of another paren
     try testing.expectEqualStrings("1|yw_0000000000000431", s.actor.get(wf_idx).result);
 }
 
-test "workflow WF-4A: start_child after restart reuses persisted ended child without duplicating" {
+test "workflow wait: start_child after restart reuses persisted ended child" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -1960,7 +1960,7 @@ test "workflow WF-4A: start_child after restart reuses persisted ended child wit
     try testing.expectEqualStrings("original ended result", stored.result);
 }
 
-test "workflow WF-4A: start_child refuses when persisted run id belongs to another parent" {
+test "workflow wait: start_child refuses when persisted run belongs to another parent" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -2009,7 +2009,7 @@ test "workflow WF-4A: start_child refuses when persisted run id belongs to anoth
     try testing.expectEqualStrings("foreign result", stored.result);
 }
 
-test "workflow WF-4B: handoff returns deterministic packet for child run with zero LLM call" {
+test "workflow handoff: returns deterministic packet for child run with zero LLM call" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -2050,7 +2050,7 @@ test "workflow WF-4B: handoff returns deterministic packet for child run with ze
     try testing.expectEqual(@as(usize, 0), rig.runners.spawned.items.len);
 }
 
-test "workflow WF-4B: handoff allows self and descendant runs and refuses foreign runs" {
+test "workflow handoff: allows self and descendants and refuses foreign runs" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -2116,7 +2116,7 @@ test "workflow WF-4B: handoff allows self and descendant runs and refuses foreig
     try testing.expectEqual(@as(usize, 0), rig.runners.spawned.items.len);
 }
 
-test "workflow WF-4B: handoff refuses missing, empty, or non-table input without crashing" {
+test "workflow handoff: refuses missing, empty, or non-table input without crashing" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -2150,7 +2150,7 @@ test "workflow WF-4B: handoff refuses missing, empty, or non-table input without
     try testing.expect(parts.next() == null);
 }
 
-test "workflow WF-4B: handoff journal step replays cached packet on resume" {
+test "workflow handoff: journal step replays cached packet on resume" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -2215,7 +2215,7 @@ test "workflow WF-4B: handoff journal step replays cached packet on resume" {
     try testing.expect(std.mem.endsWith(u8, res, "||proceed"));
 }
 
-test "workflow WF-4B: patch_workflow dry-replays journaled handoff and runs post-patch handoff" {
+test "workflow handoff: patch_workflow dry-replays journaled handoff and runs new tail" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -2336,7 +2336,7 @@ const InlineNoopCb = struct {
     }
 };
 
-test "workflow WF-5: parse_inline_pragma positive and negative cases" {
+test "workflow inline: parse_inline_pragma positive and negative cases" {
     // Positive cases
     try testing.expect(runtime.parse_inline_pragma("--- inline=true"));
     try testing.expect(runtime.parse_inline_pragma("--- inline=true\nreturn 1"));
@@ -2357,7 +2357,7 @@ test "workflow WF-5: parse_inline_pragma positive and negative cases" {
     try testing.expect(!runtime.parse_inline_pragma("-- inline=true"));
 }
 
-test "workflow WF-5: 2-stage inline workflow yields stages and completes deterministically" {
+test "workflow inline: 2-stage workflow yields stages and completes deterministically" {
     var rig = try Rig.init();
     defer rig.deinit();
     const gpa = testing.allocator;
@@ -2456,7 +2456,7 @@ test "workflow WF-5: 2-stage inline workflow yields stages and completes determi
     }
 }
 
-test "workflow WF-5: inline pragma activates inline mode with default exec_mode" {
+test "workflow inline: pragma activates inline mode with default exec_mode" {
     var rig = try Rig.init();
     defer rig.deinit();
     const gpa = testing.allocator;
@@ -2488,7 +2488,7 @@ test "workflow WF-5: inline pragma activates inline mode with default exec_mode"
     }
 }
 
-test "workflow WF-5: per-stage inline=false escape hatch spawns child while siblings yield inline" {
+test "workflow inline: per-stage inline=false spawns child while siblings yield" {
     var rig = try Rig.init();
     defer rig.deinit();
     const gpa = testing.allocator;
@@ -2550,7 +2550,7 @@ test "workflow WF-5: per-stage inline=false escape hatch spawns child while sibl
     }
 }
 
-test "workflow WF-5: deliver_inline_stage rejects bad owner, missing, non-running" {
+test "workflow inline: deliver_inline_stage rejects bad owner, missing, non-running" {
     var rig = try Rig.init();
     defer rig.deinit();
     const gpa = testing.allocator;
@@ -2615,7 +2615,7 @@ test "workflow WF-5: deliver_inline_stage rejects bad owner, missing, non-runnin
     );
 }
 
-test "workflow WF-5: dry_replay succeeds on inline pragma workflow with zero side effects" {
+test "workflow inline: dry_replay succeeds on inline pragma with zero side effects" {
     var rig = try Rig.init();
     defer rig.deinit();
     const gpa = testing.allocator;
@@ -2647,7 +2647,7 @@ test "workflow WF-5: dry_replay succeeds on inline pragma workflow with zero sid
     try testing.expectEqual(@as(usize, 0), steps.len);
 }
 
-test "workflow WF-6: inline_local 2-stage delivery refuses bad verb or foreign caller" {
+test "workflow inline: inline_local 2-stage refuses bad verb or foreign caller" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -2756,7 +2756,7 @@ test "workflow WF-6: inline_local 2-stage delivery refuses bad verb or foreign c
     );
 }
 
-test "workflow WF-6: inline_local pragma and inline=false escape spawns child" {
+test "workflow inline: inline_local pragma and inline=false escape spawns child" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);
@@ -2818,7 +2818,7 @@ test "workflow WF-6: inline_local pragma and inline=false escape spawns child" {
     try testing.expectEqualStrings("t1:child-ok", s.actor.get(wf_idx).result);
 }
 
-test "workflow WF-6: Run JSON roundtrip preserves exec_mode and active inline stage" {
+test "workflow inline: Run JSON roundtrip preserves exec_mode and active inline stage" {
     const gpa = testing.allocator;
 
     var original: Run = .{
@@ -2852,7 +2852,7 @@ test "workflow WF-6: Run JSON roundtrip preserves exec_mode and active inline st
     try testing.expectEqualStrings("", legacy.inline_stage_key);
 }
 
-test "workflow WF-6: inline_background binds 1 solo actor and completes via mail" {
+test "workflow inline: inline_background binds 1 solo actor and completes via mail" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler(4);

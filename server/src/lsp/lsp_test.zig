@@ -465,7 +465,7 @@ test "lsp client: definition, references, hover, symbols and diagnostics" {
     try testing.expectEqual(@as(u32, 1), fixture.servers.count());
 }
 
-test "lsp tool D01: definition includes docs, body and a bounded read hint" {
+test "lsp tool: definition includes docs, body and a bounded read hint" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -489,7 +489,7 @@ test "lsp tool D01: definition includes docs, body and a bounded read hint" {
     }));
 }
 
-test "lsp tool D02: a reference shows its use kind and enclosing symbol" {
+test "lsp tool: a reference shows its use kind and enclosing symbol" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -504,7 +504,7 @@ test "lsp tool D02: a reference shows its use kind and enclosing symbol" {
     , "1 reference in 1 file (fake-zig)\nuse.zig\n  2:8 [use in alpha]: beta(alpha);");
 }
 
-test "lsp tool D03: a definition reference does not repeat its enclosing symbol" {
+test "lsp tool: a definition reference does not repeat its enclosing symbol" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -567,7 +567,7 @@ test "lsp probe: a dot file names the server; a file in a dot folder does not" {
     try testing.expect(missed.failed);
 }
 
-test "lsp tool D04: a workspace query reports outside-only symbols" {
+test "lsp tool: a workspace query reports outside-only symbols" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -578,7 +578,7 @@ test "lsp tool D04: a workspace query reports outside-only symbols" {
     , "No symbols in the project match \"outside\" (1 outside it).");
 }
 
-test "lsp tool D05: a pathless workspace query reports no symbols" {
+test "lsp tool: a pathless workspace query reports no symbols" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -589,7 +589,7 @@ test "lsp tool D05: a pathless workspace query reports no symbols" {
     , "No symbols match \"absent\".");
 }
 
-test "lsp tool D06: workspace symbols stop at fifty and suggest a longer query" {
+test "lsp tool: workspace symbols stop at fifty and suggest a longer query" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -600,7 +600,7 @@ test "lsp tool D06: workspace symbols stop at fifty and suggest a longer query" 
     , try repeated_text(&fixture, "alpha (function) a.fk:1: fn alpha() {\n", 50, "… 1 more (a longer query narrows them)"));
 }
 
-test "lsp tool D07: workspace symbols report both outside and URI-less hits" {
+test "lsp tool: workspace symbols report both outside and URI-less hits" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -611,7 +611,7 @@ test "lsp tool D07: workspace symbols report both outside and URI-less hits" {
     , "alpha (function) a.fk:1: fn alpha() {\n(2 outside the project left out)");
 }
 
-test "lsp tool D08: a missing file offers the two symbol lookup routes" {
+test "lsp tool: a missing file offers the two symbol lookup routes" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -623,7 +623,7 @@ test "lsp tool D08: a missing file offers the two symbol lookup routes" {
         "symbols query=<name> searches the project.");
 }
 
-test "lsp tool D09: a directory that cannot be read fails" {
+test "lsp tool: a directory that cannot be read fails" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -648,7 +648,7 @@ test "lsp tool D09: a directory that cannot be read fails" {
     , "lsp: cannot read the folder blocked");
 }
 
-test "lsp tool D10: folder symbols stop at the requested file boundary" {
+test "lsp tool: folder symbols stop at the requested file boundary" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -661,7 +661,7 @@ test "lsp tool D10: folder symbols stop at the requested file boundary" {
     , try repeated_text(&fixture, "many/many_symbols.fk:1: fn alpha() {\n", 200, "… (more: ask for one file)"));
 }
 
-test "lsp tool D11: folder symbols list visible subfolders in name order" {
+test "lsp tool: folder symbols list visible subfolders in name order" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -675,7 +675,7 @@ test "lsp tool D11: folder symbols list visible subfolders in name order" {
     , "folders/a.fk:1: fn alpha() {\n(subfolders: a, z)");
 }
 
-test "lsp tool D12: a folder without recognized files or subfolders says so" {
+test "lsp tool: a folder without recognized files or subfolders says so" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -688,7 +688,7 @@ test "lsp tool D12: a folder without recognized files or subfolders says so" {
     , "No source files with a language server in empty_dir.");
 }
 
-test "lsp tool D13: a positional request rejects a folder" {
+test "lsp tool: a positional request rejects a folder" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -699,7 +699,7 @@ test "lsp tool D13: a positional request rejects a folder" {
     , "lsp: sub is a folder: give a file (symbols takes a folder: the outline of its files)");
 }
 
-test "lsp tool D14: a pathless query reports no matching server" {
+test "lsp tool: a pathless query reports no matching server" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -711,7 +711,7 @@ test "lsp tool D14: a pathless query reports no matching server" {
     , "lsp: give path (no server matches the project's files)");
 }
 
-test "lsp tool D15: definitions found by line show the syntax-only prefix" {
+test "lsp tool: definitions found by line show the syntax-only prefix" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -723,7 +723,7 @@ test "lsp tool D15: definitions found by line show the syntax-only prefix" {
         "m.lua:1: local function alpha()\n      return beta(alpha)\n    end");
 }
 
-test "lsp tool D16: a document symbol shows its full line range" {
+test "lsp tool: a document symbol shows its full line range" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -735,7 +735,7 @@ test "lsp tool D16: a document symbol shows its full line range" {
     , "alpha (function) :1-3");
 }
 
-test "lsp tool D17: a single-line document symbol shows one line number" {
+test "lsp tool: a single-line document symbol shows one line number" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -747,7 +747,7 @@ test "lsp tool D17: a single-line document symbol shows one line number" {
     , "alpha (function) :1");
 }
 
-test "lsp tool D18: no document symbols reports the requested path" {
+test "lsp tool: no document symbols reports the requested path" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -759,7 +759,7 @@ test "lsp tool D18: no document symbols reports the requested path" {
     , "No symbols in empty.fk.");
 }
 
-test "lsp tool D26: definition results cap the list and show the protocol column" {
+test "lsp tool: definition results cap the list and show the protocol column" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -771,7 +771,7 @@ test "lsp tool D26: definition results cap the list and show the protocol column
     , try repeated_text(&fixture, "many_locations.fk:1:5: /*é*/ alpha\n", 200, "… 1 more"));
 }
 
-test "lsp tool D28: no definitions reports the empty result" {
+test "lsp tool: no definitions reports the empty result" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -783,7 +783,7 @@ test "lsp tool D28: no definitions reports the empty result" {
     , "No definition found.");
 }
 
-test "lsp tool D31: the syntax outline suggests grep when cut" {
+test "lsp tool: the syntax outline suggests grep when cut" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -812,7 +812,7 @@ fn repeated_text(fixture: *Fixture, row: []const u8, count: u32, tail: []const u
     return out.items;
 }
 
-test "lsp tool D19: a missing symbol follows its unique workspace location" {
+test "lsp tool: a missing symbol follows its unique workspace location" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -824,7 +824,7 @@ test "lsp tool D19: a missing symbol follows its unique workspace location" {
     , "(alpha is in a.fk:1, not in origin.fk)\na.fk:1:4: fn alpha() {\n      beta(alpha)\n    }");
 }
 
-test "lsp tool D19: a pathless symbol follows its workspace location" {
+test "lsp tool: a pathless symbol follows its workspace location" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -835,7 +835,7 @@ test "lsp tool D19: a pathless symbol follows its workspace location" {
     , "(alpha is in a.fk:1, found by name)\na.fk:1:4: fn alpha() {\n      beta(alpha)\n    }");
 }
 
-test "lsp tool D20: several declaration files ask for one path" {
+test "lsp tool: several declaration files ask for one path" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -848,7 +848,7 @@ test "lsp tool D20: several declaration files ask for one path" {
     , "lsp: \"ambig\" is in several files; ask again with one path:\na.fk:1\nsub/b.fk:1");
 }
 
-test "lsp tool D21: a pathless miss suggests close workspace names" {
+test "lsp tool: a pathless miss suggests close workspace names" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -860,7 +860,7 @@ test "lsp tool D21: a pathless miss suggests close workspace names" {
         "symbols query=<part of the name> searches it.");
 }
 
-test "lsp tool D22: a file miss offers close names and outline search" {
+test "lsp tool: a file miss offers close names and outline search" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -872,7 +872,7 @@ test "lsp tool D22: a file miss offers close names and outline search" {
         "symbols path=a.fk lists its names, symbols query=<name> searches the project.");
 }
 
-test "lsp tool D22: a position past the file says which line is missing" {
+test "lsp tool: a position past the file says which line is missing" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -883,7 +883,7 @@ test "lsp tool D22: a position past the file says which line is missing" {
     , "lsp: a.fk has no line 10");
 }
 
-test "lsp tool D23: hover also locates the definition on a different line" {
+test "lsp tool: hover also locates the definition on a different line" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -894,7 +894,7 @@ test "lsp tool D23: hover also locates the definition on a different line" {
     , "fake hover at 1:2 init={\"probe\":7}\n(defined at a.fk:1)");
 }
 
-test "lsp tool D24: hover reports a moved position" {
+test "lsp tool: hover reports a moved position" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -906,7 +906,7 @@ test "lsp tool D24: hover reports a moved position" {
     , "fake hover at 0:3 init={\"probe\":7}\n(\"alpha\" is on line 1 of a.fk, not 2)");
 }
 
-test "lsp tool D25: empty hover is not a tool error" {
+test "lsp tool: empty hover is not a tool error" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -918,7 +918,7 @@ test "lsp tool D25: empty hover is not a tool error" {
     , "No hover information there.");
 }
 
-test "lsp tool D27: a changed declaration keeps the server position with a warning" {
+test "lsp tool: a changed declaration keeps the server position with a warning" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -935,7 +935,7 @@ test "lsp tool D27: a changed declaration keeps the server position with a warni
     try fixture.expect_tool_text(args, "stale.zig:1:4: fn alpha() void { (file changed; position may be stale)");
 }
 
-test "lsp tool D27: both outlines prove that the declaration moved" {
+test "lsp tool: both outlines prove that the declaration moved" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -952,7 +952,7 @@ test "lsp tool D27: both outlines prove that the declaration moved" {
     try fixture.expect_tool_text(args, "repaired.zig:2:4: fn alpha() {\n      beta(alpha)\n    }");
 }
 
-test "lsp tool D27: a failed outline keeps the server position with a warning" {
+test "lsp tool: a failed outline keeps the server position with a warning" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -969,7 +969,7 @@ test "lsp tool D27: a failed outline keeps the server position with a warning" {
     try fixture.expect_tool_text(args, "broken_outline.zig:1:4: fn alpha() void { (file changed; position may be stale)");
 }
 
-test "lsp tool D29: an unknown action names the allowed actions" {
+test "lsp tool: an unknown action names the allowed actions" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -980,7 +980,7 @@ test "lsp tool D29: an unknown action names the allowed actions" {
     , "lsp: action is definition, references, hover, symbols or diagnostics (not \"rename\")");
 }
 
-test "lsp tool D30: hover renders marked code with its language fence" {
+test "lsp tool: hover renders marked code with its language fence" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -992,7 +992,7 @@ test "lsp tool D30: hover renders marked code with its language fence" {
     , "Signature:\n\n```zig\nfn alpha() void\n```");
 }
 
-test "lsp tool D30: blank marked code does not request a definition" {
+test "lsp tool: blank marked code does not request a definition" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1006,7 +1006,7 @@ test "lsp tool D30: blank marked code does not request a definition" {
     try testing.expectEqual(@as(u32, 1), fixture.servers.count());
 }
 
-test "lsp tool E07: the server exits while the client waits for a reply" {
+test "lsp tool: the server exits while the client waits for a reply" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1027,7 +1027,7 @@ test "lsp tool E07: the server exits while the client waits for a reply" {
     try testing.expectEqual(0, fixture.client.sessions.items.len);
 }
 
-test "lsp tool E02: a rejected initialize stops startup" {
+test "lsp tool: a rejected initialize stops startup" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1045,7 +1045,7 @@ test "lsp tool E02: a rejected initialize stops startup" {
     try testing.expectEqual(0, fixture.client.sessions.items.len);
 }
 
-test "lsp tool E03: a failed initialized notification stops startup" {
+test "lsp tool: a failed initialized notification stops startup" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1061,7 +1061,7 @@ test "lsp tool E03: a failed initialized notification stops startup" {
     try testing.expectEqual(0, fixture.client.sessions.items.len);
 }
 
-test "lsp tool E04: the request write finds a closed server" {
+test "lsp tool: the request write finds a closed server" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1126,7 +1126,7 @@ fn set_startup_fixture(fixture: *Fixture, mode: []const u8) !void {
     try fixture.write("ws/init.fki", SOURCE);
 }
 
-test "lsp tool E08: a silent server reports the method wait and is stopped" {
+test "lsp tool: a silent server reports the method wait and is stopped" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1138,7 +1138,7 @@ test "lsp tool E08: a silent server reports the method wait and is stopped" {
     try testing.expectEqual(@as(u32, 0), fixture.client.sessions.items.len);
 }
 
-test "lsp tool E11: no matching server lists the configured inventory and suggests grep" {
+test "lsp tool: no matching server lists the configured inventory and suggests grep" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1213,7 +1213,7 @@ test "lsp tool: the first answer of a session names the servers once" {
     try testing.expect(std.mem.endsWith(u8, second.text, " finds names."));
 }
 
-test "lsp tool E17: no installed candidate reports missing and skipped servers before launch" {
+test "lsp tool: no installed candidate reports missing and skipped servers before launch" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1278,7 +1278,7 @@ test "lsp tool E17: no installed candidate reports missing and skipped servers b
     , mixed);
 }
 
-test "lsp tool E13-E15: explicit server selection uses the settings table" {
+test "lsp tool: explicit server selection uses the settings table" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1328,7 +1328,7 @@ test "lsp tool E13-E15: explicit server selection uses the settings table" {
     , "fake hover at 0:3 init=null");
 }
 
-test "lsp tool E16: equal markers ask for a choice and remember it per session and extension" {
+test "lsp tool: equal markers ask for a choice and remember it per session and extension" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1389,7 +1389,7 @@ test "lsp tool E16: equal markers ask for a choice and remember it per session a
     try testing.expectEqualStrings(tied_fk, answer.text);
 }
 
-test "lsp tool E08: a slow write does not shorten the reply wait" {
+test "lsp tool: a slow write does not shorten the reply wait" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1401,7 +1401,7 @@ test "lsp tool E08: a slow write does not shorten the reply wait" {
     try fixture.expect_tool_text(args, "alpha (function) a.fk:1: fn alpha() {");
 }
 
-test "lsp tool E30: a full descriptor table reports pipe failed" {
+test "lsp tool: a full descriptor table reports pipe failed" {
     // skip: requires macOS or Linux.
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1446,7 +1446,7 @@ test "lsp tool E30: a full descriptor table reports pipe failed" {
     try expect_contains(recovered.text, "alpha (function)");
 }
 
-test "lsp tool E33: the spawn error names the configured command and status" {
+test "lsp tool: the spawn error names the configured command and status" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1467,7 +1467,7 @@ test "lsp tool E33: the spawn error names the configured command and status" {
     try testing.expectEqual(0, fixture.client.sessions.items.len);
 }
 
-test "lsp tool E34: a server that stops reading reaches the write deadline" {
+test "lsp tool: a server that stops reading reaches the write deadline" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1490,7 +1490,7 @@ fn wide_workspace_args(fixture: *Fixture, path: []const u8) ![]const u8 {
     , .{ std.json.fmt(path, .{}), std.json.fmt(search_text, .{}) });
 }
 
-test "lsp tool E05: malformed JSON is not an empty answer" {
+test "lsp tool: malformed JSON is not an empty answer" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1502,7 +1502,7 @@ test "lsp tool E05: malformed JSON is not an empty answer" {
     , "lsp: a reply that is not JSON");
 }
 
-test "lsp tool E06: a matching reply without result or error is rejected" {
+test "lsp tool: a matching reply without result or error is rejected" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1514,7 +1514,7 @@ test "lsp tool E06: a matching reply without result or error is rejected" {
     , "lsp: a reply without a result or error");
 }
 
-test "lsp tool E35: a server error names the method and its message" {
+test "lsp tool: a server error names the method and its message" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1526,7 +1526,7 @@ test "lsp tool E35: a server error names the method and its message" {
     , "lsp: textDocument/definition: server rejected the request");
 }
 
-test "lsp tool E10: diagnostics without a path ask for a file" {
+test "lsp tool: diagnostics without a path ask for a file" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1537,7 +1537,7 @@ test "lsp tool E10: diagnostics without a path ask for a file" {
     , "lsp: diagnostics takes path (a file)");
 }
 
-test "lsp tool E12: navigation reports failed document sync" {
+test "lsp tool: navigation reports failed document sync" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1560,7 +1560,7 @@ test "lsp tool E12: navigation reports failed document sync" {
     try testing.expectEqual(0, fixture.client.sessions.items.len);
 }
 
-test "lsp tool E18: diagnostics report failed document sync" {
+test "lsp tool: diagnostics report failed document sync" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1576,7 +1576,7 @@ test "lsp tool E18: diagnostics report failed document sync" {
     , try arena.print("lsp fake-drop-open: fake-drop-open did not take {s}/open.fkd", .{fixture.workspace}));
 }
 
-test "lsp tool E21: a server that ends before publishing is a failure" {
+test "lsp tool: a server that ends before publishing is a failure" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1588,7 +1588,7 @@ test "lsp tool E21: a server that ends before publishing is a failure" {
     , "lsp fake-end-on-open: the server ended");
 }
 
-test "lsp tool E19: a change without a publish keeps the last diagnostics" {
+test "lsp tool: a change without a publish keeps the last diagnostics" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1609,7 +1609,7 @@ test "lsp tool E19: a change without a publish keeps the last diagnostics" {
     , "lsp fake-lsp: 0 errors, 1 warnings, 0 other (push; the last published, none newer in 0.2 s, 0.0 s)\nold.fk:2:3: warning: fake warning v1");
 }
 
-test "lsp tool E20: the no-publish mode states the wait" {
+test "lsp tool: the no-publish mode states the wait" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1625,7 +1625,7 @@ test "lsp tool E20: the no-publish mode states the wait" {
     , "lsp fake-lsp: no diagnostics of quiet.fk (push; none published in 0.2 s, 0.0 s; not a clean result)");
 }
 
-test "lsp tool E22: a failed pull and no push cannot be a clean result" {
+test "lsp tool: a failed pull and no push cannot be a clean result" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1641,7 +1641,7 @@ test "lsp tool E22: a failed pull and no push cannot be a clean result" {
     , "lsp fake-pull-fail: no diagnostics of quiet.fkf (push; none published in 0.2 s, 0.0 s; not a clean result)");
 }
 
-test "lsp tool E23: an empty publish reports no problems" {
+test "lsp tool: an empty publish reports no problems" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1657,7 +1657,7 @@ test "lsp tool E23: an empty publish reports no problems" {
     , "lsp fake-lsp: no problems in clean.fk (push, 0.0 s)");
 }
 
-test "lsp tool E24: the headline counts all severities and sorts errors first" {
+test "lsp tool: the headline counts all severities and sorts errors first" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1677,7 +1677,7 @@ test "lsp tool E24: the headline counts all severities and sorts errors first" {
         "mixed_diags.fk:2:1: info: info text");
 }
 
-test "lsp tool E25: diagnostics list fifty entries and count the rest" {
+test "lsp tool: diagnostics list fifty entries and count the rest" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1696,7 +1696,7 @@ test "lsp tool E25: diagnostics list fifty entries and count the rest" {
     }));
 }
 
-test "lsp tool E26: a diagnostic row keeps the protocol column and the first message line" {
+test "lsp tool: a diagnostic row keeps the protocol column and the first message line" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -2205,7 +2205,7 @@ const BOUNDS = "; rejected targets 0; omitted returned targets 0; bounds: 2 seed
 
 // The reference (a0301b53d, scout_query_semantic) gives the server's status as the query's status
 // and its detail with the relation bounds as the coverage; it has no LSP row and no text rows.
-test "lsp scout E01: the semantic deadline gives the timeout status" {
+test "lsp scout: the semantic deadline gives the timeout status" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
