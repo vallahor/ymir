@@ -177,7 +177,7 @@ fn cap_fixture(arena: Allocator) ![3]File {
 }
 
 // reference: src/harness/scout_p901_test.odin:32
-test "reference scout: occurrence test file counts and default cap" {
+test "scout query: occurrence test file counts and default cap" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -211,7 +211,7 @@ test "reference scout: occurrence test file counts and default cap" {
 }
 
 // reference: src/harness/scout_p901_test.odin:48
-test "reference scout: keep named scoped and test-only hits" {
+test "scout query: keep named scoped and test-only hits" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -247,7 +247,7 @@ test "reference scout: keep named scoped and test-only hits" {
 }
 
 // reference: src/harness/scout_p901_test.odin:61
-test "reference scout: full occurrence pages and explicit offset" {
+test "scout query: full occurrence pages and explicit offset" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -284,7 +284,7 @@ test "reference scout: full occurrence pages and explicit offset" {
 }
 
 // reference: src/harness/scout_p901_test.odin:74
-test "reference scout: clip only compact occurrence rows" {
+test "scout query: clip only compact occurrence rows" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -311,7 +311,7 @@ test "reference scout: clip only compact occurrence rows" {
 }
 
 // reference: src/harness/scout_followup_test.odin:49
-test "reference scout: body from occurrences keeps spans and evidence" {
+test "scout query: body from occurrences keeps spans and evidence" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -344,7 +344,7 @@ test "reference scout: body from occurrences keeps spans and evidence" {
 }
 
 // reference: src/harness/scout_search_test.odin:61
-test "reference scout: compact occurrence rows keep valid line text" {
+test "scout query: compact occurrence rows keep valid line text" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -377,7 +377,7 @@ fn repeated_accent(comptime count: usize) [2 * count]u8 {
 }
 
 // reference: src/harness/scout_compatibility_test.odin:9
-test "reference scout: occurrence aliases select one dependency target" {
+test "scout query: occurrence aliases select one dependency target" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -420,7 +420,7 @@ fn reference_field(map: std.json.ObjectMap, key: []const u8, kind: std.meta.Tag(
 }
 
 // reference: src/harness/scout_compatibility_test.odin:33
-test "reference scout: named runs keep only the other names stored" {
+test "scout query: named runs keep only the other names stored" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -483,7 +483,7 @@ test "reference scout: named runs keep only the other names stored" {
 
 // reference: src/harness/scout_followup_test.odin:73-74
 // Packet text: src/harness/scout_render.odin:117-130,398-399.
-test "reference scout: quote narrow and continue on the public single-file route" {
+test "scout query: quote narrow and continue on the public single-file route" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -523,7 +523,7 @@ test "reference scout: quote narrow and continue on the public single-file route
 }
 
 // reference: src/harness/scout_followup_test.odin:12
-test "reference scout: load source first and name unread roots" {
+test "scout query: load source first and name unread roots" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -595,7 +595,7 @@ test "reference scout: load source first and name unread roots" {
 }
 
 // reference: src/harness/scout_search_test.odin:10
-test "reference scout: search text recovery and selector validation" {
+test "scout query: search text recovery and selector validation" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -1616,7 +1616,7 @@ test "scout tool: a result starts with its recall id; recall checks the session 
 }
 
 // reference: src/harness/scout_evidence_test.odin:10-16,19-66
-test "reference scout: exact recall across edit and ownership" {
+test "scout query: exact recall across edit and ownership" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -2173,7 +2173,7 @@ test "scout watch: deliver a notice at the inclusive recipe limit" {
 }
 
 // reference: src/agent_core/scout_watch_test.odin:13
-test "ledger harness reference: watch registration has bounds and a canonical stop" {
+test "scout watch: watch registration has bounds and a canonical stop" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -2376,7 +2376,7 @@ test "scout inventory: a cursor advances to the next root without reading past i
 }
 
 // reference: src/harness/scout_scopes_test.odin:9-37
-test "reference scout: scope inventory and cursor" {
+test "scout query: scope inventory and cursor" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -2463,7 +2463,7 @@ test "reference scout: scope inventory and cursor" {
 }
 
 // reference: src/harness/scout_scopes_test.odin:39-51
-test "reference scout: scope admission and stop" {
+test "scout query: scope admission and stop" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -2496,7 +2496,7 @@ test "reference scout: scope admission and stop" {
 }
 
 // reference: src/harness/scout_scopes_test.odin:84-98
-test "reference scout: scope inventory truncation refuses offset" {
+test "scout query: scope inventory truncation refuses offset" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -2991,7 +2991,7 @@ test "scout tool: ambiguous targets print a result id instead of a body hint" {
 }
 
 // reference: src/harness/scout_render_test.odin:44
-test "scout reference: render the public fixture" {
+test "scout tool: render the public fixture" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -3055,7 +3055,7 @@ test "scout reference: render the public fixture" {
 }
 
 // reference: src/harness/scout_render_test.odin:133
-test "scout reference: named queries on real source" {
+test "scout tool: named queries on real source" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -3143,7 +3143,7 @@ test "scout exact definition: keep complete result bytes in source order" {
 }
 
 // reference: src/harness/scout_query_budget_test.odin:9
-test "scout reference: query parse budget and unavailable grammar" {
+test "scout tool: query parse budget and unavailable grammar" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -3236,7 +3236,7 @@ test "scout reference: query parse budget and unavailable grammar" {
 }
 
 // reference: src/harness/scout_query_budget_test.odin:51
-test "scout reference: occurrences page to fit" {
+test "scout tool: occurrences page to fit" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -3281,7 +3281,7 @@ test "scout reference: occurrences page to fit" {
 }
 
 // reference: src/harness/scout_query_boundary_test.odin:44
-test "scout reference: duplicate target paging and bounds" {
+test "scout tool: duplicate target paging and bounds" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -3332,7 +3332,7 @@ test "scout reference: duplicate target paging and bounds" {
 }
 
 // reference: src/harness/scout_query_semantic_test.odin:42
-test "scout reference: semantic fanout and partial timeout" {
+test "scout tool: semantic fanout and partial timeout" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -3418,7 +3418,7 @@ fn expect_fit_page(page: FitPage) !void {
 }
 
 // reference: src/harness/scout_query_fit_test.odin:51
-test "scout reference: queries split the packet budget" {
+test "scout tool: queries split the packet budget" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -3441,7 +3441,7 @@ test "scout reference: queries split the packet budget" {
 }
 
 // reference: src/harness/scout_query_fit_test.odin:123
-test "scout reference: large body is cut at a line boundary" {
+test "scout tool: large body is cut at a line boundary" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -3539,7 +3539,7 @@ fn reference_investigation_id(arena: Allocator, text: []const u8) ![]const u8 {
 }
 
 // reference: src/harness/scout_registry_capacity_test.odin:10-46
-test "reference scout: registry capacity and integer selectors" {
+test "scout query: registry capacity and integer selectors" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -3618,7 +3618,7 @@ test "reference scout: registry capacity and integer selectors" {
 }
 
 // reference: src/harness/scout_registry_test.odin:10-57
-test "reference scout: registry fresh named queries" {
+test "scout query: registry fresh named queries" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -4196,7 +4196,7 @@ test "scout tool: recall keeps its text after the retained target expires" {
 }
 
 // reference: src/harness/scout_evidence_test.odin:131-155
-test "reference scout: expired handles survive in recall and clone" {
+test "scout query: expired handles survive in recall and clone" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -4400,7 +4400,7 @@ fn retained_reference_scope(
 }
 
 // reference: src/harness/scout_query_boundary_test.odin:10
-test "scout reference: retained selection, authority and staleness" {
+test "scout tool: retained selection, authority and staleness" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -4466,7 +4466,7 @@ fn huge_read_scope(context: *anyopaque, _: Allocator, path: []const u8) Allocato
 }
 
 // reference: src/harness/scout_query_boundary_test.odin:92
-test "scout reference: orientation, targeted read and watch stop" {
+test "scout tool: orientation, targeted read and watch stop" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -4559,7 +4559,7 @@ test "scout reference: orientation, targeted read and watch stop" {
 }
 
 // reference: src/harness/scout_query_test.odin:9
-test "scout reference: composed query" {
+test "scout tool: composed query" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -4607,7 +4607,7 @@ test "scout reference: composed query" {
 }
 
 // reference: src/harness/scout_query_fit_test.odin:25
-test "scout reference: listings page to fit" {
+test "scout tool: listings page to fit" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -4657,7 +4657,7 @@ test "scout reference: listings page to fit" {
     try testing.expect(!has_text(second.text, paths[rows - 1].path[4..]));
 }
 // reference: src/harness/scout_render_test.odin:78
-test "scout reference: render the symbol screenshot" {
+test "scout tool: render the symbol screenshot" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -4744,7 +4744,7 @@ test "scout reference: render the symbol screenshot" {
 }
 
 // reference: src/harness/scout_render_test.odin:95
-test "ledger scout: render evidence and paths" {
+test "scout render: render evidence and paths" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -4831,7 +4831,7 @@ test "ledger scout: render evidence and paths" {
 }
 
 // reference: src/harness/scout_render_test.odin:151
-test "ledger scout: render partial syntax once" {
+test "scout render: render partial syntax once" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -4866,7 +4866,7 @@ test "ledger scout: render partial syntax once" {
 }
 
 // reference: src/harness/scout_query_semantic_test.odin:10
-test "ledger scout: semantic root seed and page" {
+test "scout render: semantic root seed and page" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();

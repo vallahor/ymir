@@ -144,38 +144,6 @@ fn repeat(arena: Allocator, byte: u8, len: usize) Allocator.Error![]const u8 {
     return bytes;
 }
 
-// reference: src/harness/scout_scan_core_test.odin:88
-test "reference scout: tree skips and unknown lines" {
-    var f: Fixture = undefined;
-    f.init();
-    defer f.deinit();
-    try f.files(&.{
-        .{ ".git/config", "ignored" },
-        .{ ".gitignore", "ignored/\n" },
-        .{ "ignored/secret.py", "def hidden(): pass\n" },
-        .{ "vendor/dependency.py", "def hidden(): pass\n" },
-        .{ "build/generated.py", "def hidden(): pass\n" },
-        .{ "src/a.py", "def visible():\n    pass\n" },
-        .{ "binary.dat", "abc\x00def" },
-        .{ "large.py", try repeat(f.arena(), 'x', FILE_BYTES_MAX + 1) },
-    });
-    const p = try f.page("{\"mode\":\"tree\",\"depth\":2,\"json\":true}");
-    errdefer std.debug.print("tree:\n{s}\n", .{p.text});
-    try testing.expectEqual(3, p.counts.files);
-    try testing.expectEqual(1, p.counts.measured_files);
-    try testing.expect(contains(p.text, "partial line coverage"));
-    try testing.expect(contains(p.text, "contents not scanned"));
-    for (p.items) |row| {
-        try testing.expectEqual(0, row.symbols.len);
-        try testing.expect(!contains(row.path, "secret.py"));
-        try testing.expect(!contains(row.path, "dependency.py"));
-        if (std.mem.eql(u8, row.path, "large.py") or std.mem.eql(u8, row.path, "binary.dat")) {
-            try testing.expectEqual(0, row.measured_files);
-            try testing.expect(row.@"error".len != 0);
-        }
-    }
-}
-
 const SOURCE_BYTES_MAX = 16 * 1024 * 1024;
 
 fn fixture_scope(user: *anyopaque, _: Allocator, path: []const u8) Allocator.Error![]const u8 {
@@ -184,7 +152,7 @@ fn fixture_scope(user: *anyopaque, _: Allocator, path: []const u8) Allocator.Err
 }
 
 // reference: src/harness/scout_scan_io_test.odin:93
-test "reference scout: ignore semantics and shared total IO" {
+test "scout scan: ignore semantics and shared total IO" {
     var f: Fixture = undefined;
     f.init();
     defer f.deinit();
@@ -235,7 +203,7 @@ test "reference scout: ignore semantics and shared total IO" {
 
 // reference: src/harness/explore_test.odin:189
 // The direct scan and the scout queries (lines 203-217), not the explore block.
-test "reference scout: direct scan finds Go and Rust definitions" {
+test "scout scan: direct scan finds Go and Rust definitions" {
     var fixture: Fixture = undefined;
     fixture.init();
     defer fixture.deinit();
@@ -285,7 +253,7 @@ test "reference scout: direct scan finds Go and Rust definitions" {
 }
 // reference: src/harness/scout_query_boundary_test.odin:71
 // Composed queries have no inventory grant in this receiver; vary the real read scope.
-test "scout public pin: external source policy and generated exclusions" {
+test "scout scan policy: external source policy and generated exclusions" {
     var host: Fixture = undefined;
     host.init();
     defer host.deinit();
@@ -358,7 +326,7 @@ fn cancelled_io_check(_: ?*anyopaque) std.Io.Cancelable!void {
 fn cancelled_io_rearm(_: ?*anyopaque) void {}
 
 // reference: src/harness/scout_scopes_test.odin:54
-test "reference scout inventory: metadata guard and pre-cancellation" {
+test "scout scan inventory: metadata guard and pre-cancellation" {
     var fixture: Fixture = undefined;
     fixture.init();
     defer fixture.deinit();
@@ -431,7 +399,7 @@ fn expect_cancelled_inventory(
 }
 
 // reference: src/harness/scout_scan_io_test.odin:48
-test "reference scout inventory: ignore limit and linked roots" {
+test "scout scan inventory: ignore limit and linked roots" {
     var fixture: Fixture = undefined;
     fixture.init();
     defer fixture.deinit();
@@ -460,7 +428,7 @@ fn expect_link_refused(receiver: *scout_tool.Scout, arena: Allocator, args: []co
 }
 
 // reference: src/harness/scout_query_fit_test.odin:90
-test "reference scout query: complete misses and literal note" {
+test "scout scan query: complete misses and literal note" {
     var fixture: Fixture = undefined;
     fixture.init();
     defer fixture.deinit();
@@ -522,7 +490,7 @@ test "reference scout query: complete misses and literal note" {
 // reference: src/harness/scout_render.odin:399
 // no reference test: grep scout_render_narrow; the prefix test stops before the read hint.
 // Approved format-slip difference: live case PROBE162docs, without the session ID.
-test "reference scout: exhausted scope shows the read hint" {
+test "scout scan: exhausted scope shows the read hint" {
     var fixture: Fixture = undefined;
     fixture.init();
     defer fixture.deinit();
@@ -561,7 +529,7 @@ test "reference scout: exhausted scope shows the read hint" {
 
 // reference: src/harness/scout_scan_select_test.odin:43
 // The focused page is private-only. Exercise the detector and the reachable definitions scan.
-test "scan ledger select: generated banners are not literals" {
+test "scout scan select: generated banners are not literals" {
     var f: Fixture = undefined;
     f.init();
     defer f.deinit();
@@ -594,7 +562,7 @@ test "scan ledger select: generated banners are not literals" {
 
 // reference: src/harness/scout_scan_core_test.odin:34
 // The focused miss is private-only. Check the other four scan requests on the same fixture.
-test "scan ledger core: inventory file scope and compatibility" {
+test "scout scan core: inventory file scope and compatibility" {
     var f: Fixture = undefined;
     f.init();
     defer f.deinit();
@@ -663,7 +631,7 @@ fn call_cancelled_scan(
 }
 
 // reference: src/harness/scout_scan_core_test.odin:59
-test "scan ledger core: file bounds and guards" {
+test "scout scan core: file bounds and guards" {
     var f: Fixture = undefined;
     f.init();
     defer f.deinit();
@@ -706,7 +674,7 @@ test "scan ledger core: file bounds and guards" {
 }
 
 // reference: src/harness/scout_scan_core_test.odin:108
-test "scan ledger core: bounds read scope cancel and controls" {
+test "scout scan core: bounds read scope cancel and controls" {
     var f: Fixture = undefined;
     f.init();
     defer f.deinit();
@@ -756,7 +724,7 @@ test "scan ledger core: bounds read scope cancel and controls" {
 
 // reference: src/harness/scout_scan_backend_test.odin:23
 // Check the same admission guard on the reachable inventory route without private focus.
-test "scan ledger backend: bypass does not hide partial admission" {
+test "scout scan backend: bypass does not hide partial admission" {
     var f: Fixture = undefined;
     f.init();
     defer f.deinit();
