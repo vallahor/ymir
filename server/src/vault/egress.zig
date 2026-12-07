@@ -114,20 +114,32 @@ pub const ApprovalCard = struct {
     decision: types.EgressDecision,
 };
 
+fn write_sanitized_audit_field(writer: *Io.Writer, value: []const u8) Io.Writer.Error!void {
+    const hex_lower = "0123456789abcdef";
+    for (value) |b| {
+        if (b == '\\') {
+            try writer.writeAll("\\\\");
+        } else if (b < 0x21 or b >= 0x7f) {
+            const esc = [4]u8{ '\\', 'x', hex_lower[b >> 4], hex_lower[b & 0x0f] };
+            try writer.writeAll(&esc);
+        } else {
+            try writer.writeByte(b);
+        }
+    }
+}
+
 /// Writes a deterministic, redacted audit summary for an egress decision or approval card.
+/// Escapes control characters and whitespace in untrusted fields to prevent audit log injection.
 pub fn format_audit_summary(card: ApprovalCard, writer: *Io.Writer) Io.Writer.Error!void {
+    try writer.writeAll("credential_id=");
+    try write_sanitized_audit_field(writer, card.credential_id);
+    try writer.print(" owner={s}:", .{@tagName(card.owner_kind)});
+    try write_sanitized_audit_field(writer, card.owner_id);
+    try writer.print(" target={s}://", .{@tagName(card.scheme)});
+    try write_sanitized_audit_field(writer, card.host);
     try writer.print(
-        "credential_id={s} owner={s}:{s} target={s}://{s}:{d} placement={s} decision={s} chain=",
-        .{
-            card.credential_id,
-            @tagName(card.owner_kind),
-            card.owner_id,
-            @tagName(card.scheme),
-            card.host,
-            card.port,
-            @tagName(card.placement),
-            @tagName(card.decision),
-        },
+        ":{d} placement={s} decision={s} chain=",
+        .{ card.port, @tagName(card.placement), @tagName(card.decision) },
     );
     const bounded_len = @min(card.caller_chain.len, types.CHAIN_MAX);
     if (bounded_len == 0) {
@@ -135,7 +147,7 @@ pub fn format_audit_summary(card: ApprovalCard, writer: *Io.Writer) Io.Writer.Er
     } else {
         for (card.caller_chain[0..bounded_len], 0..) |hop, idx| {
             if (idx > 0) try writer.writeAll("->");
-            try writer.writeAll(hop);
+            try write_sanitized_audit_field(writer, hop);
         }
     }
 }
@@ -255,8 +267,7 @@ pub fn parse_target_url(raw_url: []const u8) UrlError!TargetEndpoint {
 
     var port: u16 = default_port;
     if (port_text.len > 0) {
-        port = std.fmt.parseInt(u16, port_text, 10) catch return error.InvalidPort;
-        if (port == 0) return error.InvalidPort;
+        port = try parse_strict_port(port_text);
     }
 
     var endpoint: TargetEndpoint = .{
@@ -269,6 +280,17 @@ pub fn parse_target_url(raw_url: []const u8) UrlError!TargetEndpoint {
     }
     endpoint.host_len = @intCast(host_raw.len);
     return endpoint;
+}
+
+fn parse_strict_port(port_text: []const u8) UrlError!u16 {
+    if (port_text.len == 0 or port_text.len > 5) return error.InvalidPort;
+    var acc: u32 = 0;
+    for (port_text) |c| {
+        if (c < '0' or c > '9') return error.InvalidPort;
+        acc = acc * 10 + @as(u32, c - '0');
+    }
+    if (acc == 0 or acc > std.math.maxInt(u16)) return error.InvalidPort;
+    return @intCast(acc);
 }
 
 /// Normalizes a `HostRule.host` string: strips optional IPv6 brackets and trailing dot,
@@ -333,18 +355,41 @@ pub fn ip_addresses_equal(a: Io.net.IpAddress, b: Io.net.IpAddress) bool {
 pub fn is_internal_ip(addr: Io.net.IpAddress) bool {
     if (sandbox_net.is_internal(addr)) return true;
     switch (addr) {
-        .ip4 => return false,
+        .ip4 => |ip4| {
+            const b = ip4.bytes;
+            // IETF protocol assignments (192.0.0.0/24).
+            if (b[0] == 192 and b[1] == 0 and b[2] == 0) return true;
+            // Benchmarking (198.18.0.0/15).
+            if (b[0] == 198 and (b[1] & 0xfe) == 18) return true;
+            return false;
+        },
         .ip6 => |ip6| {
             const b = ip6.bytes;
+            // 6to4 (2002::/16).
+            if (b[0] == 0x20 and b[1] == 0x02) return true;
+            // Teredo (2001:0000::/32).
+            if (b[0] == 0x20 and b[1] == 0x01 and b[2] == 0x00 and b[3] == 0x00) return true;
+            // Local-use NAT64 (64:ff9b:1::/48).
+            if (b[0] == 0x00 and b[1] == 0x64 and b[2] == 0xff and b[3] == 0x9b and
+                b[4] == 0x00 and b[5] == 0x01)
+            {
+                return true;
+            }
+            // Deprecated site-local (fec0::/10).
+            if (b[0] == 0xfe and (b[1] & 0xc0) == 0xc0) return true;
+            // IPv4-mapped IPv6 (::ffff:a.b.c.d) against extended IPv4 ranges.
+            if (ip4_mapped_bytes(b)) |mapped| {
+                return is_internal_ip(.{ .ip4 = .{ .bytes = mapped, .port = 0 } });
+            }
             // Deprecated IPv4-compatible IPv6 (::a.b.c.d).
             if (std.mem.allEqual(u8, b[0..12], 0)) {
-                return sandbox_net.is_internal(.{ .ip4 = .{ .bytes = b[12..16].*, .port = 0 } });
+                return is_internal_ip(.{ .ip4 = .{ .bytes = b[12..16].*, .port = 0 } });
             }
             // NAT64 well-known prefix (64:ff9b::/96).
             if (b[0] == 0x00 and b[1] == 0x64 and b[2] == 0xff and b[3] == 0x9b and
                 std.mem.allEqual(u8, b[4..12], 0))
             {
-                return sandbox_net.is_internal(.{ .ip4 = .{ .bytes = b[12..16].*, .port = 0 } });
+                return is_internal_ip(.{ .ip4 = .{ .bytes = b[12..16].*, .port = 0 } });
             }
             return false;
         },
@@ -367,8 +412,9 @@ pub fn host_rule_matches(rule: types.HostRule, target: *const TargetEndpoint) bo
 }
 
 /// Validates every resolved IP address against internal/metadata/DNS-rebinding rules.
-/// Refuses with `.deny_internal_address` if `resolved_ips` is empty or contains any internal IP
-/// unless `matched_rule.host` is a literal IP matching that exact address.
+/// When `matched_rule.host` is a literal IP, every entry in `resolved_ips` must equal that exact
+/// literal IP (pinning both public and explicitly-permitted internal IP targets). Otherwise, any
+/// internal/special IP is refused with `.deny_internal_address`.
 pub fn validate_resolved_ips(
     matched_rule: types.HostRule,
     resolved_ips: []const Io.net.IpAddress,
@@ -377,9 +423,10 @@ pub fn validate_resolved_ips(
     const rule_literal_ip = parse_ip_literal(matched_rule.host);
 
     for (resolved_ips) |ip| {
-        if (is_internal_ip(ip)) {
-            const literal = rule_literal_ip orelse return .deny_internal_address;
+        if (rule_literal_ip) |literal| {
             if (!ip_addresses_equal(literal, ip)) return .deny_internal_address;
+        } else if (is_internal_ip(ip)) {
+            return .deny_internal_address;
         }
     }
     return .allow;
@@ -598,6 +645,26 @@ pub fn is_valid_http_token(name: []const u8) bool {
     return true;
 }
 
+/// Returns true iff `name` is a hop-by-hop or structural header forbidden as a credential
+/// injection target (case-insensitive).
+pub fn is_forbidden_injection_header(name: []const u8) bool {
+    const denylist = [_][]const u8{
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "upgrade",
+        "te",
+        "trailer",
+        "proxy-authorization",
+        "cookie",
+    };
+    for (denylist) |blocked| {
+        if (std.ascii.eqlIgnoreCase(name, blocked)) return true;
+    }
+    return false;
+}
+
 /// Returns true iff `value` contains no CR, LF, NUL, or disallowed ASCII control characters.
 pub fn is_valid_header_value(value: []const u8) bool {
     for (value) |c| {
@@ -629,6 +696,44 @@ fn is_rfc3986_unreserved(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '-' or c == '.' or c == '_' or c == '~';
 }
 
+/// Returns true when semicolon-delimited parameters disable a token via `q=0` (e.g. `q=0`,
+/// `q=0.0`, `q=0.000`) or an invalid quality value.
+fn is_quality_disabled(params: []const u8) bool {
+    var iter = std.mem.splitScalar(u8, params, ';');
+    while (iter.next()) |raw_param| {
+        const param = std.mem.trim(u8, raw_param, " \t");
+        if (param.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, param, '=') orelse continue;
+        const key = std.mem.trim(u8, param[0..eq], " \t");
+        if (!std.ascii.eqlIgnoreCase(key, "q")) continue;
+        const val = std.mem.trim(u8, param[eq + 1 ..], " \t");
+        if (!is_positive_qvalue(val)) return true;
+    }
+    return false;
+}
+
+fn is_positive_qvalue(val: []const u8) bool {
+    if (val.len == 0) return false;
+    if (val[0] == '1') {
+        if (val.len == 1) return true;
+        if (val[1] != '.' or val.len > 5) return false;
+        for (val[2..]) |c| {
+            if (c != '0') return false;
+        }
+        return true;
+    }
+    if (val[0] == '0') {
+        if (val.len < 3 or val[1] != '.' or val.len > 5) return false;
+        var has_nonzero = false;
+        for (val[2..]) |c| {
+            if (c < '0' or c > '9') return false;
+            if (c != '0') has_nonzero = true;
+        }
+        return has_nonzero;
+    }
+    return false;
+}
+
 /// Sanitizes an `Accept-Encoding` header value for credentialed requests (Rule 6).
 /// Only `gzip`, `deflate`, and `identity` are permitted so unsupported encodings (such as `br`
 /// or `zstd`) cannot bypass Layer 1 decompression-before-redaction.
@@ -653,6 +758,9 @@ pub fn sanitize_accept_encoding(
         if (token_and_q.len == 0) continue;
         const semi = std.mem.indexOfScalar(u8, token_and_q, ';') orelse token_and_q.len;
         const token = std.mem.trim(u8, token_and_q[0..semi], " \t");
+        if (semi < token_and_q.len and is_quality_disabled(token_and_q[semi + 1 ..])) {
+            continue;
+        }
         if (std.ascii.eqlIgnoreCase(token, "gzip")) {
             has_gzip = true;
         } else if (std.ascii.eqlIgnoreCase(token, "deflate")) {
@@ -692,7 +800,9 @@ pub fn build_header_value(
     spec: HeaderInjection,
     secret: []const u8,
 ) InjectionError!types.SecretBuf {
-    if (!is_valid_http_token(spec.name)) return error.InvalidHeaderName;
+    if (!is_valid_http_token(spec.name) or is_forbidden_injection_header(spec.name)) {
+        return error.InvalidHeaderName;
+    }
     if (!is_valid_header_value(spec.value_prefix)) return error.InvalidHeaderValue;
     if (!is_valid_header_value(secret)) return error.InvalidHeaderValue;
 
@@ -709,7 +819,9 @@ pub fn build_basic_auth_value(
     spec: BasicAuthInjection,
     secret: []const u8,
 ) InjectionError!types.SecretBuf {
-    if (!is_valid_http_token(spec.header_name)) return error.InvalidHeaderName;
+    if (!is_valid_http_token(spec.header_name) or is_forbidden_injection_header(spec.header_name)) {
+        return error.InvalidHeaderName;
+    }
     if (!is_valid_basic_username(spec.username)) return error.InvalidBasicUsername;
     if (!is_valid_header_value(secret)) return error.InvalidHeaderValue;
 
@@ -889,15 +1001,26 @@ pub fn build_body_json(
         else => return error.InvalidJsonPointerTarget,
     }
 
-    var aw: Io.Writer.Allocating = .init(gpa);
-    errdefer {
-        const written = aw.written();
-        if (written.len > 0) std.crypto.secureZero(u8, written);
-        aw.deinit();
-    }
-    std.json.Stringify.value(parsed.value, .{}, &aw.writer) catch return error.OutOfMemory;
-    const owned = try aw.toOwnedSlice();
-    return .{ .bytes = owned };
+    // Pass 1: measure exact serialized byte length without retaining secret bytes on the heap.
+    var discard_buf: [64]u8 = undefined;
+    defer std.crypto.secureZero(u8, &discard_buf);
+    var discarding: Io.Writer.Discarding = .init(&discard_buf);
+    std.json.Stringify.value(parsed.value, .{}, &discarding.writer) catch {
+        return error.InvalidJsonDocument;
+    };
+    const total_len: usize = std.math.cast(usize, discarding.fullCount()) orelse {
+        return error.OutOfMemory;
+    };
+
+    // Pass 2: serialize directly into an exact-size SecretBuf (zero reallocations).
+    var out = try types.SecretBuf.alloc(gpa, total_len);
+    errdefer out.deinit(gpa);
+    var fixed: Io.Writer = .fixed(out.bytes);
+    std.json.Stringify.value(parsed.value, .{}, &fixed) catch {
+        return error.InvalidJsonDocument;
+    };
+    assert(fixed.buffered().len == total_len);
+    return out;
 }
 
 /// Prepared, fail-closed outbound credentialed request plus its ready Layer 1 response redactor.
@@ -1646,4 +1769,132 @@ test "vault egress case 6: all four placements, Layer 1 redactor, and buffer zer
             secret_val,
         ),
     );
+}
+
+test "vault egress: strict ports, extended internal IPs, literal-IP pinning, q=0, header denylist, audit escaping" {
+    const gpa = testing.allocator;
+
+    // 3. Strict digits-only port parsing rejects +, _, whitespace, 0, overflow, >5 digits.
+    const bad_port_urls = [_][]const u8{
+        "https://api.example.com:+443/v1",
+        "https://api.example.com:4_43/v1",
+        "https://api.example.com:0/v1",
+        "https://api.example.com:65536/v1",
+        "https://api.example.com:000443/v1",
+        "https://api.example.com: 443/v1",
+        "https://api.example.com:443 /v1",
+        "https://[::1]:+443/v1",
+    };
+    for (bad_port_urls) |u| {
+        const res = parse_target_url(u);
+        try testing.expect(std.meta.isError(res));
+    }
+    const ok_ep = try parse_target_url("https://api.example.com:8443/v1");
+    try testing.expectEqual(@as(u16, 8443), ok_ep.port);
+
+    // 4. Extended internal/special IP ranges refused.
+    const extra_internal_ips = [_][]const u8{
+        "192.0.0.1", // IETF protocol assignments (192.0.0.0/24)
+        "198.18.0.1", // Benchmarking (198.18.0.0/15)
+        "198.19.255.254", // Benchmarking upper half
+        "2002:c000:0201::1", // 6to4 (2002::/16)
+        "2001:0000:4136:e378:8000:63bf:3fff:fdd2", // Teredo (2001:0000::/32)
+        "64:ff9b:1::1", // Local-use NAT64 (64:ff9b:1::/48)
+        "fec0::1", // Deprecated site-local (fec0::/10)
+        "feff::1", // Deprecated site-local upper edge
+        "::ffff:192.0.0.1", // IPv4-mapped IETF protocol assignment
+        "64:ff9b::198.18.0.1", // Well-known NAT64 wrapping benchmarking IPv4
+    };
+    for (extra_internal_ips) |ip_str| {
+        const parsed = parse_ip_literal(ip_str) orelse return error.TestUnexpectedResult;
+        try testing.expect(is_internal_ip(parsed));
+    }
+    // Public IP remains allowed.
+    try testing.expect(!is_internal_ip(public_ip()));
+
+    // 5. Literal-IP target pinning: resolved_ips must match the exact literal IP.
+    const literal_pub_rule: types.HostRule = .{ .host = "93.184.216.34", .port = 443 };
+    const matched_ip = [_]Io.net.IpAddress{public_ip()};
+    const mismatched_pub = [_]Io.net.IpAddress{Io.net.IpAddress.parseIp4("1.1.1.1", 0) catch unreachable};
+    const mixed_pub = [_]Io.net.IpAddress{
+        public_ip(),
+        Io.net.IpAddress.parseIp4("1.1.1.1", 0) catch unreachable,
+    };
+    try testing.expectEqual(
+        types.EgressDecision.allow,
+        validate_resolved_ips(literal_pub_rule, &matched_ip),
+    );
+    try testing.expectEqual(
+        types.EgressDecision.deny_internal_address,
+        validate_resolved_ips(literal_pub_rule, &mismatched_pub),
+    );
+    try testing.expectEqual(
+        types.EgressDecision.deny_internal_address,
+        validate_resolved_ips(literal_pub_rule, &mixed_pub),
+    );
+
+    // 6. Accept-Encoding ;q=0 handling skips disabled tokens.
+    var ae_buf: [ACCEPT_ENCODING_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings(
+        "deflate",
+        (try sanitize_accept_encoding("gzip;q=0, deflate;q=0.5", &ae_buf)).?,
+    );
+    try testing.expectEqualStrings(
+        "identity",
+        (try sanitize_accept_encoding("gzip;q=0.000, deflate; q=0.0, br", &ae_buf)).?,
+    );
+    try testing.expectEqualStrings(
+        "gzip",
+        (try sanitize_accept_encoding("gzip;q=1.0, deflate;q=0", &ae_buf)).?,
+    );
+
+    // 7. Header name denylist refuses hop-by-hop and structural headers (case-insensitive).
+    const forbidden_headers = [_][]const u8{
+        "Host",
+        "host",
+        "Content-Length",
+        "Transfer-Encoding",
+        "Connection",
+        "Upgrade",
+        "TE",
+        "Trailer",
+        "Proxy-Authorization",
+        "Cookie",
+        "cOoKiE",
+    };
+    for (forbidden_headers) |hdr| {
+        try testing.expect(is_forbidden_injection_header(hdr));
+        try testing.expectError(
+            error.InvalidHeaderName,
+            build_header_value(gpa, .{ .name = hdr }, "secret-val"),
+        );
+        try testing.expectError(
+            error.InvalidHeaderName,
+            build_basic_auth_value(gpa, .{ .username = "u", .header_name = hdr }, "secret-val"),
+        );
+    }
+    try testing.expect(!is_forbidden_injection_header("Authorization"));
+
+    // 8. Audit summary escapes CR/LF/NUL/control/whitespace to prevent log injection.
+    const forged_chain = [_][]const u8{ "main", "evil\nhop\r\ndecision=allow" };
+    const audit = try audit_summary_alloc(gpa, .{
+        .credential_id = "cred\nid=fake",
+        .owner_kind = .project,
+        .owner_id = "owner\r\nforged",
+        .scheme = .https,
+        .host = "api.example.com\x00evil",
+        .port = 443,
+        .placement = .headers_only,
+        .caller_chain = &forged_chain,
+        .decision = .deny_host_not_allowed,
+    });
+    defer gpa.free(audit);
+
+    try testing.expect(std.mem.indexOfScalar(u8, audit, '\n') == null);
+    try testing.expect(std.mem.indexOfScalar(u8, audit, '\r') == null);
+    try testing.expect(std.mem.indexOfScalar(u8, audit, 0) == null);
+    try testing.expect(std.mem.indexOf(u8, audit, "cred\\x0aid=fake") != null);
+    try testing.expect(std.mem.indexOf(u8, audit, "owner\\x0d\\x0aforged") != null);
+    try testing.expect(std.mem.indexOf(u8, audit, "api.example.com\\x00evil") != null);
+    try testing.expect(std.mem.indexOf(u8, audit, "evil\\x0ahop\\x0d\\x0adecision=allow") != null);
 }

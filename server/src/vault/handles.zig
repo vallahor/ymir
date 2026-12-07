@@ -141,6 +141,12 @@ pub const HandleTable = struct {
         self.* = undefined;
     }
 
+    fn is_live(entry: *const OpaqueHandle, now_ms: i64) bool {
+        if (entry.revoked) return false;
+        if (entry.expires_at_ms > 0 and now_ms >= entry.expires_at_ms) return false;
+        return true;
+    }
+
     /// Counts non-revoked handles currently bound to `run_id`.
     pub fn active_count_for_run(self: *const HandleTable, run_id: []const u8) usize {
         var count: usize = 0;
@@ -150,6 +156,42 @@ pub const HandleTable = struct {
             }
         }
         return count;
+    }
+
+    /// Counts live (non-revoked, non-expired at `now_ms`) handles bound to `run_id`.
+    pub fn live_count_for_run_at(self: *const HandleTable, run_id: []const u8, now_ms: i64) usize {
+        var count: usize = 0;
+        for (self.handles.items) |*entry| {
+            if (is_live(entry, now_ms) and std.mem.eql(u8, entry.run_id, run_id)) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    /// Counts total live (non-revoked, non-expired at `now_ms`) handles in the table.
+    pub fn live_count_at(self: *const HandleTable, now_ms: i64) usize {
+        var count: usize = 0;
+        for (self.handles.items) |*entry| {
+            if (is_live(entry, now_ms)) count += 1;
+        }
+        return count;
+    }
+
+    /// Prunes expired handles at `now_ms`; when `evict_revoked` is true, also removes revoked
+    /// handles so table capacity can never be permanently exhausted.
+    fn prune_inactive(self: *HandleTable, gpa: Allocator, now_ms: i64, evict_revoked: bool) void {
+        var idx: usize = 0;
+        while (idx < self.handles.items.len) {
+            const entry = &self.handles.items[idx];
+            const is_expired = entry.expires_at_ms > 0 and now_ms >= entry.expires_at_ms;
+            if (is_expired or (evict_revoked and entry.revoked)) {
+                var removed = self.handles.swapRemove(idx);
+                removed.deinit(gpa);
+            } else {
+                idx += 1;
+            }
+        }
     }
 
     /// Mints a new CSPRNG-backed opaque handle bound to `(run_id, credential_id)`.
@@ -165,12 +207,19 @@ pub const HandleTable = struct {
         if (input.expires_at_ms > 0 and input.expires_at_ms <= input.created_at_ms) {
             return error.InvalidExpiry;
         }
-        if (self.active_count_for_run(input.run_id) >= HANDLES_PER_RUN_MAX) {
+        if (self.live_count_for_run_at(input.run_id, input.created_at_ms) >= HANDLES_PER_RUN_MAX) {
             return error.RunHandleLimitExceeded;
         }
-        if (self.handles.items.len >= HANDLES_TOTAL_MAX) {
+        if (self.live_count_at(input.created_at_ms) >= HANDLES_TOTAL_MAX) {
             return error.HandleTableFull;
         }
+        // Reclaim expired entries eagerly; when at table capacity, also evict revoked records
+        // so repeated mint/revoke cycles can never exhaust `HANDLES_TOTAL_MAX`.
+        self.prune_inactive(gpa, input.created_at_ms, false);
+        if (self.handles.items.len >= HANDLES_TOTAL_MAX) {
+            self.prune_inactive(gpa, input.created_at_ms, true);
+        }
+        assert(self.handles.items.len < HANDLES_TOTAL_MAX);
 
         var raw_bytes: [HANDLE_RANDOM_BYTES]u8 = undefined;
         defer std.crypto.secureZero(u8, &raw_bytes);
@@ -413,5 +462,47 @@ test "vault handles: enforces per-run cap and rejects invalid inputs" {
         .run_id = "run_cap",
         .credential_id = "cred_1",
         .created_at_ms = 1_000,
+    }));
+}
+
+test "vault handles: minting past HANDLES_TOTAL_MAX succeeds after revocations and expirations" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var table = HandleTable.init();
+    defer table.deinit(gpa);
+
+    // Mint > HANDLES_TOTAL_MAX (256) handles across revocations and expirations.
+    var run_buf: [32]u8 = undefined;
+    const total_cycles: usize = HANDLES_TOTAL_MAX + 64;
+    for (0..total_cycles) |i| {
+        const run_id = std.fmt.bufPrint(&run_buf, "run_{d}", .{i}) catch unreachable;
+        const now_ms: i64 = @intCast(1_000 + i * 10);
+        const h = try table.mint(gpa, io, .{
+            .run_id = run_id,
+            .credential_id = "cred_churn",
+            .created_at_ms = now_ms,
+            .expires_at_ms = if (i % 2 == 0) now_ms + 5 else 0,
+        });
+        if (i % 2 == 1) {
+            try testing.expect(table.revoke_handle(h.slice()));
+        }
+    }
+    try testing.expect(table.handles.items.len <= HANDLES_TOTAL_MAX);
+
+    // Table still enforces HANDLES_TOTAL_MAX when 256 handles are simultaneously live.
+    var full_table = HandleTable.init();
+    defer full_table.deinit(gpa);
+    for (0..HANDLES_TOTAL_MAX) |i| {
+        const run_id = std.fmt.bufPrint(&run_buf, "live_{d}", .{i}) catch unreachable;
+        _ = try full_table.mint(gpa, io, .{
+            .run_id = run_id,
+            .credential_id = "cred_live",
+            .created_at_ms = 10_000,
+        });
+    }
+    try testing.expectError(error.HandleTableFull, full_table.mint(gpa, io, .{
+        .run_id = "live_overflow",
+        .credential_id = "cred_live",
+        .created_at_ms = 10_000,
     }));
 }
