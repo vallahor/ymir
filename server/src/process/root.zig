@@ -13,4 +13,6 @@ test {
     _ = &Child.deinit;
     _ = Child;
     _ = command_line;
+    _ = @import("child_test.zig");
+    _ = @import("command_line_test.zig");
 }

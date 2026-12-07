@@ -168,8 +168,18 @@ const Ready = struct {
     }
 };
 
+/// Plenty free: no disk level below it, so a low host disk never injects disk notices into
+/// test mail.
+const DISK_FREE_TEST_BYTES: u64 = 1 << 40;
+
+fn test_host_config(config: host.Config) host.Config {
+    var resolved = config;
+    if (resolved.disk_free_bytes == null) resolved.disk_free_bytes = DISK_FREE_TEST_BYTES;
+    return resolved;
+}
+
 fn run_host(config: host.Config, code: *u8) void {
-    code.* = host.run(testing.allocator, testing.io, config);
+    code.* = host.run(testing.allocator, testing.io, test_host_config(config));
 }
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: c.mode_t) c_int;
@@ -3116,23 +3126,25 @@ test "host: a socket path over the limit fails before listen with the path and i
 test "host workers: a test host reads a fixed disk with plenty free, not the real disk" {
     var stub: StubStarter = .{};
     var clock: @import("../clock.zig").FakeClock = .{ .wall = 1_000 };
-    const config: host.Config = .{
+    const prod_default: host.Config = .{
         .listen_dir = "",
         .starter = stub.starter(),
         .clock = clock.clock(),
         .build = "test",
     };
+    try testing.expectEqual(@as(?u64, null), prod_default.disk_free_bytes);
+    const config = test_host_config(prod_default);
     const build_gate = @import("../harness/build_gate.zig");
     const free = config.disk_free_bytes orelse return error.RealDisk;
     try testing.expect(free > 4 * build_gate.WARN_BYTES_DEFAULT);
     // A test sets a low reading itself; the cleaner gets it, not the real disk.
-    const low: host.Config = .{
+    const low = test_host_config(.{
         .listen_dir = "",
         .starter = stub.starter(),
         .clock = clock.clock(),
         .build = "test",
         .disk_free_bytes = 14 * build_gate.GIB,
-    };
+    });
     try testing.expectEqual(14 * build_gate.GIB, low.disk_free_bytes.?);
 }
 
