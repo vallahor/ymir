@@ -1,4 +1,4 @@
--- Conformance for workers/set_model: advertised capability, refusals and argument-check order.
+-- Conformance for subagents/set_model: advertised capability, refusals and argument-check order.
 -- reference: src/worker_host/set_model.odin:48-84, :114-122.
 local bin = arg[1]
 if path.sep == "\\" then
@@ -48,7 +48,7 @@ local init = rpc(1, "initialize", {
 })
 local advertised = false
 for _, m in ipairs(init.result.capabilities.methods) do
-  if m == "workers/set_model" then advertised = true end
+  if m == "subagents/set_model" then advertised = true end
 end
 print("advertised", advertised)
 assert(conn:send(json.encode({ jsonrpc = "2.0", method = "initialized", params = {} })))
@@ -64,7 +64,7 @@ local cases = {
   { "no_worker_thinking", { session = "yw_missing", thinking = "high" } },
 }
 for i, c in ipairs(cases) do
-  local resp = rpc(i + 1, "workers/set_model", c[2])
+  local resp = rpc(i + 1, "subagents/set_model", c[2])
   local err = assert(resp.error, c[1] .. ": expected error")
   print(c[1], err.data.kind, err.message)
 end

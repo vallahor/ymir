@@ -267,7 +267,7 @@ test "btw: center tab lifecycle, Ctrl+Tab, unused drop and Cmd+Shift+T reopen" {
     try link.perform(&app, &client, arena, project);
     try testing.expectEqualStrings(parent, app.current().?);
     try testing.expectEqual(null, app.active_worker_tab());
-    // Re-add the synthetic worker (not on the host) after open(parent) refreshed workers/list.
+    // Re-add the synthetic worker (not on the host) after open(parent) refreshed subagents/list.
     try app.update_worker(.{ .session = "w_tab", .state = "running" });
     app.open_worker(0);
     app.toggle_worker_tab_pin(0);

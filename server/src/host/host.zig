@@ -1270,8 +1270,8 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
         .@"x-ymir/sessions/open",
         .@"x-ymir/host/summary",
         .@"x-ymir/providers/pool",
-        .@"x-ymir/workers/cleanup",
-        .@"x-ymir/workers/limits",
+        .@"x-ymir/subagents/cleanup",
+        .@"x-ymir/subagents/limits",
         .@"x-ymir/worktree/create",
         => {
             const raw = if (members_module.find(list, "params")) |m| m.value else "{}";
@@ -1281,8 +1281,8 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
                 .@"x-ymir/session/untrash" => gui_ops.serve_session_untrash(h, ref, id, raw, known),
                 .@"x-ymir/sessions/open" => gui_ops.serve_open_sessions(h, ref, id, raw),
                 .@"x-ymir/host/summary" => gui_ops.serve_host_summary(h, ref, id, raw, known),
-                .@"x-ymir/workers/cleanup" => workers.serve_cleanup(h, ref, id, raw),
-                .@"x-ymir/workers/limits" => workers.serve_limits(h, ref, id, raw),
+                .@"x-ymir/subagents/cleanup" => workers.serve_cleanup(h, ref, id, raw),
+                .@"x-ymir/subagents/limits" => workers.serve_limits(h, ref, id, raw),
                 .@"x-ymir/worktree/create" => gui_ops.serve_worktree_create(h, ref, id, raw, known),
                 else => unreachable,
             };
@@ -1335,13 +1335,13 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
             return project_settings.serve(h, ref, id, known_index, params, raw, known);
         },
         .@"session/fork" => return work.fork(h, ref, id, session, params, known),
-        .@"workers/start" => return start_worker(h, ref, id, session, params),
-        .@"workers/list" => return workers.serve_list(h, ref, id, session),
-        .@"workers/cancel" => return workers.serve_action(h, ref, id, session, .cancel),
-        .@"workers/pause" => return workers.serve_action(h, ref, id, session, .pause),
-        .@"workers/resume" => return workers.serve_action(h, ref, id, session, .@"resume"),
-        .@"workers/discard" => return workers.serve_action(h, ref, id, session, .discard),
-        .@"workers/set_model" => return workers.serve_set_model(h, ref, id, session, params),
+        .@"subagents/start" => return start_worker(h, ref, id, session, params),
+        .@"subagents/list" => return workers.serve_list(h, ref, id, session),
+        .@"subagents/cancel" => return workers.serve_action(h, ref, id, session, .cancel),
+        .@"subagents/pause" => return workers.serve_action(h, ref, id, session, .pause),
+        .@"subagents/resume" => return workers.serve_action(h, ref, id, session, .@"resume"),
+        .@"subagents/discard" => return workers.serve_action(h, ref, id, session, .discard),
+        .@"subagents/set_model" => return workers.serve_set_model(h, ref, id, session, params),
         .@"session/unsubscribe" => return unsubscribe(h, ref, session, id),
         .@"participants/list" => return participants(h, ref, session, id),
         .@"session/close" => {
@@ -2091,7 +2091,7 @@ pub fn finish_create(
     reply_session(h, create.client, create.id, runner.session);
 }
 
-/// workers/start {session, task, plan?, step?, model?}: a run of the session's project that the
+/// subagents/start {session, task, plan?, step?, model?}: a run of the session's project that the
 /// session
 /// started; the reply's `session` is the run id. The run is admitted before the reply; its
 /// worktree and its runner come later, off the request path.

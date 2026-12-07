@@ -535,7 +535,7 @@ pub const in_place = struct {
         \\ written INTEGER NOT NULL DEFAULT 0, needs_trim INTEGER NOT NULL DEFAULT 0, missing_paths TEXT NOT NULL DEFAULT '[]',
         \\ missing_symbols TEXT NOT NULL DEFAULT '[]', check_stamp TEXT NOT NULL DEFAULT '', checked INTEGER NOT NULL DEFAULT 0)
     };
-    /// planner.db: the project's backlog (workers/backlog.zig). AUTOINCREMENT: a removed
+    /// planner.db: the project's backlog (subagent/backlog.zig). AUTOINCREMENT: a removed
     /// item's id is never given again.
     pub const backlog: Object = .{ .name = "backlog", .sql =
         \\CREATE TABLE backlog (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL,
@@ -561,7 +561,7 @@ pub const in_place = struct {
         .name = "run_live",
         .sql = "CREATE INDEX run_live ON run (supervisor, created, id) WHERE " ++ RUN_LIVE_WHERE,
     };
-    /// project.db: the branch ledger (workers/branch_ledger.zig).
+    /// project.db: the branch ledger (subagent/branch_ledger.zig).
     pub const branch: Object = .{ .name = "branch", .sql =
         \\CREATE TABLE branch (run TEXT PRIMARY KEY, branch TEXT NOT NULL,
         \\ tip TEXT NOT NULL DEFAULT '', ahead INTEGER NOT NULL DEFAULT 0,
@@ -576,7 +576,7 @@ pub const in_place = struct {
     pub const branch_disposition: Object = .{ .name = "branch_disposition", .sql =
         \\CREATE INDEX branch_disposition ON branch (disposition, at)
     };
-    /// project.db: durable review verdicts for worker lanes (workers/branch_ledger.zig).
+    /// project.db: durable review verdicts for worker lanes (subagent/branch_ledger.zig).
     pub const review: Object = .{ .name = "review", .sql =
         \\CREATE TABLE review (id INTEGER PRIMARY KEY AUTOINCREMENT,
         \\ lane TEXT NOT NULL, reviewer TEXT NOT NULL,
@@ -586,7 +586,7 @@ pub const in_place = struct {
     pub const review_lane: Object = .{ .name = "review_lane", .sql =
         \\CREATE INDEX review_lane ON review (lane, at, id)
     };
-    /// project.db: bundle prune events for the branch ledger (workers/branch_ledger.zig).
+    /// project.db: bundle prune events for the branch ledger (subagent/branch_ledger.zig).
     pub const branch_event: Object = .{ .name = "branch_event", .sql =
         \\CREATE TABLE branch_event (id INTEGER PRIMARY KEY AUTOINCREMENT,
         \\ run TEXT NOT NULL, branch TEXT NOT NULL, tip TEXT NOT NULL DEFAULT '',
@@ -597,7 +597,7 @@ pub const in_place = struct {
     pub const branch_event_run: Object = .{ .name = "branch_event_run", .sql =
         \\CREATE INDEX branch_event_run ON branch_event (run, at, id)
     };
-    /// project.db: per-run paths and refs created by the engine (workers/created_paths.zig).
+    /// project.db: per-run paths and refs created by the engine (subagent/created_paths.zig).
     pub const created_path: Object = .{ .name = "created_path", .sql =
         \\CREATE TABLE created_path (run TEXT NOT NULL,
         \\ kind TEXT NOT NULL CHECK(kind IN
@@ -628,7 +628,7 @@ pub const in_place = struct {
         \\ ended INTEGER NOT NULL DEFAULT 0,
         \\ PRIMARY KEY (run, n)) WITHOUT ROWID
     };
-    /// project.db: typed commitments (workers/commitments.zig). AUTOINCREMENT: ids are not reused.
+    /// project.db: typed commitments (subagent/commitments.zig). AUTOINCREMENT: ids are not reused.
     pub const commitment: Object = .{ .name = "commitment", .sql =
         \\CREATE TABLE commitment (id INTEGER PRIMARY KEY AUTOINCREMENT,
         \\ text TEXT NOT NULL CHECK(text!=''),
@@ -648,7 +648,7 @@ pub const in_place = struct {
     pub const commitment_state: Object = .{ .name = "commitment_state", .sql =
         \\CREATE INDEX commitment_state ON commitment (state_tag, id)
     };
-    /// project.db: typed commitment parts keyed by (commitment, kind) (workers/commitments.zig).
+    /// project.db: typed commitment parts keyed by (commitment, kind) (subagent/commitments.zig).
     pub const commitment_part: Object = .{ .name = "commitment_part", .sql =
         \\CREATE TABLE commitment_part (commitment INTEGER NOT NULL,
         \\ kind TEXT NOT NULL CHECK(kind IN ('code','wiring','bench')),

@@ -438,7 +438,7 @@
       "type": "object"
     },
     "Event_Type": {
-      "enum": ["session.updated", "turn.started", "turn.completed", "item.started", "item.delta", "item.updated", "item.completed", "queue.updated", "request.opened", "request.resolved", "settings.updated", "inbox.updated", "worker.updated", "presence.updated", "status.updated", "stats.updated", "resync", "x-ymir/pty.output", "x-ymir/oracle"],
+      "enum": ["session.updated", "turn.started", "turn.completed", "item.started", "item.delta", "item.updated", "item.completed", "queue.updated", "request.opened", "request.resolved", "settings.updated", "inbox.updated", "subagent.updated", "presence.updated", "status.updated", "stats.updated", "resync", "x-ymir/pty.output", "x-ymir/oracle"],
       "type": "string"
     },
     "File_Change_Data": {
@@ -3595,6 +3595,12 @@
       },
       "durable": false
     },
+    "subagent.updated": {
+      "data": {
+        "$ref": "#/$defs/Worker_Updated_Data"
+      },
+      "durable": true
+    },
     "turn.completed": {
       "data": {
         "$ref": "#/$defs/Turn_Completed_Data"
@@ -3604,12 +3610,6 @@
     "turn.started": {
       "data": {
         "$ref": "#/$defs/Turn"
-      },
-      "durable": true
-    },
-    "worker.updated": {
-      "data": {
-        "$ref": "#/$defs/Worker_Updated_Data"
       },
       "durable": true
     },
@@ -4159,6 +4159,76 @@
         "$ref": "#/$defs/Seq_Result"
       }
     },
+    "subagents/cancel": {
+      "from": "client",
+      "level": "admin",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "subagents/discard": {
+      "from": "client",
+      "level": "admin",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "subagents/list": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Workers_List_Result"
+      }
+    },
+    "subagents/pause": {
+      "from": "client",
+      "level": "admin",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "subagents/resume": {
+      "from": "client",
+      "level": "admin",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "subagents/set_model": {
+      "from": "client",
+      "level": "admin",
+      "params": {
+        "$ref": "#/$defs/Workers_Set_Model_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "subagents/start": {
+      "from": "client",
+      "level": "admin",
+      "params": {
+        "$ref": "#/$defs/Workers_Start_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Session_Id_Result"
+      }
+    },
     "turn/interrupt": {
       "from": "client",
       "level": "drive",
@@ -4199,76 +4269,6 @@
       },
       "result": {
         "$ref": "#/$defs/Vcs_Status_Result"
-      }
-    },
-    "workers/cancel": {
-      "from": "client",
-      "level": "admin",
-      "params": {
-        "$ref": "#/$defs/Session_Params"
-      },
-      "result": {
-        "$ref": "#/$defs/Empty"
-      }
-    },
-    "workers/discard": {
-      "from": "client",
-      "level": "admin",
-      "params": {
-        "$ref": "#/$defs/Session_Params"
-      },
-      "result": {
-        "$ref": "#/$defs/Empty"
-      }
-    },
-    "workers/list": {
-      "from": "client",
-      "level": "view",
-      "params": {
-        "$ref": "#/$defs/Session_Params"
-      },
-      "result": {
-        "$ref": "#/$defs/Workers_List_Result"
-      }
-    },
-    "workers/pause": {
-      "from": "client",
-      "level": "admin",
-      "params": {
-        "$ref": "#/$defs/Session_Params"
-      },
-      "result": {
-        "$ref": "#/$defs/Empty"
-      }
-    },
-    "workers/resume": {
-      "from": "client",
-      "level": "admin",
-      "params": {
-        "$ref": "#/$defs/Session_Params"
-      },
-      "result": {
-        "$ref": "#/$defs/Empty"
-      }
-    },
-    "workers/set_model": {
-      "from": "client",
-      "level": "admin",
-      "params": {
-        "$ref": "#/$defs/Workers_Set_Model_Params"
-      },
-      "result": {
-        "$ref": "#/$defs/Empty"
-      }
-    },
-    "workers/start": {
-      "from": "client",
-      "level": "admin",
-      "params": {
-        "$ref": "#/$defs/Workers_Start_Params"
-      },
-      "result": {
-        "$ref": "#/$defs/Session_Id_Result"
       }
     },
     "x-ymir/continuation": {

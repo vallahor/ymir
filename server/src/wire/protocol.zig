@@ -66,7 +66,7 @@ pub const EventType = enum {
     @"request.resolved",
     @"settings.updated",
     @"inbox.updated",
-    @"worker.updated",
+    @"subagent.updated",
     @"presence.updated",
     @"status.updated",
     @"stats.updated",
@@ -93,7 +93,7 @@ pub const EventType = enum {
             .@"request.resolved",
             .@"settings.updated",
             .@"inbox.updated",
-            .@"worker.updated",
+            .@"subagent.updated",
             => true,
             .@"item.delta",
             .@"item.updated",
@@ -870,7 +870,7 @@ pub fn EventData(comptime event_type: EventType) type {
         .@"request.resolved" => RequestResolvedData,
         .@"settings.updated" => SettingsUpdatedData,
         .@"inbox.updated" => InboxUpdatedData,
-        .@"worker.updated" => WorkerUpdatedData,
+        .@"subagent.updated" => WorkerUpdatedData,
         .@"presence.updated" => []const Presence,
         .@"status.updated" => StatusUpdatedData,
         .@"stats.updated" => StatsUpdatedData,
@@ -1882,7 +1882,7 @@ pub const WorkersStartParams = struct {
     model: ?[]const u8 = null,
 };
 
-/// `workers/set_model`: the user's pick for a worker; at least one of `model` and `thinking`.
+/// `subagents/set_model`: the user's pick for a worker; at least one of `model` and `thinking`.
 pub const WorkersSetModelParams = struct {
     /// The worker's own session (its run id).
     session: []const u8,
@@ -2398,13 +2398,13 @@ pub const method_types = [_]MethodTypes{
     types("session/revert", RevertParams, SeqResult),
     types("session/unrevert", MutateParams, SeqResult),
     types("context/attach", AttachParams, ItemResult),
-    types("workers/list", SessionParams, WorkersListResult),
-    types("workers/start", WorkersStartParams, SessionIdResult),
-    types("workers/resume", SessionParams, Empty),
-    types("workers/pause", SessionParams, Empty),
-    types("workers/cancel", SessionParams, Empty),
-    types("workers/discard", SessionParams, Empty),
-    types("workers/set_model", WorkersSetModelParams, Empty),
+    types("subagents/list", SessionParams, WorkersListResult),
+    types("subagents/start", WorkersStartParams, SessionIdResult),
+    types("subagents/resume", SessionParams, Empty),
+    types("subagents/pause", SessionParams, Empty),
+    types("subagents/cancel", SessionParams, Empty),
+    types("subagents/discard", SessionParams, Empty),
+    types("subagents/set_model", WorkersSetModelParams, Empty),
     types("plan/read", PlanReadParams, PlanReadResult),
     types("inbox/list", SessionParams, InboxResult),
     types("inbox/release", InboxReleaseParams, SeqResult),
@@ -2460,8 +2460,8 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/session/untrash", XSessionUntrashParams, XSessionUntrashResult),
     types("x-ymir/sessions/open", XOpenSessionsParams, XOpenSessionsResult),
     types("x-ymir/host/summary", XHostSummaryParams, XHostSummaryResult),
-    types("x-ymir/workers/cleanup", XWorkerCleanupParams, XWorkerCleanupResult),
-    types("x-ymir/workers/limits", XWorkerLimitsParams, Empty),
+    types("x-ymir/subagents/cleanup", XWorkerCleanupParams, XWorkerCleanupResult),
+    types("x-ymir/subagents/limits", XWorkerLimitsParams, Empty),
     types("x-ymir/worktree/create", XWorktreeCreateParams, XWorktreeCreateResult),
 };
 

@@ -699,7 +699,7 @@ pub const Timeline = struct {
             .@"queue.updated",
             .@"settings.updated",
             .@"inbox.updated",
-            .@"worker.updated",
+            .@"subagent.updated",
             .@"presence.updated",
             .@"stats.updated",
             .@"x-ymir/pty.output",

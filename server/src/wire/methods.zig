@@ -87,13 +87,13 @@ pub const table = [_]Method{
     entry("session/revert", .admin, .client, mutating, .none),
     entry("session/unrevert", .admin, .client, mutating, .none),
     entry("context/attach", .drive, .client, mutating, .none),
-    entry("workers/list", .view, .client, .{}, .host),
-    entry("workers/start", .admin, .client, .{}, .host),
-    entry("workers/resume", .admin, .client, .{}, .host),
-    entry("workers/pause", .admin, .client, .{}, .host),
-    entry("workers/cancel", .admin, .client, .{}, .host),
-    entry("workers/discard", .admin, .client, .{}, .host),
-    entry("workers/set_model", .admin, .client, .{}, .host),
+    entry("subagents/list", .view, .client, .{}, .host),
+    entry("subagents/start", .admin, .client, .{}, .host),
+    entry("subagents/resume", .admin, .client, .{}, .host),
+    entry("subagents/pause", .admin, .client, .{}, .host),
+    entry("subagents/cancel", .admin, .client, .{}, .host),
+    entry("subagents/discard", .admin, .client, .{}, .host),
+    entry("subagents/set_model", .admin, .client, .{}, .host),
     entry("plan/read", .view, .client, .{}, .host),
     entry("inbox/list", .view, .client, .{}, .none),
     entry("inbox/release", .drive, .client, mutating, .none),
@@ -163,9 +163,9 @@ pub const table = [_]Method{
     entry("x-ymir/session/untrash", .admin, .client, experimental, .host),
     entry("x-ymir/sessions/open", .drive, .client, experimental, .host),
     entry("x-ymir/host/summary", .view, .client, experimental, .host),
-    entry("x-ymir/workers/cleanup", .admin, .client, experimental, .host),
+    entry("x-ymir/subagents/cleanup", .admin, .client, experimental, .host),
     // Settings > Workers: the runs at once of every project's scheduler (kv `limits`).
-    entry("x-ymir/workers/limits", .admin, .client, experimental, .host),
+    entry("x-ymir/subagents/limits", .admin, .client, experimental, .host),
     entry("x-ymir/worktree/create", .admin, .client, experimental, .host),
 };
 
@@ -247,16 +247,16 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqualStrings("turn/start", @tagName(Index.@"turn/start"));
     try testing.expectEqual(Served.runner, get(find("session/items").?).served);
     try testing.expectEqual(Served.runner, get(find("x-ymir/settings/reload").?).served);
-    try testing.expectEqual(Served.host, get(find("workers/start").?).served);
-    try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
-    try testing.expectEqual(Served.host, get(find("workers/set_model").?).served);
+    try testing.expectEqual(Served.host, get(find("subagents/start").?).served);
+    try testing.expectEqual(Served.host, get(find("subagents/cancel").?).served);
+    try testing.expectEqual(Served.host, get(find("subagents/set_model").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
     try testing.expectEqual(@as(usize, 72), advertised.len);
     for ([_][]const u8{
         "x-ymir/session/trash",
         "x-ymir/session/untrash",
-        "x-ymir/workers/cleanup",
-        "x-ymir/workers/limits",
+        "x-ymir/subagents/cleanup",
+        "x-ymir/subagents/limits",
         "x-ymir/worktree/create",
     }) |name| {
         const admin_gui = get(find(name).?);

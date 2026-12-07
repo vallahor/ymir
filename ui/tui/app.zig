@@ -315,7 +315,7 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
                 .scope = data.scope.layer(),
             });
         },
-        .@"worker.updated" => {
+        .@"subagent.updated" => {
             const data = std.json.parseFromValueLeaky(
                 wire.WorkerUpdatedData,
                 arena,

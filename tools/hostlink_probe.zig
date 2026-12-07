@@ -554,9 +554,9 @@ const Probe = struct {
         return c.call(p, method, try p.print("{{\"session\":{s}}}", .{try p.q(session)}));
     }
 
-    /// workers/start of a task; the run id of the reply (null when it has none).
+    /// subagents/start of a task; the run id of the reply (null when it has none).
     fn worker(p: *Probe, c: *Client, session: []const u8, task: []const u8) !?[]const u8 {
-        return text_of(get(try c.call(p, "workers/start", try p.print(
+        return text_of(get(try c.call(p, "subagents/start", try p.print(
             "{{\"session\":{s},\"task\":{s}}}",
             .{ try p.q(session), try p.q(task) },
         )), "session"));
@@ -1005,7 +1005,7 @@ fn case_approve(p: *Probe) !?[]const u8 {
     return null;
 }
 
-/// workers: workers/start admits a run of the session at once; the host starts its runner off
+/// workers: subagents/start admits a run of the session at once; the host starts its runner off
 /// the request path, the runner's turn gets the fake provider's text, and the session gets the
 /// end notice as mail.
 fn case_workers(p: *Probe) !?[]const u8 {
@@ -1031,9 +1031,9 @@ fn case_workers(p: *Probe) !?[]const u8 {
     c.close(p);
     p.kill(host.proc);
     p.kill(fake.proc);
-    const id = run_id orelse return "workers/start: no run id: nil";
+    const id = run_id orelse return "subagents/start: no run id: nil";
     if (!std.mem.startsWith(u8, id, "yw_")) return try p.print(
-        "workers/start: no run id: {s}",
+        "subagents/start: no run id: {s}",
         .{id},
     );
     if (!is_done(row.state)) {
@@ -1052,7 +1052,7 @@ fn case_workers(p: *Probe) !?[]const u8 {
         return try p.print("end notice: {s}", .{m});
     }
     try p.say(try p.print(
-        "workers: workers/start reply {d:.1} ms; " ++
+        "workers: subagents/start reply {d:.1} ms; " ++
             "the worker's turn and its end notice through the host",
         .{reply_ms},
     ));
@@ -1099,7 +1099,7 @@ fn case_pin(p: *Probe) !?[]const u8 {
 }
 
 /// policy: a worker whose run has a policy refuses what the policy denies. The fake model asks
-/// each worker for `rm -f victim.txt`. A worker from workers/start (no policy) removes the file.
+/// each worker for `rm -f victim.txt`. A worker from subagents/start (no policy) removes the file.
 /// A start request row whose run has the policy `deny exec rm *` (as a parent's
 /// start{policy=...} writes it; the sqlite3 command line writes it here) gets a worker that
 /// keeps the file.
@@ -1447,7 +1447,7 @@ fn group_checks(p: *Probe, g: *Group) !void {
         .cancel => {
             _ = try g.c.call(
                 p,
-                "workers/cancel",
+                "subagents/cancel",
                 try p.print("{{\"session\":{s}}}", .{try p.q(g.run_id)}),
             );
             const row = try p.run_end(g.run_id);
@@ -1476,7 +1476,7 @@ fn group_checks(p: *Probe, g: *Group) !void {
     }
 }
 
-/// parentstart: a parent start{}s a worker. A worker from workers/start (the parent runner)
+/// parentstart: a parent start{}s a worker. A worker from subagents/start (the parent runner)
 /// calls start{} in codemode; the host starts the child with the worker as its parent, the
 /// child's turn ends done, and the parent gets the child's end notice.
 fn case_parentstart(p: *Probe) !?[]const u8 {
@@ -1523,7 +1523,7 @@ fn case_parentstart(p: *Probe) !?[]const u8 {
     return null;
 }
 
-/// helpers: the coordination helpers run in a real runner. A worker from workers/start calls
+/// helpers: the coordination helpers run in a real runner. A worker from subagents/start calls
 /// msg{} and me() in codemode (helpers, not tools.*); the mail reaches its session and the
 /// result names the worker's own run.
 fn case_helpers(p: *Probe) !?[]const u8 {

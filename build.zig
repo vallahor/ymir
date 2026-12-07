@@ -471,7 +471,7 @@ pub fn build(b: *std.Build) void {
         "bench_lua_parse",
         "Run the Lua parse bench (REPS and FILE... after --)",
     ).dependOn(&parse_bench_run.step);
-    // The worker list bench: the read behind workers/list on a project.db of many runs.
+    // The worker list bench: the read behind subagents/list on a project.db of many runs.
     const worker_list_bench = b.addExecutable(.{
         .name = "worker-list-bench",
         .root_module = b.createModule(.{

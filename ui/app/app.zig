@@ -156,7 +156,7 @@ pub const Intent = union(enum) {
     palette_load,
     /// The palette's choice: `settings/write` at the scope of its key.
     write_setting: palette_file.Chosen,
-    /// The models level's choice for a worker: `workers/set_model`.
+    /// The models level's choice for a worker: `subagents/set_model`.
     set_worker_model: palette_file.WorkerPick,
     /// The files for the composer's `@` word: `x-ymir/files/find`.
     find_files,
@@ -187,7 +187,7 @@ pub const Intent = union(enum) {
     cancel_dialogs,
     /// Pause live worker trees when quitting with Stop and save (src/gui/app_quit.odin:128).
     quit_pause_workers,
-    /// A paused worker's menu → Resume: `workers/resume` for `pending_resume`
+    /// A paused worker's menu → Resume: `subagents/resume` for `pending_resume`
     /// (src/gui/app_worker_model.odin:177).
     worker_resume,
     /// Fetch discard plan or resolve waiting worker cleanups (src/gui/app_cleanup.odin:83).
@@ -438,7 +438,7 @@ pub const App = struct {
     workers_max: i32 = @as(@import("state.zig").Settings, .{}).workers_max,
     workers_max_session: i32 = @as(@import("state.zig").Settings, .{}).workers_max_session,
     /// `workers_max` and `workers_max_session` as the link last sent them to the host
-    /// (`x-ymir/workers/limits`); `started`: sent once on this link.
+    /// (`x-ymir/subagents/limits`); `started`: sent once on this link.
     limits_sync: struct { global: i32 = 0, session: i32 = 0, started: bool = false } = .{},
     workers_extra: i32 = @as(@import("state.zig").Settings, .{}).workers_extra,
     worker_quota_confirm: i32 = @as(@import("state.zig").Settings, .{}).worker_quota_confirm,

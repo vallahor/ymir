@@ -130,7 +130,7 @@ const Screen = struct {
         // This peer implements the snapshot and session read, not the optional listings.
         s.client.served.remove(.@"queue/list");
         s.client.served.remove(.@"settings/read");
-        s.client.served.remove(.@"workers/list");
+        s.client.served.remove(.@"subagents/list");
         s.client.served.remove(.@"model/list");
         const session = "{\"id\":\"s_1\",\"status\":\"idle\",\"last_seq\":10}";
         try s.reply(0, try s.arena.allocator().print("{s}{s}{s}", .{

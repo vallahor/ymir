@@ -67,7 +67,7 @@ const START_PASSES = 4;
 const RUN_ID_MAX = host.SESSION_ID_MAX;
 /// The error text kept of a runner's output.
 const ERROR_MAX = run_module.RESULT_MAX;
-/// The text a run gets when a person resumes it with `workers/resume`.
+/// The text a run gets when a person resumes it with `subagents/resume`.
 pub const RESUME_TEXT = "A person resumed you: go on with your task.";
 
 /// One worker runner process. `pending`: the scheduler asked for it; it starts after the
@@ -779,7 +779,7 @@ fn open_plugins(h: *Host, project: *Project, root: []const u8) void {
     };
 }
 
-/// Sends a `worker.updated` event to the subscribers of the run's root session. The session's
+/// Sends a `subagent.updated` event to the subscribers of the run's root session. The session's
 /// runner owns its log: a ready runner gets the change as a host note and stores the event, so
 /// it has a seq and a client that subscribes again with after_seq gets it. With no ready runner
 /// (none runs, or it starts) the event goes out live with no seq; a later subscribe reads the
@@ -814,7 +814,7 @@ fn publish_update(context: *anyopaque, run: *const Run, session: []const u8) voi
         ) codec.EncodeError!void {
             try out.writeAll(host.EVENT_PREFIX ++ "{\"session\":");
             try host.quote(out, root);
-            try out.writeAll(",\"type\":\"worker.updated\",\"at\":");
+            try out.writeAll(",\"type\":\"subagent.updated\",\"at\":");
             try host.write_at(host_ptr, out);
             try out.writeAll(",\"data\":");
             try codec.encode(out, update.*);
@@ -895,7 +895,7 @@ const REPLY_ENVELOPE_BYTES_MAX = 4096;
 /// The passes that cut a too-large list: each drops a quarter of the runs that are left.
 const LIST_CUT_PASSES_MAX = 64;
 
-/// workers/list {session}: every run whose tree has `session` at its root, in start order.
+/// subagents/list {session}: every run whose tree has `session` at its root, in start order.
 /// A list over the message limit drops its oldest runs: a reply over the limit makes the host
 /// close the client's link.
 pub fn serve_list(h: *Host, ref: host.Ref, id: []const u8, session: []const u8) void {
@@ -966,7 +966,7 @@ fn find_run_for_cleanup(h: *Host, id: []const u8) ?Found {
 /// project has none.
 pub const SentLimits = struct { limits: limits_module.Limits, forced: bool };
 
-/// `x-ymir/workers/limits`: the app's Settings > Workers go to kv `limits` of every open
+/// `x-ymir/subagents/limits`: the app's Settings > Workers go to kv `limits` of every open
 /// project, where each scheduler reads them at its next step; a project that opens later gets
 /// them when it opens. A first write (`missing`) does not undo a change already sent.
 pub fn serve_limits(h: *Host, ref: host.Ref, id: []const u8, raw_params: []const u8) void {
@@ -1000,7 +1000,7 @@ fn limits_put(db: db_module.Db, value: limits_module.Limits, only_if_missing: bo
     written catch |err| std.log.warn("workers: the limits were not written: {t}", .{err});
 }
 
-/// `x-ymir/workers/cleanup`: preview (`plan`) or apply (`keep`, `retry`, `discard`) person-level
+/// `x-ymir/subagents/cleanup`: preview (`plan`) or apply (`keep`, `retry`, `discard`) person-level
 /// cleanup decisions for one or more worker runs.
 pub fn serve_cleanup(
     h: *Host,
@@ -1093,7 +1093,7 @@ fn run_known(scheduler: *Scheduler, id: []const u8) Scheduler.Error!bool {
     return try row.step();
 }
 
-/// workers/set_model {session, model?, thinking?}: the user changes a worker's model, its
+/// subagents/set_model {session, model?, thinking?}: the user changes a worker's model, its
 /// thinking value or both, as the reference's worker picker does (user_set_model and
 /// user_set_thinking, src/worker_host/set_model.odin:114). The texts and the order of the
 /// checks are the reference's: the model, the thinking value, then the worker. A live worker
@@ -1165,7 +1165,7 @@ pub fn serve_set_model(
     host.reply_error(h, ref, id, .not_found, why);
 }
 
-/// workers/cancel, pause, resume or discard {session}: `session` is the worker's own session
+/// subagents/cancel, pause, resume or discard {session}: `session` is the worker's own session
 /// (its run id). A cancel or a pause of an ended run changes nothing and succeeds.
 pub fn serve_action(
     h: *Host,

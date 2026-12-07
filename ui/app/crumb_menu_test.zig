@@ -65,7 +65,7 @@ test "worker breadcrumb: pick the second worker and return to Main without movin
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const update = try std.json.parseFromSliceLeaky(client.wire.Event, arena.allocator(),
-        \\{"session":"root","seq":2,"type":"worker.updated",
+        \\{"session":"root","seq":2,"type":"subagent.updated",
         \\ "data":{"session":"w_second","state":"running"}}
     , .{});
     const change = try link.apply(&s.app, arena.allocator(), .{ .event = update });

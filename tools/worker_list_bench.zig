@@ -1,4 +1,4 @@
-//! The worker list bench: times the read behind `workers/list` and the session snapshot's
+//! The worker list bench: times the read behind `subagents/list` and the session snapshot's
 //! workers on a project.db with RUNS runs of one session, LIVE of them live (the oldest ones,
 //! which a creation-order cut drops first) and the rest ended, some with a cleanup that waits.
 //!

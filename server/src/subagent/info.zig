@@ -1,5 +1,6 @@
 //! Builds wire `WorkerInfo` views from persisted or live `Run` rows and optional `planner.db`
-//! state. Shared by `workers/list`, `worker.updated`, session snapshots, and `x-ymir/host/summary`.
+//! state. Shared by `subagents/list`, `subagent.updated`, session snapshots, and
+//! `x-ymir/host/summary`.
 
 const std = @import("std");
 const protocol = @import("../wire/protocol.zig");

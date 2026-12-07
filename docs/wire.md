@@ -165,13 +165,13 @@ later `initialize` replies.
 | `session/revert` | admin | unsupported | `session`, `to_item` | `{seq}` |
 | `session/unrevert` | admin | unsupported | `session` | `{seq}` |
 | `context/attach` | drive | unsupported | `session`, `ref`, `range`, `summary` | `{item, seq}` |
-| `workers/list` | view | host | `session` | `{workers}` |
-| `workers/start` | admin | host | `session`, `task`, `plan`, `step`, `model` | `{session}` |
-| `workers/resume` | admin | host | `session` | `{}` |
-| `workers/pause` | admin | host | `session` | `{}` |
-| `workers/cancel` | admin | host | `session` | `{}` |
-| `workers/discard` | admin | host | `session` | `{}` |
-| `workers/set_model` | admin | host | `session`, `model`, `thinking` | `{}` |
+| `subagents/list` | view | host | `session` | `{workers}` |
+| `subagents/start` | admin | host | `session`, `task`, `plan`, `step`, `model` | `{session}` |
+| `subagents/resume` | admin | host | `session` | `{}` |
+| `subagents/pause` | admin | host | `session` | `{}` |
+| `subagents/cancel` | admin | host | `session` | `{}` |
+| `subagents/discard` | admin | host | `session` | `{}` |
+| `subagents/set_model` | admin | host | `session`, `model`, `thinking` | `{}` |
 | `plan/read` | view | host | `project`, `plan` | `{plans}` |
 | `inbox/list` | view | unsupported | `session` | `{items}` |
 | `inbox/release` | drive | unsupported | `session`, `ids` | `{seq}` |
@@ -191,8 +191,8 @@ later `initialize` replies.
 | `x-ymir/session/untrash` | admin | host | `session`, `project` or `root` | `{restored}` |
 | `x-ymir/sessions/open` | drive | host | `op` (`get` or `set`), `sessions` | `{sessions}` |
 | `x-ymir/host/summary` | view | host | `project` or `root` | `{active_workers, cleanup_workers, dirty_worktrees, caches, reclaimable_bytes}` |
-| `x-ymir/workers/cleanup` | admin | host | `action` (`plan`, `keep`, `retry`, `discard`), `runs`, `project` or `root` | `{ended, failed, plan}` |
-| `x-ymir/workers/limits` | admin | host | `global`, `session`, `missing` | `{}` |
+| `x-ymir/subagents/cleanup` | admin | host | `action` (`plan`, `keep`, `retry`, `discard`), `runs`, `project` or `root` | `{ended, failed, plan}` |
+| `x-ymir/subagents/limits` | admin | host | `global`, `session`, `missing` | `{}` |
 | `x-ymir/worktree/create` | admin | host | `branch`, `project` or `root` | `{path, branch, created_branch}` |
 | `x-ymir/pty/open` | drive | unsupported | `session`, `cols`, `rows`, `command` | `{pty}` |
 | `x-ymir/pty/write` | drive | unsupported | `session`, `pty`, `base64` | `{}` |
@@ -276,7 +276,7 @@ Notes on the served methods:
   fail, and the subscribers are unsubscribed. A session without a runner replies `{closed: true}`. `session/close`,
   `project/sessions` (`SessionSummary`) and `session/read` (`Session`) report lock probe state with `held`,
   `held_outside` and `lock` (`free`, `held`, `held_outside`).
-- `workers/list`, `worker.updated` and snapshot `workers` return rich `WorkerInfo` records: `session`, `state`,
+- `subagents/list`, `subagent.updated` and snapshot `workers` return rich `WorkerInfo` records: `session`, `state`,
   `plan`, `step`, `model`, `usage`, `name`, `task`, `agent`, `role`, `phase`, `reason`, `activity`, `needs_you`,
   `paused`, `held_by`, `held_reason`, `diff_add`, `diff_del`, `diff_files`, `diff_ready`, `parent_id`, `of`, `depth`,
   `started_ms`, `ended_ms`, `worktree`, `base`, `result`, `error` and `plan_summary`.
@@ -289,7 +289,7 @@ Notes on the served methods:
 - Tool call items (`item.started`, `item.completed` and snapshot `items`) include `started_ms`, `ended_ms`,
   `duration_ms` and `tool_verb` when known. Compaction items carry `tokens_before`, `tokens_after` and
   `x-ymir/reduction_kind` (`history_summary` or `tool_results`).
-- `workers/set_model` changes a worker's model (`provider/id`), its thinking value (`adaptive`, `off`, `low`,
+- `subagents/set_model` changes a worker's model (`provider/id`), its thinking value (`adaptive`, `off`, `low`,
   `medium`, `high` or `xhigh`) or both, for the user. A live worker reads the pick before its next model request;
   an ended one keeps it for its next resume. A bad model, a bad thinking value or neither is `invalid_params`; an
   unknown worker is `not_found` (`no worker "ID"`).
@@ -300,9 +300,9 @@ Notes on the served methods:
   (`sessions[].{session, project, root, active}`).
 - `x-ymir/host/summary` reports active workers, workers awaiting cleanup, dirty worktrees (`run_id`, `path`,
   `branch`, `why`, `needs_you`), cache summaries (`path`, `kind`, `bytes`) and `reclaimable_bytes`.
-- `x-ymir/workers/cleanup` previews (`action: "plan"`) or runs (`keep`, `retry`, `discard`) worktree cleanup for
+- `x-ymir/subagents/cleanup` previews (`action: "plan"`) or runs (`keep`, `retry`, `discard`) worktree cleanup for
   selected `runs` (or all matching runs in the project).
-- `x-ymir/workers/limits` sets the runs at once of Settings > Workers (`global`: every tree, `session`: one main
+- `x-ymir/subagents/limits` sets the runs at once of Settings > Workers (`global`: every tree, `session`: one main
   session's tree; 1 to 64) in every open project and in each project that opens later. With `missing: true` it
   writes only to projects that have no limits yet.
 - `x-ymir/worktree/create` creates a sibling Git worktree for `branch` in a trusted project (`{path, branch,
@@ -462,7 +462,7 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `request.resolved` | yes | `request`, `decision` |
 | `settings.updated` | yes | SettingsUpdatedData |
 | `inbox.updated` | yes | InboxUpdatedData |
-| `worker.updated` | yes | WorkerUpdatedData. The root session's runner stores it. With no ready runner it goes out live with no `seq`; the snapshot's `workers` holds the change |
+| `subagent.updated` | yes | WorkerUpdatedData. The root session's runner stores it. With no ready runner it goes out live with no `seq`; the snapshot's `workers` holds the change |
 | `item.delta` | no | `item`, `field`, `offset`, `text`: append `text` at byte `offset` of the field |
 | `item.updated` | no | ItemUpdatedData; with `x-ymir/highlight` it carries new code spans of the item (see "Code spans") |
 | `presence.updated` | no | the list of the session's subscribers: `client`, `author`, `level`, `device`, `since` |
@@ -479,7 +479,7 @@ and is not stored: a client that misses it gets the state from the next snapshot
 `files/history`, `files/undo`, the `x-ymir/backlog/*` methods, `x-ymir/files/find`, `x-ymir/fs/exists`,
 `x-ymir/backlog.changed`, the `x-ymir/grammars/*` methods, `x-ymir/grammar.progress`,
 `x-ymir/grammars.installed`, `x-ymir/session/trash`,
-`x-ymir/session/untrash`, `x-ymir/sessions/open`, `x-ymir/host/summary`, `x-ymir/workers/cleanup` and
+`x-ymir/session/untrash`, `x-ymir/sessions/open`, `x-ymir/host/summary`, `x-ymir/subagents/cleanup` and
 `x-ymir/worktree/create` are not in the schema file. The schema includes `session/export`; the wire id identifies
 the current schema bytes.
 

@@ -1627,7 +1627,7 @@ fn expect_pick_restart(
         "session/subscribe",
         "{\"session\":\"s_1\",\"snapshot\":\"none\"}",
     ));
-    const started = try result_of(try send_request(client, &buffer, 4, "workers/start",
+    const started = try result_of(try send_request(client, &buffer, 4, "subagents/start",
         \\{"session":"s_1","task":"Check the receiver","model":"loopback/m-variant"}
     ));
     const run = try std.json.parseFromSliceLeaky(struct { session: []const u8 }, arena, started, .{
@@ -1672,10 +1672,10 @@ fn expect_pick_restart(
         .raw = .fromMilliseconds(WAIT_MS),
         .clock = .awake,
     } });
-    _ = try result_of(try send_request(client, &buffer, 8, "workers/pause", params));
+    _ = try result_of(try send_request(client, &buffer, 8, "subagents/pause", params));
     var id: u32 = 100;
     try list_until_run(client, &buffer, &id, run.session, "sleeping");
-    _ = try result_of(try send_request(client, &buffer, 9, "workers/resume", params));
+    _ = try result_of(try send_request(client, &buffer, 9, "subagents/resume", params));
     try serving.await(io);
     try expect_worker_settings_refused(arena, client, run.session);
     try testing.expectEqual(3, provider.bodies.items.len);
@@ -3800,12 +3800,12 @@ test "host workers: a wait end sleeps without a process; mail wakes it after a r
     const updates_max = 32;
     for (0..updates_max) |_| {
         if (try line_count(starts) >= 2) break;
-        _ = try client2.expect("\"type\":\"worker.updated\"");
+        _ = try client2.expect("\"type\":\"subagent.updated\"");
     }
     try testing.expect(try line_count(starts) >= 2);
 }
 
-/// Sends a request and reads lines until both its reply and a `worker.updated` event with
+/// Sends a request and reads lines until both its reply and a `subagent.updated` event with
 /// `state` came, in any order. Returns the reply, copied to `reply_buffer`.
 fn request_and_update(
     client: *LineIn,
@@ -3832,7 +3832,7 @@ fn request_and_update(
         if (std.mem.find(u8, line, id_text) != null) {
             @memcpy(reply_buffer[0..line.len], line);
             reply = reply_buffer[0..line.len];
-        } else if (std.mem.find(u8, line, "\"type\":\"worker.updated\"") != null and
+        } else if (std.mem.find(u8, line, "\"type\":\"subagent.updated\"") != null and
             std.mem.find(u8, line, state_text) != null)
         {
             // The whole line is one JSON value: no closing brace is missing.
@@ -3842,7 +3842,7 @@ fn request_and_update(
             const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
             const parsed = try std.json.parseFromSlice(Event, testing.allocator, line, options);
             defer parsed.deinit();
-            try testing.expectEqualStrings("worker.updated", parsed.value.params.type);
+            try testing.expectEqualStrings("subagent.updated", parsed.value.params.type);
             try testing.expectEqualStrings(state, parsed.value.params.data.state);
             updated = true;
         }
@@ -3851,7 +3851,7 @@ fn request_and_update(
     return error.NotFound;
 }
 
-/// Asks workers/list until the worker shows `state`. Returns the last list reply.
+/// Asks subagents/list until the worker shows `state`. Returns the last list reply.
 fn list_until(client: *LineIn, buffer: []u8, id: *u32, state: []const u8) ![]const u8 {
     var needle_buffer: [48]u8 = undefined;
     const needle = try std.mem.print(&needle_buffer, "\"state\":\"{s}\"", .{state});
@@ -3862,17 +3862,17 @@ fn list_until(client: *LineIn, buffer: []u8, id: *u32, state: []const u8) ![]con
             client,
             buffer,
             id.*,
-            "workers/list",
+            "subagents/list",
             "{\"session\":\"s_1\"}",
         );
         if (std.mem.find(u8, reply, needle) != null) return reply;
-        _ = try client.expect("\"type\":\"worker.updated\"");
+        _ = try client.expect("\"type\":\"subagent.updated\"");
     }
     return error.NotFound;
 }
 
-// no reference test: git grep -n 'workers/list' a0301b53d -- 'src/*test*.odin'
-test "host workers: list shows a running worker; pause, resume, cancel and discard change it, each with worker.updated" {
+// no reference test: git grep -n 'subagents/list' a0301b53d -- 'src/*test*.odin'
+test "host workers: list, pause, resume, cancel and discard emit subagent.updated" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -3957,7 +3957,7 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         &client,
         &buffer,
         3,
-        "workers/list",
+        "subagents/list",
         "{\"session\":\"s_1\"}",
     )));
 
@@ -3965,7 +3965,7 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         &client,
         &buffer,
         4,
-        "workers/start",
+        "subagents/start",
         "{\"session\":\"s_1\",\"task\":\"do\",\"plan\":2,\"step\":3}",
     );
     var run_buffer: [32]u8 = undefined;
@@ -4011,7 +4011,7 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         &buffer,
         &reply_buffer,
         100,
-        "workers/pause",
+        "subagents/pause",
         params,
         "sleeping",
     )));
@@ -4021,7 +4021,7 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         &buffer,
         &reply_buffer,
         101,
-        "workers/resume",
+        "subagents/resume",
         params,
         "running",
     )));
@@ -4039,16 +4039,22 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
     );
     try testing.expectEqualStrings(
         "{}",
-        try result_of(try send_request(&client, &buffer, 110, "workers/set_model", pick)),
+        try result_of(try send_request(&client, &buffer, 110, "subagents/set_model", pick)),
     );
-    const picked = try send_request(&client, &buffer, 111, "workers/list", "{\"session\":\"s_1\"}");
+    const picked = try send_request(
+        &client,
+        &buffer,
+        111,
+        "subagents/list",
+        "{\"session\":\"s_1\"}",
+    );
     try testing.expect(std.mem.find(u8, picked, "\"model\":\"fake/picked\"") != null);
     const bad_model = try std.mem.print(
         &pick_buffer,
         "{{\"session\":\"{s}\",\"model\":\"nomodel\"}}",
         .{run_id},
     );
-    const refused_model = try send_request(&client, &buffer, 112, "workers/set_model", bad_model);
+    const refused_model = try send_request(&client, &buffer, 112, "subagents/set_model", bad_model);
     try testing.expect(std.mem.find(
         u8,
         refused_model,
@@ -4060,7 +4066,7 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         .{run_id},
     );
     const refused_thinking =
-        try send_request(&client, &buffer, 113, "workers/set_model", bad_thinking);
+        try send_request(&client, &buffer, 113, "subagents/set_model", bad_thinking);
     try testing.expect(std.mem.find(
         u8,
         refused_thinking,
@@ -4071,7 +4077,7 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         &client,
         &buffer,
         114,
-        "workers/set_model",
+        "subagents/set_model",
         "{\"session\":\"yw_none\",\"model\":\"a/b\"}",
     );
     const no_worker = "\"message\":\"no worker \\\"yw_none\\\"\"";
@@ -4084,7 +4090,7 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         &buffer,
         &reply_buffer,
         102,
-        "workers/cancel",
+        "subagents/cancel",
         params,
         "cancelled",
     )));
@@ -4099,7 +4105,7 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
     );
     try testing.expectEqualStrings(
         "{}",
-        try result_of(try send_request(&client, &buffer, 115, "workers/set_model", ended_pick)),
+        try result_of(try send_request(&client, &buffer, 115, "subagents/set_model", ended_pick)),
     );
     // A person resumes an ended worker: it runs again. A cancel ends it again; a second cancel
     // changes nothing; an unknown one is not found.
@@ -4110,7 +4116,7 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         &buffer,
         &reply_buffer,
         103,
-        "workers/resume",
+        "subagents/resume",
         params,
         "running",
     )));
@@ -4121,21 +4127,21 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         &buffer,
         &reply_buffer,
         117,
-        "workers/cancel",
+        "subagents/cancel",
         params,
         "cancelled",
     )));
     try list_until_gone(&client, &buffer, &id, run_id);
     try testing.expectEqualStrings(
         "{}",
-        try result_of(try send_request(&client, &buffer, 104, "workers/cancel", params)),
+        try result_of(try send_request(&client, &buffer, 104, "subagents/cancel", params)),
     );
     // reference: src/worker_host/scheduler.odin:487 (`no worker %q`)
     const no_resume = try send_request(
         &client,
         &buffer,
         118,
-        "workers/resume",
+        "subagents/resume",
         "{\"session\":\"yw_none\"}",
     );
     try testing.expect(std.mem.find(u8, no_resume, no_worker) != null);
@@ -4144,7 +4150,7 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         &client,
         &buffer,
         105,
-        "workers/cancel",
+        "subagents/cancel",
         "{\"session\":\"yw_none\"}",
     );
     try testing.expect(std.mem.find(u8, unknown, "\"kind\":\"not_found\"") != null);
@@ -4154,7 +4160,7 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         &client,
         &buffer,
         106,
-        "workers/start",
+        "subagents/start",
         "{\"session\":\"s_1\",\"task\":\"two\"}",
     );
     const second_id = blk: {
@@ -4174,7 +4180,7 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         &buffer,
         &reply_buffer,
         107,
-        "workers/discard",
+        "subagents/discard",
         second_params,
         "cancelled",
     )));
@@ -4203,7 +4209,7 @@ fn git_ok(io: std.Io, root: []const u8, args: []const []const u8) !bool {
     return result.term.success();
 }
 
-/// Asks workers/list until run `run` shows `state`.
+/// Asks subagents/list until run `run` shows `state`.
 fn list_until_run(
     client: *LineIn,
     buffer: []u8,
@@ -4224,16 +4230,16 @@ fn list_until_run(
             client,
             buffer,
             id.*,
-            "workers/list",
+            "subagents/list",
             "{\"session\":\"s_1\"}",
         );
         if (std.mem.find(u8, reply, needle) != null) return;
-        _ = try client.expect("\"type\":\"worker.updated\"");
+        _ = try client.expect("\"type\":\"subagent.updated\"");
     }
     return error.NotFound;
 }
 
-/// Asks workers/list until run `run` is not in it: an ended run leaves the list.
+/// Asks subagents/list until run `run` is not in it: an ended run leaves the list.
 fn list_until_gone(client: *LineIn, buffer: []u8, id: *u32, run: []const u8) !void {
     var needle_buffer: [64]u8 = undefined;
     const needle = try std.mem.print(&needle_buffer, "\"session\":\"{s}\"", .{run});
@@ -4244,12 +4250,12 @@ fn list_until_gone(client: *LineIn, buffer: []u8, id: *u32, run: []const u8) !vo
             client,
             buffer,
             id.*,
-            "workers/list",
+            "subagents/list",
             "{\"session\":\"s_1\"}",
         );
         if (std.mem.find(u8, reply, "\"result\":{") == null) return error.NoList;
         if (std.mem.find(u8, reply, needle) == null) return;
-        _ = try client.expect("\"type\":\"worker.updated\"");
+        _ = try client.expect("\"type\":\"subagent.updated\"");
     }
     return error.NotFound;
 }
@@ -4423,7 +4429,7 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
         &buffer,
         &reply_buffer,
         100,
-        "workers/discard",
+        "subagents/discard",
         "{\"session\":\"yw_gone\"}",
         "cancelled",
     )));
@@ -4457,7 +4463,7 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
         &client,
         &buffer,
         101,
-        "workers/discard",
+        "subagents/discard",
         "{\"session\":\"yw_kept\"}",
     );
     try testing.expect(std.mem.find(u8, refused, "\"kind\":\"conflict\"") != null);
@@ -4568,7 +4574,7 @@ test "host: session/read with root opens a session of a project the host did not
     try testing.expect(std.mem.find(u8, opened, "\"result\":{}") != null);
 }
 
-test "host workers: worker.updated is durable: the root session's runner stores it, and a client that subscribes again with after_seq gets it with its seq" {
+test "host workers: subagent.updated is durable and replays via after_seq" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -4671,7 +4677,7 @@ test "host workers: worker.updated is durable: the root session's runner stores 
         &client,
         &buffer,
         4,
-        "workers/start",
+        "subagents/start",
         "{\"session\":\"s_1\",\"task\":\"do\"}",
     );
     var run_buffer: [32]u8 = undefined;
@@ -4683,7 +4689,7 @@ test "host workers: worker.updated is durable: the root session's runner stores 
         break :blk run_buffer[0 .. end - start];
     };
     var params_buffer: [64]u8 = undefined;
-    _ = try send_request(&client, &buffer, 5, "workers/cancel", try std.mem.print(
+    _ = try send_request(&client, &buffer, 5, "subagents/cancel", try std.mem.print(
         &params_buffer,
         "{{\"session\":\"{s}\"}}",
         .{run_id},
@@ -4696,13 +4702,13 @@ test "host workers: worker.updated is durable: the root session's runner stores 
     const Note = struct { method: []const u8, params: struct { data: protocol.WorkerUpdatedData } };
     var cancelled_seq: i64 = 0;
     for (0..LINES_MAX) |_| {
-        const line = try runner.expect("\"method\":\"host/worker.updated\"");
+        const line = try runner.expect("\"method\":\"host/subagent.updated\"");
         try testing.expect(std.mem.find(u8, line, "\"id\"") == null);
         const note = try codec.decode(Note, arena, line, null);
         try testing.expectEqualStrings(run_id, note.params.data.session);
         const seq = try writer.append(1, protocol.EventOf(protocol.WorkerUpdatedData){
             .session = SESSION,
-            .type = .@"worker.updated",
+            .type = .@"subagent.updated",
             .at = "2026-01-02T03:05:00.000Z",
             .data = note.params.data,
         }, null);
@@ -4725,7 +4731,7 @@ test "host workers: worker.updated is durable: the root session's runner stores 
     );
     // The live client gets the runner's event, with its seq.
     const live = try client.expect("\"state\":\"cancelled\"");
-    try testing.expect(std.mem.find(u8, live, "\"type\":\"worker.updated\"") != null);
+    try testing.expect(std.mem.find(u8, live, "\"type\":\"subagent.updated\"") != null);
     try testing.expect(std.mem.find(u8, live, seq_needle) != null);
 
     // The client goes and comes back: a subscribe after the seq before the change replays it.
@@ -4741,7 +4747,7 @@ test "host workers: worker.updated is durable: the root session's runner stores 
     try again.send(try std.mem.print(&subscribe_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method" ++
         "\":\"session/subscribe\",\"params\":{{\"session\":\"s_1\",\"after_seq\":{d},\"snapshot" ++
         "\":\"none\"}}}}\n", .{cancelled_seq - 1}));
-    const replayed = try again.expect("\"type\":\"worker.updated\"");
+    const replayed = try again.expect("\"type\":\"subagent.updated\"");
     try testing.expect(std.mem.find(u8, replayed, seq_needle) != null);
     try testing.expect(std.mem.find(u8, replayed, "\"state\":\"cancelled\"") != null);
 
@@ -5281,7 +5287,7 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
         try testing.expect(got_get.sessions[0].active);
     }
 
-    // 5. x-ymir/host/summary & x-ymir/workers/cleanup report and resolve cleanup candidates.
+    // 5. x-ymir/host/summary & x-ymir/subagents/cleanup report and resolve cleanup candidates.
     {
         const sum_raw = try result_of(try send_request(
             &client,
@@ -5299,7 +5305,7 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
             &client,
             &buffer,
             10,
-            "x-ymir/workers/cleanup",
+            "x-ymir/subagents/cleanup",
             "{\"action\":\"plan\",\"runs\":[\"yw_clean1\"]}",
         ));
         const plan = try codec.decode(protocol.XWorkerCleanupResult, arena, plan_raw, null);
@@ -5310,14 +5316,14 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
             &client,
             &buffer,
             11,
-            "x-ymir/workers/cleanup",
+            "x-ymir/subagents/cleanup",
             "{\"action\":\"keep\",\"runs\":[\"yw_clean1\"]}",
         ));
         const kept = try codec.decode(protocol.XWorkerCleanupResult, arena, keep_raw, null);
         try testing.expectEqual(@as(usize, 1), kept.ended.len);
     }
 
-    // 5b. x-ymir/workers/limits: two windows, as src/agent/workers_test.odin:489. A first
+    // 5b. x-ymir/subagents/limits: two windows, as src/agent/workers_test.odin:489. A first
     // send writes only where no limits are yet; the last change wins.
     {
         const limits_module = @import("../subagent/limits.zig");
@@ -5334,7 +5340,7 @@ test "host gui ops: lock probe, trash, open sessions, summary, cleanup and workt
                 &client,
                 &buffer,
                 @intCast(100 + i),
-                "x-ymir/workers/limits",
+                "x-ymir/subagents/limits",
                 send[0],
             ));
             var refusal: store.Refusal = undefined;
@@ -5642,7 +5648,7 @@ fn scan_for(fd: c.fd_t, needle: []const u8, after: *[64]u8) ![]const u8 {
 }
 
 // no reference test: the reference GUI reads its runs from the project's db
-// (git grep -n 'workers/list' a0301b53d -- src finds no wire method). The user's start view
+// (git grep -n 'subagents/list' a0301b53d -- src finds no wire method). The user's start view
 // lost its link on a session with many workers: the reply was over MESSAGE_BYTES_MAX.
 test "host workers: a list over the message limit keeps the link and answers with what fits" {
     // skip: requires POSIX (not supported on Windows).
@@ -5727,9 +5733,9 @@ test "host workers: a list over the message limit keeps the link and answers wit
     try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
     // The list, then a second request on the same link.
     try client.send(
-        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"workers/list\"," ++
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"subagents/list\"," ++
             "\"params\":{\"session\":\"s_1\"}}\n" ++
-            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"workers/list\"," ++
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"subagents/list\"," ++
             "\"params\":{\"session\":\"s_none\"}}\n",
     );
     var after: [64]u8 = undefined;

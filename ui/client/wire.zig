@@ -67,7 +67,7 @@ pub const EventType = enum {
     @"request.resolved",
     @"settings.updated",
     @"inbox.updated",
-    @"worker.updated",
+    @"subagent.updated",
     @"presence.updated",
     @"status.updated",
     @"stats.updated",
@@ -146,13 +146,13 @@ pub const Method = enum {
     @"x-ymir/providers/custom",
     @"x-ymir/providers/models",
     @"x-ymir/providers/pool",
-    @"workers/list",
-    @"workers/start",
-    @"workers/pause",
-    @"workers/resume",
-    @"workers/cancel",
-    @"workers/discard",
-    @"workers/set_model",
+    @"subagents/list",
+    @"subagents/start",
+    @"subagents/pause",
+    @"subagents/resume",
+    @"subagents/cancel",
+    @"subagents/discard",
+    @"subagents/set_model",
     @"plan/read",
     @"x-ymir/continuation",
     @"x-ymir/payload",
@@ -160,8 +160,8 @@ pub const Method = enum {
     @"x-ymir/session/untrash",
     @"x-ymir/sessions/open",
     @"x-ymir/host/summary",
-    @"x-ymir/workers/cleanup",
-    @"x-ymir/workers/limits",
+    @"x-ymir/subagents/cleanup",
+    @"x-ymir/subagents/limits",
     @"x-ymir/worktree/create",
     @"x-ymir/backlog/list",
 };
@@ -1209,7 +1209,7 @@ pub const WorkersStartParams = struct {
     model: ?[]const u8 = null,
 };
 
-/// `workers/set_model`: the user's pick for a worker; at least one of `model` and `thinking`.
+/// `subagents/set_model`: the user's pick for a worker; at least one of `model` and `thinking`.
 pub const WorkersSetModelParams = struct {
     session: []const u8,
     /// `provider/id`.
@@ -1364,19 +1364,19 @@ pub fn Params(comptime method: Method) type {
         .@"session/stats",
         .@"session/read",
         .@"commands/list",
-        .@"workers/list",
-        .@"workers/pause",
-        .@"workers/resume",
-        .@"workers/cancel",
-        .@"workers/discard",
+        .@"subagents/list",
+        .@"subagents/pause",
+        .@"subagents/resume",
+        .@"subagents/cancel",
+        .@"subagents/discard",
         .@"settings/schema",
         => SessionParams,
         .@"session/export" => SessionExportParams,
         .@"session/items" => ItemsParams,
         .@"files/history" => FilesHistoryParams,
         .@"files/undo" => FilesUndoParams,
-        .@"workers/start" => WorkersStartParams,
-        .@"workers/set_model" => WorkersSetModelParams,
+        .@"subagents/start" => WorkersStartParams,
+        .@"subagents/set_model" => WorkersSetModelParams,
         .@"x-ymir/continuation", .@"x-ymir/payload" => XParams,
         .@"model/list" => ModelListParams,
         .@"turn/start" => TurnStartParams,
@@ -1413,8 +1413,8 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/session/untrash" => XSessionUntrashParams,
         .@"x-ymir/sessions/open" => XOpenSessionsParams,
         .@"x-ymir/host/summary" => XHostSummaryParams,
-        .@"x-ymir/workers/cleanup" => XWorkerCleanupParams,
-        .@"x-ymir/workers/limits" => XWorkerLimitsParams,
+        .@"x-ymir/subagents/cleanup" => XWorkerCleanupParams,
+        .@"x-ymir/subagents/limits" => XWorkerLimitsParams,
         .@"x-ymir/worktree/create" => XWorktreeCreateParams,
     };
 }
@@ -1424,19 +1424,19 @@ pub fn Result(comptime method: Method) type {
     return switch (method) {
         .initialize => InitializeResult,
         .@"project/sessions" => ProjectSessionsResult,
-        .@"session/create", .@"session/fork", .@"workers/start" => SessionResult,
+        .@"session/create", .@"session/fork", .@"subagents/start" => SessionResult,
         .@"session/close" => SessionCloseResult,
         .@"session/update" => SessionUpdateResult,
         .@"session/subscribe" => SubscribeResult,
         .@"session/policy_log" => PolicyLogResult,
         .@"session/unsubscribe",
-        .@"workers/pause",
-        .@"workers/resume",
-        .@"workers/cancel",
-        .@"workers/discard",
-        .@"workers/set_model",
+        .@"subagents/pause",
+        .@"subagents/resume",
+        .@"subagents/cancel",
+        .@"subagents/discard",
+        .@"subagents/set_model",
         => Empty,
-        .@"workers/list" => WorkersListResult,
+        .@"subagents/list" => WorkersListResult,
         .@"plan/read" => PlanReadResult,
         .@"x-ymir/backlog/list" => XBacklogListResult,
         .@"session/stats" => SessionStats,
@@ -1479,8 +1479,8 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/session/untrash" => XSessionUntrashResult,
         .@"x-ymir/sessions/open" => XOpenSessionsResult,
         .@"x-ymir/host/summary" => XHostSummaryResult,
-        .@"x-ymir/workers/cleanup" => XWorkerCleanupResult,
-        .@"x-ymir/workers/limits" => Empty,
+        .@"x-ymir/subagents/cleanup" => XWorkerCleanupResult,
+        .@"x-ymir/subagents/limits" => Empty,
         .@"x-ymir/worktree/create" => XWorktreeCreateResult,
     };
 }
@@ -1568,7 +1568,7 @@ pub const SettingsUpdatedData = struct {
     stored: bool = false,
 };
 
-/// `worker.updated`: a worker session of this session and its run state.
+/// `subagent.updated`: a worker session of this session and its run state.
 pub const MailEntry = struct {
     id: []const u8 = "",
     from: []const u8 = "",
@@ -1606,7 +1606,7 @@ pub const WorkerWorkflow = struct {
     reason: []const u8 = "",
 };
 
-/// One worker of `workers/list`, `worker.updated`, or a snapshot: its own session (the run id)
+/// One worker of `subagents/list`, `subagent.updated`, or a snapshot: its own session (the run id)
 /// and its run state plus optional S8 worker metadata, hierarchy, diff counts, timing and plan.
 pub const WorkerInfo = struct {
     session: []const u8,
@@ -1648,7 +1648,7 @@ pub const WorkerInfo = struct {
     context_tokens: i64 = 0,
 };
 
-/// `workers/list`: the workers whose tree has the session at its root. An empty list is left out.
+/// `subagents/list`: the workers whose tree has the session at its root. An empty list is left out.
 pub const WorkersListResult = struct {
     workers: []const WorkerInfo = &.{},
 };
@@ -2131,7 +2131,7 @@ test "wire: new S8/S9 method tags encode params and decode results" {
     try testing.expectEqual(@as(usize, 1), open_r.sessions.len);
     try testing.expect(open_r.sessions[0].active);
 
-    const wstart_p: Params(.@"workers/start") = .{
+    const wstart_p: Params(.@"subagents/start") = .{
         .session = "s_1",
         .task = "audit",
         .plan = 2,
@@ -2147,22 +2147,22 @@ test "wire: new S8/S9 method tags encode params and decode results" {
         .{},
     );
     const wstart_r = try std.json.parseFromValueLeaky(
-        Result(.@"workers/start"),
+        Result(.@"subagents/start"),
         arena,
         wstart_val,
         decode,
     );
     try testing.expectEqualStrings("yw_1", wstart_r.session.id);
 
-    const pause_p: Params(.@"workers/pause") = .{ .session = "yw_1" };
-    const resume_p: Params(.@"workers/resume") = .{ .session = "yw_1" };
-    const discard_p: Params(.@"workers/discard") = .{ .session = "yw_1", .root = "/repo" };
+    const pause_p: Params(.@"subagents/pause") = .{ .session = "yw_1" };
+    const resume_p: Params(.@"subagents/resume") = .{ .session = "yw_1" };
+    const discard_p: Params(.@"subagents/discard") = .{ .session = "yw_1", .root = "/repo" };
     try testing.expectEqualStrings("yw_1", pause_p.session);
     try testing.expectEqualStrings("yw_1", resume_p.session);
     try testing.expectEqualStrings("/repo", discard_p.root.?);
-    _ = try std.json.parseFromSliceLeaky(Result(.@"workers/pause"), arena, "{}", decode);
-    _ = try std.json.parseFromSliceLeaky(Result(.@"workers/resume"), arena, "{}", decode);
-    _ = try std.json.parseFromSliceLeaky(Result(.@"workers/discard"), arena, "{}", decode);
+    _ = try std.json.parseFromSliceLeaky(Result(.@"subagents/pause"), arena, "{}", decode);
+    _ = try std.json.parseFromSliceLeaky(Result(.@"subagents/resume"), arena, "{}", decode);
+    _ = try std.json.parseFromSliceLeaky(Result(.@"subagents/discard"), arena, "{}", decode);
 
     const cont_r = try std.json.parseFromSliceLeaky(
         Result(.@"x-ymir/continuation"),

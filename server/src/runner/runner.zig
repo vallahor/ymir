@@ -426,8 +426,8 @@ pub const START_KEY = "x-ymir/start";
 /// host forwards only the methods of the table.
 pub const HostNote = enum {
     /// `{data: WorkerUpdatedData}`: a worker of this session changed. The runner stores the
-    /// `worker.updated` event, so it has a seq like the session's own events.
-    @"host/worker.updated",
+    /// `subagent.updated` event, so it has a seq like the session's own events.
+    @"host/subagent.updated",
 };
 /// Words of an x-ymir/start environment name that may hold a credential; codemode's os.getenv
 /// check (codemode/capability.zig) reads the same list.
@@ -4101,7 +4101,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
     if (message.kind == .notification) {
         const note = std.meta.stringToEnum(HostNote, message.method) orelse return;
         return switch (note) {
-            .@"host/worker.updated" => runner.worker_updated(arena, message),
+            .@"host/subagent.updated" => runner.worker_updated(arena, message),
         };
     }
     if (message.kind != .request) return;
@@ -4176,12 +4176,12 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
     };
 }
 
-/// The host's note of a worker change: the `worker.updated` event is stored and goes out
+/// The host's note of a worker change: the `subagent.updated` event is stored and goes out
 /// with its seq. A note that does not decode is dropped.
 fn worker_updated(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     const Note = struct { data: protocol.WorkerUpdatedData };
     const note = codec.decode(Note, arena, message.params.json, null) catch return;
-    _ = try runner.publish(.@"worker.updated", null, null, null, note.data, null);
+    _ = try runner.publish(.@"subagent.updated", null, null, null, note.data, null);
 }
 
 fn reply(

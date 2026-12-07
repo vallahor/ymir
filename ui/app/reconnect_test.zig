@@ -15,7 +15,7 @@ const HELLO =
     \\{"protocol_version":1,"server_info":{"name":"test","version":"1"},
     \\ "client":{"id":"client","level":"drive"},"capabilities":{"methods":["initialize",
     \\ "project/sessions","session/subscribe","session/read","session/unsubscribe",
-    \\ "workers/list","turn/start"]}}
+    \\ "subagents/list","turn/start"]}}
 ;
 const ROOT = "{\"id\":\"root\",\"status\":\"idle\",\"last_seq\":7}";
 const ROOT_READ = "{\"session\":" ++ ROOT ++ "}";
@@ -378,7 +378,7 @@ test "session stats: the token counters follow each completed turn" {
         \\{"protocol_version":1,"server_info":{"name":"test","version":"1"},
         \\ "client":{"id":"client","level":"drive"},"capabilities":{"methods":["initialize",
         \\ "project/sessions","session/subscribe","session/read","session/unsubscribe",
-        \\ "workers/list","session/stats"]}}
+        \\ "subagents/list","session/stats"]}}
     ;
     try s.reply(0, hello);
     _ = try s.client.handshake(s.arena.allocator());
@@ -421,7 +421,7 @@ test "session stats: rendered up/down token counters update across three turns" 
         \\{"protocol_version":1,"server_info":{"name":"test","version":"1"},
         \\ "client":{"id":"client","level":"drive"},"capabilities":{"methods":["initialize",
         \\ "project/sessions","session/subscribe","session/read","session/unsubscribe",
-        \\ "workers/list","session/stats"]}}
+        \\ "subagents/list","session/stats"]}}
     ;
     try s.reply(0, hello);
     _ = try s.client.handshake(s.arena.allocator());
@@ -675,7 +675,7 @@ test "reconnect receiver: the rebuilt session tree keeps exact titles and unique
     try s.expect_run("run-a");
 
     try send_event(s.peer.?,
-        \\{"session":"root","seq":8,"type":"worker.updated",
+        \\{"session":"root","seq":8,"type":"subagent.updated",
         \\ "data":{"session":"run-a","state":"done"}}
     );
     try name_worker(&s, "Plan A Δ");

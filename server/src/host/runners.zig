@@ -1031,7 +1031,7 @@ pub fn send_title(h: *Host, slot: u32, title: []const u8) void {
 }
 
 /// Gives a change of a worker to runner `slot` of the worker's root session, as the note
-/// `host/worker.updated`: the runner stores the `worker.updated` event, so it gets a seq and
+/// `host/subagent.updated`: the runner stores the `subagent.updated` event, so it gets a seq and
 /// goes to the subscribers on the runner's path. False: the line did not go out.
 pub fn send_worker_update(h: *Host, slot: u32, data: *const protocol.WorkerUpdatedData) bool {
     std.debug.assert(h.runners[slot].state == .live);
@@ -1041,7 +1041,7 @@ pub fn send_worker_update(h: *Host, slot: u32, data: *const protocol.WorkerUpdat
             out: *std.Io.Writer,
             update: *const protocol.WorkerUpdatedData,
         ) codec.EncodeError!void {
-            const method = @tagName(HostNote.@"host/worker.updated");
+            const method = @tagName(HostNote.@"host/subagent.updated");
             try out.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"" ++ method ++
                 "\",\"params\":{\"data\":");
             try codec.encode(out, update.*);

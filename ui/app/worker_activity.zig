@@ -177,7 +177,7 @@ pub const CleanupPhase = enum(u8) {
     }
 };
 
-/// Closed set of what holds a worker (the wire's `held_by`, server/src/workers/info.zig:40).
+/// Closed set of what holds a worker (the wire's `held_by`, server/src/subagent/info.zig:40).
 pub const HeldBy = enum(u8) {
     none,
     global,

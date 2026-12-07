@@ -230,7 +230,7 @@ test "one-shot session close: a new connection on a dropped link, cancel, late e
                 const method = std.meta.stringToEnum(ymir_client.wire.Method, call.method) orelse
                     return error.UnexpectedRequest;
                 switch (method) {
-                    .@"session/stats", .@"workers/list" => try send_result(peer, call, "{}"),
+                    .@"session/stats", .@"subagents/list" => try send_result(peer, call, "{}"),
                     .@"session/unsubscribe" => {
                         try events.interface.writeAll(end);
                         try send_result(peer, call, "{}");
@@ -510,7 +510,7 @@ test "oneshot: past --max-cost the run cancels each live worker of its session" 
     try testing.expectEqual(Exit.capped, ran.exit);
 
     // The session's workers, as the host sent them: each one ended by its cancel. An ended
-    // worker leaves `workers/list`, so its last `worker.updated` event holds its end state.
+    // worker leaves `subagents/list`, so its last `subagent.updated` event holds its end state.
     const Seen = struct { id: []const u8, state: []const u8 };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -522,7 +522,7 @@ test "oneshot: past --max-cost the run cancels each live worker of its session" 
         if (line.len == 0) continue;
         const event = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
         const kind = event.object.get("type") orelse return error.NoType;
-        if (!std.mem.eql(u8, kind.string, "worker.updated")) continue;
+        if (!std.mem.eql(u8, kind.string, "subagent.updated")) continue;
         const data = (event.object.get("data") orelse return error.NoData).object;
         const id = (data.get("session") orelse return error.NoWorker).string;
         const state = (data.get("state") orelse return error.NoState).string;

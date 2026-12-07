@@ -336,7 +336,7 @@ pub const Entry = struct {
     gone: bool = false,
 };
 
-/// The fields of a run that its update to clients (`worker.updated`) shows.
+/// The fields of a run that its update to clients (`subagent.updated`) shows.
 pub const Shown = struct {
     activity: run_module.Activity,
     state: State,

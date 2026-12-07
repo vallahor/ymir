@@ -77,7 +77,7 @@ queued entry starts a turn. When the runner ends (`session/close`, idle exit, th
 as `interrupted` and the writer lock is released. The next request for the session starts a runner again.
 
 **Durable events and deltas.** A durable event (`session.updated`, `turn.*`, `item.started`, `item.completed`,
-`queue.updated`, `request.*`, `settings.updated`, `inbox.updated`, `worker.updated`) gets the next `seq` and is
+`queue.updated`, `request.*`, `settings.updated`, `inbox.updated`, `subagent.updated`) gets the next `seq` and is
 stored with its item in one `BEGIN IMMEDIATE` transaction before its line goes out. The stored row's `data` is the
 params object of the `event` line, so a replay sends the same bytes as the live line. Deltas (`item.delta`,
 `item.updated`), presence, status, stats and `resync` have no `seq` and are not stored: they help a client draw the

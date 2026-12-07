@@ -153,7 +153,7 @@ pub const Chosen = union(enum) {
     sandbox: @import("SandboxView.zig").Edit,
 };
 
-/// A choice of the models level for a worker: `workers/set_model`.
+/// A choice of the models level for a worker: `subagents/set_model`.
 pub const WorkerPick = struct {
     worker: WorkerId,
     chosen: Chosen,
