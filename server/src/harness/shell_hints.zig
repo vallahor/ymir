@@ -18,7 +18,7 @@ pub const LOG_BYTES_MAX: u32 = 256;
 /// The segments, pipeline parts and words of one command the hints look at.
 const PARTS_MAX: u32 = 256;
 
-const ShellCommand = enum { tail, head, cat, grep, less, wc, sed, awk, echo, other };
+const ShellCommand = enum { tail, head, cat, grep, less, wc, sed, awk, echo, git, other };
 const SHELL_COMMANDS = std.StaticStringMap(ShellCommand).initComptime(.{
     .{ "tail", .tail },
     .{ "head", .head },
@@ -29,6 +29,58 @@ const SHELL_COMMANDS = std.StaticStringMap(ShellCommand).initComptime(.{
     .{ "sed", .sed },
     .{ "awk", .awk },
     .{ "echo", .echo },
+    .{ "git", .git },
+});
+
+pub const GitRead = enum { status, diff, log, show, blame };
+
+const GIT_READ_COMMANDS = std.StaticStringMap(GitRead).initComptime(.{
+    .{ "status", .status },
+    .{ "diff", .diff },
+    .{ "log", .log },
+    .{ "show", .show },
+    .{ "blame", .blame },
+});
+
+const GitGlobalFlag = enum { takes_value, standalone };
+
+const GIT_GLOBAL_FLAGS = std.StaticStringMap(GitGlobalFlag).initComptime(.{
+    .{ "-C", .takes_value },
+    .{ "-c", .takes_value },
+    .{ "--git-dir", .takes_value },
+    .{ "--work-tree", .takes_value },
+    .{ "--namespace", .takes_value },
+    .{ "--super-prefix", .takes_value },
+    .{ "--attr-source", .takes_value },
+    .{ "-p", .standalone },
+    .{ "--paginate", .standalone },
+    .{ "-P", .standalone },
+    .{ "--no-pager", .standalone },
+    .{ "--bare", .standalone },
+    .{ "--no-replace-objects", .standalone },
+    .{ "--no-lazy-fetch", .standalone },
+    .{ "--no-optional-locks", .standalone },
+    .{ "--no-advice", .standalone },
+    .{ "--literal-pathspecs", .standalone },
+    .{ "--glob-pathspecs", .standalone },
+    .{ "--noglob-pathspecs", .standalone },
+    .{ "--icase-pathspecs", .standalone },
+});
+
+const GitDiffFlag = enum { staged, end_options };
+
+const GIT_DIFF_FLAGS = std.StaticStringMap(GitDiffFlag).initComptime(.{
+    .{ "--cached", .staged },
+    .{ "--staged", .staged },
+    .{ "--", .end_options },
+});
+
+pub const GIT_READ_TEXT = std.enums.EnumArray(GitRead, []const u8).init(.{
+    .status = "hint: git{} (or git_data{}) gives repo status and branch without bash",
+    .diff = "hint: git{base=..., hunks=true} (or git_data{}) gives diffs without bash",
+    .log = "hint: git{log=N} (or git_data{log=N}) gives commit history without bash",
+    .show = "hint: git{rev=...} or git{show=\"REV:PATH\"} reads commits and files without bash",
+    .blame = "hint: git{blame={path=...}} gives blame with enclosing symbols without bash",
 });
 
 pub const Habit = enum { none, log_file, pipe_tail, echo_exit };
@@ -54,6 +106,8 @@ pub const Shell = struct {
     lens: [LOGS_MAX]u32 = @splat(0),
     next: u32 = 0,
     shown: std.EnumSet(Habit) = .empty,
+    /// Read-only git helper hints already shown in this shell.
+    git_read_shown: std.EnumSet(GitRead) = .empty,
     /// The runner line was shown.
     runner_shown: bool = false,
 
@@ -70,7 +124,8 @@ pub const Shell = struct {
         var line = try shell.habit_line(io, arena, command);
         if (failed) return line;
         if (line.len == 0) line = try shell.runner_once(io, arena, command, checks);
-        const nav = try bash_nav(arena, command);
+        var nav = try bash_nav(arena, command);
+        if (nav.len == 0) nav = try shell.git_read_once(io, arena, command);
         if (line.len == 0) return nav;
         if (nav.len == 0) return line;
         return std.mem.concat(arena, u8, &.{ line, "\n", nav });
@@ -131,6 +186,21 @@ pub const Shell = struct {
         if (shell.runner_shown) return "";
         shell.runner_shown = true;
         return line;
+    }
+
+    /// The read-only git helper hint for `command`, at most once per subcommand per shell.
+    fn git_read_once(
+        shell: *Shell,
+        io: Io,
+        arena: Allocator,
+        command: []const u8,
+    ) Allocator.Error![]const u8 {
+        const kind = try git_read_of(arena, command) orelse return "";
+        shell.mutex.lockUncancelable(io);
+        defer shell.mutex.unlock(io);
+        if (shell.git_read_shown.contains(kind)) return "";
+        shell.git_read_shown.insert(kind);
+        return GIT_READ_TEXT.get(kind);
     }
 };
 
@@ -299,8 +369,59 @@ fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8
                 .{ std.json.fmt(dir, .{}), std.json.fmt(extension, .{}) },
             );
         },
-        .less, .wc, .awk, .echo, .other => return "",
+        .less, .wc, .awk, .echo, .git, .other => return "",
     }
+}
+
+/// The first read-only git subcommand in `command` that codemode's `git{}` / `git_data{}` helpers
+/// cover; null for mutating/plumbing git commands and `git diff --cached` / `--staged`.
+pub fn git_read_of(arena: Allocator, command: []const u8) Allocator.Error!?GitRead {
+    var start: usize = 0;
+    var segments: u32 = 0;
+    while (segments < PARTS_MAX) : (segments += 1) {
+        const segment = split_end(command, start);
+        if (try segment_git_read(arena, command[start..segment.end])) |kind| return kind;
+        if (segment.width == 0) break;
+        start = segment.end + segment.width;
+    }
+    return null;
+}
+
+fn segment_git_read(arena: Allocator, segment: []const u8) Allocator.Error!?GitRead {
+    const w = try nav_words(arena, segment);
+    assert(w.len <= PARTS_MAX);
+    if (w.len < 2) return null;
+    if ((SHELL_COMMANDS.get(w[0]) orelse .other) != .git) return null;
+    var index: usize = 1;
+    while (index < w.len and index < PARTS_MAX) : (index += 1) {
+        const word = w[index];
+        if (GIT_GLOBAL_FLAGS.get(word)) |flag| {
+            if (flag == .takes_value) index += 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, word, "--") and std.mem.findScalar(u8, word, '=') != null) {
+            continue;
+        }
+        if ((std.mem.startsWith(u8, word, "-C") or std.mem.startsWith(u8, word, "-c")) and
+            word.len > 2)
+        {
+            continue;
+        }
+        if (std.mem.startsWith(u8, word, "-")) return null;
+        break;
+    }
+    if (index >= w.len) return null;
+    const kind = GIT_READ_COMMANDS.get(w[index]) orelse return null;
+    if (kind == .diff) {
+        for (w[index + 1 ..]) |arg| {
+            const flag = GIT_DIFF_FLAGS.get(arg) orelse continue;
+            switch (flag) {
+                .staged => return null,
+                .end_options => break,
+            }
+        }
+    }
+    return kind;
 }
 
 /// A command segment's shell words, quotes removed; redirections and a leading assignment
@@ -443,7 +564,7 @@ pub fn habit_of(
                             }
                         }
                     },
-                    .echo, .other => {},
+                    .echo, .git, .other => {},
                 }
             }
             if (habit == .log_file) continue;
@@ -519,7 +640,9 @@ test "codemode reference: shell hints" {
         .{ .command = "./t.sh pk", .failed = true, .want = "" },
         .{ .command = "./t.sh pk", .want = runner_hint },
         .{ .command = "./t.sh pk", .want = "" },
+        .{ .command = "git status", .want = GIT_READ_TEXT.get(.status) },
         .{ .command = "git status", .want = "" },
+        .{ .command = "git rev-parse HEAD", .want = "" },
     };
     for (cases) |case| {
         const got = try shell.hint(io, arena, case.command, case.failed, checks);
@@ -840,7 +963,15 @@ test "shell hints: the habit lines once per kind; the runner line names the pack
         "hint: this is the project's tests runner: tests{packages={\"pk\"}} runs it",
     ));
     try testing.expectEqualStrings("", try shell.hint(io, arena, "./t.sh pk", false, checks));
+    try testing.expectEqualStrings(
+        GIT_READ_TEXT.get(.status),
+        try shell.hint(io, arena, "git status", false, checks),
+    );
     try testing.expectEqualStrings("", try shell.hint(io, arena, "git status", false, checks));
+    try testing.expectEqualStrings(
+        "",
+        try shell.hint(io, arena, "git rev-parse HEAD", false, checks),
+    );
 }
 
 // no reference test: git grep -n "project's tests runner\|project's headless runner"
@@ -870,5 +1001,107 @@ test "shell hints: the runner line comes once per shell, for a call that worked 
     try testing.expectEqualStrings(
         "",
         try shell.hint(testing.io, arena, "zig build test", false, checks),
+    );
+}
+
+test "shell hints: read-only git commands suggest git{} helpers once per subcommand" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const status_hint = "hint: git{} (or git_data{}) gives repo status and branch without bash";
+    const diff_hint = "hint: git{base=..., hunks=true} (or git_data{}) gives diffs without bash";
+    const log_hint = "hint: git{log=N} (or git_data{log=N}) gives commit history without bash";
+    const show_hint =
+        "hint: git{rev=...} or git{show=\"REV:PATH\"} reads commits and files without bash";
+    const blame_hint =
+        "hint: git{blame={path=...}} gives blame with enclosing symbols without bash";
+
+    const positives = [_]struct { command: []const u8, want: []const u8 }{
+        .{ .command = "git status", .want = status_hint },
+        .{ .command = "git status --short", .want = status_hint },
+        .{ .command = "git -C repo diff main..HEAD", .want = diff_hint },
+        .{ .command = "git --no-pager log -n 10 --oneline", .want = log_hint },
+        .{ .command = "git show abc123", .want = show_hint },
+        .{ .command = "git blame src/a.zig", .want = blame_hint },
+        .{ .command = "git -c color.ui=false --git-dir=/tmp/g status", .want = status_hint },
+        .{ .command = "git --git-dir /tmp/g --work-tree /tmp/w status", .want = status_hint },
+        .{ .command = "git --work-tree=/tmp/w diff HEAD~1", .want = diff_hint },
+        .{ .command = "git log | head -5", .want = log_hint },
+    };
+    for (positives) |case| {
+        var shell: Shell = .{};
+        try testing.expectEqualStrings(
+            case.want,
+            try shell.hint(io, arena, case.command, false, .{}),
+        );
+    }
+
+    const negatives = [_][]const u8{
+        "git diff --cached",
+        "git diff --staged",
+        "git -C repo diff --stat --cached",
+        "git add -A && git commit -m \"x\"",
+        "git mv a b",
+        "git cherry-pick abc",
+        "git worktree remove foo",
+        "git rev-parse HEAD",
+        "git branch -d foo",
+        "git checkout main",
+        "git switch -c feat",
+        "git merge main",
+        "git rebase main",
+        "git rm a.zig",
+        "git fetch origin",
+        "git pull",
+        "git push origin main",
+        "git reset --hard HEAD",
+        "git stash",
+        "git tag v1",
+        "git init",
+        "git clone https://example.com/r.git",
+        "git merge-base HEAD main",
+        "git -C",
+        "git",
+    };
+    var neg_shell: Shell = .{};
+    for (negatives) |command| {
+        try testing.expectEqualStrings("", try neg_shell.hint(io, arena, command, false, .{}));
+    }
+
+    // Failed calls get no git read hint and do not consume the once-per-subcommand slot.
+    var shell: Shell = .{};
+    try testing.expectEqualStrings("", try shell.hint(io, arena, "git status", true, .{}));
+    try testing.expectEqualStrings(
+        status_hint,
+        try shell.hint(io, arena, "git status", false, .{}),
+    );
+    try testing.expectEqualStrings(
+        "",
+        try shell.hint(io, arena, "git status --short", false, .{}),
+    );
+    // Excluded diff flags do not consume the diff slot; a plain diff fires once.
+    try testing.expectEqualStrings("", try shell.hint(io, arena, "git diff --cached", false, .{}));
+    try testing.expectEqualStrings("", try shell.hint(io, arena, "git diff --staged", false, .{}));
+    try testing.expectEqualStrings(
+        diff_hint,
+        try shell.hint(io, arena, "git -C repo diff main..HEAD", false, .{}),
+    );
+    try testing.expectEqualStrings("", try shell.hint(io, arena, "git diff", false, .{}));
+    // Other read-only subcommands still fire once each in the same session.
+    try testing.expectEqualStrings(log_hint, try shell.hint(io, arena, "git log -n 5", false, .{}));
+    try testing.expectEqualStrings("", try shell.hint(io, arena, "git log", false, .{}));
+    try testing.expectEqualStrings(
+        show_hint,
+        try shell.hint(io, arena, "git show HEAD", false, .{}),
+    );
+    try testing.expectEqualStrings("", try shell.hint(io, arena, "git show abc", false, .{}));
+    try testing.expectEqualStrings(
+        blame_hint,
+        try shell.hint(io, arena, "git blame src/a.zig", false, .{}),
+    );
+    try testing.expectEqualStrings(
+        "",
+        try shell.hint(io, arena, "git blame src/b.zig", false, .{}),
     );
 }
