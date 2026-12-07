@@ -6988,7 +6988,7 @@ test "start contract: start and worker_start are removed from help" {
         .{ .stop = &stop },
     );
     try testing.expect(!c.failed);
-    try testing.expect(std.mem.find(u8, c.text, "unknown tool: start") != null);
+    try testing.expect(std.mem.find(u8, c.text, "unknown tool or helper start;") != null);
     const s = try codemode.run(
         testing.allocator,
         arena,

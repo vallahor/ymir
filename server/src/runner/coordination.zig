@@ -11672,7 +11672,8 @@ test "worker model: accepts openai-chatgpt models that start accepts" {
         &coordination,
         arena,
         .subagent,
-        "{\"task\":\"work\",\"name\":\"check\",\"model\":\"bad\",\"scout_skip\":\"none\"}",
+        "{\"role\":\"worker\",\"task\":\"work\",\"name\":\"check\",\"model\":\"bad\"," ++
+            "\"scout_skip\":\"none\"}",
         &stop,
     );
     try testing.expect(bad_start.failed);
@@ -18778,11 +18779,13 @@ test "ORCH-S2(a): worker give transfers ownership to O and revokes P" {
         .cwd = "/p",
         .task = "orchestrate",
     }).clone(gpa));
+    // yw_x ends its turn with a report: a parent with a live child and no report sleeps.
     const x_idx = try host.scheduler.start(try (run_module.Run{
         .id = "yw_x",
         .parent = "sup:s_1",
         .cwd = "/p",
         .task = "lane x",
+        .report = .pass,
     }).clone(gpa));
     _ = try host.scheduler.start(try (run_module.Run{
         .id = "yw_child_of_x",
@@ -18825,7 +18828,12 @@ test "ORCH-S2(a): worker give transfers ownership to O and revokes P" {
     try coord_o.open(gpa, io, system_clock.clock(), .{
         .project_db = project_db,
         .planner_db = planner_db,
-        .caller = .{ .id = "yw_orch", .session = "s_1", .cwd = "/p", .role = .worker },
+        .caller = .{
+            .id = "yw_orch",
+            .session = "s_1",
+            .cwd = "/p",
+            .role = .orchestrator,
+        },
         .reply_timeout_ms = 10_000,
     });
     defer coord_o.deinit();
