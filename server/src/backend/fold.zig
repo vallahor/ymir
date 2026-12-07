@@ -234,9 +234,11 @@ pub fn on_line(self: *FoldController, line: []const u8) Allocator.Error!void {
                         .error_message = "",
                     },
                 });
+                try self.session.push_event(.{ .stats_updated = self.session.stats });
                 self.free_staged_handoff();
                 self.phase = .idle;
                 self.cancel_requested = false;
+                try self.session.flush_held_after_fold();
             } else if (self.session.state == .dead) {
                 try self.abort_fold(false, "failed to open fresh product session");
             }
@@ -395,6 +397,7 @@ fn abort_fold(
     if (prev_phase == .summarizing and self.session.child_alive) {
         self.session.state = .ready;
     }
+    self.session.fold_resetting = false;
 
     try self.session.push_event(.{
         .compaction_end = .{
@@ -406,6 +409,7 @@ fn abort_fold(
             .error_message = error_message,
         },
     });
+    try self.session.flush_held_after_fold();
 }
 
 fn set_staged_handoff(self: *FoldController, text: []const u8) Allocator.Error!void {
@@ -907,4 +911,180 @@ test "backend_fold: handoff format, threshold defaults, autocompact window and o
     try testing.expectEqual(@as(u64, 2_600), OVERHEAD_BUDGET_AGY);
     try testing.expectEqual(@as(u64, 1_200), overhead_budget(.stream_json));
     try testing.expectEqual(@as(u64, 2_600), overhead_budget(.acp));
+}
+
+test "backend_fold: prompts during fold or reset dispatch after compaction" {
+    // 1. ACP: prompt arriving during .summarizing is held, compaction_end + zeroed stats_updated
+    //    emit first, then the held prompt dispatches onto the fresh session with the handoff.
+    {
+        const desc = fold_descriptor(.acp);
+        var child = FoldFakeChild.init(testing.allocator);
+        defer child.deinit();
+        var fake = FoldFakeAdapter.init(testing.allocator);
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            fake.wire_adapter(),
+            child.ops(),
+            .{},
+        );
+        defer sess.deinit();
+        var fold = FoldController.init(testing.allocator, &sess, .{ .at_tokens = 180_000 });
+        defer fold.deinit();
+
+        try sess.open();
+        try fold.on_line("READY:agy-1");
+        try sess.prompt("p1", &.{.{ .text = "first turn" }});
+        try fold.on_line("CONTEXT:209274,1048576");
+        try fold.on_line("TURN_END");
+        try testing.expectEqual(Phase.summarizing, fold.phase);
+        try testing.expectEqual(Session.State.folding, sess.state);
+
+        // User sends a prompt while auto-fold is summarizing.
+        const written_before = child.written.items.len;
+        try sess.prompt("p2", &.{.{ .text = "continue after fold" }});
+        try testing.expectEqual(written_before, child.written.items.len);
+
+        // Summary finishes -> resetting -> fresh session READY.
+        try fold.on_line("TEXT:## Done\nWrapped wave 3.");
+        try fold.on_line("TURN_END");
+        try testing.expectEqual(Phase.resetting, fold.phase);
+        try fold.on_line("READY:agy-2");
+
+        // Fold is idle, session is now in_turn running p2 with handoff attached.
+        try testing.expectEqual(Phase.idle, fold.phase);
+        try testing.expectEqual(Session.State.in_turn, sess.state);
+        try testing.expectEqual(@as(usize, 0), sess.steer_queue_len());
+        const p2_wire = child.written.items[child.written.items.len - 1];
+        try testing.expect(std.mem.find(u8, p2_wire, "continue after fold") != null);
+        try testing.expect(std.mem.find(u8, p2_wire, "[ymir summary]") != null);
+
+        // compaction_end and cleared stats_updated must precede p2's agent_start.
+        const evs = try sess.take_events();
+        defer free_session_events(testing.allocator, evs);
+        var compact_idx: ?usize = null;
+        var zero_stats_idx: ?usize = null;
+        var p2_start_idx: ?usize = null;
+        for (evs, 0..) |e, idx| {
+            switch (e.event) {
+                .compaction_end => |ce| {
+                    try testing.expect(!ce.aborted);
+                    compact_idx = idx;
+                },
+                .stats_updated => |st| {
+                    if (compact_idx != null and st.context_used == 0) zero_stats_idx = idx;
+                },
+                .agent_start => {
+                    if (compact_idx != null) p2_start_idx = idx;
+                },
+                else => {},
+            }
+        }
+        try testing.expect(compact_idx != null);
+        try testing.expect(zero_stats_idx != null);
+        try testing.expect(p2_start_idx != null);
+        try testing.expect(compact_idx.? < p2_start_idx.?);
+    }
+
+    // 2. ACP: prompt arriving during .resetting also waits for compaction_end before dispatch.
+    {
+        const desc = fold_descriptor(.acp);
+        var child = FoldFakeChild.init(testing.allocator);
+        defer child.deinit();
+        var fake = FoldFakeAdapter.init(testing.allocator);
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            fake.wire_adapter(),
+            child.ops(),
+            .{},
+        );
+        defer sess.deinit();
+        var fold = FoldController.init(testing.allocator, &sess, .{ .at_tokens = 180_000 });
+        defer fold.deinit();
+
+        try sess.open();
+        try fold.on_line("READY:agy-1");
+        try sess.prompt("p1", &.{.{ .text = "first" }});
+        try fold.on_line("CONTEXT:200000,1048576");
+        try fold.on_line("TURN_END");
+        try fold.on_line("TEXT:## Goal\nReset case.");
+        try fold.on_line("TURN_END");
+        try testing.expectEqual(Phase.resetting, fold.phase);
+
+        try sess.prompt("p2", &.{.{ .text = "arrived during reset" }});
+        try fold.on_line("READY:agy-2");
+        try testing.expectEqual(Phase.idle, fold.phase);
+        try testing.expectEqual(Session.State.in_turn, sess.state);
+        const p2_wire = child.written.items[child.written.items.len - 1];
+        try testing.expect(std.mem.find(u8, p2_wire, "arrived during reset") != null);
+        try testing.expect(std.mem.find(u8, p2_wire, "[ymir summary]") != null);
+    }
+
+    // 3. stream-json: prompt during .summarizing is NOT written to folding child stdin,
+    //    and dispatches on the fresh child after READY.
+    {
+        const desc = fold_descriptor(.stream_json);
+        var child = FoldFakeChild.init(testing.allocator);
+        defer child.deinit();
+        var fake = FoldFakeAdapter.init(testing.allocator);
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            fake.wire_adapter(),
+            child.ops(),
+            .{},
+        );
+        defer sess.deinit();
+        var fold = FoldController.init(testing.allocator, &sess, .{ .at_tokens = 180_000 });
+        defer fold.deinit();
+
+        try sess.open();
+        try fold.on_line("READY:c1");
+        try sess.prompt("p1", &.{.{ .text = "first" }});
+        try fold.on_line("CONTEXT:190000,1000000");
+        try fold.on_line("TURN_END");
+        const written_before = child.written.items.len;
+        try sess.prompt("p2", &.{.{ .text = "during stream fold" }});
+        try testing.expectEqual(written_before, child.written.items.len);
+
+        try fold.on_line("TEXT:Stream summary");
+        try fold.on_line("TURN_END");
+        try fold.on_line("READY:c2");
+        try testing.expectEqual(Phase.idle, fold.phase);
+        try testing.expectEqual(Session.State.in_turn, sess.state);
+        const p2_wire = child.written.items[child.written.items.len - 1];
+        try testing.expect(std.mem.find(u8, p2_wire, "during stream fold") != null);
+    }
+
+    // 4. Failed summary (abort_fold) still dispatches a prompt held during .summarizing.
+    {
+        const desc = fold_descriptor(.acp);
+        var child = FoldFakeChild.init(testing.allocator);
+        defer child.deinit();
+        var fake = FoldFakeAdapter.init(testing.allocator);
+        var sess = try Session.init(
+            testing.allocator,
+            &desc,
+            fake.wire_adapter(),
+            child.ops(),
+            .{},
+        );
+        defer sess.deinit();
+        var fold = FoldController.init(testing.allocator, &sess, .{ .at_tokens = 180_000 });
+        defer fold.deinit();
+
+        try sess.open();
+        try fold.on_line("READY:agy-1");
+        try sess.prompt("p1", &.{.{ .text = "first" }});
+        try fold.on_line("CONTEXT:190000,1000000");
+        try fold.on_line("TURN_END");
+        try sess.prompt("p2", &.{.{ .text = "after failed fold" }});
+        try fold.on_line("TURN_ERR:model failed");
+
+        try testing.expectEqual(Phase.idle, fold.phase);
+        try testing.expectEqual(Session.State.in_turn, sess.state);
+        const p2_wire = child.written.items[child.written.items.len - 1];
+        try testing.expect(std.mem.find(u8, p2_wire, "after failed fold") != null);
+    }
 }

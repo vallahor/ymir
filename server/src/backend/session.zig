@@ -475,6 +475,7 @@ start_attempts: u32 = 0,
 last_start_error: []u8 = &.{},
 restart_pending: bool = false,
 fresh_next_start: bool = false,
+fold_resetting: bool = false,
 pending_handoff: []u8 = &.{},
 held_prompt: ?OwnedPrompt = null,
 /// On `stream_json`: steers already written to stdin waiting for `result`.
@@ -737,8 +738,9 @@ pub fn prompt(self: *Session, id: []const u8, blocks: []const wire.Block) Alloca
             self.fresh_next_start = false;
             try self.start_child(fresh);
         },
-        .starting => {
-            // Rule 1: hold one prompt arriving before `ready`; queue later ones as steers.
+        .starting, .folding => {
+            // Rule 1: hold one prompt arriving before `ready` or while folding;
+            // queue later ones as steers.
             if (self.held_prompt == null) {
                 self.held_prompt = try OwnedPrompt.clone(self.gpa, id, blocks);
             } else {
@@ -750,7 +752,7 @@ pub fn prompt(self: *Session, id: []const u8, blocks: []const wire.Block) Alloca
             defer owned.deinit(self.gpa);
             try self.dispatch_prompt(&owned);
         },
-        .in_turn, .cancelling, .folding => {
+        .in_turn, .cancelling => {
             try self.steer(id, blocks);
         },
         .dead => unreachable,
@@ -774,7 +776,7 @@ pub fn steer_with_mail_id(
         try self.prompt(id, blocks);
         return;
     }
-    if (self.state == .starting) {
+    if (self.state == .starting or self.state == .folding) {
         if (self.held_prompt == null) {
             self.held_prompt = try OwnedPrompt.clone_with_mail_id(
                 self.gpa,
@@ -1031,6 +1033,7 @@ pub fn close(self: *Session) Allocator.Error!void {
 /// Stops a child stuck in sign-in wait or refusal and returns the session to `.idle`.
 pub fn reset_after_auth_stop(self: *Session) Allocator.Error!void {
     self.child.disarm_cancel_timer();
+    self.fold_resetting = false;
     if (self.held_prompt) |*hp| {
         hp.deinit(self.gpa);
         self.held_prompt = null;
@@ -1065,6 +1068,7 @@ pub fn reset_product_session_for_fold(self: *Session) Allocator.Error!void {
     self.clear_open_tools();
     free_slice(self.gpa, &self.session_id);
     self.stats.context_used = 0;
+    self.fold_resetting = true;
 
     switch (self.desc.wire) {
         .acp, .codex_app_server => {
@@ -1323,14 +1327,25 @@ fn on_ready(self: *Session, r: wire.ReadyEvent) Allocator.Error!void {
     if (self.state != .starting) return;
     self.state = .ready;
 
-    // Rule 1: send held prompt if one arrived before `ready`.
+    // During a fold reset, FoldController emits compaction_end first and then flushes.
+    if (!self.fold_resetting) {
+        try self.flush_held_after_fold();
+    }
+}
+
+/// Dispatches any prompt or steers held during startup or compaction once the session is ready.
+pub fn flush_held_after_fold(self: *Session) Allocator.Error!void {
+    self.fold_resetting = false;
+    if (self.state != .ready) return;
+
+    // Rule 1: send held prompt if one arrived before `ready` or while folding.
     if (self.held_prompt) |*hp_ref| {
         var hp = hp_ref.*;
         self.held_prompt = null;
         defer hp.deinit(self.gpa);
         try self.dispatch_prompt(&hp);
 
-        // On stream-json, also flush any steers queued while starting.
+        // On stream-json, also flush any steers queued while starting or folding.
         if (self.desc.wire == .stream_json and self.steer_queue.items.len > 0) {
             var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
             defer arena_state.deinit();
@@ -1343,6 +1358,11 @@ fn on_ready(self: *Session, r: wire.ReadyEvent) Allocator.Error!void {
                 try self.send_lines(out.lines);
             }
         }
+        return;
+    }
+
+    if (self.steer_queue.items.len > 0) {
+        try self.flush_acp_steers_as_one_prompt();
     }
 }
 

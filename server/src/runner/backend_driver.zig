@@ -1639,6 +1639,7 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
             .compaction_start => {},
             .compaction_end => |c| {
                 if (!c.aborted and c.error_message.len == 0) {
+                    self.stats_snapshot.context_tokens = null;
                     var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
                     errdefer arena_state.deinit();
                     const a = arena_state.allocator();
