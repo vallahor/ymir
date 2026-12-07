@@ -378,50 +378,27 @@ fn answer_paths(s: *Screen) !void {
     try s.frame();
 }
 
-// no reference test: git grep -n tfind a0301b53d -- 'src/gui/*_test.odin' has no chip case;
-// the find matches the text as drawn: `+/-` names no file, so it draws as inline code.
-test "timeline find file chip: `+/-` matches as the inline code text it draws" {
-    var s: Screen = undefined;
-    try s.init(pixels, prefix ++ chip_items ++ "]}");
-    defer s.deinit();
-    try answer_paths(&s);
-    try s.see("\"+/-\"");
-    try s.open("+/-");
-    try s.see("1/1");
-}
-
-// no reference test: git grep -n tfind a0301b53d -- 'src/gui/*_test.odin' has no chip case;
-// `-` matches inside the drawn code text "+/-", once.
-test "timeline find file chip: `-` matches once inside the drawn code text `+/-`" {
-    var s: Screen = undefined;
-    try s.init(pixels, prefix ++ chip_items ++ "]}");
-    defer s.deinit();
-    try answer_paths(&s);
-    try s.open("-");
-    try s.see("1/1");
-}
-
-// no reference test: git grep -n tfind a0301b53d -- 'src/gui/*_test.odin' has no chip case;
-// an existing path draws as a chip with its base name, and the find matches that label only.
-test "timeline find file chip: an existing path matches its chip label" {
-    var s: Screen = undefined;
-    try s.init(pixels, prefix ++ chip_items ++ "]}");
-    defer s.deinit();
-    try answer_paths(&s);
-    try s.see("\"main.zig\"");
-    try s.open("main.zig");
-    try s.see("1/1");
-}
-
-// no reference test: git grep -n tfind a0301b53d -- 'src/gui/*_test.odin' has no chip case;
-// the chip hides the folder part, so the find does not match it.
-test "timeline find file chip: an existing path does not match its hidden folder" {
-    var s: Screen = undefined;
-    try s.init(pixels, prefix ++ chip_items ++ "]}");
-    defer s.deinit();
-    try answer_paths(&s);
-    try s.open("src/");
-    try s.see("No results");
+test "timeline find file chip: matches drawn inline code and chip label, not hidden folder" {
+    const Case = struct {
+        drawn: ?[]const u8 = null,
+        query: []const u8,
+        expected: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .drawn = "\"+/-\"", .query = "+/-", .expected = "1/1" },
+        .{ .query = "-", .expected = "1/1" },
+        .{ .drawn = "\"main.zig\"", .query = "main.zig", .expected = "1/1" },
+        .{ .query = "src/", .expected = "No results" },
+    };
+    for (cases) |case| {
+        var s: Screen = undefined;
+        try s.init(pixels, prefix ++ chip_items ++ "]}");
+        defer s.deinit();
+        try answer_paths(&s);
+        if (case.drawn) |drawn| try s.see(drawn);
+        try s.open(case.query);
+        try s.see(case.expected);
+    }
 }
 
 test "timeline find: repeated occurrences have separate active and secondary tints" {
