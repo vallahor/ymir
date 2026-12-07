@@ -2876,7 +2876,6 @@ test "composer chips: uncached symbol chip click queues find_symbol_nav over wir
 
 test "composer chips: soft_end chip scan over 64 KiB draft is linear" {
     const composer_file = @import("composer.zig");
-    const mention_file = @import("mention.zig");
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 1200, .height = 700 }, 1));
     defer screen.deinit();
@@ -2885,29 +2884,23 @@ test "composer chips: soft_end chip scan over 64 KiB draft is linear" {
     const full: [composer_file.TEXT_BYTES_MAX]u8 = @splat('x');
     screen.app.composer.set_text(&full);
     screen.app.composer.caret_to = 0;
-    mention_file.reset_inline_scan_stats();
+    const before_head = screen.app.composer.inline_chips.bytes_scanned;
     _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
-    const plain_head = mention_file.inline_scan_stats();
-    if (plain_head.bytes_scanned > 4 * full.len) {
-        std.debug.print(
-            "inline chip scan exceeded linear bound: calls={d} bytes={d} max={d}\n",
-            .{ plain_head.calls, plain_head.bytes_scanned, 4 * full.len },
-        );
-    }
-    try testing.expect(plain_head.bytes_scanned <= 4 * full.len);
+    try testing.expect(screen.app.composer.inline_chips.valid);
+    const head_scanned = screen.app.composer.inline_chips.bytes_scanned - before_head;
+    try testing.expect(head_scanned <= 4 * full.len);
 
     // Case 2: Steady-state redraw of the same 64 KiB draft rescans 0 bytes.
-    mention_file.reset_inline_scan_stats();
+    const before_steady = screen.app.composer.inline_chips.bytes_scanned;
     _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
-    const steady = mention_file.inline_scan_stats();
-    try testing.expectEqual(@as(u64, 0), steady.bytes_scanned);
+    try testing.expectEqual(before_steady, screen.app.composer.inline_chips.bytes_scanned);
 
     // Case 3: Caret at end of the 64 KiB draft walks all soft_end rows to byte 65536.
     screen.app.composer.caret_to = full.len;
-    mention_file.reset_inline_scan_stats();
+    const before_tail = screen.app.composer.inline_chips.bytes_scanned;
     _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
-    const plain_tail = mention_file.inline_scan_stats();
-    try testing.expect(plain_tail.bytes_scanned <= 4 * full.len);
+    const tail_scanned = screen.app.composer.inline_chips.bytes_scanned - before_tail;
+    try testing.expect(tail_scanned <= 4 * full.len);
 
     // Case 4: 64 KiB draft packed with inline chips scans linearly once.
     var dense: [composer_file.TEXT_BYTES_MAX]u8 = undefined;
@@ -2918,17 +2911,18 @@ test "composer chips: soft_end chip scan over 64 KiB draft is linear" {
     }
     @memset(dense[pos..], 'x');
     screen.app.composer.set_text(&dense);
-    mention_file.reset_inline_scan_stats();
+    const before_dense = screen.app.composer.inline_chips.bytes_scanned;
     _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
-    const with_chips = mention_file.inline_scan_stats();
-    try testing.expect(with_chips.bytes_scanned <= 4 * dense.len);
+    try testing.expect(screen.app.composer.inline_chips.valid);
+    const dense_scanned = screen.app.composer.inline_chips.bytes_scanned - before_dense;
+    try testing.expect(dense_scanned <= 4 * dense.len);
     const cached_cap = screen.app.composer.inline_chips.chips.capacity;
     try testing.expect(screen.app.composer.inline_chips.chips.items.len > 1000);
 
     // Steady-state redraw with dense chips rescans 0 bytes and retains capacity (0 allocs).
-    mention_file.reset_inline_scan_stats();
+    const before_dense_steady = screen.app.composer.inline_chips.bytes_scanned;
     _ = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
-    try testing.expectEqual(@as(u64, 0), mention_file.inline_scan_stats().bytes_scanned);
+    try testing.expectEqual(before_dense_steady, screen.app.composer.inline_chips.bytes_scanned);
     try testing.expectEqual(cached_cap, screen.app.composer.inline_chips.chips.capacity);
 }
 
