@@ -142,7 +142,7 @@ test "commitment verb: SPECS usage and returns texts are pinned" {
     );
     try testing.expectEqualStrings(
         "{id?, kind?, source?, state?, parts?, text, ids?, ok?, unowned_open?, " ++
-            "merged_unverified?, merged_unverified_parts?}",
+            "merged_unverified?, merged_unverified_parts?, open_requests?}",
         spec.returns,
     );
 }
@@ -711,6 +711,135 @@ test "commitment verb: drop cascades to parts, blocks part edits, and part demot
         \\assert(chk2.ok == false and #chk2.merged_unverified == 1)
         \\assert(chk2.merged_unverified[1].id == c2.id)
         \\assert(chk2.merged_unverified[1].commit == 'sha_all')
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", out);
+}
+
+test "commitment verb: merged, verified or dropped commitment closes its linked request row" {
+    var f: Fixture = undefined;
+    try f.open(.main, true);
+    defer f.deinit();
+
+    const out = try f.run(
+        \\local function req(id)
+        \\  local q = query{from='requests', where={id=id}, select={'id', 'state', 'done_ref'}}
+        \\  return q.rows[1]
+        \\end
+        \\local r1 = request{text='Fix the scroll'}
+        \\local c1 = commitment{
+        \\  add='Fix scroll', kind='fix', source={user_message=r1.id}, run='yw_a',
+        \\}
+        \\local m = commitment{id=c1.id, state='merged', commit='sha1'}
+        \\local exp_m = 'commitment #1 merged (fix, merged, source user_message #1): Fix scroll'
+        \\  .. '\nrequest #1 done'
+        \\assert(m.text == exp_m, m.text)
+        \\assert(req(r1.id).state == 'done' and req(r1.id).done_ref == 'sha1')
+        \\
+        \\local r2 = request{text='Drop the banner'}
+        \\local c2 = commitment{add='Drop banner', kind='text', source={user_message=r2.id}}
+        \\local d = commitment{id=c2.id, state='dropped', reason='user dropped in msg_user1'}
+        \\assert(d.state == 'dropped')
+        \\assert(req(r2.id).state == 'dropped', req(r2.id).state)
+        \\
+        \\local r3 = request{text='Verify me'}
+        \\local c3 = commitment{
+        \\  add='Verify', kind='feature', source={user_message=r3.id}, run='yw_b',
+        \\}
+        \\commitment{id=c3.id, state='verified', commit='sha3', test='t3'}
+        \\assert(req(r3.id).state == 'done' and req(r3.id).done_ref == 'sha3')
+        \\
+        \\-- Owned and in_lane do not close the request row.
+        \\local r4 = request{text='Still working'}
+        \\local c4 = commitment{add='Work', kind='fix', source={user_message=r4.id}}
+        \\commitment{id=c4.id, state='in_lane', run='yw_c', branch='ymir/yw_c'}
+        \\assert(req(r4.id).state == 'open', req(r4.id).state)
+        \\
+        \\-- A closed request row keeps its state.
+        \\local r5 = request{text='Rejected one'}
+        \\request{id=r5.id, state='rejected', decision='user rejected in msg_user1'}
+        \\local c5 = commitment{add='Late', kind='fix', source={user_message=r5.id}, run='yw_d'}
+        \\local m5 = commitment{id=c5.id, state='merged', commit='sha5'}
+        \\assert(req(r5.id).state == 'rejected', req(r5.id).state)
+        \\local exp_m5 = 'commitment #5 merged (fix, merged, source user_message #5): Late'
+        \\assert(m5.text == exp_m5, m5.text)
+        \\assert(commitment{check=true}.ok == false)
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", out);
+}
+
+test "commitment verb: check lists open request rows of merged, verified or dropped commitments" {
+    var f: Fixture = undefined;
+    try f.open(.main, false);
+    defer f.deinit();
+
+    const out = try f.run(
+        \\local r1 = request{text='Close me'}
+        \\local c1 = commitment{
+        \\  add='Close', kind='fix', source={user_message=r1.id}, run='yw_a',
+        \\}
+        \\commitment{id=c1.id, state='verified', commit='sha1', test='t1'}
+        \\local ok_chk = commitment{check=true}
+        \\assert(ok_chk.ok == true and #ok_chk.open_requests == 0, ok_chk.text)
+        \\local exp_ok = 'commitments check: ok (0 unowned open, 0 merged not verified)'
+        \\assert(ok_chk.text == exp_ok, ok_chk.text)
+        \\
+        \\-- The request row opens again after the commitment closed: check lists it.
+        \\request{id=r1.id, state='in_lane', run='yw_x'}
+        \\local chk = commitment{check=true}
+        \\assert(chk.ok == false)
+        \\assert(#chk.open_requests == 1)
+        \\assert(chk.open_requests[1].request == r1.id)
+        \\assert(chk.open_requests[1].commitment == c1.id)
+        \\assert(chk.open_requests[1].commitment_state == 'verified')
+        \\assert(chk.open_requests[1].request_state == 'in_lane')
+        \\local exp = 'commitments check: 0 unowned open, 0 merged not verified, '
+        \\  .. '1 request open after its commitment closed'
+        \\  .. '\nopen request #1 (in_lane) of verified commitment #1: Close me'
+        \\assert(chk.text == exp, chk.text)
+        \\return 'ok'
+    );
+    try testing.expectEqualStrings("ok", out);
+}
+
+test "commitment verb: a part change moves an open commitment out of unowned open" {
+    var f: Fixture = undefined;
+    try f.open(.main, false);
+    defer f.deinit();
+
+    const out = try f.run(
+        \\local function add(text)
+        \\  return commitment{
+        \\    add=text, kind='feature', source={decision='d.md'}, parts={'code', 'wiring'},
+        \\  }
+        \\end
+        \\local c1 = add('Owned by part')
+        \\local p1 = commitment{id=c1.id, part='code', state='owned', run='yw_a'}
+        \\assert(p1.state == 'owned' and p1.run == 'yw_a', p1.text)
+        \\
+        \\local c2 = add('In lane by part')
+        \\local p2 = commitment{
+        \\  id=c2.id, part='wiring', state='in_lane', run='yw_b', branch='ymir/b',
+        \\}
+        \\assert(p2.state == 'in_lane' and p2.run == 'yw_b' and p2.branch == 'ymir/b', p2.text)
+        \\
+        \\local c3 = add('Merged by part')
+        \\local p3 = commitment{id=c3.id, part='code', state='merged', commit='sha3', gate='g3'}
+        \\assert(p3.state == 'merged' and p3.commit == 'sha3' and p3.gate == 'g3', p3.text)
+        \\
+        \\local c4 = add('Verified by part')
+        \\local p4 = commitment{id=c4.id, part='code', state='verified', commit='sha4', test='t4'}
+        \\assert(p4.state == 'merged' and p4.commit == 'sha4', p4.text)
+        \\
+        \\-- A part back to open does not change an owned commitment.
+        \\local p5 = commitment{id=c1.id, part='code', state='open'}
+        \\assert(p5.state == 'owned' and p5.run == 'yw_a', p5.text)
+        \\
+        \\local chk = commitment{check=true}
+        \\-- Only the merged commitments 3 and 4 are listed.
+        \\assert(chk.ok == false and #chk.unowned_open == 0, chk.text)
+        \\assert(#chk.merged_unverified == 2, chk.text)
         \\return 'ok'
     );
     try testing.expectEqualStrings("ok", out);

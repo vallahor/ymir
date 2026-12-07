@@ -118,6 +118,28 @@ pub const CheckReport = struct {
     merged_unverified_parts: []const MergedPart,
 };
 
+/// A request row in planner.db that is still open while its commitment is closed.
+pub const OpenRequest = struct {
+    commitment: i64,
+    commitment_state: StateTag,
+    request: i64,
+    request_state: backlog.State,
+    request_text: []const u8,
+};
+
+/// What closing the linked request row did.
+pub const RequestClose = union(enum) {
+    /// The commitment has no linked request row, its state does not close one, or the row
+    /// is already closed.
+    none,
+    /// The row is now done or dropped.
+    closed: struct { request: i64, state: backlog.State },
+    /// The row stays open: backlog refused the change.
+    refused: struct { request: i64, refusal: backlog.Refusal },
+};
+
+pub const CloseError = Error || backlog.Error;
+
 pub const New = struct {
     text: []const u8,
     kind: Kind,
@@ -514,6 +536,37 @@ fn commitment_exists(db: Db, id: i64) Error!bool {
     return try stmt.step();
 }
 
+fn write_state(db: Db, id: i64, cols: StateCols, now_ms: i64) Error!void {
+    var stmt = try db.prepare(
+        "UPDATE commitment SET state_tag = ?1, run = ?2, branch = ?3, \"commit\" = ?4, " ++
+            "gate = ?5, test = ?6, reason = ?7, by_user = ?8, updated = ?9 WHERE id = ?10",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, cols.tag);
+    try stmt.bind_text(2, cols.run);
+    try stmt.bind_text(3, cols.branch);
+    try stmt.bind_text(4, cols.commit);
+    try stmt.bind_text(5, cols.gate);
+    try stmt.bind_text(6, cols.@"test");
+    try stmt.bind_text(7, cols.reason);
+    try stmt.bind_int(8, cols.by_user);
+    try stmt.bind_int(9, now_ms);
+    try stmt.bind_int(10, id);
+    _ = try stmt.step();
+}
+
+/// The state an open commitment takes when one of its parts moves: the part's owner or
+/// lane, or merged with the part's commit (a verified part leaves the commitment merged:
+/// the commitment is verified only by its own call). Null: the commitment keeps its state.
+fn derived_parent_state(parent_tag: StateTag, part_state: State) ?State {
+    if (parent_tag != .open) return null;
+    return switch (part_state) {
+        .open, .dropped => null,
+        .owned, .in_lane, .merged => part_state,
+        .verified => |v| .{ .merged = .{ .commit = v.commit } },
+    };
+}
+
 pub fn set_state(
     db: Db,
     arena: Allocator,
@@ -547,24 +600,7 @@ pub fn set_state(
         }
     }
     const cols = state_cols(clean);
-    {
-        var stmt = try db.prepare(
-            "UPDATE commitment SET state_tag = ?1, run = ?2, branch = ?3, \"commit\" = ?4, " ++
-                "gate = ?5, test = ?6, reason = ?7, by_user = ?8, updated = ?9 WHERE id = ?10",
-        );
-        defer stmt.finalize();
-        try stmt.bind_text(1, cols.tag);
-        try stmt.bind_text(2, cols.run);
-        try stmt.bind_text(3, cols.branch);
-        try stmt.bind_text(4, cols.commit);
-        try stmt.bind_text(5, cols.gate);
-        try stmt.bind_text(6, cols.@"test");
-        try stmt.bind_text(7, cols.reason);
-        try stmt.bind_int(8, cols.by_user);
-        try stmt.bind_int(9, now_ms);
-        try stmt.bind_int(10, id);
-        _ = try stmt.step();
-    }
+    try write_state(db, id, cols, now_ms);
     if (clean == .dropped) {
         var pdrop = try db.prepare(
             "UPDATE commitment_part SET state_tag = 'dropped', run = '', branch = '', " ++
@@ -645,7 +681,9 @@ pub fn set_part_state(
         try stmt.bind_text(11, @tagName(part_kind));
         _ = try stmt.step();
     }
-    if (parent_tag == .verified and clean != .verified) {
+    if (derived_parent_state(parent_tag, clean)) |derived| {
+        try write_state(db, id, state_cols(derived), now_ms);
+    } else if (parent_tag == .verified and clean != .verified) {
         var demote = try db.prepare(
             "UPDATE commitment SET state_tag = 'merged', run = '', branch = '', gate = '', " ++
                 "test = '', reason = '', by_user = 0, updated = ?1 WHERE id = ?2",
@@ -787,6 +825,84 @@ pub fn check(db: Db, arena: Allocator) Error!CheckReport {
         .merged_unverified = merged_unverified,
         .merged_unverified_parts = try merged_parts.toOwnedSlice(arena),
     };
+}
+
+fn request_is_closed(state: backlog.State) bool {
+    return switch (state) {
+        .done, .rejected, .dropped => true,
+        .open, .approved, .blocked, .queued, .in_lane => false,
+    };
+}
+
+/// Closes the request row in planner.db that a closed commitment links to (source
+/// user_message is the request row id). The caller changes the commitment in project.db
+/// first; a row this leaves open shows in `open_requests`. Merged and verified make the row
+/// done with the commit; dropped drops it with the commitment's reason.
+pub fn close_request(
+    planner_db: Db,
+    arena: Allocator,
+    project: []const u8,
+    item: Item,
+    actor: Actor,
+    session_db: ?Db,
+    now_ms: i64,
+) CloseError!RequestClose {
+    const request = switch (item.source) {
+        .user_message => |n| n,
+        .decision, .mandate, .review, .blocked_lane => return .none,
+    };
+    const change: backlog.Change = switch (item.state) {
+        .open, .owned, .in_lane => return .none,
+        .merged => |v| .{ .done = v.commit },
+        .verified => |v| .{ .done = v.commit },
+        .dropped => |v| .{ .dropped = .{
+            .decision = v.reason,
+            .actor = actor,
+            .session_db = session_db,
+        } },
+    };
+    const row = try backlog.get(planner_db, arena, project, request) orelse return .none;
+    if (request_is_closed(row.state)) return .none;
+    return switch (try backlog.set(planner_db, project, request, change, now_ms)) {
+        .ok => .{ .closed = .{
+            .request = request,
+            .state = if (change == .dropped) .dropped else .done,
+        } },
+        .refused => |refusal| .{ .refused = .{ .request = request, .refusal = refusal } },
+    };
+}
+
+/// Request rows that are still open while the commitment that links them is merged,
+/// verified or dropped.
+pub fn open_requests(
+    db: Db,
+    planner_db: Db,
+    arena: Allocator,
+    project: []const u8,
+) CloseError![]const OpenRequest {
+    if (!try table_exists(db, "commitment")) return &.{};
+    var stmt = try db.prepare(
+        "SELECT id, state_tag, source_id FROM commitment WHERE source_tag = 'user_message' " ++
+            "AND state_tag IN ('merged', 'verified', 'dropped') ORDER BY id ASC LIMIT ?1",
+    );
+    defer stmt.finalize();
+    try stmt.bind_int(1, LIST_MAX);
+    var out: std.ArrayList(OpenRequest) = .empty;
+    while (try stmt.step()) {
+        const tag = std.meta.stringToEnum(StateTag, stmt.column_text(1)) orelse
+            return error.Mismatch;
+        const request = stmt.column_int(2);
+        const row = try backlog.get(planner_db, arena, project, request) orelse continue;
+        if (request_is_closed(row.state)) continue;
+        try out.append(arena, .{
+            .commitment = stmt.column_int(0),
+            .commitment_state = tag,
+            .request = request,
+            .request_state = row.state,
+            .request_text = row.text,
+        });
+    }
+    return out.toOwnedSlice(arena);
 }
 
 const testing = std.testing;

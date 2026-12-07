@@ -8835,15 +8835,69 @@ fn commitment_refused(
     return .{ .text = text, .failed = true };
 }
 
+/// The project of the request rows in planner.db, as request{} uses it.
+fn request_project(coordination: *Coordination) []const u8 {
+    if (coordination.backlog_project.len > 0) return coordination.backlog_project;
+    return coordination.coordinator.caller.cwd;
+}
+
+/// Closes the request row that commitment `id` links to, after its change in project.db.
+/// The result is one more line for the answer, or "" when no row changed.
+fn close_linked_request(
+    coordination: *Coordination,
+    arena: Allocator,
+    id: i64,
+    session_db: ?sqlite.Db,
+    now_ms: i64,
+) Allocator.Error![]const u8 {
+    const project = request_project(coordination);
+    if (project.len == 0) return "";
+    // A read failure here shows in the commitment answer, which reads the row again.
+    const found = commitments.get(coordination.db, arena, id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "",
+    };
+    const item = found orelse return "";
+    const request_id = switch (item.source) {
+        .user_message => |n| n,
+        .decision, .mandate, .review, .blocked_lane => return "",
+    };
+    const closed = commitments.close_request(
+        coordination.planner_db,
+        arena,
+        project,
+        item,
+        .model,
+        session_db,
+        now_ms,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return arena.print(
+            "\nrequest #{d} stays open: planner.db failed: {t}; commitment{{check=true}} lists it",
+            .{ request_id, err },
+        ),
+    };
+    return switch (closed) {
+        .none => "",
+        .closed => |c| arena.print("\nrequest #{d} {t}", .{ c.request, c.state }),
+        .refused => |r| arena.print(
+            "\nrequest #{d} stays open: {s}; commitment{{check=true}} lists it",
+            .{ r.request, r.refusal.text() },
+        ),
+    };
+}
+
 fn commitment_result(
     arena: Allocator,
     db: db_module.Db,
     id: i64,
     what: []const u8,
+    note: []const u8,
 ) Allocator.Error!catalog_module.Result {
     const found = commitments.get(db, arena, id) catch |err| return commitment_failed(arena, err);
     const item = found orelse return commitment_refused(arena, id, null, .no_commitment);
-    const line = try format_commitment_line(arena, item, what);
+    const head = try format_commitment_line(arena, item, what);
+    const line = try arena.print("{s}{s}", .{ head, note });
     const j = try item_to_json(arena, item);
     const single: CommitmentSingleJson = .{
         .id = j.id,
@@ -8879,8 +8933,15 @@ fn commitment_check_call(
 ) Allocator.Error!catalog_module.Result {
     const report = commitments.check(coordination.db, arena) catch |err|
         return commitment_failed(arena, err);
+    const project = request_project(coordination);
+    const planner_db = coordination.planner_db;
+    const open_requests: []const commitments.OpenRequest = if (project.len > 0)
+        commitments.open_requests(coordination.db, planner_db, arena, project) catch |err|
+            return commitment_failed(arena, err)
+    else
+        &.{};
     const merged_total = report.merged_unverified.len + report.merged_unverified_parts.len;
-    const ok = report.unowned_open.len == 0 and merged_total == 0;
+    const ok = report.unowned_open.len == 0 and merged_total == 0 and open_requests.len == 0;
 
     var out: std.ArrayList(u8) = .empty;
     if (ok) {
@@ -8891,6 +8952,15 @@ fn commitment_check_call(
             "commitments check: {d} unowned open, {d} merged not verified",
             .{ report.unowned_open.len, merged_total },
         );
+        if (open_requests.len == 1) {
+            try out.appendSlice(arena, ", 1 request open after its commitment closed");
+        } else if (open_requests.len > 1) {
+            try out.print(
+                arena,
+                ", {d} requests open after their commitments closed",
+                .{open_requests.len},
+            );
+        }
         for (report.unowned_open) |item| {
             const src = try format_commitment_source(arena, item.source);
             try out.print(
@@ -8938,6 +9008,15 @@ fn commitment_check_call(
                 },
             );
         }
+        for (open_requests) |open_request| {
+            try out.print(arena, "\nopen request #{d} ({t}) of {t} commitment #{d}: {s}", .{
+                open_request.request,
+                open_request.request_state,
+                open_request.commitment_state,
+                open_request.commitment,
+                open_request.request_text,
+            });
+        }
     }
     const summary = out.items;
 
@@ -8966,6 +9045,7 @@ fn commitment_check_call(
             .unowned_open = unowned_json,
             .merged_unverified = merged_json,
             .merged_unverified_parts = parts_json,
+            .open_requests = open_requests,
             .text = summary,
         }, .{ .emit_null_optional_fields = false }),
     };
@@ -9185,7 +9265,7 @@ fn commitment_call(
             .run = run_str,
         }, now) catch |err| return commitment_failed(arena, err);
         return switch (added) {
-            .ok => |id| commitment_result(arena, coordination.db, id, "added"),
+            .ok => |id| commitment_result(arena, coordination.db, id, "added", ""),
             .refused => |r| commitment_refused(arena, null, null, r),
         };
     }
@@ -9292,6 +9372,7 @@ fn commitment_call(
                 coordination.db,
                 id,
                 try arena.print("part {t} {t}", .{ pk, state_tag }),
+                try close_linked_request(coordination, arena, id, caller_session_db, now),
             ),
             .refused => |r| commitment_refused(arena, id, pk, r),
         };
@@ -9306,7 +9387,13 @@ fn commitment_call(
         now,
     ) catch |err| return commitment_failed(arena, err);
     return switch (res) {
-        .ok => commitment_result(arena, coordination.db, id, @tagName(state_tag)),
+        .ok => commitment_result(
+            arena,
+            coordination.db,
+            id,
+            @tagName(state_tag),
+            try close_linked_request(coordination, arena, id, caller_session_db, now),
+        ),
         .refused => |r| commitment_refused(arena, id, null, r),
     };
 }

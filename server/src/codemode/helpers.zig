@@ -646,7 +646,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "commitment{id=N, part?, state=STATE, ...} or commitment{check=true} or " ++
             "commitment{file={{text=, kind=, source=}, ...}}",
         .returns = "{id?, kind?, source?, state?, parts?, text, ids?, ok?, unowned_open?, " ++
-            "merged_unverified?, merged_unverified_parts?}",
+            "merged_unverified?, merged_unverified_parts?, open_requests?}",
     },
 });
 
