@@ -790,16 +790,6 @@ test "workers tools: the coordination tools are strict: a misspelt field is take
     );
     try testing.expect(!started.failed);
     try testing.expectEqualStrings("build it", rig.scheduler.actor.get(0).task);
-    // A missing required field fails before the call and names the cause. (The runner's
-    // review helper refuses first, with "plan: entry text is empty".)
-    const missing = try rig.go(
-        "return review({verdict=\"approve\", step=1}, {expect=\"fail\"})",
-    );
-    try testing.expect(std.mem.find(
-        u8,
-        missing.text,
-        "review refused: bad arguments (MissingField)",
-    ) != null);
     try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
 }
 
@@ -1222,8 +1212,8 @@ test "workers tools: plan native signature gives the verbs and argument types" {
         "uation{text}; decide{plan?,step?,what?,why?,evidence?,result?,decision" ++
         "?}. A create step is {title (required), summary?, accept?={...} (a lis" ++
         "t)}, not description/acceptance/check/verify; updates use brief, not s" ++
-        "ummary. No owner field: use who where supported. Use step_done for com" ++
-        "pletion. Skills metadata does not authorize skill selection.";
+        "ummary. No owner field: use who where supported. The host closes a step from the " ++
+        "child's typed done{} result. Skills metadata does not authorize skill selection.";
     try testing.expectEqualStrings(expected, result.text);
 }
 
@@ -1363,8 +1353,8 @@ test "workers tools: plan entry says what it saved and refuses with the reason" 
         .{
             "{\"action\":\"entry\",\"plan\":1,\"step\":1,\"kind\":\"task\"," ++
                 "\"text\":\"the step is done\"}",
-            "P1.1 task saved\nAn entry records text; it does not close the step. Close it with " ++
-                "step_done{step=1}.",
+            "P1.1 task saved\nAn entry records text; it does not close the step. The host " ++
+                "closes it from the child's typed done{} result.",
         },
         .{
             try std.fmt.allocPrint(
@@ -1503,7 +1493,7 @@ test "workers tools: plan create keeps its guide data after streaming" {
     try testing.expectEqual(1, result.nested[0].created_plan);
 }
 
-test "workers tools: plan, close and review keep the acceptance gate" {
+test "workers tools: plan keeps the acceptance gate" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
@@ -1512,8 +1502,6 @@ test "workers tools: plan, close and review keep the acceptance gate" {
         "accept={\"tests pass\"}}, {title=\"docs\", needs={1}}}}");
     try testing.expect(std.mem.find(u8, created.text, "P1 \"Ship\" (open, 0/2 done)\n" ++
         "  [>] 1 build · 0/1 criteria passed\n  [ ] 2 docs · needs 1") != null);
-    const unchecked = try rig.go("return close({step=1}, {expect=\"fail\"})");
-    try testing.expect(std.mem.find(u8, unchecked.text, "plan: criterion 1 is unchecked.") != null);
     const early = try rig.go("return tools.plan({action=\"step\", step=2, " ++
         "state=\"active\", expect=\"fail\"})");
     try testing.expect(
@@ -1522,31 +1510,6 @@ test "workers tools: plan, close and review keep the acceptance gate" {
     const no_step = try rig.go("return tools.plan({action=\"step\", step=9, " ++
         "brief=\"x\", expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, no_step.text, "plan: P1 has steps 1-2") != null);
-    // The session's own review is no reviewer's verdict: it says so.
-    const review = try rig.go("return review{verdict=\"approve\", text=\"good\", step=1}.text");
-    try testing.expectEqualStrings("P1.1 review saved as main (own review): no reviewer run " ++
-        "(of=) recorded it.", review.text);
-    const bad_verdict = try rig.go(
-        "return review({verdict=\"maybe\", text=\"x\", step=1}, {expect=\"fail\"})",
-    );
-    try testing.expect(std.mem.find(u8, bad_verdict.text, "approve or changes") != null);
-    const closed = try rig.go("return close{step=1, checks={{n=1, pass=true}}}.text");
-    try testing.expectEqualStrings(
-        "P1 step 1 \"build\": done; next: step 2 \"docs\" is active",
-        closed.text,
-    );
-    const shown = try rig.go("return tools.plan{action=\"show\"}");
-    try testing.expect(std.mem.find(u8, shown.text, "P1 \"Ship\" (open, 1/2 done)\n" ++
-        "  [x] 1 build · 1/1 criteria passed\n  [>] 2 docs · needs 1") != null);
-    const last = try rig.go("return tools.plan{action=\"step\", step=2, state=\"done\"}");
-    try testing.expect(std.mem.find(u8, last.text, "P1 step 2 \"docs\": done; every step " ++
-        "ended: P1 \"Ship\" done (2/2 steps) and removed from the planner") != null);
-    // The plan left the planner: the caller has no open plan now.
-    const after = try rig.go("return review({verdict=\"changes\", text=\"x\", step=1}, " ++
-        "{expect=\"fail\"})");
-    try testing.expect(std.mem.find(u8, after.text, "plan: entry needs plan=N: you have no " ++
-        "open plan. me() shows your plan and step; plan{action=\"list\"} lists this " ++
-        "project's plans.") != null);
 }
 test "workers tools: step packet gives a step worker the done contract and the criteria" {
     var rig: Rig = undefined;
@@ -1562,8 +1525,8 @@ test "workers tools: step packet gives a step worker the done contract and the c
     const run = rig.scheduler.actor.get(0);
     const want = try std.fmt.allocPrint(testing.allocator, "Build it.\n\nYou work on step 1 of " ++
         "plan P1. End your work with done{{status, summary, checks}} in codemode " ++
-        "(status=\"blocked\" with the reason when you cannot go on); the plan's owner closes " ++
-        "the step with close{{step=1}} (its criteria: after another agent checked them). Your " ++
+        "(status=\"blocked\" with the reason when you cannot go on); the host closes the step " ++
+        "when that result validates as pass. Your " ++
         "final answer becomes the step's report: say what you did, the files and the gate " ++
         "there. Ask the worker of a step yours uses with msg{{to=...}}; plan{{plan=1}} shows " ++
         "the plan.\n" ++
@@ -1576,7 +1539,7 @@ test "workers tools: step packet gives a step worker the done contract and the c
     try testing.expectEqualStrings(want, run.task);
 }
 
-test "workers tools: step packet of a step with no criteria names the owner's close rule" {
+test "workers tools: step packet of a step with no criteria names the host's close rule" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
@@ -1587,9 +1550,8 @@ test "workers tools: step packet of a step with no criteria names the owner's cl
     );
     try testing.expect(!started.failed);
     const task = rig.scheduler.actor.get(0).task;
-    try testing.expect(std.mem.find(u8, task, "the plan's owner closes the step with " ++
-        "close{step=1} when your work and its checks pass (no criteria: no other agent's " ++
-        "check is needed). Your final answer") != null);
+    try testing.expect(std.mem.find(u8, task, "the host closes the step when that result " ++
+        "validates as pass. Your final answer") != null);
     try testing.expect(std.mem.endsWith(u8, task, "Step 1: build\nSummary: \n" ++
         "Acceptance checks:\nNo acceptance criteria.\nNotes:\nNo notes yet."));
 }
@@ -1615,11 +1577,11 @@ test "workers tools: reviewer packet gives the step's criteria and the review ca
     try testing.expect(!reviewer.failed);
     try testing.expectEqualStrings("Review it.\n\nReview P1 step 1:\nStep 1: build\n" ++
         "Summary: the binary\nAcceptance checks:\n1. tests pass (unchecked)\nNotes:\n" ++
-        "No notes yet.\nRecord your verdict in codemode: review{plan=1,step=1," ++
-        "verdict=\"approve\",text=\"all checks passed\"} — or verdict=\"changes\" with what " ++
-        "failed. If the step has acceptance criteria, also write checks={{n,pass,note}} with " ++
-        "tools.plan{action=\"step\",plan=1,step=1,checks=...}. An approve does not close the " ++
-        "step: its owner closes it.", rig.scheduler.actor.get(1).task);
+        "No notes yet.\nEnd your review in codemode: done{status=\"pass\",summary=" ++
+        "\"all checks passed\",verdict=\"approve\"} — or verdict=\"changes\" with " ++
+        "blockers={{path,line,why}}. If the step has acceptance criteria, also write " ++
+        "checks={{n,pass,note}} with tools.plan{action=\"step\",plan=1,step=1,checks=...}. " ++
+        "An approve does not close the step.", rig.scheduler.actor.get(1).task);
 }
 
 test "workers tools: a review of work on no plan step goes on the reviewer's run" {
@@ -1639,10 +1601,11 @@ test "workers tools: a review of work on no plan step goes on the reviewer's run
     );
     const reviewer = try rig.go(code);
     try testing.expect(!reviewer.failed);
-    try testing.expectEqualStrings("Review it.\n\nWhat you review is on no plan step. Record " ++
-        "your verdict on your run in codemode: review{verdict=\"approve\",text=\"all checks " ++
-        "passed\"} — or verdict=\"changes\" with what failed (no plan or " ++
-        "step).", rig.scheduler.actor.get(1).task);
+    const reviewer_task = rig.scheduler.actor.get(1).task;
+    try testing.expectEqualStrings("Review it.\n\nWhat you review is on no plan step. End " ++
+        "your review in codemode: done{status=\"pass\",summary=\"all checks passed\"," ++
+        "verdict=\"approve\"} — or verdict=\"changes\" with " ++
+        "blockers={{path,line,why}}.", reviewer_task);
 
     // The parent's own review with no step is no run verdict.
     const review = "{\"action\":\"entry\",\"kind\":\"review\",\"verdict\":\"changes\"," ++
@@ -2826,7 +2789,7 @@ test "coordination tools: a script sees the reference names and flags; helpers k
     defer rig.deinit();
     const got = try rig.go(
         \\local want = {ask_user=1, decisions=1, worker=1, msg=1, claim=1, plan=1, consult=1,
-        \\  start=1, worker_start=1, close=1, review=1, wait=1, query=1}
+        \\  start=1, worker_start=1, wait=1, query=1}
         \\local all, rows = {}, {}
         \\for _, n in ipairs(ALL_TOOLS) do if want[n] then all[#all + 1] = n end end
         \\for _, t in ipairs(TOOL_CATALOG) do
@@ -2835,7 +2798,7 @@ test "coordination tools: a script sees the reference names and flags; helpers k
         \\  end
         \\end
         \\local kinds = {}
-        \\for _, n in ipairs({'start', 'close', 'review', 'query', 'worker_start', 'wait'}) do
+        \\for _, n in ipairs({'start', 'query', 'worker_start', 'wait'}) do
         \\  kinds[#kinds + 1] = n .. '=' .. type(tools[n])
         \\end
         \\return table.concat(all, ' ') .. '\n' .. table.concat(rows, ',') .. '\n' ..
@@ -2846,26 +2809,22 @@ test "coordination tools: a script sees the reference names and flags; helpers k
         "ask_user decisions worker msg claim plan\n" ++
             "ask_user false false,decisions true false,worker true false,msg true false," ++
             "claim true false,plan true false\n" ++
-            "start=nil close=nil review=nil query=function worker_start=nil " ++
+            "start=nil query=function worker_start=nil " ++
             "wait=function",
         got.text,
     );
     // An unlisted tool is a nil field; the helper of query still reaches its tool. start and
     // worker_start are removed: subagent.* starts runs.
-    const calls = try rig.go("local o = {} for _, n in ipairs({'start', 'close', 'review', " ++
+    const calls = try rig.go("local o = {} for _, n in ipairs({'start', " ++
         "'query', 'worker_start'}) do local ok, e = pcall(function() return tools[n]{} end) " ++
         "o[#o + 1] = n .. ': ' .. tostring(e) end return table.concat(o, '\\n')");
     try testing.expectEqualStrings(
         "start: [string \"codemode\"]:1: attempt to call a nil value (field '?')\n" ++
-            "close: [string \"codemode\"]:1: attempt to call a nil value (field '?')\n" ++
-            "review: [string \"codemode\"]:1: attempt to call a nil value (field '?')\n" ++
             "query: query: from is required; fields: from, where, select, order, limit, " ++
             "count, group, of, project\n" ++
             "worker_start: [string \"codemode\"]:1: attempt to call a nil value (field '?')",
         calls.text,
     );
-    const signature = try rig.go("return signature('close')");
-    try testing.expect(std.mem.startsWith(u8, signature.text, "close{step:integer (required)"));
 }
 
 test "coordination tools: the nested TOOL_CATALOG entry of plan, worker, msg and claim is the direct one" {
@@ -2917,11 +2876,11 @@ test "workers tools: coord is a listed tool with the reference description and s
     } else return error.TestUnexpectedResult;
     try std.testing.expect(found.listed);
     try std.testing.expect(!found.strict);
-    try std.testing.expectEqualStrings("Data side of the plan{}, start{}, close{}, review{}, " ++
-        "msg{} and worker{} helpers: JSON with text. Use the helpers.", found.description);
+    try std.testing.expectEqualStrings("Data side of the plan{}, start{}, msg{} and worker{} " ++
+        "helpers: JSON with text. Use the helpers.", found.description);
     try std.testing.expectEqualStrings("{\"type\":\"object\",\"required\":[\"verb\"]," ++
-        "\"properties\":{\"verb\":{\"type\":\"string\",\"enum\":[\"plan\",\"start\",\"close\"," ++
-        "\"review\",\"msg\",\"worker\"]}}}", found.schema_json);
+        "\"properties\":{\"verb\":{\"type\":\"string\",\"enum\":[\"plan\",\"start\"," ++
+        "\"msg\",\"worker\"]}}}", found.schema_json);
 }
 
 fn run_json_kind(db: db_module.Db, arena: std.mem.Allocator, id: []const u8) ![]const u8 {
@@ -4057,6 +4016,26 @@ test "route: a worker's subagent.code is refused with subagent_starts_nothing" {
         try testing.expectEqualStrings(want, native.text);
         try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
     }
+}
+
+test "orchestrator subagent.code refused orchestrator_needs_workflow" {
+    const want = "orchestrator: start subagents inside workflow.run{...}.";
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.coordinator.caller.role = .orchestrator;
+    const scripted = try rig.go(
+        "return subagent.code({task='x', scout_skip='no files'}, {expect='fail'})",
+    );
+    try testing.expect(std.mem.find(u8, scripted.text, want) != null);
+    const native = try rig.coordinator.call(
+        rig.arena.allocator(),
+        .subagent,
+        "{\"role\":\"worker\",\"kind\":\"code\",\"task\":\"x\",\"scout_skip\":\"no files\"}",
+    );
+    try testing.expect(native.failed);
+    try testing.expectEqualStrings(want, native.text);
+    try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
 }
 
 test "subagent: per-role native tools and legacy start names are removed" {

@@ -715,7 +715,7 @@ test "agent prompt: main delegates multi-slice work and supervisor states review
         "A goal to own: agent.orchestrator{goal=...}.\n") != null);
     try testing.expect(std.mem.find(u8, PROMPT_MAIN, "supervisor") == null);
     try testing.expect(std.mem.find(u8, PROMPT_MAIN, "If no supervisor is available") == null);
-    try testing.expect(std.mem.find(u8, PROMPT_ORCHESTRATOR, "plan{}") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_ORCHESTRATOR, "workflow.run{}") != null);
     try testing.expect(std.mem.find(u8, PROMPT_ORCHESTRATOR, "kind=\"review\"") != null);
     try testing.expect(std.mem.find(u8, PROMPT_ORCHESTRATOR, "rework") != null);
     try testing.expect(std.mem.find(u8, PROMPT_ORCHESTRATOR, "re-review") != null);

@@ -10338,29 +10338,24 @@ test "runner process: an empty table in a coordination helper gives the referenc
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    // An orchestrator: the helpers below start runs, and a subagent starts nothing.
-    try rig.init(.{ .id = "yw_1", .role = .orchestrator });
+    // The main session: the helpers below start runs, and a subagent starts nothing.
+    try rig.init(.{ .id = "yw_1", .role = .main });
     defer rig.deinit();
     const SCRIPT =
         \\local function e(f, a) local _, err = pcall(f, a) return tostring(err) end
         \\local r = {}
-        \\r[1] = e(plan, {title='t', steps={{title='s', accept={}}}})
-        \\r[2] = e(plan, {title='t', steps={{title='s', accept={'a', 2}}}})
-        \\r[3] = json.encode(wait{ids={}, seconds=0})
-        \\r[4] = e(tools.worker, {action='start', task='x', skills={}, scout_skip='p'})
-        \\r[5] = e(claim, {paths={}})
+        \\r[1] = json.encode(wait{ids={}, seconds=0})
+        \\r[2] = e(tools.worker, {action='start', task='x', skills={}, scout_skip='p'})
+        \\r[3] = e(claim, {paths={}})
         \\return table.concat(r, '\n')
     ;
     const output = try rig.run(SCRIPT);
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
-    const form = "A step is a string or {title=\"...\" (required), summary?=\"...\", " ++
-        "accept?={\"criterion\", ...} (a list), needs?={1}, uses?={1}, who?=\"...\"}.";
-    // accept={} is an empty object: not an array. wait{ids={}} waits for no run and reads
-    // no mail. skills={} and paths={} are not lists of names.
-    try testing.expect(std.mem.startsWith(u8, output.text, "plan.steps[1].accept must be " ++
-        "an array. " ++ form ++ "\nplan.steps[1].accept[2] must be string. " ++ form ++
-        "\n{}\nworker start: skills must be an array of skill names\n" ++
-        "claim: the arguments are not JSON\n"));
+    // wait{ids={}} waits for no run and reads no mail. skills={} and paths={} are not lists
+    // of names.
+    const want = "{}\nworker start: skills must be an array of skill names\n" ++
+        "claim: the arguments are not JSON\n";
+    try testing.expect(std.mem.startsWith(u8, output.text, want));
 }
 
 // no reference test: git grep -n -E 'test_.*claim|claim.*scheduler' a0301b53d -- src
@@ -10863,8 +10858,8 @@ test "runner process: native worker and msg report intent and field errors" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
-    // An orchestrator: a subagent's worker start is refused before its fields.
-    try rig.init(.{ .id = "yw_1", .role = .orchestrator });
+    // The main session: a subagent's worker start is refused before its fields.
+    try rig.init(.{ .id = "yw_1", .role = .main });
     defer rig.deinit();
     const output = try rig.run(
         \\local out = {}
@@ -11315,67 +11310,11 @@ test "runner process: msg refuses unresolved recipients and foreign replies in c
     try testing.expect(reply == null);
 }
 
-test "runner process: an orchestrator's plan, start, review and close keep a plan" {
+test "runner process: a subagent starts nothing" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
-    const gpa = testing.allocator;
-    var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .role = .orchestrator });
-    defer rig.deinit();
-    // The orchestrator's own work is step 2 of the plan it creates (P1).
-    try worker_db.run_put(
-        rig.coordination.db,
-        gpa,
-        &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running, .plan = 1, .step = 2 },
-        "s_1",
-        null,
-    );
-
-    const SCRIPT =
-        \\local p = plan{title='ship', steps={{title='build', accept='it builds'}, {title='test', accept={'unit', 'e2e'}}}}
-        \\local shown = plan{}
-        \\local _, noname = pcall(subagent.code, {task='x'})
-        \\local _, done_state = pcall(plan, {step=1, state='done'})
-        \\local r = review{verdict='approve', text='looks right', step=1}
-        \\local _, own = pcall(close, {step=2, checks='claimed'})
-        \\local _, failing = pcall(close, {step=1, checks={{cmd='zig build', exit=1}}})
-        \\local c = close{step=1, checks={{cmd='zig build', exit=0}}}
-        \\local keys = {}
-        \\for k in pairs(c) do keys[#keys + 1] = k end
-        \\table.sort(keys)
-        \\local closed = tostring(c.ended) .. ' ' .. c.next_step .. ' "' .. c.next_owner .. '" '
-        \\return table.concat({p.plan, p.text, shown.text, noname, done_state,
-        \\  r.verdict .. ' ' .. r.text, own, failing, closed .. c.text,
-        \\  table.concat(keys, ',')}, '|')
-    ;
-    const output = try rig.run(SCRIPT);
-    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
-    try testing.expect(!output.failed);
-    // A start without a name is not refused for it; this one has no scout. A step closes with
-    // close{}, not a state. Approve does not close. Step 2 is the worker's own work. A failing
-    // command is no check: the refusal names the open criteria. A passing one checks the one
-    // open criterion.
-    try testing.expectEqualStrings(
-        \\1|P1 "ship" (open, 0/2 done)
-        \\  [>] 1 build · 0/1 criteria passed
-        \\  [ ] 2 test · 0/2 criteria passed|P1 "ship" (open, 0/2 done)
-        \\  [>] 1 build · 0/1 criteria passed
-    ++ "\n  [ ] 2 test · 0/2 criteria passed|worker: start requires receiver-local scout " ++
-        "recipes or a nonempty scout_skip reason|plan: a step closes with close{step=1, " ++
-        "checks={{n=1, pass=true}}}, not state=\"done\".|approve P1.1 review saved as yw_1 " ++
-        "(own review): no reviewer run (of=) recorded it.\nApprove records the verdict; it " ++
-        "does not close the step: its owner closes it with close{step=1}.|close: step 2 is " ++
-        "your own work; its owner closes it. End your work with done{status=\"pass\", " ++
-        "summary=\"...\", checks={{cmd=\"...\", exit=0}}}.|close: step 1 has 1 open " ++
-        "criteria; give one check per criterion, checks={{n=1, pass=true, note=\"...\"}} (n: " ++
-        "the number), or checks=\"claimed\": 1 \"it builds\";|false 2 \"\" P1 step 1 " ++
-        "\"build\": done; next: step 2 \"test\" is active|ended,next_owner,next_step,plan,text" ++
-        comptime trace_tail(8, "  1,plan,ok,-\n  2,plan,ok,-\n  3,coord,failed,-\n  4," ++
-            "plan,failed,-\n  5,review,ok,-\n  6,close,failed,-\n  7,close,failed,-\n" ++
-            "  8,close,ok,-"), output.text);
-
-    // A subagent starts nothing: a reviewer's start and a worker's plan with steps.
+    // A reviewer's start is refused.
     const STARTS_NOTHING = "a subagent starts nothing. Ask your parent: msg{call=true, text=...}.";
     var reviewer: CoordinationRig = undefined;
     try reviewer.init(.{ .id = "yw_r", .role = .reviewer });
@@ -11386,14 +11325,6 @@ test "runner process: an orchestrator's plan, start, review and close keep a pla
     try testing.expectEqualStrings(
         STARTS_NOTHING ++ comptime trace_tail(1, "  1,coord,failed,-"),
         refused.text,
-    );
-    var worker: CoordinationRig = undefined;
-    try worker.init(.{ .id = "yw_w", .role = .worker });
-    defer worker.deinit();
-    const no_plan = try worker.run("local _, e = pcall(plan, {title='p', steps={'a'}}) return e");
-    try testing.expectEqualStrings(
-        STARTS_NOTHING ++ comptime trace_tail(1, "  1,plan,failed,-"),
-        no_plan.text,
     );
 }
 
@@ -11421,33 +11352,10 @@ test "runner process: plan helper names missing plans before it changes selectio
         \\refuse(plan, {zz='x'}, 'plan: unknown field zz; fields: title, summary, steps, step, '
         \\  .. 'state, brief, who, needs, uses, accept, notes, skills, plan')
         \\refuse(plan, {plan=3}, 'plan: no plan P3.')
-        \\refuse(close, {step=1}, 'plan: this project has no open plan (create one).')
-        \\refuse(close, {step=1, plan=3}, 'plan: no plan P3.')
-        \\refuse(review, {verdict='approve', text=''}, 'plan: entry text is empty')
-        \\refuse(review, {verdict='approve', plan=3, text=''}, 'plan: no plan P3.')
     );
     errdefer std.debug.print("codemode output:\n{s}\n", .{result.text});
     try testing.expect(!result.failed);
     try testing.expectEqual(0, rig.coordination.coordinator.caller.plan);
-}
-
-test "runner process: plan accepts string steps and names unfinished dependencies" {
-    // skip: requires POSIX (not supported on Windows).
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const testing = std.testing;
-    var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .role = .orchestrator });
-    defer rig.deinit();
-    const created = try rig.run(
-        "local p = plan{title='short', plan=3, " ++
-            "steps={'one', {title='two', needs={1}, task='check', scout_skip='no files'}}}; " ++
-            "assert(p.plan == 1 and p.starts[1].step == 2); return p.text",
-    );
-    errdefer std.debug.print("codemode output:\n{s}\n", .{created.text});
-    try testing.expect(!created.failed);
-    try testing.expectEqualStrings("P1 \"short\" (open, 0/2 done)\n  [>] 1 one\n" ++
-        "  [ ] 2 two · needs 1\nstep 2: worker: not started: step 2 needs step [1] to end first" ++
-        comptime trace_tail(1, "  1,plan,ok,-"), created.text);
 }
 
 // reference: src/cm_lib/control.odin:160
@@ -11671,7 +11579,7 @@ test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a wo
     try testing.expect(std.mem.startsWith(u8, output.text, expected));
 }
 
-test "runner process: coordination refuses invalid close, worker and wait fields" {
+test "runner process: coordination refuses invalid worker and wait fields" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var rig: CoordinationRig = undefined;
@@ -11682,7 +11590,6 @@ test "runner process: coordination refuses invalid close, worker and wait fields
         \\  local ok, line = pcall(helper, args)
         \\  assert(not ok and line == want, line)
         \\end
-        \\refused(close, {step={}}, [[close: step= is required (close acts on one step): close{step=N, checks={{n=1, pass=true}}}]])
         \\refused(worker, {}, 'worker: id is required; fields: id, cancel, model, effort, '
         \\  .. 'brief, name')
         \\refused(worker, {id={}}, 'worker: id is required: worker{id="yw_...", cancel=true}')
@@ -11865,31 +11772,6 @@ test "runner process: done{} in a worker's codemode call checks the result as re
     );
     try testing.expectEqualStrings("report{}: only a worker run reports a result; this session " ++
         "is not one." ++ comptime trace_tail(1, "  1,done,failed,-"), main_output.text);
-}
-
-test "runner process: report{} in a worker's codemode call files the result as done{} does" {
-    // skip: requires POSIX (not supported on Windows).
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const testing = std.testing;
-    var rig: CoordinationRig = undefined;
-    try rig.init(.{ .id = "yw_1", .role = .worker });
-    defer rig.deinit();
-    // No host serves the requests here: the report request row is written, then the wait ends.
-    rig.coordination.reply_timeout_ms = 100;
-    const output = try rig.run(
-        "return select(2, pcall(report, {status='issues', summary='half', issues={'slow'}}))",
-    );
-    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
-    try testing.expectEqualStrings("report{}: the host did not take the result (NoReply); " ++
-        "call done{} again." ++ comptime trace_tail(1, "  1,report,failed,-"), output.text);
-    var statement = try rig.coordination.db.prepare(
-        "SELECT body FROM request WHERE sender = 'yw_1' AND op = 'control'",
-    );
-    defer statement.finalize();
-    try testing.expect(try statement.step());
-    try testing.expect(std.mem.find(u8, statement.column_text(0), "\"kind\":\"report\"") != null);
-    try testing.expect(std.mem.find(u8, statement.column_text(0), "\"status\":\"issues\"") != null);
-    try testing.expect(!try statement.step());
 }
 
 test "runner process: the runner reads and writes the client ymir.db at version 4" {
@@ -12219,7 +12101,6 @@ test "runner process: case 35 control refusals and the worker brief" {
         \\refuses(subagent.code, 'x', 'subagent.code: give a table of arguments')
         \\refuses(decide, {id=3}, 'result is required')
         \\refuses(decide, nil, 'what is required; why is required; evidence is required')
-        \\refuses(close, {}, 'step= is required')
         \\local w = worker{id='yw_1', brief=true}
         \\assert(w.id == nil and w.text == 'Task of yw_1 (running):\nlook\n\nSent later (0):' ..
         \\  '\n\nLast report:\n(none yet)\n\nResult: none (no report{} in this attempt)' ..
@@ -12271,16 +12152,6 @@ test "runner process: a helper call with computed arguments meets the policy whe
         "\"deny spawn * model=p/denied *\".";
     const cases = [_]struct { script: []const u8, text: []const u8 }{
         .{
-            .script = call ++ "local t = {title='t', steps={{title='a', task='x', " ++
-                "model='p/denied'}}}\nreturn call(plan, t)",
-            .text = spawn_denied,
-        },
-        .{
-            .script = call ++ "local p = plan\nreturn call(p, {title='t2', " ++
-                "steps={{title='b', task='y', model='p/denied'}}})",
-            .text = spawn_denied,
-        },
-        .{
             .script = call ++ "local s = {task='x', name='a test run', model='p/denied', " ++
                 "scout_skip='a test'}\nreturn call(subagent.code, s)",
             .text = spawn_denied,
@@ -12318,7 +12189,7 @@ test "runner process: a helper call with computed arguments meets the policy whe
     }
 }
 
-test "runner process: plan_create, decision, step_done and decide meet the policy" {
+test "runner process: decision and decide meet the policy" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -12331,13 +12202,12 @@ test "runner process: plan_create, decision, step_done and decide meet the polic
         .state = .running,
         .task = "look",
     }, "s_1", null);
-    // Plan 1: a step_done closes its step and a decision goes there when no check refuses.
+    // Plan 1: a decision goes there when no check refuses.
     const steps = [_]planner.StepIn{ .{ .title = "a" }, .{ .title = "b" } };
     const planner_db = rig.coordination.planner_db;
     const made = try planner.create(planner_db, rig.root, "s_1", "p", "", &steps, 1);
     try testing.expectEqual(@as(i64, 1), made.ok);
-    rig.policy = "{\"rules\":[{\"deny\":\"plan create\"},{\"deny\":\"plan close\"}," ++
-        "{\"deny\":\"plan decide\"}]}";
+    rig.policy = "{\"rules\":[{\"deny\":\"plan decide\"}]}";
     const call =
         \\local function call(f, a)
         \\  local ok, e = pcall(f, a)
@@ -12350,14 +12220,6 @@ test "runner process: plan_create, decision, step_done and decide meet the polic
     const cases = [_]struct { script: []const u8, text: []const u8 }{
         // The pre-run check cannot read a table variable: the check when the call runs holds it.
         .{
-            .script = call ++ "local t = {title='t', steps={'a'}}\nreturn call(plan_create, t)",
-            .text = "false " ++ blocked ++ "create\".",
-        },
-        .{
-            .script = call ++ "local s = {step=1, plan=1}\nreturn call(step_done, s)",
-            .text = "false " ++ blocked ++ "close\".",
-        },
-        .{
             .script = call ++ "local d = {what='w', why='y', evidence='e', plan=1}\n" ++
                 "return call(decision, d)",
             .text = "false " ++ blocked ++ "decide\".",
@@ -12368,14 +12230,6 @@ test "runner process: plan_create, decision, step_done and decide meet the polic
             .text = "false " ++ blocked ++ "decide\".",
         },
         // A literal call is refused before the script runs.
-        .{
-            .script = "plan_create{title='t', steps={'a'}}",
-            .text = refused ++ "plan_create{...} call. " ++ blocked ++ "create\".",
-        },
-        .{
-            .script = "step_done{step=1, plan=1}",
-            .text = refused ++ "step_done{...} call. " ++ blocked ++ "close\".",
-        },
         .{
             .script = "decision{what='w', why='y', evidence='e', plan=1}",
             .text = refused ++ "decision{...} call. " ++ blocked ++ "decide\".",
@@ -12395,10 +12249,9 @@ test "runner process: plan_create, decision, step_done and decide meet the polic
         const shown = std.mem.cut(u8, output.text, "\n\ntrace[");
         try testing.expectEqualStrings(case.text, if (shown) |parts| parts[0] else output.text);
     }
-    // No call took effect: one plan, no step done, no decision.
+    // No call took effect: one plan, no decision.
     const counts = [_]struct { sql: [:0]const u8, count: i64 }{
         .{ .sql = "SELECT count(*) FROM plan", .count = 1 },
-        .{ .sql = "SELECT count(*) FROM step WHERE state = 'done'", .count = 0 },
         .{ .sql = "SELECT count(*) FROM decision", .count = 0 },
     };
     for (counts) |count| {

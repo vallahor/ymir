@@ -7971,9 +7971,6 @@ const SCOUT_EVIDENCE_SCRIPT =
 
 const PLANNER_CONTRACT_SCRIPT =
     "\n" ++
-    "conforms('plan_create', 'values', plan_create{title='Chain', steps={'One" ++
-    "','Two'}})\n" ++
-    "conforms('step_done', 'values', step_done{step=1})\n" ++
     "local rep = tests{packages={'pk'}}\n" ++
     "assert(rep.ok==false and #rep.failures==1, rep.text)\n" ++
     "conforms('tests', 'report', rep)\n" ++
@@ -8116,7 +8113,7 @@ test "reference contracts: live native tool results" {
 }
 
 // reference: src/agent_core/contract_test.odin:228
-test "reference contracts: live planner and test reports" {
+test "reference contracts: live test reports" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var project: ReferenceProject = undefined;

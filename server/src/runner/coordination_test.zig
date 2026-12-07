@@ -1,0 +1,138 @@
+//! Coordination tests that run a worker's helper calls against a scheduler host.
+
+const std = @import("std");
+const testing = std.testing;
+const Coordination = @import("coordination.zig");
+const TestHost = @import("TestHost.zig");
+const clock_module = @import("../clock.zig");
+const store = @import("../store/store.zig");
+const db_module = @import("../workers/db.zig");
+const Bell = @import("../workers/bell.zig");
+const requests = @import("../workers/requests.zig");
+const run_module = @import("../workers/run.zig");
+const planner = @import("../workers/planner.zig");
+const git_facts = @import("../workers/git_facts.zig");
+
+fn own_pid() i64 {
+    return switch (@import("builtin").os.tag) {
+        .windows => std.os.windows.GetCurrentProcessId(),
+        else => std.c.getpid(),
+    };
+}
+
+test "workflow step closes on a pass result" {
+    // skip: requires POSIX (not supported on Windows), as the done{} fixture below.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tree = try git_facts.test_repo(arena, io, &tmp);
+
+    var project_buffer: [256]u8 = undefined;
+    const tmp_dir = ".zig-cache/tmp/{s}/";
+    const sub = .{&tmp.sub_path};
+    const project_db = try std.mem.printSentinel(&project_buffer, tmp_dir ++ "project.db", sub, 0);
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(&planner_buffer, tmp_dir ++ "planner.db", sub, 0);
+    var system_clock: clock_module.SystemClock = .init(io);
+
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{
+        .db = try store.open(.project, project_db, .read_write, &refusal),
+        .bell = try Bell.open(io),
+    };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{
+            .context = &host.context,
+            .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill },
+        },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    var owner: Coordination = undefined;
+    try owner.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = tree, .role = .orchestrator },
+    });
+    defer owner.deinit();
+    const plan_id = (try planner.create(owner.planner_db, tree, "s_1", "p", "", &.{
+        .{ .title = "s1", .kind = .code, .who = "yw_step1", .accept = &.{"builds"} },
+        .{ .title = "s2", .kind = .code, .who = "yw_step2" },
+    }, 1000)).ok;
+
+    const ids = [_][]const u8{ "yw_step1", "yw_step2" };
+    for (ids, 1..) |id, n| {
+        var run: run_module.Run = .{
+            .kind = .code,
+            .role = .worker,
+            .plan = plan_id,
+            .step = @intCast(n),
+        };
+        errdefer run.deinit(gpa);
+        try run.set(gpa, "id", id);
+        try run.set(gpa, "parent", "sup:s_1");
+        try run.set(gpa, "task", "work");
+        try run.set(gpa, "wt_path", tree);
+        try run.set(gpa, "wt_base", "main");
+        _ = try host.scheduler.start(run);
+    }
+
+    const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    defer {
+        host.stop.store(true, .release);
+        thread.join();
+    }
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const Case = struct { id: []const u8, plan: i64, args: []const u8 };
+    const cases = [_]Case{
+        // A blocked result validates but is no pass: its step stays open.
+        .{
+            .id = "yw_step2",
+            .plan = plan_id,
+            .args = "{\"status\":\"blocked\",\"summary\":\"x\"}",
+        },
+        .{
+            .id = "yw_step1",
+            .plan = plan_id,
+            .args = "{\"status\":\"pass\",\"checks\":[\"make exit 0\"]}",
+        },
+    };
+    for (cases) |case| {
+        var coord: Coordination = undefined;
+        try coord.open(gpa, io, system_clock.clock(), .{
+            .project_db = project_db,
+            .planner_db = planner_db,
+            .caller = .{
+                .id = case.id,
+                .session = "s_1",
+                .cwd = tree,
+                .role = .worker,
+                .plan = case.plan,
+            },
+            .reply_timeout_ms = 10_000,
+        });
+        defer coord.deinit();
+        const helpers = coord.helpers();
+        const res = try helpers.call(helpers.context, arena, .done, case.args, &stop, null);
+        try testing.expect(!res.failed);
+    }
+
+    // The pass closed step 1 and passed its criterion; the plan and its step records stay.
+    const after = (try planner.load(owner.planner_db, arena, plan_id)) orelse
+        return error.TestPlanMissing;
+    try testing.expectEqual(@as(usize, 2), after.steps.len);
+    try testing.expectEqual(planner.StepState.done, after.steps[0].state);
+    try testing.expectEqual(@as(?bool, true), after.steps[0].criteria[0].pass);
+    try testing.expect(after.steps[1].state != .done);
+}

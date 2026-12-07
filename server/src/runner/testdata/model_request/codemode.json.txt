@@ -166,24 +166,22 @@ code{task=[=[<goal, scope, check, report>\nEvidence: <path:lines: what they show
 <why>\" only for a task with no checkout source.\nUse pushed mail; work or end turn. Wait only o
 n explicit user wait or a blocking dependency with no useful work left; no polling. Verify accep
 tance, review and integration before closing a step.\nCoordination (implicit run, plan, step, pa
-rent; a refusal names the fix): plan{title,steps={{title,kind?,accept?,needs?,task?,scout_skip?}
-}} creates and starts the tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. suba
-gent.code|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{name=} -> {run,role,text}
- (inline=true: stage checklist + schema, starts nothing); subagent.list|status|msg|cancel|wait.\
-nworkflow.start (main: async, its end comes as mail)|run (orchestrator)|resume|patch; inline=tru
-e: you run each stage and deliver{} ends it (signature(\"workflow\")).\ndone{status=pass|issues|
-blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a step). deliver
-{verb,status,summary,checks?,result?}: main/oracle/orchestrator ends an inline stage.\nclose{ste
-p,checks=\"claimed\"|{{n=1,pass=true},...}}: the owner closes a step (a check per criterion). re
-view{verdict=approve|changes,text,step?}. Another plan: plan=ID.\nmsg{to?=parent,text,call?,repl
-y?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mai
-l=true}.\nReads: query{from=\"steps\"|\"runs\"|\"mail\"|...}. Also agent.oracle{question,handoff
-}, agent.status{}, decisions, ask_user; checkpoint and rewind act after the script.\nOutcomes: e
-very call and helper takes expect=\"ok\" (default), \"fail\" or \"any\". A failure the script do
-es not read (r.ok, r.exit, check's ok) stops the run before the next call with effects; reads st
-ill run. expect=\"fail\" or \"any\" gives a raising call's error as its value. A call with alway
-s=true runs even after a stop (a restore).","parameters":{"type":"object","properties":{"code":{
-"type":"string","description":"Lua 5.4 code. Write regex, backslashes and multi-line text in lon
-g brackets: [=[usage\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"required":["code"]}
-,"strict":false}],"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypte
-d_content"],"prompt_cache_key":"s_a6684da9e6e5d848","reasoning":{"summary":"auto"}}
+rent; a refusal names the fix): plan{step=N,state=?,brief=?} changes a step; plan{} shows; plan=
+ID: another plan. subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|specialist{nam
+e=} -> {run,role,text} (inline=true: stage checklist + schema, starts nothing); subagent.list|st
+atus|msg|cancel|wait.\nworkflow.start (main: async, its end comes as mail)|run (orchestrator)|re
+sume|patch; inline=true: you run each stage and deliver{} ends it (signature(\"workflow\")).\ndo
+ne{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends; a pass 
+result closes its workflow step. deliver{verb,status,summary,checks?,result?}: main/oracle/orche
+strator ends an inline stage.\nmsg{to?=parent,text,call?,reply?,urgent?} (to an ended own child:
+ resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}.\nReads: query{from=\"steps
+\"|\"runs\"|\"mail\"|...}. Also agent.oracle{question,handoff}, agent.status{}, decisions, ask_u
+ser; checkpoint and rewind act after the script.\nOutcomes: every call and helper takes expect=\
+"ok\" (default), \"fail\" or \"any\". A failure the script does not read (r.ok, r.exit, check's 
+ok) stops the run before the next call with effects; reads still run. expect=\"fail\" or \"any\"
+ gives a raising call's error as its value. A call with always=true runs even after a stop (a re
+store).","parameters":{"type":"object","properties":{"code":{"type":"string","description":"Lua 
+5.4 code. Write regex, backslashes and multi-line text in long brackets: [=[usage\\.input]=]. If
+ the text has ]=], use [==[ and ]==]."}},"required":["code"]},"strict":false}],"tool_choice":"au
+to","parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"prompt_cache_key":"s_a
+6684da9e6e5d848","reasoning":{"summary":"auto"}}

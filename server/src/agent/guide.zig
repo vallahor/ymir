@@ -161,8 +161,8 @@ pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
     .delegate = "If you delegate steps of this plan: one script starts the workers of the steps " ++
         "that can run now, and the turn can end after it; each report arrives as mail, so a " ++
         "status call or a wait returns nothing new. A failed start stops the script before " ++
-        "the next one. Next time the plan goes in the same script: subagent.code takes the id " ++
-        "plan_create returns.",
+        "the next one. Next time the plan goes in the same script: subagent.code takes the " ++
+        "plan id.",
     .tests = "If you will change %s: its tests are in %s. One call reads them with your next " ++
         "reads; read alone later, they cost a round. Reads change nothing.",
     .edits = "If these edits are one change repeated in several files (a call replaced, plus " ++
@@ -677,22 +677,17 @@ fn hint_delegate(guide: *Guide, arena: Allocator, context: Context, calls: []con
         const tool = tool_of(call) orelse continue;
         switch (tool) {
             .subagent => return "",
-            .plan, .worker, .plan_create => {},
+            .plan, .worker => {},
             else => continue,
         }
         const args = parse(arena, call.args) orelse continue;
         const action = action_of(args);
         if (tool == .worker and action == .start) return "";
-        if (tool == .plan_create) {
-            const id = field(args, "plan") orelse continue;
-            if (id != .integer or id.integer <= 0) continue;
-            plan = id.integer;
-        }
         if (call.failed) continue;
         if (tool == .plan and action == .create and call.created_plan > 0) {
             plan = call.created_plan;
         }
-        if (tool == .plan_create or (tool == .plan and action == .create)) {
+        if (tool == .plan and action == .create) {
             created = true;
             steps = array_of(args, "steps");
         }
@@ -1270,7 +1265,6 @@ const Tool = enum {
     worker,
     plan,
     codemode,
-    plan_create,
     subagent,
 };
 
@@ -2399,8 +2393,8 @@ test "guide hint reference delegate" {
         "one script starts the workers of the steps " ++
         "that can run now, and the turn can end after it; each report arrives as mail, so a " ++
         "status call or a wait returns nothing new. A failed start stops the script before " ++
-        "the next one. Next time the plan goes in the same script: subagent.code takes the id " ++
-        "plan_create returns.";
+        "the next one. Next time the plan goes in the same script: subagent.code takes the " ++
+        "plan id.";
     try testing.expectEqualStrings(
         prefix ++
             "\ntext(subagent.code{task=[=[<the brief of step 1>]=], plan=912, step=1, " ++

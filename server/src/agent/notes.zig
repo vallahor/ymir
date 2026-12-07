@@ -167,7 +167,6 @@ pub const Pattern = enum {
     send_wait,
     claim_edit,
     grep_read,
-    step_next,
     read_chain,
 };
 
@@ -182,8 +181,6 @@ pub const PATTERN_TEXT = std.EnumArray(Pattern, []const u8).init(.{
         "tools.edit{path=p,...}; check{paths={p}}",
     .grep_read = "hint: next time in one codemode script: text(around{path=p,pattern=...}) " ++
         "reads each grep hit with context",
-    .step_next = "hint: next time in one codemode script: local s=step_done{step=n}; " ++
-        "then the next step's first call",
     .read_chain = "hint: one read-only call per request costs a round trip each; batch the next " ++
         "reads in one codemode script",
 });
@@ -305,7 +302,6 @@ pub const Chain = struct {
                 return .grep_read;
             return null;
         }
-        if (prev == .plan) return .step_next;
         if (read_only(prev) and read_only(name)) return .read_chain;
         return null;
     }
@@ -582,8 +578,6 @@ test "codemode reference: each direct call pattern hints once" {
             "tools.edit{path=p,...}; check{paths={p}}",
         .grep_read = "hint: next time in one codemode script: text(around{path=p,pattern=...}) " ++
             "reads each grep hit with context",
-        .step_next = "hint: next time in one codemode script: local s=step_done{step=n}; " ++
-            "then the next step's first call",
         .read_chain = "hint: one read-only call per request costs a round trip each; batch the " ++
             "next reads in one codemode script",
     });
@@ -691,7 +685,7 @@ test "codemode reference: each direct call pattern hints once" {
         .{
             .name = "read",
             .args = "{\"path\":\"src/z.odin\"}",
-            .want = hint_text.get(.step_next),
+            .want = "",
         },
         .{
             .name = "plan",
@@ -907,8 +901,6 @@ test "reference contract: pattern hints once per pattern" {
             "tools.edit{path=p,...}; check{paths={p}}",
         .grep_read = "hint: next time in one codemode script: " ++
             "text(around{path=p,pattern=...}) reads each grep hit with context",
-        .step_next = "hint: next time in one codemode script: local s=step_done{step=n}; " ++
-            "then the next step's first call",
         .read_chain = "hint: one read-only call per request costs a round trip each; batch " ++
             "the next reads in one codemode script",
     });
@@ -1020,7 +1012,7 @@ test "reference contract: pattern hints once per pattern" {
         1,
     );
     try testing.expectEqualStrings(
-        expected.get(.step_next),
+        "",
         try reference_hint(&chain2, arena, "read", "{\"path\":\"src/z.odin\"}", "ok", 1),
     );
     _ = try reference_hint(

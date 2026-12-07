@@ -253,8 +253,6 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
             .text = "started yw_new",
             .details_json = "{\"run\":\"yw_new\",\"text\":\"started yw_new\"}",
         },
-        .close => .{ .text = "step 4 closed" },
-        .review => .{ .text = "review approve on step 2" },
         .msg => if (has(args, "\"call\":true"))
             .{ .text = "call #4 sent", .details_json = "{\"id\":4,\"state\":\"delivered\"}" }
         else

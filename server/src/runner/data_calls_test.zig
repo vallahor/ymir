@@ -15,6 +15,11 @@ test {
 const Case = struct { source: []const u8, text: []const u8 };
 
 fn expect_calls(cases: []const Case) !void {
+    // The main session: the cases start runs directly, and a subagent starts nothing.
+    try expect_calls_as(.main, cases);
+}
+
+fn expect_calls_as(role: @import("../workers/tools.zig").Role, cases: []const Case) !void {
     const gpa = testing.allocator;
     var clock: clock_module.FakeClock = .{};
     var tmp = testing.tmpDir(.{});
@@ -30,8 +35,7 @@ fn expect_calls(cases: []const Case) !void {
     try coordination.open(gpa, testing.io, clock.clock(), .{
         .project_db = project_db,
         .planner_db = ":memory:",
-        // An orchestrator: the cases start runs, and a subagent starts nothing.
-        .caller = .{ .id = "yw_data", .session = "s_1", .cwd = "/p", .role = .orchestrator },
+        .caller = .{ .id = "yw_data", .session = "s_1", .cwd = "/p", .role = role },
     });
     defer coordination.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -178,7 +182,7 @@ test "quote refusal: worker refusals quote the action, id, plan and field" {
             .source = "return select(2, pcall(tools.worker, {action='start', task='t', " ++
                 "name='n', scout_skip='k', plan=" ++ LUA_VALUE ++ "}))",
             .text = "worker: plan \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" names no " ++
-                "single plan: pass its number (696 or \"P696\"); plan_create{} returns it",
+                "single plan: pass its number (696 or \"P696\"); plan{} shows it",
         },
         .{
             // 61 bytes or more: the first 60 bytes, here a cut inside the last rune, and "…".
@@ -187,7 +191,7 @@ test "quote refusal: worker refusals quote the action, id, plan and field" {
             .text = "worker: plan \"a\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}" ++
                 "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}" ++
                 "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\\xc3\u{2026}\" names no " ++
-                "single plan: pass its number (696 or \"P696\"); plan_create{} returns it",
+                "single plan: pass its number (696 or \"P696\"); plan{} shows it",
         },
         .{
             .source = "return select(2, pcall(tools.worker, {action='start', task='t', " ++
@@ -221,29 +225,30 @@ const REPORT_FORM_TEXT = "Form: report{status=\"pass\"|\"issues\"|\"blocked\", s
     "issues={\"...\"}, not_checked={\"...\"}}";
 
 test "quote refusal: report quotes the status and the check command" {
-    try expect_calls(&.{
+    // An orchestrator files a result; the main session does not.
+    try expect_calls_as(.orchestrator, &.{
         .{
-            .source = "return select(2, pcall(tools.report, {status=" ++ LUA_VALUE ++
+            .source = "return select(2, pcall(done, {status=" ++ LUA_VALUE ++
                 ", summary='s'}))",
             .text = "[string \"codemode\"]:1: report{}: status \"a\\\"b\\\\c\\x01\\x7f\u{e9}" ++
                 "\u{1f600}\u{fffd}\" is not one of \"pass\", \"issues\" or \"blocked\". " ++
                 REPORT_FORM_TEXT,
         },
         .{
-            .source = "return select(2, pcall(tools.report, {status='pass', summary='s', " ++
+            .source = "return select(2, pcall(done, {status='pass', summary='s', " ++
                 "checks={{cmd=" ++ LUA_VALUE ++ ", exit=1}}}))",
             .text = "report{}: check \"a\\\"b\\\\c\\x01\\x7f\u{e9}\u{1f600}\u{fffd}\" exited 1, " ++
                 "so this is not a pass: fix it and run it again, or report status=\"issues\" " ++
                 "with the failure in issues.",
         },
         .{
-            .source = "return select(2, pcall(tools.report, {status='pass', summary='s', " ++
+            .source = "return select(2, pcall(done, {status='pass', summary='s', " ++
                 "checks={{cmd=" ++ LUA_VALUE ++ ", exit=1.5}}}))",
             .text = "[string \"codemode\"]:1: report{}: check \"a\\\"b\\\\c\\x01\\x7f\u{e9}" ++
                 "\u{1f600}\u{fffd}\": exit 1.5 is not a whole number. " ++ REPORT_FORM_TEXT,
         },
         .{
-            .source = "return select(2, pcall(tools.report, {status='pass', summary='s', " ++
+            .source = "return select(2, pcall(done, {status='pass', summary='s', " ++
                 "checks={{cmd=" ++ LUA_VALUE ++ "}}}))",
             .text = "[string \"codemode\"]:1: report{}: check \"a\\\"b\\\\c\\x01\\x7f\u{e9}" ++
                 "\u{1f600}\u{fffd}\" has no exit: give the exit status you read, as " ++

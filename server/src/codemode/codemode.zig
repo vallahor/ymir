@@ -1876,9 +1876,9 @@ pub fn git_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
 }
 
 /// A coordination helper with effects meets the gate with its real arguments before it runs: the
-/// six coordination verbs as tools.coord{verb, fields}; plan_create, step_done and decision as the
-/// plan tool call they make (tools.plan{action, fields}); the other helpers that act as the tool
-/// of their name. The refusal text, or null when the call may go on.
+/// coordination verbs as tools.coord{verb, fields}; decision as the plan tool call it makes
+/// (tools.plan{action, fields}); the other helpers that act as the tool of their name. The
+/// refusal text, or null when the call may go on.
 fn coordination_refusal(
     ev: *Eval,
     helper: helpers.Helper,
@@ -1887,17 +1887,12 @@ fn coordination_refusal(
     const runner = runner_of(ev);
     const gate = runner.options.gate orelse return null;
     const name: []const u8, const args: []const u8 = switch (helper) {
-        .plan, .close, .review, .msg, .worker => .{
+        .plan, .msg, .worker => .{
             "coord",
             try coord_args(ev.arena, helper, args_json),
         },
-        .plan_create => .{ "plan", try fields_after(ev.arena, "\"action\":\"create\"", args_json) },
-        .step_done => .{
-            "plan",
-            try fields_after(ev.arena, "\"action\":\"step\",\"state\":\"done\"", args_json),
-        },
         .decision => .{ "plan", try fields_after(ev.arena, "\"action\":\"decide\"", args_json) },
-        .subagent, .consult, .done, .report, .deliver, .decide => .{
+        .subagent, .consult, .done, .deliver, .decide => .{
             @tagName(helper), args_json,
         },
         else => return null,
@@ -4964,7 +4959,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         },
     );
     // Keep the receipt of an accepted report even if Lua cannot resume.
-    if (!result.failed and (helper == .done or helper == .report)) {
+    if (!result.failed and helper == .done) {
         runner.filed = try filed_line(runner.arena, result.details_json);
     }
     // Stop after accounting for the admitted call; Lua must not catch the timeout.
@@ -4976,7 +4971,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     // A coordination error has no position; a done{} that misses its form (the text ends with
     // the form) names the line of its call.
     if (result.failed) {
-        const form = (helper == .done or helper == .report or helper == .deliver) and
+        const form = (helper == .done or helper == .deliver) and
             std.mem.find(u8, result.text, " Form: ") != null;
         return if (form) eval.throw_at_caller(ev, result.text) else eval.throw(ev, result.text);
     }
@@ -4986,8 +4981,8 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         runner.arena,
         try runner.arena.dupe(u8, result.text),
     );
-    if (helper == .done or helper == .report or helper == .deliver) {
-        // The result table; tostring gives its line, as the reference marks done{} and report{}.
+    if (helper == .done or helper == .deliver) {
+        // The result table; tostring gives its line, as the reference marks done{}.
         const details = try json.decode(
             ev,
             try value.str_copy(&ev.o, ev.arena, result.details_json),
@@ -5052,27 +5047,15 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         return lib.ret1(ev, try helpers.worker_look_result(ev, details));
     }
     switch (helper) {
-        .plan_create, .decision, .step_done => {
+        .decision => {
             const details = if (result.details_json.len > 0)
                 try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json))
             else
                 NIL;
-            const first = if (helper == .step_done) details else if (details.kind == .table)
-                value.raw_get_str(&ev.o, details.u.t, switch (helper) {
-                    .plan_create => "plan",
-                    .decision => "decision",
-                    else => unreachable,
-                })
+            const first = if (details.kind == .table)
+                value.raw_get_str(&ev.o, details.u.t, "decision")
             else
                 NIL;
-            // Keep the created plan's id with its steps for the guide's delegation hint.
-            if (helper == .plan_create and first.kind == .int and fields.kind == .table) {
-                const note = try value.new_table(&ev.o, ev.arena, 0, .object);
-                try value.raw_set_str(&ev.o, ev.arena, note, "plan", first);
-                try value.raw_set_str(&ev.o, ev.arena, note, "steps", value.raw_get_str(&ev.o, fields.u.t, "steps"));
-                const note_json = try json.encode(ev, &.{value.table_value(note)});
-                try amend_record(ev, 0, name, note_json, result.text, false);
-            }
             return lib.ret2(ev, first, try value.str_copy(&ev.o, ev.arena, result.text));
         },
         else => {},
@@ -5110,8 +5093,6 @@ fn textual(helper: helpers.Helper) bool {
     return switch (helper) {
         .plan,
         .subagent,
-        .close,
-        .review,
         .msg,
         .worker,
         .db,
@@ -7399,7 +7380,7 @@ test "codemode: an accepted report keeps its receipt after the deadline" {
             deadline_ms: ?i64,
         ) Allocator.Error!Result {
             const fixture: *@This() = @ptrCast(@alignCast(context));
-            if (helper != .report or deadline_ms != timeout_ms or fixture.now_ms >= timeout_ms) {
+            if (helper != .done or deadline_ms != timeout_ms or fixture.now_ms >= timeout_ms) {
                 return .{ .text = "unexpected owner call", .failed = true };
             }
             fixture.reports += 1;
@@ -7446,7 +7427,7 @@ test "codemode: an accepted report keeps its receipt after the deadline" {
         .start = Fixture.start,
         .wait = Fixture.wait,
     } },
-        \\pcall(report, {status="issues", summary="s"})
+        \\pcall(done, {status="issues", summary="s"})
         \\text("resumed " .. "Lua")
         \\tools.write{path="later.txt", content="not written"}
         \\store("later", true)

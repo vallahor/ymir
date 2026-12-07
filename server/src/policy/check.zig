@@ -223,9 +223,7 @@ const WorkflowVerb = enum { start, run, @"resume", patch };
 
 /// The plan verb of each other plan tool.
 const PLAN_VERBS = std.StaticStringMap([]const u8).initComptime(.{
-    .{ "close", "close" },     .{ "review", "review" },      .{ "decide", "decide" },
-    .{ "decision", "decide" }, .{ "done", "done" },          .{ "report", "done" },
-    .{ "step_done", "close" }, .{ "plan_create", "create" },
+    .{ "decide", "decide" }, .{ "decision", "decide" }, .{ "done", "done" },
 });
 
 /// Whether `tool` runs shell commands (its class is bash).
@@ -234,7 +232,7 @@ pub fn is_bash(tool: []const u8) bool {
 }
 
 const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
-    .{ "ask_user", .free },         .{ "skill", .free },       .{ "db_query", .free },
+    .{ "ask_user", .free },         .{ "skill", .free },           .{ "db_query", .free },
     .{
         "lesson_store",
         .free,
@@ -244,7 +242,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "lessons",
         .free,
     },
-    .{ "search_index", .free },     .{ "claim", .free },       .{ "store", .free },
+    .{ "search_index", .free },     .{ "claim", .free },           .{ "store", .free },
     .{ "load", .free },             .{ "pick", .free },
     .{
         "json",
@@ -255,10 +253,10 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "tests",
         .free,
     },
-    .{ "gate", .free },             .{ "steps", .free },       .{ "headless", .free },
+    .{ "gate", .free },             .{ "steps", .free },           .{ "headless", .free },
     .{ "test_run", .free },         .{ "query", .free },
     // The outline receiver admits every candidate through the search read scope.
-          .{ "code_outline", .free },
+              .{ "code_outline", .free },
     // The checker asks the gate for each path, command and formatter write.
     .{ "check", .free },
     .{
@@ -270,7 +268,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "wait_for",
         .free,
     },
-    .{ "procs", .free },            .{ "me", .free },          .{ "parent", .free },
+    .{ "procs", .free },            .{ "me", .free },              .{ "parent", .free },
     .{ "children", .free },         .{ "siblings", .free },
     .{
         "checkpoint",
@@ -286,7 +284,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "grep",
         .read,
     },
-    .{ "find", .read },             .{ "ls", .read },          .{ "scout", .read },
+    .{ "find", .read },             .{ "ls", .read },              .{ "scout", .read },
     .{ "lsp", .read },
     .{
         "read_lines",
@@ -297,7 +295,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "region",
         .read,
     },
-    .{ "refs", .read },             .{ "where", .read },       .{ "search", .read },
+    .{ "refs", .read },             .{ "where", .read },           .{ "search", .read },
     .{ "tail", .read },
     .{
         "read_all",
@@ -308,27 +306,13 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "replace_all",
         .write,
     },
-    .{ "powershell", .powershell }, .{ "bash", .bash },        .{ "git", .git },
-    .{ "git_data", .git },          .{ "git_state", .git },    .{ "msg", .msg },
-    .{ "plan", .plan },
-    .{
-        "close",
-        .plan_verb,
-    },
-    .{ "review", .plan_verb },
-    .{
-        "decide",
-        .plan_verb,
-    },
-    .{ "done", .plan_verb },        .{ "report", .plan_verb }, .{ "step_done", .plan_verb },
-    .{ "decision", .plan_verb },
-    .{
-        "plan_create",
-        .plan_verb,
-    },
-    .{ "worker", .worker },         .{ "subagent", .start },   .{ "consult", .consult },
-    .{ "approval", .free },         .{ "proc_stack", .free },  .{ "worker_look", .look },
-    .{ "reload_settings", .free },  .{ "read_link", .free },   .{ "workflow", .workflow },
+    .{ "powershell", .powershell }, .{ "bash", .bash },            .{ "git", .git },
+    .{ "git_data", .git },          .{ "git_state", .git },        .{ "msg", .msg },
+    .{ "plan", .plan },             .{ "decide", .plan_verb },     .{ "done", .plan_verb },
+    .{ "decision", .plan_verb },    .{ "worker", .worker },        .{ "subagent", .start },
+    .{ "consult", .consult },       .{ "approval", .free },        .{ "proc_stack", .free },
+    .{ "worker_look", .look },      .{ "reload_settings", .free }, .{ "read_link", .free },
+    .{ "workflow", .workflow },
 });
 
 /// The actions of a call; or why the call is refused before any rule (an unknown tool,
@@ -865,7 +849,7 @@ const TOO_MANY_ACTIONS: Refusal = .{
 };
 
 /// The verbs of the coord tool: each acts as the helper of the same name.
-pub const CoordVerb = enum { plan, start, close, review, msg, worker };
+pub const CoordVerb = enum { plan, start, msg, worker };
 
 /// The actions of a coord call: those of the helper its verb names, by the verb only. An
 /// `action` field does not count: the helper that runs ignores it. A call with no known verb
@@ -884,7 +868,6 @@ fn coord_actions(arena: std.mem.Allocator, policy: *const Policy, call: Call) Er
     const class: ToolClass = switch (verb) {
         .plan => .plan,
         .start => .start,
-        .close, .review => .plan_verb,
         .msg => .msg,
         .worker => .worker,
     };
@@ -3879,8 +3862,6 @@ test "coordination actions: each tool and helper gives the actions of its effect
             .args = "{\"role\":\"worker\",\"task\":\"x\",\"model\":\"m2\",\"worktree\":false}",
             .actions = "spawn worker model=m2 worktree=no;",
         },
-        .{ .tool = "close", .args = "{\"step\":1}", .actions = "plan close;" },
-        .{ .tool = "review", .args = "{\"verdict\":\"approve\"}", .actions = "plan review;" },
         .{ .tool = "msg", .args = "{\"text\":\"x\"}", .actions = "msg supervisor;" },
         .{ .tool = "msg", .args = "{\"reply\":3,\"text\":\"x\"}", .actions = "" },
         .{
@@ -3965,8 +3946,6 @@ test "coordination actions: coord gives the actions of the helper its verb names
                 "spawn worker model=main-model worktree=no;",
             .runs = &in_tree,
         },
-        .{ .args = "{\"verb\":\"close\",\"step\":1}", .actions = "plan close;" },
-        .{ .args = "{\"verb\":\"review\",\"verdict\":\"approve\"}", .actions = "plan review;" },
         .{ .args = "{\"verb\":\"msg\",\"text\":\"x\"}", .actions = "msg supervisor;" },
         .{
             .args = "{\"verb\":\"msg\",\"to\":[\"a\",\"b\"],\"text\":\"x\"}",
@@ -4049,12 +4028,6 @@ test "coordination actions: a helper call is checked by the helper it is, whatev
             .tool = "subagent",
             .args = "{\"action\":\"status\",\"role\":\"worker\",\"task\":\"x\",\"model\":\"m2\",\"worktree\":false}",
             .actions = "spawn worker model=m2 worktree=no;",
-        },
-        .{ .tool = "close", .args = "{\"action\":\"show\",\"step\":1}", .actions = "plan close;" },
-        .{
-            .tool = "review",
-            .args = "{\"action\":\"show\",\"verdict\":\"approve\"}",
-            .actions = "plan review;",
         },
         .{
             .tool = "msg",

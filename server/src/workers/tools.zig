@@ -89,8 +89,6 @@ policy: ?policy_layers.ChainSource = null,
 pub const Name = enum {
     subagent,
     plan,
-    close,
-    review,
     msg,
     wait,
     consult,
@@ -334,24 +332,6 @@ pub const TOOLS = [_]Tool{
         .strict = true,
     },
     .{
-        .name = "close",
-        .listed = false,
-        .description = "Close a step with one check per criterion.",
-        .schema_json = schema_of(Coordinator.CloseArgs),
-        .effect = .agents,
-        .fields = &.{ "step", "checks" },
-        .strict = true,
-    },
-    .{
-        .name = "review",
-        .listed = false,
-        .description = "Write a review verdict on a step.",
-        .schema_json = schema_of(Coordinator.ReviewArgs),
-        .effect = .agents,
-        .fields = &.{ "verdict", "text", "step" },
-        .strict = true,
-    },
-    .{
         .name = "msg",
         .description = MSG_DESCRIPTION,
         .schema_json = MSG_SCHEMA,
@@ -531,10 +511,10 @@ pub const TOOLS = [_]Tool{
 };
 
 /// The data side of the coordination helpers: the verb names the helper that serves the call.
-pub const COORD_DESCRIPTION = "Data side of the plan{}, start{}, close{}, review{}, msg{} and " ++
-    "worker{} helpers: JSON with text. Use the helpers.";
+pub const COORD_DESCRIPTION = "Data side of the plan{}, start{}, msg{} and worker{} helpers: " ++
+    "JSON with text. Use the helpers.";
 pub const COORD_SCHEMA = "{\"type\":\"object\",\"required\":[\"verb\"],\"properties\":{\"verb\":" ++
-    "{\"type\":\"string\",\"enum\":[\"plan\",\"start\",\"close\",\"review\",\"msg\",\"worker\"]}}}";
+    "{\"type\":\"string\",\"enum\":[\"plan\",\"start\",\"msg\",\"worker\"]}}}";
 
 const PROC_STACK_DESCRIPTION =
     "Data side of the stacks{} helper: the stack of a running process this agent started," ++
@@ -861,8 +841,6 @@ fn dispatch(
             coordinator.refuse(arena, "{s}", .{problem})
         else
             coordinator.plan(arena, try parse(PlanArgs, arena, args_json)),
-        .close => coordinator.close(arena, try parse(CloseArgs, arena, args_json)),
-        .review => coordinator.review(arena, try parse(ReviewArgs, arena, args_json)),
         .msg => coordinator.dispatch_msg(arena, args_json),
         .wait => coordinator.wait(arena, args_json),
         .query => query_module.run(
@@ -958,8 +936,6 @@ fn route_call(name: Name) ?route_module.CoordCall {
     return switch (name) {
         .workflow => .workflow,
         .plan => .plan,
-        .close => .close,
-        .review => .review,
         .msg => .msg,
         .wait => .wait,
         .consult => .consult,
@@ -2264,17 +2240,13 @@ fn step_task(
     step.state = .active;
     step.who = id;
     var out: std.Io.Writer.Allocating = .init(arena);
-    const done_rule = if (step.criteria.len > 0)
-        " (its criteria: after another agent checked them)"
-    else
-        " when your work and its checks pass (no criteria: no other agent's check is needed)";
     const done_hint = result_module.step_done_hint(kind);
     out.writer.print("{s}\n\nYou work on step {d} of plan P{d}. End your work with " ++
         "{s} in codemode (status=\"blocked\" with the reason when " ++
-        "you cannot go on); the plan's owner closes the step with close{{step={d}}}{s}. Your " ++
+        "you cannot go on); the host closes the step when that result validates as pass. Your " ++
         "final answer becomes the step's report: say what you did, the files and the gate " ++
         "there. Ask the worker of a step yours uses with msg{{to=...}}; plan{{plan={d}}} shows " ++
-        "the plan.\n", .{ task, n, plan_id, done_hint, n, done_rule, plan_id }) catch
+        "the plan.\n", .{ task, n, plan_id, done_hint, plan_id }) catch
         return error.OutOfMemory;
     planner.write_outline_of(&out.writer, current, n) catch return error.OutOfMemory;
     out.writer.writeByte('\n') catch return error.OutOfMemory;
@@ -2361,9 +2333,9 @@ fn reviewer_task(
     const verdict_plan = if (for_step >= 1) for_plan else target_plan;
     const verdict_step = if (for_step >= 1) for_step else target_step;
     if (verdict_plan == 0 or verdict_step < 1) return arena.print("{s}\n\nWhat you review is " ++
-        "on no plan step. Record your verdict on your run in codemode: review{{verdict=" ++
-        "\"approve\",text=\"all checks passed\"}} — or verdict=\"changes\" with what failed " ++
-        "(no plan or step).", .{task});
+        "on no plan step. End your review in codemode: done{{status=\"pass\",summary=" ++
+        "\"all checks passed\",verdict=\"approve\"}} — or verdict=\"changes\" with " ++
+        "blockers={{{{path,line,why}}}}.", .{task});
     var shown_plan = target_plan;
     const shown = shown: {
         if (try planner.load(coordinator.planner_db, arena, target_plan)) |of| {
@@ -2385,12 +2357,12 @@ fn reviewer_task(
     }
     out.writer.writeAll(":\n") catch return error.OutOfMemory;
     planner.write_step_delivery(&out.writer, shown) catch return error.OutOfMemory;
-    out.writer.print("\nRecord your verdict in codemode: review{{plan={d},step={d}," ++
-        "verdict=\"approve\",text=\"all checks passed\"}} — or verdict=\"changes\" with what " ++
-        "failed. If the step has acceptance criteria, also write checks={{{{n,pass,note}}}} " ++
-        "with tools.plan{{action=\"step\",plan={d},step={d},checks=...}}. An approve does not " ++
-        "close the step: its owner closes it.", .{
-        verdict_plan, verdict_step, verdict_plan, verdict_step,
+    out.writer.print("\nEnd your review in codemode: done{{status=\"pass\",summary=" ++
+        "\"all checks passed\",verdict=\"approve\"}} — or verdict=\"changes\" with " ++
+        "blockers={{{{path,line,why}}}}. If the step has acceptance criteria, also write " ++
+        "checks={{{{n,pass,note}}}} with tools.plan{{action=\"step\",plan={d},step={d}," ++
+        "checks=...}}. An approve does not close the step.", .{
+        verdict_plan, verdict_step,
     }) catch return error.OutOfMemory;
     return out.written();
 }
@@ -3111,34 +3083,6 @@ fn start_steps(
     };
 }
 
-const CloseArgs = struct { step: u32, checks: []const CheckArg = &.{} };
-
-fn close(coordinator: *Coordinator, arena: Allocator, args: CloseArgs) CallError!Result {
-    const id = coordinator.caller.plan;
-    if (id == 0) return coordinator.refuse(arena, "close needs a plan", .{});
-    const checks = try arena.alloc(planner.Check, args.checks.len);
-    for (args.checks, checks) |in, *out| out.* = .{ .k = in.n, .pass = in.pass, .note = in.note };
-    return coordinator.change_step(arena, id, args.step, .{
-        .state = .done,
-        .checks = checks,
-        .checker = coordinator.caller.id,
-        .owner = true,
-    }, coordinator.clock.wall_ms());
-}
-
-/// `plan`: the plan the caller named; 0: its own plan.
-const ReviewArgs = struct { verdict: []const u8, text: []const u8, step: u32 = 0, plan: i64 = 0 };
-
-/// A review entry on a step of the caller's plan.
-fn review(coordinator: *Coordinator, arena: Allocator, args: ReviewArgs) CallError!Result {
-    const verdict = std.meta.stringToEnum(planner.Verdict, args.verdict) orelse
-        return coordinator.refuse(arena, "verdict is approve or changes", .{});
-    if (verdict == .none) return coordinator.refuse(arena, "verdict is approve or changes", .{});
-    const id = coordinator.caller.plan;
-    const named = args.plan != 0;
-    return coordinator.plan_entry(arena, id, args.step, .review, verdict, args.text, named);
-}
-
 /// An entry on step `n` of plan `id`: one short line says what was saved. A review by any run
 /// but a reviewer is stored as its own review. A text above the entry limit is cut, not
 /// refused. `plan_named`: the caller gave the plan's number, so a step that does not exist
@@ -3205,8 +3149,8 @@ fn plan_entry(
         try out.writer.print(" as {s}: no reviewer run (of=) recorded it.", .{author});
     }
     if (try coordinator.entry_claims_done(arena, id, n, who, text)) {
-        try out.writer.print("\nAn entry records text; it does not close the step. Close it " ++
-            "with step_done{{step={d}}}.", .{n});
+        try out.writer.writeAll("\nAn entry records text; it does not close the step. The " ++
+            "host closes it from the child's typed done{} result.");
     }
     return .{ .text = out.written() };
 }

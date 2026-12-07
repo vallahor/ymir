@@ -1744,9 +1744,9 @@ test "codemode: parallel is an unknown name: a call gives the unknown-name resul
             "no code ran: the check before the run found it\nhint: there is no parallel: the " ++
             "helpers are text, print, store, load, around, outline, region, refs, where, " ++
             "claim, check, tests, headless, steps, gate, git, git_data, stacks, tail, " ++
-            "wait_for, procs, search, wait_mail, wait_workers, plan_create, " ++
-            "decision, step_done, me, parent, children, siblings, workers, worker_activity, " ++
-            "brief_of, report, db, query, transcript, read_all, read_json, jsonl, lines, " ++
+            "wait_for, procs, search, wait_mail, wait_workers, decision, me, parent, children, " ++
+            "siblings, workers, worker_activity, brief_of, db, query, transcript, read_all, " ++
+            "read_json, jsonl, lines, " ++
             "replace_all, edit_files, signature, outcome, await, fmt; tools.NAME{...} calls a " ++
             "tool (ALL_TOOLS lists them).\n" ++
             ">    1 | parallel({function() return tools.read{path=\"a\"} end})",
@@ -6088,14 +6088,51 @@ test "reviewer policy N1: allowlist ignores lane worktree checks.json" {
 }
 
 test "prerun: start{} refuses with removed and names subagent.code, no effect" {
-    var r: Run = .init();
-    defer r.deinit();
-    try r.go("tools.write{path='a', content='b'}\nstart{task='x'}", r.opts());
-    try testing.expect(r.result.failed);
-    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
-    try testing.expect(std.mem.find(u8, r.result.text, "start{} is removed") != null);
-    try testing.expect(std.mem.find(u8, r.result.text, "subagent.code{task=...}") != null);
-    try testing.expect(std.mem.find(u8, r.result.text, "workflow.start{...}") != null);
+    const cases = [_]struct { script: []const u8, want: []const u8 }{
+        .{
+            .script = "start{task='x'}",
+            .want = "start{} is removed. One lane: subagent.code{task=...}. " ++
+                "Several steps: workflow.start{...}.",
+        },
+        .{
+            .script = "plan_create{title='t', steps={{title='a'}}}",
+            .want = "plan_create{} is removed. Several steps: workflow.start{...} (main) " ++
+                "or workflow.run{...} (orchestrator).",
+        },
+        .{
+            .script = "close{step=1}",
+            .want = "close{} is removed. The host closes a workflow step " ++
+                "from the child's typed done{} result.",
+        },
+        .{
+            .script = "step_done{step=1}",
+            .want = "step_done{} is removed. The host closes a workflow step " ++
+                "from the child's typed done{} result.",
+        },
+        .{
+            .script = "review{verdict='approve', text='ok'}",
+            .want = "review{} is removed. A reviewer ends with " ++
+                "done{verdict=..., blockers=..., notes=...}.",
+        },
+        .{
+            .script = "tools.report{status='pass'}",
+            .want = "report{} is removed. Use done{...}.",
+        },
+    };
+    for (cases) |case| {
+        var r: Run = .init();
+        defer r.deinit();
+        const script = try std.mem.concat(
+            testing.allocator,
+            u8,
+            &.{ "tools.write{path='a', content='b'}\n", case.script },
+        );
+        defer testing.allocator.free(script);
+        try r.go(script, r.opts());
+        try testing.expect(r.result.failed);
+        try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+        try testing.expect(std.mem.find(u8, r.result.text, case.want) != null);
+    }
 }
 
 test "prerun: worker_start{} refuses with removed and names subagent.code, no effect" {
