@@ -2,7 +2,6 @@
 # CLASS is one of: script-timing, real-resource, product-defect, load.
 # A gap of this GUI against the reference scripts is not a bug: each line names the missing part.
 real_approval: 2026-11-22 real-resource: the fake provider has no --rules (the model's write call)
-real_reconnect: 2026-11-22 product-defect: right pane: no host strip and no Restart host flow
 audit_usage_weekly_only: 2026-12-04 product-defect: audit: F3b (ui-audit-1204.md): an idle 0 % 5h window with no reset draws "5-hour limit" (line 10)
 a11y_keys_commits: 2026-11-22 product-defect: right pane: no git branches view: does not draw "=main" (line 4)
 a11y_keys_menus: 2026-12-03 script-timing: workers fixture runs; fails at line 9: still drawn after 5000 ms
@@ -17,7 +16,6 @@ code_blocks: 2026-11-22 product-defect: drawn 1 times, want none (line 18)
 code_run: 2026-11-22 product-defect: does not draw "<Play>" (line 11)
 complete_reference_chip: 2026-12-03 product-defect: Cite in Main inserts the raw text "@worker:yw_…" in the composer, with no reference chip: does not draw "supervisor" (line 12)
 context_reduction_estimates: 2026-11-22 product-defect: does not draw "History summarized · ~145,123 → ~98,765 tokens" (line 7)
-dial: 2026-11-22 product-defect: does not draw "Balanced ▾" (line 6)
 diff_copy: 2026-11-22 product-defect: does not draw "a.txt" (line 18)
 diff_files: 2026-11-22 product-defect: does not draw "a.txt" (line 18)
 diff_select: 2026-11-22 product-defect: does not draw "a.txt" (line 20)
@@ -33,10 +31,7 @@ mic: 2026-11-22 product-defect: voice input: does not draw "<Mic>" (line 8)
 mic_field: 2026-11-22 product-defect: timeline: no ask_user card (Other row, line 15)
 mic_spacing: 2026-11-22 product-defect: voice input: does not draw "<Mic>" (line 6)
 microui_planner: 2026-12-03 product-defect: a hover on a transcript link shows no link target: does not draw "https://example.invalid/microui-covered-link" (line 11)
-more_payload: 2026-11-22 real-resource: UnknownCommandType agent (line 9)
-more_profiler: 2026-12-03 real-resource: workers fixture runs; fails at line 6: not drawn: "Measure the session" #1; needs a profiler fixture: the host fixture has no data for the reference's more_profiler.sh
 notice_batch: 2026-11-22 product-defect: does not draw "yw_one · Message → me" (line 5)
-offline_baseline: 2026-11-22 real-resource: needs host state: grammars
 oracle: 2026-12-04 real-resource: the headless runner has no agent-oracle command (line 13)
 oracle_ends: 2026-12-04 product-defect: an oracle event sends no get_messages: the app sent no get_messages in 3000 ms (line 6)
 out_links: 2026-11-22 product-defect: timeline: the tool row of a command: does not draw "=make" (line 19)
@@ -45,9 +40,6 @@ panel_keep_worker: 2026-12-03 product-defect: workers fixture runs; fails at lin
 plan_running: 2026-12-03 product-defect: planner fixture runs; fails at line 15: not drawn: "The grammar lives in parse.odin" #1; needs plan summary, brief and session on the wire and in the plan views (HF WIP a51e341f, dropped)
 plan_tab: 2026-12-03 product-defect: planner fixture runs; fails at line 24: not drawn: "Two workers split it" #1; needs plan summary, brief and session on the wire and in the plan views (HF WIP a51e341f, dropped)
 plugins_client: 2026-11-22 product-defect: menus: no client plugins in the palette: does not draw "A client-only palette callback" (line 6)
-pr_detail: 2026-12-04 product-defect: the "+" launcher has no Pull request view (it lists Diff, Files, Plan, Terminal, Image, /btw): does not draw "=Pull request" (line 6)
-pr_error: 2026-12-04 product-defect: the "+" launcher has no Pull request view (it lists Diff, Files, Plan, Terminal, Image, /btw): does not draw "=Pull request" (line 5)
-pr_none: 2026-12-04 product-defect: the "+" launcher has no Pull request view (it lists Diff, Files, Plan, Terminal, Image, /btw): does not draw "=Pull request" (line 5)
 providers: 2026-12-03 product-defect: Settings → Providers stays at "Loading…": does not draw "=Add a provider" (line 8)
 qa2_bg_events: 2026-11-22 product-defect: timeline: no ask_user card (=Block, line 20)
 qa2_narrow: 2026-11-22 product-defect: sidebar: no search field: does not draw "Search" (line 7)
@@ -80,7 +72,6 @@ vis2_agent_signal: 2026-11-22 product-defect: does not draw "The agent was stopp
 vis2_worker_result: 2026-12-03 product-defect: a running acp_delegate run gets no sidebar row and no tab: does not draw "=Unnamed worker" (line 22)
 vis_working_holds: 2026-11-22 product-defect: does not draw "error: 529 overloaded_error" (line 14)
 wave1_files_btns: 2026-11-22 product-defect: right pane: no Files view: does not draw "=README.md" (line 6)
-wave1_pr_btns: 2026-12-04 product-defect: the "+" launcher has no Pull request view (it lists Diff, Files, Plan, Terminal, Image, /btw): does not draw "=Pull request" (line 6)
 wave3_end_shortcuts: 2026-11-22 product-defect: sidebar: the session context menu: does not draw "=End session" (line 9)
 wave3_order: 2026-11-22 product-defect: the session … menu: does not draw "<Ellipsis>" (line 8)
 worker_assigned_plan: 2026-12-03 product-defect: the worker tab opens on a click; a hover on a plan step in the planner card shows no step card: does not draw "Preserve existing entries" (line 16)
@@ -100,8 +91,6 @@ worker_shared_diff_source: 2026-12-03 product-defect: workers fixture runs; fail
 worker_stats: 2026-12-03 product-defect: the sidebar hover card shows "claude-sonnet-4-6:high · reported $0.42 · 12k in / 1.1k out" with no ctx, and the status row draws "{model}" as raw text: does not draw "claude-sonnet-4-6 · reported $0.42 · ctx 8%" (line 22)
 worker_truthful_progress: 2026-12-03 product-defect: the sidebar hover card of a worker has no assigned step line: does not draw "Assigned step 2: done" (line 7)
 worker_waiting_status: 2026-12-03 product-defect: workers fixture runs; fails at line 12: not drawn: "Parent plan P1 · scope unknown" #1; needs the plan session and scope on the wire (HF WIP a51e341f, dropped)
-workers: 2026-12-03 product-defect: the app sends no /ymir-workers prompt at start: the app sent no prompt in 5000 ms (line 4)
 workers_cleanup: 2026-12-03 product-defect: a running acp_delegate run gets no sidebar row and no tab: does not draw "=Unnamed worker" (line 25)
-workers_near: 2026-12-03 product-defect: workers fixture runs; fails at line 5: the app sent no prompt in 5000 ms
 wrap_lines: 2026-12-03 product-defect: a selection drag held at the right edge of a tool output does not scroll the box: the clipboard ends at the visible edge (line 57)
 ymir_worker_model: 2026-12-03 product-defect: the worker's Change model… menu lists the models but has no "provider/id" footer with Apply: does not draw "openai/gpt-5" (line 16)
