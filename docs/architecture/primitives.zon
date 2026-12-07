@@ -27,7 +27,7 @@
             .skill = .zig_lang,
             .test_filter = "host",
             .code = .{ "server/src/host/", "server/src/loop/" },
-            .docs = .{ "docs/how-ymir-works.md" },
+            .docs = .{"docs/how-ymir-works.md"},
         },
         .{
             .id = "agent_turn",
@@ -37,8 +37,8 @@
             .review = .none,
             .skill = .zig_lang,
             .test_filter = "agent",
-            .code = .{ "server/src/agent/" },
-            .docs = .{ "docs/how-ymir-works.md" },
+            .code = .{"server/src/agent/"},
+            .docs = .{"docs/how-ymir-works.md"},
         },
         .{
             .id = "runner",
@@ -48,8 +48,8 @@
             .review = .none,
             .skill = .zig_lang,
             .test_filter = "runner",
-            .code = .{ "server/src/runner/" },
-            .docs = .{ "docs/how-ymir-works.md" },
+            .code = .{"server/src/runner/"},
+            .docs = .{"docs/how-ymir-works.md"},
         },
         .{
             .id = "session_store",
@@ -60,7 +60,7 @@
             .skill = .zig_lang,
             .test_filter = "store",
             .code = .{ "server/src/session/", "server/src/store/" },
-            .docs = .{ "docs/privacy.md" },
+            .docs = .{"docs/privacy.md"},
         },
         .{
             .id = "settings_spend",
@@ -71,7 +71,7 @@
             .skill = .zig_lang,
             .test_filter = "settings",
             .code = .{ "server/src/settings/", "server/src/spend/" },
-            .docs = .{ "docs/configuration.md" },
+            .docs = .{"docs/configuration.md"},
         },
         .{
             .id = "providers",
@@ -82,7 +82,7 @@
             .skill = .zig_lang,
             .test_filter = "provider",
             .code = .{ "server/src/providers/", "server/src/backend/" },
-            .docs = .{ "docs/providers.md" },
+            .docs = .{"docs/providers.md"},
         },
         .{
             .id = "server_cli",
@@ -103,7 +103,7 @@
             .review = .policy,
             .skill = .zig_lang,
             .test_filter = "store",
-            .code = .{ "shared/" },
+            .code = .{"shared/"},
             .docs = .{ "docs/security.md", "docs/privacy.md" },
         },
 
@@ -137,7 +137,7 @@
                 "server/src/git/",
                 "server/src/regex/",
             },
-            .docs = .{ "docs/how-ymir-works.md" },
+            .docs = .{"docs/how-ymir-works.md"},
         },
         .{
             .id = "plugins_mcp",
@@ -164,7 +164,7 @@
                 "server/src/process/",
                 "server/src/platform/",
             },
-            .docs = .{ "docs/security.md" },
+            .docs = .{"docs/security.md"},
         },
 
         // --- Server coordination & wire --------------------------------------
@@ -187,8 +187,8 @@
             .review = .policy,
             .skill = .zig_lang,
             .test_filter = "workflow",
-            .code = .{ "server/src/workflow/" },
-            .docs = .{ "docs/workers.md" },
+            .code = .{"server/src/workflow/"},
+            .docs = .{"docs/workers.md"},
         },
         .{
             .id = "wire_server",
@@ -198,8 +198,8 @@
             .review = .policy,
             .skill = .zig_lang,
             .test_filter = "wire",
-            .code = .{ "server/src/wire/" },
-            .docs = .{ "docs/wire.md" },
+            .code = .{"server/src/wire/"},
+            .docs = .{"docs/wire.md"},
         },
 
         // --- Shared UI -------------------------------------------------------
@@ -211,7 +211,7 @@
             .review = .none,
             .skill = .ymir_ui,
             .test_filter = "ymui",
-            .code = .{ "ui/ymui/" },
+            .code = .{"ui/ymui/"},
             .docs = .{ "docs/ymui-elements.md", "docs/ymui-kit.md", "docs/ymui-style-guide.md" },
         },
         .{
@@ -222,8 +222,8 @@
             .review = .none,
             .skill = .zig_lang,
             .test_filter = "client",
-            .code = .{ "ui/client/" },
-            .docs = .{ "docs/wire.md" },
+            .code = .{"ui/client/"},
+            .docs = .{"docs/wire.md"},
         },
         .{
             .id = "app_screens",
@@ -233,7 +233,7 @@
             .review = .none,
             .skill = .ymir_ui,
             .test_filter = "app",
-            .code = .{ "ui/app/" },
+            .code = .{"ui/app/"},
             .docs = .{ "docs/view-state.md", "docs/gui.md" },
         },
 
@@ -246,8 +246,8 @@
             .review = .none,
             .skill = .ymir_ui,
             .test_filter = "gui",
-            .code = .{ "ui/gui/" },
-            .docs = .{ "docs/gui.md" },
+            .code = .{"ui/gui/"},
+            .docs = .{"docs/gui.md"},
         },
         .{
             .id = "tui_client",
@@ -257,8 +257,8 @@
             .review = .none,
             .skill = .ymir_ui,
             .test_filter = "oneshot",
-            .code = .{ "ui/tui/" },
-            .docs = .{ "docs/quickstart.md" },
+            .code = .{"ui/tui/"},
+            .docs = .{"docs/quickstart.md"},
         },
 
         // --- Tooling ---------------------------------------------------------
@@ -281,8 +281,8 @@
             .review = .none,
             .skill = .zig_lang,
             .test_filter = "verify_table",
-            .code = .{ "tools/" },
-            .docs = .{ "docs/bench-verify.md" },
+            .code = .{"tools/"},
+            .docs = .{"docs/bench-verify.md"},
         },
     },
     .invariants = .{
@@ -290,7 +290,7 @@
             .id = "wire_only_clients",
             .summary = "Clients (ui/gui, ui/tui, ui/app, ui/client) never import server code; wire is the sole boundary.",
             .code = .{ "server/src/wire/", "ui/client/" },
-            .docs = .{ "docs/wire.md" },
+            .docs = .{"docs/wire.md"},
         },
         .{
             .id = "single_lua_evaluator",
@@ -302,19 +302,19 @@
             .id = "closed_sets_are_enums",
             .summary = "Closed sets (roles, states, verbs, refusals, methods) stay Zig enums; strings convert only at edges.",
             .code = .{ "server/src/workers/route.zig", "server/src/workers/commitments.zig" },
-            .docs = .{ "AGENTS.md" },
+            .docs = .{"AGENTS.md"},
         },
         .{
             .id = "policy_before_effects",
             .summary = "Policy and route checks run before any file write, shell command, or subagent/workflow spawn.",
             .code = .{ "server/src/policy/", "server/src/workers/route.zig" },
-            .docs = .{ "docs/security.md" },
+            .docs = .{"docs/security.md"},
         },
         .{
             .id = "zig_only_tooling",
             .summary = "Every build, check, gate, release, and bench step is native Zig in build.zig or tools/, never Lua/sh.",
             .code = .{ "build.zig", "tools/" },
-            .docs = .{ "docs/gate.md" },
+            .docs = .{"docs/gate.md"},
         },
     },
 }
