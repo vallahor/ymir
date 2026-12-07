@@ -203,6 +203,7 @@ pub const RunTableLookup = struct {
         const has_row = stmt.step() catch return .err;
         if (!has_row) return .none;
         if (stmt.column_type(0) == .null) return .none;
+        if (stmt.column_type(0) != .text) return .err;
         const raw = stmt.column_text(0);
         if (raw.len == 0) return .none;
         const owned = gpa.dupe(u8, raw) catch return .err;
@@ -220,6 +221,8 @@ pub const GrantError = error{
     TooManyGrants,
     ParentGrantNotFound,
     ParentGrantInactive,
+    NotDirectParent,
+    ParentLookupFailed,
     GrantEscalation,
     GrantCorrupt,
 } || types.ValidationError || types.ParseEnumError || sqlite.Error || Allocator.Error;
@@ -271,8 +274,11 @@ pub fn insert_root_grant(
     if (input.expires_at_ms < 0) return error.InvalidExpiry;
     if (input.now_ms < 0) return error.InvalidTimestamp;
 
+    try db.begin_immediate();
+    errdefer db.rollback();
+
     try enforce_grants_per_run_limit(db, input.principal_id);
-    return insert_grant_row(
+    const grant_id = try insert_grant_row(
         db,
         gpa,
         input.principal_id,
@@ -283,20 +289,28 @@ pub fn insert_root_grant(
         input.granted_by,
         input.now_ms,
     );
+    try db.commit();
+    return grant_id;
 }
 
 /// Delegates a monotonically narrowed grant from `parent_principal_id` to `child_principal_id`.
 ///
-/// Rejects any escalation of hosts, `allow_http`, placements, or TTL, and rejects delegation
-/// from a missing, revoked, or expired parent grant.
+/// Verifies via `parent_lookup` that `parent_principal_id` is the exact direct parent of
+/// `child_principal_id`, rejects any escalation of hosts, `allow_http`, placements, or TTL,
+/// and rejects delegation from a missing, revoked, or expired parent grant.
 pub fn delegate_grant(
     db: sqlite.Db,
     gpa: Allocator,
+    parent_lookup: ParentLookup,
     input: DelegateGrantInput,
 ) GrantError!i64 {
     try validate_principal_id(input.parent_principal_id);
     try validate_principal_id(input.child_principal_id);
-    if (is_root_principal(input.child_principal_id)) return error.InvalidPrincipalId;
+    if (is_root_principal(input.child_principal_id) or
+        parent_lookup.is_root(input.child_principal_id))
+    {
+        return error.InvalidPrincipalId;
+    }
     if (std.mem.eql(u8, input.parent_principal_id, input.child_principal_id)) {
         return error.InvalidPrincipalId;
     }
@@ -304,6 +318,22 @@ pub fn delegate_grant(
     try validate_grant_hosts(input.allowed_hosts);
     if (input.expires_at_ms < 0) return error.InvalidExpiry;
     if (input.now_ms < 0) return error.InvalidTimestamp;
+
+    try db.begin_immediate();
+    errdefer db.rollback();
+
+    switch (parent_lookup.resolve_parent(gpa, input.child_principal_id)) {
+        .parent => |actual_parent| {
+            defer gpa.free(actual_parent);
+            if (actual_parent.len == 0 or
+                !std.mem.eql(u8, actual_parent, input.parent_principal_id))
+            {
+                return error.NotDirectParent;
+            }
+        },
+        .none => return error.NotDirectParent,
+        .err => return error.ParentLookupFailed,
+    }
 
     var parent = (try get_grant(db, gpa, input.parent_principal_id, input.credential_id)) orelse {
         return error.ParentGrantNotFound;
@@ -343,7 +373,7 @@ pub fn delegate_grant(
     }
 
     try enforce_grants_per_run_limit(db, input.child_principal_id);
-    return insert_grant_row(
+    const grant_id = try insert_grant_row(
         db,
         gpa,
         input.child_principal_id,
@@ -354,6 +384,8 @@ pub fn delegate_grant(
         input.parent_principal_id,
         input.now_ms,
     );
+    try db.commit();
+    return grant_id;
 }
 
 /// Revokes the grant for `(principal_id, credential_id)` by setting `revoked_at_ms = now_ms`.
@@ -407,7 +439,16 @@ pub fn get_grant(
     const has_row = try stmt.step();
     if (!has_row) return null;
 
-    if (stmt.column_type(3) != .text or stmt.column_type(4) != .text) {
+    if (stmt.column_type(0) != .integer or
+        stmt.column_type(1) != .text or
+        stmt.column_type(2) != .text or
+        stmt.column_type(3) != .text or
+        stmt.column_type(4) != .text or
+        stmt.column_type(5) != .integer or
+        stmt.column_type(6) != .integer or
+        stmt.column_type(7) != .text or
+        stmt.column_type(8) != .integer)
+    {
         return error.GrantCorrupt;
     }
 
@@ -580,7 +621,7 @@ pub fn evaluate_live_baseline(
     var eff_expires_ms: i64 = 0;
 
     // Step 3: Intersect every hop `u_0 .. u_k` live from SQLite.
-    for (chain[0..depth]) |hop| {
+    for (chain[0..depth], 0..) |hop, hop_idx| {
         var grant = (get_grant(db, gpa, hop, credential_id) catch {
             // Any SQLite error, corrupt JSON, or unknown placement tag fails closed.
             return .{ .deny = .deny_no_grant };
@@ -588,6 +629,11 @@ pub fn evaluate_live_baseline(
             return .{ .deny = .deny_no_grant };
         };
         defer grant.deinit(gpa);
+
+        const expected_granted_by = if (hop_idx == 0) ROOT_GRANTED_BY else chain[hop_idx - 1];
+        if (!std.mem.eql(u8, grant.granted_by, expected_granted_by)) {
+            return .{ .deny = .deny_no_grant };
+        }
 
         if (grant.revoked_at_ms != 0) {
             return .{ .deny = .deny_revoked };
@@ -616,7 +662,6 @@ pub fn evaluate_live_baseline(
 
     // Step 4: Construct `EffectiveGrant` with ready-to-use `GrantScope` host views.
     const cred_copy = gpa.dupe(u8, credential_id) catch return .{ .deny = .deny_no_grant };
-    errdefer gpa.free(cred_copy);
 
     const host_views = gpa.alloc(types.HostRule, eff_hosts.len) catch {
         gpa.free(cred_copy);
@@ -976,7 +1021,7 @@ test "vault grants case 1: 4-hop intersection sup:s1 -> orch -> wf -> worker" {
     });
 
     // Hop 1: orch narrows uploads.github.com allow_http=false, TTL 8000.
-    _ = try delegate_grant(db, gpa, .{
+    _ = try delegate_grant(db, gpa, run_lookup.lookup(), .{
         .parent_principal_id = "sup:s1",
         .child_principal_id = "yw_orch",
         .credential_id = "gh_token",
@@ -990,7 +1035,7 @@ test "vault grants case 1: 4-hop intersection sup:s1 -> orch -> wf -> worker" {
     });
 
     // Hop 2: wf narrows placements to headers_only only, TTL 6000.
-    _ = try delegate_grant(db, gpa, .{
+    _ = try delegate_grant(db, gpa, run_lookup.lookup(), .{
         .parent_principal_id = "yw_orch",
         .child_principal_id = "yw_wf",
         .credential_id = "gh_token",
@@ -1004,7 +1049,7 @@ test "vault grants case 1: 4-hop intersection sup:s1 -> orch -> wf -> worker" {
     });
 
     // Hop 3: worker keeps only uploads.github.com (allow_http=false), headers_only, TTL 5000.
-    _ = try delegate_grant(db, gpa, .{
+    _ = try delegate_grant(db, gpa, run_lookup.lookup(), .{
         .parent_principal_id = "yw_wf",
         .child_principal_id = "yw_worker",
         .credential_id = "gh_token",
@@ -1111,21 +1156,21 @@ test "vault grants case 2: live cascading revocation on orchestrator, root, and 
         .allowed_hosts = hosts,
         .now_ms = 100,
     });
-    _ = try delegate_grant(db, gpa, .{
+    _ = try delegate_grant(db, gpa, map.lookup(), .{
         .parent_principal_id = "sup:s1",
         .child_principal_id = "yw_orch",
         .credential_id = "cred_a",
         .allowed_hosts = hosts,
         .now_ms = 110,
     });
-    _ = try delegate_grant(db, gpa, .{
+    _ = try delegate_grant(db, gpa, map.lookup(), .{
         .parent_principal_id = "yw_orch",
         .child_principal_id = "yw_wf",
         .credential_id = "cred_a",
         .allowed_hosts = hosts,
         .now_ms = 120,
     });
-    _ = try delegate_grant(db, gpa, .{
+    _ = try delegate_grant(db, gpa, map.lookup(), .{
         .parent_principal_id = "yw_wf",
         .child_principal_id = "yw_worker",
         .credential_id = "cred_a",
@@ -1153,7 +1198,7 @@ test "vault grants case 2: live cascading revocation on orchestrator, root, and 
     // Re-revoking returns false (already revoked).
     try testing.expect(!try revoke_grant(db, "yw_orch", "cred_a", 260));
     // Inserting a duplicate active row after revocation fails with GrantAlreadyExists.
-    try testing.expectError(error.GrantAlreadyExists, delegate_grant(db, gpa, .{
+    try testing.expectError(error.GrantAlreadyExists, delegate_grant(db, gpa, map.lookup(), .{
         .parent_principal_id = "sup:s1",
         .child_principal_id = "yw_orch",
         .credential_id = "cred_a",
@@ -1180,7 +1225,7 @@ test "vault grants case 2: live cascading revocation on orchestrator, root, and 
         .allowed_hosts = hosts,
         .now_ms = 100,
     });
-    _ = try delegate_grant(db, gpa, .{
+    _ = try delegate_grant(db, gpa, map.lookup(), .{
         .parent_principal_id = "sup:s1",
         .child_principal_id = "yw_orch",
         .credential_id = "cred_b",
@@ -1251,7 +1296,7 @@ test "vault grants case 3: live expiry of ancestor denies leaf even if leaf TTL 
         .expires_at_ms = 5_000,
         .now_ms = 1_000,
     });
-    _ = try delegate_grant(db, gpa, .{
+    _ = try delegate_grant(db, gpa, map.lookup(), .{
         .parent_principal_id = "sup:s1",
         .child_principal_id = "yw_orch",
         .credential_id = "cred_ttl",
@@ -1259,7 +1304,7 @@ test "vault grants case 3: live expiry of ancestor denies leaf even if leaf TTL 
         .expires_at_ms = 3_000,
         .now_ms = 1_100,
     });
-    _ = try delegate_grant(db, gpa, .{
+    _ = try delegate_grant(db, gpa, map.lookup(), .{
         .parent_principal_id = "yw_orch",
         .child_principal_id = "yw_worker",
         .credential_id = "cred_ttl",
@@ -1380,9 +1425,10 @@ test "vault grants case 4: chain integrity (missing parent, cycles, depth > CHAI
         .allowed_hosts = hosts,
         .now_ms = 100,
     });
+    var run_lookup: RunTableLookup = .{ .db = db };
     for (1..chain_names.len) |idx| {
         try insert_run_edge(db, chain_names[idx], chain_names[idx - 1]);
-        _ = try delegate_grant(db, gpa, .{
+        _ = try delegate_grant(db, gpa, run_lookup.lookup(), .{
             .parent_principal_id = chain_names[idx - 1],
             .child_principal_id = chain_names[idx],
             .credential_id = "c_depth",
@@ -1390,8 +1436,6 @@ test "vault grants case 4: chain integrity (missing parent, cycles, depth > CHAI
             .now_ms = 100 + @as(i64, @intCast(idx)),
         });
     }
-
-    var run_lookup: RunTableLookup = .{ .db = db };
     // 8 hops (r7) is allowed.
     var depth8 = evaluate_live_baseline(
         db,
@@ -1425,6 +1469,12 @@ test "vault grants case 5: delegate_grant rejects all escalation attempts and en
     var db = try open_test_db();
     defer db.close();
 
+    var map: MapLookup = .{
+        .edges = &.{
+            .{ .child = "yw_1", .parent = "sup:s1" },
+        },
+    };
+
     _ = try insert_root_grant(db, gpa, .{
         .principal_id = "sup:s1",
         .credential_id = "c1",
@@ -1437,7 +1487,7 @@ test "vault grants case 5: delegate_grant rejects all escalation attempts and en
     });
 
     // 5a. Adding a host absent from parent -> GrantEscalation.
-    try testing.expectError(error.GrantEscalation, delegate_grant(db, gpa, .{
+    try testing.expectError(error.GrantEscalation, delegate_grant(db, gpa, map.lookup(), .{
         .parent_principal_id = "sup:s1",
         .child_principal_id = "yw_1",
         .credential_id = "c1",
@@ -1450,7 +1500,7 @@ test "vault grants case 5: delegate_grant rejects all escalation attempts and en
     }));
 
     // 5b. Changing port on same host -> GrantEscalation.
-    try testing.expectError(error.GrantEscalation, delegate_grant(db, gpa, .{
+    try testing.expectError(error.GrantEscalation, delegate_grant(db, gpa, map.lookup(), .{
         .parent_principal_id = "sup:s1",
         .child_principal_id = "yw_1",
         .credential_id = "c1",
@@ -1462,7 +1512,7 @@ test "vault grants case 5: delegate_grant rejects all escalation attempts and en
     }));
 
     // 5c. Upgrading allow_http from false to true -> GrantEscalation.
-    try testing.expectError(error.GrantEscalation, delegate_grant(db, gpa, .{
+    try testing.expectError(error.GrantEscalation, delegate_grant(db, gpa, map.lookup(), .{
         .parent_principal_id = "sup:s1",
         .child_principal_id = "yw_1",
         .credential_id = "c1",
@@ -1474,7 +1524,7 @@ test "vault grants case 5: delegate_grant rejects all escalation attempts and en
     }));
 
     // 5d. Upgrading .headers_only to .query or .body_json -> GrantEscalation.
-    try testing.expectError(error.GrantEscalation, delegate_grant(db, gpa, .{
+    try testing.expectError(error.GrantEscalation, delegate_grant(db, gpa, map.lookup(), .{
         .parent_principal_id = "sup:s1",
         .child_principal_id = "yw_1",
         .credential_id = "c1",
@@ -1485,7 +1535,7 @@ test "vault grants case 5: delegate_grant rejects all escalation attempts and en
         .expires_at_ms = 4_000,
         .now_ms = 1_100,
     }));
-    try testing.expectError(error.GrantEscalation, delegate_grant(db, gpa, .{
+    try testing.expectError(error.GrantEscalation, delegate_grant(db, gpa, map.lookup(), .{
         .parent_principal_id = "sup:s1",
         .child_principal_id = "yw_1",
         .credential_id = "c1",
@@ -1498,7 +1548,7 @@ test "vault grants case 5: delegate_grant rejects all escalation attempts and en
     }));
 
     // 5e. Extending TTL beyond parent or clearing TTL to 0 -> GrantEscalation.
-    try testing.expectError(error.GrantEscalation, delegate_grant(db, gpa, .{
+    try testing.expectError(error.GrantEscalation, delegate_grant(db, gpa, map.lookup(), .{
         .parent_principal_id = "sup:s1",
         .child_principal_id = "yw_1",
         .credential_id = "c1",
@@ -1508,7 +1558,7 @@ test "vault grants case 5: delegate_grant rejects all escalation attempts and en
         .expires_at_ms = 5_001,
         .now_ms = 1_100,
     }));
-    try testing.expectError(error.GrantEscalation, delegate_grant(db, gpa, .{
+    try testing.expectError(error.GrantEscalation, delegate_grant(db, gpa, map.lookup(), .{
         .parent_principal_id = "sup:s1",
         .child_principal_id = "yw_1",
         .credential_id = "c1",
@@ -1520,7 +1570,7 @@ test "vault grants case 5: delegate_grant rejects all escalation attempts and en
     }));
 
     // 5f. Delegating from an expired parent -> ParentGrantInactive.
-    try testing.expectError(error.ParentGrantInactive, delegate_grant(db, gpa, .{
+    try testing.expectError(error.ParentGrantInactive, delegate_grant(db, gpa, map.lookup(), .{
         .parent_principal_id = "sup:s1",
         .child_principal_id = "yw_1",
         .credential_id = "c1",
@@ -1533,7 +1583,7 @@ test "vault grants case 5: delegate_grant rejects all escalation attempts and en
 
     // 5g. Delegating from a revoked parent -> ParentGrantInactive.
     try testing.expect(try revoke_grant(db, "sup:s1", "c1", 2_000));
-    try testing.expectError(error.ParentGrantInactive, delegate_grant(db, gpa, .{
+    try testing.expectError(error.ParentGrantInactive, delegate_grant(db, gpa, map.lookup(), .{
         .parent_principal_id = "sup:s1",
         .child_principal_id = "yw_1",
         .credential_id = "c1",
@@ -1640,6 +1690,54 @@ test "vault grants case 6: corrupted DB JSON or unknown placement enum fails clo
     var r3 = evaluate_live_baseline(db, gpa, map.lookup(), baseline, "sup:s1", "bad_place", 200);
     defer r3.deinit(gpa);
     try testing.expectEqual(EvaluateResult{ .deny = .deny_no_grant }, r3);
+
+    // 6d. Text-corrupted revoked_at_ms must fail closed (never coerce to 0 = active).
+    try db.exec(
+        \\INSERT INTO credential_grant (
+        \\    principal_id, credential_id, allowed_hosts_json, allowed_placements_json,
+        \\    expires_at_ms, revoked_at_ms, granted_by, created_at_ms
+        \\) VALUES (
+        \\    'sup:s1', 'bad_revoked_type',
+        \\    '[{"host":"api.example.com","port":443,"allow_http":false}]',
+        \\    '["headers_only"]', 0, 'revoked', 'user', 100
+        \\)
+    );
+    try testing.expectError(error.GrantCorrupt, get_grant(db, gpa, "sup:s1", "bad_revoked_type"));
+    var r4 = evaluate_live_baseline(
+        db,
+        gpa,
+        map.lookup(),
+        baseline,
+        "sup:s1",
+        "bad_revoked_type",
+        200,
+    );
+    defer r4.deinit(gpa);
+    try testing.expectEqual(EvaluateResult{ .deny = .deny_no_grant }, r4);
+
+    // 6e. Text-corrupted expires_at_ms must fail closed (never coerce to 0 = no expiry).
+    try db.exec(
+        \\INSERT INTO credential_grant (
+        \\    principal_id, credential_id, allowed_hosts_json, allowed_placements_json,
+        \\    expires_at_ms, revoked_at_ms, granted_by, created_at_ms
+        \\) VALUES (
+        \\    'sup:s1', 'bad_expires_type',
+        \\    '[{"host":"api.example.com","port":443,"allow_http":false}]',
+        \\    '["headers_only"]', 'never', 0, 'user', 100
+        \\)
+    );
+    try testing.expectError(error.GrantCorrupt, get_grant(db, gpa, "sup:s1", "bad_expires_type"));
+    var r5 = evaluate_live_baseline(
+        db,
+        gpa,
+        map.lookup(),
+        baseline,
+        "sup:s1",
+        "bad_expires_type",
+        200,
+    );
+    defer r5.deinit(gpa);
+    try testing.expectEqual(EvaluateResult{ .deny = .deny_no_grant }, r5);
 }
 
 test "vault grants case 7: EffectiveGrant.as_scope bridges cleanly into egress.evaluate" {
@@ -1689,7 +1787,7 @@ test "vault grants case 7: EffectiveGrant.as_scope bridges cleanly into egress.e
         .expires_at_ms = 9_000,
         .now_ms = 100,
     });
-    _ = try delegate_grant(db, gpa, .{
+    _ = try delegate_grant(db, gpa, run_lookup.lookup(), .{
         .parent_principal_id = "sup:s1",
         .child_principal_id = "yw_worker",
         .credential_id = "gh_pat",
@@ -1785,4 +1883,132 @@ test "vault grants case 7: EffectiveGrant.as_scope bridges cleanly into egress.e
         .grant_expires_at_ms = scope.expires_at_ms,
     });
     try testing.expectEqual(types.EgressDecision.deny_expired, expired.decision);
+}
+
+test "vault grants case 8: granted_by lineage verification and sibling delegation rejection" {
+    const gpa = testing.allocator;
+    var db = try open_test_db();
+    defer db.close();
+
+    try insert_run_edge(db, "yw_orch", "sup:s1");
+    try insert_run_edge(db, "yw_sibling", "sup:s1");
+    try insert_run_edge(db, "yw_worker", "yw_orch");
+
+    var run_lookup: RunTableLookup = .{ .db = db };
+    const hosts: []const types.HostRule = &.{
+        .{ .host = "api.example.com", .port = 443, .allow_http = false },
+    };
+    const baseline: VaultBaseline = .{
+        .allowed_hosts = hosts,
+        .allowed_placements = types.PlacementSet.initOne(.headers_only),
+    };
+
+    _ = try insert_root_grant(db, gpa, .{
+        .principal_id = "sup:s1",
+        .credential_id = "c_auth",
+        .allowed_hosts = hosts,
+        .now_ms = 100,
+    });
+    _ = try delegate_grant(db, gpa, run_lookup.lookup(), .{
+        .parent_principal_id = "sup:s1",
+        .child_principal_id = "yw_orch",
+        .credential_id = "c_auth",
+        .allowed_hosts = hosts,
+        .now_ms = 110,
+    });
+    _ = try delegate_grant(db, gpa, run_lookup.lookup(), .{
+        .parent_principal_id = "sup:s1",
+        .child_principal_id = "yw_sibling",
+        .credential_id = "c_auth",
+        .allowed_hosts = hosts,
+        .now_ms = 115,
+    });
+
+    // 8a. Sibling attempting to delegate to non-child yw_worker is rejected before inserting any
+    // row (cannot steal the UNIQUE(principal_id, credential_id) slot).
+    try testing.expectError(error.NotDirectParent, delegate_grant(db, gpa, run_lookup.lookup(), .{
+        .parent_principal_id = "yw_sibling",
+        .child_principal_id = "yw_worker",
+        .credential_id = "c_auth",
+        .allowed_hosts = hosts,
+        .now_ms = 120,
+    }));
+    try testing.expect((try get_grant(db, gpa, "yw_worker", "c_auth")) == null);
+
+    // 8b. Delegating to an unknown run with no parent row is rejected with NotDirectParent.
+    try testing.expectError(error.NotDirectParent, delegate_grant(db, gpa, run_lookup.lookup(), .{
+        .parent_principal_id = "yw_orch",
+        .child_principal_id = "yw_unknown",
+        .credential_id = "c_auth",
+        .allowed_hosts = hosts,
+        .now_ms = 121,
+    }));
+
+    // 8c. Legitimate direct parent yw_orch can still delegate to yw_worker cleanly.
+    _ = try delegate_grant(db, gpa, run_lookup.lookup(), .{
+        .parent_principal_id = "yw_orch",
+        .child_principal_id = "yw_worker",
+        .credential_id = "c_auth",
+        .allowed_hosts = hosts,
+        .now_ms = 125,
+    });
+    {
+        var ok = evaluate_live_baseline(
+            db,
+            gpa,
+            run_lookup.lookup(),
+            baseline,
+            "yw_worker",
+            "c_auth",
+            200,
+        );
+        defer ok.deinit(gpa);
+        try testing.expect(ok == .allow);
+    }
+
+    // 8d. Tampering with descendant granted_by in SQLite (sibling instead of direct parent yw_orch)
+    // fails closed with deny_no_grant.
+    try db.exec(
+        \\UPDATE credential_grant
+        \\SET granted_by = 'yw_sibling'
+        \\WHERE principal_id = 'yw_worker' AND credential_id = 'c_auth'
+    );
+    {
+        var forged_child = evaluate_live_baseline(
+            db,
+            gpa,
+            run_lookup.lookup(),
+            baseline,
+            "yw_worker",
+            "c_auth",
+            200,
+        );
+        defer forged_child.deinit(gpa);
+        try testing.expectEqual(EvaluateResult{ .deny = .deny_no_grant }, forged_child);
+    }
+
+    // Restore valid descendant granted_by, then tamper with root granted_by (non-"user").
+    try db.exec(
+        \\UPDATE credential_grant
+        \\SET granted_by = 'yw_orch'
+        \\WHERE principal_id = 'yw_worker' AND credential_id = 'c_auth'
+    );
+    try db.exec(
+        \\UPDATE credential_grant
+        \\SET granted_by = 'yw_sibling'
+        \\WHERE principal_id = 'sup:s1' AND credential_id = 'c_auth'
+    );
+    {
+        var forged_root = evaluate_live_baseline(
+            db,
+            gpa,
+            run_lookup.lookup(),
+            baseline,
+            "yw_worker",
+            "c_auth",
+            200,
+        );
+        defer forged_root.deinit(gpa);
+        try testing.expectEqual(EvaluateResult{ .deny = .deny_no_grant }, forged_root);
+    }
 }
