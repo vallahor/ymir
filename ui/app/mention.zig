@@ -20,7 +20,6 @@
 //! prose in one block.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const ymui = @import("ymui");
 const palette_file = @import("palette.zig");
 const slash_menu_file = @import("slash_menu.zig");
@@ -1594,21 +1593,6 @@ pub const CachedInlineChip = struct {
 /// Upper bound on cached inline chips per draft (64 KiB / 4-byte minimum chip).
 pub const INLINE_CHIPS_MAX: u32 = 16 * 1024;
 
-pub const InlineScanStats = struct {
-    calls: u64 = 0,
-    bytes_scanned: u64 = 0,
-};
-
-var test_inline_scan_stats: InlineScanStats = .{};
-
-pub fn reset_inline_scan_stats() void {
-    if (builtin.is_test) test_inline_scan_stats = .{};
-}
-
-pub fn inline_scan_stats() InlineScanStats {
-    return if (builtin.is_test) test_inline_scan_stats else .{};
-}
-
 fn classify_mention_chip(
     text: []const u8,
     m: Mention,
@@ -1677,10 +1661,6 @@ pub fn scan_inline_chips(
     var fence: u8 = 0;
     var fence_width: u32 = 0;
     var at: u32 = 0;
-    if (builtin.is_test) test_inline_scan_stats.calls += 1;
-    defer if (builtin.is_test) {
-        test_inline_scan_stats.bytes_scanned += at;
-    };
     for (0..text.len + 1) |_| {
         if (at >= len) break;
         if (step_fence(text, at, &fence, &fence_width)) |end| {
@@ -1751,6 +1731,8 @@ pub const InlineChipCache = struct {
     text_len: u32 = 0,
     text_hash: u64 = 0,
     context_hash: u64 = 0,
+    rescans: u64 = 0,
+    bytes_scanned: u64 = 0,
     valid: bool = false,
 
     pub fn deinit(cache: *InlineChipCache, gpa: Allocator) void {
@@ -1778,6 +1760,8 @@ pub const InlineChipCache = struct {
             return;
         }
         try scan_inline_chips(gpa, &cache.chips, text, triggers, workers);
+        cache.rescans += 1;
+        cache.bytes_scanned += len;
         cache.text_len = len;
         cache.text_hash = txt_hash;
         cache.context_hash = ctx_hash;
@@ -1834,10 +1818,6 @@ pub fn next_inline_chip(
     var fence: u8 = 0;
     var fence_width: u32 = 0;
     var at: u32 = 0;
-    if (builtin.is_test) test_inline_scan_stats.calls += 1;
-    defer if (builtin.is_test) {
-        test_inline_scan_stats.bytes_scanned += at;
-    };
     for (0..text.len + 1) |_| {
         if (at >= len) break;
         if (step_fence(text, at, &fence, &fence_width)) |end| {
@@ -2756,18 +2736,14 @@ test "mention: InlineChipCache matches next_inline_chip and rescans only on vers
     var cache: InlineChipCache = .{};
     defer cache.deinit(testing.allocator);
 
-    reset_inline_scan_stats();
     try cache.sync(testing.allocator, text, &state.TRIGGERS_DEFAULT, &roster);
-    const first = inline_scan_stats();
-    try testing.expectEqual(@as(u64, 1), first.calls);
-    try testing.expectEqual(@as(u64, text.len), first.bytes_scanned);
+    try testing.expectEqual(@as(u64, 1), cache.rescans);
+    try testing.expectEqual(@as(u64, text.len), cache.bytes_scanned);
 
     // Same text, triggers and roster hits cache with 0 bytes scanned.
-    reset_inline_scan_stats();
     try cache.sync(testing.allocator, text, &state.TRIGGERS_DEFAULT, &roster);
-    const second = inline_scan_stats();
-    try testing.expectEqual(@as(u64, 0), second.calls);
-    try testing.expectEqual(@as(u64, 0), second.bytes_scanned);
+    try testing.expectEqual(@as(u64, 1), cache.rescans);
+    try testing.expectEqual(@as(u64, text.len), cache.bytes_scanned);
 
     // Cached lookups match next_inline_chip across every byte offset, caret and popup start.
     const carets = [_]?u32{ null, 0, 6, 48, 80, 115 };
@@ -2792,17 +2768,15 @@ test "mention: InlineChipCache matches next_inline_chip and rescans only on vers
 
     // Worker roster change invalidates cache.
     roster.clear();
-    reset_inline_scan_stats();
     try cache.sync(testing.allocator, text, &state.TRIGGERS_DEFAULT, &roster);
-    try testing.expectEqual(@as(u64, 1), inline_scan_stats().calls);
+    try testing.expectEqual(@as(u64, 2), cache.rescans);
     try testing.expectEqual(@as(usize, 2), cache.chips.items.len);
 
     // Trigger change invalidates cache.
     var alt_triggers = state.TRIGGERS_DEFAULT;
     alt_triggers[0].action = .off;
-    reset_inline_scan_stats();
     try cache.sync(testing.allocator, text, &alt_triggers, &roster);
-    try testing.expectEqual(@as(u64, 1), inline_scan_stats().calls);
+    try testing.expectEqual(@as(u64, 3), cache.rescans);
     try testing.expectEqual(@as(usize, 0), cache.chips.items.len);
 }
 

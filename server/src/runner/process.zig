@@ -16909,7 +16909,7 @@ test "runner process: a bridged backend gets the native codemode description and
         &.{ head, tail.written(), tooling_block, policy_block },
     );
     for ([_]*BackendDriver{ &claude_driver, &agy_driver }) |driver| {
-        _ = try driver.start_mcp_for_test();
+        _ = try driver.ensure_mcp();
         const reply = (try driver.mcp.?.handle_line(
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}",
         )) orelse return error.TestUnexpectedResult;

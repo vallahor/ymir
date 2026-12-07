@@ -710,7 +710,7 @@ test "backend_integration: codemode ask fires once from ymir, never from backend
     });
     defer driver.deinit();
     try driver.open();
-    const sock_path = try driver.start_mcp_for_test();
+    const sock_path = try driver.ensure_mcp();
 
     // Start turn and feed Claude stream-json init + backend permission prompt for codemode.
     try driver.agent().prompt(.{ .text = "edit src/app.zig" });
@@ -954,7 +954,7 @@ test "backend_integration: a codemode edit over MCP keeps the nested patch in it
     defer driver.deinit();
     driver.set_log(message_log.log());
     try driver.open();
-    const sock_path = try driver.start_mcp_for_test();
+    const sock_path = try driver.ensure_mcp();
 
     try driver.agent().prompt(.{ .text = "edit owned.txt" });
     try driver.feed_line(
@@ -1395,7 +1395,7 @@ test "backend_integration: acp mid-turn piggyback drains steer_queue and caps ov
     });
     defer driver.deinit();
     try driver.open();
-    const sock_path = try driver.start_mcp_for_test();
+    const sock_path = try driver.ensure_mcp();
 
     // Complete ACP initialize + session/new handshake and start turn 1.
     try driver.feed_line(

@@ -663,9 +663,7 @@ pub fn open(self: *BackendDriver) Allocator.Error!void {
 
     if (self.config.test_child_ops == null) {
         // Start L2 local MCP server in-place so its accept thread keeps a stable pointer.
-        self.mcp = .{};
-        self.mcp.?.start(self.gpa, self.io, self.mcp_config()) catch |err| {
-            self.mcp = null;
+        _ = self.ensure_mcp() catch |err| {
             std.log.warn("backend_driver: mcp start failed: {t}", .{err});
         };
         try self.start_child_thread();
@@ -679,8 +677,8 @@ pub fn open(self: *BackendDriver) Allocator.Error!void {
     _ = try self.drain_session_events_locked();
 }
 
-/// Starts the L2 MCP server directly (useful for integration tests with a fake child + real MCP).
-pub fn start_mcp_for_test(self: *BackendDriver) McpServer.StartError![]const u8 {
+/// Ensures the L2 local MCP server is running and returns its socket path.
+pub fn ensure_mcp(self: *BackendDriver) McpServer.StartError![]const u8 {
     if (self.mcp == null) {
         self.mcp = .{};
         errdefer self.mcp = null;
