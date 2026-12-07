@@ -2225,17 +2225,38 @@ test "settings fonts: family picker, filter, missing font warning, and reset" {
     try testing.expect(s.shows("System (SF Pro)"));
     try testing.expect(s.shows("System (SF Mono)"));
 
-    // Open code font picker, filter for "Jet", and select with Enter
+    // Open code font picker: opening requests a fresh system catalog even after initial load,
+    // and staying open does not re-request every frame.
     try s.scroll_to("font_field_code");
     try s.click("font_field_code");
     try testing.expect(s.has("font_field_code.list"));
     try testing.expect(s.has("font_field_code.filter"));
+    try testing.expect(s.app.fonts.take_catalog_request());
+    try s.settle();
+    try testing.expect(!s.app.fonts.take_catalog_request());
     try s.renderer.write_text("Jet");
     try s.settle();
     try testing.expect(s.shows("JetBrains Mono"));
     try s.press(.enter);
     try testing.expectEqualStrings("JetBrains Mono", s.app.fonts.family(.code));
     try testing.expect(!s.has("font_field_code.list"));
+
+    // Reopening a picker after installing a new font requests a catalog reload and shows it.
+    s.app.fonts.set_family(.ui, "Geist");
+    try s.settle();
+    try testing.expect(s.shows("Geist (not found)"));
+    try s.scroll_to("font_field_ui");
+    try s.click("font_field_ui");
+    try testing.expect(s.app.fonts.take_catalog_request());
+    try s.app.fonts.set_catalog(gpa, &.{
+        .{ .name = "Geist", .mono = false },
+        .{ .name = "Inter", .mono = false },
+        .{ .name = "JetBrains Mono", .mono = true },
+    });
+    try s.settle();
+    try testing.expect(s.app.fonts.found(.ui));
+    try testing.expect(s.shows("Geist"));
+    try s.press(.escape);
 
     // Missing font warning appears when the chosen family is not found
     s.app.fonts.set_family(.ui, "MissingFont");

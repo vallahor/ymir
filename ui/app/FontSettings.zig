@@ -55,6 +55,8 @@ code_found: bool = true,
 catalog: std.ArrayList(Entry) = .empty,
 catalog_loaded: bool = false,
 catalog_requested: bool = false,
+ui_open: bool = false,
+code_open: bool = false,
 ui_filter_bytes: [FILTER_BYTES_MAX]u8 = undefined,
 ui_filter_len: u32 = 0,
 code_filter_bytes: [FILTER_BYTES_MAX]u8 = undefined,
@@ -136,7 +138,7 @@ pub fn set_catalog(
 }
 
 pub fn take_catalog_request(self: *FontSettings) bool {
-    if (!self.catalog_requested or self.catalog_loaded) return false;
+    if (!self.catalog_requested) return false;
     self.catalog_requested = false;
     return true;
 }
@@ -213,7 +215,12 @@ fn draw_select(self: *FontSettings, ctx: *Context, which: Family, width: f32) Er
     if (current.len > 0 and !ok) picker = picker.value_color(.warning);
     const result = try picker.show(ctx, @src());
     filter_len.* = filter_buf.len;
-    if (result.open and !self.catalog_loaded) self.catalog_requested = true;
+    const was_open = switch (which) {
+        .ui => &self.ui_open,
+        .code => &self.code_open,
+    };
+    if (result.open and (!self.catalog_loaded or !was_open.*)) self.catalog_requested = true;
+    was_open.* = result.open;
     if (result.changed and selected < count) {
         const name = if (selected == 0) "" else labels[selected];
         self.set_family(which, name);
