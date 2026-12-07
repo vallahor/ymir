@@ -38,6 +38,7 @@ test {
     _ = prerun;
     _ = section;
     _ = PolicyGate;
+    _ = @import("gate_test.zig");
     _ = approval;
     _ = peer;
     _ = @import("policy_test.zig");
