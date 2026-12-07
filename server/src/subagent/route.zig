@@ -4,6 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const run = @import("run.zig");
+const input_check = @import("input_check.zig");
 const Role = run.Role;
 
 /// A coordination call, as the route sees it. One tool can give more than one call: a `msg{}`
@@ -199,6 +200,10 @@ pub const RouteRefusal = enum {
     workflow_dry_run,
     /// Only the main session sets the tree's concurrency limit (C14).
     limit_main_only,
+    /// `of=` names a run that still runs; wait for it first (C9).
+    of_not_ended,
+    /// `of=` names a run outside the caller's session tree (C9).
+    of_not_yours,
 };
 
 /// What a refusal text names.
@@ -208,6 +213,10 @@ pub const Context = struct {
     removed: ?RemovedCall = null,
     /// workflow_dry_run: the line and the reason of the failure.
     detail: []const u8 = "",
+    /// of_not_ended / of_not_yours: the start verb.
+    verb: input_check.StartVerb = .review,
+    /// of_not_ended / of_not_yours: the target run id passed in `of=`.
+    target: []const u8 = "",
 };
 
 /// True when the role uses this workflow form; every other call is true.
@@ -313,6 +322,14 @@ pub fn text(arena: Allocator, refusal: RouteRefusal, context: Context) Allocator
         ),
         .limit_main_only => "subagent.handoff: only main sets the tree limit; " ++
             "ask your parent with msg{call=true}.",
+        .of_not_ended => try arena.print(
+            "subagent.{t}: {s} still runs; subagent.wait{{ids={{\"{s}\"}}}} first.",
+            .{ context.verb, context.target, context.target },
+        ),
+        .of_not_yours => try arena.print(
+            "subagent.{t}: {s} is not in your session tree.",
+            .{ context.verb, context.target },
+        ),
         .not_in_role => not_in_role: {
             var out: std.Io.Writer.Allocating = .init(arena);
             const writer = &out.writer;
@@ -540,5 +557,25 @@ test "route: refusal texts" {
     try testing.expectEqualStrings(
         "workflow: the dry run failed, so nothing started: workflow:2: boom",
         try text(arena, .workflow_dry_run, .{ .detail = "workflow:2: boom" }),
+    );
+}
+
+test "route: C9 of_not_ended and of_not_yours format exact text" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqualStrings(
+        "subagent.review: yw_live still runs; subagent.wait{ids={\"yw_live\"}} first.",
+        try text(arena, .of_not_ended, .{ .verb = .review, .target = "yw_live" }),
+    );
+    try testing.expectEqualStrings(
+        "subagent.eval: yw_other is not in your session tree.",
+        try text(arena, .of_not_yours, .{ .verb = .eval, .target = "yw_other" }),
+    );
+    try testing.expectEqualStrings(
+        "subagent.summarize: yw_sum still runs; subagent.wait{ids={\"yw_sum\"}} first.",
+        try text(arena, .of_not_ended, .{ .verb = .summarize, .target = "yw_sum" }),
     );
 }

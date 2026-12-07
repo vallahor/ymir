@@ -6455,8 +6455,8 @@ test "runner coordination: a refused start is a failed nested coord call" {
     };
     const stop: std.atomic.Value(bool) = .init(false);
     var capture: CoordCapture = .{};
-    const source = "subagent.code{task=\"Q7CHILDTASK: answer with done\", model=\"bad\", " ++
-        "scout_skip=\"probe: no source investigation needed\"}";
+    const source = "subagent.code{task=\"Q7CHILDTASK: answer with done\", " ++
+        "accept={\"ok\"}, model=\"bad\", scout_skip=\"probe: no source investigation needed\"}";
     const result = try codemode.run(gpa, memory.allocator(), catalog_under_test, source, .{
         .stop = &stop,
         .coordination = coordination.helpers(),
@@ -6523,7 +6523,7 @@ test "runner coordination: subagent.code rejects of= and subagent.specialist pre
         \\assert(not ok, "expected refusal")
         \\return tostring(err)
     );
-    try testing.expect(std.mem.find(u8, spoof, "of= is only for reviewer") != null);
+    try testing.expect(std.mem.find(u8, spoof, "unknown field of") != null);
 
     // (b) subagent.specialist{...} must preserve subagent_role=.specialist and specialist name.
     const spec = try coordination_script_text(testing.allocator, arena,
@@ -6540,13 +6540,14 @@ test "runner coordination: start refuses removed net fields with generic start r
         .main,
         \\return select(2, pcall(subagent.code, {task = "x", net = "# x\n## Places\n- a\n"}))
     ,
-        "subagent refused: bad arguments (UnknownField)",
+        "subagent.code: unknown field net. Form: subagent.code{task, accept, scout|scout_skip}.",
     );
     try expect_coordination_refusal(
         .main,
         \\return select(2, pcall(subagent.code, {task = "x", net_strategy = "lane"}))
     ,
-        "subagent refused: bad arguments (UnknownField)",
+        "subagent.code: unknown field net_strategy. " ++
+            "Form: subagent.code{task, accept, scout|scout_skip}.",
     );
     try expect_coordination_refusal(
         .main,
@@ -6588,32 +6589,34 @@ fn expect_coordination_refusal(
 test "runner coordination: reference start with no name checks the task type" {
     try expect_coordination_refusal(.main,
         \\return select(2, pcall(subagent.code, {task = {}}))
-    , "subagent refused: bad arguments (UnexpectedToken)");
+    , "subagent.code: task must be a string. Form: subagent.code{task, accept, scout|scout_skip}.");
 }
 
 test "runner coordination: oracle refusal on subagent.code" {
     try expect_coordination_refusal(.oracle,
-        \\return select(2, pcall(subagent.code, {task='t', scout_skip='known'}))
+        \\return select(2, pcall(subagent.code, {task='t', accept={'ok'}, scout_skip='known'}))
     , "worker start: an oracle only answers the workers' calls; the main session starts workers");
 }
 
 test "runner coordination: a vertical tab task is refused as empty" {
     try expect_coordination_refusal(.main,
-        \\return select(2, pcall(subagent.code, {task='\v', scout_skip='known'}))
-    , "worker start: the task is empty");
+        \\return select(2, pcall(subagent.code, {task='\v', accept={'ok'}, scout_skip='known'}))
+    , "subagent.code: task is required and must not be blank: task=\"<complete brief>\". " ++
+        "Form: subagent.code{task, accept, scout|scout_skip}.");
 }
 
 test "runner coordination: the start policy precedes the skills shape" {
     try expect_coordination_refusal(.main,
-        \\return select(2, pcall(subagent.code, {task='t', scout_skip='known',
+        \\return select(2, pcall(subagent.code, {task='t', accept={'ok'}, scout_skip='known',
         \\  policy='bad'}))
     , "worker start: policy: worker start : not JSON");
 }
 
 test "runner coordination: an empty task takes precedence over start skills" {
     try expect_coordination_refusal(.main,
-        \\return select(2, pcall(subagent.code, {task='', scout_skip='known'}))
-    , "worker start: the task is empty");
+        \\return select(2, pcall(subagent.code, {task='', accept={'ok'}, scout_skip='known'}))
+    , "subagent.code: task is required and must not be blank: task=\"<complete brief>\". " ++
+        "Form: subagent.code{task, accept, scout|scout_skip}.");
 }
 
 test "runner coordination: a supplied zero step refuses state done" {
@@ -11170,8 +11173,8 @@ test "worker model: accepts openai-chatgpt models that start accepts" {
         &coordination,
         arena,
         .subagent,
-        "{\"role\":\"worker\",\"task\":\"work\",\"name\":\"check\",\"model\":\"bad\"," ++
-            "\"scout_skip\":\"none\"}",
+        "{\"role\":\"worker\",\"task\":\"work\",\"accept\":[\"ok\"],\"name\":\"check\"," ++
+            "\"model\":\"bad\",\"scout_skip\":\"none\"}",
         &stop,
     );
     try testing.expect(bad_start.failed);
@@ -12214,8 +12217,8 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "return tools.subagent({role='worker', task='t', name='late', scout_skip='no files'}, " ++
-            "{expect=\"fail\"})",
+        "return tools.subagent({role='worker', task='t', accept={'ok'}, name='late', " ++
+            "scout_skip='no files'}, {expect=\"fail\"})",
         .{ .stop = &stop },
     );
     try testing.expect(std.mem.find(u8, lost.text, "NoReply") != null);
@@ -12233,8 +12236,8 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "return subagent.code{task=\"build it\", name=\"builder\", effort='max', " ++
-            "scout_skip='no files', " ++
+        "return subagent.code{task=\"build it\", accept={'ok'}, name=\"builder\", " ++
+            "effort='xhigh', scout_skip='no files', " ++
             "policy={rules={{deny=\"exec git push *\"}}}}",
         .{
             .stop = &stop,
@@ -12250,7 +12253,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         .{ .stop = &stop, .coordination = coordination.helpers() },
     );
     try testing.expect(invalid.failed);
-    try testing.expect(std.mem.find(u8, invalid.text, Coordinator.EFFORT_ERROR) != null);
+    try testing.expect(std.mem.find(u8, invalid.text, "effort must be a string") != null);
     try coordination.coordinator.workers_routes(
         arena.allocator(),
         "{\"worker\":{\"thinking\":\"minimal\"}}",
@@ -12259,7 +12262,8 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "return subagent.code{task='default',name='default worker',scout_skip='no files'}",
+        "return subagent.code{task='default',accept={'ok'},name='default worker'," ++
+            "scout_skip='no files'}",
         .{ .stop = &stop, .coordination = coordination.helpers() },
     );
     try testing.expect(!default.failed);
@@ -12418,7 +12422,7 @@ test "runner coordination: worker start and plan steps name only selected skills
         \\local function p(a) local _, err = pcall(plan, a) return tostring(err) end
         \\plan{step=1, skills={' sample', 'sample'}}
         \\local r = {p({step=1, skills={'other'}})}
-        \\r[2] = subagent.code{task='t', name='w', scout_skip='p',
+        \\r[2] = subagent.code{task='t', accept={'ok'}, name='w', scout_skip='p',
         \\  worktree=true, policy={rules={{deny='exec git push *'}}}}.text
         \\return table.concat(r, '\n')
     , .{ .stop = &stop, .coordination = coordination.helpers() });
@@ -18139,10 +18143,15 @@ test "ORCH-S1(d): worker action=start accepts kind and effort like start" {
 
     const bad_effort = try coordination.subagent(
         alloc,
-        "{\"role\":\"worker\",\"task\":\"x\",\"effort\":\"bogus\",\"scout_skip\":\"no files\"}",
+        "{\"role\":\"worker\",\"task\":\"x\",\"accept\":[\"ok\"],\"effort\":\"bogus\"," ++
+            "\"scout_skip\":\"no files\"}",
     );
     try testing.expect(bad_effort.failed);
-    try testing.expectEqualStrings(Coordinator.EFFORT_ERROR, bad_effort.text);
+    try testing.expectEqualStrings(
+        "subagent.code: effort=bogus is not valid; allowed: low, medium, high, xhigh. " ++
+            "Form: subagent.code{task, accept, scout|scout_skip}.",
+        bad_effort.text,
+    );
 
     // Valid kind="review" and effort="adaptive" are accepted by subagent start.
     const StartHook = struct {
@@ -18170,12 +18179,12 @@ test "ORCH-S1(d): worker action=start accepts kind and effort like start" {
 
     const ok_start = try coordination.subagent(
         alloc,
-        "{\"role\":\"worker\",\"task\":\"implement fix\",\"kind\":\"fix\"," ++
-            "\"effort\":\"adaptive\",\"worktree\":false,\"scout_skip\":\"no files\"}",
+        "{\"role\":\"worker\",\"task\":\"implement fix\",\"kind\":\"fix\",\"accept\":[\"ok\"]," ++
+            "\"effort\":\"high\",\"worktree\":false,\"scout_skip\":\"no files\"}",
     );
     try testing.expect(!ok_start.failed);
     try testing.expectEqual(@as(?run_module.TaskKind, .fix), hook.kind);
-    try testing.expectEqual(@as(?run_module.Thinking, .adaptive), hook.thinking);
+    try testing.expectEqual(@as(?run_module.Thinking, .high), hook.thinking);
 }
 
 test "runner coordination: KEEP-SPOOF model backlog/request kind=said refused" {

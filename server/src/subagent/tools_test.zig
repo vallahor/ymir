@@ -214,13 +214,18 @@ test "worker start: a standard name stays byte-identical" {
     try rig.init();
     defer rig.deinit();
     const ok = try rig.go(
-        "return subagent.code{task='build it', name='builder', scout_skip='no files'}.text",
+        "return subagent.code{task='build it', accept={'ok'}, name='builder', " ++
+            "scout_skip='no files'}.text",
     );
     try testing.expect(!ok.failed);
     try testing.expect(std.mem.find(u8, ok.text, "Scout skipped:") != null);
     try testing.expect(std.mem.find(u8, ok.text, "needs a name") == null);
-    _ = try rig.go("subagent.code{task='a', name='NM3 fix names', scout_skip='no files'}");
-    _ = try rig.go("subagent.code{task='a', name='revisão rápida', scout_skip='no files'}");
+    _ = try rig.go(
+        "subagent.code{task='a', accept={'ok'}, name='NM3 fix names', scout_skip='no files'}",
+    );
+    _ = try rig.go(
+        "subagent.code{task='a', accept={'ok'}, name='revisão rápida', scout_skip='no files'}",
+    );
     const run = rig.scheduler.actor.get(0);
     try testing.expectEqualStrings("builder", run.name);
     try testing.expectEqual(run_module.State.running, run.state);
@@ -232,10 +237,12 @@ test "worker start: a name outside the standard form is normalized, not refused"
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    const started = try rig.go("return subagent.code{task='a', " ++
+    const started = try rig.go("return subagent.code{task='a', accept={'ok'}, " ++
         "name='  NM3:  fix\\tworker\\n names ', scout_skip='no files'}.text");
     try testing.expect(!started.failed);
-    _ = try rig.go("subagent.code{task='a', name='WC2-split  rows', scout_skip='no files'}");
+    _ = try rig.go(
+        "subagent.code{task='a', accept={'ok'}, name='WC2-split  rows', scout_skip='no files'}",
+    );
     try testing.expectEqualStrings("NM3 fix worker names", rig.scheduler.actor.get(0).name);
     try testing.expectEqualStrings("WC2 split rows", rig.scheduler.actor.get(1).name);
 }
@@ -245,16 +252,19 @@ test "worker start: a missing or unusable name is inferred from the task" {
     try rig.init();
     defer rig.deinit();
     const missing = try rig.go("return subagent.code{" ++
-        "task='Fix the parser bug. Then run its tests.', scout_skip='no files'}.text");
+        "task='Fix the parser bug. Then run its tests.', accept={'ok'}, " ++
+        "scout_skip='no files'}.text");
     try testing.expect(!missing.failed);
     try testing.expect(std.mem.find(u8, missing.text, "needs a name") == null);
     _ = try rig.go("subagent.code{task='NM3: make worker names standard in every start path', " ++
-        "name=' ?!. ', scout_skip='no files'}");
-    _ = try rig.go("subagent.code{task='Trim the cache\\nsecond line', " ++
+        "accept={'ok'}, name=' ?!. ', scout_skip='no files'}");
+    _ = try rig.go("subagent.code{task='Trim the cache\\nsecond line', accept={'ok'}, " ++
         "name=string.rep('x', 97), scout_skip='no files'}");
     // A plan step with an unusable name takes its standardized title.
     _ = try rig.seed_plan("P", &.{.{ .title = "DX:  build  it" }});
-    _ = try rig.go("subagent.code{step=1, task='c', name='   ', scout_skip='no files'}");
+    _ = try rig.go(
+        "subagent.code{step=1, task='c', accept={'ok'}, name='   ', scout_skip='no files'}",
+    );
     try testing.expectEqual(@as(usize, 4), rig.scheduler.actor.entries.items.len);
     try testing.expectEqualStrings("Fix the parser bug", rig.scheduler.actor.get(0).name);
     try testing.expectEqualStrings(
@@ -269,7 +279,9 @@ test "worker start: with nothing to infer it starts with a fallback name and a r
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    const started = try rig.go("return subagent.code{task='?? !!', scout_skip='no files'}.text");
+    const started = try rig.go(
+        "return subagent.code{task='?? !!', accept={'ok'}, scout_skip='no files'}.text",
+    );
     try testing.expect(!started.failed);
     const run = rig.scheduler.actor.get(0);
     try testing.expectEqualStrings("Unnamed worker", run.name);
@@ -329,7 +341,10 @@ test "workers tools: a msg with a request id sends once and returns the first re
     try rig.init();
     defer rig.deinit();
     const arena = rig.arena.allocator();
-    _ = try rig.go("return subagent.code{task='build it', name='builder', scout_skip='no files'}");
+    _ = try rig.go(
+        "return subagent.code{task='build it', accept={'ok'}, name='builder', " ++
+            "scout_skip='no files'}",
+    );
     const id = try arena.dupe(u8, rig.scheduler.actor.get(0).id);
     const args: Coordinator.MsgArgs = .{
         .to = id,
@@ -353,7 +368,7 @@ test "workers requests: start leaves the first two mail numbers for the worker a
     try rig.init();
     defer rig.deinit();
     const started = try rig.go(
-        "return subagent.code{task='do',name='builder',scout_skip='no files'}",
+        "return subagent.code{task='do',accept={'ok'},name='builder',scout_skip='no files'}",
     );
     try testing.expect(!started.failed);
     const run = rig.scheduler.actor.get(0);
@@ -380,7 +395,7 @@ test "workers requests: mail readers do not show queued requests or pending answ
     defer rig.deinit();
     const arena = rig.arena.allocator();
     const started = try rig.go(
-        "return subagent.code{task='do',name='builder',scout_skip='no files'}",
+        "return subagent.code{task='do',accept={'ok'},name='builder',scout_skip='no files'}",
     );
     try testing.expect(!started.failed);
     const worker = rig.scheduler.actor.get(0);
@@ -420,8 +435,16 @@ test "workers tools: start refuses invalid scout recipes before admission" {
     try rig.init();
     defer rig.deinit();
     const cases = [_]struct { expression: []const u8, why: []const u8 }{
-        .{ .expression = "{}", .why = "scout must contain 1..4 selected slices" },
-        .{ .expression = "{1}", .why = "each scout object needs a scoped path" },
+        .{
+            .expression = "{}",
+            .why = "subagent.code: scout must be a list of scout objects. " ++
+                "Form: subagent.code{task, accept, scout|scout_skip}.",
+        },
+        .{
+            .expression = "{1}",
+            .why = "subagent.code: scout must be a list of scout objects. " ++
+                "Form: subagent.code{task, accept, scout|scout_skip}.",
+        },
         .{ .expression = "{{paths={}}}", .why = "paths must contain 1..4 relative scopes" },
         .{ .expression = "{{paths={'src','../other'}}}", .why = "scout paths must be receiver-local relative scopes" },
         .{ .expression = "{{path='.'}}", .why = "scout path must name a relative file or folder scope, not the root" },
@@ -439,12 +462,16 @@ test "workers tools: start refuses invalid scout recipes before admission" {
     };
     for (cases) |case| {
         const script = try rig.arena.allocator().print(
-            "local ok, why = pcall(subagent.code, {{task='x', name='builder', scout={s}}}); " ++
+            "local ok, why = pcall(subagent.code, " ++
+                "{{task='x', accept={{'ok'}}, name='builder', scout={s}}}); " ++
                 "assert(not ok); return why",
             .{case.expression},
         );
         const actual = try rig.go(script);
-        const expected = try rig.arena.allocator().print("worker: {s}", .{case.why});
+        const expected = if (std.mem.startsWith(u8, case.why, "subagent."))
+            case.why
+        else
+            try rig.arena.allocator().print("worker: {s}", .{case.why});
         try testing.expectEqualStrings(expected, actual.text);
         try testing.expectEqual(0, rig.scheduler.actor.entries.items.len);
     }
@@ -474,7 +501,7 @@ test "start scout: a task that names checkout files gets their recipe; its scout
     // A free-text skip on a task that names checkout files: refused with the scout to send.
     const refused = try rig.go(
         "local ok, why = pcall(subagent.code, " ++
-            "{task='Fix `a` in src/a.zig:1-3 and (src/b.zig).', " ++
+            "{task='Fix `a` in src/a.zig:1-3 and (src/b.zig).', accept={'ok'}, " ++
             "name='fixer', scout_skip='known target'}); assert(not ok); return why",
     );
     try testing.expectEqualStrings(
@@ -484,8 +511,8 @@ test "start scout: a task that names checkout files gets their recipe; its scout
         refused.text,
     );
     const one = try rig.go(
-        "local ok, why = pcall(subagent.code, {task='Fix ./src/a.zig.', name='fixer', " ++
-            "scout_skip='known target'}); assert(not ok); return why",
+        "local ok, why = pcall(subagent.code, {task='Fix ./src/a.zig.', accept={'ok'}, " ++
+            "name='fixer', scout_skip='known target'}); assert(not ok); return why",
     );
     try testing.expect(std.mem.find(u8, one.text, "Send scout={{path=\"src/a.zig\"}} or") != null);
     try testing.expectEqual(0, rig.scheduler.actor.entries.items.len);
@@ -494,7 +521,7 @@ test "start scout: a task that names checkout files gets their recipe; its scout
     // slash or a dot, an absolute path and a path above the checkout are not names.
     const skipped = try rig.go(
         "return subagent.code{task='Answer and/or sum up src/missing.zig, e.g. /src/a.zig or " ++
-            "../src/a.zig.', name='writer', scout_skip='no checkout source'}.text",
+            "../src/a.zig.', accept={'ok'}, name='writer', scout_skip='no checkout source'}.text",
     );
     try testing.expect(!skipped.failed);
     try testing.expect(std.mem.find(u8, skipped.text, "Scout skipped:") != null);
@@ -502,7 +529,7 @@ test "start scout: a task that names checkout files gets their recipe; its scout
 
     // No scout and no skip: the start derives the recipe from the names.
     const derived = try rig.go(
-        "return subagent.code{task='Fix src/a.zig.', name='fixer'}.text",
+        "return subagent.code{task='Fix src/a.zig.', accept={'ok'}, name='fixer'}.text",
     );
     try testing.expect(!derived.failed);
     try testing.expect(std.mem.find(
@@ -516,13 +543,15 @@ test "start scout: a task that names checkout files gets their recipe; its scout
         rig.scheduler.actor.get(1).scout_seed,
     );
 
-    // No scout, no skip and no name: the start is refused as before.
+    // No scout, no skip and no name: the start is refused with typed no_scout (C24).
     const bare = try rig.go(
-        "local ok, why = pcall(subagent.code, {task='Answer the user.', name='writer'}); " ++
-            "assert(not ok); return why",
+        "local ok, why = pcall(subagent.code, {task='Answer the user.', accept={'ok'}, " ++
+            "name='writer'}); assert(not ok); return why",
     );
     try testing.expectEqualStrings(
-        "worker: start requires receiver-local scout recipes or a nonempty scout_skip reason",
+        "subagent.code: start requires receiver-local scout recipes or a nonempty scout_skip " ++
+            "reason: scout={...} or scout_skip=\"<why>\". " ++
+            "Form: subagent.code{task, accept, scout|scout_skip}.",
         bare.text,
     );
 
@@ -536,7 +565,7 @@ test "start scout: a task that names checkout files gets their recipe; its scout
         }
     }.check };
     const denied = try rig.go(
-        "return subagent.code{task='Fix src/a.zig.', name='fixer', " ++
+        "return subagent.code{task='Fix src/a.zig.', accept={'ok'}, name='fixer', " ++
             "scout_skip='known target'}.text",
     );
     try testing.expect(!denied.failed);
@@ -561,7 +590,8 @@ test "reference worker scout: start selection is bounded and refuses each varied
     const again = try start_scout.prepare(arena, null, selection, null, "");
     try testing.expectEqualStrings(wire.text, again.text);
     const misplaced = try rig.go(
-        "local ok, why = pcall(subagent.code, {task='t', name='n', scout={{path='src/harness', " ++
+        "local ok, why = pcall(subagent.code, " ++
+            "{task='t', accept={'ok'}, name='n', scout={{path='src/harness', " ++
             "queries={{id='bs', op='symbols', path='src/byte_scan/byte_scan.odin'}}}}}); " ++
             "assert(not ok); return why",
     );
@@ -682,8 +712,10 @@ test "workers tools: consult{} and tools.consult{} are removed pre-run and name 
     defer rig.deinit();
     const want = "consult{} is removed. Use agent.oracle{question=..., handoff=...}.";
     for ([_][]const u8{
-        "subagent.code{task='x', scout_skip='no files'}\nreturn consult{question='q'}",
-        "subagent.code{task='x', scout_skip='no files'}\nreturn tools.consult{question='q'}",
+        "subagent.code{task='x', accept={'ok'}, scout_skip='no files'}\n" ++
+            "return consult{question='q'}",
+        "subagent.code{task='x', accept={'ok'}, scout_skip='no files'}\n" ++
+            "return tools.consult{question='q'}",
     }) |source| {
         const removed = try rig.go(source);
         try testing.expect(removed.failed);
@@ -797,7 +829,7 @@ test "workers tools: the coordination tools are strict: a misspelt field is take
     try testing.expectEqualStrings("why?", mails[0].text);
     // `tsak` for subagent's required `task`.
     const started = try rig.go(
-        "return tools.subagent{role='worker', tsak='build it', " ++
+        "return tools.subagent{role='worker', tsak='build it', accept={'ok'}, " ++
             "name='builder', scout_skip='no files'}",
     );
     try testing.expect(!started.failed);
@@ -996,7 +1028,8 @@ test "workers tools: a consultant and an oracle start no workers; an oracle's re
     const nested = try rig.go("return select(2, pcall(agent.oracle, {question=\"x\"}))");
     try testing.expect(std.mem.find(u8, nested.text, "no recursion") != null);
     const consultant_start = try rig.go(
-        "return tools.subagent({role=\"worker\", task=\"x\", name=\"y\"}, {expect=\"fail\"})",
+        "return tools.subagent({role=\"worker\", task=\"x\", accept={\"ok\"}, name=\"y\"}, " ++
+            "{expect=\"fail\"})",
     );
     try testing.expect(std.mem.find(
         u8,
@@ -1006,7 +1039,7 @@ test "workers tools: a consultant and an oracle start no workers; an oracle's re
     rig.coordinator.caller.role = .main;
     // A start's own policy that does not parse: the text names the source "worker start".
     const bad_rule = try rig.go(
-        "return tools.subagent({role=\"worker\", task=\"x\", name=\"y\", " ++
+        "return tools.subagent({role=\"worker\", task=\"x\", accept={\"ok\"}, name=\"y\", " ++
             "scout_skip=\"no code\", " ++
             "policy={rules={{allow=\"Bash(x)\"}}}}, {expect=\"fail\"})",
     );
@@ -1016,7 +1049,7 @@ test "workers tools: a consultant and an oracle start no workers; an oracle's re
         "worker start: policy: worker start: unparsable rule: Bash(x)",
     ) != null);
     const bad_json = try rig.go("return select(2, pcall(subagent.code, " ++
-        "{task=\"x\", name=\"y\", scout_skip=\"no code\", policy=\"{nope\"}))");
+        "{task=\"x\", accept={\"ok\"}, name=\"y\", scout_skip=\"no code\", policy=\"{nope\"}))");
     try testing.expect(std.mem.find(
         u8,
         bad_json.text,
@@ -1025,7 +1058,8 @@ test "workers tools: a consultant and an oracle start no workers; an oracle's re
     try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
     rig.coordinator.caller.role = .oracle;
     const oracle_start = try rig.go(
-        "return tools.subagent({role=\"worker\", task=\"x\", name=\"y\"}, {expect=\"fail\"})",
+        "return tools.subagent({role=\"worker\", task=\"x\", accept={\"ok\"}, name=\"y\"}, " ++
+            "{expect=\"fail\"})",
     );
     try testing.expect(std.mem.find(u8, oracle_start.text, "an oracle only answers") != null);
     const oracle_plan = try rig.go(
@@ -1084,14 +1118,15 @@ test "workers tools: start, native worker and plan steps enforce both deny rules
         \\{"rules":[{"deny":"exec rm *"}]}
     ;
     const started = try rig.go(
-        \\text(tools.subagent{role="worker", task="b", name="two", scout_skip="no files",
+        \\text(tools.subagent{role="worker", task="b", accept={"ok"},
+        \\  name="two", scout_skip="no files",
         \\  policy={rules={{deny="exec git push *"}}}})
     );
     _ = try rig.seed_plan("P", &.{.{ .title = "s1" }});
     _ = try rig.go(
-        \\subagent.code{task="a", name="one", scout_skip="no files",
+        \\subagent.code{task="a", accept={"ok"}, name="one", scout_skip="no files",
         \\  policy={rules={{deny="exec git push *"}}}}
-        \\subagent.code{task="c", step=1, scout_skip="no files",
+        \\subagent.code{task="c", accept={"ok"}, step=1, scout_skip="no files",
         \\  policy={rules={{deny="exec git push *"}}}}
     );
     try testing.expectEqual(@as(usize, 3), rig.scheduler.actor.entries.items.len);
@@ -1402,7 +1437,8 @@ test "workers tools: step packet gives a step worker the done contract and the c
         .{ .title = "other" },
     });
     const started = try rig.go(
-        "return subagent.code{task='Build it.', step=1, scout_skip='no files'}.text",
+        "return subagent.code{task='Build it.', accept={'ok'}, step=1, " ++
+            "scout_skip='no files'}.text",
     );
     try testing.expect(!started.failed);
     const run = rig.scheduler.actor.get(0);
@@ -1428,7 +1464,8 @@ test "workers tools: step packet of a step with no criteria names the host's clo
     defer rig.deinit();
     _ = try rig.seed_plan("Ship", &.{.{ .title = "build" }});
     const started = try rig.go(
-        "return subagent.code{task='Build it.', step=1, scout_skip='no files'}.text",
+        "return subagent.code{task='Build it.', accept={'ok'}, step=1, " ++
+            "scout_skip='no files'}.text",
     );
     try testing.expect(!started.failed);
     const task = rig.scheduler.actor.get(0).task;
@@ -1446,9 +1483,19 @@ test "workers tools: reviewer packet gives the step's criteria and the review ca
         .{ .title = "build", .summary = "the binary", .accept = &.{"tests pass"} },
     });
     const started = try rig.go(
-        "return subagent.code{task='Build it.', step=1, scout_skip='no files'}.text",
+        "return subagent.code{task='Build it.', accept={'ok'}, step=1, " ++
+            "scout_skip='no files'}.text",
     );
     try testing.expect(!started.failed);
+    const step_run = rig.scheduler.actor.get(0);
+    step_run.state = .done;
+    try db_module.run_put(
+        rig.db,
+        rig.arena.allocator(),
+        step_run,
+        rig.coordinator.caller.session,
+        null,
+    );
     const code = try std.fmt.allocPrint(
         testing.allocator,
         "return subagent.review{{task='Review it.', " ++
@@ -1473,14 +1520,18 @@ test "workers tools: a review of work on no plan step goes on the reviewer's run
     defer rig.deinit();
     const arena = rig.arena.allocator();
     const started = try rig.go(
-        "return subagent.code{task='Build it.', name='builder', scout_skip='no files'}.text",
+        "return subagent.code{task='Build it.', accept={'ok'}, name='builder', " ++
+            "scout_skip='no files'}.text",
     );
     try testing.expect(!started.failed);
+    const worker_run = rig.scheduler.actor.get(0);
+    worker_run.state = .done;
+    try db_module.run_put(rig.db, arena, worker_run, rig.coordinator.caller.session, null);
     const code = try std.fmt.allocPrint(
         arena,
         "return subagent.review{{task='Review it.', of='{s}', " ++
             "name='rev', scout_skip='no files'}}.text",
-        .{rig.scheduler.actor.get(0).id},
+        .{worker_run.id},
     );
     const reviewer = try rig.go(code);
     try testing.expect(!reviewer.failed);
@@ -1644,7 +1695,10 @@ test "workers tools: msg to an ended child resumes it; to a running one it is ma
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    _ = try rig.go("return subagent.code{task='build it', name='builder', scout_skip='no files'}");
+    _ = try rig.go(
+        "return subagent.code{task='build it', accept={'ok'}, name='builder', " ++
+            "scout_skip='no files'}",
+    );
     const id = try rig.arena.allocator().dupe(u8, rig.scheduler.actor.get(0).id);
     const script = try rig.arena.allocator().print(
         "return tools.msg{{action=\"send\", to=\"{s}\", text=\"one more line\"}}",
@@ -1712,7 +1766,10 @@ test "workers tools: msg to a failed child resumes it" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    _ = try rig.go("return subagent.code{task='build it', name='builder', scout_skip='no files'}");
+    _ = try rig.go(
+        "return subagent.code{task='build it', accept={'ok'}, name='builder', " ++
+            "scout_skip='no files'}",
+    );
     const id = try rig.arena.allocator().dupe(u8, rig.scheduler.actor.get(0).id);
     try rig.scheduler.send(.{ .turn_ended = .{ .run = 0, .end = .{ .failed = .{
         .cause = .provider,
@@ -2593,17 +2650,22 @@ test "workers tools: start defaults to a managed tree only in a checkout with a 
     if (try git(arena, io, root, &.{ "init", "-q", "-b", "seed" }) == null) {
         return error.TestUnexpectedResult;
     }
-    _ = try rig.go("return subagent.code{task='a',name='unborn',scout_skip='no files'}");
+    _ = try rig.go(
+        "return subagent.code{task='a',accept={'ok'},name='unborn',scout_skip='no files'}",
+    );
     try testing.expect(!rig.scheduler.actor.get(0).worktree);
     const commit = try git(arena, io, root, &.{
         "-c",     "user.name=test", "-c",            "user.email=t@t",
         "commit", "--no-gpg-sign",  "--allow-empty", "-mseed",
     });
     try testing.expect(commit != null);
-    _ = try rig.go("return subagent.code{task='a',name='default tree',scout_skip='no files'}");
+    _ = try rig.go(
+        "return subagent.code{task='a',accept={'ok'},name='default tree',scout_skip='no files'}",
+    );
     try testing.expect(rig.scheduler.actor.get(1).worktree);
     _ = try rig.go(
-        "return subagent.code{task='a',name='shared tree',worktree=false,scout_skip='no files'}",
+        "return subagent.code{task='a',accept={'ok'},name='shared tree',worktree=false," ++
+            "scout_skip='no files'}",
     );
     try testing.expect(!rig.scheduler.actor.get(2).worktree);
 }
@@ -2755,7 +2817,7 @@ test "task kind: start step takes the step kind without a kind argument" {
     const arena = rig.arena.allocator();
     _ = try rig.seed_plan("Ship", &.{.{ .title = "Bug", .kind = .fix }});
     const started = try rig.go(
-        "return tools.subagent{role='worker', task='fix the bug', step=1, " ++
+        "return tools.subagent{role='worker', task='fix the bug', accept={'ok'}, step=1, " ++
             "scout_skip='no files'}",
     );
     try testing.expect(!started.failed);
@@ -2769,7 +2831,7 @@ test "task kind: worktree=false and no kind gives investigate" {
     defer rig.deinit();
     const arena = rig.arena.allocator();
     const started = try rig.go(
-        "return tools.subagent{role='worker', task='audit logs', worktree=false, " ++
+        "return tools.subagent{role='worker', task='audit logs', accept={'ok'}, worktree=false, " ++
             "scout_skip='no files'}",
     );
     try testing.expect(!started.failed);
@@ -2796,7 +2858,7 @@ test "task kind: a step and start without kind keep today's output byte for byte
     );
     // The native subagent tool with no kind: the start infers it.
     const started = try rig.go(
-        "return tools.subagent{role='worker', task='build it', name='builder', " ++
+        "return tools.subagent{role='worker', task='build it', accept={'ok'}, name='builder', " ++
             "scout_skip='no files'}",
     );
     try testing.expect(!started.failed);
@@ -2839,20 +2901,24 @@ test "task kind: explicit, step, reviewer, specialty and bad step kind" {
     try testing.expect(!shown.failed);
     try testing.expect(std.mem.find(u8, shown.text, "1 Fix bug · kind fix") != null);
     const inherited = try rig.go(
-        "return tools.subagent{role='worker', task='repro and fix', step=1, " ++
+        "return tools.subagent{role='worker', task='repro and fix', accept={'ok'}, step=1, " ++
             "scout_skip='no files'}",
     );
     try testing.expect(!inherited.failed);
-    try testing.expectEqual(run_module.TaskKind.fix, rig.scheduler.actor.get(0).kind);
+    const inherited_run = rig.scheduler.actor.get(0);
+    try testing.expectEqual(run_module.TaskKind.fix, inherited_run.kind);
 
     const override = try rig.go(
-        "return subagent.docs{task='update readme', step=2, scout_skip='no files'}.run",
+        "return subagent.docs{task='update readme', accept={'ok'}, step=2, " ++
+            "scout_skip='no files'}.run",
     );
     try testing.expect(!override.failed);
     try testing.expectEqual(run_module.TaskKind.docs, rig.scheduler.actor.get(1).kind);
 
-    // Reviewer via of= gets review even when worktree=false.
-    const of_id = rig.scheduler.actor.get(0).id;
+    // Reviewer via of= gets review even when worktree=false (transition target to done first, C9).
+    inherited_run.state = .done;
+    try db_module.run_put(rig.db, arena, inherited_run, rig.coordinator.caller.session, null);
+    const of_id = inherited_run.id;
     const rev_code = try std.fmt.allocPrint(
         arena,
         "return subagent.review{{task='review diff', of='{s}', worktree=false, " ++
@@ -2898,12 +2964,16 @@ test "start default effort: medium for workers, high for reviews, explicit and r
 
     // Default worker without effort or route setting gets medium.
     const w = try rig.go(
-        "return subagent.code{task='implement feature', scout_skip='no files'}.run",
+        "return subagent.code{task='implement feature', accept={'ok'}, scout_skip='no files'}.run",
     );
     try testing.expect(!w.failed);
     const worker_run = rig.scheduler.actor.get(0);
     try testing.expectEqual(run_module.Thinking.medium, worker_run.thinking);
     try testing.expectEqual(run_module.ThinkingSource.workers, worker_run.thinking_from);
+
+    // Transition worker_run to terminal state before review (C9).
+    worker_run.state = .done;
+    try db_module.run_put(rig.db, arena, worker_run, rig.coordinator.caller.session, null);
 
     // Review via of= without effort gets high.
     const rev_code = try std.fmt.allocPrint(
@@ -2931,7 +3001,8 @@ test "start default effort: medium for workers, high for reviews, explicit and r
 
     // Explicit effort wins over default.
     const explicit = try rig.go(
-        "return subagent.code{task='quick check', effort='low', scout_skip='no files'}.run",
+        "return subagent.code{task='quick check', accept={'ok'}, effort='low', " ++
+            "scout_skip='no files'}.run",
     );
     try testing.expect(!explicit.failed);
     const explicit_run = rig.scheduler.actor.get(3);
@@ -2940,7 +3011,9 @@ test "start default effort: medium for workers, high for reviews, explicit and r
 
     // Configured workers_routes thinking wins over default when a start gives no effort.
     try rig.coordinator.workers_routes(arena, "{\"worker\":{\"thinking\":\"xhigh\"}}");
-    const routed = try rig.go("return subagent.code{task='routed', scout_skip='no files'}.run");
+    const routed = try rig.go(
+        "return subagent.code{task='routed', accept={'ok'}, scout_skip='no files'}.run",
+    );
     try testing.expect(!routed.failed);
     const routed_run = rig.scheduler.actor.get(4);
     try testing.expectEqual(run_module.Thinking.xhigh, routed_run.thinking);
@@ -3009,7 +3082,9 @@ test "orch-role read-back: start, worker_start, subagent tools, subagent.*, plan
     try expect_prompt_role_line(ws_rev_row, "Role: reviewer.");
 
     // 2. subagent.* codemode verb helpers.
-    const c_res = try rig.go("return subagent.code{task='write code', scout_skip='no files'}.text");
+    const c_res = try rig.go(
+        "return subagent.code{task='write code', accept={'ok'}, scout_skip='no files'}.text",
+    );
     try testing.expect(!c_res.failed);
     try testing.expect(std.mem.find(u8, c_res.text, "(subagent, worker)") != null);
     const c_id = rig.scheduler.actor.get(1).id;
@@ -3018,7 +3093,9 @@ test "orch-role read-back: start, worker_start, subagent tools, subagent.*, plan
     try testing.expectEqual(run_module.TaskKind.code, c_row.kind);
     try expect_prompt_role_line(c_row, "Role: worker.");
 
-    const f_res = try rig.go("return subagent.fix{task='fix bug', scout_skip='no files'}.run");
+    const f_res = try rig.go(
+        "return subagent.fix{task='fix bug', accept={'ok'}, scout_skip='no files'}.run",
+    );
     try testing.expect(!f_res.failed);
     const f_row = (try db_module.run_get(rig.db, arena, rig.scheduler.actor.get(2).id)).?;
     try testing.expectEqual(run_module.Role.worker, f_row.role);
@@ -3041,13 +3118,16 @@ test "orch-role read-back: start, worker_start, subagent tools, subagent.*, plan
     try testing.expectEqual(run_module.TaskKind.design, des_row.kind);
 
     const doc_res = try rig.go(
-        "return subagent.docs{task='update readme', scout_skip='no files'}.run",
+        "return subagent.docs{task='update readme', accept={'ok'}, scout_skip='no files'}.run",
     );
     try testing.expect(!doc_res.failed);
     const doc_row = (try db_module.run_get(rig.db, arena, rig.scheduler.actor.get(5).id)).?;
     try testing.expectEqual(run_module.Role.worker, doc_row.role);
     try testing.expectEqual(run_module.TaskKind.docs, doc_row.kind);
 
+    const c_run = rig.scheduler.actor.get(1);
+    c_run.state = .done;
+    try db_module.run_put(rig.db, arena, c_run, rig.coordinator.caller.session, null);
     const rev_code = try std.fmt.allocPrint(
         arena,
         "return subagent.review{{of='{s}', task='review code', " ++
@@ -3073,7 +3153,7 @@ test "orch-role read-back: start, worker_start, subagent tools, subagent.*, plan
         arena,
         .subagent,
         "{\"role\":\"worker\",\"kind\":\"fix\"," ++
-            "\"task\":\"native fix\",\"scout_skip\":\"no files\"}",
+            "\"task\":\"native fix\",\"accept\":[\"ok\"],\"scout_skip\":\"no files\"}",
     );
     try testing.expect(!nt_worker.failed);
     const nt_w_row = (try db_module.run_get(rig.db, arena, rig.scheduler.actor.get(7).id)).?;
@@ -3142,7 +3222,7 @@ test "reviewer start: no worktree and cwd follows target tree" {
 
     // Control: a normal worker in a committed repo gets a worktree.
     const normal = try rig.go(
-        "return subagent.code{task='code it',name='normal',scout_skip='no files'}",
+        "return subagent.code{task='code it',accept={'ok'},name='normal',scout_skip='no files'}",
     );
     try testing.expect(!normal.failed);
     try testing.expect(rig.scheduler.actor.get(0).worktree);
@@ -3180,6 +3260,7 @@ test "reviewer start: no worktree and cwd follows target tree" {
     try db_module.run_put(rig.db, arena, &.{
         .id = "yw_x1",
         .parent = "sup:s1",
+        .state = .done,
         .name = "lane x1",
         .cwd = root,
         .wt_path = wt_x1,
@@ -3200,6 +3281,7 @@ test "reviewer start: no worktree and cwd follows target tree" {
     try db_module.run_put(rig.db, arena, &.{
         .id = "yw_x2",
         .parent = "sup:s1",
+        .state = .done,
         .name = "lane x2",
         .cwd = cwd_x2,
         .wt_path = "",
@@ -3259,6 +3341,7 @@ test "reviewer start: scout_skip accepted with named files and scout resolves ag
     try db_module.run_put(rig.db, arena, &.{
         .id = "yw_lane",
         .parent = "sup:s1",
+        .state = .done,
         .name = "lane",
         .cwd = caller_dir,
         .wt_path = lane_dir,
@@ -3267,7 +3350,8 @@ test "reviewer start: scout_skip accepted with named files and scout resolves ag
 
     // Control: non-review start still refuses scout_skip when task names checkout source.
     const worker_refused = try rig.go(
-        "return subagent.code{task='Fix src/caller_only.zig', name='fix', scout_skip='skip'}",
+        "return subagent.code{task='Fix src/caller_only.zig', accept={'ok'}, name='fix', " ++
+            "scout_skip='skip'}",
     );
     try testing.expect(worker_refused.failed);
     try testing.expect(std.mem.find(u8, worker_refused.text, "scout_skip refused") != null);
@@ -3400,6 +3484,7 @@ test "reviewer start: workflow reviews earlier workflow run across worktrees and
         .id = "yw_c1",
         .parent = "yw_wf1",
         .role = .worker,
+        .state = .done,
         .name = "code1",
         .cwd = wt_orch,
         .wt_path = wt_c1,
@@ -3409,6 +3494,7 @@ test "reviewer start: workflow reviews earlier workflow run across worktrees and
         .id = "yw_c2",
         .parent = "yw_wf1",
         .role = .worker,
+        .state = .done,
         .name = "code2",
         .cwd = proj,
         .wt_path = "",
@@ -3469,6 +3555,7 @@ test "reviewer start: workflow reviews earlier workflow run across worktrees and
         .id = "yw_mc1",
         .parent = "yw_mwf1",
         .role = .worker,
+        .state = .done,
         .name = "mcode1",
         .cwd = proj,
         .wt_path = wt_c1,
@@ -3502,6 +3589,7 @@ test "reviewer start: workflow reviews earlier workflow run across worktrees and
         .id = "yw_ext_c",
         .parent = "yw_wf1",
         .role = .worker,
+        .state = .done,
         .name = "ext",
         .cwd = ext_wt2,
         .wt_path = ext_wt2,
@@ -3647,7 +3735,7 @@ test "reviewer start: workflow of= refuses cross-session, worker, escape, and fo
         );
         const res = try rig.coordinator.worker_start(arena, body, .{});
         try testing.expect(res.failed);
-        try testing.expect(std.mem.find(u8, res.text, "is not in the caller's session") != null);
+        try testing.expect(std.mem.find(u8, res.text, "is not in your session tree.") != null);
     }
 
     // Plain worker / reviewer still refused (C6).
@@ -3698,6 +3786,7 @@ test "reviewer start: workflow of= refuses cross-session, worker, escape, and fo
             .id = item.id,
             .parent = "yw_orch",
             .role = .worker,
+            .state = .done,
             .cwd = item.tree,
             .wt_path = item.tree,
             .task = "bad tree",
@@ -3743,7 +3832,9 @@ test "orch-role b1: of= refuses non-reviewer agent or metadata role" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    const w = try rig.go("return subagent.code{task='child', scout_skip='no files'}");
+    const w = try rig.go(
+        "return subagent.code{task='child', accept={'ok'}, scout_skip='no files'}",
+    );
     try testing.expect(!w.failed);
     const child_id = rig.scheduler.actor.get(0).id;
     const arena = rig.arena.allocator();
@@ -3751,12 +3842,11 @@ test "orch-role b1: of= refuses non-reviewer agent or metadata role" {
     // The verb names the agent: a worker verb with of= is refused.
     const r1 = try rig.go(try std.fmt.allocPrint(
         arena,
-        "return subagent.code{{task='rev', of='{s}', scout_skip='no files'}}",
+        "return subagent.code{{task='rev', accept={{'ok'}}, of='{s}', scout_skip='no files'}}",
         .{child_id},
     ));
     try testing.expect(r1.failed);
-    const of_error = @import("subagent.zig").OF_REVIEWER_ONLY_ERROR;
-    try testing.expect(std.mem.find(u8, r1.text, of_error) != null);
+    try testing.expect(std.mem.find(u8, r1.text, "unknown field of") != null);
 
     const r2 = try rig.coordinator.worker_start(arena, try std.fmt.allocPrint(
         arena,
@@ -3768,7 +3858,10 @@ test "orch-role b1: of= refuses non-reviewer agent or metadata role" {
     try testing.expect(r2.failed);
     try testing.expectEqualStrings("worker start: of= requires role reviewer", r2.text);
 
-    // As on main, of= starts a review of that run.
+    // As on main, of= starts a review of that ended run (C9).
+    const child_run = rig.scheduler.actor.get(0);
+    child_run.state = .done;
+    try db_module.run_put(rig.db, arena, child_run, rig.coordinator.caller.session, null);
     const r3 = try rig.go(try std.fmt.allocPrint(
         arena,
         "return subagent.review{{task='rev', of='{s}', scout_skip='no files'}}",
@@ -3871,7 +3964,7 @@ test "orch-result: step_task names required done fields per kind and keeps code 
     rig.coordinator.caller.plan = plan_id;
 
     const code_res = try rig.go(
-        "return subagent.code{task='do code', step=1, scout_skip='no files'}",
+        "return subagent.code{task='do code', accept={'ok'}, step=1, scout_skip='no files'}",
     );
     try testing.expect(!code_res.failed);
     const code_run = rig.scheduler.actor.get(0);
@@ -3884,7 +3977,7 @@ test "orch-result: step_task names required done fields per kind and keeps code 
     );
 
     const fix_res = try rig.go(
-        "return subagent.fix{task='do fix', step=2, scout_skip='no files'}",
+        "return subagent.fix{task='do fix', accept={'ok'}, step=2, scout_skip='no files'}",
     );
     try testing.expect(!fix_res.failed);
     const fix_run = rig.scheduler.actor.get(1);
@@ -3946,20 +4039,23 @@ test "orch-verbs eval: subagent.eval fills defaults, target result, and skips sc
     defer rig.deinit();
     const arena = rig.arena.allocator();
 
-    // Missing of= is refused with exact text.
+    // Missing of= is refused with typed missing_field.
     const missing = try rig.go("return subagent.eval{}");
     try testing.expect(missing.failed);
     try testing.expect(
-        std.mem.find(u8, missing.text, "subagent: eval requires of=<run id>") != null,
+        std.mem.find(u8, missing.text, "subagent.eval: of is required: of=\"<run id>\".") != null,
     );
 
     // 1. Non-step worker with brief acceptance lines + stored typed result.
     const w = try rig.go(
         "return subagent.code{task='Build widget\\nAccept:\\n- builds cleanly\\n- tests pass'," ++
-            " scout_skip='no files'}",
+            " accept={'builds cleanly'}, scout_skip='no files'}",
     );
     try testing.expect(!w.failed);
-    const worker_id = rig.scheduler.actor.get(0).id;
+    const worker_run = rig.scheduler.actor.get(0);
+    worker_run.state = .done;
+    try db_module.run_put(rig.db, arena, worker_run, rig.coordinator.caller.session, null);
+    const worker_id = worker_run.id;
     try db_module.result_put(
         rig.db,
         worker_id,
@@ -3996,10 +4092,14 @@ test "orch-verbs eval: subagent.eval fills defaults, target result, and skips sc
         .{ .title = "step 1", .accept = &.{ "step crit A", "step crit B" } },
     });
     const sw = try rig.go(
-        "return subagent.code{task='implement step 1', step=1, scout_skip='no files'}",
+        "return subagent.code{task='implement step 1', accept={'ok'}, step=1, " ++
+            "scout_skip='no files'}",
     );
     try testing.expect(!sw.failed);
-    const step_worker_id = rig.scheduler.actor.get(2).id;
+    const step_worker_run = rig.scheduler.actor.get(2);
+    step_worker_run.state = .done;
+    try db_module.run_put(rig.db, arena, step_worker_run, rig.coordinator.caller.session, null);
+    const step_worker_id = step_worker_run.id;
     const ev2 = try rig.go(try arena.print(
         "return subagent.eval{{of='{s}', goal='verify step 1 outcome'}}",
         .{step_worker_id},
@@ -4025,7 +4125,7 @@ test "orch-verbs eval: eval_task refuses more than LIST_MAX accept lines and rec
     for (1..66) |i| {
         try brief.writer.print("- crit {d}\n", .{i});
     }
-    var w_brief: run_module.Run = .{ .kind = .code, .role = .worker };
+    var w_brief: run_module.Run = .{ .kind = .code, .role = .worker, .state = .done };
     defer w_brief.deinit(testing.allocator);
     try w_brief.set(testing.allocator, "id", "yw_many_brief");
     try w_brief.set(testing.allocator, "parent", rig.coordinator.caller.id);
@@ -4058,7 +4158,7 @@ test "orch-verbs eval: eval_task refuses more than LIST_MAX accept lines and rec
     ) != null);
 
     // 3. Normal eval start records the target run's wt_tip in eval_run.of_tip.
-    var w_ok: run_module.Run = .{ .kind = .code, .role = .worker };
+    var w_ok: run_module.Run = .{ .kind = .code, .role = .worker, .state = .done };
     defer w_ok.deinit(testing.allocator);
     try w_ok.set(testing.allocator, "id", "yw_ok_tip");
     try w_ok.set(testing.allocator, "parent", rig.coordinator.caller.id);
@@ -4078,11 +4178,12 @@ test "orch-verbs summarize: subagent and agent summarize collect facts on cheap 
     defer rig.deinit();
     const arena = rig.arena.allocator();
 
-    // Missing of= is refused for subagent.summarize.
+    // Missing task/of/scope is refused for subagent.summarize with typed empty_task.
     const missing = try rig.go("return subagent.summarize{}");
     try testing.expect(missing.failed);
     try testing.expectEqualStrings(
-        "[script error]\nsubagent: summarize requires of=<run id>",
+        "[script error]\nsubagent.summarize: task is required and must not be blank: " ++
+            "task=\"<complete brief>\". Form: subagent.summarize{task|of, audience?, scope?}.",
         missing.text,
     );
 
@@ -4210,13 +4311,15 @@ test "route: a worker's subagent.code is refused with subagent_starts_nothing" {
         defer rig.deinit();
         rig.coordinator.caller.role = role;
         const scripted = try rig.go(
-            "return subagent.code({task='x', scout_skip='no files'}, {expect='fail'})",
+            "return subagent.code({task='x', accept={'ok'}, scout_skip='no files'}, " ++
+                "{expect='fail'})",
         );
         try testing.expect(std.mem.find(u8, scripted.text, want) != null);
         const native = try rig.coordinator.call(
             rig.arena.allocator(),
             .subagent,
-            "{\"role\":\"worker\",\"kind\":\"code\",\"task\":\"x\",\"scout_skip\":\"no files\"}",
+            "{\"role\":\"worker\",\"kind\":\"code\",\"task\":\"x\",\"accept\":[\"ok\"]," ++
+                "\"scout_skip\":\"no files\"}",
         );
         try testing.expect(native.failed);
         try testing.expectEqualStrings(want, native.text);
@@ -4231,13 +4334,14 @@ test "orchestrator subagent.code refused orchestrator_needs_workflow" {
     defer rig.deinit();
     rig.coordinator.caller.role = .orchestrator;
     const scripted = try rig.go(
-        "return subagent.code({task='x', scout_skip='no files'}, {expect='fail'})",
+        "return subagent.code({task='x', accept={'ok'}, scout_skip='no files'}, {expect='fail'})",
     );
     try testing.expect(std.mem.find(u8, scripted.text, want) != null);
     const native = try rig.coordinator.call(
         rig.arena.allocator(),
         .subagent,
-        "{\"role\":\"worker\",\"kind\":\"code\",\"task\":\"x\",\"scout_skip\":\"no files\"}",
+        "{\"role\":\"worker\",\"kind\":\"code\",\"task\":\"x\",\"accept\":[\"ok\"]," ++
+            "\"scout_skip\":\"no files\"}",
     );
     try testing.expect(native.failed);
     try testing.expectEqualStrings(want, native.text);
@@ -4276,4 +4380,138 @@ test "subagent: per-role native tools and legacy start names are removed" {
     try testing.expect(!@hasDecl(subagent, "SUBAGENT_WORKER_TOOL"));
     try testing.expect(!@hasDecl(subagent, "SUBAGENT_REVIEWER_TOOL"));
     try testing.expect(!@hasDecl(subagent, "SUBAGENT_SPECIALIST_TOOL"));
+}
+
+test "S7 C9: of= refuses live and foreign runs, admits ended run" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+
+    // Seed a live run in caller's tree, a foreign-session run, and an ended run in caller's tree.
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_live1",
+        .parent = "sup:s1",
+        .role = .worker,
+        .state = .running,
+        .name = "live worker",
+        .cwd = "/p",
+        .task = "in progress",
+    }, "s1", null);
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_foreign1",
+        .parent = "sup:other_session",
+        .role = .worker,
+        .state = .done,
+        .name = "foreign worker",
+        .cwd = "/p",
+        .task = "other session",
+    }, "other_session", null);
+    try db_module.run_put(rig.db, arena, &.{
+        .id = "yw_done1",
+        .parent = "sup:s1",
+        .role = .worker,
+        .state = .done,
+        .name = "done worker",
+        .cwd = "/p",
+        .task = "finished",
+    }, "s1", null);
+
+    // 1. Live run -> of_not_ended naming subagent.wait{ids={"yw_live1"}}.
+    const rev_live = try rig.go(
+        "return subagent.review({task='review live', of='yw_live1', scout_skip='diff'}, " ++
+            "{expect='fail'})",
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        rev_live.text,
+        "subagent.review: yw_live1 still runs; subagent.wait{ids={\"yw_live1\"}} first.",
+    ) != null);
+
+    const eval_live = try rig.go(
+        "return subagent.eval({of='yw_live1', goal='check'}, {expect='fail'})",
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        eval_live.text,
+        "subagent.eval: yw_live1 still runs; subagent.wait{ids={\"yw_live1\"}} first.",
+    ) != null);
+
+    const sum_live = try rig.go(
+        "return subagent.summarize({of='yw_live1'}, {expect='fail'})",
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        sum_live.text,
+        "subagent.summarize: yw_live1 still runs; subagent.wait{ids={\"yw_live1\"}} first.",
+    ) != null);
+
+    // 2. Foreign session run -> of_not_yours.
+    const rev_foreign = try rig.go(
+        "return subagent.review({task='review foreign', of='yw_foreign1', scout_skip='diff'}, " ++
+            "{expect='fail'})",
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        rev_foreign.text,
+        "subagent.review: yw_foreign1 is not in your session tree.",
+    ) != null);
+
+    // 3. Ended run in caller's tree -> succeeds.
+    const rev_done = try rig.go(
+        "return subagent.review{task='review done', of='yw_done1', scout_skip='diff'}.run",
+    );
+    try testing.expect(!rev_done.failed);
+    try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
+}
+
+test "S7 C24: no_scout fires typed InputRefusal; auto-scout still works" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const io = testing.io;
+    const arena = rig.arena.allocator();
+
+    try rig.tmp.dir.createDirPath(io, "src");
+    try rig.tmp.dir.writeFile(io, .{
+        .sub_path = "src/target.zig",
+        .data = "pub fn f() void {}\n",
+    });
+    var scout_store: @import("../scout/store.zig") = .init(testing.allocator, "bb".*);
+    defer scout_store.deinit();
+    scout_store.root = try arena.print(".zig-cache/tmp/{s}", .{&rig.tmp.sub_path});
+    var scout: @import("../scout/tool.zig").Scout = .{
+        .io = io,
+        .tree = undefined,
+        .finder = undefined,
+        .store = &scout_store,
+        .session = "s1",
+    };
+    rig.coordinator.scout = .{ .scout = &scout, .gate = .none };
+
+    // 1. Neither scout, scout_skip, nor named checkout paths -> typed InputRefusal.no_scout.
+    const no_scout = try rig.go(
+        "local ok, why = pcall(subagent.code, " ++
+            "{task='Refactor the parser', accept={'zig build'}}); " ++
+            "assert(not ok); return why",
+    );
+    try testing.expectEqualStrings(
+        "subagent.code: start requires receiver-local scout recipes or a nonempty scout_skip " ++
+            "reason: scout={...} or scout_skip=\"<why>\". " ++
+            "Form: subagent.code{task, accept, scout|scout_skip}.",
+        no_scout.text,
+    );
+    try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
+
+    // 2. Task naming a real checkout file with neither scout nor scout_skip -> auto-scout succeeds.
+    const auto_scout = try rig.go(
+        "return subagent.code{task='Fix src/target.zig.', accept={'zig build'}}.text",
+    );
+    try testing.expect(!auto_scout.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        auto_scout.text,
+        "Scout derived from the files the task names.",
+    ) != null);
+    try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
 }

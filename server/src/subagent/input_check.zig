@@ -104,13 +104,16 @@ pub const StartVerb = enum {
 
     fn fields(verb: StartVerb) FieldSet {
         var set: FieldSet = .initMany(&.{
-            .task,    .name, .model, .effort, .@"inline",
-            .lessons, .step, .plan,  .brief,
+            .task,    .name,     .model, .effort, .@"inline",
+            .lessons, .step,     .plan,  .brief,  .group,
+            .policy,  .metadata,
         });
         if (verb.takes_scope()) set.setUnion(.initMany(&.{ .scout, .scout_skip, .worktree }));
         if (verb.requires_accept()) set.insert(.accept);
         if (verb.takes_of()) set.insert(.of);
-        if (verb == .summarize) set.setUnion(.initMany(&.{ .audience, .scope }));
+        if (verb == .eval) set.setUnion(.initMany(&.{ .goal, .accept, .checks }));
+        if (verb == .summarize) set.setUnion(.initMany(&.{ .audience, .scope, .since }));
+        if (verb == .specialist) set.insert(.specialist);
         return set;
     }
 };
@@ -142,6 +145,10 @@ const Field = enum {
     of,
     audience,
     scope,
+    since,
+    goal,
+    checks,
+    specialist,
     model,
     effort,
     @"inline",
@@ -150,16 +157,21 @@ const Field = enum {
     step,
     plan,
     brief,
+    group,
+    policy,
+    metadata,
 
     fn shape(field: Field) Shape {
         return switch (field) {
             .task, .name, .scout_skip, .of, .audience, .scope => .string,
-            .model, .effort, .lessons, .brief => .string,
-            .accept => .check_list,
+            .model, .effort, .lessons, .brief, .group, .goal, .specialist => .string,
+            .accept, .checks => .check_list,
             .scout => .scout_list,
             .@"inline", .worktree => .boolean,
             .step => .integer,
-            .plan => .plan_id,
+            .plan, .since => .plan_id,
+            .policy => .policy,
+            .metadata => .object,
         };
     }
 
@@ -172,6 +184,7 @@ const Field = enum {
             .scope => comptime names_of(Scope),
             .task, .name, .accept, .scout, .scout_skip, .of, .model => null,
             .@"inline", .worktree, .step, .plan, .brief => null,
+            .since, .goal, .checks, .specialist, .group, .policy, .metadata => null,
         };
     }
 
@@ -183,6 +196,7 @@ const Field = enum {
             .scope => std.meta.stringToEnum(Scope, text) != null,
             .task, .name, .accept, .scout, .scout_skip, .of, .model => true,
             .@"inline", .worktree, .step, .plan, .brief => true,
+            .since, .goal, .checks, .specialist, .group, .policy, .metadata => true,
         };
     }
 };
@@ -202,6 +216,8 @@ const Shape = enum {
     check_list,
     scout_list,
     plan_id,
+    policy,
+    object,
 
     fn text(shape: Shape) []const u8 {
         return switch (shape) {
@@ -211,6 +227,8 @@ const Shape = enum {
             .check_list => "a list of nonempty strings",
             .scout_list => "a list of scout objects",
             .plan_id => "a string or an integer",
+            .policy => "an object or a string",
+            .object => "an object",
         };
     }
 
@@ -220,6 +238,8 @@ const Shape = enum {
             .boolean => value == .bool,
             .integer => value == .integer,
             .plan_id => value == .string or value == .integer,
+            .policy => value == .object or value == .string,
+            .object => value == .object,
             .check_list => switch (value) {
                 .array => |list| for (list.items) |item| {
                     if (item != .string) break false;
@@ -245,8 +265,15 @@ fn names_of(comptime E: type) []const u8 {
     return text;
 }
 
-fn is_blank(text: []const u8) bool {
-    return std.mem.trim(u8, text, &std.ascii.whitespace).len == 0;
+pub fn is_blank(text: []const u8) bool {
+    const view = std.unicode.Utf8View.init(text) catch return false;
+    var iter = view.iterator();
+    while (iter.nextCodepoint()) |rune| switch (rune) {
+        0x09...0x0d, 0x20, 0x85, 0xa0, 0x1680, 0x2000...0x200a => {},
+        0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => {},
+        else => return false,
+    };
+    return true;
 }
 
 /// A string field after the shape check; null when absent.
@@ -293,15 +320,24 @@ pub fn validate_json(
         };
     }
 
+    const inline_on = if (object.get("inline")) |value| value.bool else false;
+    if (inline_on and !verb.allows_inline()) {
+        return .{ .refusal = .inline_unsupported, .verb = verb, .field = "inline" };
+    }
+
     const of = string_of(object, .of);
     const of_given = if (of) |text| !is_blank(text) else false;
+    const scope_given = if (string_of(object, .scope)) |text| !is_blank(text) else false;
+    const task_optional = inline_on or verb == .eval or
+        (verb == .summarize and (of_given or scope_given));
     if (string_of(object, .task)) |task| {
         if (is_blank(task)) return .{ .refusal = .empty_task, .verb = verb, .field = "task" };
-    } else if (!(verb == .summarize and of_given)) {
+    } else if (!task_optional) {
         return .{ .refusal = .empty_task, .verb = verb, .field = "task" };
     }
     if (verb == .specialist) {
-        const name_given = if (string_of(object, .name)) |text| !is_blank(text) else false;
+        const name_given = (if (string_of(object, .name)) |text| !is_blank(text) else false) or
+            (if (string_of(object, .specialist)) |text| !is_blank(text) else false);
         if (!name_given) return .{
             .refusal = .missing_field,
             .verb = verb,
@@ -315,11 +351,6 @@ pub fn validate_json(
         .field = "of",
         .allowed = "\"<run id>\"",
     };
-
-    const inline_on = if (object.get("inline")) |value| value.bool else false;
-    if (inline_on and !verb.allows_inline()) {
-        return .{ .refusal = .inline_unsupported, .verb = verb, .field = "inline" };
-    }
     if (options.allowed_models) |models| if (string_of(object, .model)) |model| {
         for (models) |allowed| {
             if (std.mem.eql(u8, allowed, model)) break;

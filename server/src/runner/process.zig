@@ -10353,7 +10353,8 @@ test "runner process: an empty table in a coordination helper gives the referenc
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     // wait{ids={}} waits for no run and reads no mail. skills={} and paths={} are not lists
     // of names.
-    const want = "{}\nsubagent refused: bad arguments (UnknownField)\n" ++
+    const want = "{}\nsubagent.code: unknown field skills. " ++
+        "Form: subagent.code{task, accept, scout|scout_skip}.\n" ++
         "claim: the arguments are not JSON\n";
     try testing.expect(std.mem.startsWith(u8, output.text, want));
 }
@@ -11290,7 +11291,7 @@ test "runner process: a subagent starts nothing" {
     try reviewer.init(.{ .id = "yw_r", .role = .reviewer });
     defer reviewer.deinit();
     const refused = try reviewer.run(
-        "local _, e = pcall(subagent.code, {task='x', name='y'}) return e",
+        "local _, e = pcall(subagent.code, {task='x', accept={'ok'}, name='y'}) return e",
     );
     try testing.expectEqualStrings(
         STARTS_NOTHING ++ comptime trace_tail(1, "  1,coord,failed,-"),

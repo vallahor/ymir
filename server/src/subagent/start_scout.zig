@@ -4,6 +4,7 @@ const tool = @import("../scout/tool.zig");
 const query = @import("../scout/query.zig");
 const Store = @import("../scout/store.zig");
 const Gate = @import("../runner/agent.zig").Gate;
+const input_check = @import("input_check.zig");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const Result = @import("../codemode/catalog.zig").Result;
@@ -31,6 +32,9 @@ pub const Options = struct {
     /// Override the checkout root used to resolve named paths; null: sender's checkout.
     root: ?[]const u8 = null,
     skip_policy: SkipPolicy = .refuse_named_source,
+    /// When set, a missing scout/scout_skip with no named paths returns the typed
+    /// `input_check.InputRefusal.no_scout` refusal for this verb.
+    verb: ?input_check.StartVerb = null,
 };
 
 pub fn prepare(
@@ -78,6 +82,12 @@ pub fn prepare_with(
         &.{};
     const value = scout orelse if (named.len != 0)
         try named_recipe(arena, named)
+    else if (options.verb) |verb|
+        return refusal(try input_check.refusal_text(arena, .{
+            .refusal = .no_scout,
+            .verb = verb,
+            .field = "scout",
+        }))
     else
         return refusal(
             "start requires receiver-local scout recipes or a nonempty scout_skip reason",

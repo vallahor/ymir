@@ -3041,14 +3041,14 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         arena,
         fake.catalog(),
         "return " ++
-            "subagent.code{task='build it', name='builder', model='m/x', worktree=false, " ++
-            "lessons='off'}.run",
+            "subagent.code{task='build it', accept={'ok'}, name='builder', model='m/x', " ++
+            "worktree=false, lessons='off'}.run",
         .{ .stop = &stop, .coordination = desk.coordination() },
     );
     try testing.expect(std.mem.find(u8, named.text, "unknown field") == null);
     try testing.expectEqualStrings(
         "subagent " ++
-            "{\"lessons\":\"off\",\"model\":\"m/x\",\"name\":\"builder\"," ++
+            "{\"accept\":[\"ok\"],\"lessons\":\"off\",\"model\":\"m/x\",\"name\":\"builder\"," ++
             "\"task\":\"build it\",\"worktree\":false,\"kind\":\"code\",\"role\":\"worker\"}",
         desk.seen,
     );
@@ -7010,7 +7010,7 @@ test "orch-flow: subagent inline=true returns stage contract and starts nothing"
         .{ .stop = &stop },
     );
     try testing.expect(!rev_no_of.failed);
-    try testing.expect(std.mem.find(u8, rev_no_of.text, "reviewer requires of=") != null);
+    try testing.expect(std.mem.find(u8, rev_no_of.text, "of is required") != null);
     const rev_ok = try codemode.run(
         testing.allocator,
         arena,
@@ -7224,4 +7224,63 @@ test "orch-verbs summarize: rework done ARGUMENTS includes summarize fields" {
         }
         try testing.expect(found);
     }
+}
+
+test "S7 help: contract() returns per-verb ARGUMENTS for all 9 subagent start verbs" {
+    const help = @import("help.zig");
+    const cases = [_]struct {
+        name: []const u8,
+        required: []const []const u8,
+        has_field: []const u8,
+    }{
+        .{ .name = "subagent.code", .required = &.{ "task", "accept" }, .has_field = "scout" },
+        .{ .name = "subagent.fix", .required = &.{ "task", "accept" }, .has_field = "policy" },
+        .{ .name = "subagent.investigate", .required = &.{"task"}, .has_field = "scout_skip" },
+        .{ .name = "subagent.design", .required = &.{"task"}, .has_field = "metadata" },
+        .{ .name = "subagent.docs", .required = &.{ "task", "accept" }, .has_field = "group" },
+        .{ .name = "subagent.review", .required = &.{ "task", "of" }, .has_field = "worktree" },
+        .{ .name = "subagent.eval", .required = &.{"of"}, .has_field = "checks" },
+        .{ .name = "subagent.summarize", .required = &.{"of"}, .has_field = "since" },
+        .{
+            .name = "subagent.specialist",
+            .required = &.{ "name", "task" },
+            .has_field = "specialist",
+        },
+    };
+    for (cases) |c| {
+        const entry = help.ARGUMENTS.get(c.name) orelse return error.TestExpectedEqual;
+        try testing.expect(entry.variants.len >= 1);
+        const v0 = entry.variants[0];
+        const req = v0.required orelse return error.TestExpectedEqual;
+        try testing.expectEqual(c.required.len, req.len);
+        for (c.required, req) |want, got| {
+            try testing.expectEqualStrings(want, got);
+        }
+        var found = false;
+        for (v0.fields) |f| {
+            if (std.mem.eql(u8, f, c.has_field)) {
+                found = true;
+                break;
+            }
+        }
+        try testing.expect(found);
+    }
+
+    // Exercise contract("subagent.code") through Lua.
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cat: StepsPolicyCatalog = .{ .arena = arena };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const out = try codemode.run(
+        testing.allocator,
+        arena,
+        cat.catalog(),
+        "return contract('subagent.code').text",
+        .{ .stop = &stop },
+    );
+    try testing.expect(!out.failed);
+    try testing.expect(std.mem.find(u8, out.text, "subagent.code") != null);
+    try testing.expect(std.mem.find(u8, out.text, "accept") != null);
+    try testing.expect(std.mem.find(u8, out.text, "task") != null);
 }

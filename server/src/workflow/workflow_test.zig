@@ -3006,6 +3006,7 @@ test "workflow replay: second workflow under orchestrator reviews code run from 
         .id = "yw_code1000000001",
         .parent = "yw_wf100000000001",
         .role = .worker,
+        .state = .done,
         .name = "code1",
         .cwd = wt_orch,
         .wt_path = wt_code1,
@@ -3015,6 +3016,7 @@ test "workflow replay: second workflow under orchestrator reviews code run from 
         .id = "yw_code2000000002",
         .parent = "yw_wf100000000001",
         .role = .worker,
+        .state = .done,
         .name = "code2",
         .cwd = proj,
         .wt_path = "",
@@ -3034,6 +3036,7 @@ test "workflow replay: second workflow under orchestrator reviews code run from 
         .id = "yw_outside0000001",
         .parent = "yw_wf100000000001",
         .role = .worker,
+        .state = .done,
         .name = "outside",
         .cwd = outside,
         .wt_path = outside,
@@ -3092,7 +3095,7 @@ test "workflow replay: second workflow under orchestrator reviews code run from 
     try testing.expect(std.mem.indexOf(
         u8,
         s.actor.get(wf3_idx).@"error",
-        "is not in the caller's session",
+        "is not in your session tree.",
     ) != null);
 
     // Workflow #4 trying outside-project of= fails with exact project refusal.

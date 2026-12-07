@@ -671,6 +671,113 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{},
         },
     } } },
+    .{ "subagent.code", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "task",   "accept", "scout",    "scout_skip", "name", "model",
+                "effort", "inline", "worktree", "lessons",    "step", "plan",
+                "brief",  "group",  "policy",   "metadata",
+            },
+            .required = &.{ "task", "accept" },
+        },
+    } } },
+    .{ "subagent.fix", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "task",   "accept", "scout",    "scout_skip", "name", "model",
+                "effort", "inline", "worktree", "lessons",    "step", "plan",
+                "brief",  "group",  "policy",   "metadata",
+            },
+            .required = &.{ "task", "accept" },
+        },
+    } } },
+    .{ "subagent.investigate", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "task",   "scout",    "scout_skip", "name", "model", "effort",
+                "inline", "worktree", "lessons",    "step", "plan",  "brief",
+                "group",  "policy",   "metadata",
+            },
+            .required = &.{"task"},
+        },
+    } } },
+    .{ "subagent.design", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "task",   "scout",    "scout_skip", "name", "model", "effort",
+                "inline", "worktree", "lessons",    "step", "plan",  "brief",
+                "group",  "policy",   "metadata",
+            },
+            .required = &.{"task"},
+        },
+    } } },
+    .{ "subagent.docs", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "task",   "accept", "scout",    "scout_skip", "name", "model",
+                "effort", "inline", "worktree", "lessons",    "step", "plan",
+                "brief",  "group",  "policy",   "metadata",
+            },
+            .required = &.{ "task", "accept" },
+        },
+    } } },
+    .{ "subagent.review", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "task",   "of",     "scout",    "scout_skip", "name", "model",
+                "effort", "inline", "worktree", "lessons",    "step", "plan",
+                "brief",  "group",  "policy",   "metadata",
+            },
+            .required = &.{ "task", "of" },
+        },
+    } } },
+    .{ "subagent.eval", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "of",         "task", "goal",  "accept", "checks", "scout",
+                "scout_skip", "name", "model", "effort", "inline", "worktree",
+                "lessons",    "step", "plan",  "brief",  "group",  "policy",
+                "metadata",
+            },
+            .required = &.{"of"},
+        },
+    } } },
+    .{ "subagent.summarize", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "of",    "task",   "audience", "scope",    "since", "name",
+                "model", "effort", "inline",   "lessons",  "step",  "plan",
+                "brief", "group",  "policy",   "metadata",
+            },
+            .required = &.{"of"},
+        },
+        .{
+            .fields = &.{
+                "scope", "task",   "audience", "of",       "since", "name",
+                "model", "effort", "inline",   "lessons",  "step",  "plan",
+                "brief", "group",  "policy",   "metadata",
+            },
+            .required = &.{"scope"},
+        },
+        .{
+            .fields = &.{
+                "task",  "of",     "audience", "scope",    "since", "name",
+                "model", "effort", "inline",   "lessons",  "step",  "plan",
+                "brief", "group",  "policy",   "metadata",
+            },
+            .required = &.{"task"},
+        },
+    } } },
+    .{ "subagent.specialist", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "name",   "task",   "specialist", "scout",    "scout_skip", "model",
+                "effort", "inline", "worktree",   "lessons",  "step",       "plan",
+                "brief",  "group",  "policy",     "metadata",
+            },
+            .required = &.{ "name", "task" },
+        },
+    } } },
     .{ "subagent.status", Arguments{ .variants = &.{
         .{
             .fields = &.{ "id", "activity", "brief", "minutes" },

@@ -9,6 +9,7 @@ const run_module = @import("run.zig");
 const result_module = @import("result.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 const link = @import("link.zig");
+const input_check = @import("input_check.zig");
 
 const Tool = catalog_module.Tool;
 pub const Role = run_module.Role;
@@ -64,9 +65,11 @@ pub const Verb = enum {
 pub const KNOWN_SPECIALISTS: []const []const u8 = &.{};
 
 pub const SUBAGENT_FIELDS = [_][]const u8{
-    "role",       "kind",    "name",   "specialist", "task",  "of",
-    "step",       "model",   "effort", "worktree",   "group", "scout",
-    "scout_skip", "lessons", "policy", "metadata",
+    "role",     "kind",   "name",  "specialist", "task",    "of",
+    "accept",   "checks", "goal",  "since",      "scope",   "audience",
+    "inline",   "step",   "plan",  "brief",      "model",   "effort",
+    "worktree", "group",  "scout", "scout_skip", "lessons", "policy",
+    "metadata",
 };
 
 const COMMON_PROPS =
@@ -83,6 +86,15 @@ const COMMON_PROPS =
     "\"scout\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":4," ++
     "\"items\":{\"type\":\"object\"}}," ++
     "\"scout_skip\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":8192}," ++
+    "\"accept\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
+    "\"checks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
+    "\"goal\":{\"type\":\"string\"}," ++
+    "\"since\":{\"type\":[\"string\",\"integer\"]}," ++
+    "\"scope\":{\"enum\":[\"session\",\"project\"],\"type\":\"string\"}," ++
+    "\"audience\":{\"enum\":[\"user\",\"agent\"],\"type\":\"string\"}," ++
+    "\"inline\":{\"type\":\"boolean\"}," ++
+    "\"plan\":{\"type\":[\"string\",\"integer\"]}," ++
+    "\"brief\":{\"type\":\"string\"}," ++
     "\"lessons\":{\"type\":\"string\"}," ++
     "\"policy\":{\"type\":\"object\"}," ++
     "\"metadata\":{\"type\":\"object\"}";
@@ -377,6 +389,39 @@ pub fn inline_contract(
     };
 }
 
+/// Derives the `input_check.StartVerb` from a resolved `(SubagentRole, ?TaskKind)`.
+pub fn start_verb_of(sub_role: SubagentRole, resolved_kind: ?TaskKind) input_check.StartVerb {
+    return switch (sub_role) {
+        .specialist => .specialist,
+        .reviewer => if (resolved_kind) |k| switch (k) {
+            .eval => .eval,
+            .summarize => .summarize,
+            else => .review,
+        } else .review,
+        .worker => if (resolved_kind) |k| switch (k) {
+            .code => .code,
+            .fix => .fix,
+            .investigate => .investigate,
+            .design => .design,
+            .docs => .docs,
+            .integrate => .integrate,
+            .review, .eval, .summarize => .code,
+        } else .code,
+    };
+}
+
+/// Derives the `input_check.StartVerb` for a `Coordinator.start_with_options` role and task kind.
+/// Returns null for non-subagent roles (e.g. orchestrator).
+pub fn resolve_start_verb(role: Role, task_kind: TaskKind) ?input_check.StartVerb {
+    const sub_role: SubagentRole = switch (role) {
+        .worker => .worker,
+        .reviewer => .reviewer,
+        .specialist => .specialist,
+        .main, .orchestrator, .workflow, .consultant, .oracle => return null,
+    };
+    return start_verb_of(sub_role, task_kind);
+}
+
 /// Shared decode for both native tool forms (`subagent{role=...}` and `subagent_<role>{...}`)
 /// and codemode `subagent.*` start helpers.
 pub fn decode_start(
@@ -384,6 +429,19 @@ pub fn decode_start(
     fixed_role: ?SubagentRole,
     fixed_kind: ?TaskKind,
     args_json: []const u8,
+) Allocator.Error!Decoded {
+    return decode_start_with_options(arena, fixed_role, fixed_kind, args_json, .{
+        .require_scout = false,
+    });
+}
+
+/// Like `decode_start`, with explicit `input_check.ValidationOptions`.
+pub fn decode_start_with_options(
+    arena: Allocator,
+    fixed_role: ?SubagentRole,
+    fixed_kind: ?TaskKind,
+    args_json: []const u8,
+    options: input_check.ValidationOptions,
 ) Allocator.Error!Decoded {
     var parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err|
         switch (err) {
@@ -393,31 +451,13 @@ pub fn decode_start(
     if (parsed != .object) return .{ .refused = "subagent: arguments must be a table or object" };
     const obj = &parsed.object;
 
-    // 0. Check optional inline boolean flag.
-    var is_inline = false;
-    if (obj.get("inline")) |given_inline| {
-        if (given_inline != .null) {
-            if (given_inline != .bool) return .{ .refused = INLINE_BOOL_ERROR };
-            is_inline = given_inline.bool;
-        }
-    }
-
-    // 1. Resolve SubagentRole (required).
-    const sub_role: SubagentRole = if (fixed_role) |r| blk: {
-        if (obj.get("role")) |given| {
-            if (given != .string) return .{ .refused = ROLE_ERROR };
-            const parsed_role = SubagentRole.parse(given.string) catch
-                return .{ .refused = ROLE_ERROR };
-            if (parsed_role != r) return .{ .refused = try arena.print(
-                "subagent: role {s} conflicts with {t}",
-                .{ try link.quote_alloc(arena, given.string), r },
-            ) };
-        }
-        break :blk r;
-    } else blk: {
+    // 1. Resolve SubagentRole (required for native `subagent{role=...}`).
+    const sub_role: SubagentRole = if (fixed_role) |r| r else blk: {
         const given = obj.get("role") orelse return .{ .refused = ROLE_ERROR };
         if (given != .string or given.string.len == 0) return .{ .refused = ROLE_ERROR };
-        break :blk SubagentRole.parse(given.string) catch return .{ .refused = ROLE_ERROR };
+        const r = SubagentRole.parse(given.string) catch return .{ .refused = ROLE_ERROR };
+        _ = obj.swapRemove("role");
+        break :blk r;
     };
 
     // 2. Validate kind: worker kinds for worker role, reviewer kinds for reviewer role.
@@ -442,38 +482,35 @@ pub fn decode_start(
                 if (k == .summarize) return .{ .refused = KIND_SUMMARIZE_ERROR };
                 resolved_kind = k;
             }
+            _ = obj.swapRemove("kind");
+        } else if (fixed_kind == null) {
+            _ = obj.swapRemove("kind");
         }
     }
 
-    // 3. Validate reviewer requires of= (unless agent.summarize passes scope=).
-    var of_text: []const u8 = "";
-    if (obj.get("of")) |of_val| {
-        if (of_val == .string) of_text = std.mem.trim(u8, of_val.string, " \t\r\n");
-    }
-    var has_scope = false;
-    if (obj.get("scope")) |scope_val| {
-        if (scope_val == .string and std.mem.trim(u8, scope_val.string, " \t\r\n").len > 0) {
-            has_scope = true;
+    // 3. Schema-check remaining fields against the resolved StartVerb (C8).
+    // When re-decoding a normalized payload at the native entry (`fixed_role == null`),
+    // an injected empty `"task":""` on optional-task verbs (`eval`, `summarize`) is omitted
+    // so `input_check` treats it the same as an absent task.
+    const start_verb = start_verb_of(sub_role, resolved_kind);
+    if (fixed_role == null and (start_verb == .eval or start_verb == .summarize)) {
+        if (obj.get("task")) |v| {
+            if (v == .string and v.string.len == 0) _ = obj.swapRemove("task");
         }
     }
-    if (sub_role == .reviewer) {
-        const of_err = if (fixed_kind == .eval or resolved_kind == .eval)
-            EVAL_OF_REQUIRED_ERROR
-        else if (fixed_kind == .summarize or resolved_kind == .summarize)
-            SUMMARIZE_OF_REQUIRED_ERROR
-        else
-            REVIEWER_OF_REQUIRED_ERROR;
-        if (of_text.len == 0 and !(resolved_kind == .summarize and has_scope)) {
-            return .{ .refused = of_err };
-        }
-        if (resolved_kind == null) resolved_kind = .review;
-    } else if (of_text.len > 0) {
-        return .{ .refused = OF_REVIEWER_ONLY_ERROR };
+    if (try input_check.validate_json(arena, start_verb, obj.*, options)) |detail| {
+        return .{ .refused = try input_check.refusal_text(arena, detail) };
     }
+
+    if (sub_role == .reviewer and resolved_kind == null) resolved_kind = .review;
+    const of_text: []const u8 = if (obj.get("of")) |of_val|
+        std.mem.trim(u8, of_val.string, " \t\r\n")
+    else
+        "";
 
     // 4. Inline stage contract: starts nothing, returns checklist + pass schema.
+    const is_inline = if (obj.get("inline")) |v| v.bool else false;
     if (is_inline) {
-        if (sub_role == .specialist) return .{ .refused = INLINE_SPECIALIST_ERROR };
         const kind = resolved_kind orelse .code;
         if (kind == .summarize) return .{ .refused = INLINE_SUMMARIZE_ERROR };
         return .{ .inline_stage = try inline_contract(arena, kind, sub_role, of_text) };
@@ -484,17 +521,14 @@ pub fn decode_start(
     if (sub_role == .specialist) {
         const raw_spec = blk: {
             if (obj.get("specialist")) |v| {
-                if (v == .string and v.string.len > 0) break :blk v.string;
+                if (v == .string and !input_check.is_blank(v.string)) break :blk v.string;
             }
             if (obj.get("name")) |v| {
-                if (v == .string and v.string.len > 0) break :blk v.string;
+                if (v == .string and !input_check.is_blank(v.string)) break :blk v.string;
             }
             break :blk "";
         };
         const trimmed = std.mem.trim(u8, raw_spec, " \t\r\n");
-        if (trimmed.len == 0) {
-            return .{ .refused = try unknown_specialist_refusal(arena, "") };
-        }
         if (!known_specialist(trimmed)) {
             return .{ .refused = try unknown_specialist_refusal(arena, trimmed) };
         }
@@ -503,7 +537,6 @@ pub fn decode_start(
 
     // 6. Build normalized payload for Coordinator.start_with_options.
     _ = obj.swapRemove("inline");
-    _ = obj.swapRemove("role");
     _ = obj.swapRemove("specialist");
     if (resolved_kind) |k| {
         try obj.put(arena, "kind", .{ .string = @tagName(k) });
@@ -639,7 +672,7 @@ test "subagent shared decode enforces role, kind (worker-only), of (reviewer), a
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
     // Worker with kind=fix -> ok
-    const worker_fix = "{\"role\":\"worker\",\"kind\":\"fix\",\"task\":\"hi\"}";
+    const worker_fix = "{\"role\":\"worker\",\"kind\":\"fix\",\"task\":\"hi\",\"accept\":[\"ok\"]}";
     switch (try decode_start(arena, null, null, worker_fix)) {
         .ok => |dec| {
             try testing.expectEqual(SubagentRole.worker, dec.role);
@@ -657,9 +690,13 @@ test "subagent shared decode enforces role, kind (worker-only), of (reviewer), a
         .refused => |msg| try testing.expectEqualStrings(KIND_REVIEW_ERROR, msg),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
-    // Reviewer without of= -> refused
+    // Reviewer without of= -> refused with typed missing_field
     switch (try decode_start(arena, .reviewer, null, "{\"task\":\"check\"}")) {
-        .refused => |msg| try testing.expectEqualStrings(REVIEWER_OF_REQUIRED_ERROR, msg),
+        .refused => |msg| try testing.expectEqualStrings(
+            "subagent.review: of is required: of=\"<run id>\". " ++
+                "Form: subagent.review{task, of, scout|scout_skip}.",
+            msg,
+        ),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
     // Reviewer with kind= -> refused
@@ -705,9 +742,13 @@ test "orch-verbs eval: verb eval, task kind eval, and decode_start" {
     const kind = try TaskKind.parse("eval");
     try testing.expectEqual(kind, verb.default_kind().?);
 
-    // Missing of= -> refused with exact text.
+    // Missing of= -> refused with typed missing_field.
     switch (try decode_start(arena, .reviewer, .eval, "{}")) {
-        .refused => |msg| try testing.expectEqualStrings(EVAL_OF_REQUIRED_ERROR, msg),
+        .refused => |msg| try testing.expectEqualStrings(
+            "subagent.eval: of is required: of=\"<run id>\". " ++
+                "Form: subagent.eval{task, of, scout|scout_skip}.",
+            msg,
+        ),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
     // Worker with kind="eval" -> refused with exact text.
@@ -796,25 +837,46 @@ test "orch-flow: inline=true returns checklist and pass schema for all 7 verbs a
     }
     // review and eval inline=true still require of=.
     switch (try decode_start(arena, .reviewer, .review, "{\"inline\":true}")) {
-        .refused => |msg| try testing.expectEqualStrings(REVIEWER_OF_REQUIRED_ERROR, msg),
+        .refused => |msg| try testing.expectEqualStrings(
+            "subagent.review: of is required: of=\"<run id>\". " ++
+                "Form: subagent.review{task, of, scout|scout_skip}.",
+            msg,
+        ),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
     switch (try decode_start(arena, .reviewer, .eval, "{\"inline\":true}")) {
-        .refused => |msg| try testing.expectEqualStrings(EVAL_OF_REQUIRED_ERROR, msg),
+        .refused => |msg| try testing.expectEqualStrings(
+            "subagent.eval: of is required: of=\"<run id>\". " ++
+                "Form: subagent.eval{task, of, scout|scout_skip}.",
+            msg,
+        ),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
-    // specialist inline=true is refused.
+    // specialist inline=true is refused with typed inline_unsupported.
     switch (try decode_start(arena, .specialist, null, "{\"inline\":true,\"name\":\"x\"}")) {
-        .refused => |msg| try testing.expectEqualStrings(INLINE_SPECIALIST_ERROR, msg),
+        .refused => |msg| try testing.expectEqualStrings(
+            "subagent.specialist: inline=true needs a profile kind; none is known. " ++
+                "Form: subagent.specialist{name, task, scout|scout_skip}.",
+            msg,
+        ),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
-    // non-boolean inline is refused.
+    // non-boolean inline is refused with typed wrong_type.
     switch (try decode_start(arena, .worker, .code, "{\"inline\":\"yes\"}")) {
-        .refused => |msg| try testing.expectEqualStrings(INLINE_BOOL_ERROR, msg),
+        .refused => |msg| try testing.expectEqualStrings(
+            "subagent.code: inline must be a boolean. " ++
+                "Form: subagent.code{task, accept, scout|scout_skip}.",
+            msg,
+        ),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
     // inline=false strips inline and proceeds to normal spawn.
-    switch (try decode_start(arena, .worker, .code, "{\"inline\":false,\"task\":\"do it\"}")) {
+    switch (try decode_start(
+        arena,
+        .worker,
+        .code,
+        "{\"inline\":false,\"task\":\"do it\",\"accept\":[\"ok\"]}",
+    )) {
         .ok => |dec| {
             try testing.expect(std.mem.find(u8, dec.payload_json, "\"inline\"") == null);
             try testing.expect(std.mem.find(u8, dec.payload_json, "\"kind\":\"code\"") != null);
@@ -832,9 +894,13 @@ test "orch-verbs summarize: verb summarize, task kind summarize, and decode help
     try testing.expectEqual(TaskKind.summarize, Verb.summarize.default_kind().?);
     try testing.expectEqual(TaskKind.summarize, try TaskKind.parse("summarize"));
 
-    // Missing of= is refused.
+    // Missing task/of/scope is refused with typed empty_task.
     switch (try decode_start(arena, .reviewer, .summarize, "{}")) {
-        .refused => |msg| try testing.expectEqualStrings(SUMMARIZE_OF_REQUIRED_ERROR, msg),
+        .refused => |msg| try testing.expectEqualStrings(
+            "subagent.summarize: task is required and must not be blank: " ++
+                "task=\"<complete brief>\". Form: subagent.summarize{task|of, audience?, scope?}.",
+            msg,
+        ),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
     // Worker role with kind=summarize is refused.
@@ -893,7 +959,7 @@ test "subagent: decode_start rejects of= on worker and specialist roles" {
     const arena = arena_state.allocator();
 
     switch (try decode_start(arena, .worker, .code, "{\"task\":\"x\",\"of\":\"w1\"}")) {
-        .refused => |msg| try testing.expect(std.mem.find(u8, msg, "of=") != null),
+        .refused => |msg| try testing.expect(std.mem.find(u8, msg, "unknown field of") != null),
         .ok, .inline_stage => return error.TestExpectedEqual,
     }
     switch (try decode_start(
@@ -902,7 +968,187 @@ test "subagent: decode_start rejects of= on worker and specialist roles" {
         null,
         "{\"name\":\"sec\",\"task\":\"x\",\"of\":\"w1\"}",
     )) {
-        .refused => |msg| try testing.expect(std.mem.find(u8, msg, "of=") != null),
+        .refused => |msg| try testing.expect(std.mem.find(u8, msg, "unknown field of") != null),
         .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+}
+
+test "S7 C8: decode_start enforces every InputRefusal value and preserves legitimate verb fields" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. unknown_field (including role on codemode verb and arbitrary typos).
+    const bogus_json = "{\"task\":\"t\",\"accept\":[\"c\"],\"bogus\":1}";
+    switch (try decode_start(arena, .worker, .code, bogus_json)) {
+        .refused => |msg| try testing.expectEqualStrings(
+            "subagent.code: unknown field bogus. " ++
+                "Form: subagent.code{task, accept, scout|scout_skip}.",
+            msg,
+        ),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+    const role_json = "{\"task\":\"t\",\"accept\":[\"c\"],\"role\":\"worker\"}";
+    switch (try decode_start(arena, .worker, .code, role_json)) {
+        .refused => |msg| try testing.expect(std.mem.find(u8, msg, "unknown field role") != null),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+
+    // 2. missing_field (of on review/eval, name on specialist).
+    switch (try decode_start(arena, .reviewer, .review, "{\"task\":\"check\"}")) {
+        .refused => |msg| try testing.expectEqualStrings(
+            "subagent.review: of is required: of=\"<run id>\". " ++
+                "Form: subagent.review{task, of, scout|scout_skip}.",
+            msg,
+        ),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+    switch (try decode_start(arena, .specialist, null, "{\"task\":\"audit\"}")) {
+        .refused => |msg| try testing.expectEqualStrings(
+            "subagent.specialist: name is required: name=\"<profile name>\". " ++
+                "Form: subagent.specialist{name, task, scout|scout_skip}.",
+            msg,
+        ),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+
+    // 3. wrong_type (non-string task, non-object metadata, non-object/string policy).
+    switch (try decode_start(arena, .worker, .code, "{\"task\":42,\"accept\":[\"c\"]}")) {
+        .refused => |msg| try testing.expectEqualStrings(
+            "subagent.code: task must be a string. " ++
+                "Form: subagent.code{task, accept, scout|scout_skip}.",
+            msg,
+        ),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+    const bad_meta = "{\"task\":\"t\",\"accept\":[\"c\"],\"metadata\":1}";
+    switch (try decode_start(arena, .worker, .code, bad_meta)) {
+        .refused => |msg| try testing.expect(
+            std.mem.find(u8, msg, "metadata must be an object") != null,
+        ),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+    const bad_policy = "{\"task\":\"t\",\"accept\":[\"c\"],\"policy\":true}";
+    switch (try decode_start(arena, .worker, .code, bad_policy)) {
+        .refused => |msg| try testing.expect(
+            std.mem.find(u8, msg, "policy must be an object or a string") != null,
+        ),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+
+    // 4. bad_enum (effort, lessons, audience, scope).
+    const bad_effort = "{\"task\":\"t\",\"accept\":[\"c\"],\"effort\":\"max\"}";
+    switch (try decode_start(arena, .worker, .code, bad_effort)) {
+        .refused => |msg| try testing.expectEqualStrings(
+            "subagent.code: effort=max is not valid; allowed: low, medium, high, xhigh. " ++
+                "Form: subagent.code{task, accept, scout|scout_skip}.",
+            msg,
+        ),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+    const bad_aud = "{\"of\":\"y\",\"audience\":\"boss\"}";
+    switch (try decode_start(arena, .reviewer, .summarize, bad_aud)) {
+        .refused => |msg| try testing.expect(
+            std.mem.find(u8, msg, "audience=boss is not valid; allowed: user, agent.") != null,
+        ),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+
+    // 5. empty_task (including Unicode whitespace NBSP / em space).
+    const blank_uni = "{\"task\":\"\\u00a0\\u2000\",\"accept\":[\"c\"]}";
+    switch (try decode_start(arena, .worker, .code, blank_uni)) {
+        .refused => |msg| try testing.expectEqualStrings(
+            "subagent.code: task is required and must not be blank: task=\"<complete brief>\". " ++
+                "Form: subagent.code{task, accept, scout|scout_skip}.",
+            msg,
+        ),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+
+    // 6. no_accept (worker verbs non-inline).
+    switch (try decode_start(arena, .worker, .docs, "{\"task\":\"write docs\"}")) {
+        .refused => |msg| try testing.expectEqualStrings(
+            "subagent.docs: accept is required: accept={\"<check that proves it>\"}. " ++
+                "Form: subagent.docs{task, accept, scout|scout_skip}.",
+            msg,
+        ),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+
+    // 7. no_scout (when require_scout = true).
+    switch (try decode_start_with_options(
+        arena,
+        .worker,
+        .investigate,
+        "{\"task\":\"find bug\"}",
+        .{ .require_scout = true },
+    )) {
+        .refused => |msg| try testing.expectEqualStrings(
+            "subagent.investigate: start requires receiver-local scout recipes or a nonempty " ++
+                "scout_skip reason: scout={...} or scout_skip=\"<why>\". " ++
+                "Form: subagent.investigate{task, scout|scout_skip}.",
+            msg,
+        ),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+
+    // 8. inline_unsupported (specialist with inline=true).
+    const inline_spec = "{\"name\":\"sec\",\"task\":\"t\",\"inline\":true}";
+    switch (try decode_start(arena, .specialist, null, inline_spec)) {
+        .refused => |msg| try testing.expectEqualStrings(
+            "subagent.specialist: inline=true needs a profile kind; none is known. " ++
+                "Form: subagent.specialist{name, task, scout|scout_skip}.",
+            msg,
+        ),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+
+    // 9. model_not_allowed (via ValidationOptions.allowed_models).
+    const allowed = [_][]const u8{ "a/1", "b/2" };
+    switch (try decode_start_with_options(
+        arena,
+        .worker,
+        .code,
+        "{\"task\":\"t\",\"accept\":[\"c\"],\"model\":\"bad/x\"}",
+        .{ .require_scout = false, .allowed_models = &allowed },
+    )) {
+        .refused => |msg| try testing.expectEqualStrings(
+            "subagent.code: model bad/x is not allowed; allowed: a/1, b/2 " ++
+                "(settings verb_models). " ++
+                "Form: subagent.code{task, accept, scout|scout_skip}.",
+            msg,
+        ),
+        .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+
+    // Legitimate verb fields pass: group, policy (object or string), metadata,
+    // eval goal/accept/checks, and summarize scope/since/audience with optional task.
+    switch (try decode_start(
+        arena,
+        .worker,
+        .code,
+        "{\"task\":\"t\",\"accept\":[\"zig build check\"],\"group\":\"g1\"," ++
+            "\"policy\":{\"rules\":[]},\"metadata\":{\"k\":\"v\"}}",
+    )) {
+        .ok => {},
+        .refused, .inline_stage => return error.TestExpectedEqual,
+    }
+    switch (try decode_start(
+        arena,
+        .reviewer,
+        .eval,
+        "{\"of\":\"yw_1\",\"goal\":\"ship\",\"accept\":[\"c1\"],\"checks\":[\"zig build check\"]}",
+    )) {
+        .ok => {},
+        .refused, .inline_stage => return error.TestExpectedEqual,
+    }
+    switch (try decode_start(
+        arena,
+        .reviewer,
+        .summarize,
+        "{\"scope\":\"session\",\"since\":0,\"audience\":\"user\"}",
+    )) {
+        .ok => {},
+        .refused, .inline_stage => return error.TestExpectedEqual,
     }
 }

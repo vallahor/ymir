@@ -15,6 +15,7 @@ const catalog_module = @import("../codemode/catalog.zig");
 const clock_module = @import("../clock.zig");
 const run_module = @import("run.zig");
 const subagent = @import("subagent.zig");
+const input_check = @import("input_check.zig");
 const route_module = @import("route.zig");
 const db_module = @import("db.zig");
 const planner = @import("planner.zig");
@@ -1074,6 +1075,8 @@ const StartArgs = struct {
     since: ?std.json.Value = null,
     scope: []const u8 = "",
     audience: []const u8 = "",
+    plan: ?std.json.Value = null,
+    brief: []const u8 = "",
 };
 
 const METADATA_VERSION = 1;
@@ -1465,6 +1468,7 @@ fn start_with_options(
     const is_eval = task_kind == .eval;
     const is_summarize = task_kind == .summarize;
     const is_review = role == .reviewer or task_kind == .review or is_eval or is_summarize;
+    const start_verb = subagent.resolve_start_verb(role, task_kind);
     if (is_eval and args.of.len == 0) {
         return coordinator.refuse(arena, "worker start: eval requires of=<run id>", .{});
     }
@@ -1499,16 +1503,30 @@ fn start_with_options(
     else
         null;
     if (args.of.len != 0) {
-        if (target == null) {
-            if (is_review) return coordinator.refuse(
-                arena,
-                "worker start: of={s} was not found",
-                .{args.of},
-            );
-        } else if (!try coordinator.of_in_caller_tree(arena, args.of)) {
+        if (target) |of_run| {
+            const of_verb: input_check.StartVerb = start_verb orelse .review;
+            if (!try coordinator.of_in_caller_tree(arena, args.of)) {
+                return .{
+                    .text = try route_module.text(arena, .of_not_yours, .{
+                        .verb = of_verb,
+                        .target = args.of,
+                    }),
+                    .failed = true,
+                };
+            }
+            if (!of_run.state.terminal()) {
+                return .{
+                    .text = try route_module.text(arena, .of_not_ended, .{
+                        .verb = of_verb,
+                        .target = args.of,
+                    }),
+                    .failed = true,
+                };
+            }
+        } else if (is_review) {
             return coordinator.refuse(
                 arena,
-                "worker start: of={s} is not in the caller's session",
+                "worker start: of={s} was not found",
                 .{args.of},
             );
         }
@@ -1539,9 +1557,15 @@ fn start_with_options(
             .{
                 .root = if (is_review) run_cwd else null,
                 .skip_policy = if (is_review) .allow_named_source else .refuse_named_source,
+                .verb = start_verb,
             },
         );
-        if (scout.failed) return coordinator.refuse(arena, "worker: {s}", .{scout.text});
+        if (scout.failed) {
+            if (std.mem.startsWith(u8, scout.text, "subagent.")) {
+                return .{ .text = scout.text, .failed = true };
+            }
+            return coordinator.refuse(arena, "worker: {s}", .{scout.text});
+        }
         break :blk scout.text;
     };
     const eval_accept: ?[]const []const u8 = if (is_eval and args.accept != null)
