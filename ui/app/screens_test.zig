@@ -63,36 +63,25 @@ fn sidebar_frame(comptime name: []const u8, frame_metrics: Metrics, toggle: bool
     try expect_golden(name, t.recorded());
 }
 
-test "app sidebar: a wide frame shows it, in cells" {
-    try sidebar_frame("sidebar_wide_cells.txt", cells_wide, false);
-}
-
-test "app sidebar: a narrow frame hides it, in cells" {
-    try sidebar_frame("sidebar_narrow_cells.txt", cells_narrow, false);
-}
-
-test "app sidebar: Ctrl+B hides it in a wide frame, in cells" {
-    try sidebar_frame("sidebar_wide_toggle_cells.txt", cells_wide, true);
-}
-
-test "app sidebar: Ctrl+B shows it in a narrow frame, in cells" {
-    try sidebar_frame("sidebar_narrow_toggle_cells.txt", cells_narrow, true);
-}
-
-test "app sidebar: a wide frame shows it, in pixels" {
-    try sidebar_frame("sidebar_wide_pixels.txt", pixels_wide, false);
-}
-
-test "app sidebar: a narrow frame hides it, in pixels" {
-    try sidebar_frame("sidebar_narrow_pixels.txt", pixels_narrow, false);
-}
-
-test "app sidebar: Ctrl+B hides it in a wide frame, in pixels" {
-    try sidebar_frame("sidebar_wide_toggle_pixels.txt", pixels_wide, true);
-}
-
-test "app sidebar: Ctrl+B shows it in a narrow frame, in pixels" {
-    try sidebar_frame("sidebar_narrow_toggle_pixels.txt", pixels_narrow, true);
+test "app sidebar: wide and narrow frames and Ctrl+B toggle in cells and pixels" {
+    const Case = struct {
+        golden: []const u8,
+        metrics: Metrics,
+        toggle: bool,
+    };
+    const cases = [_]Case{
+        .{ .golden = "sidebar_wide_cells.txt", .metrics = cells_wide, .toggle = false },
+        .{ .golden = "sidebar_narrow_cells.txt", .metrics = cells_narrow, .toggle = false },
+        .{ .golden = "sidebar_wide_toggle_cells.txt", .metrics = cells_wide, .toggle = true },
+        .{ .golden = "sidebar_narrow_toggle_cells.txt", .metrics = cells_narrow, .toggle = true },
+        .{ .golden = "sidebar_wide_pixels.txt", .metrics = pixels_wide, .toggle = false },
+        .{ .golden = "sidebar_narrow_pixels.txt", .metrics = pixels_narrow, .toggle = false },
+        .{ .golden = "sidebar_wide_toggle_pixels.txt", .metrics = pixels_wide, .toggle = true },
+        .{ .golden = "sidebar_narrow_toggle_pixels.txt", .metrics = pixels_narrow, .toggle = true },
+    };
+    inline for (cases) |case| {
+        try sidebar_frame(case.golden, case.metrics, case.toggle);
+    }
 }
 
 test "app sidebar: a narrow pixel card keeps its allocated width" {
