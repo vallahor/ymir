@@ -891,9 +891,13 @@ fn rgba_color(rgba: ymui.command.Rgba) Color {
 test "tab paint: a theme with tab_outline draws a notebook outline of one physical pixel" {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const event = try std.json.parseFromSliceLeaky(wire.Event, arena.allocator(),
-        \\{"session":"s_1","type":"worker.updated","data":{"session":"yw_parser","state":"running"}}
-    , .{});
+    const event = try std.json.parseFromSliceLeaky(
+        wire.Event,
+        arena.allocator(),
+        "{\"session\":\"s_1\",\"type\":\"subagent.updated\"," ++
+            "\"data\":{\"session\":\"yw_parser\",\"state\":\"running\"}}",
+        .{},
+    );
     const ids = [_]ymui.themes.ThemeId{ .macos_classic_dark, .targino };
     for (ids) |id| for ([_]u8{ 1, 2 }) |density| {
         const d: f32 = @floatFromInt(density);
@@ -974,9 +978,13 @@ test "tab paint: Main and a wire worker select, hover, pin and close" {
     var app = App.init(gpa);
     defer app.deinit();
     try app.set_current("s_1");
-    const event = try std.json.parseFromSliceLeaky(wire.Event, arena.allocator(),
-        \\{"session":"s_1","type":"worker.updated","data":{"session":"yw_parser","state":"running"}}
-    , .{});
+    const event = try std.json.parseFromSliceLeaky(
+        wire.Event,
+        arena.allocator(),
+        "{\"session\":\"s_1\",\"type\":\"subagent.updated\"," ++
+            "\"data\":{\"session\":\"yw_parser\",\"state\":\"running\"}}",
+        .{},
+    );
     _ = try ymir_app.link.apply(&app, arena.allocator(), .{ .event = event });
     try std.testing.expectEqual(1, app.worker_count());
     var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };

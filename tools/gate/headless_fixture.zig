@@ -1076,7 +1076,7 @@ const builders = struct {
         try fx.session("aab", "2026-01-02T10:00:00.000Z", &.{ "user", "alpha two" });
         try fx.event(
             &fx.sessions.items[0],
-            "worker.updated",
+            "subagent.updated",
             null,
             null,
             false,

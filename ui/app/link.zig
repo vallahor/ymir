@@ -74,7 +74,7 @@ const Rosters = @FieldType(@FieldType(App, "side"), "background");
 pub const SessionPage = struct {
     sessions: []const wire.SessionSummary,
     next: ?[]const u8 = null,
-    /// The workers/list replies; the rosters are built at install, with the dismissals.
+    /// The subagents/list replies; the rosters are built at install, with the dismissals.
     rosters: [Rosters.OWNERS_MAX][]const wire.WorkerInfo = @splat(&.{}),
     received: [Rosters.OWNERS_MAX]bool = @splat(false),
     partial: bool = false,
@@ -123,11 +123,15 @@ fn fetch_rosters(
     const page = try arena.create(SessionPage);
     const sessions = listed.sessions;
     page.* = .{ .sessions = sessions, .next = listed.next };
-    if (!client.serves(.@"workers/list")) return page;
-    method.* = .@"workers/list";
+    if (!client.serves(.@"subagents/list")) return page;
+    method.* = .@"subagents/list";
     const limit = @min(sessions.len, Rosters.OWNERS_MAX);
     for (sessions[0..limit], 0..) |summary, index| {
-        const rows = client.call(arena, .@"workers/list", .{ .session = summary.id }) catch |err| {
+        const rows = client.call(
+            arena,
+            .@"subagents/list",
+            .{ .session = summary.id },
+        ) catch |err| {
             page.partial = true;
             // Do not wait for more optional replies if the transport stopped answering.
             if (err != error.Remote) break;
@@ -198,8 +202,12 @@ fn left_roster(
     arena: Allocator,
     id: []const u8,
 ) ymir_client.client.Error!?[]const wire.WorkerInfo {
-    if (!client.serves(.@"workers/list")) return null;
-    const list = client.call(arena, .@"workers/list", .{ .session = id }) catch |err| switch (err) {
+    if (!client.serves(.@"subagents/list")) return null;
+    const list = client.call(
+        arena,
+        .@"subagents/list",
+        .{ .session = id },
+    ) catch |err| switch (err) {
         error.Remote => return null,
         else => |other| return other,
     };
@@ -268,7 +276,7 @@ fn list_folder_root(app: *App, root: []const u8) (Allocator.Error || error{TooMa
 fn open_folder_session(app: *App, client: *Client, arena: Allocator, root: []const u8) Error!void {
     const project: Project = .{ .root = root };
     const first = try project_sessions(client, arena, project, SESSIONS_PAGE, null);
-    var method: wire.Method = .@"workers/list";
+    var method: wire.Method = .@"subagents/list";
     const page = try fetch_rosters(client, arena, first, &method);
     var left: ?[]const u8 = null;
     var left_rows: ?[]const wire.WorkerInfo = null;
@@ -490,9 +498,12 @@ fn open_session(
     const worker_owner = app.btw.parent_of(id);
     const same_owner = std.mem.eql(u8, worker_owner, id);
     var workers = if (same_owner) snapshot.workers else &.{};
-    if (details == .connected and workers.len == 0 and client.serves(.@"workers/list")) {
-        const list = client.call(arena, .@"workers/list", .{ .session = worker_owner }) catch |err|
-            return report(app, client, "workers/list", err);
+    if (details == .connected and workers.len == 0 and client.serves(.@"subagents/list")) {
+        const list = client.call(
+            arena,
+            .@"subagents/list",
+            .{ .session = worker_owner },
+        ) catch |err| return report(app, client, "subagents/list", err);
         workers = list.workers;
     }
     if (same_owner or workers.len > 0) {
@@ -749,8 +760,8 @@ fn finish_open(app: *App, client: *Client, arena: Allocator, intent: app_file.In
         app.status.model_catalog_due = false;
     }
     try read_session(app, client, arena, id);
-    if (app.workers.count == 0 and client.serves(.@"workers/list")) {
-        const list = try client.call(arena, .@"workers/list", .{ .session = id });
+    if (app.workers.count == 0 and client.serves(.@"subagents/list")) {
+        const list = try client.call(arena, .@"subagents/list", .{ .session = id });
         if (app.load_workers(list.workers))
             app.composer.set_notice(.info, "Worker list is partial", .{});
     }
@@ -1210,7 +1221,7 @@ fn start_worktree(app: *App, client: *Client, arena: Allocator, project: Project
 }
 
 /// Storage -> Worktrees: reads host worktree summaries and discards requested finished/clean
-/// worktrees via `x-ymir/host/summary` and `x-ymir/workers/cleanup`.
+/// worktrees via `x-ymir/host/summary` and `x-ymir/subagents/cleanup`.
 /// reference: src/gui/app_storage.odin:53-103 (storage_worktrees)
 fn sync_storage_worktrees(
     app: *App,
@@ -1222,18 +1233,18 @@ fn sync_storage_worktrees(
     var cleanup_runs: [StoragePage.WORKTREES_MAX][]const u8 = undefined;
     const to_clean = app.storage_page.take_cleanup_runs(&cleanup_runs);
     if (to_clean.len > 0) {
-        if (client.serves(.@"x-ymir/workers/cleanup")) {
+        if (client.serves(.@"x-ymir/subagents/cleanup")) {
             const params: wire.XWorkerCleanupParams = switch (project) {
                 .id => |id| .{ .action = .discard, .runs = to_clean, .project = id },
                 .root => |root| .{ .action = .discard, .runs = to_clean, .root = root },
             };
             const result = client.call(
                 arena,
-                .@"x-ymir/workers/cleanup",
+                .@"x-ymir/subagents/cleanup",
                 params,
             ) catch |err| switch (err) {
                 error.Remote => {
-                    try report(app, client, "x-ymir/workers/cleanup", err);
+                    try report(app, client, "x-ymir/subagents/cleanup", err);
                     app.storage_page.worktrees_state = .requested;
                     return;
                 },
@@ -1663,31 +1674,31 @@ fn end_request(app: *App, client: *Client, arena: Allocator, session: []const u8
 /// force; a refusal says why in a toast.
 fn quit_pause_workers(app: *App, client: *Client, arena: Allocator) Error!void {
     defer app.quit_dialog.pause_completed();
-    if (!client.serves(.@"workers/pause")) return;
+    if (!client.serves(.@"subagents/pause")) return;
     const n = app.worker_count();
     for (0..n) |i| {
         const idx: u32 = @intCast(i);
         if (app.workers.states[idx] != .running) continue;
         const worker_id = try arena.dupe(u8, app.workers.session_id(idx));
-        const pause_params: wire.Params(.@"workers/pause") = .{ .session = worker_id };
-        _ = client.call(arena, .@"workers/pause", pause_params) catch |err| switch (err) {
+        const pause_params: wire.Params(.@"subagents/pause") = .{ .session = worker_id };
+        _ = client.call(arena, .@"subagents/pause", pause_params) catch |err| switch (err) {
             error.Remote => continue,
             else => |other| return other,
         };
     }
 }
 
-/// Settings > Workers to the host (`x-ymir/workers/limits`), which writes them where every
+/// Settings > Workers to the host (`x-ymir/subagents/limits`), which writes them where every
 /// project's scheduler reads them. Edge-triggered, as limits_due
 /// (src/agent/ymir_workers.odin:248-266): the first send on a link writes only where no limits
 /// are yet, a later one only when the Settings change, so the last change of any window wins.
 pub fn sync_limits(app: *App, client: *Client, arena: Allocator) LinkError!void {
     sync_worker_limits(app, client, arena) catch |err|
-        return report(app, client, "x-ymir/workers/limits", err);
+        return report(app, client, "x-ymir/subagents/limits", err);
 }
 
 fn sync_worker_limits(app: *App, client: *Client, arena: Allocator) Error!void {
-    if (!client.serves(.@"x-ymir/workers/limits")) return;
+    if (!client.serves(.@"x-ymir/subagents/limits")) return;
     const sync = &app.limits_sync;
     const global = std.math.clamp(app.workers_max, 1, state_file.WORKERS_MAX);
     const session = std.math.clamp(app.workers_max_session, 1, state_file.WORKERS_MAX);
@@ -1695,12 +1706,12 @@ fn sync_worker_limits(app: *App, client: *Client, arena: Allocator) Error!void {
     const missing = !sync.started;
     // Marked first: a refusal is a notice once, not a request at every frame.
     sync.* = .{ .global = global, .session = session, .started = true };
-    const params: wire.Params(.@"x-ymir/workers/limits") = .{
+    const params: wire.Params(.@"x-ymir/subagents/limits") = .{
         .global = @intCast(global),
         .session = @intCast(session),
         .missing = missing,
     };
-    _ = try client.call(arena, .@"x-ymir/workers/limits", params);
+    _ = try client.call(arena, .@"x-ymir/subagents/limits", params);
 }
 
 /// A paused worker's Resume (worker_resume and wm_tick, src/gui/app_worker_model.odin:177-221):
@@ -1708,10 +1719,10 @@ fn sync_worker_limits(app: *App, client: *Client, arena: Allocator) Error!void {
 fn worker_resume(app: *App, client: *Client, arena: Allocator) Error!void {
     const pending = app.pending_resume orelse return;
     app.pending_resume = null;
-    if (!client.serves(.@"workers/resume")) return;
+    if (!client.serves(.@"subagents/resume")) return;
     const run = try arena.dupe(u8, pending.get());
     const until = (app.toasts.live_ms orelse 0) +| toasts_file.ERROR_MS;
-    _ = client.call(arena, .@"workers/resume", .{ .session = run }) catch |err| switch (err) {
+    _ = client.call(arena, .@"subagents/resume", .{ .session = run }) catch |err| switch (err) {
         error.Remote => {
             const why = try arena.print("Resume: {s}", .{client.last_error.message()});
             app.toasts.push(.failure, why, until);
@@ -1722,7 +1733,7 @@ fn worker_resume(app: *App, client: *Client, arena: Allocator) Error!void {
     app.toasts.push(.info, try arena.print("Resume: {s}", .{run}), until);
 }
 
-/// A worker's model pick (`workers/set_model`): a toast says the change, or why the host
+/// A worker's model pick (`subagents/set_model`): a toast says the change, or why the host
 /// refused it.
 /// reference: src/gui/app_worker_model.odin:222-224 (wm_tick), :117 (worker_apply_text).
 fn set_worker_model(
@@ -1731,7 +1742,7 @@ fn set_worker_model(
     arena: Allocator,
     pick: palette_file.WorkerPick,
 ) Error!void {
-    var params: wire.Params(.@"workers/set_model") = .{
+    var params: wire.Params(.@"subagents/set_model") = .{
         .session = try arena.dupe(u8, pick.worker.get()),
     };
     const sent = switch (pick.chosen) {
@@ -1749,7 +1760,7 @@ fn set_worker_model(
     };
     const now = app.toasts.live_ms orelse 0;
     var text_buffer: [toasts_file.TEXT_BYTES_MAX]u8 = undefined;
-    _ = client.call(arena, .@"workers/set_model", params) catch |err| switch (err) {
+    _ = client.call(arena, .@"subagents/set_model", params) catch |err| switch (err) {
         error.Remote => {
             const why = client.last_error.message();
             const text = std.mem.print(&text_buffer, "Change model…: {s}", .{why}) catch why;
@@ -1769,7 +1780,7 @@ fn dispatch_cleanup_request(
 ) Error!void {
     const req = app.cleanup_pending orelse app.cleanup.take_request() orelse return;
     app.cleanup_pending = null;
-    if (!client.serves(.@"x-ymir/workers/cleanup")) {
+    if (!client.serves(.@"x-ymir/subagents/cleanup")) {
         apply_cleanup_error(app, req, "Worker cleanup requires host support");
         return;
     }
@@ -1787,7 +1798,7 @@ fn dispatch_cleanup_request(
         .id => |id| .{ .action = wire_action, .runs = runs, .project = id },
         .root => |root| .{ .action = wire_action, .runs = runs, .root = root },
     };
-    const res = client.call(arena, .@"x-ymir/workers/cleanup", params) catch |err| switch (err) {
+    const res = client.call(arena, .@"x-ymir/subagents/cleanup", params) catch |err| switch (err) {
         error.Remote => {
             const msg = client.last_error.message();
             const failed = if (msg.len > 0) msg else "Worker cleanup failed";
@@ -3170,7 +3181,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
             app.composer.set_notice(level, "{s}", .{line});
         };
     }
-    if (event.type == .@"worker.updated") {
+    if (event.type == .@"subagent.updated") {
         const data = decode(wire.WorkerUpdatedData, scratch, event.data) orelse return .ignored;
         app.update_worker(data) catch
             app.composer.set_notice(.info, "Worker list is partial", .{});

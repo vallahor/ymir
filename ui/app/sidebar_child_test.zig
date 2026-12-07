@@ -64,7 +64,7 @@ const Screen = struct {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         const scratch = arena.allocator();
-        const json = "{\"session\":\"root\",\"type\":\"worker.updated\",\"data\":" ++ data ++ "}";
+        const json = "{\"session\":\"root\",\"type\":\"subagent.updated\",\"data\":" ++ data ++ "}";
         const event = try std.json.parseFromSliceLeaky(client.wire.Event, scratch, json, .{});
         try T.expectEqual(.applied, try link.apply(&s.app, scratch, .{ .event = event }));
         try s.frame();
@@ -225,7 +225,7 @@ test "sidebar worker menu: it opens at the pointer; Escape and an outside click 
 // reference: src/gui/app_ctxmenu.odin:155 (Resume row for a paused worker), :292 (case 104).
 // no reference test: git grep -n -E 'target_resume|worker_resume\(' a0301b53d
 //   -- 'src/gui/*_test.odin'
-test "sidebar worker menu: Resume shows for a paused worker and asks workers/resume" {
+test "sidebar worker menu: Resume shows for a paused worker and asks subagents/resume" {
     var s = try Screen.init();
     defer s.deinit();
     try s.owner();
@@ -446,7 +446,7 @@ test "sidebar children: switch owners by run id and show resumed state from the 
     // The test peer serves only these calls; do not send a settings or grammar request.
     c.served = .empty;
     inline for (.{
-        .@"project/sessions", .@"workers/list",        .@"session/subscribe",
+        .@"project/sessions", .@"subagents/list",      .@"session/subscribe",
         .@"session/read",     .@"session/unsubscribe",
     }) |method| c.served.insert(method);
     var s = try Screen.init();
@@ -467,7 +467,7 @@ test "sidebar children: switch owners by run id and show resumed state from the 
     const labels = [_][]const u8{ "Queued", "Running", "Done", "Queued", "Running" };
     for (states, labels, 1..) |state, label, n| {
         try w.interface.print("{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":" ++
-            "{{\"session\":\"b\",\"type\":\"worker.updated\",\"seq\":{d},\"data\":" ++
+            "{{\"session\":\"b\",\"type\":\"subagent.updated\",\"seq\":{d},\"data\":" ++
             "{{\"session\":\"wanted\",\"state\":\"{s}\"}}}}}}\n", .{ n, state });
         try T.expect(try link.read_host(&s.app, &c, arena, project));
         try s.frame();

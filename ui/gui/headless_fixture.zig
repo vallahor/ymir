@@ -21,7 +21,7 @@ pub const HOST_BYTES_MAX = 16 << 20;
 
 pub const Error = error{ OutOfMemory, BadMessage, Reply, UnknownMessage, NoSession };
 
-/// One root session's `workers/list` reply (`wire.WorkersListResult` keyed by session).
+/// One root session's `subagents/list` reply (`wire.WorkersListResult` keyed by session).
 pub const SessionWorkers = struct {
     session: []const u8,
     workers: []const wire.WorkerInfo = &.{},
@@ -52,9 +52,9 @@ pub const HostState = struct {
     worker_sessions: []const WorkerSession = &.{},
     worker_diffs: []const WorkerDiffReply = &.{},
     cleanup_plan: []const wire.XWorkerCleanupPlanItem = &.{},
-    /// When set, `workers/set_model` refuses with this error text instead of applying.
+    /// When set, `subagents/set_model` refuses with this error text instead of applying.
     set_model_error: []const u8 = "",
-    /// When set, `workers/resume` refuses with this error text instead of resuming.
+    /// When set, `subagents/resume` refuses with this error text instead of resuming.
     resume_error: []const u8 = "",
 };
 

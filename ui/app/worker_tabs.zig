@@ -112,7 +112,7 @@ pub fn empty_text_held(
 
 const TITLE_BYTES_MAX = @import("app.zig").TITLE_BYTES_MAX;
 const DISPLAY_BYTES_MAX = 96;
-/// The host's limit of `display_description` (server/src/workers/tools.zig: "≤320 bytes").
+/// The host's limit of `display_description` (server/src/subagent/tools.zig: "≤320 bytes").
 const DESCRIPTION_BYTES_MAX = 320;
 /// Bounded start brief kept per worker for hover cards and task-only plan popups.
 const TASK_BYTES_MAX = 512;
@@ -121,7 +121,7 @@ const AGENT_BYTES_MAX = 32;
 const MODEL_BYTES_MAX = 64;
 const THINKING_BYTES_MAX = 16;
 const RESULT_BYTES_MAX = 192;
-// The runner sends at most 120 bytes of a call (workers/wire.zig).
+// The runner sends at most 120 bytes of a call (subagent/wire.zig).
 pub const TOOL_CALL_BYTES_MAX = 120;
 const PLAN_SUMMARY_BYTES_MAX = 96;
 const STEP_TITLE_BYTES_MAX = 96;
@@ -524,7 +524,7 @@ pub const Dismissals = struct {
         list.entries.swapRemove(i);
     }
 
-    /// `rows` is the workers/list reply that `tabs` loaded: an entry listed there stays, also
+    /// `rows` is the subagents/list reply that `tabs` loaded: an entry listed there stays, also
     /// when its worker got no slot.
     pub fn load(
         list: *Dismissals,
@@ -546,7 +546,7 @@ pub const Dismissals = struct {
         }
     }
 
-    /// `rows` is a background owner's workers/list reply, with the workers that got no slot.
+    /// `rows` is a background owner's subagents/list reply, with the workers that got no slot.
     pub fn load_background(list: *Dismissals, rows: []const wire.WorkerInfo) void {
         var i = list.entries.len;
         while (i > 0) {
@@ -630,8 +630,8 @@ fn place_of(entry: wire.WorkerInfo, dismissed: *const Dismissals) Place {
     };
 }
 
-/// The workers of a list that find no slot. workers/list is in start order, oldest first
-/// (server/src/workers/info.zig LIVE_SQL: ORDER BY created, id), so each kind cuts its oldest.
+/// The workers of a list that find no slot. subagents/list is in start order, oldest first
+/// (server/src/subagent/info.zig LIVE_SQL: ORDER BY created, id), so each kind cuts its oldest.
 const Cut = struct {
     live: u32 = 0,
     ended: u32 = 0,
@@ -1847,7 +1847,7 @@ test "worker_tabs: dismissals clear held state when failed run records ended_ms"
 }
 
 // reference: src/agent/ymir_workers.odin:165 (a run whose cleanup waits for a person shows its why
-// as its result); the host sends that why as held_by "user" (server/src/workers/info.zig:49).
+// as its result); the host sends that why as held_by "user" (server/src/subagent/info.zig:49).
 test "worker_tabs: a worker held by the user keeps its cleanup why as its result" {
     const why = "- /nowhere/yr-1 (branch b1) has uncommitted changes\n- and a second line of why";
     const held = Meta.from_wire(.{

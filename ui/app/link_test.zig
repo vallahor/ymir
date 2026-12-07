@@ -702,7 +702,7 @@ test "worker objective: positive plan and step supply the label on the wire even
     const msg = (try ymir_client.client.decode_message(
         arena.allocator(),
         "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
-            "\"session\":\"root\",\"type\":\"worker.updated\"," ++
+            "\"session\":\"root\",\"type\":\"subagent.updated\"," ++
             "\"data\":{\"session\":\"w\",\"state\":\"running\",\"plan\":7,\"step\":2}}}",
     )).?;
     try testing.expectEqual(.applied, try link.apply(&app, arena.allocator(), msg));
@@ -1190,9 +1190,13 @@ test "worker tabs: only the root's fresh updates change the roster; worker input
     var app: App = .init(testing.allocator);
     defer app.deinit();
     try app.set_current("s_1");
-    var event = try std.json.parseFromSliceLeaky(ymir_client.wire.Event, scratch,
-        \\{"session":"s_2","seq":5,"type":"worker.updated","data":{"session":"w","state":"running"}}
-    , .{});
+    var event = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Event,
+        scratch,
+        "{\"session\":\"s_2\",\"seq\":5,\"type\":\"subagent.updated\"," ++
+            "\"data\":{\"session\":\"w\",\"state\":\"running\"}}",
+        .{},
+    );
     try testing.expectEqual(.ignored, try link.apply(&app, scratch, .{ .event = event }));
     try testing.expectEqual(0, app.worker_count());
     event.session = "s_1";
@@ -1962,7 +1966,7 @@ test "worker run: a run read from its run folder shows each new thought, tool ro
 }
 
 // reference: src/gui/app_worker_refresh_test.odin:485 (worker_tab_label uses worker name at once)
-test "worker objective: workers/list name shows on tab at once and survives empty session/read" {
+test "worker objective: subagents/list name shows on tab at once and survives empty session/read" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -1991,12 +1995,12 @@ test "worker objective: workers/list name shows on tab at once and survives empt
     try app.set_current("root");
     try app.workers.update(.{ .session = "yw_n", .state = "running", .name = "Refactor parser" });
     app.open_worker(0);
-    // Before worker_read completes, the tab already shows the workers/list run name.
+    // Before worker_read completes, the tab already shows the subagents/list run name.
     try testing.expectEqualStrings("Refactor parser", app.worker_tab_label(0));
     // An empty session/read title must not wipe the run name back to "Unnamed worker".
     try link.perform(&app, &client, arena.allocator(), .{ .id = "project" });
     try testing.expectEqualStrings("Refactor parser", app.worker_tab_label(0));
-    // A worker that first saw an empty name adopts the run name once worker.updated brings it.
+    // A worker that first saw an empty name adopts the run name once subagent.updated brings it.
     try app.workers.update(.{ .session = "yw_late", .state = "running" });
     app.workers.set_name(app.workers.find("yw_late").?, "");
     try testing.expectEqualStrings("Unnamed worker", app.worker_label(1));
@@ -2032,8 +2036,8 @@ test "worker timeline: an empty view names why it has no rows" {
     try testing.expectEqualStrings("Transcript file not found", app.worker_empty_text(&buffer));
 }
 
-// no reference test: Zig GUI link S8 stubs replaced (workers/pause, cleanup, trash, backend)
-test "link: quit_pause_workers calls workers/pause for running workers and settles quit" {
+// no reference test: Zig GUI link S8 stubs replaced (subagents/pause, cleanup, trash, backend)
+test "link: quit_pause_workers calls subagents/pause for running workers and settles quit" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -2047,7 +2051,7 @@ test "link: quit_pause_workers calls workers/pause for running workers and settl
     try client.connect(host.path());
     var peer = try host.server.accept(testing.io);
     defer peer.close(testing.io);
-    client.served.insert(.@"workers/pause");
+    client.served.insert(.@"subagents/pause");
 
     var writer = peer.writer(testing.io, &.{});
     try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
@@ -2067,7 +2071,7 @@ test "link: quit_pause_workers calls workers/pause for running workers and settl
     var rbuf: [4096]u8 = undefined;
     var reader = peer.reader(testing.io, &rbuf);
     const req = try reader.interface.takeDelimiterExclusive('\n');
-    try testing.expect(std.mem.find(u8, req, "\"method\":\"workers/pause\"") != null);
+    try testing.expect(std.mem.find(u8, req, "\"method\":\"subagents/pause\"") != null);
     try testing.expect(std.mem.find(u8, req, "\"session\":\"yw_run\"") != null);
 }
 
@@ -2090,7 +2094,7 @@ test "link: Settings > Workers limits go to the host at the start and at each ch
     try client.connect(host.path());
     var peer = try host.server.accept(testing.io);
     defer peer.close(testing.io);
-    client.served.insert(.@"x-ymir/workers/limits");
+    client.served.insert(.@"x-ymir/subagents/limits");
 
     var writer = peer.writer(testing.io, &.{});
     // Two replies only: a request at a scan without a change takes the second one, and the
@@ -2109,7 +2113,7 @@ test "link: Settings > Workers limits go to the host at the start and at each ch
     var reader = peer.reader(testing.io, &rbuf);
     try link.sync_limits(&app, &client, arena.allocator());
     const first = try reader.interface.takeDelimiter('\n') orelse return error.NoRequest;
-    try testing.expect(std.mem.find(u8, first, "\"method\":\"x-ymir/workers/limits\"") != null);
+    try testing.expect(std.mem.find(u8, first, "\"method\":\"x-ymir/subagents/limits\"") != null);
     try testing.expect(std.mem.find(u8, first, "\"global\":4,\"session\":4") != null);
     try testing.expect(std.mem.find(u8, first, "\"missing\":true") != null);
 
@@ -2122,7 +2126,7 @@ test "link: Settings > Workers limits go to the host at the start and at each ch
     try testing.expectEqual(@as(u32, 0), app.toasts.count);
 }
 
-test "link: worker_resume calls workers/resume and toasts Resume with the run" {
+test "link: worker_resume calls subagents/resume and toasts Resume with the run" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -2136,7 +2140,7 @@ test "link: worker_resume calls workers/resume and toasts Resume with the run" {
     try client.connect(host.path());
     var peer = try host.server.accept(testing.io);
     defer peer.close(testing.io);
-    client.served.insert(.@"workers/resume");
+    client.served.insert(.@"subagents/resume");
 
     var writer = peer.writer(testing.io, &.{});
     try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
@@ -2154,7 +2158,7 @@ test "link: worker_resume calls workers/resume and toasts Resume with the run" {
     var rbuf: [4096]u8 = undefined;
     var reader = peer.reader(testing.io, &rbuf);
     const req = try reader.interface.takeDelimiterExclusive('\n');
-    try testing.expect(std.mem.find(u8, req, "\"method\":\"workers/resume\"") != null);
+    try testing.expect(std.mem.find(u8, req, "\"method\":\"subagents/resume\"") != null);
     try testing.expect(std.mem.find(u8, req, "\"session\":\"yw_p\"") != null);
     try testing.expectEqual(@as(u32, 1), app.toasts.count);
     try testing.expectEqualStrings("Resume: yw_p", app.toasts.items()[0].text());
@@ -2163,7 +2167,7 @@ test "link: worker_resume calls workers/resume and toasts Resume with the run" {
 // no reference test: git grep -n -e worker_model_apply -e wm_tick a0301b53d --
 // 'src/gui/*_test.odin' (none). The toast texts come from src/gui/app_worker_model.odin:222-224
 // (wm_tick) and src/i18n/i18n.odin:2112 (target_model).
-test "link: a worker's model pick calls workers/set_model and toasts the change" {
+test "link: a worker's model pick calls subagents/set_model and toasts the change" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -2177,7 +2181,7 @@ test "link: a worker's model pick calls workers/set_model and toasts the change"
     try client.connect(host.path());
     var peer = try host.server.accept(testing.io);
     defer peer.close(testing.io);
-    client.served.insert(.@"workers/set_model");
+    client.served.insert(.@"subagents/set_model");
 
     var writer = peer.writer(testing.io, &.{});
     try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n" ++
@@ -2198,7 +2202,7 @@ test "link: a worker's model pick calls workers/set_model and toasts the change"
     var rbuf: [4096]u8 = undefined;
     var reader = peer.reader(testing.io, &rbuf);
     const req = (try reader.interface.takeDelimiter('\n')) orelse return error.NoRequest;
-    try testing.expect(std.mem.find(u8, req, "\"method\":\"workers/set_model\"") != null);
+    try testing.expect(std.mem.find(u8, req, "\"method\":\"subagents/set_model\"") != null);
     try testing.expect(std.mem.find(u8, req, "\"session\":\"yw_run\"") != null);
     try testing.expect(std.mem.find(u8, req, "\"model\":\"fake/picked\"") != null);
     try testing.expectEqual(1, app.toasts.count);
@@ -2218,7 +2222,7 @@ test "link: a worker's model pick calls workers/set_model and toasts the change"
 
 // reference: src/gui/app_ctxmenu.odin:154 (draw_ctx_menu: "Change model…" on a Ymir worker row)
 // and src/gui/app_worker_model.odin:53 (worker_model_open: palette picks for that worker).
-test "link: clicking Change model on a worker menu sends workers/set_model" {
+test "link: clicking Change model on a worker menu sends subagents/set_model" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -2232,7 +2236,7 @@ test "link: clicking Change model on a worker menu sends workers/set_model" {
     try client.connect(host.path());
     var peer = try host.server.accept(testing.io);
     defer peer.close(testing.io);
-    client.served.insert(.@"workers/set_model");
+    client.served.insert(.@"subagents/set_model");
 
     var writer = peer.writer(testing.io, &.{});
     try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
@@ -2273,7 +2277,7 @@ test "link: clicking Change model on a worker menu sends workers/set_model" {
     try testing.expectEqual(.models, app.palette.level);
     app.intent = .none;
 
-    // Pick the first model in the open palette and run the link to send workers/set_model.
+    // Pick the first model in the open palette and run the link to send subagents/set_model.
     try t.press_key(.enter, .{});
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(.set_worker_model, std.meta.activeTag(app.intent));
@@ -2282,15 +2286,15 @@ test "link: clicking Change model on a worker menu sends workers/set_model" {
     var rbuf: [4096]u8 = undefined;
     var reader = peer.reader(testing.io, &rbuf);
     const req = (try reader.interface.takeDelimiter('\n')) orelse return error.NoRequest;
-    try testing.expect(std.mem.find(u8, req, "\"method\":\"workers/set_model\"") != null);
+    try testing.expect(std.mem.find(u8, req, "\"method\":\"subagents/set_model\"") != null);
     try testing.expect(std.mem.find(u8, req, "\"session\":\"yw_run\"") != null);
     try testing.expect(std.mem.find(u8, req, "\"model\":\"openai/gpt-5\"") != null);
     try testing.expectEqual(1, app.toasts.count);
     try testing.expectEqualStrings("yw_run → openai/gpt-5", app.toasts.list[0].text());
 }
 
-// no reference test: Zig GUI link cleanup_request dispatches x-ymir/workers/cleanup
-test "link: cleanup_request dispatches x-ymir/workers/cleanup plan and discard results" {
+// no reference test: Zig GUI link cleanup_request dispatches x-ymir/subagents/cleanup
+test "link: cleanup_request dispatches x-ymir/subagents/cleanup plan and discard results" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -2304,7 +2308,7 @@ test "link: cleanup_request dispatches x-ymir/workers/cleanup plan and discard r
     try client.connect(host.path());
     var peer = try host.server.accept(testing.io);
     defer peer.close(testing.io);
-    client.served.insert(.@"x-ymir/workers/cleanup");
+    client.served.insert(.@"x-ymir/subagents/cleanup");
 
     var writer = peer.writer(testing.io, &.{});
     try writer.interface.writeAll(
@@ -2336,7 +2340,7 @@ test "link: cleanup_request dispatches x-ymir/workers/cleanup plan and discard r
     var reader = peer.reader(testing.io, &rbuf);
     const req1 = try reader.interface.takeDelimiterExclusive('\n');
     reader.interface.toss(1);
-    try testing.expect(std.mem.find(u8, req1, "\"method\":\"x-ymir/workers/cleanup\"") != null);
+    try testing.expect(std.mem.find(u8, req1, "\"method\":\"x-ymir/subagents/cleanup\"") != null);
     try testing.expect(std.mem.find(u8, req1, "\"action\":\"plan\"") != null);
     const req2 = try reader.interface.takeDelimiterExclusive('\n');
     reader.interface.toss(1);
@@ -3088,7 +3092,7 @@ test "link: restarting the current exited session re-subscribes and clears agent
     try testing.expect(std.mem.find(u8, req2, "\"session\":\"s_1\"") != null);
     try testing.expect(std.mem.find(u8, req3, "\"method\":\"session/read\"") != null);
     try testing.expect(std.mem.find(u8, req4, "\"method\":\"settings/read\"") != null);
-    try testing.expect(std.mem.find(u8, req5, "\"method\":\"workers/list\"") != null);
+    try testing.expect(std.mem.find(u8, req5, "\"method\":\"subagents/list\"") != null);
 
     // An unlisted current session (not in app.sessions) restarts via .restart_session.
     try app.set_current("s_unlisted");
@@ -3124,7 +3128,7 @@ test "link: restarting the current exited session re-subscribes and clears agent
     try testing.expect(std.mem.find(u8, req7, "\"session\":\"s_unlisted\"") != null);
     try testing.expect(std.mem.find(u8, req8, "\"method\":\"session/read\"") != null);
     try testing.expect(std.mem.find(u8, req9, "\"method\":\"settings/read\"") != null);
-    try testing.expect(std.mem.find(u8, req10, "\"method\":\"workers/list\"") != null);
+    try testing.expect(std.mem.find(u8, req10, "\"method\":\"subagents/list\"") != null);
 }
 
 test "link: an opened folder keeps the worker rows of the left session" {
@@ -3149,7 +3153,7 @@ test "link: an opened folder keeps the worker rows of the left session" {
     const arena = arena_state.allocator();
     try client.connect(host.path());
     client.served.insert(.@"project/sessions");
-    client.served.insert(.@"workers/list");
+    client.served.insert(.@"subagents/list");
     var peer = try host.server.accept(io);
     defer peer.close(io);
     // Folder b lists one session with no workers; the left session s_a runs 2 workers.
